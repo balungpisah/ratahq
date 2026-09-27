@@ -143,6 +143,8 @@ pub mod reliability_derivation;
 pub mod room_moderation_projection;
 mod sealed_bytes;
 pub mod service;
+#[cfg(test)]
+mod test_fixtures;
 
 pub use client_auth::{
     MAX_CONSUMER_IDENTIFIER_BYTES, MAX_IDEMPOTENCY_KEY_BYTES, MIN_IDEMPOTENCY_KEY_BYTES,
