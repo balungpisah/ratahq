@@ -921,7 +921,8 @@ async fn get_passport_projection<S: Store>(
         Arc::clone(&state.passport_reads).acquire_owned(),
     )
     .await
-    .map_err(|_| ApiError::DependencyUnavailable)?
+    // Every slot stayed busy for the whole wait: a load signal, so tell the client when to retry.
+    .map_err(|_| ApiError::DependencyRetryable)?
     .map_err(|_| ApiError::DependencyUnavailable)?;
     let fetched = prepared.fetch().await;
     let projection = {

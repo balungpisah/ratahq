@@ -90,7 +90,7 @@ the configured operator's durable state absent.
 Serving sessions run with `statement_timeout=15s`, `lock_timeout=2s` and
 `idle_in_transaction_session_timeout=10s`; a timeout (SQLSTATE 57014, 55P03 or 25P03) is not
 retried and fails the operation closed. The runtime keeps two pools built from the same URL and
-session bounds: a 16-connection serving pool for reads and a 2-connection writer pool reserved
+session bounds: a 16-connection serving pool for reads and a 3-connection writer pool reserved
 for write transactions and the single writer's snapshot and receipt readback, so saturated
 Passport reads cannot make a write wait out the 5-second acquire bound.
 

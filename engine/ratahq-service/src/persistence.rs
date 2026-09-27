@@ -1143,6 +1143,8 @@ impl<S: Store> PersistedService<S> {
     ) -> Result<SnapshotRevision, ServiceError> {
         let operation = &pending.record;
         let mut last_error = String::new();
+        // Set once any attempt failed after it may have sent COMMIT.
+        let mut ambiguous = false;
         for _ in 0..MAX_WRITE_ATTEMPTS {
             match self
                 .store
@@ -1186,15 +1188,28 @@ impl<S: Store> PersistedService<S> {
                         detail: error.to_string(),
                     });
                 }
-                // The adapter proves the commit was never sent: nothing landed, so no readback
-                // is needed and nothing is ambiguous. Hand the retry to the caller rather than
-                // holding the single-writer lock across another bounded acquire.
+                // The adapter proves this attempt's commit was never sent. That settles the
+                // write only if no earlier attempt sent a COMMIT whose outcome is unknown: such
+                // a commit can still land after a readback saw it absent (a stalled fsync or
+                // replication wait), so after one the write stays ambiguous and poisons.
                 Err(error @ StoreError::NotCommitted { .. }) => {
-                    return Err(ServiceError::PersistenceRetryable {
-                        detail: format!("atomic publication was not committed: {error}"),
+                    return Err(if ambiguous {
+                        ServiceError::PersistenceUnobservable {
+                            detail: format!(
+                                "atomic publication was not committed on retry ({error}) after an \
+                                 attempt with an unknown commit outcome: {last_error}"
+                            ),
+                        }
+                    } else {
+                        ServiceError::PersistenceRetryable {
+                            detail: format!("atomic publication was not committed: {error}"),
+                        }
                     });
                 }
-                Err(error) => last_error = error.to_string(),
+                Err(error) => {
+                    ambiguous = true;
+                    last_error = error.to_string();
+                }
             }
 
             // Independent readback probes polled concurrently. The match below keeps
@@ -1237,11 +1252,13 @@ impl<S: Store> PersistedService<S> {
                 }
             }
         }
-        // Every attempt's readback proved the prior revision still current and the receipt
-        // absent, so the publication is proven absent.
-        Err(ServiceError::PersistenceRetryable {
+        // Every attempt failed with an unknown commit outcome and each readback saw the prior
+        // revision. A readback proves absence only at that instant, not that a sent COMMIT
+        // will never land, so this stays ambiguous.
+        Err(ServiceError::PersistenceFailed {
             detail: format!(
-                "after {MAX_WRITE_ATTEMPTS} attempts atomic publication is absent: {last_error}"
+                "after {MAX_WRITE_ATTEMPTS} attempts with unknown commit outcomes the atomic \
+                 publication was not observed: {last_error}"
             ),
         })
     }
@@ -1534,6 +1551,8 @@ impl<S: Store> PersistedService<S> {
         stored: &SealedServiceSnapshot,
     ) -> Result<SnapshotRevision, ServiceError> {
         let mut last_error = String::new();
+        // Set once any attempt failed after it may have sent COMMIT.
+        let mut ambiguous = false;
         for _ in 0..MAX_WRITE_ATTEMPTS {
             match self
                 .store
@@ -1562,13 +1581,26 @@ impl<S: Store> PersistedService<S> {
                         }),
                     };
                 }
-                // Proven never committed: see the atomic path.
+                // Proven never committed, unless an earlier attempt's outcome is unknown: see
+                // the atomic path.
                 Err(error @ StoreError::NotCommitted { .. }) => {
-                    return Err(ServiceError::PersistenceRetryable {
-                        detail: format!("complete-state write was not committed: {error}"),
+                    return Err(if ambiguous {
+                        ServiceError::PersistenceUnobservable {
+                            detail: format!(
+                                "complete-state write was not committed on retry ({error}) after \
+                                 an attempt with an unknown commit outcome: {last_error}"
+                            ),
+                        }
+                    } else {
+                        ServiceError::PersistenceRetryable {
+                            detail: format!("complete-state write was not committed: {error}"),
+                        }
                     });
                 }
-                Err(error) => last_error = error.to_string(),
+                Err(error) => {
+                    ambiguous = true;
+                    last_error = error.to_string();
+                }
             }
 
             match self.store.get_service_snapshot(&self.operator).await {
@@ -1603,12 +1635,13 @@ impl<S: Store> PersistedService<S> {
             }
         }
 
-        // Every readback matched neither the candidate nor a moved revision: the store still
-        // holds exactly the revision this service continues, so the change is proven absent.
-        Err(ServiceError::PersistenceRetryable {
+        // Every attempt failed with an unknown commit outcome and each readback still saw the
+        // continued revision. That proves absence only at the instant of each read, not that a
+        // sent COMMIT will never land, so this stays ambiguous.
+        Err(ServiceError::PersistenceFailed {
             detail: format!(
-                "after {MAX_WRITE_ATTEMPTS} attempts the store still does not hold the complete \
-                 service change: {last_error}"
+                "after {MAX_WRITE_ATTEMPTS} attempts with unknown commit outcomes the store did \
+                 not show the complete service change: {last_error}"
             ),
         })
     }

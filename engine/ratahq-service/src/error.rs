@@ -141,8 +141,11 @@ pub enum ServiceError {
     #[error("consumer request refused ({code}): {detail}")]
     ConsumerRefused { code: &'static str, detail: String },
 
-    /// The complete state a command produced could not be made publishable (sealing refused, or
-    /// it exceeds the publication budget), so no durable write was attempted for it.
+    /// The change is absent from the store as far as can be observed: either the complete state
+    /// could not be made publishable (sealing refused, or it exceeds the publication budget) so
+    /// no write was attempted, or every write attempt failed and each readback still saw the
+    /// prior state. The latter still poisons: a readback cannot rule out a sent COMMIT landing
+    /// later, so only a restart settles durable truth.
     #[error("durable write failed and the store confirms the change is absent: {detail}")]
     PersistenceFailed { detail: String },
 
