@@ -512,7 +512,9 @@ function is needed.
 All derived changes publish inside the same fenced transaction as the immutable append,
 snapshot and operation result. Full audit reads verify gapless sequences and chain continuity.
 Passport counts use exact temporal summaries rather than current-claim scans. Only the bounded
-page and its lookahead payload are fetched and decoded; revision, grant existence, counts and
+page and its lookahead payload are fetched, and only the page is decoded; pages stop at 200 rows
+or 1 MiB of stored claim bytes, whichever comes first, summed from stored lengths before any
+payload is read; revision, grant existence, counts and
 page share one statement snapshot. Confidentiality, consent/activity periods, current lifecycle
 eligibility, and byte-ordered exclusive claim-ID cursors are applied inside that selection.
 The temporal-table, function and index additions change the embedded migration checksum:

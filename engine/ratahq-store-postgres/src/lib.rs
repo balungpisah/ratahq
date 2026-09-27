@@ -132,11 +132,12 @@ use ratahq_store::{
     ContributionProjectionState, ContributionRecordKind, ContributionRecordWrite,
     EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload, EvidencePutOutcome,
     EvidenceRecordEnvelope, EvidenceTransitionEnvelope, JournalRecord,
-    MAX_EVIDENCE_LIFECYCLE_REVISION, MAX_JOURNAL_PAGE, MAX_OPERATION_PURGE_PER_COMMIT,
-    OperationKey, OperationRecord, SealedContinuityRoster, SealedServiceSnapshot, SnapshotRevision,
-    Store, StoreError, StoreEvent, StoredContinuityRoster, StoredContributionRecord,
-    StoredEvidenceRecord, StoredEvidenceTransition, StoredServiceSnapshot, bytes_sha256,
-    check_continuity_roster, check_contribution_projection_query, check_contribution_record,
+    MAX_CONTRIBUTION_PROJECTION_PAGE_BYTES, MAX_EVIDENCE_LIFECYCLE_REVISION, MAX_JOURNAL_PAGE,
+    MAX_OPERATION_PURGE_PER_COMMIT, OperationKey, OperationRecord, SealedContinuityRoster,
+    SealedServiceSnapshot, SnapshotRevision, Store, StoreError, StoreEvent, StoredContinuityRoster,
+    StoredContributionRecord, StoredEvidenceRecord, StoredEvidenceTransition,
+    StoredServiceSnapshot, bytes_sha256, check_continuity_roster,
+    check_contribution_projection_query, check_contribution_record,
     check_contribution_record_chain, check_contribution_record_key, check_evidence_delivery_key,
     check_evidence_erasure_request, check_evidence_record_envelope,
     check_evidence_transition_envelope, check_operation, check_operation_key,
@@ -1920,8 +1921,15 @@ impl Store for PostgresStore {
         // MVCC snapshot. The exact cover costs <=466 indexed count lookups; each eligible
         // membership lookup stops at limit+1 before the bounded global merge. Sequence is
         // joined from current only for those merged keys, so cover width does not multiply
-        // metadata probes.
+        // metadata probes. Payload bytes are fetched only for the byte-bounded prefix that
+        // `contribution_projection_row_admitted` admits: sizes are summed from stored lengths
+        // first, so an over-budget tail is never transferred or decoded.
         let (levels, prefixes) = contribution_range_cover(query.period_start, query.period_end);
+        let page_bytes = i64::try_from(MAX_CONTRIBUTION_PROJECTION_PAGE_BYTES).map_err(|_| {
+            StoreError::Backend {
+                reason: "contribution projection page budget exceeds bigint".to_owned(),
+            }
+        })?;
         let rows = sqlx::query(
             r#"WITH partition AS MATERIALIZED (
                 SELECT partition_id, partition_no FROM contribution_projection_partitions
@@ -1960,6 +1968,24 @@ impl Store for PostgresStore {
                  AND current.scope_key = $2
                  AND current.record_key = keys.record_key
                 ORDER BY keys.record_key COLLATE "C"
+            ), sized AS MATERIALIZED (
+                -- octet_length reads the stored varlena length without detoasting the payload.
+                SELECT page.sequence, page.record_key,
+                    row_number() OVER bytes_order AS position,
+                    sum(size.record_length) OVER bytes_order - size.record_length AS bytes_before
+                FROM page CROSS JOIN LATERAL (
+                    SELECT octet_length(record_bytes)::bigint AS record_length
+                    FROM contribution_records
+                    WHERE operator_principal = $1 AND sequence = page.sequence
+                    LIMIT 1
+                ) AS size
+                WINDOW bytes_order AS (
+                    ORDER BY page.record_key COLLATE "C"
+                    ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                )
+            ), bounded AS MATERIALIZED (
+                SELECT sequence, record_key FROM sized
+                WHERE position <= 2 OR bytes_before <= $12
             ), result AS (
                 SELECT 0 AS row_kind, EXISTS (
                     SELECT 1 FROM partition CROSS JOIN LATERAL (
@@ -1993,9 +2019,9 @@ impl Store for PostgresStore {
                     record.projection_consent_start::text, record.projection_consent_end::text,
                     record.projection_activity_at::text, record.projection_confidential,
                     record.projection_signal_type, record.projection_state
-                FROM page CROSS JOIN LATERAL (
+                FROM bounded CROSS JOIN LATERAL (
                     SELECT * FROM contribution_records
-                    WHERE operator_principal = $1 AND sequence = page.sequence
+                    WHERE operator_principal = $1 AND sequence = bounded.sequence
                     LIMIT 1
                 ) AS record
             )
@@ -2014,11 +2040,15 @@ impl Store for PostgresStore {
         .bind(i64::from(query.limit) + 1)
         .bind(&levels)
         .bind(&prefixes)
+        .bind(page_bytes)
         .fetch_all(&self.pool)
         .await
         .map_err(read_failed)?;
         let mut page = ContributionProjectionPage::default();
-        for row in &rows {
+        // Consume rows so each wire row is released once converted, instead of holding the
+        // whole result set alongside its decoded copy.
+        for row in rows {
+            let row = &row;
             match row.try_get::<i32, _>("row_kind").map_err(read_failed)? {
                 0 => {
                     page.matched_grant = row.try_get("matched_grant").map_err(read_failed)?;

@@ -30,7 +30,9 @@ use serde_json::json;
 use tokio::sync::Semaphore;
 
 use crate::{
-    consumer::{ConsumerAppState, SERVICE_LOCK_WAIT, consumer_router},
+    consumer::{
+        ConsumerAppState, MAX_CONCURRENT_PASSPORT_READS, SERVICE_LOCK_WAIT, consumer_router,
+    },
     test_support::{
         PUBLIC_ISSUER, assertion, command_request, exchange_token,
         initialized_service_with_store_at, request, send,
@@ -450,6 +452,36 @@ async fn passport_http_reads_overlap_and_completed_writes_do_not_restart_them() 
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["signals"][0]["claim"]["claim_id"], "claim-concurrent");
         assert_eq!(body["counts_by_type"]["test:affirmation/v1"]["active"], 1);
+    }
+}
+
+#[tokio::test]
+async fn passport_http_reads_queue_for_a_bounded_number_of_page_slots() {
+    let fixture = fixture().await;
+    let held = (0..MAX_CONCURRENT_PASSPORT_READS)
+        .map(|_| spawn_read(&fixture))
+        .collect::<Vec<_>>();
+    fixture
+        .gate
+        .wait_for_reads(u32::try_from(MAX_CONCURRENT_PASSPORT_READS).unwrap())
+        .await;
+    let queued = spawn_read(&fixture);
+    // The queued read authorizes, but cannot reach the store while every page slot is held.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(fixture.gate.entered.available_permits(), 0);
+    assert!(!queued.is_finished());
+    fixture.gate.release.add_permits(1);
+    fixture.gate.wait_for_reads(1).await;
+    fixture
+        .gate
+        .release
+        .add_permits(MAX_CONCURRENT_PASSPORT_READS);
+    for read in held.into_iter().chain([queued]) {
+        let (status, _, body) = tokio::time::timeout(DEADLINE, read)
+            .await
+            .expect("a Passport read never received a page slot")
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
     }
 }
 

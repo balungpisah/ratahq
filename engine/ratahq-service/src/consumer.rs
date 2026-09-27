@@ -2164,7 +2164,7 @@ impl RataHqService {
         query: &ratahq_store::ContributionProjectionQuery,
         page: ratahq_store::ContributionProjectionPage,
     ) -> Result<PassportProjection, ServiceError> {
-        let limit = usize::from(request.limit.unwrap_or(DEFAULT_PASSPORT_LIMIT));
+        let request_limit = request.limit.unwrap_or(DEFAULT_PASSPORT_LIMIT);
         if !page.matched_grant {
             return consumer_refusal(
                 "owner-presentation-refused",
@@ -2174,9 +2174,16 @@ impl RataHqService {
         let invalid_page = || ServiceError::DurableStateUnreadable {
             detail: "stored contribution page violates its authorized selection".to_owned(),
         };
-        if page.records.len() > limit + 1 {
-            return Err(invalid_page());
-        }
+        // Pages are bounded by count and by stored bytes; either kind of truncation ends in
+        // one lookahead row that is validated but never decoded or emitted.
+        let record_lengths = page
+            .records
+            .iter()
+            .map(|row| row.record_bytes.len())
+            .collect::<Vec<_>>();
+        let (emitted, truncated) =
+            ratahq_store::split_contribution_projection_page(&record_lengths, request_limit)
+                .map_err(|_| invalid_page())?;
         let counts_by_type = page
             .counts_by_type
             .into_iter()
@@ -2190,9 +2197,10 @@ impl RataHqService {
                 ))
             })
             .collect::<Result<BTreeMap<_, _>, ServiceError>>()?;
-        let mut signals = Vec::with_capacity(page.records.len());
+        let mut signals = Vec::with_capacity(emitted);
+        let mut next_cursor = None;
         let mut previous_key = query.after_record_key.as_deref();
-        for row in &page.records {
+        for (position, row) in page.records.iter().enumerate() {
             let fields = row.projection.as_ref().ok_or_else(invalid_page)?;
             if row.scope_key != query.scope_key
                 || previous_key.is_some_and(|key| row.record_key.as_str() <= key)
@@ -2208,21 +2216,20 @@ impl RataHqService {
             {
                 return Err(invalid_page());
             }
+            previous_key = Some(&row.record_key);
+            if position >= emitted {
+                continue;
+            }
             let stored = decode_contribution_claim(row)?;
+            if truncated && position + 1 == emitted {
+                next_cursor = Some(stored.claim.claim_id.clone());
+            }
             signals.push(PassportSignal {
                 claim: stored.claim,
                 state: stored.state,
                 finalized: stored.finalized,
             });
-            previous_key = Some(&row.record_key);
         }
-        let next_cursor = if signals.len() > limit {
-            let cursor = signals[limit - 1].claim.claim_id.clone();
-            signals.truncate(limit);
-            Some(cursor)
-        } else {
-            None
-        };
         let coverage_states = if counts_by_type.is_empty() {
             vec![ContributionCoverageState::NotObserved]
         } else {

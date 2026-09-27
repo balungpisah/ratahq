@@ -138,11 +138,24 @@ pub const SERVICE_LOCK_WAIT: Duration = Duration::from_secs(30);
 /// Excess exchanges are refused immediately with the registered 429 issuance-capacity problem
 /// instead of queueing unbounded work ahead of authenticated requests.
 pub const MAX_CONCURRENT_TOKEN_EXCHANGES: usize = 16;
+/// Authorized Passport reads that may fetch, decode and serialize a page at once. The general
+/// read class admits 256 requests, and a Passport page is the one read whose size scales with
+/// tenant-written payloads, so it gets its own bound. Worst case per read, with
+/// `MAX_CONTRIBUTION_PROJECTION_PAGE_BYTES` (1 MiB) and `MAX_CONTRIBUTION_RECORD_BYTES` (1 MiB):
+/// the store fetches at most 1 MiB + one 1 MiB lookahead = 2 MiB of payload; the Postgres
+/// adapter releases each wire row as it converts it, so wire rows plus stored copies peak near
+/// 2 x 2 MiB = 4 MiB; decoding the at most 1 MiB emitted prefix adds about 1 MiB while the
+/// stored page is alive, and serializing it adds about 1 MiB more. Budgeting 8 MiB per read for
+/// allocator and wire overhead, 16 x 8 MiB = 128 MiB is the process worst case for Passport
+/// pages, against 256 x (2 MiB fetched x 4) = 2 GiB without this bound. Excess reads wait up to
+/// the service-lock wait for a slot, then fail as retryable 503 `dependency-unavailable`.
+pub const MAX_CONCURRENT_PASSPORT_READS: usize = 16;
 /// Upper bound on one consumer request, including reading its body. The slowest healthy
 /// write stacks all three constructed bounds: body arrival (`BODY_READ_TIMEOUT`, 15 s),
 /// one service-lock wait (`SERVICE_LOCK_WAIT`, 30 s), then an owned commit
 /// (`MUTATION_TIMEOUT`, 60 s) — 105 s before decode and telemetry overhead. The slowest
-/// healthy read waits twice (2 x `SERVICE_LOCK_WAIT`) around one bounded store fetch.
+/// healthy read waits twice (2 x `SERVICE_LOCK_WAIT`) around one bounded store fetch; a
+/// Passport read may also wait up to one `SERVICE_LOCK_WAIT` for a page slot (90 s total).
 /// This bound exceeds both with margin, so it can only fire on a genuinely stalled
 /// request, never on a healthy slow one. Caller cancellation only abandons the response:
 /// an already owned mutation settles under `MUTATION_TIMEOUT`. Actual mutation
@@ -240,6 +253,7 @@ pub struct ConsumerAppState<S: Store> {
     problem_base: security::ProblemTypeBase,
     lock_wait: Duration,
     token_exchanges: Arc<Semaphore>,
+    passport_reads: Arc<Semaphore>,
     in_flight: Arc<Semaphore>,
     request_timeout: Duration,
     body_read_timeout: Duration,
@@ -258,6 +272,7 @@ impl<S: Store> ConsumerAppState<S> {
             problem_base: security::ProblemTypeBase::from_public_issuer(public_issuer)?,
             lock_wait: SERVICE_LOCK_WAIT,
             token_exchanges: Arc::new(Semaphore::new(MAX_CONCURRENT_TOKEN_EXCHANGES)),
+            passport_reads: Arc::new(Semaphore::new(MAX_CONCURRENT_PASSPORT_READS)),
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
             request_timeout: REQUEST_TIMEOUT,
             body_read_timeout: BODY_READ_TIMEOUT,
@@ -281,6 +296,7 @@ impl<S: Store> ConsumerAppState<S> {
             problem_base: security::ProblemTypeBase::from_public_issuer(public_issuer)?,
             lock_wait: SERVICE_LOCK_WAIT,
             token_exchanges: Arc::new(Semaphore::new(MAX_CONCURRENT_TOKEN_EXCHANGES)),
+            passport_reads: Arc::new(Semaphore::new(MAX_CONCURRENT_PASSPORT_READS)),
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
             request_timeout: REQUEST_TIMEOUT,
             body_read_timeout: BODY_READ_TIMEOUT,
@@ -309,6 +325,7 @@ impl<S: Store> ConsumerAppState<S> {
             problem_base: security::ProblemTypeBase::from_public_issuer(public_issuer)?,
             lock_wait,
             token_exchanges: Arc::new(Semaphore::new(MAX_CONCURRENT_TOKEN_EXCHANGES)),
+            passport_reads: Arc::new(Semaphore::new(MAX_CONCURRENT_PASSPORT_READS)),
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
             request_timeout: REQUEST_TIMEOUT,
             body_read_timeout: BODY_READ_TIMEOUT,
@@ -516,6 +533,7 @@ impl<S: Store> Clone for ConsumerAppState<S> {
             problem_base: self.problem_base.clone(),
             lock_wait: self.lock_wait,
             token_exchanges: Arc::clone(&self.token_exchanges),
+            passport_reads: Arc::clone(&self.passport_reads),
             in_flight: Arc::clone(&self.in_flight),
             request_timeout: self.request_timeout,
             body_read_timeout: self.body_read_timeout,
@@ -888,19 +906,30 @@ async fn get_passport_projection<S: Store>(
     token: BearerToken,
     ApiPath(subject): ApiPath<String>,
     ApiQuery(query): ApiQuery<PassportProjectionQuery>,
-) -> Result<Json<ratahq_service::PassportProjection>, ApiError> {
+) -> Result<Response, ApiError> {
     let prepared = {
         let (service, now) = state.lock_for_authorized_now().await?;
         service
             .prepare_passport_read(token.expose_to_service(), query.into_request(subject), now)
             .map_err(map_protected_error)?
     };
+    // Only authorized reads take a page slot, and they hold it through serialization so the
+    // `MAX_CONCURRENT_PASSPORT_READS` arithmetic covers every in-process copy of the page.
+    let _page_slot = tokio::time::timeout(
+        state.lock_wait,
+        Arc::clone(&state.passport_reads).acquire_owned(),
+    )
+    .await
+    .map_err(|_| ApiError::DependencyUnavailable)?
+    .map_err(|_| ApiError::DependencyUnavailable)?;
     let fetched = prepared.fetch().await;
-    let (service, now) = state.lock_for_authorized_now().await?;
-    service
-        .finalize_passport_read(fetched, now)
-        .map(Json)
-        .map_err(map_protected_error)
+    let projection = {
+        let (service, now) = state.lock_for_authorized_now().await?;
+        service
+            .finalize_passport_read(fetched, now)
+            .map_err(map_protected_error)?
+    };
+    Ok(Json(projection).into_response())
 }
 
 async fn get_dispute_state<S: Store>(

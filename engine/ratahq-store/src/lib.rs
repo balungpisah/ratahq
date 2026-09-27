@@ -192,7 +192,8 @@ pub struct ContributionProjectionCounts {
 }
 
 /// One coherent selection: grant existence includes ineligible claims; counts cover all
-/// eligible matches irrespective of cursor; rows contain at most limit + 1 payloads.
+/// eligible matches irrespective of cursor; rows contain at most limit + 1 payloads and stop
+/// early at the [`MAX_CONTRIBUTION_PROJECTION_PAGE_BYTES`] budget.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ContributionProjectionPage {
     /// Operator publication revision observed in the same snapshot as counts and payloads.
@@ -205,6 +206,57 @@ pub struct ContributionProjectionPage {
 pub const MAX_CONTRIBUTION_RECORD_KEY_BYTES: usize = 1024;
 pub const MAX_CONTRIBUTION_RECORD_BYTES: usize = 1024 * 1024;
 pub const CONTRIBUTION_CHAIN_DOMAIN: &str = "ratahq-contribution-chain/1";
+
+/// Stored-payload budget for one contribution projection page. `limit` alone does not bound
+/// memory: one stored claim may be up to [`MAX_CONTRIBUTION_RECORD_BYTES`], so a 200-row page
+/// could be 200 MiB before decoding. Adapters therefore stop fetching once the rows already
+/// selected reach this many `record_bytes`:
+///
+/// - the first two rows are always returned, so a page emits at least one item and, when
+///   there is a successor, carries it as the lookahead that proves the page was truncated;
+/// - each later row is returned only while the rows before it total at most this budget.
+///
+/// Fetched payload per page is therefore at most `max(budget, record) + record` = 2 MiB, and
+/// the emitted prefix at most `max(budget, record)` = 1 MiB. The serving layer applies the
+/// same rule through [`split_contribution_projection_page`], so a byte-truncated page ends
+/// with a lookahead row and a cursor exactly like a count-truncated one.
+pub const MAX_CONTRIBUTION_PROJECTION_PAGE_BYTES: usize = 1024 * 1024;
+
+/// Whether an adapter may append the zero-based `position`th selected row to a projection
+/// page whose earlier rows total `bytes_before` payload bytes (see
+/// [`MAX_CONTRIBUTION_PROJECTION_PAGE_BYTES`]). The count bound (`limit + 1`) applies too.
+/// Once this refuses a row it refuses every later one, so adapters stop there.
+pub fn contribution_projection_row_admitted(position: usize, bytes_before: usize) -> bool {
+    position < 2 || bytes_before <= MAX_CONTRIBUTION_PROJECTION_PAGE_BYTES
+}
+
+/// Split a fetched projection page into its emitted prefix and whether a lookahead row proves
+/// a successor exists. Returns `(emitted, truncated)`; when truncated, the last fetched row is
+/// the lookahead and the cursor is the last emitted row. Refuses a page that holds more rows
+/// than `limit + 1` or than the byte budget admits, since an adapter never returns one.
+pub fn split_contribution_projection_page(
+    record_lengths: &[usize],
+    limit: u16,
+) -> Result<(usize, bool), StoreError> {
+    let rows = record_lengths.len();
+    let mut bytes_before = 0_usize;
+    for (position, length) in record_lengths.iter().enumerate() {
+        if !contribution_projection_row_admitted(position, bytes_before) {
+            return refused("contribution projection page exceeds its byte budget");
+        }
+        bytes_before = bytes_before.saturating_add(*length);
+    }
+    if rows > usize::from(limit) + 1 {
+        return refused("contribution projection page exceeds limit plus lookahead");
+    }
+    let truncated = rows > usize::from(limit)
+        || (rows >= 2 && bytes_before > MAX_CONTRIBUTION_PROJECTION_PAGE_BYTES);
+    Ok(if truncated {
+        (rows - 1, true)
+    } else {
+        (rows, false)
+    })
+}
 
 pub fn check_contribution_record(record: &ContributionRecordWrite) -> Result<(), StoreError> {
     check_contribution_record_key(&record.record_key)?;
@@ -850,7 +902,9 @@ pub trait Store: Send + Sync {
     /// recipient and overlapping consent period before checking eligibility. Confidential
     /// claims are eligible only for safety; activity must lie within the requested period.
     /// Counts ignore the cursor; rows are ordered by record key using Rust byte ordering
-    /// and bounded to limit + 1. Verify every returned payload's digest. Return the operator
+    /// and bounded to limit + 1 and by [`contribution_projection_row_admitted`], so the page
+    /// is a prefix of the selection whose payload bytes stay bounded. Rows past that bound
+    /// must not be fetched or decoded. Verify every returned payload's digest. Return the operator
     /// snapshot revision from that same snapshot, including when the selection is empty.
     fn contribution_projection(
         &self,
@@ -1979,6 +2033,198 @@ pub async fn check_contribution_projection_store_conformance<S: Store>(
         &expected,
     )
     .await?;
+    Ok(())
+}
+
+/// Drive the projection byte budget through any [`Store`]: a page of large claims is split by
+/// stored payload bytes, not only by `limit`, always emits at least one item, and pages with the
+/// same exclusive cursor rule until every eligible claim is emitted exactly once.
+#[doc(hidden)]
+pub async fn check_contribution_projection_byte_budget_conformance<S: Store>(
+    store: &S,
+) -> Result<(), String> {
+    const SCOPE: &str = "budget-tenant\u{1f}application\u{1f}subject";
+    const PREFIX: &str = "budget-tenant\u{1f}application\u{1f}";
+    const KIB: usize = 1024;
+    // Sizes chosen so the three pages exercise: one maximum record emitted alone ahead of its
+    // lookahead; a budget-truncated multi-row page; and a final page under budget.
+    let sizes = [
+        MAX_CONTRIBUTION_RECORD_BYTES,
+        300 * KIB,
+        300 * KIB,
+        300 * KIB,
+        300 * KIB,
+        600 * KIB,
+        10,
+    ];
+    let keys = (0..sizes.len())
+        .map(|index| format!("{PREFIX}large-{index}"))
+        .collect::<Vec<_>>();
+    let payload = |index: usize| {
+        let mut bytes = format!("large-{index}:").into_bytes();
+        bytes.resize(sizes[index], b'x');
+        bytes
+    };
+    let records = (0..sizes.len())
+        .map(|index| ContributionRecordWrite {
+            kind: ContributionRecordKind::Claim,
+            record_key: keys[index].clone(),
+            scope_key: SCOPE.to_owned(),
+            record_bytes: payload(index),
+            projection: Some(ContributionProjectionFields {
+                grant_id: "grant".to_owned(),
+                purpose: "living_record".to_owned(),
+                recipient: "recipient".to_owned(),
+                consent_start: 0,
+                consent_end: 40,
+                activity_at: 20,
+                confidential: false,
+                signal_type: "work:review".to_owned(),
+                state: ContributionProjectionState::Active,
+            }),
+        })
+        .collect::<Vec<_>>();
+
+    let operator =
+        OperatorPrincipal::new("projection-budget").map_err(|error| error.to_string())?;
+    let snapshot = SealedServiceSnapshot {
+        snapshot_bytes: b"projection-budget".to_vec(),
+    };
+    let revision = store
+        .put_service_snapshot(&operator, &snapshot, None)
+        .await
+        .map_err(|error| error.to_string())?;
+    let operation = OperationRecord {
+        key: OperationKey {
+            client_id: "budget-client".to_owned(),
+            application_id: "application".to_owned(),
+            tenant_id: "budget-tenant".to_owned(),
+            api_major: "v1".to_owned(),
+            operation_kind: "projection-budget".to_owned(),
+            idempotency_key: "projection-budget-1".to_owned(),
+        },
+        operation_id: "projection-budget-1".to_owned(),
+        semantic_fingerprint_sha256: bytes_sha256(b"projection-budget"),
+        created_at_unix_seconds: 100,
+        result_bytes: b"projection-result".to_vec(),
+    };
+    match store
+        .put_service_snapshot_and_operation(
+            &operator, &snapshot, revision, &operation, 0, &records, 0,
+        )
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        AtomicServiceOperationOutcome::Committed { .. } => {}
+        other => return Err(format!("budget append was not committed: {other:?}")),
+    }
+
+    let mut query = ContributionProjectionQuery {
+        scope_key: SCOPE.to_owned(),
+        grant_id: "grant".to_owned(),
+        purpose: "living_record".to_owned(),
+        recipient: "recipient".to_owned(),
+        period_start: 10,
+        period_end: 30,
+        after_record_key: None,
+        limit: 200,
+    };
+    // (fetched rows, emitted rows, truncated) per page, by index into `keys`.
+    let expected_pages: [(&[usize], usize, bool); 3] = [
+        (&[0, 1], 1, true),
+        (&[1, 2, 3, 4], 3, true),
+        (&[4, 5, 6], 3, false),
+    ];
+    let mut emitted_keys = Vec::new();
+    for (fetched, emitted, truncated) in expected_pages {
+        let page = store
+            .contribution_projection(&operator, &query)
+            .await
+            .map_err(|error| error.to_string())?;
+        let counts = page.counts_by_type.get("work:review");
+        if !page.matched_grant
+            || counts
+                != Some(&ContributionProjectionCounts {
+                    active: 7,
+                    disputed: 0,
+                })
+        {
+            return Err(format!(
+                "budget page lost its full-selection counts for {query:?}: {:?}",
+                page.counts_by_type
+            ));
+        }
+        let actual = page
+            .records
+            .iter()
+            .map(|row| row.record_key.as_str())
+            .collect::<Vec<_>>();
+        let wanted = fetched
+            .iter()
+            .map(|index| keys[*index].as_str())
+            .collect::<Vec<_>>();
+        if actual != wanted {
+            return Err(format!(
+                "budget page mismatch after {:?}: {actual:?} != {wanted:?}",
+                query.after_record_key
+            ));
+        }
+        for (row, index) in page.records.iter().zip(fetched) {
+            if row.record_bytes != payload(*index) {
+                return Err(format!(
+                    "budget page payload mismatch for {}",
+                    row.record_key
+                ));
+            }
+        }
+        let fetched_bytes = page
+            .records
+            .iter()
+            .map(|row| row.record_bytes.len())
+            .sum::<usize>();
+        if fetched_bytes > MAX_CONTRIBUTION_PROJECTION_PAGE_BYTES + MAX_CONTRIBUTION_RECORD_BYTES {
+            return Err(format!("budget page fetched {fetched_bytes} payload bytes"));
+        }
+        let lengths = page
+            .records
+            .iter()
+            .map(|row| row.record_bytes.len())
+            .collect::<Vec<_>>();
+        let split = split_contribution_projection_page(&lengths, query.limit)
+            .map_err(|error| error.to_string())?;
+        if split != (emitted, truncated) {
+            return Err(format!(
+                "budget page split {split:?} != {:?}",
+                (emitted, truncated)
+            ));
+        }
+        emitted_keys.extend(
+            page.records[..emitted]
+                .iter()
+                .map(|row| row.record_key.clone()),
+        );
+        query.after_record_key = truncated.then(|| page.records[emitted - 1].record_key.clone());
+    }
+    if query.after_record_key.is_some() || emitted_keys != keys {
+        return Err(format!(
+            "budget paging lost or duplicated claims: {emitted_keys:?} != {keys:?}"
+        ));
+    }
+    // The count bound still applies inside the byte bound.
+    query.limit = 1;
+    query.after_record_key = Some(keys[0].clone());
+    let page = store
+        .contribution_projection(&operator, &query)
+        .await
+        .map_err(|error| error.to_string())?;
+    let actual = page
+        .records
+        .iter()
+        .map(|row| row.record_key.clone())
+        .collect::<Vec<_>>();
+    if actual != keys[1..3] {
+        return Err(format!("limited budget page mismatch: {actual:?}"));
+    }
     Ok(())
 }
 
