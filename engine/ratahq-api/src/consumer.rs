@@ -145,7 +145,8 @@ pub const MAX_CONCURRENT_TOKEN_EXCHANGES: usize = 16;
 /// the store fetches at most 1 MiB + one 1 MiB lookahead = 2 MiB of payload; the Postgres
 /// adapter releases each wire row as it converts it, so wire rows plus stored copies peak near
 /// 2 x 2 MiB = 4 MiB; decoding the at most 1 MiB emitted prefix adds about 1 MiB while the
-/// stored page is alive, and serializing it adds about 1 MiB more. Budgeting 8 MiB per read for
+/// stored page is alive, the decoded lookahead (at most 1 MiB) is validated and dropped, and
+/// serializing the page adds about 1 MiB more. Budgeting 8 MiB per read for
 /// allocator and wire overhead, 16 x 8 MiB = 128 MiB is the process worst case for Passport
 /// pages, against 256 x (2 MiB fetched x 4) = 2 GiB without this bound. Excess reads wait up to
 /// the service-lock wait for a slot, then fail as retryable 503 `dependency-unavailable`.
