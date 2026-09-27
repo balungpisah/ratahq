@@ -56,6 +56,10 @@ struct ReadGate {
     /// Injected latency (milliseconds) on the two claim-submission lookups, proving
     /// they overlap instead of running sequentially. Zero disables.
     submit_read_delay_ms: AtomicU64,
+    /// Delayed claim-submission lookups in flight now, and the peak observed. Overlapping
+    /// lookups reach a peak of two; sequential lookups never exceed one.
+    submit_reads_in_flight: AtomicU64,
+    submit_reads_peak: AtomicU64,
     /// Fail both claim-submission lookups with distinct reasons, proving error
     /// precedence and fail-closed retry.
     fail_submit_reads: AtomicBool,
@@ -72,6 +76,8 @@ impl ReadGate {
             gate_writes: AtomicBool::new(false),
             writes: AtomicU64::new(0),
             submit_read_delay_ms: AtomicU64::new(0),
+            submit_reads_in_flight: AtomicU64::new(0),
+            submit_reads_peak: AtomicU64::new(0),
             fail_submit_reads: AtomicBool::new(false),
         }
     }
@@ -102,7 +108,11 @@ impl ReadGate {
     async fn submit_read_delay(&self) {
         let millis = self.submit_read_delay_ms.load(Ordering::SeqCst);
         if millis > 0 {
+            let in_flight = self.submit_reads_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.submit_reads_peak
+                .fetch_max(in_flight, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(millis)).await;
+            self.submit_reads_in_flight.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
@@ -534,8 +544,9 @@ async fn operation_http_read_releases_the_service_lock_during_fetch() {
     .await;
 }
 
-/// Each claim-submission lookup sleeps 250 ms. Sequential reads would take at
-/// least 500 ms; overlapping reads take ~250 ms plus staging overhead.
+/// Each claim-submission lookup sleeps 250 ms. Overlap is proven by the peak
+/// number of lookups in flight at once, not by wall time, so a slow or
+/// instrumented runner cannot turn it into a false failure.
 #[tokio::test]
 async fn claim_submission_overlaps_its_two_store_reads() {
     let fixture = fixture().await;
@@ -562,9 +573,10 @@ async fn claim_submission_overlaps_its_two_store_reads() {
         .await
         .unwrap();
     let elapsed = started.elapsed();
-    assert!(
-        elapsed < Duration::from_millis(450),
-        "claim-submission reads ran sequentially: {elapsed:?}"
+    assert_eq!(
+        fixture.gate.submit_reads_peak.load(Ordering::SeqCst),
+        2,
+        "claim-submission reads ran sequentially"
     );
     assert!(
         elapsed >= Duration::from_millis(250),

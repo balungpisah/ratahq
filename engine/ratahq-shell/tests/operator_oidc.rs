@@ -164,11 +164,14 @@ impl MockOp {
                 mac.finalize().into_bytes().to_vec()
             }
         };
-        let mut encoded = URL_SAFE_NO_PAD.encode(signature);
+        let mut signature = signature;
         if self.knobs.corrupt_signature {
-            let last = encoded.pop().unwrap();
-            encoded.push(if last == 'A' { 'B' } else { 'A' });
+            // Flip a bit of the signature bytes, not a base64 character: the last character of
+            // an unpadded 256-byte signature carries padding bits, so editing it could leave
+            // the decoded signature valid (seen as a 1-in-4 pass of a corrupt token).
+            signature[0] ^= 0x01;
         }
+        let encoded = URL_SAFE_NO_PAD.encode(signature);
         format!("{signing_input}.{encoded}")
     }
 }
