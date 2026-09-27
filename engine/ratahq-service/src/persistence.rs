@@ -546,8 +546,8 @@ impl<S: Store> PersistedService<S> {
         error
     }
 
-    /// Test-only: force every command through the original checkpoint staging path.
-    #[cfg(test)]
+    /// Profile-only: force every command through the original checkpoint staging path.
+    #[cfg(all(test, ratahq_write_path_profile))]
     pub(crate) fn set_reference_staging(&mut self, reference: bool) {
         self.reference_staging = reference;
     }
