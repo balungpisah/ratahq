@@ -445,6 +445,8 @@ docker buildx build --platform linux/amd64 --target oidc-egress -t ratahq-oidc-e
 docker save ratahq:development ratahq-shell:development ratahq-oidc-egress:development | gzip -1 | ssh -i <key> sabrang@<host> 'gunzip | docker load'
 rsync -a --exclude=runtime/ --exclude=.env --exclude='*.example' \
   deploy/development deploy/observability deploy/sql sabrang@<host>:/opt/sabrang/ratahq/deploy/
+# The deployment record hashes this one .example; the exclusion above would leave it stale.
+rsync -a deploy/sql/least-privilege.sql.example sabrang@<host>:/opt/sabrang/ratahq/deploy/sql/
 rsync -a scripts/development/ sabrang@<host>:/opt/sabrang/ratahq/scripts/development/
 ssh sabrang@<host> 'cd /opt/sabrang/ratahq/deploy/development && docker compose up -d --remove-orphans --no-build'
 ```
