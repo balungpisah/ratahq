@@ -1275,21 +1275,19 @@ mod tests {
             .unwrap();
         assert_ne!(second.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
         // A client-supplied left entry cannot borrow another bucket: the rightmost entry decides.
-        // The exhausted bucket refills at DEMO_RATE_PER_SECOND, so on a slow (instrumented) run a
-        // token or two may come back before these requests; a spoofed key would instead get a
-        // fresh bucket of DEMO_RATE_BURST and never be limited within three requests.
-        let mut limited = false;
-        for _ in 0..3 {
-            let spoofed = client
+        // Fire BURST - 1 spoofed requests at once. A spoofed key would get a fresh bucket of
+        // DEMO_RATE_BURST and pass them all; the exhausted bucket refills only
+        // DEMO_RATE_PER_SECOND, so it must refuse some unless the burst took about two
+        // seconds. Sequential probes let a slow (instrumented) run refill between requests.
+        let spoofed = (1..DEMO_RATE_BURST).map(|_| {
+            let request = client
                 .get(format!("{base}/demo/contribution/claims/c1/dispute-state"))
-                .header("x-forwarded-for", "198.51.100.99, 198.51.100.7")
-                .send()
-                .await
-                .unwrap();
-            if spoofed.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                limited = true;
-                break;
-            }
+                .header("x-forwarded-for", "198.51.100.99, 198.51.100.7");
+            tokio::spawn(async move { request.send().await.unwrap().status() })
+        });
+        let mut limited = false;
+        for handle in spoofed.collect::<Vec<_>>() {
+            limited |= handle.await.unwrap() == reqwest::StatusCode::TOO_MANY_REQUESTS;
         }
         assert!(
             limited,
