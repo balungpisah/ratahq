@@ -49,8 +49,11 @@
 //! except an operation-id collision, which refuses the insert. The *complete* attempt is
 //! re-run, up to [`MAX_TRANSACTION_ATTEMPTS`] attempts, with a
 //! small bounded backoff. A retry re-reads current state, so a genuine immutable conflict
-//! still resolves to a conflict rather than being retried away. Every other database error
-//! maps to [`StoreError::Backend`] carrying the driver's reason.
+//! still resolves to a conflict rather than being retried away. A database error raised before
+//! `COMMIT` was sent — pool acquisition, `BEGIN`, any statement in the attempt, or retries
+//! exhausted — maps to [`StoreError::NotCommitted`] carrying the driver's reason: the
+//! transaction provably did not commit. Only a failure while awaiting `COMMIT` (other than a
+//! definitive `40001`/`40P01` abort) maps to the ambiguous [`StoreError::Backend`].
 //!
 //! A [`StoreError::RevisionConflict`] is **not** in that classification and can never enter
 //! the retry path: it is a decided outcome of the domain contract, raised by the attempt body
@@ -88,6 +91,8 @@
 //!
 //! If the connection is lost, cancelled, or errors **while awaiting `COMMIT`**, this
 //! adapter surfaces [`StoreError::Backend`] and **the operation may or may not have applied**.
+//! Failures before `COMMIT` is sent are not ambiguous and surface as
+//! [`StoreError::NotCommitted`].
 //! SQLx rollback-on-drop is not proof that a sent `COMMIT` did not land. The owning service
 //! therefore performs exact snapshot and immutable-operation readback; a matching pair settles
 //! success, a divergent pair conflicts, and unavailable observation poisons the process until
@@ -100,9 +105,14 @@
 //! [`PostgresStore::check_runtime_readiness`] additionally proves a writable primary and the
 //! minimal current-schema runtime DML grants while requiring the migration ledger to be
 //! SELECT-only. No default or fallback database is embedded. Every pool bounds connection
-//! acquisition. Serving pools also bound every session (`statement_timeout`, `lock_timeout`,
-//! `idle_in_transaction_session_timeout`); migration pools do not. A session timeout (SQLSTATE
-//! 57014, 55P03 or 25P03) is a non-retryable [`StoreError::Backend`].
+//! acquisition. Serving and writer pools also bound every session (`statement_timeout`,
+//! `lock_timeout`, `idle_in_transaction_session_timeout`); migration pools do not. A session
+//! timeout (SQLSTATE 57014, 55P03 or 25P03) is not retried by the adapter; inside a write
+//! transaction it is raised before `COMMIT` and so is [`StoreError::NotCommitted`].
+//!
+//! A runtime store holds two pools built from the same options: a serving pool for concurrent
+//! reads and a small writer pool reserved for mutating transactions and the single writer's
+//! snapshot/receipt reads, so read saturation cannot starve a write or its readback.
 
 use std::{
     future::Future,
@@ -198,9 +208,17 @@ const REQUIRED_TABLE_PRIVILEGES: &[(&str, &[&str])] = &[
 ];
 
 /// PostgreSQL-backed implementation of [`Store`].
+///
+/// Two pools share one set of connect options (same server, role, TLS and session bounds):
+/// `pool` serves concurrent lock-free reads, and `writer` is reserved for mutating
+/// transactions and the reads a single writer needs to reconcile them (service snapshot and
+/// operation-receipt readback). Up to 256 concurrent Passport reads can hold every serving
+/// connection; without a reserved writer pool a write's `BEGIN` or its exact readback could
+/// wait out the acquire bound behind them.
 #[derive(Clone, Debug)]
 pub struct PostgresStore {
     pool: PgPool,
+    writer: PgPool,
 }
 
 impl PostgresStore {
@@ -245,12 +263,12 @@ impl PostgresStore {
     pub async fn connect_runtime_with_options(
         options: PgConnectOptions,
     ) -> Result<Self, StoreError> {
-        let pool = connect_pool(options, PoolPurpose::Serving).await?;
-        if let Err(error) = verify_runtime_migrations(&pool).await {
-            pool.close().await;
+        let store = Self::connect_serving_pools(options).await?;
+        if let Err(error) = verify_runtime_migrations(&store.pool).await {
+            store.close().await;
             return Err(error);
         }
-        Ok(Self { pool })
+        Ok(store)
     }
 
     /// Connect using explicit SQLx connect options, then run the embedded migrations.
@@ -260,271 +278,57 @@ impl PostgresStore {
     /// SQLx type deliberately rather than reimplementing a URL parser.
     pub async fn connect_with_options(options: PgConnectOptions) -> Result<Self, StoreError> {
         Self::migrate_with_options(options.clone()).await?;
-        let pool = connect_pool(options, PoolPurpose::Serving).await?;
-        Ok(Self { pool })
+        Self::connect_serving_pools(options).await
     }
 
-    /// Close the pool, waiting for checked-out connections to be returned.
+    /// Build the serving read pool and the dedicated writer pool from identical options.
+    async fn connect_serving_pools(options: PgConnectOptions) -> Result<Self, StoreError> {
+        let pool = connect_pool(options.clone(), PoolPurpose::Serving).await?;
+        match connect_pool(options, PoolPurpose::Writer).await {
+            Ok(writer) => Ok(Self { pool, writer }),
+            Err(error) => {
+                pool.close().await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Close both pools, waiting for checked-out connections to be returned. This waits on the
+    /// server; callers that must exit on a deadline bound it themselves.
     pub async fn close(&self) {
         self.pool.close().await;
+        self.writer.close().await;
     }
 
     /// Verify that this already-migrated runtime connection is attached to a writable primary
     /// with exactly the table privileges used by the supported Store path. The probe performs
     /// no domain writes and explicitly rolls its read-only metadata transaction back.
+    ///
+    /// The full audit runs over both the serving (read) pool and the dedicated writer pool, so
+    /// neither pool can reach a session whose posture differs from the one verified. It costs
+    /// hundreds of catalog round trips: run it at startup, and use
+    /// [`Self::check_runtime_liveness`] for periodic probes.
     pub async fn check_runtime_readiness(&self) -> Result<(), StoreError> {
-        verify_runtime_migrations(&self.pool).await?;
-        let mut transaction = self.pool.begin().await.map_err(readiness_error)?;
-        let primary: bool = sqlx::query_scalar("SELECT NOT pg_is_in_recovery()")
-            .fetch_one(&mut *transaction)
-            .await
-            .map_err(readiness_error)?;
-        let writable: bool =
-            sqlx::query_scalar("SELECT current_setting('transaction_read_only') = 'off'")
-                .fetch_one(&mut *transaction)
-                .await
-                .map_err(readiness_error)?;
-        if !primary || !writable {
-            return Err(StoreError::Backend {
-                reason: "runtime readiness refused: PostgreSQL endpoint is not a writable primary"
-                    .to_owned(),
-            });
-        }
+        audit_runtime_pool(&self.pool).await?;
+        audit_runtime_pool(&self.writer).await
+    }
 
-        let forbidden_role_attributes: (bool, bool, bool, bool, bool) = sqlx::query_as(
-            "SELECT rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls \
-             FROM pg_roles WHERE rolname = current_user",
-        )
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(readiness_error)?;
-        if forbidden_role_attributes.0
-            || forbidden_role_attributes.1
-            || forbidden_role_attributes.2
-            || forbidden_role_attributes.3
-            || forbidden_role_attributes.4
-        {
-            return Err(StoreError::Backend {
-                reason:
-                    "runtime readiness refused: role has a forbidden PostgreSQL authority attribute"
-                        .to_owned(),
-            });
-        }
-        // Privilege functions only see what the login itself holds (or inherits). A NOINHERIT
-        // member can still `SET ROLE` and act with another role's privileges, so any membership
-        // refuses.
-        let member_of_role: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_auth_members AS membership \
-             JOIN pg_roles AS login ON login.oid = membership.member \
-             WHERE login.rolname = current_user)",
-        )
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(readiness_error)?;
-        if member_of_role {
-            return Err(StoreError::Backend {
-                reason: "runtime readiness refused: role is a member of another role".to_owned(),
-            });
-        }
-        // TEMPORARY is revoked by the deployment grants (least-privilege.sql.example) but not
-        // refused here: it grants no write over RataHQ data, and every fresh database (a restore
-        // target included) grants it to PUBLIC by default.
-        for privilege in ["CREATE"] {
-            let granted: bool = sqlx::query_scalar(
-                "SELECT has_database_privilege(current_user, current_database(), $1)",
-            )
-            .bind(privilege)
-            .fetch_one(&mut *transaction)
-            .await
-            .map_err(readiness_error)?;
-            if granted {
-                return Err(StoreError::Backend {
-                    reason: format!(
-                        "runtime readiness refused: database must not grant {privilege}"
-                    ),
-                });
-            }
-        }
-        // An owner holds every privilege on what it owns regardless of grants. The owner
-        // dependency catalog covers schemas, tables, functions and every other object in this
-        // database, plus shared objects such as databases.
-        let owns_objects: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_shdepend AS dependency \
-             WHERE dependency.deptype = 'o' \
-               AND dependency.refclassid = 'pg_authid'::regclass \
-               AND dependency.refobjid = (SELECT oid FROM pg_roles WHERE rolname = current_user) \
-               AND dependency.dbid IN (0, (SELECT oid FROM pg_database \
-                                           WHERE datname = current_database())))",
-        )
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(readiness_error)?;
-        if owns_objects {
-            return Err(StoreError::Backend {
-                reason: "runtime readiness refused: role owns database objects".to_owned(),
-            });
-        }
-        // A SECURITY DEFINER function runs with its owner's privileges, so a PUBLIC-executable
-        // one can rewrite the ledger although the runtime's own grants cannot. The migration's
-        // functions are SECURITY INVOKER with PUBLIC execution revoked; the runtime may execute
-        // exactly those two in its schema and no definer function anywhere outside the catalog.
-        let unexpected_function: Option<String> = sqlx::query_scalar(
-            "SELECT procedure.oid::regprocedure::text FROM pg_proc AS procedure \
-             JOIN pg_namespace AS namespace ON namespace.oid = procedure.pronamespace \
-             WHERE has_function_privilege(current_user, procedure.oid, 'EXECUTE') \
-               AND ((procedure.prosecdef \
-                     AND namespace.nspname NOT IN ('pg_catalog', 'information_schema')) \
-                    OR (namespace.nspname = current_schema() \
-                        AND procedure.oid NOT IN ( \
-                            'contribution_partition_id(text,text,text,text,text)'::regprocedure, \
-                            'contribution_projection_apply(text,bigint,bigint)'::regprocedure))) \
-             ORDER BY 1 LIMIT 1",
-        )
-        .fetch_optional(&mut *transaction)
-        .await
-        .map_err(readiness_error)?;
-        if let Some(function) = unexpected_function {
-            return Err(StoreError::Backend {
-                reason: format!(
-                    "runtime readiness refused: role may execute unexpected function {function}"
-                ),
-            });
-        }
-
-        // PostgreSQL 17 added MAINTAIN (VACUUM, ANALYZE, REINDEX, REFRESH, CLUSTER, LOCK TABLE).
-        let server_version: i32 =
-            sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
-                .fetch_one(&mut *transaction)
-                .await
-                .map_err(readiness_error)?;
-        let mut table_privileges = vec![
-            "SELECT",
-            "INSERT",
-            "UPDATE",
-            "DELETE",
-            "TRUNCATE",
-            "REFERENCES",
-            "TRIGGER",
-        ];
-        if server_version >= 170_000 {
-            table_privileges.push("MAINTAIN");
-        }
-        // Privileges PostgreSQL can also grant per column. `has_table_privilege` ignores column
-        // grants, so `UPDATE (record_bytes)` on the ledger would otherwise pass the table check.
-        const COLUMN_PRIVILEGES: &[&str] = &["SELECT", "INSERT", "UPDATE", "REFERENCES"];
-        let schema_usage: bool = sqlx::query_scalar(
-            "SELECT has_schema_privilege(current_user, current_schema(), 'USAGE')",
-        )
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(readiness_error)?;
-        let schema_create: bool = sqlx::query_scalar(
-            "SELECT has_schema_privilege(current_user, current_schema(), 'CREATE')",
-        )
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(readiness_error)?;
-        if !schema_usage || schema_create {
-            return Err(StoreError::Backend {
-                reason: "runtime readiness refused: schema must grant USAGE without CREATE"
-                    .to_owned(),
-            });
-        }
-        for (table, privileges) in REQUIRED_TABLE_PRIVILEGES {
-            let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
-                .bind(*table)
-                .fetch_one(&mut *transaction)
-                .await
-                .map_err(readiness_error)?;
-            if !exists {
-                return Err(StoreError::Backend {
-                    reason: format!("runtime readiness refused: required table {table} is absent"),
-                });
-            }
-            for privilege in &table_privileges {
-                let granted: bool =
-                    sqlx::query_scalar("SELECT has_table_privilege(current_user, $1, $2)")
-                        .bind(*table)
-                        .bind(*privilege)
-                        .fetch_one(&mut *transaction)
-                        .await
-                        .map_err(readiness_error)?;
-                let required = privileges.contains(privilege);
-                if granted != required {
-                    return Err(StoreError::Backend {
-                        reason: if required {
-                            format!("runtime readiness refused: missing {privilege} on {table}")
-                        } else {
-                            format!("runtime readiness refused: forbidden {privilege} on {table}")
-                        },
-                    });
-                }
-                if !required
-                    && COLUMN_PRIVILEGES.contains(privilege)
-                    && has_any_column_privilege(&mut transaction, table, privilege).await?
-                {
-                    return Err(StoreError::Backend {
-                        reason: format!(
-                            "runtime readiness refused: forbidden column {privilege} on {table}"
-                        ),
-                    });
-                }
-            }
-        }
-        for function in [
-            "contribution_partition_id(text,text,text,text,text)",
-            "contribution_projection_apply(text,bigint,bigint)",
-        ] {
-            let executable: bool =
-                sqlx::query_scalar("SELECT has_function_privilege(current_user, $1, 'EXECUTE')")
-                    .bind(function)
-                    .fetch_one(&mut *transaction)
-                    .await
-                    .map_err(readiness_error)?;
-            if !executable {
-                return Err(StoreError::Backend {
-                    reason: format!("runtime readiness refused: missing EXECUTE on {function}"),
-                });
-            }
-        }
-        let migrations_select: bool = sqlx::query_scalar(
-            "SELECT has_table_privilege(current_user, '_sqlx_migrations', 'SELECT')",
-        )
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(readiness_error)?;
-        let mut migrations_extra = false;
-        for privilege in table_privileges
-            .iter()
-            .copied()
-            .filter(|privilege| *privilege != "SELECT")
-        {
-            let granted: bool = sqlx::query_scalar(
-                "SELECT has_table_privilege(current_user, '_sqlx_migrations', $1)",
-            )
-            .bind(privilege)
-            .fetch_one(&mut *transaction)
-            .await
-            .map_err(readiness_error)?;
-            migrations_extra |= granted;
-            if COLUMN_PRIVILEGES.contains(&privilege) {
-                migrations_extra |=
-                    has_any_column_privilege(&mut transaction, "_sqlx_migrations", privilege)
-                        .await?;
-            }
-        }
-        if !migrations_select || migrations_extra {
-            return Err(StoreError::Backend {
-                reason: "runtime readiness refused: migration ledger must be SELECT-only"
-                    .to_owned(),
-            });
-        }
-        transaction.rollback().await.map_err(readiness_error)?;
-        Ok(())
+    /// Cheap periodic probe: one round trip per pool proving each can still acquire a session
+    /// on a writable primary. It does not repeat the migration and least-privilege audit that
+    /// [`Self::check_runtime_readiness`] performs once at startup.
+    pub async fn check_runtime_liveness(&self) -> Result<(), StoreError> {
+        probe_writable_primary(&self.pool).await?;
+        probe_writable_primary(&self.writer).await
     }
 
     /// Run one attempt inside a `SERIALIZABLE` transaction, retrying the complete attempt on
     /// a retryable SQLSTATE up to [`MAX_TRANSACTION_ATTEMPTS`] times.
+    ///
+    /// A driver failure is classified by where it happened. Before `COMMIT` is sent (pool
+    /// acquisition, `BEGIN`, any statement in the attempt) the transaction cannot have
+    /// committed, so it surfaces as [`StoreError::NotCommitted`]. A `COMMIT` answered with a
+    /// serialization abort (`40001`/`40P01`) is likewise a definitive rollback. Any other
+    /// failure while awaiting `COMMIT` stays the ambiguous [`StoreError::Backend`].
     async fn in_serializable_transaction<T, F>(&self, mut attempt: F) -> Result<T, StoreError>
     where
         F: FnMut(&mut PgConnection) -> AttemptFuture<'_, T> + Send,
@@ -544,8 +348,25 @@ impl PostgresStore {
                         tokio::time::sleep(RETRY_BACKOFF_STEP * attempts).await;
                         continue;
                     }
-                    return Err(StoreError::Backend {
+                    return Err(StoreError::NotCommitted {
                         reason: describe_sql_error(&error, attempts, retryable),
+                    });
+                }
+                Err(AttemptError::Commit(error)) => {
+                    let code = sqlstate_of(&error);
+                    let aborted = is_commit_abort_sqlstate(code.as_deref());
+                    if aborted && attempts < MAX_TRANSACTION_ATTEMPTS {
+                        tokio::time::sleep(RETRY_BACKOFF_STEP * attempts).await;
+                        continue;
+                    }
+                    let reason = format!(
+                        "commit failed: {}",
+                        describe_sql_error(&error, attempts, aborted)
+                    );
+                    return Err(if aborted {
+                        StoreError::NotCommitted { reason }
+                    } else {
+                        StoreError::Backend { reason }
                     });
                 }
             }
@@ -557,16 +378,279 @@ impl PostgresStore {
         F: FnMut(&mut PgConnection) -> AttemptFuture<'_, T> + Send,
         T: Send,
     {
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.writer.begin().await?;
         // First statement in the transaction, so this is always accepted.
         sqlx::query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
             .execute(&mut *transaction)
             .await?;
         let value = attempt(&mut transaction).await?;
         // Failure here is the ambiguous case documented at the crate root: the transaction
-        // may or may not have committed.
-        transaction.commit().await?;
+        // may or may not have committed. Everything above failed before COMMIT was sent.
+        transaction.commit().await.map_err(AttemptError::Commit)?;
         Ok(value)
+    }
+}
+
+/// The complete migration, primary and least-privilege audit over one pool's sessions.
+async fn audit_runtime_pool(pool: &PgPool) -> Result<(), StoreError> {
+    verify_runtime_migrations(pool).await?;
+    let mut transaction = pool.begin().await.map_err(readiness_error)?;
+    let primary: bool = sqlx::query_scalar("SELECT NOT pg_is_in_recovery()")
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(readiness_error)?;
+    let writable: bool =
+        sqlx::query_scalar("SELECT current_setting('transaction_read_only') = 'off'")
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(readiness_error)?;
+    if !primary || !writable {
+        return Err(StoreError::Backend {
+            reason: "runtime readiness refused: PostgreSQL endpoint is not a writable primary"
+                .to_owned(),
+        });
+    }
+
+    let forbidden_role_attributes: (bool, bool, bool, bool, bool) = sqlx::query_as(
+        "SELECT rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls \
+         FROM pg_roles WHERE rolname = current_user",
+    )
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(readiness_error)?;
+    if forbidden_role_attributes.0
+        || forbidden_role_attributes.1
+        || forbidden_role_attributes.2
+        || forbidden_role_attributes.3
+        || forbidden_role_attributes.4
+    {
+        return Err(StoreError::Backend {
+            reason:
+                "runtime readiness refused: role has a forbidden PostgreSQL authority attribute"
+                    .to_owned(),
+        });
+    }
+    // Privilege functions only see what the login itself holds (or inherits). A NOINHERIT
+    // member can still `SET ROLE` and act with another role's privileges, so any membership
+    // refuses.
+    let member_of_role: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_auth_members AS membership \
+         JOIN pg_roles AS login ON login.oid = membership.member \
+         WHERE login.rolname = current_user)",
+    )
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(readiness_error)?;
+    if member_of_role {
+        return Err(StoreError::Backend {
+            reason: "runtime readiness refused: role is a member of another role".to_owned(),
+        });
+    }
+    // TEMPORARY is revoked by the deployment grants (least-privilege.sql.example) but not
+    // refused here: it grants no write over RataHQ data, and every fresh database (a restore
+    // target included) grants it to PUBLIC by default.
+    for privilege in ["CREATE"] {
+        let granted: bool = sqlx::query_scalar(
+            "SELECT has_database_privilege(current_user, current_database(), $1)",
+        )
+        .bind(privilege)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(readiness_error)?;
+        if granted {
+            return Err(StoreError::Backend {
+                reason: format!("runtime readiness refused: database must not grant {privilege}"),
+            });
+        }
+    }
+    // An owner holds every privilege on what it owns regardless of grants. The owner
+    // dependency catalog covers schemas, tables, functions and every other object in this
+    // database, plus shared objects such as databases.
+    let owns_objects: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_shdepend AS dependency \
+         WHERE dependency.deptype = 'o' \
+           AND dependency.refclassid = 'pg_authid'::regclass \
+           AND dependency.refobjid = (SELECT oid FROM pg_roles WHERE rolname = current_user) \
+           AND dependency.dbid IN (0, (SELECT oid FROM pg_database \
+                                       WHERE datname = current_database())))",
+    )
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(readiness_error)?;
+    if owns_objects {
+        return Err(StoreError::Backend {
+            reason: "runtime readiness refused: role owns database objects".to_owned(),
+        });
+    }
+    // A SECURITY DEFINER function runs with its owner's privileges, so a PUBLIC-executable
+    // one can rewrite the ledger although the runtime's own grants cannot. The migration's
+    // functions are SECURITY INVOKER with PUBLIC execution revoked; the runtime may execute
+    // exactly those two in its schema and no definer function anywhere outside the catalog.
+    let unexpected_function: Option<String> = sqlx::query_scalar(
+        "SELECT procedure.oid::regprocedure::text FROM pg_proc AS procedure \
+         JOIN pg_namespace AS namespace ON namespace.oid = procedure.pronamespace \
+         WHERE has_function_privilege(current_user, procedure.oid, 'EXECUTE') \
+           AND ((procedure.prosecdef \
+                 AND namespace.nspname NOT IN ('pg_catalog', 'information_schema')) \
+                OR (namespace.nspname = current_schema() \
+                    AND procedure.oid NOT IN ( \
+                        'contribution_partition_id(text,text,text,text,text)'::regprocedure, \
+                        'contribution_projection_apply(text,bigint,bigint)'::regprocedure))) \
+         ORDER BY 1 LIMIT 1",
+    )
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(readiness_error)?;
+    if let Some(function) = unexpected_function {
+        return Err(StoreError::Backend {
+            reason: format!(
+                "runtime readiness refused: role may execute unexpected function {function}"
+            ),
+        });
+    }
+
+    // PostgreSQL 17 added MAINTAIN (VACUUM, ANALYZE, REINDEX, REFRESH, CLUSTER, LOCK TABLE).
+    let server_version: i32 =
+        sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(readiness_error)?;
+    let mut table_privileges = vec![
+        "SELECT",
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "TRUNCATE",
+        "REFERENCES",
+        "TRIGGER",
+    ];
+    if server_version >= 170_000 {
+        table_privileges.push("MAINTAIN");
+    }
+    // Privileges PostgreSQL can also grant per column. `has_table_privilege` ignores column
+    // grants, so `UPDATE (record_bytes)` on the ledger would otherwise pass the table check.
+    const COLUMN_PRIVILEGES: &[&str] = &["SELECT", "INSERT", "UPDATE", "REFERENCES"];
+    let schema_usage: bool =
+        sqlx::query_scalar("SELECT has_schema_privilege(current_user, current_schema(), 'USAGE')")
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(readiness_error)?;
+    let schema_create: bool =
+        sqlx::query_scalar("SELECT has_schema_privilege(current_user, current_schema(), 'CREATE')")
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(readiness_error)?;
+    if !schema_usage || schema_create {
+        return Err(StoreError::Backend {
+            reason: "runtime readiness refused: schema must grant USAGE without CREATE".to_owned(),
+        });
+    }
+    for (table, privileges) in REQUIRED_TABLE_PRIVILEGES {
+        let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(*table)
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(readiness_error)?;
+        if !exists {
+            return Err(StoreError::Backend {
+                reason: format!("runtime readiness refused: required table {table} is absent"),
+            });
+        }
+        for privilege in &table_privileges {
+            let granted: bool =
+                sqlx::query_scalar("SELECT has_table_privilege(current_user, $1, $2)")
+                    .bind(*table)
+                    .bind(*privilege)
+                    .fetch_one(&mut *transaction)
+                    .await
+                    .map_err(readiness_error)?;
+            let required = privileges.contains(privilege);
+            if granted != required {
+                return Err(StoreError::Backend {
+                    reason: if required {
+                        format!("runtime readiness refused: missing {privilege} on {table}")
+                    } else {
+                        format!("runtime readiness refused: forbidden {privilege} on {table}")
+                    },
+                });
+            }
+            if !required
+                && COLUMN_PRIVILEGES.contains(privilege)
+                && has_any_column_privilege(&mut transaction, table, privilege).await?
+            {
+                return Err(StoreError::Backend {
+                    reason: format!(
+                        "runtime readiness refused: forbidden column {privilege} on {table}"
+                    ),
+                });
+            }
+        }
+    }
+    for function in [
+        "contribution_partition_id(text,text,text,text,text)",
+        "contribution_projection_apply(text,bigint,bigint)",
+    ] {
+        let executable: bool =
+            sqlx::query_scalar("SELECT has_function_privilege(current_user, $1, 'EXECUTE')")
+                .bind(function)
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(readiness_error)?;
+        if !executable {
+            return Err(StoreError::Backend {
+                reason: format!("runtime readiness refused: missing EXECUTE on {function}"),
+            });
+        }
+    }
+    let migrations_select: bool = sqlx::query_scalar(
+        "SELECT has_table_privilege(current_user, '_sqlx_migrations', 'SELECT')",
+    )
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(readiness_error)?;
+    let mut migrations_extra = false;
+    for privilege in table_privileges
+        .iter()
+        .copied()
+        .filter(|privilege| *privilege != "SELECT")
+    {
+        let granted: bool =
+            sqlx::query_scalar("SELECT has_table_privilege(current_user, '_sqlx_migrations', $1)")
+                .bind(privilege)
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(readiness_error)?;
+        migrations_extra |= granted;
+        if COLUMN_PRIVILEGES.contains(&privilege) {
+            migrations_extra |=
+                has_any_column_privilege(&mut transaction, "_sqlx_migrations", privilege).await?;
+        }
+    }
+    if !migrations_select || migrations_extra {
+        return Err(StoreError::Backend {
+            reason: "runtime readiness refused: migration ledger must be SELECT-only".to_owned(),
+        });
+    }
+    transaction.rollback().await.map_err(readiness_error)?;
+    Ok(())
+}
+
+/// One round trip proving the pool reaches a writable primary: not in recovery and not
+/// defaulting sessions to read-only.
+async fn probe_writable_primary(pool: &PgPool) -> Result<(), StoreError> {
+    let writable: bool = sqlx::query_scalar(
+        "SELECT NOT pg_is_in_recovery() AND current_setting('transaction_read_only') = 'off'",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(readiness_error)?;
+    if writable {
+        Ok(())
+    } else {
+        Err(StoreError::Backend {
+            reason: "runtime liveness refused: PostgreSQL endpoint is not a writable primary"
+                .to_owned(),
+        })
     }
 }
 
@@ -597,7 +681,8 @@ fn readiness_error(error: sqlx::Error) -> StoreError {
 /// `SELECT ... FOR UPDATE` blocked by another session waits forever while the owning service
 /// holds its mutex. SQLSTATE 57014 (statement timeout), 55P03 (lock timeout) and 25P03
 /// (idle-in-transaction timeout, which also terminates the session) are not in
-/// [`is_retryable_sqlstate`], so each fails the operation closed as [`StoreError::Backend`].
+/// [`is_retryable_sqlstate`], so each fails the operation closed without retry. Inside a write
+/// transaction each is raised before `COMMIT`, so it surfaces as [`StoreError::NotCommitted`].
 ///
 /// `statement_timeout` sits far above measured latency: the slowest recorded whole-request
 /// p99 is 628.7 ms (Passport read, 1M-claim ledger, `passport-radix-1m.json`) and the worst
@@ -611,7 +696,7 @@ const SERVING_SESSION_BOUNDS: [(&str, &str); 3] = [
 ];
 
 /// Bound on waiting for a pooled connection (including establishing a new one), applied to
-/// serving and migration pools alike. Sixteen
+/// serving, writer and migration pools alike. Sixteen
 /// connections at measured statement latency drain far faster; exhaustion by stuck sessions
 /// refuses instead of queueing callers behind them.
 const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -629,13 +714,26 @@ const POOL_MAX_CONNECTIONS: u32 = 16;
 /// just enough that startup and the first burst never handshake inside a request.
 const POOL_MIN_WARM_CONNECTIONS: u32 = 4;
 
+/// Writer-pool ceiling. Writes serialize on the single owning-service mutex, so one
+/// transaction is active at a time; its exact readback polls two independent reads
+/// concurrently after that transaction has returned its connection. Two connections cover
+/// that peak without contending with the serving pool.
+const WRITER_POOL_MAX_CONNECTIONS: u32 = 2;
+
+/// Writer-pool connections opened eagerly at build, so the first write does not handshake.
+const WRITER_POOL_MIN_WARM_CONNECTIONS: u32 = 1;
+
 /// Whether a pool serves requests (bounded sessions) or only applies migrations. Migration DDL
 /// runs once under deployment authority with the service stopped, and SQLx serialises migrators
 /// on an advisory lock, so its sessions keep PostgreSQL's unbounded statement, lock and idle
 /// defaults; only connection acquisition is bounded.
+///
+/// `Writer` pools carry exactly the serving session bounds and acquire timeout; they differ
+/// only in size, and are reserved for mutations and their reconciliation reads.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PoolPurpose {
     Serving,
+    Writer,
     Migration,
 }
 
@@ -646,21 +744,25 @@ async fn connect_pool(
     // Wide temporal covers can trigger LLVM compilation from cost estimates alone.
     // This OLTP pool uses bounded indexed probes, not JIT-worthy analytical scans.
     let mut options = options.options([("jit", "off")]);
-    if purpose == PoolPurpose::Serving {
+    if purpose != PoolPurpose::Migration {
         options = options.options(SERVING_SESSION_BOUNDS);
     }
+    // Serving pools open four connections at build so the first concurrent
+    // burst after startup does not pay handshakes inside requests (measured
+    // loopback: first 8-read burst median 66 ms cold vs 43 ms warmed over
+    // eight alternating fresh servers). Migration pools stay lazy: one-shot
+    // DDL under deployment authority gains nothing from idle connections.
+    let (max_connections, min_connections) = match purpose {
+        PoolPurpose::Serving => (POOL_MAX_CONNECTIONS, POOL_MIN_WARM_CONNECTIONS),
+        PoolPurpose::Writer => (
+            WRITER_POOL_MAX_CONNECTIONS,
+            WRITER_POOL_MIN_WARM_CONNECTIONS,
+        ),
+        PoolPurpose::Migration => (POOL_MAX_CONNECTIONS, 0),
+    };
     PgPoolOptions::new()
-        .max_connections(POOL_MAX_CONNECTIONS)
-        // Serving pools open four connections at build so the first concurrent
-        // burst after startup does not pay handshakes inside requests (measured
-        // loopback: first 8-read burst median 66 ms cold vs 43 ms warmed over
-        // eight alternating fresh servers). Migration pools stay lazy: one-shot
-        // DDL under deployment authority gains nothing from idle connections.
-        .min_connections(if purpose == PoolPurpose::Serving {
-            POOL_MIN_WARM_CONNECTIONS
-        } else {
-            0
-        })
+        .max_connections(max_connections)
+        .min_connections(min_connections)
         .acquire_timeout(POOL_ACQUIRE_TIMEOUT)
         .connect_with(options)
         .await
@@ -734,7 +836,11 @@ type AttemptFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, AttemptError>>
 /// untouched.
 enum AttemptError {
     Refused(StoreError),
+    /// Failed before `COMMIT` was sent: the transaction provably did not commit.
     Sql(sqlx::Error),
+    /// Failed while awaiting `COMMIT`: committed or not, unless the server answered with a
+    /// definitive serialization abort.
+    Commit(sqlx::Error),
 }
 
 impl From<sqlx::Error> for AttemptError {
@@ -768,6 +874,14 @@ fn sqlstate_of(error: &sqlx::Error) -> Option<String> {
 /// is not a serialization retry.
 fn is_retryable_sqlstate(code: Option<&str>) -> bool {
     matches!(code, Some("40001" | "40P01" | "23505"))
+}
+
+/// A `COMMIT` answered with one of these SQLSTATEs rolled the transaction back: PostgreSQL
+/// raises serialization failures and deadlocks before the commit record is written. Every other
+/// commit-time failure — lost connection, cancellation, a FATAL termination that may follow a
+/// local commit — is ambiguous and never retried here.
+fn is_commit_abort_sqlstate(code: Option<&str>) -> bool {
+    matches!(code, Some("40001" | "40P01"))
 }
 
 fn describe_sql_error(error: &sqlx::Error, attempts: u32, retryable: bool) -> String {
@@ -1379,12 +1493,14 @@ impl Store for PostgresStore {
         &self,
         operator: &OperatorPrincipal,
     ) -> Result<Option<StoredServiceSnapshot>, StoreError> {
+        // Writer pool: this is the single writer's start-up read and its exact readback after
+        // an unacknowledged write, which must not queue behind concurrent Passport reads.
         let row = sqlx::query(
             "SELECT snapshot_bytes, snapshot_sha256, revision FROM service_snapshots \
              WHERE operator_principal = $1",
         )
         .bind(operator.as_str())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.writer)
         .await
         .map_err(read_failed)?;
         let Some(row) = row else {
@@ -1944,6 +2060,8 @@ impl Store for PostgresStore {
         key: &OperationKey,
     ) -> Result<Option<OperationRecord>, StoreError> {
         check_operation_key(key)?;
+        // Writer pool: the idempotency pre-check and exact readback of the single writer.
+        // Receipt reads by opaque id (`get_operation_by_id`) stay on the serving pool.
         let row = sqlx::query(
             "SELECT operation_id, semantic_fingerprint_sha256, created_at_unix_seconds, result_bytes, result_sha256 \
              FROM operations WHERE operator_principal = $1 AND client_id = $2 AND application_id = $3 AND tenant_id = $4 \
@@ -1956,7 +2074,7 @@ impl Store for PostgresStore {
         .bind(&key.api_major)
         .bind(&key.operation_kind)
         .bind(&key.idempotency_key)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.writer)
         .await
         .map_err(read_failed)?;
         let Some(row) = row else {
@@ -3001,6 +3119,18 @@ mod tests {
         assert!(!is_retryable_sqlstate(Some("42501")));
         assert!(!is_retryable_sqlstate(Some("42601")));
         assert!(!is_retryable_sqlstate(None));
+    }
+
+    #[test]
+    fn only_serialization_aborts_prove_a_failed_commit_rolled_back() {
+        assert!(is_commit_abort_sqlstate(Some("40001")));
+        assert!(is_commit_abort_sqlstate(Some("40P01")));
+        // A unique violation is retryable inside the attempt but is not a commit-time proof,
+        // and a lost connection (no SQLSTATE) or an admin termination may follow a local commit.
+        assert!(!is_commit_abort_sqlstate(Some("23505")));
+        assert!(!is_commit_abort_sqlstate(Some("57P01")));
+        assert!(!is_commit_abort_sqlstate(Some("57014")));
+        assert!(!is_commit_abort_sqlstate(None));
     }
 
     #[test]

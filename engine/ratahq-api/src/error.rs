@@ -61,6 +61,11 @@ pub enum ApiError {
     /// never returned to the consumer.
     #[error("service dependency unavailable")]
     DependencyUnavailable,
+    /// A durable write provably did not take effect and the service stayed healthy, so the
+    /// identical request may be retried. Same public problem as [`Self::DependencyUnavailable`]
+    /// (`503 dependency-unavailable`, same detail) plus a `Retry-After` header.
+    #[error("service dependency unavailable")]
+    DependencyRetryable,
     /// The requested record does not exist. Named so the operator knows which lookup missed.
     #[error("{resource} not found")]
     NotFound { resource: String },
@@ -92,7 +97,7 @@ impl ApiError {
             }
             Self::PayloadTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "payload-too-large"),
             Self::TypedRefusal { status, code, .. } => (*status, code),
-            Self::DependencyUnavailable => {
+            Self::DependencyUnavailable | Self::DependencyRetryable => {
                 (StatusCode::SERVICE_UNAVAILABLE, "dependency-unavailable")
             }
             Self::NotFound { .. } => (StatusCode::NOT_FOUND, "not-found"),
@@ -117,7 +122,7 @@ impl ApiError {
             Self::Store(StoreError::RevisionConflict { .. }) => {
                 (StatusCode::CONFLICT, "revision-conflict")
             }
-            Self::Store(StoreError::Backend { .. }) => {
+            Self::Store(StoreError::Backend { .. } | StoreError::NotCommitted { .. }) => {
                 (StatusCode::SERVICE_UNAVAILABLE, "backend-unavailable")
             }
             Self::Store(StoreError::Serialization { .. }) => {
@@ -139,7 +144,14 @@ impl IntoResponse for ApiError {
         // Backend failures are infrastructure detail (driver text, hosts, relation
         // names), not the operator's refusal vocabulary: log the detail server-side and
         // return a generic body. Every other error passes its exact text through.
-        let error = if matches!(self, Self::Store(StoreError::Backend { .. })) {
+        let retry_after = matches!(
+            self,
+            Self::DependencyRetryable | Self::Store(StoreError::NotCommitted { .. })
+        );
+        let error = if matches!(
+            self,
+            Self::Store(StoreError::Backend { .. } | StoreError::NotCommitted { .. })
+        ) {
             crate::telemetry::log(
                 crate::telemetry::Level::Error,
                 "backend-failure",
@@ -170,6 +182,18 @@ impl IntoResponse for ApiError {
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/problem+json"),
         );
+        if retry_after {
+            response.headers_mut().insert(
+                header::RETRY_AFTER,
+                HeaderValue::from_static(RETRY_AFTER_SECONDS),
+            );
+        }
         response
     }
 }
+
+/// `Retry-After` delay, in whole seconds, for a write proven not to have taken effect. The
+/// failure classes behind it (connection acquisition, a bounded session timeout, exhausted
+/// serialization retries) are short-lived; clients retry the identical request, consumer
+/// commands through the same idempotency key.
+pub const RETRY_AFTER_SECONDS: &str = "1";

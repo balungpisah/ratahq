@@ -399,19 +399,6 @@ impl Fixture {
         panic!("ratahq-api readiness did not recover within 15 seconds");
     }
 
-    fn wait_for_poison_exit(&mut self) {
-        let child = self.child.as_mut().expect("process is running");
-        for _ in 0..300 {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert!(!status.success(), "poisoned process exited successfully");
-                self.child = None;
-                return;
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-        panic!("poisoned process did not exit within 30 seconds");
-    }
-
     fn restart_process(&mut self) {
         self.stop();
         self.launch();
@@ -521,6 +508,7 @@ impl Drop for Fixture {
 #[derive(Debug)]
 struct HttpResponse {
     status: u16,
+    retry_after: Option<String>,
     body: Vec<u8>,
 }
 
@@ -554,9 +542,32 @@ fn request_with_command_headers(
     expected_epoch: Option<u64>,
     body: Option<&[u8]>,
 ) -> std::io::Result<HttpResponse> {
+    send_request(
+        address,
+        method,
+        path,
+        bearer,
+        idempotency_key,
+        expected_epoch,
+        body,
+        Duration::from_secs(5),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_request(
+    address: &str,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    idempotency_key: Option<&str>,
+    expected_epoch: Option<u64>,
+    body: Option<&[u8]>,
+    read_timeout: Duration,
+) -> std::io::Result<HttpResponse> {
     let body = body.unwrap_or_default();
     let mut stream = TcpStream::connect(address)?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_read_timeout(Some(read_timeout))?;
     write!(
         stream,
         "{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
@@ -594,8 +605,15 @@ fn request_with_command_headers(
         .unwrap()
         .parse()
         .unwrap();
+    let retry_after = headers.lines().skip(1).find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("retry-after")
+            .then(|| value.trim().to_owned())
+    });
     Ok(HttpResponse {
         status,
+        retry_after,
         body: response[split + 4..].to_vec(),
     })
 }
@@ -1018,7 +1036,10 @@ fn process_proves_result_retry_conflict_restart_and_recovery() {
     fixture.wait_for_api_readiness();
 
     // A durable write with no read-only preflight (token exchange) attempted against a stopped
-    // database poisons the instance, which exits so that a restart settles durable truth.
+    // database fails before any COMMIT could be sent: the connection cannot even be acquired.
+    // That outcome is proven absent, so the instance refuses with a retryable 503 carrying
+    // Retry-After, stays up and unpoisoned, and serves again once the database returns. The
+    // read timeout outlasts the 5 s pool-acquire bound so the refusal itself is observed.
     fixture.stop_database_while_serving();
     let assertion_during_outage = json!({
         "client_id": fixture.names.consumer_client,
@@ -1031,21 +1052,49 @@ fn process_proves_result_retry_conflict_restart_and_recovery() {
             fixture.now,
         ),
     });
-    let token_during_outage = request(
+    let token_during_outage = send_request(
         &fixture.address,
         "POST",
         "/api/v1/token",
         None,
+        None,
+        None,
         Some(&serde_json::to_vec(&assertion_during_outage).unwrap()),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    assert_eq!(
+        token_during_outage.status,
+        503,
+        "outage token exchange: {:?}",
+        String::from_utf8_lossy(&token_during_outage.body)
     );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&token_during_outage.body).unwrap()["code"],
+        "dependency-unavailable"
+    );
+    assert_eq!(token_during_outage.retry_after.as_deref(), Some("1"));
     assert!(
-        token_during_outage.is_err()
-            || token_during_outage.is_ok_and(|response| response.status != 200),
-        "database-outage token exchange was reported successful"
+        fixture
+            .child
+            .as_mut()
+            .unwrap()
+            .try_wait()
+            .unwrap()
+            .is_none(),
+        "a write proven not committed must not stop the process"
     );
-    fixture.wait_for_poison_exit();
     fixture.start_database();
-    fixture.launch();
+    fixture.wait_for_api_readiness();
+    let token_after_outage = token_request(
+        &fixture.address,
+        &fixture.names.consumer_client,
+        "consumer-key",
+        12,
+        "consumer-j3-after-outage",
+        fixture.now,
+    );
+    access_token(&token_after_outage);
 
     let operation_b = submit(&fixture, &consumer, "operation-b-j3", 3);
     assert_eq!(operation_b.status, 200, "{:?}", operation_b.body);
