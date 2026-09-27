@@ -1,6 +1,6 @@
 //! Operator browser sessions: token-for-cookie login, CSRF, and expiry.
 //!
-//! The operator Bearer [REDACTED] never lives in the browser beyond the one login exchange:
+//! The operator Bearer token never lives in the browser beyond the one login exchange:
 //! `POST /operator/session` takes it once and returns an `HttpOnly`, `Secure`,
 //! `SameSite=Strict` cookie holding a 256-bit session id. Reads accept the cookie;
 //! mutations additionally require the per-session CSRF token (returned by login and
