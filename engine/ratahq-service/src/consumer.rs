@@ -2184,7 +2184,8 @@ impl RataHqService {
             detail: "stored contribution page violates its authorized selection".to_owned(),
         };
         // Pages are bounded by count and by stored bytes; either kind of truncation ends in
-        // one lookahead row that is validated but never decoded or emitted.
+        // one lookahead row that is decoded and validated (a corrupt successor must not
+        // manufacture a cursor), then dropped without being emitted.
         let record_lengths = page
             .records
             .iter()
@@ -2226,10 +2227,10 @@ impl RataHqService {
                 return Err(invalid_page());
             }
             previous_key = Some(&row.record_key);
+            let stored = decode_contribution_claim(row)?;
             if position >= emitted {
                 continue;
             }
-            let stored = decode_contribution_claim(row)?;
             if truncated && position + 1 == emitted {
                 next_cursor = Some(stored.claim.claim_id.clone());
             }
