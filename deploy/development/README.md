@@ -40,7 +40,9 @@ Caddy's local CA. It exposes exactly:
 - `POST /api/v1/contribution/lifecycle-events`, authenticated by a scoped bearer token, an exact
   `Idempotency-Key`, and `Expected-Participation-Epoch`;
 - `POST /api/v1/registration-requests`, filed through the applicant-facing credential with an exact
-  `Idempotency-Key`; queue reads and decisions stay management-only;
+  `Idempotency-Key`; queue reads and decisions stay management-only. At most 100 requests wait
+  undecided; one still undecided 7 days after filing lapses, stops holding a slot, and drops out
+  of queue reads (its filing receipt stays in the operation ledger, and the applicant may refile);
 - `GET /api/v1/passport/subjects/{subject}/projection`, authenticated by a scoped bearer token and
   bound by grant, purpose, recipient, and period query parameters;
 - `GET /api/v1/contribution/claims/{claim_id}/dispute-state`, authenticated by a scoped bearer token.

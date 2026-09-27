@@ -39,8 +39,15 @@ const MAX_REPLAY_HORIZON_SECONDS: u64 =
 const MAX_RETAINED_ASSERTIONS: usize = 10_000;
 const MAX_RETAINED_TOKENS: usize = 10_000;
 /// Pending self-service registration requests one authority may hold. Filing past this
-/// refuses; the operator decides the queue or it stays shut.
+/// refuses until the operator decides requests or they lapse.
 pub(crate) const MAX_PENDING_REGISTRATION_REQUESTS: usize = 100;
+/// Age at which an undecided registration request lapses. The public join path files under one
+/// shared credential, so without a lapse anyone could hold the queue shut indefinitely; with it
+/// a flood closes filing for at most this long after it stops. A lapsed request stops counting
+/// toward the cap, is hidden from reads at the trusted `now`, and is removed deterministically
+/// by the next filing or decision staged at that `now` (as expired tokens and replay entries
+/// are). Its filing receipt stays in the operation ledger; the applicant may file again.
+pub(crate) const PENDING_REGISTRATION_REQUEST_TTL_SECONDS: u64 = 7 * 24 * 60 * 60;
 /// Decided requests retained for operator review. Older decisions prune on each new decision;
 /// the operation ledger remains the audit trail for pruned rows.
 pub(crate) const MAX_RETAINED_DECIDED_REGISTRATION_REQUESTS: usize = 200;
@@ -170,6 +177,18 @@ pub struct StoredRegistrationRequest {
     pub filed_by_client_id: String,
     pub filed_at_unix_seconds: u64,
     pub decision: Option<StoredRegistrationDecision>,
+}
+
+impl StoredRegistrationRequest {
+    /// True once an undecided request is `PENDING_REGISTRATION_REQUEST_TTL_SECONDS` old at the
+    /// trusted `now`. Decided requests never lapse; they prune by retention count instead.
+    pub(crate) fn lapsed_at(&self, now: u64) -> bool {
+        self.decision.is_none()
+            && now
+                >= self
+                    .filed_at_unix_seconds
+                    .saturating_add(PENDING_REGISTRATION_REQUEST_TTL_SECONDS)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -569,6 +588,15 @@ impl ClientAuthAuthority {
             .retention_policy
             .as_ref()
             .map(|policy| policy.max_assertion_replays.min(policy.max_tokens))
+    }
+
+    /// Remove undecided requests that have lapsed at the trusted `now`. Called inside staged
+    /// filing and decision commands after `observe_service_time`, so the sealed result depends
+    /// only on sealed state and the monotone service clock.
+    pub(crate) fn prune_lapsed_registration_requests(&mut self, now: u64) {
+        self.state
+            .registration_requests
+            .retain(|_, request| !request.lapsed_at(now));
     }
 
     /// File a new pending request. The caller guarantees a fresh request identifier; a repeat
@@ -2403,5 +2431,36 @@ mod registration_queue_tests {
         // The oldest decision pruned; the still-pending filing survives pruning.
         assert!(authority.registration_request("request-0000").is_none());
         assert!(authority.registration_request("request-one").is_some());
+    }
+
+    #[test]
+    fn lapsed_pending_requests_prune_at_the_trusted_now_and_decided_ones_do_not() {
+        let mut authority = ClientAuthAuthority::new();
+        let filed_at = pending_request("request-old", "application-old").filed_at_unix_seconds;
+        let lapse = filed_at + PENDING_REGISTRATION_REQUEST_TTL_SECONDS;
+        authority
+            .insert_registration_request(pending_request("request-old", "application-old"))
+            .unwrap();
+        let mut decided = pending_request("request-decided", "application-decided");
+        decided.decision = Some(refusal("request-decided", filed_at + 1));
+        authority.insert_registration_request(decided).unwrap();
+        let mut fresh = pending_request("request-fresh", "application-fresh");
+        fresh.filed_at_unix_seconds = filed_at + 1;
+        authority.insert_registration_request(fresh).unwrap();
+
+        authority.prune_lapsed_registration_requests(lapse - 1);
+        assert_eq!(authority.pending_registration_request_count(), 2);
+        assert!(authority.pending_registration_request_for_application("application-old"));
+
+        authority.prune_lapsed_registration_requests(lapse);
+        assert!(authority.registration_request("request-old").is_none());
+        assert!(!authority.pending_registration_request_for_application("application-old"));
+        assert!(authority.registration_request("request-decided").is_some());
+        assert!(authority.registration_request("request-fresh").is_some());
+        assert_eq!(authority.pending_registration_request_count(), 1);
+
+        authority.prune_lapsed_registration_requests(u64::MAX);
+        assert!(authority.registration_request("request-fresh").is_none());
+        assert!(authority.registration_request("request-decided").is_some());
     }
 }

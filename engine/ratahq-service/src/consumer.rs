@@ -1443,6 +1443,9 @@ impl RataHqService {
     ) -> Result<OperationView<RegistrationFilingResult>, ServiceError> {
         let PreparedConsumerOperation { command, intent } = prepared;
         self.client_authority_mut().observe_service_time(now)?;
+        // Lapsed requests neither hold the queue nor block their application's refiling.
+        self.client_authority_mut()
+            .prune_lapsed_registration_requests(now);
         if self
             .client_authority()
             .application_registered(&command.application_id)
@@ -1466,7 +1469,7 @@ impl RataHqService {
         {
             return consumer_refusal(
                 "registration-queue-exhausted",
-                "registration queue is full; the operator must decide pending requests",
+                "registration queue is full; the operator must decide pending requests or they lapse",
             );
         }
         let request = StoredRegistrationRequest {
@@ -1544,6 +1547,9 @@ impl RataHqService {
     ) -> Result<OperationView<RegistrationDecisionResult>, ServiceError> {
         let PreparedConsumerOperation { command, intent } = prepared;
         self.client_authority_mut().observe_service_time(now)?;
+        // A lapsed request is gone: deciding it is deciding an unknown request.
+        self.client_authority_mut()
+            .prune_lapsed_registration_requests(now);
         let stored = self
             .client_authority()
             .registration_request(&command.request_id)
@@ -1862,6 +1868,7 @@ impl RataHqService {
         self.authorize(presented_token, MANAGEMENT_SCOPE, now)?;
         self.client_authority()
             .registration_request(request_id)
+            .filter(|request| !request.lapsed_at(now))
             .map(registration_request_view)
             .ok_or_else(|| ServiceError::ConsumerRefused {
                 code: "registration-request-not-found",
@@ -1879,6 +1886,8 @@ impl RataHqService {
         let mut requests: Vec<RegistrationRequestView> = self
             .client_authority()
             .registration_requests()
+            // Reads hide what the next staged write at this `now` would prune.
+            .filter(|request| !request.lapsed_at(now))
             .filter(|request| match status {
                 "pending" => request.decision.is_none(),
                 "approved" => request

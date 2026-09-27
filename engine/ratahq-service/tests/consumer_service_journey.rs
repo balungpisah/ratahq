@@ -106,6 +106,10 @@ fn tenant_wire(tenant: &str) -> TenantRecordWire {
 }
 
 fn plan() -> GenesisRegistryPlan {
+    plan_expiring(NOW + 10_000)
+}
+
+fn plan_expiring(management_credential_expires_at: u64) -> GenesisRegistryPlan {
     let credential = CredentialReference::new("credential-management-v1").unwrap();
     let tenant = TenantRecord::new(tenant_wire(TENANT)).unwrap();
     let application = ApplicationRecord::new(application_wire(
@@ -121,7 +125,7 @@ fn plan() -> GenesisRegistryPlan {
         application,
         credential,
         None,
-        UnixSeconds(NOW + 10_000),
+        UnixSeconds(management_credential_expires_at),
     )
     .unwrap()
 }
@@ -3565,6 +3569,219 @@ async fn registration_queue_exhausted_at_capacity() {
             .await,
         Err(ServiceError::ConsumerRefused {
             code: "registration-queue-exhausted",
+            ..
+        })
+    ));
+}
+
+async fn token_at(
+    service: &mut PersistedService<InMemoryStore>,
+    client: &'static str,
+    kid: &'static str,
+    seed: u8,
+    jti: &str,
+    entropy: u8,
+    now: u64,
+) -> String {
+    let assertion = jwt_at(client, kid, seed, jti, now);
+    service
+        .commit(|service| {
+            service.exchange_client_assertion(
+                ClientAssertionRequest {
+                    client_id: client,
+                    client_assertion_type: CLIENT_ASSERTION_TYPE,
+                    client_assertion: &assertion,
+                },
+                TokenEntropy::from_csprng([entropy; 32]).unwrap(),
+                now,
+            )
+        })
+        .await
+        .unwrap()
+        .access_token
+}
+
+/// The shared fixture's credentials last an hour; the lapse test needs them past seven days.
+async fn onboarded_for(lifetime: u64) -> (PersistedService<InMemoryStore>, String) {
+    let expires_at = NOW + lifetime;
+    let mut config = config();
+    config.local_genesis_approval = Some(
+        LocalGenesisApproval::new(
+            AttemptId::new("attempt-consumer-path").unwrap(),
+            &plan_expiring(expires_at),
+        )
+        .unwrap(),
+    );
+    let mut service = PersistedService::start(config, InMemoryStore::new())
+        .await
+        .unwrap();
+    service
+        .genesis(
+            plan_expiring(expires_at),
+            AttemptId::new("attempt-consumer-path").unwrap(),
+            UnixSeconds(NOW),
+        )
+        .await
+        .unwrap();
+    let mut authority = initial_authority();
+    authority.grant.expires_at = expires_at;
+    for package in &mut authority.approved_packages {
+        package.grant.expires_at = expires_at;
+        package.application_credential_expires_at = expires_at;
+    }
+    service
+        .commit(|service| service.install_initial_management_authority(authority))
+        .await
+        .unwrap();
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "manager-long",
+        74,
+    )
+    .await;
+    service
+        .onboard_workload(&manager, onboarding("onboard-long"), NOW)
+        .await
+        .unwrap();
+    let consumer = token(
+        &mut service,
+        CONSUMER_CLIENT,
+        "consumer-key",
+        12,
+        "consumer-long",
+        75,
+    )
+    .await;
+    (service, consumer)
+}
+
+/// Pending requests lapse after seven days: a queue filled by one burst refuses until then,
+/// and at the lapse the stale requests stop counting, vanish from reads, cannot be decided,
+/// and no longer block refiling their application.
+#[tokio::test]
+async fn registration_queue_capacity_frees_when_pending_requests_lapse() {
+    const TTL: u64 = 7 * 24 * 60 * 60;
+    let (mut service, consumer) = onboarded_for(TTL + 3_600).await;
+    let mut first_request_id = String::new();
+    for index in 0..100 {
+        let mut command = filing(&format!("lapse-cap-{index:03}"));
+        command.application_id = format!("application-lapse-{index:03}");
+        let filed = service
+            .file_registration_request(&consumer, command, NOW)
+            .await
+            .unwrap();
+        if index == 0 {
+            first_request_id = filed.result.request_id;
+        }
+    }
+
+    let before = NOW + TTL - 1;
+    let consumer = token_at(
+        &mut service,
+        CONSUMER_CLIENT,
+        "consumer-key",
+        12,
+        "consumer-lapse-before",
+        71,
+        before,
+    )
+    .await;
+    let mut overflow = filing("lapse-overflow-early");
+    overflow.created_at_unix_seconds = before;
+    overflow.application_id = "application-lapse-late".to_owned();
+    assert!(matches!(
+        service
+            .file_registration_request(&consumer, overflow, before)
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "registration-queue-exhausted",
+            ..
+        })
+    ));
+
+    let lapse = NOW + TTL;
+    let consumer = token_at(
+        &mut service,
+        CONSUMER_CLIENT,
+        "consumer-key",
+        12,
+        "consumer-lapse-at",
+        72,
+        lapse,
+    )
+    .await;
+    let manager = token_at(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "manager-lapse-at",
+        73,
+        lapse,
+    )
+    .await;
+    // Reads already hide lapsed requests before any write prunes them.
+    let pending = service
+        .registration_requests(&manager, "pending", lapse)
+        .await
+        .unwrap();
+    assert!(pending.requests.is_empty());
+    assert!(matches!(
+        service
+            .registration_request(&manager, &first_request_id, lapse)
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "registration-request-not-found",
+            ..
+        })
+    ));
+
+    let mut admitted = filing("lapse-overflow-late");
+    admitted.created_at_unix_seconds = lapse;
+    admitted.application_id = "application-lapse-late".to_owned();
+    let admitted = service
+        .file_registration_request(&consumer, admitted, lapse)
+        .await
+        .unwrap();
+    // The lapsed request's application may file again.
+    let mut refiled = filing("lapse-refile-000");
+    refiled.created_at_unix_seconds = lapse;
+    refiled.application_id = "application-lapse-000".to_owned();
+    let refiled = service
+        .file_registration_request(&consumer, refiled, lapse)
+        .await
+        .unwrap();
+
+    let pending = service
+        .registration_requests(&manager, "all", lapse)
+        .await
+        .unwrap();
+    let mut ids = pending
+        .requests
+        .iter()
+        .map(|request| request.request_id.clone())
+        .collect::<Vec<_>>();
+    ids.sort();
+    let mut expected = vec![admitted.result.request_id, refiled.result.request_id];
+    expected.sort();
+    assert_eq!(ids, expected);
+
+    let mut decision = applicant_decision(
+        "lapse-decide-old",
+        &first_request_id,
+        RegistrationDecision::Refuse,
+        Some("stale"),
+    );
+    decision.created_at_unix_seconds = lapse;
+    assert!(matches!(
+        service
+            .decide_registration_request(&manager, decision, lapse)
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "registration-request-not-found",
             ..
         })
     ));
