@@ -141,6 +141,15 @@ if (typeof sandbox.unlock !== "function" || typeof sandbox.submitClaim !== "func
   fail("consumer.js did not define the expected page functions");
 }
 
+// Record every outcome the page renders, so a refusal that stops a POST names its reason.
+const rendered = [];
+const pageRenderResult = sandbox.renderResult;
+sandbox.renderResult = (target, kind, message, rows) => {
+  rendered.push({ kind, message, rows });
+  return pageRenderResult(target, kind, message, rows);
+};
+const renderedSoFar = () => JSON.stringify(rendered);
+
 const credentialJson = JSON.stringify({ client_id: CLIENT_ID, key_id: KEY_ID, seed: SEED_B64U });
 const fileEl = documentStub.getElementById("consumer-file");
 fileEl.files = [{ size: credentialJson.length, text: async () => credentialJson }];
@@ -154,7 +163,9 @@ const posted = (url) =>
     .map((call) => JSON.parse(call.options.body));
 
 const verifies = posted("/consumer/verify");
-if (verifies.length !== 1) fail(`expected 1 verify POST, saw ${verifies.length}`);
+if (verifies.length !== 1) {
+  fail(`expected 1 verify POST, saw ${verifies.length}; page rendered ${renderedSoFar()}`);
+}
 const unlockBody = verifies[0];
 if (Object.keys(unlockBody).sort().join(",") !== "client_assertion,client_id") {
   fail(`verify body carries unexpected keys: ${Object.keys(unlockBody).join(",")}`);
@@ -185,7 +196,9 @@ documentStub.getElementById("consumer-claim-grant").value = "owner-grant-harness
 await sandbox.submitClaim(noEvent);
 
 const claims = posted("/consumer/typed-claims");
-if (claims.length !== 1) fail(`expected 1 claim POST, saw ${claims.length}`);
+if (claims.length !== 1) {
+  fail(`expected 1 claim POST, saw ${claims.length}; page rendered ${renderedSoFar()}`);
+}
 const claimAssertion = claims[0].client_assertion;
 if (typeof claimAssertion !== "string" || claimAssertion.split(".").length !== 3) {
   fail("claim assertion is not three dot-separated parts");
