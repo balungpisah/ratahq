@@ -2,6 +2,8 @@
 # One reconcile tick of the per-run Verification runner pool, run as root on the CI host by
 # ratahq-ci-runner-controller.timer.
 #
+#   0. Sweep: remove gate containers and volumes older than STALE_GATE_SECONDS that a
+#      hard-killed job left behind.
 #   1. Reap: clean up every per-run runner whose unit is no longer active (its one job is done
 #      and the ephemeral registration removed itself).
 #   2. Demand: count this repository's jobs that are waiting for a sabrang-ci-ephemeral runner.
@@ -24,6 +26,7 @@ readonly CONTROL_DIR=${RATAHQ_CI_CONTROL_DIR:-/root/ratahq-ephemeral-control}
 readonly TOKEN_FILE=${RATAHQ_CI_TOKEN_FILE:-/etc/ratahq-ci/github-token}
 readonly MAX_RUNNERS=${RATAHQ_CI_MAX_RUNNERS:-8}
 readonly UNIT_PREFIX=actions.runner.sabrang-mdp-ratahq.sabrang-ci-ephemeral-ratahq-
+readonly STALE_GATE_SECONDS=7200
 
 fail() {
   printf 'RATAHQ_CI_CONTROLLER_REFUSED: %s\n' "$*" >&2
@@ -50,6 +53,30 @@ github() {
       -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' \
       "https://api.github.com/repos/$REPO_SLUG/$path"
 }
+
+# 0. Sweep gate leftovers. Gate scripts remove their containers on exit, but a cancelled job
+# can be SIGKILLed first, and one leftover RataHQ-named container makes every runner cleanup
+# refuse (2026-09-26: 98 unreaped runners filled the disk). Every gate step is time-bounded
+# far below STALE_GATE_SECONDS, so an older labelled object has no live owner; an in-use
+# volume refuses removal regardless.
+stale_before=$(( $(date +%s) - STALE_GATE_SECONDS ))
+older_than_cutoff() {
+  local created
+  created=$(date -d "$1" +%s 2>/dev/null) || return 1
+  (( created < stale_before ))
+}
+swept=0
+for label in ratahq.production-consumer.gate ratahq.production-consumer.process \
+    ratahq.benchmark-concurrency; do
+  for id in $(docker ps -aq --filter "label=$label"); do
+    older_than_cutoff "$(docker inspect --format '{{.Created}}' "$id")" || continue
+    docker rm -f "$id" >/dev/null 2>&1 && swept=$((swept + 1))
+  done
+done
+for volume in $(docker volume ls -q --filter label=ratahq.production-consumer.process-volume); do
+  older_than_cutoff "$(docker volume inspect --format '{{.CreatedAt}}' "$volume")" || continue
+  docker volume rm "$volume" >/dev/null 2>&1 && swept=$((swept + 1))
+done
 
 # 1. Reap finished per-run runners.
 reaped=0
@@ -107,5 +134,5 @@ if ((want > 0)); then
   done
 fi
 
-printf 'RATAHQ_CI_CONTROLLER_TICK demand=%s active=%s busy=%s reaped=%s booted=%s\n' \
-  "$demand" "$active" "$busy" "$reaped" "$booted"
+printf 'RATAHQ_CI_CONTROLLER_TICK demand=%s active=%s busy=%s reaped=%s booted=%s swept=%s\n' \
+  "$demand" "$active" "$busy" "$reaped" "$booted" "$swept"

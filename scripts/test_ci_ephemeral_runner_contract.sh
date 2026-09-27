@@ -190,6 +190,9 @@ if grep -nE -- '-H[ =]?"?Authorization|--token[ =]|-u [^ ]*:' "$CONTROLLER"; the
 # It refuses a token file that is not root-owned 0600 and never boots past its bound.
 grep -Fq "== 0:600 ]]" "$CONTROLLER"
 grep -Fq 'MAX_RUNNERS - active' "$CONTROLLER"
+# It sweeps only labelled gate leftovers, and only past a fixed age.
+grep -Fq 'readonly STALE_GATE_SECONDS=7200' "$CONTROLLER"
+grep -Fq 'docker ps -aq --filter "label=$label"' "$CONTROLLER"
 echo RATAHQ_EPHEMERAL_CONTROLLER_OK
 
 echo RATAHQ_EPHEMERAL_RUNNER_CONTRACT_OK
