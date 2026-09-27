@@ -75,7 +75,8 @@ run_bounded 300 docker run --detach --rm \
     --env "POSTGRES_USER=$DATABASE_USER" \
     --env "POSTGRES_PASSWORD=$DATABASE_PASSWORD" \
     --env "POSTGRES_DB=$DATABASE_NAME" \
-    "$POSTGRES_IMAGE" >/dev/null || refuse 'disposable PostgreSQL container did not start'
+    "$POSTGRES_IMAGE" -c max_pred_locks_per_transaction=256 >/dev/null \
+    || refuse 'disposable PostgreSQL container did not start'
 
 ready=0
 server_version=
