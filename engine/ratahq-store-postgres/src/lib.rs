@@ -379,10 +379,11 @@ impl PostgresStore {
         F: FnMut(&mut PgConnection) -> AttemptFuture<'_, T> + Send,
         T: Send,
     {
-        let mut transaction = self.writer.begin().await?;
-        // First statement in the transaction, so this is always accepted.
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
-            .execute(&mut *transaction)
+        // The isolation level rides on BEGIN itself: one round trip, and the same guarantee as
+        // a `SET TRANSACTION` issued as the transaction's first statement.
+        let mut transaction = self
+            .writer
+            .begin_with("BEGIN ISOLATION LEVEL SERIALIZABLE")
             .await?;
         let value = attempt(&mut transaction).await?;
         // Failure here is the ambiguous case documented at the crate root: the transaction
@@ -1568,12 +1569,40 @@ impl Store for PostgresStore {
             let records = records.clone();
             Box::pin(async move {
                 let key = &operation.key;
-                // An expired row is past the replay horizon even while the amortized purge
-                // has not reached it: it neither replays nor conflicts, and the key binds
-                // fresh. Releasing it first keeps the disposition read below exact.
-                sqlx::query(
-                    "DELETE FROM operations WHERE operator_principal = $1 AND client_id = $2 AND application_id = $3 AND tenant_id = $4 \
-                     AND api_major = $5 AND operation_kind = $6 AND idempotency_key = $7 AND created_at_unix_seconds < $8",
+                // One statement, one round trip, for the whole disposition read. The DELETE
+                // releases an expired row for this key: it is past the replay horizon even
+                // while the amortized purge has not reached it, so it neither replays nor
+                // conflicts and the key binds fresh. Sibling WITH queries share one snapshot
+                // and do not see that DELETE, so `existing` excludes expired rows itself —
+                // the key is the primary key, so this is exactly the row a read after the
+                // release would find. Operation disposition is still decided before the
+                // revision fence, so a committed request stays retryable with its original
+                // exact result even after unrelated operator state has advanced. The service
+                // snapshot row lock serializes this operator's appends, including the empty
+                // ledger. Do not lock contribution rows: FOR UPDATE would require UPDATE
+                // privileges on the append-only table.
+                let disposition = sqlx::query(
+                    "WITH released AS ( \
+                         DELETE FROM operations WHERE operator_principal = $1 AND client_id = $2 AND application_id = $3 \
+                         AND tenant_id = $4 AND api_major = $5 AND operation_kind = $6 AND idempotency_key = $7 \
+                         AND created_at_unix_seconds < $8), \
+                     existing AS ( \
+                         SELECT operation_id, semantic_fingerprint_sha256, created_at_unix_seconds, result_bytes, result_sha256 \
+                         FROM operations WHERE operator_principal = $1 AND client_id = $2 AND application_id = $3 \
+                         AND tenant_id = $4 AND api_major = $5 AND operation_kind = $6 AND idempotency_key = $7 \
+                         AND created_at_unix_seconds >= $8 FOR UPDATE), \
+                     current_revision AS ( \
+                         SELECT revision FROM service_snapshots WHERE operator_principal = $1 FOR UPDATE), \
+                     last_record AS ( \
+                         SELECT sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256, \
+                         projection_grant_id, projection_purpose, projection_recipient, \
+                         projection_consent_start::text AS projection_consent_start, \
+                         projection_consent_end::text AS projection_consent_end, \
+                         projection_activity_at::text AS projection_activity_at, \
+                         projection_confidential, projection_signal_type, projection_state \
+                         FROM contribution_records WHERE operator_principal = $1 ORDER BY sequence DESC LIMIT 1) \
+                     SELECT existing.*, current_revision.revision, last_record.* FROM (SELECT) AS one \
+                     LEFT JOIN existing ON TRUE LEFT JOIN current_revision ON TRUE LEFT JOIN last_record ON TRUE",
                 )
                 .bind(&operator)
                 .bind(&key.client_id)
@@ -1583,40 +1612,20 @@ impl Store for PostgresStore {
                 .bind(&key.operation_kind)
                 .bind(&key.idempotency_key)
                 .bind(cutoff)
-                .execute(&mut *connection)
+                .fetch_one(&mut *connection)
                 .await?;
-                // Operation disposition precedes the revision fence. This makes a committed
-                // request retryable with its original exact result even after unrelated
-                // operator state has advanced.
-                let existing = sqlx::query(
-                    "SELECT operation_id, semantic_fingerprint_sha256, created_at_unix_seconds, result_bytes, result_sha256 \
-                     FROM operations WHERE operator_principal = $1 AND client_id = $2 AND application_id = $3 AND tenant_id = $4 \
-                     AND api_major = $5 AND operation_kind = $6 AND idempotency_key = $7 FOR UPDATE",
-                )
-                .bind(&operator)
-                .bind(&key.client_id)
-                .bind(&key.application_id)
-                .bind(&key.tenant_id)
-                .bind(&key.api_major)
-                .bind(&key.operation_kind)
-                .bind(&key.idempotency_key)
-                .fetch_optional(&mut *connection)
-                .await?;
-                let current: Option<i64> = sqlx::query_scalar(
-                    "SELECT revision FROM service_snapshots WHERE operator_principal = $1 FOR UPDATE",
-                )
-                .bind(&operator)
-                .fetch_optional(&mut *connection)
-                .await?;
+                let current: Option<i64> = disposition.try_get("revision").map_err(read_failed)?;
                 let current = current.map(revision_from_row).transpose()?;
-                if let Some(row) = existing {
-                    let fingerprint: String = row.try_get("semantic_fingerprint_sha256").map_err(read_failed)?;
+                let existing_id: Option<String> =
+                    disposition.try_get("operation_id").map_err(read_failed)?;
+                if existing_id.is_some() {
+                    let fingerprint: String = disposition.try_get("semantic_fingerprint_sha256").map_err(read_failed)?;
                     if fingerprint != operation.semantic_fingerprint_sha256 {
                         return Err(AttemptError::Refused(StoreError::IdempotencyConflict {
                             key: key.idempotency_key.clone(),
                         }));
                     }
-                    let existing = operation_row(&row, key.clone())?;
+                    let existing = operation_row(&disposition, key.clone())?;
                     let revision = current.ok_or_else(|| StoreError::Backend {
                         reason: "operation exists without an operator service revision".to_owned(),
                     })?;
@@ -1631,20 +1640,10 @@ impl Store for PostgresStore {
                         found: current.map(|revision| revision.0),
                     }));
                 }
-                // The service snapshot row lock serializes this operator's appends, including
-                // the empty ledger. Do not lock contribution rows: FOR UPDATE would require
-                // UPDATE privileges on the append-only table.
-                let last = sqlx::query(
-                    "SELECT sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256, \
-                     projection_grant_id, projection_purpose, projection_recipient, \
-                     projection_consent_start::text, projection_consent_end::text, projection_activity_at::text, \
-                     projection_confidential, projection_signal_type, projection_state \
-                     FROM contribution_records WHERE operator_principal = $1 ORDER BY sequence DESC LIMIT 1",
-                )
-                .bind(&operator)
-                .fetch_optional(&mut *connection)
-                .await?
-                .as_ref().map(contribution_row).transpose()?;
+                let last_sequence: Option<i64> = disposition.try_get("sequence").map_err(read_failed)?;
+                let last = last_sequence
+                    .map(|_| contribution_row(&disposition))
+                    .transpose()?;
                 let actual = last.as_ref().map_or(0, |row| row.sequence);
                 let mut chain_head = last.map_or_else(contribution_chain_genesis_sha256, |row| row.chain_sha256);
                 if actual != expected_record_count {
@@ -1660,31 +1659,35 @@ impl Store for PostgresStore {
                 // purges at most MAX_OPERATION_PURGE_PER_COMMIT expired rows, oldest
                 // first via the retention index, so the first commit after a long idle
                 // gap cannot turn the purge into an O(backlog) statement inside the
-                // latency path. Later commits drain the remainder.
-                sqlx::query(
-                    "DELETE FROM operations WHERE ctid IN ( \
-                     SELECT ctid FROM operations \
-                     WHERE operator_principal = $1 AND created_at_unix_seconds < $2 \
-                     ORDER BY created_at_unix_seconds LIMIT $3)",
+                // latency path. Later commits drain the remainder. The purge and the
+                // snapshot replacement touch different tables and share one round trip;
+                // the row exists and is locked (the fence above found it), so the
+                // replacement is an in-place UPDATE of exactly that row.
+                let replaced = sqlx::query(
+                    "WITH purged AS ( \
+                         DELETE FROM operations WHERE ctid IN ( \
+                         SELECT ctid FROM operations \
+                         WHERE operator_principal = $1 AND created_at_unix_seconds < $2 \
+                         ORDER BY created_at_unix_seconds LIMIT $3)) \
+                     UPDATE service_snapshots SET snapshot_bytes = $4, snapshot_sha256 = $5, revision = $6 \
+                     WHERE operator_principal = $1",
                 )
                 .bind(&operator)
                 .bind(cutoff)
                 .bind(purge_limit)
-                .execute(&mut *connection)
-                .await?;
-                sqlx::query("DELETE FROM service_snapshots WHERE operator_principal = $1")
-                    .bind(&operator)
-                    .execute(&mut *connection)
-                    .await?;
-                sqlx::query(
-                    "INSERT INTO service_snapshots (operator_principal, snapshot_bytes, snapshot_sha256, revision) VALUES ($1, $2, $3, $4)",
-                )
-                .bind(&operator)
                 .bind(&bytes)
                 .bind(&snapshot_digest)
                 .bind(revision_for_row(next)?)
                 .execute(&mut *connection)
                 .await?;
+                if replaced.rows_affected() != 1 {
+                    return Err(AttemptError::Refused(StoreError::NotCommitted {
+                        reason: format!(
+                            "the locked service snapshot row was not replaced ({} rows)",
+                            replaced.rows_affected()
+                        ),
+                    }));
+                }
                 // Identifier reuse does not wait for the amortized purge: probe the id
                 // binding first, so an id whose only binding is expired rebinds on this
                 // commit instead of tripping the unique index on a row a later commit
@@ -1714,35 +1717,8 @@ impl Store for PostgresStore {
                     .execute(&mut *connection)
                     .await?;
                 }
-                sqlx::query(
-                    "INSERT INTO operations (operator_principal, client_id, application_id, tenant_id, api_major, operation_kind, idempotency_key, operation_id, semantic_fingerprint_sha256, created_at_unix_seconds, result_bytes, result_sha256) \
-                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
-                )
-                .bind(&operator)
-                .bind(&key.client_id)
-                .bind(&key.application_id)
-                .bind(&key.tenant_id)
-                .bind(&key.api_major)
-                .bind(&key.operation_kind)
-                .bind(&key.idempotency_key)
-                .bind(&operation.operation_id)
-                .bind(&operation.semantic_fingerprint_sha256)
-                .bind(i64::try_from(operation.created_at_unix_seconds).map_err(|_| StoreError::RecordRefused {
+                let created_at = i64::try_from(operation.created_at_unix_seconds).map_err(|_| StoreError::RecordRefused {
                     reason: "operation creation time is not PostgreSQL-representable".to_owned(),
-                })?)
-                .bind(&operation.result_bytes)
-                .bind(&result_digest)
-                .execute(&mut *connection)
-                .await.map_err(|error| {
-                    if error.as_database_error().is_some_and(|database|
-                        database.is_unique_violation() && database.constraint() == Some("operations_by_id")
-                    ) {
-                        AttemptError::Refused(StoreError::RecordRefused {
-                            reason: "operation id is already bound to a different operation key".to_owned(),
-                        })
-                    } else {
-                        AttemptError::from(error)
-                    }
                 })?;
                 let mut sequence = expected_record_count;
                 let mut sequences = Vec::with_capacity(records.len());
@@ -1759,27 +1735,65 @@ impl Store for PostgresStore {
                     );
                     chain_heads.push(chain_head.clone());
                 }
-                if let (Some(first), Some(last)) = (sequences.first(), sequences.last()) {
-                    // One parameterized ledger insert for the entire atomic batch. Every
-                    // version and chain step is retained, including repeated claim keys.
+                // The operation row and, when there are any, the whole atomic ledger batch in
+                // one round trip. The ledger insert reads the operation insert's RETURNING
+                // row, so the operation row is written first, as before. Every version and
+                // chain step is retained, including repeated claim keys.
+                let inserted = if sequences.is_empty() {
                     sqlx::query(
-                        r#"INSERT INTO contribution_records
+                        "INSERT INTO operations (operator_principal, client_id, application_id, tenant_id, api_major, operation_kind, idempotency_key, operation_id, semantic_fingerprint_sha256, created_at_unix_seconds, result_bytes, result_sha256) \
+                         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+                    )
+                    .bind(&operator)
+                    .bind(&key.client_id)
+                    .bind(&key.application_id)
+                    .bind(&key.tenant_id)
+                    .bind(&key.api_major)
+                    .bind(&key.operation_kind)
+                    .bind(&key.idempotency_key)
+                    .bind(&operation.operation_id)
+                    .bind(&operation.semantic_fingerprint_sha256)
+                    .bind(created_at)
+                    .bind(&operation.result_bytes)
+                    .bind(&result_digest)
+                    .execute(&mut *connection)
+                    .await
+                } else {
+                    sqlx::query(
+                        r#"WITH operation AS (
+                            INSERT INTO operations (operator_principal, client_id, application_id, tenant_id, api_major,
+                                operation_kind, idempotency_key, operation_id, semantic_fingerprint_sha256,
+                                created_at_unix_seconds, result_bytes, result_sha256)
+                            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+                            RETURNING operator_principal)
+                        INSERT INTO contribution_records
                             (operator_principal, sequence, kind, record_key, scope_key, record_bytes,
                              record_sha256, chain_sha256, projection_grant_id, projection_purpose,
                              projection_recipient, projection_consent_start, projection_consent_end,
                              projection_activity_at, projection_confidential, projection_signal_type, projection_state)
-                        SELECT $1, sequence, kind, record_key, scope_key, record_bytes,
+                        SELECT operation.operator_principal, sequence, kind, record_key, scope_key, record_bytes,
                             record_sha256, chain_sha256, grant_id, purpose, recipient,
                             consent_start::numeric, consent_end::numeric, activity_at::numeric,
                             confidential, signal_type, state
-                        FROM unnest($2::bigint[], $3::text[], $4::text[], $5::text[], $6::bytea[],
-                            $7::text[], $8::text[], $9::text[], $10::text[], $11::text[],
-                            $12::text[], $13::text[], $14::text[], $15::boolean[], $16::text[], $17::text[])
+                        FROM operation, unnest($13::bigint[], $14::text[], $15::text[], $16::text[], $17::bytea[],
+                            $18::text[], $19::text[], $20::text[], $21::text[], $22::text[],
+                            $23::text[], $24::text[], $25::text[], $26::boolean[], $27::text[], $28::text[])
                         AS batch(sequence, kind, record_key, scope_key, record_bytes, record_sha256,
                             chain_sha256, grant_id, purpose, recipient, consent_start, consent_end,
                             activity_at, confidential, signal_type, state)"#,
                     )
                     .bind(&operator)
+                    .bind(&key.client_id)
+                    .bind(&key.application_id)
+                    .bind(&key.tenant_id)
+                    .bind(&key.api_major)
+                    .bind(&key.operation_kind)
+                    .bind(&key.idempotency_key)
+                    .bind(&operation.operation_id)
+                    .bind(&operation.semantic_fingerprint_sha256)
+                    .bind(created_at)
+                    .bind(&operation.result_bytes)
+                    .bind(&result_digest)
                     .bind(&sequences)
                     .bind(records.iter().map(|(record, _)| contribution_kind_name(record.kind)).collect::<Vec<_>>())
                     .bind(records.iter().map(|(record, _)| record.record_key.as_str()).collect::<Vec<_>>())
@@ -1797,25 +1811,63 @@ impl Store for PostgresStore {
                     .bind(records.iter().map(|(record, _)| record.projection.as_ref().map(|fields| fields.signal_type.as_str())).collect::<Vec<_>>())
                     .bind(records.iter().map(|(record, _)| record.projection.as_ref().map(|fields| contribution_projection_state_name(fields.state))).collect::<Vec<_>>())
                     .execute(&mut *connection)
-                    .await?;
-                    if records.iter().any(|(record, _)| record.projection.is_some()) {
-                        sqlx::query("SELECT contribution_projection_apply($1, $2, $3)")
-                            .bind(&operator)
-                            .bind(first)
-                            .bind(last)
-                            .execute(&mut *connection)
-                            .await?;
+                    .await
+                };
+                let inserted = inserted.map_err(|error| {
+                    if error.as_database_error().is_some_and(|database|
+                        database.is_unique_violation() && database.constraint() == Some("operations_by_id")
+                    ) {
+                        AttemptError::Refused(StoreError::RecordRefused {
+                            reason: "operation id is already bound to a different operation key".to_owned(),
+                        })
+                    } else {
+                        AttemptError::from(error)
+                    }
+                })?;
+                let expected_rows = u64::try_from(sequences.len().max(1)).unwrap_or(u64::MAX);
+                if inserted.rows_affected() != expected_rows {
+                    return Err(AttemptError::Refused(StoreError::NotCommitted {
+                        reason: format!(
+                            "the operation and ledger insert wrote {} rows, not {expected_rows}",
+                            inserted.rows_affected()
+                        ),
+                    }));
+                }
+                let event = to_json(&StoreEvent::ServiceSnapshotReplaced {
+                    operator_principal: operator.clone(),
+                    service_snapshot_sha256: snapshot_digest,
+                })?;
+                match (sequences.first(), sequences.last()) {
+                    (Some(first), Some(last)) if records.iter().any(|(record, _)| record.projection.is_some()) => {
+                        // The journal append rides with the projection update: a
+                        // data-modifying WITH query always runs to completion, and it reads
+                        // and extends the gapless sequence exactly as `append_journal` does.
+                        // The function touches neither the journal nor any row read here.
+                        sqlx::query(
+                            r#"WITH appended AS (
+                                INSERT INTO journal ("sequence", recorded_at_unix_seconds, event)
+                                SELECT COALESCE(MAX("sequence"), 0) + 1, $4, $5 FROM journal)
+                            SELECT contribution_projection_apply($1, $2, $3)"#,
+                        )
+                        .bind(&operator)
+                        .bind(first)
+                        .bind(last)
+                        .bind(recorded_at)
+                        .bind(event)
+                        .execute(&mut *connection)
+                        .await?;
+                    }
+                    _ => {
+                        sqlx::query(
+                            r#"INSERT INTO journal ("sequence", recorded_at_unix_seconds, event)
+                               SELECT COALESCE(MAX("sequence"), 0) + 1, $1, $2 FROM journal"#,
+                        )
+                        .bind(recorded_at)
+                        .bind(event)
+                        .execute(&mut *connection)
+                        .await?;
                     }
                 }
-                append_journal(
-                    connection,
-                    recorded_at,
-                    StoreEvent::ServiceSnapshotReplaced {
-                        operator_principal: operator,
-                        service_snapshot_sha256: snapshot_digest,
-                    },
-                )
-                .await?;
                 Ok(AtomicServiceOperationOutcome::Committed { revision: next })
             })
         })
