@@ -475,7 +475,16 @@ Take a backup (below) before the roll, confirm the loaded image ids equal the lo
 verify afterwards with `docker compose ps`, the `listening` log event, all four
 `ratahq_readiness` gauges at 1 on the internal `/metrics`, Prometheus `/api/v1/targets` reporting
 the `ratahq` job `up`, a public `404` for `/metrics`, `check-edge-policy.sh`, and
-`check-shell-edge-policy.sh`.
+`check-shell-edge-policy.sh`. On the host, which has no name entry for the development domain,
+both checks need the origin, the edge root and a resolve override:
+
+```sh
+export DEVELOPMENT_EDGE_CA=$PWD/runtime/edge-root.crt
+DEVELOPMENT_RESOLVE=<domain>:443:127.0.0.1 \
+  ../../scripts/development/check-edge-policy.sh https://<domain>
+DEVELOPMENT_RESOLVE=shell.<domain>:443:127.0.0.1 \
+  ../../scripts/development/check-shell-edge-policy.sh https://shell.<domain>
+```
 
 ### Stored-format cutovers start a fresh ledger
 

@@ -93,8 +93,10 @@ SELECT pg_export_snapshot();
 \\! touch /tmp/ratahq-pg-snapshot.ready
 SELECT pg_sleep(1800);
 COMMIT;
-EOF" >/dev/null &
+EOF" >/dev/null 2>"$tmp/holder.stderr" &
 hold_pid=$!
+# The holder is always ended by pg_terminate_backend, so its "server closed the connection"
+# stderr is expected noise; it is shown only when the holder dies before exporting.
 # Ends the snapshot-holding session server-side (the client is a Compose child that a signal
 # does not reliably reach), then reaps the client.
 release_holder() {
@@ -115,6 +117,7 @@ for _ in $(seq 1 100); do
         break
     fi
     if ! kill -0 "$hold_pid" 2>/dev/null; then
+        cat -- "$tmp/holder.stderr" >&2 2>/dev/null || true
         refuse "snapshot holder exited before exporting a snapshot"
     fi
     sleep 0.1
