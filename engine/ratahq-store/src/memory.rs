@@ -30,7 +30,8 @@ use crate::{
     check_evidence_erasure_request, check_evidence_record_envelope,
     check_evidence_transition_envelope, check_operation, check_operation_key,
     check_sealed_service_snapshot, check_stored_contribution_record, content_sha256,
-    contribution_chain_genesis_sha256, contribution_chain_step_sha256, contribution_record_sha256,
+    contribution_chain_genesis_sha256, contribution_chain_step_sha256,
+    contribution_projection_row_admitted, contribution_record_sha256,
 };
 struct MemoryOperation {
     record: OperationRecord,
@@ -638,6 +639,7 @@ impl Store for InMemoryStore {
             };
             let mut counts_by_type: BTreeMap<&str, ContributionProjectionCounts> = BTreeMap::new();
             let maximum = usize::from(query.limit) + 1;
+            let mut page_bytes = 0_usize;
             for row in latest.into_values() {
                 let fields = row.projection.as_ref().ok_or_else(|| StoreError::Backend {
                     reason: format!(
@@ -673,12 +675,14 @@ impl Store for InMemoryStore {
                     reason: "contribution projection count is exhausted".to_owned(),
                 })?;
                 if page.records.len() < maximum
+                    && contribution_projection_row_admitted(page.records.len(), page_bytes)
                     && query
                         .after_record_key
                         .as_deref()
                         .is_none_or(|cursor| row.record_key.as_str() > cursor)
                 {
                     check_stored_contribution_record(row)?;
+                    page_bytes = page_bytes.saturating_add(row.record_bytes.len());
                     page.records.push(row.clone());
                 }
             }
@@ -1317,6 +1321,13 @@ mod tests {
     #[tokio::test]
     async fn contribution_projection_obeys_shared_store_contract() {
         crate::check_contribution_projection_store_conformance(&InMemoryStore::new())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn contribution_projection_pages_are_bounded_by_stored_bytes() {
+        crate::check_contribution_projection_byte_budget_conformance(&InMemoryStore::new())
             .await
             .unwrap();
     }

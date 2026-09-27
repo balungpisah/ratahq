@@ -2084,6 +2084,65 @@ async fn passport_pages_keep_global_counts_and_latest_lifecycle_dispositions() {
 }
 
 #[tokio::test]
+async fn passport_pages_split_large_claims_by_stored_bytes_without_loss() {
+    let (mut service, token) = onboarded().await;
+    // Each claim stores about 390 KiB, so three exceed the 1 MiB page budget long before
+    // the count limit of 200 is reached.
+    let claim_ids = (0..6)
+        .map(|index| format!("claim-large-{index}"))
+        .collect::<Vec<_>>();
+    for (index, claim_id) in claim_ids.iter().enumerate() {
+        let mut claim = typed_claim(claim_id);
+        claim.envelope.evidence_uris = (0..200)
+            .map(|uri| format!("test://evidence/{index}/{uri}/{}", "x".repeat(1_900)))
+            .collect();
+        service
+            .submit_typed_claim(
+                &token,
+                SubmitTypedClaimCommand {
+                    idempotency_key: command_key(&format!("large-admit-{index}")),
+                    created_at_unix_seconds: NOW,
+                    expected_participation_epoch: 1,
+                    claim,
+                },
+                NOW,
+            )
+            .await
+            .unwrap();
+    }
+    let mut request = projection_request();
+    request.limit = Some(200);
+    let mut emitted = Vec::new();
+    let mut page_sizes = Vec::new();
+    loop {
+        let page = service
+            .owner_presented_passport_projection(&token, request.clone(), || NOW)
+            .await
+            .unwrap();
+        assert!(!page.signals.is_empty(), "every page makes progress");
+        assert_eq!(page.counts_by_type["test:affirmation/v1"].active, 6);
+        page_sizes.push(page.signals.len());
+        emitted.extend(
+            page.signals
+                .iter()
+                .map(|signal| signal.claim.claim_id.clone()),
+        );
+        match page.next_cursor {
+            Some(cursor) => {
+                assert_eq!(Some(&cursor), emitted.last());
+                request.after_claim_id = Some(cursor);
+            }
+            None => break,
+        }
+    }
+    assert_eq!(
+        emitted, claim_ids,
+        "no claim lost or duplicated across pages"
+    );
+    assert_eq!(page_sizes, [2, 2, 2]);
+}
+
+#[tokio::test]
 async fn passport_keeps_purpose_confidentiality_and_empty_match_semantics() {
     let (mut service, token) = onboarded().await;
     let mut confidential = typed_claim("claim-confidential-living");

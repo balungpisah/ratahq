@@ -2472,6 +2472,15 @@ async fn contribution_projection_matches_reference_contract() {
 }
 
 #[tokio::test]
+async fn contribution_projection_pages_are_bounded_by_stored_bytes() {
+    let harness = required_harness().await;
+    ratahq_store::check_contribution_projection_byte_budget_conformance(&harness.store)
+        .await
+        .unwrap();
+    harness.teardown().await;
+}
+
+#[tokio::test]
 async fn contribution_records_are_atomic_fenced_replay_safe_and_digest_checked() {
     let harness = required_harness().await;
     let store = &harness.store;

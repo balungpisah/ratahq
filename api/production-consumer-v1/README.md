@@ -54,8 +54,10 @@ superseded, revoked, and expired payloads are not disclosed. Confidential safety
 restricted to the safety purpose. Missing records do not manufacture declared inactivity or
 not-disclosure, and this surface does not claim a cross-platform global subject merge.
 
-Pages use stable claim-ID ordering. `limit` defaults to 50 and must be from 1 through 200;
-`after_claim_id` is the preceding page's `next_cursor`. Counts describe the complete authorized
+Pages use stable claim-ID ordering. `limit` defaults to 50 and must be from 1 through 200.
+It is a maximum: a page also stops once its stored claims total 1 MiB, always returning at least
+one signal, so a short page with a `next_cursor` is not the end of the selection. Continue until
+`next_cursor` is null; `after_claim_id` is the preceding page's `next_cursor`. Counts describe the complete authorized
 selection, not merely the current page, and are neither rankings nor a whole-person number.
 
 Typed-claim submission additionally requires `Owner-Presentation-Grant-Id`. This URL-safe opaque
