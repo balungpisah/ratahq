@@ -262,8 +262,7 @@ shell.{$DEVELOPMENT_DOMAIN} {
 # The second name is the public operator alias (empty deployments keep the
 # unroutable default): OAuth providers refuse private redirect domains, so the
 # SSO callback lives on this name while the .internal name keeps working.
-operator.{$DEVELOPMENT_DOMAIN}, {$OPERATOR_PUBLIC_HOST} {
-	tls internal
+(operator_site) {
 
 	request_body {
 		max_size 1MiB
@@ -387,4 +386,16 @@ operator.{$DEVELOPMENT_DOMAIN}, {$OPERATOR_PUBLIC_HOST} {
 	handle {
 		respond 404
 	}
+}
+
+# The .internal name stays on the local CA; the public alias must get a public
+# certificate (browsers and the OAuth redirect refuse the local CA), so it has
+# its own block without `tls internal`, as the public tenant site does.
+operator.{$DEVELOPMENT_DOMAIN} {
+	tls internal
+	import operator_site
+}
+
+{$OPERATOR_PUBLIC_HOST} {
+	import operator_site
 }
