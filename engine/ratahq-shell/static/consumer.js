@@ -1104,6 +1104,9 @@ function handleClaimHandoff(data, payload) {
     recipient: typeof claim.context_ref === "string" ? claim.context_ref : null,
     periodStart: typeof period.from === "string" ? period.from.slice(0, 10) : null,
     periodEnd: typeof period.to === "string" ? period.to.slice(0, 10) : null,
+    // Claims may omit period; the projection still requires recorded_at inside the
+    // query window, so keep its day as the fallback period to widen toward.
+    recordedAt: typeof claim.recorded_at === "string" ? claim.recorded_at.slice(0, 10) : null,
   } : null;
   setHidden(el.claimHandoff, !claimId);
 }
@@ -1155,13 +1158,15 @@ function useClaimInPassport() {
   // never narrow a range the caller set. YYYY-MM-DD compares as text, and a
   // malformed claim timestamp is skipped rather than blanking a field.
   const validDay = (value) => /^\d{4}-\d{2}-\d{2}$/.test(value);
-  if (validDay(last.periodStart ?? "") && has(el.periodStart) && (el.periodStart.value.trim() === "" || el.periodStart.value > last.periodStart)) {
-    el.periodStart.value = last.periodStart;
+  const coverStart = last.periodStart || last.recordedAt;
+  const coverEnd = last.periodEnd || last.recordedAt;
+  if (validDay(coverStart ?? "") && has(el.periodStart) && (el.periodStart.value.trim() === "" || el.periodStart.value > coverStart)) {
+    el.periodStart.value = coverStart;
     setInvalid(el.periodStart, false);
     touched += 1;
   }
-  if (validDay(last.periodEnd ?? "") && has(el.periodEnd) && (el.periodEnd.value.trim() === "" || el.periodEnd.value < last.periodEnd)) {
-    el.periodEnd.value = last.periodEnd;
+  if (validDay(coverEnd ?? "") && has(el.periodEnd) && (el.periodEnd.value.trim() === "" || el.periodEnd.value < coverEnd)) {
+    el.periodEnd.value = coverEnd;
     setInvalid(el.periodEnd, false);
     touched += 1;
   }
