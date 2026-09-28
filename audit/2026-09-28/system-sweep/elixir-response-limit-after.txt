@@ -1,0 +1,11 @@
+Compiling 2 files (.ex)
+SDK result after oversized headers (nil means still buffering/waiting): {:ok,
+ {:error,
+  %RatahqConsumer.Error{
+    message: "response exceeded the 4 MiB bound",
+    code: nil,
+    status: nil,
+    type: nil,
+    request_id: nil,
+    reason: :response_too_large
+  }}}

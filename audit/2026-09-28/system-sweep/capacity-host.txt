@@ -1,0 +1,3 @@
+Apple M1 Pro
+17179869184
+aarch64 8 CPUs 8319770624 bytes

@@ -1,0 +1,15 @@
+---- remediation_sweep_oidc_callback_requires_the_initiating_browser stdout ----
+
+thread 'remediation_sweep_oidc_callback_requires_the_initiating_browser' (282166662) panicked at ratahq-shell/tests/operator_oidc.rs:431:5:
+assertion `left == right` failed
+  left: 302
+ right: 400
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    remediation_sweep_oidc_callback_requires_the_initiating_browser
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 16 filtered out; finished in 2.76s
+
+error: test failed, to rerun pass `-p ratahq-shell --test operator_oidc`

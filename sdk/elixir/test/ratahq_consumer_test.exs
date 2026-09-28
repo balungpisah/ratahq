@@ -572,8 +572,8 @@ defmodule RatahqConsumerTest do
   end
 
   # Keep-alive TLS server; `route` maps each request line to
-  # `{delay_ms, body}`. Keep-alive matters: :httpc only queues requests
-  # behind busy connections it can reuse.
+  # `{delay_ms, body}`. Supporting reuse preserves the original regression:
+  # transports with a shared connection pool can queue mints behind reads.
   defp tls_router(server_config, route) do
     {:ok, listen} = :ssl.listen(0, server_config ++ [:binary, active: false, reuseaddr: true])
     {:ok, {_, port}} = :ssl.sockname(listen)
@@ -627,7 +627,7 @@ defmodule RatahqConsumerTest do
         cacerts: cacerts
       )
 
-    # Warm keep-alive connections, then hold them with slow reads.
+    # Exercise repeated requests, then keep slow reads in flight.
     # expires_at 0 makes every checkout mint, so Session.token below mints
     # while the slow reads are in flight.
     warm = for i <- 1..3, do: Task.async(fn -> Session.dispute_state(session, "warm-#{i}") end)

@@ -6,6 +6,7 @@ publish.workspace = true
 description = "Declared account-control facts, server-revocable sessions, and bounded recovery"
 
 [dependencies]
+hex.workspace = true
 ed25519-dalek.workspace = true
 ratahq-engine.workspace = true
 serde.workspace = true

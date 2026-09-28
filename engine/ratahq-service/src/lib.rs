@@ -257,3 +257,5 @@ pub use service::{
     InstanceId, LocalGenesisApproval, RataHqService, RequestedPermission, SealedServiceState,
     ServiceConfig,
 };
+
+pub mod snapshot_capacity;

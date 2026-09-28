@@ -87,8 +87,8 @@ defmodule RatahqConsumer.Client do
 
   # Paths are appended to the origin by concatenation, so a query,
   # fragment, or userinfo would swallow or redirect every request path.
-  # :uri_string is what :httpc parses with; checking the raw string with
-  # it too refuses what URI.parse tolerates (whitespace, "host:443:80").
+  # Check with :uri_string too: it refuses malformed authorities that
+  # URI.parse tolerates (whitespace, "host:443:80").
   defp https_base?(raw) do
     uri = URI.parse(raw)
 

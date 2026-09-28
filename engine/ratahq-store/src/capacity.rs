@@ -10,14 +10,17 @@
 //! 3. Retained history (lifecycle transitions, credential epochs, identity events, authn
 //!    journals) is included in the partial estimate. Identity events and the authn journal have
 //!    no producer count cap besides `u64` exhaustion; they are fenced only by the encoded
-//!    publication budget.
+//!    publication budget in the store; the owning service now also counts canonical
+//!    payload bytes before staging copies and candidate encoding.
 //!
 //! The aggregate deliberately omits PDP policy/delegation payloads. It is therefore only a
 //! comparison of modelled component estimates with the budgets, never a complete-state fit
 //! assertion. Worst-case JSON expansion of estimated payload bytes does not make the estimate
 //! a lower bound for the complete composite.
 //!
-//! Hardware RSS and p95 write time are **unmeasured** here ([`CAPACITY_MEASUREMENT_RESIDUAL`]).
+//! A local constrained-container authority ramp is recorded in
+//! `audit/2026-09-28/system-sweep/snapshot-capacity.md`. Production/worst-case RSS and
+//! p95 remain unmeasured by this analytical model ([`CAPACITY_MEASUREMENT_RESIDUAL`]).
 //! Do not treat these constants as a proved latency or peak-allocation worst case.
 
 use base64::Engine;
@@ -46,10 +49,11 @@ pub const fn json_base64_string_encoded_len(payload_len: u64) -> u64 {
 /// budget even if field names grow slightly.
 pub const COMPLETE_COMPOSITE_ENVELOPE_RESERVE_BYTES: u64 = 4096;
 
-/// Explicit residual: no named benchmark host was supplied, so RSS and p95 write time are
-/// not claimed. CLOSE-05 remains the operational measurement gate.
-pub const CAPACITY_MEASUREMENT_RESIDUAL: &str = "UNMEASURED: peak RSS and p95 complete-snapshot write time on named hardware were not \
-     collected in this remediation. Do not treat MAX_*_BYTES as a proved runtime worst case.";
+/// Local fixtures do not establish the production/worst-case memory or latency bound.
+/// CLOSE-05 remains the deployed operational measurement gate.
+pub const CAPACITY_MEASUREMENT_RESIDUAL: &str = "UNMEASURED_WORST_CASE: local constrained-container authority fixtures are recorded in \
+    audit/2026-09-28/system-sweep/snapshot-capacity.md; deployed PostgreSQL/HTTP p95 and \
+    all-shape peak RSS still require the operational admission gate.";
 
 /// Declared producer collection maxima mirrored from owning crates. Changing a producer
 /// constant without updating this struct makes the generated model stale; tests compare the

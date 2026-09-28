@@ -1,0 +1,13 @@
+
+running 1 test
+test service::snapshot_capacity_tests::snapshot_capacity_profile ... CAPACITY count=2000 admission=Ok(()) build_ms=978
+CAPACITY write_p95_us=425765
+CAPACITY read_p95_us=403032
+CAPACITY restart_p95_us=934116
+CAPACITY raw_bytes=5396462 encoded_bytes=7196370
+CAPACITY VmHWM:	  365292 kB
+CAPACITY VmRSS:	  358252 kB
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 204 filtered out; finished in 8.83s
+

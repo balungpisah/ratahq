@@ -141,3 +141,31 @@ fn remediation_persist_07_publication_budget_boundary_is_exact() {
         "{error}"
     );
 }
+
+#[test]
+fn sweep_snapshot_encoding_refuses_unsafe_runtime_growth() {
+    // This is far below the old 512 MiB store ceiling, but cannot be admitted as
+    // authority state in the 512 MiB deployment's staging/restore envelope.
+    let state = sealed_state(
+        vec![0; 8 * 1024 * 1024],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        1,
+    );
+    assert!(
+        state.to_bytes().is_err(),
+        "must refuse before base64 encoding and copying payloads"
+    );
+}
+
+#[test]
+fn sweep_snapshot_decode_refuses_oversized_input_before_parsing() {
+    let bytes = vec![b' '; ratahq_store::MAX_SERVICE_SNAPSHOT_BYTES + 1];
+    assert!(matches!(
+        SealedServiceState::from_bytes(&bytes),
+        Err(ratahq_service::ServiceError::PersistenceFailed { .. })
+    ));
+}

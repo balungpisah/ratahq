@@ -29,6 +29,7 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [workspace.dependencies]
+hex = "0.4.3"
 ratahq-engine = { path = "ratahq-engine" }
 ratahq-store = { path = "ratahq-store" }
 ratahq-identity = { path = "ratahq-identity" }

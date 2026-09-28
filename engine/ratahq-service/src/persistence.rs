@@ -795,12 +795,54 @@ impl<S: Store> PersistedService<S> {
         self.service.preverify_client_assertion(request, now)
     }
 
+    /// Token issuance repeats authentication inside the durable command. Only a
+    /// configured management grant may use the recovery reserve, so a full ordinary
+    /// budget cannot prevent an operator from obtaining a token to revoke authority.
+    pub async fn exchange_client_assertion(
+        &mut self,
+        request: crate::client_auth::ClientAssertionRequest<'_>,
+        entropy: crate::client_auth::TokenEntropy,
+        now: u64,
+    ) -> Result<crate::client_auth::TokenOutcome, ServiceError> {
+        self.preverify_client_assertion(request.clone(), now)?;
+        let management = self
+            .service
+            .client_authority()
+            .grant(request.client_id)
+            .is_some_and(|grant| {
+                grant
+                    .scopes
+                    .iter()
+                    .any(|scope| scope == crate::consumer::MANAGEMENT_SCOPE)
+            });
+        let limit = if management {
+            crate::snapshot_capacity::MAX_AUTHORITY_BYTES
+        } else {
+            crate::snapshot_capacity::NORMAL_AUTHORITY_BYTES
+        };
+        self.run_with_capacity(limit, |owner| {
+            owner.exchange_client_assertion(request, entropy, now)
+        })
+        .await
+    }
+
     pub async fn commit<Outcome>(
         &mut self,
         command: impl FnOnce(&mut RataHqService) -> Result<Outcome, ServiceError>,
     ) -> Result<Outcome, ServiceError> {
         self.ensure_command_ready()?;
         self.run(command).await
+    }
+
+    /// Trusted in-process recovery/revocation only. This reserve is not available to
+    /// normal HTTP admission; all authority checks inside the command still apply.
+    pub async fn commit_recovery<Outcome>(
+        &mut self,
+        command: impl FnOnce(&mut RataHqService) -> Result<Outcome, ServiceError>,
+    ) -> Result<Outcome, ServiceError> {
+        self.ensure_command_ready()?;
+        self.run_with_capacity(crate::snapshot_capacity::MAX_AUTHORITY_BYTES, command)
+            .await
     }
 
     fn ensure_command_ready(&self) -> Result<(), ServiceError> {
@@ -887,7 +929,10 @@ impl<S: Store> PersistedService<S> {
         let prepared = self
             .service
             .prepare_client_lifecycle(presented_token, command, now)?;
-        self.run_consumer_operation(prepared, now, RataHqService::manage_client_lifecycle)
+        if let Some(original) = self.existing_consumer_operation(&prepared, now).await? {
+            return Ok(original);
+        }
+        self.commit_recovery(move |service| service.manage_client_lifecycle(prepared, now))
             .await
     }
 
@@ -1090,7 +1135,20 @@ impl<S: Store> PersistedService<S> {
         &mut self,
         command: impl FnOnce(&mut RataHqService) -> Result<Outcome, ServiceError>,
     ) -> Result<Outcome, ServiceError> {
+        self.run_with_capacity(crate::snapshot_capacity::NORMAL_AUTHORITY_BYTES, command)
+            .await
+    }
+
+    async fn run_with_capacity<Outcome>(
+        &mut self,
+        limit: usize,
+        command: impl FnOnce(&mut RataHqService) -> Result<Outcome, ServiceError>,
+    ) -> Result<Outcome, ServiceError> {
         self.ensure_not_poisoned()?;
+
+        // This pass borrows live authority and short-circuits before staging clones.
+        self.service
+            .check_snapshot_capacity(self.service.registry(), limit)?;
 
         let current_revision = self.revision.ok_or_else(|| ServiceError::StartRefused {
             detail: "a complete service command cannot be staged without a durable revision"
@@ -1132,6 +1190,7 @@ impl<S: Store> PersistedService<S> {
                 return Err(error);
             }
         };
+        candidate.check_capacity(limit)?;
         let stored = SealedServiceSnapshot {
             snapshot_bytes: candidate.to_bytes()?,
         };

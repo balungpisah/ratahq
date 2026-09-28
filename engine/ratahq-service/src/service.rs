@@ -792,12 +792,32 @@ impl RataHqService {
         self.seal_with_registry(&self.registry, revision)
     }
 
+    /// Count canonical authority bytes without cloning the growing collections.
+    pub(crate) fn check_snapshot_capacity(
+        &self,
+        registry: &ApplicationRegistry,
+        limit: usize,
+    ) -> Result<usize, ServiceError> {
+        let mut budget = crate::snapshot_capacity::Budget::new(limit);
+        let result = (|| {
+            self.identity.write_snapshot(&mut budget)?;
+            self.sessions.write_snapshot(&mut budget)?;
+            self.pdp.write_snapshot(&mut budget)?;
+            serde_json::to_writer(&mut budget, &self.directory)?;
+            registry.write_snapshot(&mut budget)?;
+            self.client_auth.write_snapshot(&mut budget)
+        })();
+        result.map_err(|_: serde_json::Error| crate::snapshot_capacity::refused(limit))?;
+        Ok(budget.used())
+    }
+
     /// Seal a detached registry candidate together with every other authoritative component.
     pub(crate) fn seal_with_registry(
         &self,
         registry: &ApplicationRegistry,
         revision: ratahq_store::SnapshotRevision,
     ) -> Result<SealedServiceState, ServiceError> {
+        self.check_snapshot_capacity(registry, crate::snapshot_capacity::MAX_AUTHORITY_BYTES)?;
         let Self {
             identity,
             sessions,
@@ -817,11 +837,11 @@ impl RataHqService {
         let sessions_sealed = sessions.seal(custody.authn_snapshot())?;
         let decisions_sealed = pdp.seal(custody.authz_snapshot())?;
         let registry_sealed = registry.seal(custody.registry_snapshot())?;
-        let client_authority =
-            serde_json::to_vec(&self.client_auth.snapshot()).map_err(|error| {
-                ServiceError::StartRefused {
-                    detail: format!("the client authority did not serialize: {error}"),
-                }
+        let mut client_authority = Vec::new();
+        self.client_auth
+            .write_snapshot(&mut client_authority)
+            .map_err(|error| ServiceError::StartRefused {
+                detail: format!("the client authority did not serialize: {error}"),
             })?;
 
         let binding_signature_hex =
@@ -933,6 +953,8 @@ impl RataHqService {
         candidate_revision: ratahq_store::SnapshotRevision,
         command: impl FnOnce(&mut Self) -> Result<Outcome, ServiceError>,
     ) -> Result<(Outcome, SealedServiceState, Option<PendingOperation>), ServiceError> {
+        // Refuse incompatible checkpoints before copying authority or verifying sessions.
+        checkpoint.check_capacity(crate::snapshot_capacity::MAX_AUTHORITY_BYTES)?;
         let live = self.detach_live_components(checkpoint)?;
         self.pending_operation = None;
         let expected_record_count = self.client_auth.contribution_record_count();
@@ -1290,6 +1312,7 @@ struct VerifiedComposite {
 
 impl VerifiedComposite {
     fn decode(custody: &ServiceCustody, sealed: &SealedServiceState) -> Result<Self, ServiceError> {
+        sealed.check_capacity(crate::snapshot_capacity::MAX_AUTHORITY_BYTES)?;
         // The binding is the only check that can tell a spliced composite from a state that
         // was actually sealed as one. It is recomputed over the sealed state's OWN revision,
         // which the signature therefore covers: rewriting the revision to match the store
@@ -1449,55 +1472,95 @@ const SEALED_SERVICE_STATE_FORMAT_VERSION: u32 = 8;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct SealedComponentWire {
-    #[serde(with = "crate::sealed_bytes::bytes")]
-    snapshot: Vec<u8>,
-    signature_hex: String,
+struct SealedComponentWire<B: AsRef<[u8]> + From<Vec<u8>> = Vec<u8>, S = String> {
+    #[serde(
+        serialize_with = "crate::sealed_bytes::bytes::serialize",
+        deserialize_with = "crate::sealed_bytes::bytes::deserialize_into"
+    )]
+    snapshot: B,
+    signature_hex: S,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct SealedServiceStateWire {
+struct SealedServiceStateWire<B: AsRef<[u8]> + From<Vec<u8>> = Vec<u8>, S = String> {
     format_version: u32,
-    identity: SealedComponentWire,
-    sessions: SealedComponentWire,
-    decisions: SealedComponentWire,
-    directory: SealedComponentWire,
-    registry: SealedComponentWire,
-    #[serde(with = "crate::sealed_bytes::bytes")]
-    client_authority: Vec<u8>,
-    binding_signature_hex: String,
+    identity: SealedComponentWire<B, S>,
+    sessions: SealedComponentWire<B, S>,
+    decisions: SealedComponentWire<B, S>,
+    directory: SealedComponentWire<B, S>,
+    registry: SealedComponentWire<B, S>,
+    #[serde(
+        serialize_with = "crate::sealed_bytes::bytes::serialize",
+        deserialize_with = "crate::sealed_bytes::bytes::deserialize_into"
+    )]
+    client_authority: B,
+    binding_signature_hex: S,
     revision: u64,
 }
 
 impl SealedServiceState {
+    /// Canonical payload budget, checked before encoding, staging, or verification.
+    pub(crate) fn check_capacity(&self, limit: usize) -> Result<(), ServiceError> {
+        let lengths = [
+            self.identity.snapshot.len(),
+            self.sessions.snapshot.len(),
+            self.decisions.snapshot.len(),
+            self.directory.snapshot.len(),
+            self.registry.snapshot.len(),
+            self.client_authority.len(),
+        ];
+        let mut remaining = limit;
+        for length in lengths {
+            remaining = remaining
+                .checked_sub(length)
+                .ok_or_else(|| crate::snapshot_capacity::refused(limit))?;
+        }
+        // Generated signatures are fixed-size. Refuse pathological caller-built wire
+        // values before JSON could allocate for them; cryptographic checks remain separate.
+        for signature in [
+            &self.identity.signature_hex,
+            &self.sessions.signature_hex,
+            &self.decisions.signature_hex,
+            &self.directory.signature_hex,
+            &self.registry.signature_hex,
+            &self.binding_signature_hex,
+        ] {
+            if signature.len() > 128 {
+                return Err(crate::snapshot_capacity::refused(limit));
+            }
+        }
+        Ok(())
+    }
+
     /// Encode the complete opaque store payload. The explicit version makes legacy-incomplete
     /// and future formats fail closed instead of being interpreted as current authority.
     pub fn to_bytes(&self) -> Result<Vec<u8>, ServiceError> {
+        self.check_capacity(crate::snapshot_capacity::MAX_AUTHORITY_BYTES)?;
         serde_json::to_vec(&SealedServiceStateWire {
             format_version: SEALED_SERVICE_STATE_FORMAT_VERSION,
             identity: SealedComponentWire {
-                snapshot: self.identity.snapshot.clone(),
-                signature_hex: self.identity.signature_hex.clone(),
+                snapshot: std::borrow::Cow::Borrowed(self.identity.snapshot.as_slice()),
+                signature_hex: self.identity.signature_hex.as_str(),
             },
             sessions: SealedComponentWire {
-                snapshot: self.sessions.snapshot.clone(),
-                signature_hex: self.sessions.signature_hex.clone(),
+                snapshot: std::borrow::Cow::Borrowed(self.sessions.snapshot.as_slice()),
+                signature_hex: self.sessions.signature_hex.as_str(),
             },
             decisions: SealedComponentWire {
-                snapshot: self.decisions.snapshot.clone(),
-                signature_hex: self.decisions.signature_hex.clone(),
+                snapshot: std::borrow::Cow::Borrowed(self.decisions.snapshot.as_slice()),
+                signature_hex: self.decisions.signature_hex.as_str(),
             },
             directory: SealedComponentWire {
-                snapshot: self.directory.snapshot.clone(),
-                signature_hex: self.directory.signature_hex.clone(),
+                snapshot: std::borrow::Cow::Borrowed(self.directory.snapshot.as_slice()),
+                signature_hex: self.directory.signature_hex.as_str(),
             },
             registry: SealedComponentWire {
-                snapshot: self.registry.snapshot.clone(),
-                signature_hex: self.registry.signature_hex.clone(),
+                snapshot: std::borrow::Cow::Borrowed(self.registry.snapshot.as_slice()),
+                signature_hex: self.registry.signature_hex.as_str(),
             },
-            client_authority: self.client_authority.clone(),
-            binding_signature_hex: self.binding_signature_hex.clone(),
+            client_authority: std::borrow::Cow::Borrowed(self.client_authority.as_slice()),
+            binding_signature_hex: self.binding_signature_hex.as_str(),
             revision: self.revision.0,
         })
         .map_err(|error| ServiceError::StartRefused {
@@ -1508,6 +1571,11 @@ impl SealedServiceState {
     /// Decode the complete opaque store payload. Cryptographic and semantic revalidation still
     /// happens in [`RataHqService::restore_sealed_with_chain_head`] or `install_sealed_candidate`.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ServiceError> {
+        if bytes.len() > ratahq_store::MAX_SERVICE_SNAPSHOT_BYTES {
+            return Err(crate::snapshot_capacity::refused(
+                ratahq_store::MAX_SERVICE_SNAPSHOT_BYTES,
+            ));
+        }
         let wire: SealedServiceStateWire =
             serde_json::from_slice(bytes).map_err(|error| ServiceError::StartRefused {
                 detail: format!("the complete sealed service state did not decode: {error}"),
@@ -1520,7 +1588,7 @@ impl SealedServiceState {
                 ),
             });
         }
-        Ok(Self {
+        let sealed = Self {
             identity: ratahq_identity::snapshot::SealedRegisterSnapshot {
                 snapshot: wire.identity.snapshot,
                 signature_hex: wire.identity.signature_hex,
@@ -1544,7 +1612,9 @@ impl SealedServiceState {
             client_authority: wire.client_authority,
             binding_signature_hex: wire.binding_signature_hex,
             revision: ratahq_store::SnapshotRevision(wire.revision),
-        })
+        };
+        sealed.check_capacity(crate::snapshot_capacity::MAX_AUTHORITY_BYTES)?;
+        Ok(sealed)
     }
 }
 
@@ -2300,3 +2370,7 @@ mod tests {
         service.install_sealed_candidate(&sealed, EARLIER).unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "snapshot_capacity_tests.rs"]
+mod snapshot_capacity_tests;

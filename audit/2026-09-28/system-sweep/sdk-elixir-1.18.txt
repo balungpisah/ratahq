@@ -1,0 +1,29 @@
+* creating /tmp/mix/archives/hex-2.5.1
+Resolving Hex dependencies...
+Resolution completed in 0.028s
+Unchanged:
+  hpax 1.1.0
+  mint 1.10.1
+* Getting mint (Hex package)
+* Getting hpax (Hex package)
+==> hpax
+Compiling 4 files (.ex)
+Generated hpax app
+==> mint
+Compiling 1 file (.erl)
+Compiling 20 files (.ex)
+Generated mint app
+==> ratahq_consumer
+Compiling 7 files (.ex)
+Generated ratahq_consumer app
+Running ExUnit with seed: 137753, max_cases: 16
+
+...............................
+07:20:58.782 [notice] TLS :client: In state :wait_cert_cr at ssl_handshake.erl:2275 generated CLIENT ALERT: Fatal - Unknown CA
+
+
+07:20:58.782 [notice] TLS :server: In state :wait_finished received CLIENT ALERT: Fatal - Unknown CA
+
+.....
+Finished in 12.6 seconds (12.6s async, 0.00s sync)
+36 tests, 0 failures

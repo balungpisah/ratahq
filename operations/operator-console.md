@@ -64,6 +64,13 @@ token login plus the tunnel fallback keep working while the provider is
 unreachable. To disable SSO, unset the six variables and recreate
 `shell-operator`; the button disappears and the routes answer 404.
 
+SSO must finish in the browser that started it. The login redirect sets a
+ten-minute `__Host-ratahq-oidc-binding` cookie (`Secure`, `HttpOnly`, `SameSite=Lax`)
+that the callback verifies before consuming the handshake. Starting another login
+in the same browser replaces this cookie; finish the most recent login. Provider
+discovery, signing-key, and token responses are capped at 64 KiB while downloading.
+Each callback uses the fresh signing keys already fetched by discovery.
+
 ## Rotation
 
 Replace the token file and recreate `shell-operator` (paths and commands in

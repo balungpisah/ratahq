@@ -139,7 +139,7 @@ pub const SERVICE_LOCK_WAIT: Duration = Duration::from_secs(30);
 /// instead of queueing unbounded work ahead of authenticated requests.
 pub const MAX_CONCURRENT_TOKEN_EXCHANGES: usize = 16;
 /// Authorized Passport reads that may fetch, decode and serialize a page at once. The general
-/// read class admits 256 requests, and a Passport page is the one read whose size scales with
+/// read class admits 32 requests, and a Passport page is the one read whose size scales with
 /// tenant-written payloads, so it gets its own bound. Worst case per read, with
 /// `MAX_CONTRIBUTION_PROJECTION_PAGE_BYTES` (1 MiB) and `MAX_CONTRIBUTION_RECORD_BYTES` (1 MiB):
 /// the store fetches at most 1 MiB + one 1 MiB lookahead = 2 MiB of payload; the Postgres
@@ -148,7 +148,7 @@ pub const MAX_CONCURRENT_TOKEN_EXCHANGES: usize = 16;
 /// stored page is alive, the decoded lookahead (at most 1 MiB) is validated and dropped, and
 /// serializing the page adds about 1 MiB more. Budgeting 8 MiB per read for
 /// allocator and wire overhead, 16 x 8 MiB = 128 MiB is the process worst case for Passport
-/// pages, against 256 x (2 MiB fetched x 4) = 2 GiB without this bound. Excess reads wait up to
+/// pages, against 32 x (2 MiB fetched x 4) = 256 MiB without this bound. Excess reads wait up to
 /// the service-lock wait for a slot, then fail as retryable 503 `dependency-unavailable`.
 pub const MAX_CONCURRENT_PASSPORT_READS: usize = 16;
 /// Upper bound on one consumer request, including reading its body. The slowest healthy
@@ -164,14 +164,15 @@ pub const MAX_CONCURRENT_PASSPORT_READS: usize = 16;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// Deadline, counted from admission, for receiving the whole request body (at most 1 MiB, 16 KiB
 /// for `/token`). Without it a slow-body client would hold an admission slot for the full
-/// `REQUEST_TIMEOUT`, so 512 such clients could starve every caller. A body still arriving at the
+/// `REQUEST_TIMEOUT`, so every admitted slow client could starve every caller. A body still arriving at the
 /// deadline fails as 503 `dependency-unavailable`, like the request timeout: the request was too
 /// slow, not malformed, so the answer stays retryable.
 pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// Consumer requests admitted at once. Each may buffer up to `MAX_COMMAND_BODY_BYTES`, so this
-/// also bounds buffered request bodies (about 512 MiB). Excess requests are shed immediately with
+/// also bounds buffered request bodies (64 MiB before decoding), leaving room for
+/// authority staging and bounded Passport pages in the 512 MiB deployment. Excess requests are shed immediately with
 /// 503 `dependency-unavailable` rather than queued. Probes are routed outside this bound.
-pub const MAX_IN_FLIGHT_REQUESTS: usize = 512;
+pub const MAX_IN_FLIGHT_REQUESTS: usize = 64;
 
 /// Closed supported-consumer problem vocabulary. Operator-shell-only `ApiError` variants are
 /// deliberately absent. The middleware, contract checker, and mapping tests all consume this
@@ -362,7 +363,7 @@ impl<S: Store> ConsumerAppState<S> {
 
     /// Test-only admission sizing for small-scale overload tests. Production
     /// constructors keep the repository constants; this only lets a test pin
-    /// shed/absorb behavior without 256-way concurrency. Tests choose coherent
+    /// shed/absorb behavior without production-scale concurrency. Tests choose coherent
     /// values (class capacities within the global bound), as production does.
     #[cfg(test)]
     pub(crate) fn with_capacities(
@@ -666,7 +667,7 @@ async fn admit_request<S: Store>(
     let Ok(_admitted) = Arc::clone(&state.in_flight).try_acquire_owned() else {
         return ApiError::DependencyUnavailable.into_response();
     };
-    // At most 256 reads and 256 writes, 512 total, including abandoned owned writes.
+    // At most 32 reads and 32 writes, 64 total, including abandoned owned writes.
     // Classification uses only the method, never speculative tenant/body extraction.
     let capacity = if matches!(
         *request.method(),
@@ -777,31 +778,16 @@ async fn exchange_token<S: Store + 'static>(
             Box::pin(async move {
                 let _admission = admission;
                 let _issuance = _admitted;
-                // Cheap read-only filter: a forged, replayed, or unknown-client assertion is refused here
-                // without sealing and reinstalling the whole service state inside commit. The commit below
-                // remains the authority and repeats every check.
-                service
-                    .preverify_client_assertion(
+                let outcome = service
+                    .exchange_client_assertion(
                         ClientAssertionRequest {
                             client_id: &client_id,
                             client_assertion_type: &assertion_type,
                             client_assertion: &assertion,
                         },
+                        entropy,
                         now,
                     )
-                    .map_err(map_token_error)?;
-                let outcome = service
-                    .commit(move |owner| {
-                        owner.exchange_client_assertion(
-                            ClientAssertionRequest {
-                                client_id: &client_id,
-                                client_assertion_type: &assertion_type,
-                                client_assertion: &assertion,
-                            },
-                            entropy,
-                            now,
-                        )
-                    })
                     .await
                     .map_err(map_token_error)?;
                 Ok(Json(TokenResponse {

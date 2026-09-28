@@ -11,13 +11,26 @@ use std::collections::BTreeMap;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::de::Error as _;
+use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub(crate) mod bytes {
     use super::*;
 
-    pub(crate) fn serialize<S: Serializer>(value: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&STANDARD.encode(value))
+    pub(crate) fn serialize<S: Serializer>(
+        value: &impl AsRef<[u8]>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&base64::display::Base64Display::new(
+            value.as_ref(),
+            &STANDARD,
+        ))
+    }
+
+    pub(crate) fn deserialize_into<'de, D: Deserializer<'de>, B: From<Vec<u8>>>(
+        deserializer: D,
+    ) -> Result<B, D::Error> {
+        deserialize(deserializer).map(B::from)
     }
 
     pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
@@ -37,11 +50,17 @@ pub(crate) mod byte_map {
         value: &BTreeMap<String, Vec<u8>>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        let encoded: BTreeMap<&str, String> = value
-            .iter()
-            .map(|(key, bytes)| (key.as_str(), STANDARD.encode(bytes)))
-            .collect();
-        encoded.serialize(serializer)
+        struct Bytes<'a>(&'a [u8]);
+        impl Serialize for Bytes<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                bytes::serialize(&self.0, serializer)
+            }
+        }
+        let mut map = serializer.serialize_map(Some(value.len()))?;
+        for (key, value) in value {
+            map.serialize_entry(key, &Bytes(value))?;
+        }
+        map.end()
     }
 
     pub(crate) fn deserialize<'de, D: Deserializer<'de>>(

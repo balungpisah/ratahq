@@ -122,10 +122,10 @@ jobs:
       - name: Elixir SDK format, compile, and tests
         run: |
           docker run --rm \
-            -v "$GITHUB_WORKSPACE/sdk/elixir:/app:ro" -w /app \
+            -v "$GITHUB_WORKSPACE/sdk/elixir:/source:ro" -w /tmp \
             -e MIX_BUILD_PATH=/tmp/sdk-build -e MIX_HOME=/tmp/mix \
-            elixir:1.18@sha256:45cd5b9be69e9bf62920762c732a0b8a09c4efb91ec5c499e9c6e8a3b1de1475 \
-            sh -c 'mix format --check-formatted && mix compile --warnings-as-errors && mix test'
+            elixir:1.20.4@sha256:86ff0019e9f70662462d7394406e8dee03ea399fe11825708614b2a5ce5368aa \
+            sh -c 'mkdir /tmp/app && cp -R /source/lib /source/test /source/mix.exs /source/mix.lock /source/.formatter.exs /tmp/app/ && cd /tmp/app && mix local.hex 2.5.1 --force && mix deps.get --check-locked && mix format --check-formatted && mix compile --warnings-as-errors && mix test'
 
   contextual-passport:
     needs: app-network-isolation
@@ -199,6 +199,10 @@ jobs:
           echo "$PWD/.ci-python/bin" >> "$GITHUB_PATH"
       - name: Python dependency checker regressions
         run: python3 scripts/test_check_python_dependencies.py
+      - name: Snapshot upgrade preflight and benchmark helper checks
+        run: |
+          python3 scripts/production-consumer/benchmark-concurrency.py --self-test
+          python3 scripts/production-consumer/test_snapshot_capacity_preflight.py
       - name: Complete production-consumer gate set
         run: bash scripts/production-consumer/run-scoped-gates.sh all
 

@@ -414,7 +414,7 @@ pub(crate) fn decode_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
 }
 
 pub(crate) fn encode_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    hex::encode(bytes)
 }
 
 fn hex_nibble(byte: u8) -> Option<u8> {

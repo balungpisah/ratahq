@@ -125,6 +125,23 @@ pub(crate) struct AuthoritySnapshotWire {
     pub journal: AuthnJournal,
 }
 
+/// Borrow the growing ledgers; configuration wire values remain small owned values.
+#[derive(Serialize)]
+pub(crate) struct AuthoritySnapshotRef<'a> {
+    pub schema_version: String,
+    pub session_verification_key_id: SigningKeyId,
+    pub session_verification_key_hex: String,
+    pub catalog: AssuranceCatalogWire,
+    pub max_authentication_fact_age_seconds: u64,
+    pub routes: Vec<ProviderRouteWire>,
+    pub store: &'a SessionStore,
+    pub revocations: &'a RevocationState,
+    pub fact_consumption_ledger: &'a BTreeMap<String, UnixSeconds>,
+    pub recovery_passkey_enrollments: &'a BTreeMap<String, RecoveryPasskeyEnrollment>,
+    pub recovery_passkey_ceremony_consumption: &'a BTreeMap<String, UnixSeconds>,
+    pub journal: &'a AuthnJournal,
+}
+
 fn signing_message(snapshot: &[u8]) -> Vec<u8> {
     let digest = format!("sha256:{:x}", Sha256::digest(snapshot));
     canonical_message(

@@ -329,7 +329,13 @@ impl Store for InMemoryStore {
         &self,
         operator: &OperatorPrincipal,
     ) -> Result<Option<StoredServiceSnapshot>, StoreError> {
-        self.with_state(|state| state.service_snapshots.get(operator.as_str()).cloned())
+        self.with_state(|state| {
+            let stored = state.service_snapshots.get(operator.as_str());
+            if let Some(stored) = stored {
+                check_sealed_service_snapshot(&stored.snapshot)?;
+            }
+            Ok(stored.cloned())
+        })?
     }
 
     async fn put_service_snapshot_and_operation(

@@ -6,8 +6,8 @@ defmodule RatahqConsumer.Session do
   Tokens are cached until `expires_at - 30s`. A refresh runs once, in a
   helper process, and every caller waiting at that moment shares its
   result — one token endpoint round-trip, success or failure. API
-  requests run in the calling process with the shared token, on an
-  :httpc pool separate from token mints, so a slow read neither blocks
+  requests run in the calling process with the shared token and their
+  own connection, so a slow read neither blocks
   the session nor delays a mint. A 401 drops the cached token so the
   next call mints a fresh one. Authentication stays inside this module.
   """
@@ -20,7 +20,7 @@ defmodule RatahqConsumer.Session do
   @assertion_type "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
   # A token call waits for at most one mint (callers join an in-flight
   # mint instead of queueing behind it), and a mint is one request whose
-  # :httpc timeout counts from submission, so one request budget plus
+  # HTTP deadline counts from submission, so one request budget plus
   # scheduling slack bounds it. API requests are not under this timeout.
   @token_call_timeout HTTP.max_request_ms() + 5_000
 
@@ -122,7 +122,6 @@ defmodule RatahqConsumer.Session do
     with {:ok, status, _headers, resp_body} <-
            dispatch(
              client,
-             :token,
              :post,
              "/api/v1/token",
              [{"content-type", "application/json"}],
@@ -144,12 +143,12 @@ defmodule RatahqConsumer.Session do
 
   # --- transport ------------------------------------------------------------
 
-  defp dispatch(client, pool, method, path, headers, body) do
+  defp dispatch(client, method, path, headers, body) do
     url = client.origin <> path
     request = {method, url, headers, body}
 
     case client.transport do
-      nil -> HTTP.request(request, [{:pool, pool} | client.http_opts])
+      nil -> HTTP.request(request, client.http_opts)
       transport when is_function(transport, 1) -> wrap_transport(transport.(request))
     end
   end
@@ -199,7 +198,6 @@ defmodule RatahqConsumer.Session do
          {:ok, status, _resp_headers, resp_body} <-
            dispatch(
              client,
-             :api,
              method,
              path,
              [{"authorization", "Bearer " <> token} | headers],
@@ -220,9 +218,8 @@ defmodule RatahqConsumer.Session do
 
   defp check_path(_path), do: {:error, Error.local(:invalid_path)}
 
-  # :httpc writes header values to the wire verbatim, so a CR or LF in a
-  # caller-supplied value (a grant id, an idempotency key) would inject
-  # headers. Refuse them before anything is sent.
+  # Refuse malformed caller-supplied headers before opening a connection,
+  # preserving typed errors independently of the transport's validation.
   defp check_headers(headers) do
     case Enum.find(headers, &(not valid_header?(&1))) do
       nil -> :ok

@@ -86,6 +86,7 @@ struct MockOp {
     issued: Mutex<HashMap<String, AuthRequest>>,
     code_counter: AtomicUsize,
     authorize_hits: AtomicUsize,
+    jwks_hits: AtomicUsize,
 }
 
 /// One RSA key per test binary: keygen dominates suite time, and every mock
@@ -107,6 +108,7 @@ impl MockOp {
             issued: Mutex::new(HashMap::new()),
             code_counter: AtomicUsize::new(0),
             authorize_hits: AtomicUsize::new(0),
+            jwks_hits: AtomicUsize::new(0),
         });
         let router = Router::new()
             .route("/.well-known/openid-configuration", get(discovery))
@@ -196,6 +198,7 @@ async fn discovery(AxumState(op): AxumState<Arc<MockOp>>) -> Json<serde_json::Va
 }
 
 async fn jwks(AxumState(op): AxumState<Arc<MockOp>>) -> Json<serde_json::Value> {
+    op.jwks_hits.fetch_add(1, Ordering::SeqCst);
     if op.alg() != Alg::Rs256 {
         return Json(serde_json::json!({"keys": []}));
     }
@@ -380,7 +383,7 @@ fn client() -> reqwest::Client {
 }
 
 /// Drive the browser leg: login redirect, provider authorize, issued code.
-async fn browser_login(shell: &str) -> (u16, String, String) {
+async fn browser_login(shell: &str) -> (String, String, String) {
     let login = client()
         .get(format!("{shell}/operator/oidc/login"))
         .send()
@@ -405,7 +408,7 @@ async fn browser_login(shell: &str) -> (u16, String, String) {
         .unwrap()
         .1
         .into_owned();
-    (302, code, state)
+    (session_pair(login.headers()).unwrap(), code, state)
 }
 
 fn session_pair(headers: &reqwest::header::HeaderMap) -> Option<String> {
@@ -419,6 +422,54 @@ fn session_pair(headers: &reqwest::header::HeaderMap) -> Option<String> {
 }
 
 #[tokio::test]
+async fn remediation_sweep_oidc_callback_requires_the_initiating_browser() {
+    let (issuer, _) = MockOp::spawn(Knobs::default()).await;
+    let shell = spawn_shell(&issuer).await;
+    let (cookie, code, state) = browser_login(&shell).await;
+    let callback = client()
+        .get(format!(
+            "{shell}/operator/oidc/callback?code={code}&state={state}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(callback.status().as_u16(), 400);
+    assert!(
+        callback
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .is_none()
+    );
+    // A different browser's valid cookie cannot redeem this transaction.
+    let (foreign_cookie, _, _) = browser_login(&shell).await;
+    let callback = client()
+        .get(format!(
+            "{shell}/operator/oidc/callback?code={code}&state={state}"
+        ))
+        .header(reqwest::header::COOKIE, foreign_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(callback.status().as_u16(), 400);
+    assert!(
+        callback
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .is_none()
+    );
+    // Neither refusal consumed the genuine transaction or authorization code.
+    let callback = client()
+        .get(format!(
+            "{shell}/operator/oidc/callback?code={code}&state={state}"
+        ))
+        .header(reqwest::header::COOKIE, cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(callback.status().as_u16(), 302);
+}
+
+#[tokio::test]
 async fn oidc_login_redirect_carries_code_challenge_and_scopes() {
     let (issuer, op) = MockOp::spawn(Knobs::default()).await;
     let shell = spawn_shell(&issuer).await;
@@ -428,6 +479,23 @@ async fn oidc_login_redirect_carries_code_challenge_and_scopes() {
         .await
         .unwrap();
     assert_eq!(login.status().as_u16(), 302);
+    let cookie = login
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(cookie.starts_with("__Host-ratahq-oidc-binding="));
+    for attribute in [
+        "Path=/",
+        "Secure",
+        "HttpOnly",
+        "SameSite=Lax",
+        "Max-Age=600",
+    ] {
+        assert!(cookie.contains(attribute), "{cookie}");
+    }
+    assert!(!cookie.contains("Domain="));
     let location = login
         .headers()
         .get(reqwest::header::LOCATION)
@@ -481,11 +549,12 @@ async fn oidc_callback_mints_standard_session(alg: Alg) {
     })
     .await;
     let shell = spawn_shell(&issuer).await;
-    let (_, code, state) = browser_login(&shell).await;
+    let (cookie, code, state) = browser_login(&shell).await;
     let callback = client()
         .get(format!(
             "{shell}/operator/oidc/callback?code={code}&state={state}"
         ))
+        .header(reqwest::header::COOKIE, &cookie)
         .send()
         .await
         .unwrap();
@@ -496,11 +565,12 @@ async fn oidc_callback_mints_standard_session(alg: Alg) {
         callback.text().await.unwrap()
     );
     // Re-drive for header assertions (the first call consumed the handshake).
-    let (_, code, state) = browser_login(&shell).await;
+    let (cookie, code, state) = browser_login(&shell).await;
     let callback = client()
         .get(format!(
             "{shell}/operator/oidc/callback?code={code}&state={state}"
         ))
+        .header(reqwest::header::COOKIE, &cookie)
         .send()
         .await
         .unwrap();
@@ -545,6 +615,8 @@ async fn oidc_callback_mints_standard_session(alg: Alg) {
     // Exactly the test's own browser visits reached authorize: the shell
     // fetched Discovery, token, and JWKS, never the authorize page.
     assert_eq!(op.authorize_hits.load(Ordering::SeqCst), 2);
+    // Discovery already fetches keys: one fetch per login and callback.
+    assert_eq!(op.jwks_hits.load(Ordering::SeqCst), 4);
 }
 
 #[tokio::test]
@@ -573,11 +645,21 @@ async fn oidc_callback_unknown_state_refused() {
 async fn oidc_callback_replay_refused() {
     let (issuer, _) = MockOp::spawn(Knobs::default()).await;
     let shell = spawn_shell(&issuer).await;
-    let (_, code, state) = browser_login(&shell).await;
+    let (cookie, code, state) = browser_login(&shell).await;
     let url = format!("{shell}/operator/oidc/callback?code={code}&state={state}");
-    let first = client().get(&url).send().await.unwrap();
+    let first = client()
+        .get(&url)
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(first.status().as_u16(), 302);
-    let replay = client().get(&url).send().await.unwrap();
+    let replay = client()
+        .get(&url)
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(replay.status().as_u16(), 400);
     assert!(replay.headers().get(reqwest::header::SET_COOKIE).is_none());
 }
@@ -637,11 +719,12 @@ async fn oidc_callback_tampered_tokens_refused() {
     ] {
         let (issuer, _) = MockOp::spawn(knobs).await;
         let shell = spawn_shell(&issuer).await;
-        let (_, code, state) = browser_login(&shell).await;
+        let (cookie, code, state) = browser_login(&shell).await;
         let callback = client()
             .get(format!(
                 "{shell}/operator/oidc/callback?code={code}&state={state}"
             ))
+            .header(reqwest::header::COOKIE, &cookie)
             .send()
             .await
             .unwrap();
@@ -676,9 +759,10 @@ async fn oidc_callback_provider_refusal_renders_escaped() {
 async fn oidc_callback_unexpected_issuer_param_refused() {
     let (issuer, _) = MockOp::spawn(Knobs::default()).await;
     let shell = spawn_shell(&issuer).await;
-    let (_, code, state) = browser_login(&shell).await;
+    let (cookie, code, state) = browser_login(&shell).await;
     let callback = client()
         .get(format!("{shell}/operator/oidc/callback?code={code}&state={state}&iss=https%3A%2F%2Fevil.example.test"))
+        .header(reqwest::header::COOKIE, &cookie)
         .send()
         .await
         .unwrap();
@@ -700,12 +784,13 @@ async fn oidc_callback_rejected_code_refused() {
     .await;
     let _ = op;
     let shell = spawn_shell(&issuer).await;
-    let (_, code, state) = browser_login(&shell).await;
+    let (cookie, code, state) = browser_login(&shell).await;
     assert_eq!(code, "mock-code-0");
     let callback = client()
         .get(format!(
             "{shell}/operator/oidc/callback?code={code}&state={state}"
         ))
+        .header(reqwest::header::COOKIE, &cookie)
         .send()
         .await
         .unwrap();
@@ -768,7 +853,7 @@ async fn oidc_routes_absent_when_disabled() {
 
 /// Browser leg as seen from one forwarded client address (the shell trusts
 /// loopback as its proxy in these tests).
-async fn browser_login_from(shell: &str, source: &str) -> (String, String) {
+async fn browser_login_from(shell: &str, source: &str) -> (String, String, String) {
     let login = client()
         .get(format!("{shell}/operator/oidc/login"))
         .header("x-forwarded-for", source)
@@ -794,14 +879,21 @@ async fn browser_login_from(shell: &str, source: &str) -> (String, String) {
         .unwrap()
         .1
         .into_owned();
-    (code, state)
+    (session_pair(login.headers()).unwrap(), code, state)
 }
 
-async fn callback_from(shell: &str, source: &str, code: &str, state: &str) -> reqwest::Response {
+async fn callback_from(
+    shell: &str,
+    source: &str,
+    cookie: &str,
+    code: &str,
+    state: &str,
+) -> reqwest::Response {
     client()
         .get(format!(
             "{shell}/operator/oidc/callback?code={code}&state={state}"
         ))
+        .header(reqwest::header::COOKIE, cookie)
         .header("x-forwarded-for", source)
         .send()
         .await
@@ -853,8 +945,8 @@ async fn oidc_logins_exhausted_from_many_sources_do_not_block_a_new_source() {
     assert_eq!(rotated.status().as_u16(), 429);
     // A new operator still completes SSO end to end.
     let operator = "203.0.113.50";
-    let (code, state) = browser_login_from(&shell, operator).await;
-    let callback = callback_from(&shell, operator, &code, &state).await;
+    let (cookie, code, state) = browser_login_from(&shell, operator).await;
+    let callback = callback_from(&shell, operator, &cookie, &code, &state).await;
     assert_eq!(
         callback.status().as_u16(),
         302,
@@ -872,7 +964,7 @@ async fn oidc_logins_exhausted_from_many_sources_do_not_block_a_new_source() {
 async fn oidc_callback_tampered_state_refused_without_consuming_the_genuine_one() {
     let (issuer, _) = MockOp::spawn(Knobs::default()).await;
     let shell = spawn_shell(&issuer).await;
-    let (_, code, state) = browser_login(&shell).await;
+    let (cookie, code, state) = browser_login(&shell).await;
     let mut tampered = state.clone().into_bytes();
     tampered[10] = if tampered[10] == b'A' { b'B' } else { b'A' };
     let tampered = String::from_utf8(tampered).unwrap();
@@ -880,6 +972,7 @@ async fn oidc_callback_tampered_state_refused_without_consuming_the_genuine_one(
         .get(format!(
             "{shell}/operator/oidc/callback?code={code}&state={tampered}"
         ))
+        .header(reqwest::header::COOKIE, &cookie)
         .send()
         .await
         .unwrap();
@@ -891,6 +984,7 @@ async fn oidc_callback_tampered_state_refused_without_consuming_the_genuine_one(
         .get(format!(
             "{shell}/operator/oidc/callback?code={code}&state={state}"
         ))
+        .header(reqwest::header::COOKIE, &cookie)
         .send()
         .await
         .unwrap();
@@ -901,22 +995,24 @@ async fn oidc_callback_tampered_state_refused_without_consuming_the_genuine_one(
 async fn oidc_callback_replayed_state_refused_by_the_shell() {
     let (issuer, _) = MockOp::spawn(Knobs::default()).await;
     let shell = spawn_shell(&issuer).await;
-    let (_, first_code, first_state) = browser_login(&shell).await;
+    let (first_cookie, first_code, first_state) = browser_login(&shell).await;
     let first = client()
         .get(format!(
             "{shell}/operator/oidc/callback?code={first_code}&state={first_state}"
         ))
+        .header(reqwest::header::COOKIE, &first_cookie)
         .send()
         .await
         .unwrap();
     assert_eq!(first.status().as_u16(), 302);
     // Replay the used state with a fresh, never-exchanged code: the shell
     // itself refuses (not the provider), and the fresh code stays unspent.
-    let (_, second_code, second_state) = browser_login(&shell).await;
+    let (second_cookie, second_code, second_state) = browser_login(&shell).await;
     let replay = client()
         .get(format!(
             "{shell}/operator/oidc/callback?code={second_code}&state={first_state}"
         ))
+        .header(reqwest::header::COOKIE, &first_cookie)
         .send()
         .await
         .unwrap();
@@ -928,6 +1024,7 @@ async fn oidc_callback_replayed_state_refused_by_the_shell() {
         .get(format!(
             "{shell}/operator/oidc/callback?code={second_code}&state={second_state}"
         ))
+        .header(reqwest::header::COOKIE, &second_cookie)
         .send()
         .await
         .unwrap();
@@ -939,11 +1036,12 @@ async fn oidc_state_from_another_shell_process_refused() {
     let (issuer, _) = MockOp::spawn(Knobs::default()).await;
     let minted_here = spawn_shell(&issuer).await;
     let redeemed_there = spawn_shell(&issuer).await;
-    let (_, code, state) = browser_login(&minted_here).await;
+    let (cookie, code, state) = browser_login(&minted_here).await;
     let callback = client()
         .get(format!(
             "{redeemed_there}/operator/oidc/callback?code={code}&state={state}"
         ))
+        .header(reqwest::header::COOKIE, &cookie)
         .send()
         .await
         .unwrap();

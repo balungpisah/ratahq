@@ -1,0 +1,5 @@
+authority boundary 4194304: passed
+authority boundary 4194305: passed
+authority boundary 6288381: passed
+authority boundary 6288382: passed
+SNAPSHOT_CAPACITY_PREFLIGHT_OK
