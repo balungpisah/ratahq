@@ -16,6 +16,7 @@
 # Usage:
 #   scripts/development/check-real-edge-journey.sh
 #   REAL_EDGE_JOURNEY_KEEP=1 scripts/development/check-real-edge-journey.sh
+#   REAL_EDGE_RUNTIME_IMAGE=<current-api> REAL_EDGE_SHELL_IMAGE=<current-shell> scripts/development/check-real-edge-journey.sh
 set -Eeuo pipefail
 umask 077
 
@@ -40,6 +41,16 @@ image_has_init() {
 }
 
 ensure_images() {
+    # A caller validating a changed checkout can pin freshly built images without
+    # replacing the developer's shared tags or accidentally testing an older build.
+    if [[ -n ${REAL_EDGE_RUNTIME_IMAGE:-} || -n ${REAL_EDGE_SHELL_IMAGE:-} ]]; then
+        [[ -n ${REAL_EDGE_RUNTIME_IMAGE:-} && -n ${REAL_EDGE_SHELL_IMAGE:-} ]] || refuse 'both explicit edge journey images are required'
+        image_has_init "$REAL_EDGE_RUNTIME_IMAGE" || refuse 'explicit runtime image is absent or has no init'
+        docker image inspect "$REAL_EDGE_SHELL_IMAGE" >/dev/null 2>&1 || refuse 'explicit shell image is absent'
+        runtime_image=$REAL_EDGE_RUNTIME_IMAGE
+        shell_image=$REAL_EDGE_SHELL_IMAGE
+        return
+    fi
     if image_has_init ratahq:development && docker image inspect ratahq-shell:development >/dev/null 2>&1; then
         runtime_image=ratahq:development
         shell_image=ratahq-shell:development

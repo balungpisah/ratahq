@@ -66,6 +66,27 @@
 		reverse_proxy ratahq:8791
 	}
 
+	# Applicant status is a proof-only public read boundary. It does not reuse
+	# the workload token exchange or expose management registration routes.
+	@registration_status {
+		method POST
+		path /api/v1/registration-status/challenge /api/v1/registration-status
+	}
+	handle @registration_status {
+		reverse_proxy ratahq:8791
+	}
+
+	# Authenticated consumer history is a workload-scoped read. It stays on the
+	# public API edge because callers use their workload bearer; management
+	# history and client inventory remain on the private management origin.
+	@consumer_history {
+		method POST
+		path /api/v1/history /api/v1/history/detail
+	}
+	handle @consumer_history {
+		reverse_proxy ratahq:8791
+	}
+
 	@lifecycle_submit {
 		method POST
 		path /api/v1/contribution/lifecycle-events
@@ -133,7 +154,7 @@
 
 	@public_join_filing {
 		method POST
-		path /join/requests
+		path /join/requests /join/status/challenge /join/status
 	}
 	handle @public_join_filing {
 		reverse_proxy shell:8890
@@ -141,7 +162,7 @@
 
 	@public_consumer_api {
 		method POST
-		path /consumer/verify /consumer/typed-claims /consumer/lifecycle-events /consumer/projection /consumer/dispute-state
+		path /consumer/verify /consumer/typed-claims /consumer/lifecycle-events /consumer/projection /consumer/dispute-state /consumer/history /consumer/history/detail
 	}
 	handle @public_consumer_api {
 		reverse_proxy shell:8890
@@ -208,12 +229,12 @@ shell.{$DEVELOPMENT_DOMAIN} {
 		reverse_proxy shell:8890
 	}
 
-	# Self-service registration filing. The join page itself is a GET under
-	# @browser_read; only this POST crosses into the shell's strict per-IP
-	# filing limiter (burst 3, one per ten minutes).
+	# Self-service registration filing and proof-only status checks. The join page
+	# itself is a GET under @browser_read; these POSTs cross into the shell's
+	# separate per-IP filing/status limiters.
 	@join_filing {
 		method POST
-		path /join/requests
+		path /join/requests /join/status/challenge /join/status
 	}
 	handle @join_filing {
 		reverse_proxy shell:8890
@@ -223,7 +244,7 @@ shell.{$DEVELOPMENT_DOMAIN} {
 	# shell exchanges once; the demo limiter and body cap still apply.
 	@consumer_api {
 		method POST
-		path /consumer/verify /consumer/typed-claims /consumer/lifecycle-events /consumer/projection /consumer/dispute-state
+		path /consumer/verify /consumer/typed-claims /consumer/lifecycle-events /consumer/projection /consumer/dispute-state /consumer/history /consumer/history/detail
 	}
 	handle @consumer_api {
 		reverse_proxy shell:8890
@@ -313,7 +334,7 @@ shell.{$DEVELOPMENT_DOMAIN} {
 
 	@operator_reads {
 		method GET
-		path /operator/status /operator/readiness /operator/traffic /operator/alerts /operator/activity /operator/operations /operator/registration-requests
+		path /operator/status /operator/readiness /operator/traffic /operator/alerts /operator/activity /operator/operations /operator/history /operator/clients /operator/registration-requests
 	}
 
 	handle @operator_reads {
@@ -326,6 +347,15 @@ shell.{$DEVELOPMENT_DOMAIN} {
 	}
 
 	handle @operator_operation {
+		reverse_proxy ratahq:8890
+	}
+
+	@operator_history {
+		method GET
+		path_regexp operator_history ^/operator/history/[^/]+$
+	}
+
+	handle @operator_history {
 		reverse_proxy ratahq:8890
 	}
 

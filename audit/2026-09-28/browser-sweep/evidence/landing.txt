@@ -1,0 +1,122 @@
+[link @1 href=http://127.0.0.1:56064/#main] Skip to content
+  [text] Skip to content
+[banner]
+  [link @2 href=http://127.0.0.1:56064/] RataHQ home
+    [text] RataHQ
+  [text] Home
+  [link @3 href=http://127.0.0.1:56064/workbench] Workbench
+    [text] Workbench
+  [link @4 href=http://127.0.0.1:56064/join] Join
+    [text] Join
+  [link @5 href=http://127.0.0.1:56064/consumer] Console
+    [text] Console
+  [nav] On this page
+    [link @6 href=http://127.0.0.1:56064/#start] Start
+      [text] Start
+    [link @7 href=http://127.0.0.1:56064/#path] Path
+      [text] Path
+    [link @8 href=http://127.0.0.1:56064/#record] Record
+      [text] Record
+    [link @9 href=http://127.0.0.1:56064/#integrate] Integrate
+      [text] Integrate
+[main]
+  [p]
+    [text] PORTABLE TRUST INFRASTRUCTURE
+  [h1] Trust earned somewhere travels somewhere new.
+    [text] Trust earned somewhere travels somewhere new.
+  [p]
+    [text] RataHQ keeps a durable ledger of scoped trust assertions, so one community's experience becomes another's starting point.
+  [link @10 href=http://127.0.0.1:56064/join] Request access
+    [text] Request access
+  [link @11 href=http://127.0.0.1:56064/workbench] Explore the workbench
+    [text] Explore the workbench
+  [text] One record, exactly as the API returns it
+  [text] claim_id
+  [text] receipt-demo-9f31ac
+  [text] signal_type
+  [text] community:appreciation/v1
+  [text] state
+  [text] active
+  [text] actor
+  [text] subject-demo-morgan
+  [text] known_gaps
+  [text] one member's direct experience
+  [h2] Start where you are.
+    [text] Start where you are.
+  [li]
+    [link @12 href=http://127.0.0.1:56064/workbench] Workbench Inspect the live record through a shared demo workload. Nothing to install, nothing to log into. →
+      [text] Workbench
+      [text] Inspect the live record through a shared demo workload. Nothing to install, nothing to log into.
+      [text] →
+  [li]
+    [link @13 href=http://127.0.0.1:56064/join] Join Generate a keypair in your browser and file the public half. An operator reviews every request. →
+      [text] Join
+      [text] Generate a keypair in your browser and file the public half. An operator reviews every request.
+      [text] →
+  [li]
+    [link @14 href=http://127.0.0.1:56064/consumer] Console Approved clients unlock with their credential file and act, one signed proof per action. →
+      [text] Console
+      [text] Approved clients unlock with their credential file and act, one signed proof per action.
+      [text] →
+  [h2] From first visit to first record.
+    [text] From first visit to first record.
+  [li]
+    [p]
+      [text] Generate
+    [p]
+      [text] A keypair is created in the join page. The secret half never leaves the browser.
+  [li]
+    [p]
+      [text] File
+    [p]
+      [text] The public half goes to the service as a registration request, pending review.
+  [li]
+    [p]
+      [text] Approve
+    [p]
+      [text] An operator reviews the request and approves it. The client becomes live.
+  [li]
+    [p]
+      [text] Act
+    [p]
+      [text] The console signs one fresh proof per action: submit claims, read projections.
+  [h2] A ledger, not a score.
+    [text] A ledger, not a score.
+  [h3] The record holds
+    [text] The record holds
+  [li]
+    [text] Scoped assertions about witnessed acts and stated expressions
+  [li]
+    [text] Lifecycle events: disputes, corrections, withdrawals
+  [li]
+    [text] Evidence with known gaps, never silent inference
+  [li]
+    [text] Contest paths, so every record answers back
+  [h3] The record never holds
+    [text] The record never holds
+  [li]
+    [text] Reputation balances or a universal score of worth
+  [li]
+    [text] Merged cross-platform identity dossiers
+  [li]
+    [text] Standing that follows a person past direct experience
+  [li]
+    [text] Judgments without provenance you can inspect
+  [h2] Built for service-to-service.
+    [text] Built for service-to-service.
+  [p]
+    [text] Backends call RataHQ directly with the consumer client: key custody stays server-side, every request carries a signed assertion, and responses are plain JSON over the documented API. No browser session, no shared secret on the wire.
+  [text] ratahq-consumer key generate --client-id acme-shop \
+  --key-id key-v1 --output credential.json
+
+ratahq-consumer submit-typed-claim \
+  --base-url https://ratahq.example \
+  --credential credential.json \
+  --input claim.json \
+  --expected-participation-epoch 1 \
+  --owner-presentation-grant-id owner-grant-00001
+[footer]
+  [p]
+    [text] RataHQ · portable trust infrastructure
+  [p]
+    [text] Workload keys never reach the browser except on the join and console surfaces, where they never leave the page.

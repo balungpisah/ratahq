@@ -1,0 +1,70 @@
+{
+  "failed": [],
+  "passed": [
+    {
+      "check": "status-route-and-openapi",
+      "evidence": "API router and production OpenAPI both declare the two proof-only routes",
+      "source": "engine/ratahq-api/src/consumer.rs:690"
+    },
+    {
+      "check": "exact-status-proof-domain",
+      "evidence": "dedicated typ/audience/EdDSA verification and single-use consume are present",
+      "source": "engine/ratahq-service/src/persistence/registration_status.rs:200"
+    },
+    {
+      "check": "operator-partitioned-original-key-lookup",
+      "evidence": "status lookup binds the configured operator and exact application/key/public key",
+      "source": "engine/ratahq-store-postgres/src/lib.rs:2721"
+    },
+    {
+      "check": "deployment-grants",
+      "evidence": "least-privilege example and production journey grant all durable remediation tables",
+      "source": "deploy/sql/least-privilege.sql.example:53"
+    },
+    {
+      "check": "postgres-atomic-publication",
+      "evidence": "Postgres writes operation/snapshot/archive/history in the serializable publication path",
+      "source": "engine/ratahq-store-postgres/src/lib.rs:2209"
+    },
+    {
+      "check": "history-retention-enforced-on-read",
+      "evidence": "business history reads must apply an effective server-side retention cutoff even when purge lags",
+      "source": "engine/ratahq-store/src/memory.rs:834"
+    },
+    {
+      "check": "history-retention-configurable",
+      "evidence": "the contract names a bounded retention setting; the implementation should carry it into service writes",
+      "source": "engine/ratahq-service/src/service.rs:174"
+    },
+    {
+      "check": "archive-and-challenge-cleanup",
+      "evidence": "expired archives and challenges need bounded cleanup, not only a read-side status filter",
+      "source": "engine/ratahq-store-postgres/src/lib.rs:2020"
+    },
+    {
+      "check": "affected-workload-history-scope",
+      "evidence": "manager onboarding/lifecycle/registration events must scope to the affected client/application while actor remains the caller",
+      "source": "engine/ratahq-service/src/consumer.rs:?"
+    },
+    {
+      "check": "archive-retention-parity",
+      "evidence": "memory decision publication must update the same decision retention deadline that Postgres writes",
+      "source": "engine/ratahq-store/src/memory.rs:776"
+    },
+    {
+      "check": "memory-atomic-rollback",
+      "evidence": "a late store error must roll back earlier operation/id/archive/snapshot mutations in the in-memory atomic adapter",
+      "source": "engine/ratahq-store/src/memory.rs:523"
+    },
+    {
+      "check": "history-upgrade-backfill",
+      "evidence": "upgrade must account for surviving operation rows with honest history provenance/coverage",
+      "source": "engine/ratahq-service/src/persistence.rs:479"
+    },
+    {
+      "check": "upgrade-conflict-is-not-hidden",
+      "evidence": "an upgrade may ignore only an exact archive replay; a differing durable archive must stop startup",
+      "source": "engine/ratahq-service/src/persistence.rs:?"
+    }
+  ]
+}

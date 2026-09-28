@@ -1,0 +1,14 @@
+{
+  "pages": [
+    50,
+    21
+  ],
+  "unique_events": 71,
+  "upper_revision": 102,
+  "identical_replay": "same result and one event",
+  "semantic_replay": 409,
+  "cross_scope_cursor": "rejected",
+  "filter_change": "rejected",
+  "tamper": "rejected",
+  "cross_scope_detail": 404
+}

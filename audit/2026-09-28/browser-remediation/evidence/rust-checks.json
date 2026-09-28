@@ -1,0 +1,72 @@
+[
+  {
+    "command": [
+      "cargo",
+      "fmt",
+      "--manifest-path",
+      "engine/Cargo.toml",
+      "--all",
+      "--",
+      "--check"
+    ],
+    "exit_code": 0,
+    "seconds": 1.49,
+    "log": "evidence/rust-1.log"
+  },
+  {
+    "command": [
+      "cargo",
+      "clippy",
+      "--manifest-path",
+      "engine/Cargo.toml",
+      "--workspace",
+      "--all-targets",
+      "--all-features",
+      "--",
+      "-D",
+      "warnings"
+    ],
+    "exit_code": 0,
+    "seconds": 35.31,
+    "log": "evidence/rust-2.log"
+  },
+  {
+    "command": [
+      "cargo",
+      "check",
+      "--manifest-path",
+      "engine/Cargo.toml",
+      "--workspace",
+      "--all-targets"
+    ],
+    "exit_code": 0,
+    "seconds": 20.91,
+    "log": "evidence/rust-3.log"
+  },
+  {
+    "command": [
+      "cargo",
+      "test",
+      "--manifest-path",
+      "engine/Cargo.toml",
+      "--workspace",
+      "--lib"
+    ],
+    "exit_code": 0,
+    "seconds": 79.68,
+    "log": "evidence/rust-4.log"
+  },
+  {
+    "command": [
+      "cargo",
+      "test",
+      "--manifest-path",
+      "engine/Cargo.toml",
+      "-p",
+      "ratahq-shell"
+    ],
+    "exit_code": 0,
+    "seconds": 53.27,
+    "log": "evidence/rust-5.log"
+  }
+]

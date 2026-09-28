@@ -1,0 +1,7 @@
+{
+  "probe": {
+    "sent": 1,
+    "delivered": 1
+  },
+  "result": "Claim committed.\n\nOperation\ne3d6df3a233aaaeb183392e79765542caa739ea00989ab310e2ca1a3f3e484f0\nClaim\nreceipt-consumer-ea3f467410\nState\nactive\nParticipation epoch\n1\nIdempotency key\nf79f6f52d7f149ba8acdbe685a939f1d\nFull JSON response"
+}

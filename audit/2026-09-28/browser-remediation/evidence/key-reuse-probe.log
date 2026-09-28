@@ -1,0 +1,6 @@
+history-after-replay-prune {"second_write_status": 409, "old_history_unchanged": true, "simulation": "Only synthetic operation receipt removed to model shorter replay retention."}
+Traceback (most recent call last):
+  File "/Users/laptopdp/Developer/sabrang/ratahq/audit/2026-09-28/browser-remediation/key-reuse-probe.py", line 18, in <module>
+    assert status==200,(status,data)
+           ^^^^^^^^^^^
+AssertionError: (409, b'{"code":"idempotency-conflict","detail":"operation key history-f602f2b8a69a45ec7d006b1282f03703dc5a7ae5d8f01e85d06d24fc2c647e00 was already bound to different meaning","request_id":"rqh-8d096dca1abfabc9","status":409,"title":"Conflict","type":"https://api.ratahq.test/problems/v1/idempotency-conflict"}')

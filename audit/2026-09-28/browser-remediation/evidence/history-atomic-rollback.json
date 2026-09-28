@@ -1,0 +1,16 @@
+{
+  "failure_status": 503,
+  "before": {
+    "history": 74,
+    "operations": 73,
+    "contributions": 79,
+    "revision": 105
+  },
+  "after": {
+    "history": 74,
+    "operations": 73,
+    "contributions": 79,
+    "revision": 105
+  },
+  "api_restarted": true
+}

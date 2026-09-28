@@ -1,0 +1,20 @@
+{
+  "consumer-client-id": {
+    "text": "",
+    "value": "",
+    "disabled": false
+  },
+  "consumer-key-id": {
+    "text": "",
+    "value": "",
+    "disabled": false
+  },
+  "consumer-claim-submit": {
+    "text": "Sign and submit claim",
+    "value": "",
+    "disabled": true
+  },
+  "consumer-unlock-result": {
+    "text": "Locked. The seed left page memory with the lock."
+  }
+}

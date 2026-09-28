@@ -84,6 +84,70 @@ async fn poll(axum::extract::Path(id): axum::extract::Path<String>) -> axum::res
         .into_response()
 }
 
+fn history_event(event_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "event_id": event_id,
+        "schema_version": 1,
+        "scope": {
+            "client_id": "client-one",
+            "application_id": "application-one",
+            "tenant_id": "tenant-one"
+        },
+        "actor_client_id": "client-one",
+        "kind": "claim-submitted",
+        "target": {
+            "resource_type": "claim",
+            "resource_id": "claim-one",
+            "secondary_id": null
+        },
+        "operation_id": OP_ID,
+        "recorded_at_unix_seconds": 1,
+        "result_state": "active",
+        "summary": {"label": "claim-one", "state": "active"},
+        "service_revision": 7
+    })
+}
+
+async fn history_page(body: axum::body::Bytes) -> axum::response::Response {
+    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    if parsed.get("client_id").is_some() || parsed.get("client_assertion").is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "code": "malformed-request",
+                "detail": "history auth coordinates must stay out of the API body"
+            })),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "events": [history_event("evt-bridge-1")],
+            "next_cursor": null,
+            "upper_revision": 7,
+            "has_more": false
+        })),
+    )
+        .into_response()
+}
+
+async fn history_detail(body: axum::body::Bytes) -> axum::response::Response {
+    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    let event_id = parsed
+        .get("event_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("evt-bridge-detail");
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "event": history_event(event_id),
+            "detail": {"label": "claim-one", "state": "active"}
+        })),
+    )
+        .into_response()
+}
+
 async fn lifecycle(
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
@@ -267,6 +331,8 @@ fn mock_router(state: MockState) -> Router {
             }),
         )
         .route("/api/v1/contribution/typed-claims", post(submit))
+        .route("/api/v1/history", post(history_page))
+        .route("/api/v1/history/detail", post(history_detail))
         .route("/readyz", get(upstream_ready))
         .route("/api/v1/contribution/lifecycle-events", post(lifecycle))
         .route(
@@ -392,6 +458,79 @@ async fn fixture_named(problem_mode: bool, with_management: bool, name: &str) ->
                         (
                             StatusCode::OK,
                             Json(serde_json::json!({"result": {"operation_id": id, "status": "done"}})),
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/v1/management/history",
+            get({
+                let mgmt_hits = Arc::clone(&mgmt_hits);
+                move || {
+                    let mgmt_hits = Arc::clone(&mgmt_hits);
+                    async move {
+                        mgmt_hits.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "events": [history_event("evt-management-1")],
+                                "next_cursor": null,
+                                "upper_revision": 9,
+                                "has_more": false
+                            })),
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/v1/management/history/{id}",
+            get({
+                let mgmt_hits = Arc::clone(&mgmt_hits);
+                move |axum::extract::Path(id): axum::extract::Path<String>| {
+                    let mgmt_hits = Arc::clone(&mgmt_hits);
+                    async move {
+                        mgmt_hits.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "event": history_event(&id),
+                                "detail": {"label": "management-event", "state": "active"}
+                            })),
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/v1/management/clients",
+            get({
+                let mgmt_hits = Arc::clone(&mgmt_hits);
+                move || {
+                    let mgmt_hits = Arc::clone(&mgmt_hits);
+                    async move {
+                        mgmt_hits.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "clients": [{
+                                    "client_id": "client-one",
+                                    "application_id": "application-one",
+                                    "tenant_id": "tenant-one",
+                                    "workload_id": "workload-one",
+                                    "key_id": "key-one",
+                                    "client_epoch": 1,
+                                    "key_epoch": 1,
+                                    "grant_epoch": 1,
+                                    "enabled": true,
+                                    "registration_status": "approved"
+                                }],
+                                "observed_at_unix_seconds": 1
+                            })),
                         )
                             .into_response()
                     }
@@ -996,8 +1135,225 @@ async fn join_filing_is_strictly_rate_limited() {
         .await
         .unwrap();
     assert_eq!(response.status(), 429);
+    assert_eq!(response.headers()["retry-after"], "600");
     let problem: serde_json::Value = response.json().await.unwrap();
     assert_eq!(problem["code"], "operation-capacity-exhausted");
+}
+
+#[tokio::test]
+async fn applicant_status_routes_are_separate_and_fail_closed() {
+    let fx = fixture(false, false).await;
+    let http = client();
+    let response = http
+        .post(format!("{}/join/status/challenge", fx.shell_base))
+        .json(&serde_json::json!({
+            "client_id": "client-one",
+            "key_id": "key-one",
+            "verifying_key": "not-forwarded"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["code"], "malformed-request");
+    assert_eq!(fx.token_hits.load(Ordering::SeqCst), 0);
+
+    let response = http
+        .post(format!("{}/join/status/challenge", fx.shell_base))
+        .json(&serde_json::json!({
+            "application_id": "application-joiner",
+            "key_id": "key-joiner-v1",
+            "verifying_key": JOIN_VERIFYING_KEY
+        }))
+        .send()
+        .await
+        .unwrap();
+    // The mock has no status endpoint and its fallback returns an upstream
+    // dependency failure. The important boundary assertion is that the shell
+    // did not exchange its demo workload credential to ask for status.
+    assert_eq!(response.status(), 500);
+    assert_eq!(fx.token_hits.load(Ordering::SeqCst), 0);
+
+    let response = http
+        .post(format!("{}/join/status", fx.shell_base))
+        .json(&serde_json::json!({"challenge_id": "", "proof": ""}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    assert_eq!(fx.token_hits.load(Ordering::SeqCst), 0);
+
+    let mut limited = false;
+    for _ in 0..16 {
+        let response = http
+            .post(format!("{}/join/status/challenge", fx.shell_base))
+            .json(&serde_json::json!({
+                "application_id": "application-joiner",
+                "key_id": "key-joiner-v1",
+                "verifying_key": JOIN_VERIFYING_KEY
+            }))
+            .send()
+            .await
+            .unwrap();
+        if response.status() == 429 {
+            assert_eq!(response.headers()["retry-after"], "30");
+            let problem: serde_json::Value = response.json().await.unwrap();
+            assert_eq!(problem["code"], "status-capacity-exhausted");
+            limited = true;
+            break;
+        }
+        assert_eq!(response.status(), 500);
+    }
+    assert!(
+        limited,
+        "status limiter must expose a retryable capacity response"
+    );
+}
+
+#[tokio::test]
+async fn history_routes_reject_unscoped_or_malformed_requests_before_exchange() {
+    let fx = fixture(false, false).await;
+    let http = client();
+    let response = http
+        .post(format!("{}/consumer/history", fx.shell_base))
+        .json(&serde_json::json!({
+            "client_id": "client-one",
+            "client_assertion": CONSUMER_ASSERTION_ONE,
+            "tenant_id": "tenant-forged"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    assert_eq!(fx.token_hits.load(Ordering::SeqCst), 0);
+
+    for body in [
+        serde_json::json!({
+            "client_id": "client-one",
+            "client_assertion": CONSUMER_ASSERTION_ONE,
+            "cursor": "cursor with spaces"
+        }),
+        serde_json::json!({
+            "client_id": "client-one",
+            "client_assertion": CONSUMER_ASSERTION_ONE,
+            "kind": "unreviewed-kind"
+        }),
+    ] {
+        let response = http
+            .post(format!("{}/consumer/history", fx.shell_base))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        assert_eq!(fx.token_hits.load(Ordering::SeqCst), 0);
+    }
+
+    let operator = fixture(false, true).await;
+    let response = http
+        .get(format!(
+            "{}/operator/history?tenant_id=forged",
+            operator.shell_base
+        ))
+        .header("authorization", "Bearer operator-secret-token-value-1234")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["code"], "malformed-request");
+    let response = http
+        .get(format!(
+            "{}/operator/history?cursor=cursor%20with%20spaces",
+            operator.shell_base
+        ))
+        .header("authorization", "Bearer operator-secret-token-value-1234")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    assert_eq!(operator.mgmt_hits.load(Ordering::SeqCst), 0);
+    let response = http
+        .get(format!("{}/operator/clients", operator.shell_base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 401);
+}
+
+#[tokio::test]
+async fn history_and_inventory_routes_forward_only_after_their_scope_gate() {
+    let fx = fixture(false, false).await;
+    let http = client();
+    let response = http
+        .post(format!("{}/consumer/history", fx.shell_base))
+        .json(&serde_json::json!({
+            "client_id": "client-one",
+            "client_assertion": CONSUMER_ASSERTION_ONE,
+            "limit": 1,
+            "kind": "claim-submitted"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let page: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(page["events"][0]["event_id"], "evt-bridge-1");
+    assert_eq!(fx.token_hits.load(Ordering::SeqCst), 1);
+
+    let response = http
+        .post(format!("{}/consumer/history/detail", fx.shell_base))
+        .json(&serde_json::json!({
+            "client_id": "client-one",
+            "client_assertion": CONSUMER_ASSERTION_TWO,
+            "event_id": "evt-bridge-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let detail: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(detail["event"]["event_id"], "evt-bridge-1");
+    assert_eq!(fx.token_hits.load(Ordering::SeqCst), 2);
+
+    let operator = fixture(false, true).await;
+    let response = http
+        .get(format!(
+            "{}/operator/history?limit=1&kind=claim-submitted&from=1&to=2&query=claim",
+            operator.shell_base
+        ))
+        .header("authorization", "Bearer operator-secret-token-value-1234")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let page: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(page["events"][0]["event_id"], "evt-management-1");
+
+    let response = http
+        .get(format!(
+            "{}/operator/history/evt-management-1",
+            operator.shell_base
+        ))
+        .header("authorization", "Bearer operator-secret-token-value-1234")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let detail: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(detail["event"]["event_id"], "evt-management-1");
+
+    let response = http
+        .get(format!("{}/operator/clients", operator.shell_base))
+        .header("authorization", "Bearer operator-secret-token-value-1234")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let clients: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(clients["clients"][0]["registration_status"], "approved");
+    assert!(operator.mgmt_hits.load(Ordering::SeqCst) >= 4);
 }
 
 const CONSUMER_ASSERTION_ONE: &str = "aGVhZGVy.Y2xhaW1zLW9uZQ.c2lnbmF0dXJlLW9uZQ";
@@ -1263,14 +1619,14 @@ async fn join_surface_is_absent_without_demo_routes() {
 }
 
 #[tokio::test]
-async fn surface_switch_links_all_three_surfaces_from_every_page() {
+async fn surface_switch_links_supported_surfaces_from_every_page() {
     let fx = fixture(false, false).await;
     let http = client();
     for (path, current, others) in [
-        ("/", "Home", ["/workbench", "/join", "/consumer"]),
-        ("/workbench", "Workbench", ["/", "/join", "/consumer"]),
-        ("/join", "Join", ["/", "/workbench", "/consumer"]),
-        ("/consumer", "Console", ["/", "/workbench", "/join"]),
+        ("/", "Home", &["/join", "/consumer"][..]),
+        ("/workbench", "Workbench", &["/", "/join", "/consumer"][..]),
+        ("/join", "Join", &["/", "/consumer"][..]),
+        ("/consumer", "Console", &["/", "/join"][..]),
     ] {
         let response = http
             .get(format!("{}{path}", fx.shell_base))
@@ -1312,7 +1668,7 @@ async fn landing_serves_without_scripts_under_document_csp() {
         "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
     );
     let body = response.text().await.unwrap();
-    assert!(body.contains("Trust earned somewhere travels somewhere new."));
+    assert!(body.contains("Carry a scoped trust record into the next workflow."));
     assert!(
         !body.contains("<script"),
         "the landing carries no scripts at all"

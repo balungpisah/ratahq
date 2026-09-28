@@ -1,0 +1,3 @@
+B01-complete-paginated-projection {"pages": [50, 7], "full_text_characters": 174483, "long_statement_preserved": true, "download_equals_response": true}
+B19-live-pagination-error {"consumer-passport-cursor": {"text": "", "value": "", "disabled": false}, "consumer-passport-next": {"text": "Next page", "value": "", "disabled": true}, "consumer-passport-previous": {"text": "Previous page", "value": "", "disabled": true}, "consumer-passport-page-status": {"text": "Projection failed; page cursor reset."}}
+PROJECTION_JOURNEY_OK

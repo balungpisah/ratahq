@@ -1,0 +1,76 @@
+#0 building with "desktop-linux" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 5.23kB 0.0s done
+#1 DONE 0.0s
+
+#2 resolve image config for docker-image://docker.io/docker/dockerfile:1.7
+#2 DONE 2.1s
+
+#3 docker-image://docker.io/docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
+#3 resolve docker.io/docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e 0.1s done
+#3 CACHED
+
+#4 [internal] load metadata for docker.io/library/debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171
+#4 DONE 1.5s
+
+#5 [internal] load metadata for docker.io/library/rust:1.97.1-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97
+#5 DONE 1.5s
+
+#6 [internal] load .dockerignore
+#6 transferring context: 482B done
+#6 DONE 0.0s
+
+#7 [runtime-base 1/3] FROM docker.io/library/debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171
+#7 resolve docker.io/library/debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171 0.0s done
+#7 DONE 0.0s
+
+#8 [builder 1/4] FROM docker.io/library/rust:1.97.1-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97
+#8 resolve docker.io/library/rust:1.97.1-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97 0.0s done
+#8 DONE 0.0s
+
+#9 [internal] load build context
+#9 transferring context: 524.26kB 0.1s done
+#9 DONE 0.1s
+
+#10 [builder 2/4] WORKDIR /build
+#10 CACHED
+
+#11 [builder 3/4] COPY engine/ ./engine/
+#11 DONE 0.3s
+
+#12 [builder 4/4] RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked     --mount=type=cache,target=/build/engine/target,sharing=locked     find engine -path engine/target -prune -o -type f -exec touch {} + &&     cargo build --manifest-path engine/Cargo.toml --locked --release --bin ratahq-api --bin ratahq-shell --bin ratahq-consumer &&     install -D -m 0555 engine/target/release/ratahq-api /out/ratahq-api &&     install -D -m 0555 engine/target/release/ratahq-shell /out/ratahq-shell &&     install -D -m 0555 engine/target/release/ratahq-consumer /out/ratahq-consumer
+#12 2.738    Compiling ratahq-engine v0.1.0 (/build/engine/ratahq-engine)
+#12 2.740    Compiling ratahq-authz v0.1.0 (/build/engine/ratahq-authz)
+#12 5.050    Compiling ratahq-tenancy v0.1.0 (/build/engine/ratahq-tenancy)
+#12 6.147    Compiling ratahq-store v0.1.0 (/build/engine/ratahq-store)
+#12 6.252    Compiling ratahq-identity v0.1.0 (/build/engine/ratahq-identity)
+#12 6.417    Compiling ratahq-authn v0.1.0 (/build/engine/ratahq-authn)
+#12 11.84    Compiling ratahq-service v0.1.0 (/build/engine/ratahq-service)
+#12 12.20    Compiling ratahq-store-postgres v0.1.0 (/build/engine/ratahq-store-postgres)
+#12 24.68    Compiling ratahq-consumer-client v0.1.0 (/build/engine/ratahq-consumer-client)
+#12 26.19    Compiling ratahq-api v0.1.0 (/build/engine/ratahq-api)
+#12 31.36    Compiling ratahq-shell v0.1.0 (/build/engine/ratahq-shell)
+#12 82.45     Finished `release` profile [optimized] target(s) in 1m 21s
+#12 DONE 83.0s
+
+#13 [runtime-base 2/3] RUN apt-get update &&     DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends &&     apt-get install --no-install-recommends -y ca-certificates curl &&     rm -rf /var/lib/apt/lists/* &&     groupadd --system --gid 65532 ratahq &&     useradd --system --uid 65532 --gid ratahq --no-create-home --home-dir /nonexistent ratahq
+#13 CACHED
+
+#14 [runtime-base 3/3] WORKDIR /nonexistent
+#14 CACHED
+
+#15 [runtime 1/1] COPY --from=builder --chown=65532:65532 /out/ratahq-api /usr/local/bin/ratahq-api
+#15 DONE 0.1s
+
+#16 exporting to image
+#16 exporting layers
+#16 exporting layers 1.0s done
+#16 exporting manifest sha256:852c9148bfe1dd45e5268a33024c8c591f282be035745c84711a90eaf8d19e4f 0.1s done
+#16 exporting config sha256:018872531ca2af7738db650e11202708836208c2368df350b29dd87e0d4f53cd 0.1s done
+#16 exporting attestation manifest sha256:b7808a57a11335d009bd57bf778c8bad58ab4abd57f04719d58ab70a45979010 0.0s done
+#16 exporting manifest list sha256:b3eeee2e7ebf4c6d323c6eaa62a8a156d9c7345dfb8fd116b8ec7e6561556ca1 0.0s done
+#16 naming to docker.io/library/ratahq:browser-remediation-20260928-api done
+#16 unpacking to docker.io/library/ratahq:browser-remediation-20260928-api
+#16 unpacking to docker.io/library/ratahq:browser-remediation-20260928-api 0.3s done
+#16 DONE 1.6s

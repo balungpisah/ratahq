@@ -1,0 +1,7 @@
+[
+  {
+    "path": "/consumer/dispute-state",
+    "status": 200,
+    "body": "{\"claim_id\":\"receipt-demo-de6b195ee9e51b37\",\"lifecycle_event_ids\":[],\"participation_epoch\":1,\"state\":\"active\"}"
+  }
+]

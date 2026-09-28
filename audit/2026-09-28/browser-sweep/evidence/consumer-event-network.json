@@ -1,0 +1,7 @@
+[
+  {
+    "path": "/consumer/lifecycle-events",
+    "status": 200,
+    "body": "{\"result\":{\"claim_id\":\"receipt-demo-de6b195ee9e51b37\",\"event_id\":\"event-browser-consumer-dispute\",\"operation_id\":\"9b2b6aae9ae13b09770c68b58131a97b16700354f6bef89dc8b8bfe42e2e82d2\",\"participation_epoch\":1,\"state\":\"disputed\"}}"
+  }
+]

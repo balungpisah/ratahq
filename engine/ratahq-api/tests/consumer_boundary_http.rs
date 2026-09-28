@@ -793,6 +793,11 @@ fn public_contract_golden_fixtures_match_wire_adapters() {
         paths.keys().cloned().collect::<BTreeSet<_>>(),
         BTreeSet::from([
             "/management/applications".to_owned(),
+            "/history".to_owned(),
+            "/history/detail".to_owned(),
+            "/management/history".to_owned(),
+            "/management/history/{event_id}".to_owned(),
+            "/management/clients".to_owned(),
             "/contribution/claims/{claim_id}/dispute-state".to_owned(),
             "/contribution/lifecycle-events".to_owned(),
             "/contribution/typed-claims".to_owned(),
@@ -805,6 +810,8 @@ fn public_contract_golden_fixtures_match_wire_adapters() {
             "/management/registration-requests/{request_id}/approve".to_owned(),
             "/management/registration-requests/{request_id}/refuse".to_owned(),
             "/token".to_owned(),
+            "/registration-status/challenge".to_owned(),
+            "/registration-status".to_owned(),
             "/passport/subjects/{subject}/projection".to_owned(),
         ])
     );

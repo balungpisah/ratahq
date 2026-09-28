@@ -1,0 +1,585 @@
+== cargo check -p ratahq-shell ==
+    Checking ratahq-consumer-client v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-consumer-client)
+    Checking ratahq-shell v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-shell)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.77s
+== cargo test -p ratahq-shell --lib ==
+    Blocking waiting for file lock on build directory
+   Compiling ratahq-store-postgres v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-store-postgres)
+   Compiling ratahq-api v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-api)
+   Compiling ratahq-shell v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-shell)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 7.23s
+     Running unittests src/lib.rs (engine/target/debug/deps/ratahq_shell-2443aa4881b226ce)
+
+running 107 tests
+test app::tests::isolated_child_readiness_edge_root ... ok
+test app::tests::isolated_child_readiness_ignores_proxy ... ok
+test app::tests::client_construction_failures_name_the_wrong_variable ... ok
+test app::tests::recorded_method_is_a_closed_vocabulary ... ok
+test app::tests::management_without_contribution_credential_is_refused ... ok
+{"duration_ms":2,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-07c216200a89e572","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.543033}
+{"duration_ms":1,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-e5c79fb413b47821","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.54385}
+test app::tests::management_with_demo_routes_is_refused ... ok
+{"duration_ms":1,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-577b32d2da437bf9","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.545944}
+{"duration_ms":1,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-662501b9d4848de6","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.546027}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-f2a16817303ff1e1","route":"unmatched","status":404,"ts":1790606609.546042}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-89b0d5b3ab191747","route":"unmatched","status":404,"ts":1790606609.546895}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-a3a376ca64e4dee2","route":"unmatched","status":404,"ts":1790606609.548196}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-a3d6e856b8d30554","route":"unmatched","status":404,"ts":1790606609.54834}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-85b2fafcc2a296b1","route":"/demo/contribution/typed-claims","status":413,"ts":1790606609.547193}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-1a72c9f824b51690","route":"/demo/contribution/typed-claims","status":429,"ts":1790606609.548469}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-935b7a9e2bed8078","route":"unmatched","status":404,"ts":1790606609.548471}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-25001020d976f916","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.547657}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-3e024c5d0b1027e8","route":"unmatched","status":404,"ts":1790606609.548686}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-6b6be1c95cdf7436","route":"unmatched","status":404,"ts":1790606609.548794}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-4b044663d58473c0","route":"unmatched","status":404,"ts":1790606609.548895}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-aa73aad11077e813","route":"unmatched","status":404,"ts":1790606609.549014}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-f77c5580ca778307","route":"unmatched","status":404,"ts":1790606609.549125}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-71b56ab106da559b","route":"unmatched","status":404,"ts":1790606609.549232}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-d35a99d8201e931d","route":"unmatched","status":404,"ts":1790606609.549333}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-277b042a6121fc32","route":"unmatched","status":404,"ts":1790606609.549442}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-ecfe176d80d5f144","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":400,"ts":1790606609.549534}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-6a1558162cb9ebf6","route":"unmatched","status":404,"ts":1790606609.549541}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-056578297a175b9b","route":"/healthz","status":405,"ts":1790606609.549609}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-cf00b8217a907cb4","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.549595}
+test app::tests::remediation_sec_13_middleware_refusal_shares_ids ... ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-d1c24ad845befb11","route":"unmatched","status":404,"ts":1790606609.549735}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-afcdbeda3c8bfce2","route":"unmatched","status":404,"ts":1790606609.549949}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-fb77c442de706404","route":"unmatched","status":404,"ts":1790606609.550057}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-862f29c638170fe1","route":"unmatched","status":404,"ts":1790606609.550156}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-77eb3f2eb82c42a5","route":"unmatched","status":404,"ts":1790606609.550252}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-b335fcfe11b711a2","route":"unmatched","status":404,"ts":1790606609.55035}
+{"duration_ms":1,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-b99a0f076951007b","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.550521}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-81af97367001f5fc","route":"unmatched","status":404,"ts":1790606609.550539}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-2e5bb82490161edc","route":"unmatched","status":404,"ts":1790606609.550667}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-8f90af8b7f4a5610","route":"/demo/passport/subjects/{subject}/projection","status":400,"ts":1790606609.550739}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-ff0d3e6130b1ca0c","route":"unmatched","status":404,"ts":1790606609.550762}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-82aca2a03d782164","route":"unmatched","status":404,"ts":1790606609.550861}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-290f379d96ad979f","route":"unmatched","status":404,"ts":1790606609.550964}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-00eb876e01f209d0","route":"unmatched","status":404,"ts":1790606609.551213}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-23512d101da64ac9","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.551067}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-ac5e9cc2a04802f7","route":"/demo/contribution/typed-claims","status":415,"ts":1790606609.550997}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-ee1eed48e9867534","route":"unmatched","status":404,"ts":1790606609.551315}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-1c5fe08bc246e97b","route":"unmatched","status":404,"ts":1790606609.551524}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-cc3dcccb0440cff6","route":"unmatched","status":404,"ts":1790606609.551619}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-c9364b0a077d0bd2","route":"unmatched","status":404,"ts":1790606609.551713}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-a5341d338de8b591","route":"unmatched","status":404,"ts":1790606609.551808}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-009782aa83935aef","route":"unmatched","status":404,"ts":1790606609.551905}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-38ad06534ee91b74","route":"unmatched","status":404,"ts":1790606609.552004}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-a3a2999f4830e8e8","route":"/operator/operations/{operation_id}","status":400,"ts":1790606609.55206}
+{"duration_ms":1,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-c74239ef1bd50676","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.552171}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-f8b1a699a05cf044","route":"/healthz","status":200,"ts":1790606609.552271}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-b4db572ebfcc5f03","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.552858}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-13272fc589c0d25c","route":"/demo/contribution/typed-claims","status":400,"ts":1790606609.553246}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-ee3950a80125d98b","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.553399}
+test app::tests::remediation_sec_13_success_header_matches_log_and_ignores_inbound ... ok
+test app::tests::remediation_sec_13_extractor_rejections_share_the_request_id ... ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-d191ca2f5b89bf4f","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.554247}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-8d364502dc1f99ba","route":"/demo/contribution/typed-claims","status":422,"ts":1790606609.554523}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-bb17b118ebb65343","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.554605}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-9dfd8fefbefaaf26","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.555509}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-e4efb9e2816cfea3","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":400,"ts":1790606609.556237}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-62a8dfddd58670a0","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.55625}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-19af4cc85062ff08","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.556837}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-bd28dcfe1ec309b1","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.557297}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-a8e282cadbf3229e","route":"/operator/status","status":401,"ts":1790606609.557553}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-7b1fcfaf6596f369","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.557667}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-5dadd70539534dfa","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.558118}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-07c5dee540fe5c5b","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.558477}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-d81ca3681d31c84b","route":"/operator/status","status":401,"ts":1790606609.55872}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-13fb598ac8c2d429","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.558992}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-fbac6f2c076a720d","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.559491}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-d37c01ee7dbb7de6","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.559731}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-805626b083ad753d","route":"/operator/applications","status":400,"ts":1790606609.56006}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-b7e6b880098cf4c1","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.560331}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-c2fc5f07cb33725c","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.560521}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-2b3d46c5f84c50e2","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.561176}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-55e48f09eaaa237d","route":"/operator/operations/{operation_id}","status":400,"ts":1790606609.561341}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-9c19a1ddab494747","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.56136}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-c8396404de73ec65","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.562076}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-db0d99450d62ceea","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.56226}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-f07f1c5ce85353b1","route":"/operator/status","status":404,"ts":1790606609.562684}
+test app::tests::readiness_probe_ignores_environment_proxies ... ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-4c9ecab10f11369a","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.563093}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-1d95ed346175a699","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.563296}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-c37d8faca5c67458","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.564289}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-32e5b64cd9b176a2","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.564656}
+test app::tests::remediation_sec_13_error_classes_share_body_header_log_ids ... ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-6bcf1195e5e3e54b","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.565292}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-879b540aa7c8dfec","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.56551}
+test client_ip::tests::named_proxy_resolves_and_v4_mapped_peers_match ... ok
+test client_ip::tests::trusted_proxy_uses_the_rightmost_forwarded_entry ... ok
+test client_ip::tests::trusted_proxy_without_a_usable_entry_falls_back_to_the_shared_bucket ... ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-e0eacb5bbccc16b0","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.566114}
+test client_ip::tests::untrusted_peer_is_keyed_on_itself_even_with_forwarded_headers ... ok
+test config::tests::constant_time_compare_is_exact ... ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-9e00495df088b08b","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.566249}
+test config::tests::demo_routes_parsing_fails_closed ... ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-d53cea9c8658d391","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.566932}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-d825d44d66705869","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.567012}
+test config::tests::env_parsing_fails_closed ... ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-350b8221aae6dc2d","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":429,"ts":1790606609.56734}
+test config::tests::idempotency_grammar_accepts_generated_keys ... ok
+test config::tests::oidc_absent_by_default ... ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-d324ab5ef7ce3ab6","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.567757}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-63fc12258df880b9","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":429,"ts":1790606609.568078}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-9942dd6304c62041","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.568866}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-92823291f36d8b61","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.569809}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-91be7c1b82953d4c","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":429,"ts":1790606609.571065}
+test client_ip::tests::named_proxy_refresh_is_off_the_request_path_and_rate_bounded ... ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-0c393a42da638f43","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":429,"ts":1790606609.571344}
+{"duration_ms":1,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-f95e54c5740b0617","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.571372}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-ea2d8e397a245fb3","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":429,"ts":1790606609.57146}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-07e8e6e2be0950ce","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":429,"ts":1790606609.571575}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-eb740185b93d56ce","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":429,"ts":1790606609.571677}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-50fdfee1f4cc27d4","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":429,"ts":1790606609.571778}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-79c581b71928643c","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":429,"ts":1790606609.57188}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-4cfd96c8310b0ab9","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":429,"ts":1790606609.571982}
+test client_ip::tests::a_stale_proxy_address_expires_even_when_it_is_the_only_peer ... ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-8e2358c1a0b9e312","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":429,"ts":1790606609.572177}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-7c5d7787f27e3d96","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":429,"ts":1790606609.572365}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-280c8c867dc1e90c","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":429,"ts":1790606609.572474}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-dd8d2cf132d3a6bf","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":429,"ts":1790606609.572582}
+test config::tests::oidc_allowlist_tolerates_comments_and_blank_lines ... ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-4cf7d5c153a26826","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":429,"ts":1790606609.572729}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-a486cba17cd60af1","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":429,"ts":1790606609.572856}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-da3ba44d016d1eca","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":429,"ts":1790606609.572977}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-8c9d71d4b0080cb0","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":429,"ts":1790606609.573092}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-5644f088eba13f63","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":429,"ts":1790606609.573277}
+test config::tests::oidc_control_characters_still_refuse ... ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-123b09204ce661fd","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":429,"ts":1790606609.573382}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-b15fae61eba333bf","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":429,"ts":1790606609.573765}
+test config::tests::oidc_empty_value_disables_like_absent ... ok
+test client_ip::tests::steady_traffic_renews_the_proxy_address_before_it_expires ... ok
+{"duration_ms":2,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-1937e7423dbca993","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.575229}
+test config::tests::oidc_client_id_and_secret_refuse ... ok
+test config::tests::oidc_partial_config_refuses ... ok
+test app::tests::demo_limit_is_per_forwarded_client_behind_the_trusted_proxy ... ok
+test config::tests::oidc_happy_path_parses ... ok
+test config::tests::operation_id_validation_matches_consumer_grammar ... ok
+test config::tests::oidc_without_operator_role_refuses ... ok
+{"duration_ms":1,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-bd64ecac24f7b246","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.578598}
+test app::tests::remediation_sec_13_concurrent_requests_keep_distinct_ids ... ok
+test config::tests::remediation_sec_risk_03_idempotency_grammar_matches_service_profile ... ok
+test config::tests::remediation_sec_risk_03_operator_token_compare_is_exact_equality ... ok
+test config::tests::trusted_proxy_is_one_explicit_address_or_name ... ok
+test console::tests::activity_ring_is_bounded_and_filters_by_seq ... ok
+test console::tests::alert_rule_table_covers_alerts_yaml ... ok
+test console::tests::clock_stepped_fires_only_within_the_window_after_an_observed_increase ... ok
+test console::tests::clock_stepped_first_observation_uses_process_start ... ok
+test console::tests::alert_states_follow_inputs ... ok
+test console::tests::clock_stepped_treats_a_restart_as_a_new_process ... ok
+test config::tests::operator_token_file_refuses_group_or_other_access ... ok
+test console::tests::operation_extraction_and_outcomes ... ok
+test console::tests::parser_handles_escaped_labels_and_ignores_garbage ... ok
+test console::tests::parser_bounds_label_count_and_length ... ok
+test console::tests::unknown_text_is_unparseable ... ok
+test console::tests::realistic_exposition_reduces_to_process_view ... ok
+test error::tests::known_upstream_code_uses_table_status_not_upstream_status ... ok
+test error::tests::local_input_errors_map_to_closed_codes ... ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-b39595fb66ef1e07","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.58204}
+test error::tests::missing_code_collapses_to_upstream_unavailable ... ok
+test console::tests::sample_alert_list_uses_the_windowed_clock_state ... ok
+test error::tests::rate_limit_problems_carry_retry_after ... ok
+test error::tests::transport_faults_are_502_without_new_codes ... ok
+test error::tests::remediation_sec_13_problem_json_echoes_only_the_supplied_id ... ok
+test error::tests::unknown_upstream_code_collapses_to_upstream_unavailable ... ok
+test config::tests::oidc_url_shapes_refuse ... ok
+test oidc::tests::error_page_escapes_provider_output ... ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-f6a023670742bc9a","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.582985}
+test app::tests::readiness_edge_root_is_a_bundle_with_at_least_one_certificate ... ok
+test oidc::tests::pending_roundtrip_is_single_use ... ok
+test config::tests::oidc_allowlist_shapes_refuse ... ok
+test oidc::tests::expired_state_is_refused ... ok
+test oidc::tests::redeemed_secrets_match_what_the_login_sent ... ok
+test oidc::tests::remediation_sweep_oidc_browser_binding_refuses_ambiguous_cookies ... ok
+test oidc::tests::state_from_another_process_key_is_refused ... ok
+test oidc::tests::unknown_state_takes_nothing ... ok
+test oidc::tests::states_are_unique ... ok
+test oidc::tests::unknown_subject_audit_fields_carry_issuer_and_subject_verbatim ... ok
+test operator::tests::bearer_check_is_scheme_insensitive_token_sensitive ... ok
+test operator::tests::bearer_check_refuses_duplicate_authorization_headers ... ok
+test rate_limit::tests::burst_then_refuses ... ok
+test oidc::tests::tampered_state_is_refused_and_not_consumed ... ok
+test rate_limit::tests::distinct_ips_have_distinct_buckets ... ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-852c133b4154b85f","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.584653}
+test rate_limit::tests::eviction_takes_the_least_recently_seen_key ... ok
+test rate_limit::tests::full_table_evicts_instead_of_refusing_a_new_source ... ok
+test rate_limit::tests::ipv4_mapped_ipv6_is_keyed_as_ipv4 ... ok
+test rate_limit::tests::ipv6_addresses_in_one_slash_64_share_a_bucket ... ok
+test request_id::tests::remediation_sec_13_extension_id_is_reused ... ok
+test oidc::tests::remediation_sweep_oidc_provider_bodies_are_bounded_before_completion ... ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-96834aaac3a143cf","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.585758}
+test request_id::tests::remediation_sec_13_mint_is_unique_and_formatted ... ok
+test request_id::tests::remediation_sec_13_minted_format_rejects_caller_shapes ... ok
+test request_id::tests::remediation_sec_13_missing_extension_is_stable_unassigned ... ok
+{"duration_ms":1,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-4dcc98b34708cd32","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.590561}
+test serve::tests::excess_connections_are_closed_unserved ... ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-ac89e4ac7dfd81e2","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.592232}
+{"duration_ms":1,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-bb64829d9ccc1f26","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.597877}
+test serve::tests::handlers_see_the_peer_and_responses_close_the_connection ... {"duration_ms":1,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-d07f246e26d828ad","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.602567}
+ok
+test rate_limit::tests::default_capacity_is_bounded ... ok
+test rate_limit::tests::memory_stays_bounded_under_a_flood_of_sources ... ok
+test serve::tests::request_deadline_covers_the_slowest_handler ... ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-b1e3eeb8997172bc","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.605551}
+test serve::tests::server_observes_connection_panics ... ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-130b7b478742b1e4","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.60702}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-c51a80847da2cb3d","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.610512}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-c8c581550429fc4e","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.611757}
+{"duration_ms":1,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-7b949b3a041a4bf2","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.617779}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-ddf6b52359db0075","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.622509}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-5d61d971295f3e49","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.623231}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-3c7679fc705fc3e6","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":502,"ts":1790606609.623937}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-3f864f2febed57a8","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":429,"ts":1790606609.626844}
+test app::tests::forwarded_for_from_an_untrusted_peer_cannot_escape_the_limit ... ok
+test session::tests::bogus_ids_never_validate ... ok
+test session::tests::cookie_parse_is_strict ... ok
+test session::tests::create_sweeps_expired_entries_first ... ok
+test session::tests::idle_expiry_removes_without_touch ... ok
+test session::tests::reads_refresh_idle_but_not_absolute ... ok
+test session::tests::roundtrip_validates_and_destroys ... ok
+test session::tests::set_cookie_carries_the_full_flag_set ... ok
+test session::tests::table_caps_and_one_logout_frees_one_slot ... ok
+test session::tests::unknown_session_is_no_session ... ok
+test session::tests::wrong_csrf_is_bad_csrf_and_keeps_session ... ok
+{"event":"sec13-nested","level":"info","payload":"[unsupported]","ts":1790606609.636697}
+test telemetry::tests::remediation_sec_13_nested_log_values_do_not_serialize_secrets ... ok
+test oidc::tests::many_started_logins_neither_block_nor_displace_each_other ... ok
+test serve::tests::shutdown_lets_in_flight_requests_finish ... ok
+test config::tests::origins_and_audience_use_the_consumer_client_rules ... ok
+test serve::tests::shutdown_aborts_what_outlives_the_grace ... ok
+test serve::tests::a_request_past_its_deadline_is_dropped ... ok
+test serve::tests::slow_headers_are_cut_off ... ok
+test oidc::tests::consumed_set_stays_bounded_and_ages_out ... ok
+
+test result: ok. 107 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.59s
+
+== cargo test -p ratahq-shell --test integration ==
+   Compiling ratahq-shell v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-shell)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.04s
+     Running tests/integration.rs (engine/target/debug/deps/integration-255d3c172c0c6d66)
+
+running 30 tests
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-d8ad7bf17c253122","route":"unmatched","status":404,"ts":1790606614.954809}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-4141985e6fdc3c71","route":"/join/status/challenge","status":400,"ts":1790606614.954851}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-fb3f17982c3673ee","route":"/consumer/config","status":200,"ts":1790606614.954908}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-4e25d0a3a3c48669","route":"/consumer/verify","status":400,"ts":1790606614.954924}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-ccbb407e37cff0e9","route":"/consumer","status":200,"ts":1790606614.955462}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-64582428e19f9126","route":"unmatched","status":404,"ts":1790606614.955815}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-386367d2ad949200","route":"/consumer/verify","status":400,"ts":1790606614.956377}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-5f05a6a4817b9fce","route":"unmatched","status":404,"ts":1790606614.956557}
+test consumer_config_serves_token_audience ... ok
+{"duration_ms":2,"event":"http-request","kind":"ok","level":"info","method":"POST","request_id":"rqh-3099bc60c6827e80","route":"/consumer/typed-claims","status":200,"ts":1790606614.957169}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-b1152d9f5f693739","route":"/static/consumer.js","status":200,"ts":1790606614.957156}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-d1e8774fc5f9aae0","route":"/consumer/verify","status":400,"ts":1790606614.957212}
+{"duration_ms":2,"event":"http-request","kind":"ok","level":"info","method":"POST","request_id":"rqh-b565a3bbb39320ba","route":"/consumer/lifecycle-events","status":200,"ts":1790606614.957263}
+{"duration_ms":2,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-ca6a59f9d29d0044","route":"/consumer/typed-claims","status":404,"ts":1790606614.957323}
+{"duration_ms":1,"event":"http-request","kind":"problem","level":"error","method":"POST","request_id":"rqh-054f9bbf50257b4b","route":"/join/status/challenge","status":500,"ts":1790606614.957645}
+test consumer_surface_is_absent_without_demo_routes ... ok
+test consumer_refuses_bad_identity_and_shape_before_upstream_access ... ok
+test consumer_problem_mode_remaps_upstream_status ... ok
+test consumer_page_and_script_serve_with_document_csp ... ok
+{"duration_ms":1,"event":"http-request","kind":"ok","level":"info","method":"POST","request_id":"rqh-7542783dd179da04","route":"/consumer/typed-claims","status":200,"ts":1790606614.959588}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-33d900881410ef87","route":"/join/status","status":400,"ts":1790606614.959593}
+test consumer_submit_exchanges_one_assertion_per_call_without_reuse ... ok
+{"duration_ms":1,"event":"http-request","kind":"ok","level":"info","method":"POST","request_id":"rqh-ac606b01ddd2898d","route":"/consumer/projection","status":200,"ts":1790606614.960063}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"POST","request_id":"rqh-2bfde5c55dee47cb","route":"/join/status/challenge","status":500,"ts":1790606614.969485}
+{"duration_ms":1,"event":"http-request","kind":"ok","level":"info","method":"POST","request_id":"rqh-1c39af05456d2b32","route":"/consumer/dispute-state","status":200,"ts":1790606614.976679}
+{"duration_ms":3,"event":"http-request","kind":"ok","level":"info","method":"POST","request_id":"rqh-eda6ecf1febbdde8","route":"/consumer/verify","status":200,"ts":1790606614.981337}
+test consumer_lifecycle_projection_and_dispute_round_trip ... ok
+{"duration_ms":1,"event":"http-request","kind":"problem","level":"error","method":"POST","request_id":"rqh-3262ad479e6b91fe","route":"/join/status/challenge","status":500,"ts":1790606614.982913}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-4212b71e5f6e6b74","route":"/consumer/history","status":400,"ts":1790606614.983936}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-69c626818849189d","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":400,"ts":1790606614.983133}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-08b51123373b7f06","route":"/consumer/history","status":400,"ts":1790606614.986177}
+test consumer_verify_exchanges_once_and_returns_metadata_only ... ok
+test demo_rejects_bad_claim_id_locally ... ok
+{"duration_ms":3,"event":"http-request","kind":"ok","level":"info","method":"POST","request_id":"rqh-d5a70c6631384b35","route":"/consumer/history","status":200,"ts":1790606614.986652}
+{"duration_ms":4,"event":"http-request","kind":"ok","level":"info","method":"POST","request_id":"rqh-f61748e4cc1306a8","route":"/demo/contribution/typed-claims","status":200,"ts":1790606614.987544}
+{"duration_ms":1,"event":"http-request","kind":"problem","level":"error","method":"POST","request_id":"rqh-7ac56f345a3b52a1","route":"/join/status/challenge","status":500,"ts":1790606614.987601}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-24153bdd06f1c886","route":"/consumer/history","status":400,"ts":1790606614.988614}
+{"duration_ms":1,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-ee7bcd15c39b2e7c","route":"/demo/contribution/claims/{claim_id}/dispute-state","status":200,"ts":1790606614.990293}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"POST","request_id":"rqh-2b0bbdfb90818574","route":"/join/status/challenge","status":500,"ts":1790606614.990324}
+{"duration_ms":1,"event":"http-request","kind":"ok","level":"info","method":"POST","request_id":"rqh-d09f6b94c7f47fa6","route":"/consumer/history/detail","status":200,"ts":1790606614.99076}
+test demo_submit_and_dispute_read_round_trip ... ok
+{"duration_ms":2,"event":"http-request","kind":"ok","level":"info","method":"POST","request_id":"rqh-f3aae71be06b95bf","route":"/join/requests","status":200,"ts":1790606614.990891}
+{"duration_ms":2,"event":"http-request","kind":"ok","level":"info","method":"POST","request_id":"rqh-ee0aee6311e2c289","route":"/join/requests","status":200,"ts":1790606614.99403}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"POST","request_id":"rqh-3fad16b0139500f4","route":"/join/status/challenge","status":500,"ts":1790606614.994691}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-e927ab89064222aa","route":"/join/status/challenge","status":429,"ts":1790606615.001302}
+test join_filing_forwards_public_material_with_server_time ... ok
+{"duration_ms":1,"event":"http-request","kind":"ok","level":"info","method":"POST","request_id":"rqh-6e7775651c277209","route":"/join/requests","status":200,"ts":1790606615.002284}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-7ccd0214366fe9e1","route":"/join","status":200,"ts":1790606615.003029}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-d2d93d631cd6e708","route":"/join/requests","status":400,"ts":1790606615.003139}test applicant_status_routes_are_separate_and_fail_closed ... ok
+
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-77c294e0735738c3","route":"/static/join.js","status":200,"ts":1790606615.006074}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"POST","request_id":"rqh-ca5c8845d21a5fcf","route":"/join/requests","status":200,"ts":1790606615.006475}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-17a68d631a7b2c8d","route":"/join/requests","status":400,"ts":1790606615.010491}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-3ccb994401979f81","route":"/join/requests","status":429,"ts":1790606615.017002}test join_filing_rejects_secrets_and_bad_shapes ... ok
+
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-769b576053d570cf","route":"/static/noble-ed25519.js","status":200,"ts":1790606615.017339}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-c0aa64c4936c2c05","route":"unmatched","status":404,"ts":1790606615.019426}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-14ecd124765cbfc8","route":"/operator/history","status":400,"ts":1790606615.019517}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-e7e7ece4a8949648","route":"/operator/history","status":400,"ts":1790606615.02087}
+test join_page_and_scripts_serve_with_document_csp ... ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-f9aa3919a7dfe029","route":"unmatched","status":404,"ts":1790606615.020888}
+test join_filing_is_strictly_rate_limited ... ok
+{"duration_ms":2,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-ae70969361af7a82","route":"/operator/history","status":200,"ts":1790606615.021461}
+test join_surface_is_absent_without_demo_routes ... {"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-13ecd8a408f24258","route":"/","status":200,"ts":1790606615.022593}
+ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-5359deb6bfef25c1","route":"/operator/clients","status":401,"ts":1790606615.026392}
+test landing_serves_without_scripts_under_document_csp ... ok
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-7c443d4c92fd10f4","route":"/operator/history/{event_id}","status":200,"ts":1790606615.029982}
+test history_routes_reject_unscoped_or_malformed_requests_before_exchange ... ok
+{"duration_ms":1,"event":"http-request","kind":"ok","level":"info","method":"POST","request_id":"rqh-24273ed41af7b5bd","route":"/demo/contribution/lifecycle-events","status":200,"ts":1790606615.032668}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-0a05f0bad71f3cfd","route":"/operator/clients","status":200,"ts":1790606615.035356}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-ebafb8373ec2eddb","route":"/demo/passport/subjects/{subject}/projection","status":200,"ts":1790606615.035661}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-1e480b0471d633d5","route":"/operator/operations/{operation_id}","status":404,"ts":1790606615.036552}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-4850c539cdab88a2","route":"/operator/operations/{operation_id}","status":401,"ts":1790606615.036553}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-4aacee9b3eb5f2f0","route":"/operator/operations/{operation_id}","status":400,"ts":1790606615.039822}
+test operator_operation_read_is_404_when_management_unset ... ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-3a31587877f5ed30","route":"/operator/status","status":404,"ts":1790606615.041521}
+test lifecycle_and_passport_demo_routes_preserve_the_public_contract ... ok{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-a5e435d3cb43b6c8","route":"/operator/applications","status":404,"ts":1790606615.043701}
+
+test history_and_inventory_routes_forward_only_after_their_scope_gate ... ok
+{"duration_ms":1,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-da39014bbb984882","route":"/operator/operations/{operation_id}","status":200,"ts":1790606615.045}
+test operator_routes_are_404_when_management_unset ... {"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-fe9e9740d87fee76","route":"/operator/status","status":200,"ts":1790606615.04983}
+ok
+test operator_operation_read_round_trips_through_management ... ok
+{"duration_ms":1,"event":"http-request","kind":"ok","level":"info","method":"POST","request_id":"rqh-bf3c0ae3de151002","route":"/operator/applications","status":200,"ts":1790606615.052692}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-1fc93181e74efa72","route":"/operator/status","status":401,"ts":1790606615.053051}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-d144da9aae7e56e7","route":"/operator/status","status":401,"ts":1790606615.056799}test operator_with_secret_reports_status_and_onboards ...
+ok
+test operator_without_secret_is_401 ... ok
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-9fc1d00b1fdc07fc","route":"/","status":200,"ts":1790606615.067735}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-4e8d899a5346dcfc","route":"/demo/passport/subjects/{subject}/projection","status":400,"ts":1790606615.067818}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-5ca70dfe41dea35f","route":"/readyz","status":200,"ts":1790606615.068635}
+{"duration_ms":1,"event":"http-request","kind":"ok","level":"info","method":"POST","request_id":"rqh-a116e37e8e946d44","route":"/demo/contribution/typed-claims","status":200,"ts":1790606615.069114}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-78fdf9ad9862876f","route":"/workbench","status":200,"ts":1790606615.070532}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-8ee9b6fc83e74423","route":"/demo/passport/subjects/{subject}/projection","status":422,"ts":1790606615.070933}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-43347686cf427b8a","route":"/join","status":200,"ts":1790606615.071462}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"POST","request_id":"rqh-2ac5cc7eded8c035","route":"/demo/contribution/typed-claims","status":200,"ts":1790606615.071834}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-2d3d4f9a1e2abec1","route":"/consumer","status":200,"ts":1790606615.0723}test two_demo_submits_exchange_one_token ... ok
+
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-417012e0c4e3863e","route":"/demo/passport/subjects/{subject}/projection","status":400,"ts":1790606615.072386}
+{"duration_ms":1,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-82ae58260282ef1c","route":"/demo/contribution/typed-claims","status":404,"ts":1790606615.074346}
+test surface_switch_links_supported_surfaces_from_every_page ... ok
+test upstream_problem_passes_through_with_canonical_status_and_code ... ok
+test passport_query_is_strict_and_bounded_before_upstream_access ... ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"error","method":"GET","request_id":"rqh-724333dd55f7e104","route":"/readyz","status":503,"ts":1790606615.079109}
+test readiness_probes_upstream_without_minting_a_workload_token ... ok
+
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+
+== cargo test -p ratahq-shell --test operator_console ==
+   Compiling ratahq-shell v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-shell)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.49s
+     Running tests/operator_console.rs (engine/target/debug/deps/operator_console-a532d013feb21097)
+
+running 26 tests
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-88456220a6477217","route":"unmatched","status":404,"ts":1790606623.663649}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-19551ee72d5eae43","route":"/operator/status","status":401,"ts":1790606623.663649}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-d2c504552a246a94","route":"/operator","status":200,"ts":1790606623.66365}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-d6662212faf7615d","route":"/operator/status","status":200,"ts":1790606623.664377}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-ce3d4ed181197a85","route":"unmatched","status":404,"ts":1790606623.664545}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-e693a0ef932498e0","route":"/operator/status","status":401,"ts":1790606623.664648}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-c25861d45c540dec","route":"/static/operator.js","status":200,"ts":1790606623.664933}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-67f38fa9acd02e43","route":"/operator/status","status":401,"ts":1790606623.664965}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-e9942967e5d5f5d2","route":"unmatched","status":404,"ts":1790606623.665161}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-c431bbf364131ae4","route":"/operator/status","status":401,"ts":1790606623.665329}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-a369f5110769b3c0","route":"/operator/status","status":401,"ts":1790606623.66557}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-f236f47931ae1c14","route":"/static/app.css","status":200,"ts":1790606623.665847}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-e437c4451733c5ff","route":"unmatched","status":404,"ts":1790606623.66592}
+{"duration_ms":2,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-ece753ab0da97058","route":"/operator/readiness","status":200,"ts":1790606623.66614}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-3721540a24ab7ec2","route":"/operator/activity","status":200,"ts":1790606623.666283}
+{"duration_ms":3,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-4e47e553f68c9247","route":"/operator/alerts","status":200,"ts":1790606623.666363}
+{"duration_ms":3,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-84a2af5b5783451e","route":"/operator/alerts","status":200,"ts":1790606623.666421}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-ded409f602d257bf","route":"/operator/status","status":404,"ts":1790606623.666435}
+{"duration_ms":3,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-bee97b818eb154ff","route":"/operator/disputes/{claim_id}","status":200,"ts":1790606623.66646}
+{"duration_ms":2,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-754f03d1f595c2c1","route":"/operator/readiness","status":200,"ts":1790606623.666539}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-29fdab9b8932a4e5","route":"unmatched","status":404,"ts":1790606623.666594}
+{"duration_ms":2,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-65d11336d7e314c9","route":"/operator/traffic","status":200,"ts":1790606623.666647}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-eccaf85830e01fa3","route":"/healthz","status":200,"ts":1790606623.666706}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-d03312cb1535776a","route":"/operator/activity","status":200,"ts":1790606623.666992}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-0a1864e11ad53b81","route":"unmatched","status":404,"ts":1790606623.667181}
+test dispute_read_forwards_claim_state ... ok
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-45f255ed9a817591","route":"/operator","status":200,"ts":1790606623.667554}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-a7f0e0d39b583b90","route":"/operator/activity","status":200,"ts":1790606623.667648}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-41fc562fedffda7f","route":"/readyz","status":200,"ts":1790606623.667834}
+{"duration_ms":1,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-dc87f9364093e0b1","route":"/operator/readiness","status":200,"ts":1790606623.667925}
+test concurrent_console_reads_share_one_upstream_sample ... ok
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-967475247dbb1757","route":"/static/operator.js","status":200,"ts":1790606623.668252}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-5a1c4afa8ccfd213","route":"/operator/readiness","status":401,"ts":1790606623.668343}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-d37527ad8cb619f3","route":"/operator/activity","status":200,"ts":1790606623.66835}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-aff6797283541cd5","route":"/operator/status","status":200,"ts":1790606623.668462}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-6b2e9f11c7fa9e16","route":"/operator/readiness","status":401,"ts":1790606623.668706}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-2a5fbd9fd7e91829","route":"/static/app.css","status":200,"ts":1790606623.66878}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-f52aebdaf3bd514a","route":"/operator/activity","status":400,"ts":1790606623.66899}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-ad5fa4c7c9e14253","route":"/operator/readiness","status":404,"ts":1790606623.669048}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-1cbe6f780b346284","route":"/static/app.js","status":200,"ts":1790606623.669292}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-c270cb6e46ed202a","route":"/operator/traffic","status":200,"ts":1790606623.669491}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-97827822de68c324","route":"/operator/activity","status":400,"ts":1790606623.669628}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-2e419b3a70007685","route":"/operator/traffic","status":401,"ts":1790606623.669814}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-247acb2920a3c02c","route":"/healthz","status":200,"ts":1790606623.669903}
+{"duration_ms":1,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-ba24212083fe350e","route":"/operator/traffic","status":200,"ts":1790606623.670024}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-490bbf931756e449","route":"/operator/traffic","status":401,"ts":1790606623.670126}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-97f91ee9bb8f2f93","route":"/operator/activity","status":400,"ts":1790606623.670135}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-ac2b4bf59de1e5ae","route":"/operator/status","status":401,"ts":1790606623.670457}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-7c46c85052a60f43","route":"/operator/traffic","status":404,"ts":1790606623.670618}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-2a5dc1cb8be178a6","route":"unmatched","status":404,"ts":1790606623.670853}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-1d36168ed5d33d28","route":"/operator/activity","status":400,"ts":1790606623.670869}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-9ba302ab6a963772","route":"/readyz","status":200,"ts":1790606623.670894}
+{"duration_ms":1,"event":"http-request","kind":"ok","level":"info","method":"POST","request_id":"rqh-7dd29ad55a052110","route":"/operator/clients/{client_id}/lifecycle","status":200,"ts":1790606623.671114}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-fcccdac627f4a46f","route":"/healthz","status":405,"ts":1790606623.671177}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-cc57d9e43f1aeb3e","route":"/operator/alerts","status":200,"ts":1790606623.671212}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-c2ff11e0d60c3590","route":"/operator/activity","status":400,"ts":1790606623.671489}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-77673dd4c52bd226","route":"/operator/status","status":200,"ts":1790606623.671503}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-a9c328ebb5a45d2a","route":"/operator/alerts","status":401,"ts":1790606623.671576}
+{"duration_ms":1,"event":"http-request","kind":"ok","level":"info","method":"POST","request_id":"rqh-480d6f08bcc993e2","route":"/operator/clients/{client_id}/lifecycle","status":200,"ts":1790606623.671667}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-09a3e276899a7b75","route":"/operator/activity","status":200,"ts":1790606623.671756}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-eaa90c5c626ae072","route":"/operator/alerts","status":401,"ts":1790606623.67201}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-a09f58ae29e2bcde","route":"/operator/activity","status":400,"ts":1790606623.672134}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-9f743c3396848dd8","route":"/operator/clients/{client_id}/lifecycle","status":422,"ts":1790606623.672301}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-edba56db54b6df34","route":"/operator/alerts","status":404,"ts":1790606623.672369}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-df850c35d44003f6","route":"/operator/activity","status":401,"ts":1790606623.67262}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-52e8f9968ee0a2e4","route":"/operator/client-lifecycle-operations/{operation_id}","status":200,"ts":1790606623.672728}
+test activity_feed_excludes_console_polling_and_keeps_refusals ... ok
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-ee3c415f45b7ddab","route":"/operator/activity","status":200,"ts":1790606623.672855}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-5e5a4f4819b16923","route":"/operator/operations","status":200,"ts":1790606623.673012}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-0d00188c6c409a6c","route":"/operator/activity","status":401,"ts":1790606623.673196}
+test activity_after_filter_limit_and_strict_query ... ok
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-f36bd94848a1a5fe","route":"/operator/operations","status":200,"ts":1790606623.673308}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-6c964982bf857016","route":"/operator/activity","status":401,"ts":1790606623.673535}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-97d04a1dd04f309e","route":"/demo/contribution/typed-claims","status":415,"ts":1790606623.673692}
+test lifecycle_disable_forwards_and_refusals_journal ... ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-9510a73c1555bd1b","route":"/operator/activity","status":404,"ts":1790606623.673873}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-e1ee8e27fd60e0ae","route":"/","status":200,"ts":1790606623.673967}
+test lifecycle_operation_lookup_updates_journal ... ok
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-ccf0a0a0f5445e90","route":"/operator/operations","status":200,"ts":1790606623.674241}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-15321c5b99cfa57e","route":"/operator/operations","status":401,"ts":1790606623.674634}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-1c6a72a9e3751abb","route":"/operator/clients/{client_id}/lifecycle","status":401,"ts":1790606623.674863}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-aa899184b0089075","route":"/operator/operations","status":401,"ts":1790606623.674982}test demo_routes_disabled_are_not_found ... ok
+
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-322563573b491190","route":"/operator/clients/{client_id}/lifecycle","status":400,"ts":1790606623.67531}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-ab72280b57e09975","route":"/operator/operations","status":404,"ts":1790606623.675394}
+test lifecycle_post_enforces_the_gate ... ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-b10980282f82da40","route":"/operator/clients/{client_id}/lifecycle","status":400,"ts":1790606623.676049}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-d27c97313fffe4c6","route":"/operator/clients/{client_id}/lifecycle","status":400,"ts":1790606623.677034}
+{"duration_ms":1,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-eba2084cc64db74a","route":"/operator/history","status":200,"ts":1790606623.677398}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-c9538afaf8a40504","route":"/operator/operations","status":200,"ts":1790606623.677579}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-a2f3082fa01fc9c6","route":"/operator/clients/{client_id}/lifecycle","status":422,"ts":1790606623.677647}
+{"duration_ms":1,"event":"http-request","kind":"ok","level":"info","method":"POST","request_id":"rqh-4c1ce3a72511e4a7","route":"/operator/clients/{client_id}/lifecycle","status":200,"ts":1790606623.677667}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-f3e576eafb2d64db","route":"/operator/history","status":401,"ts":1790606623.677755}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-62d23ec61a51dfe0","route":"/operator/history","status":401,"ts":1790606623.678273}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-5fa50bf8da0e4930","route":"/operator/clients/{client_id}/lifecycle","status":400,"ts":1790606623.678336}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-a91d1b941453c9ce","route":"/operator/operations","status":200,"ts":1790606623.67834}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-8c094e0ae23b9549","route":"/operator/history","status":404,"ts":1790606623.678628}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-a7b4a1a18b454d7b","route":"/operator/operations","status":200,"ts":1790606623.678907}
+test lifecycle_rotate_forwards_key_and_journals ... ok
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-4cda165d14feee3c","route":"/operator/clients","status":200,"ts":1790606623.679336}
+test lifecycle_rejects_bad_identifiers_and_keys ... ok
+{"duration_ms":1,"event":"http-request","kind":"ok","level":"info","method":"POST","request_id":"rqh-93c82a8ebd1629cb","route":"/operator/applications","status":200,"ts":1790606623.679611}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-49bcf2bc41ef77d7","route":"/operator","status":200,"ts":1790606623.679616}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-d961be9358fc4e32","route":"/operator/clients","status":401,"ts":1790606623.679665}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-bf30f9a18175760e","route":"/operator/clients","status":401,"ts":1790606623.680011}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-03899650f5bd8173","route":"/static/operator.js","status":200,"ts":1790606623.680172}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-98dfe5831f167984","route":"/operator/clients","status":404,"ts":1790606623.680335}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-ba31ce43a344ffb4","route":"/operator","status":200,"ts":1790606623.680688}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-8af307499e46dda6","route":"/operator/applications","status":422,"ts":1790606623.680752}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-909bad941e37e37f","route":"/operator/client-lifecycle-operations/{operation_id}","status":200,"ts":1790606623.681215}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-2866ba7359e7f681","route":"/static/operator.js","status":200,"ts":1790606623.681248}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-0c290af3fd608209","route":"/operator/operations","status":200,"ts":1790606623.681339}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-8397cfc9cd76f646","route":"/operator/client-lifecycle-operations/{operation_id}","status":401,"ts":1790606623.681587}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-26c35fe7674ab2d9","route":"/operator/status","status":200,"ts":1790606623.681701}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-2fb4c38b284900a7","route":"/operator/client-lifecycle-operations/{operation_id}","status":401,"ts":1790606623.682236}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-8e91a62f3162e6e2","route":"unmatched","status":404,"ts":1790606623.682289}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-d01ab71b664005e2","route":"/operator/client-lifecycle-operations/{operation_id}","status":404,"ts":1790606623.682738}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-bbc4ca2b70648001","route":"/operator/operations/{operation_id}","status":200,"ts":1790606623.683014}
+test operator_page_uses_document_csp_and_json_keeps_api_csp ... ok
+{"duration_ms":1,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-2be05a104d2382c0","route":"/operator/readiness","status":200,"ts":1790606623.683758}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-7d40aa85058ffec6","route":"/operator/operations","status":200,"ts":1790606623.683814}
+{"duration_ms":3,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-a4746db3f9200fe1","route":"/operator/readiness","status":200,"ts":1790606623.68433}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-ae580b8a6da44d70","route":"/operator/traffic","status":200,"ts":1790606623.684552}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-de0ad340048a65a6","route":"/operator/activity","status":200,"ts":1790606623.68463}
+{"duration_ms":1,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-b883de5e172911e0","route":"/operator/disputes/{claim_id}","status":200,"ts":1790606623.684904}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-096d8ff65a75a14d","route":"/operator/disputes/{claim_id}","status":401,"ts":1790606623.685258}
+test oversized_chunked_metrics_body_is_refused_without_panic ... ok
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-3e7a1fe62968de1e","route":"/operator/alerts","status":200,"ts":1790606623.685422}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-07144cb811d93cb9","route":"/operator/disputes/{claim_id}","status":401,"ts":1790606623.685637}
+test operations_history_records_onboards_and_lookup_checks ... ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-3ab138d3fc44b137","route":"/operator/disputes/{claim_id}","status":404,"ts":1790606623.686073}
+test oversized_metrics_body_is_refused_without_panic ... ok
+{"duration_ms":1,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-e95872994af03c9d","route":"/operator/readiness","status":200,"ts":1790606623.68697}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-afb982ccf286ccf2","route":"/operator/registration-requests","status":200,"ts":1790606623.687006}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-0fd3f2ebbeb4ac4e","route":"/operator/registration-requests","status":401,"ts":1790606623.687311}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-049fbe71844c2700","route":"/operator/readiness","status":401,"ts":1790606623.687583}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-40766ed7eed90093","route":"/operator/traffic","status":200,"ts":1790606623.687603}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-a4d32d641f8587a1","route":"/operator/registration-requests","status":401,"ts":1790606623.687632}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"OTHER","request_id":"rqh-2a467e442da25cbb","route":"/healthz","status":405,"ts":1790606623.687834}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-94efbb4163981751","route":"/operator/readiness","status":401,"ts":1790606623.687906}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-515bbf317bf18678","route":"/operator/registration-requests","status":404,"ts":1790606623.687961}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-7f9eb22ffc425842","route":"/operator/readiness","status":401,"ts":1790606623.688385}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-0d49044a8390bf6d","route":"/operator/activity","status":200,"ts":1790606623.68859}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-328d8eb442bdc25d","route":"/operator/alerts","status":200,"ts":1790606623.68865}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-93a07a13630227cb","route":"/operator/readiness","status":401,"ts":1790606623.68876}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-26527c9e9e39107d","route":"/operator/registration-requests/{request_id}","status":200,"ts":1790606623.689093}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-d5d0394fcb45f3ab","route":"/operator/traffic","status":401,"ts":1790606623.689175}
+test long_custom_method_is_recorded_as_other ... ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-ec2670ac57fcec0a","route":"/operator/registration-requests/{request_id}","status":401,"ts":1790606623.689514}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-8ae486dee417ddc8","route":"/operator/traffic","status":401,"ts":1790606623.689556}
+{"duration_ms":1,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-432fccf8f07e3e00","route":"/operator/registration-requests","status":200,"ts":1790606623.689618}
+test readiness_traffic_and_alerts_reflect_a_healthy_upstream ... ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-7ecdf234c9d48ffa","route":"/operator/registration-requests/{request_id}","status":401,"ts":1790606623.689835}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-2461257bd5bc9829","route":"/operator/registration-requests/{request_id}","status":404,"ts":1790606623.690165}
+{"duration_ms":1,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-33f71e156c402183","route":"/operator/registration-requests/{request_id}/refuse","status":422,"ts":1790606623.69019}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-5c9d1fd41042a029","route":"/operator/traffic","status":401,"ts":1790606623.690622}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-b8d9c4c0a4c57dcb","route":"/operator/registration-requests/{request_id}","status":200,"ts":1790606623.690701}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-536a2f3706a5976d","route":"/operator/operations","status":200,"ts":1790606623.690781}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-c219b463ee7602c9","route":"/operator/traffic","status":401,"ts":1790606623.691176}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-d1a182d149d93ea4","route":"/operator/registration-requests/{request_id}","status":400,"ts":1790606623.691435}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-e34eb4ee998742ed","route":"/operator/alerts","status":401,"ts":1790606623.69149}
+test every_console_endpoint_enforces_the_operator_gate ... ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-7599d667dad4db55","route":"unmatched","status":404,"ts":1790606623.691762}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-b69404b198932184","route":"/operator/alerts","status":401,"ts":1790606623.691773}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-05d894f6048495d3","route":"/operator/registration-requests","status":400,"ts":1790606623.691907}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-393834a67ac54899","route":"/operator/alerts","status":401,"ts":1790606623.692028}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-ed08b3a85ebdbf88","route":"/healthz","status":405,"ts":1790606623.692076}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"POST","request_id":"rqh-226bb2f2198b3fd7","route":"/operator/registration-requests/{request_id}/approve","status":200,"ts":1790606623.692146}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-7f6708124ebc163c","route":"/operator/status","status":404,"ts":1790606623.692246}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-53c48aa9ad3e9db0","route":"/operator/alerts","status":401,"ts":1790606623.692365}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-d29811c31310c723","route":"/operator/readiness","status":404,"ts":1790606623.692567}
+test registration_refusal_requires_a_reason_and_bad_ids_stay_local ... ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-2d58d5a5d741b5c8","route":"/operator/traffic","status":404,"ts":1790606623.692946}
+test refused_console_reads_cause_no_upstream_request ... ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-fed4acbf7995dcaf","route":"/operator/alerts","status":404,"ts":1790606623.693228}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"POST","request_id":"rqh-4e8e7d50d32e62ec","route":"/operator/registration-requests/{request_id}/refuse","status":200,"ts":1790606623.69325}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-4693f8d9be6f3aeb","route":"/operator/activity","status":404,"ts":1790606623.693486}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-978acc87ae9165b2","route":"/operator/operations","status":404,"ts":1790606623.693717}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-c7df9fc2a8e592e2","route":"/operator/status","status":200,"ts":1790606623.693744}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-6e994deebdfeaac5","route":"/operator/operations","status":200,"ts":1790606623.693745}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-ed27b581b1269667","route":"/operator/history","status":404,"ts":1790606623.693996}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-b03cda725819e3d5","route":"/operator/clients","status":404,"ts":1790606623.694288}
+test status_reports_shell_start_and_uptime ... ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"POST","request_id":"rqh-b222fbea9e9a20cf","route":"/operator/applications","status":404,"ts":1790606623.694556}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-426609195a93b7ad","route":"/operator/registration-requests","status":200,"ts":1790606623.69462}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-2670711138921260","route":"/operator/operations/{operation_id}","status":404,"ts":1790606623.694829}
+test role_disabled_without_bearer_is_not_found ... ok
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-a7d2fabd1f9705fa","route":"/operator/registration-requests/{request_id}","status":200,"ts":1790606623.695453}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-80bbaa1c1fcdc278","route":"/operator/readiness","status":200,"ts":1790606623.69584}
+test registration_queue_lists_and_decisions_journal ... ok
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-0ac437fc2ea2e9ee","route":"/operator/traffic","status":200,"ts":1790606623.696383}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-d8175e046cb2de83","route":"/operator/alerts","status":200,"ts":1790606623.69704}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-deb0255cca96a738","route":"/operator/activity","status":200,"ts":1790606623.697613}
+test unreachable_management_reports_target_down_and_unknown_gauges ... ok
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"OTHER","request_id":"rqh-75e72e92258d4d43","route":"/healthz","status":405,"ts":1790606623.70395}
+{"duration_ms":0,"event":"http-request","kind":"problem","level":"warn","method":"GET","request_id":"rqh-362d6ed2955a1acf","route":"/operator/status","status":404,"ts":1790606623.70439}
+test role_disabled_records_no_activity ... ok
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-7aa18c0779648c52","route":"/operator/readiness","status":200,"ts":1790606624.663758}
+test aborted_callers_never_put_a_second_sample_in_flight ... ok
+{"duration_ms":1,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-3913f315c8dbc088","route":"/operator/readiness","status":200,"ts":1790606625.770194}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-271c4430eb57ee80","route":"/operator/alerts","status":200,"ts":1790606625.771168}
+{"duration_ms":0,"event":"http-request","kind":"ok","level":"info","method":"GET","request_id":"rqh-c4806d2863c93717","route":"/operator/activity","status":200,"ts":1790606625.771995}
+test degraded_upstream_fires_alerts_and_records_transitions ... ok
+
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.12s
+
+== rustfmt/checks ==
+BRIDGE_CHECKS_OK

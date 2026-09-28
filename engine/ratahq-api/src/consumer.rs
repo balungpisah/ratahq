@@ -17,12 +17,18 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ratahq_service::{
-    PersistedService, RegistrationDecision, ServiceError,
+    ConsumerHistoryCursorMac, PersistedService, RegistrationDecision, ServiceError,
     client_auth::{CLIENT_ASSERTION_TYPE, ClientAssertionRequest, ClientAuthError, TokenEntropy},
-    consumer::MANAGEMENT_SCOPE,
+    consumer::{
+        BusinessHistoryPageView, BusinessHistoryRequest as ServiceHistoryRequest, MANAGEMENT_SCOPE,
+    },
 };
 use ratahq_store::Store;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use tokio::sync::{Mutex, Semaphore};
 
 #[cfg(test)]
@@ -117,8 +123,11 @@ struct Admission {
 use crate::{
     auth::BearerToken,
     dto::{
-        CanonicalOperationResponse, ManagementOnboardingRequest, PassportProjectionQuery,
-        RegistrationDecisionRequest, RegistrationFilingRequest, RegistrationListQuery,
+        BusinessHistoryDetailRequest, BusinessHistoryDetailResponse, BusinessHistoryRequest,
+        BusinessHistoryResponse, CanonicalOperationResponse, ClientInventoryResponse,
+        ManagementOnboardingRequest, PassportProjectionQuery, RegistrationDecisionRequest,
+        RegistrationFilingRequest, RegistrationListQuery, RegistrationStatusChallengeRequest,
+        RegistrationStatusChallengeResponse, RegistrationStatusRequest, RegistrationStatusResponse,
         SubmitLifecycleEventRequest, SubmitTypedClaimRequest, TokenRequest, TokenResponse,
     },
     error::ApiError,
@@ -130,6 +139,9 @@ use crate::{
 };
 
 pub const MAX_TOKEN_BODY_BYTES: usize = 16 * 1024;
+/// Status proofs are individually bounded to 16 KiB by the service. Leave room for the JSON
+/// envelope so a proof at that documented ceiling is not rejected before proof validation.
+pub const MAX_STATUS_BODY_BYTES: usize = 32 * 1024;
 pub const MAX_COMMAND_BODY_BYTES: usize = 1024 * 1024;
 /// Bound on waiting for the one owning-service mutex. Authorization time is sampled only after
 /// this wait succeeds, so a queued request cannot use a pre-wait clock.
@@ -138,6 +150,9 @@ pub const SERVICE_LOCK_WAIT: Duration = Duration::from_secs(30);
 /// Excess exchanges are refused immediately with the registered 429 issuance-capacity problem
 /// instead of queueing unbounded work ahead of authenticated requests.
 pub const MAX_CONCURRENT_TOKEN_EXCHANGES: usize = 16;
+/// Public status challenge issuance has its own small in-process cap so unauthenticated
+/// challenge traffic cannot consume all write admission slots.
+pub const MAX_CONCURRENT_STATUS_CHALLENGES: usize = 8;
 /// Authorized Passport reads that may fetch, decode and serialize a page at once. The general
 /// read class admits 32 requests, and a Passport page is the one read whose size scales with
 /// tenant-written payloads, so it gets its own bound. Worst case per read, with
@@ -173,6 +188,7 @@ pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// authority staging and bounded Passport pages in the 512 MiB deployment. Excess requests are shed immediately with
 /// 503 `dependency-unavailable` rather than queued. Probes are routed outside this bound.
 pub const MAX_IN_FLIGHT_REQUESTS: usize = 64;
+pub const DEFAULT_HISTORY_LIMIT: u16 = ratahq_store::DEFAULT_BUSINESS_HISTORY_PAGE;
 
 /// Closed supported-consumer problem vocabulary. Operator-shell-only `ApiError` variants are
 /// deliberately absent. The middleware, contract checker, and mapping tests all consume this
@@ -188,6 +204,7 @@ pub const CONSUMER_PROBLEM_CODES: &[(&str, u16)] = &[
     ("operation-not-found", 404),
     ("claim-not-found", 404),
     ("registration-request-not-found", 404),
+    ("history-event-not-found", 404),
     ("method-not-allowed", 405),
     ("idempotency-conflict", 409),
     ("idempotency-window-stale", 409),
@@ -220,6 +237,7 @@ pub const CONSUMER_PROBLEM_CODES: &[(&str, u16)] = &[
     ("projection-count-exhausted", 422),
     ("registration-request-invalid", 422),
     ("registration-decision-invalid", 422),
+    ("history-query-invalid", 422),
     ("first-party-roster-entry-absent", 422),
     ("engine-duplicate-subject", 422),
     ("engine-empty-subject-set", 422),
@@ -236,7 +254,10 @@ pub const CONSUMER_PROBLEM_CODES: &[(&str, u16)] = &[
     ("engine-conflicting-duplicate-observation", 422),
     ("assertion-replay-capacity-exhausted", 429),
     ("access-token-capacity-exhausted", 429),
+    ("registration-status-capacity-exhausted", 429),
     ("registration-queue-exhausted", 429),
+    ("registration-status-invalid", 422),
+    ("registration-status-not-found", 404),
     ("registration-capacity-exhausted", 503),
     ("dependency-unavailable", 503),
     ("serialization", 500),
@@ -255,6 +276,7 @@ pub struct ConsumerAppState<S: Store> {
     problem_base: security::ProblemTypeBase,
     lock_wait: Duration,
     token_exchanges: Arc<Semaphore>,
+    status_challenges: Arc<Semaphore>,
     passport_reads: Arc<Semaphore>,
     in_flight: Arc<Semaphore>,
     request_timeout: Duration,
@@ -263,17 +285,20 @@ pub struct ConsumerAppState<S: Store> {
     mutation_timeout: Duration,
     read_capacity: Arc<Semaphore>,
     write_capacity: Arc<Semaphore>,
+    history_cursor_mac: Arc<ConsumerHistoryCursorMac>,
     #[cfg(test)]
     test_unix_now: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl<S: Store> ConsumerAppState<S> {
     pub fn new(service: PersistedService<S>, public_issuer: &str) -> Result<Self, &'static str> {
+        let history_cursor_mac = Arc::new(service.consumer_history_cursor_mac());
         Ok(Self {
             service: Arc::new(Mutex::new(service)),
             problem_base: security::ProblemTypeBase::from_public_issuer(public_issuer)?,
             lock_wait: SERVICE_LOCK_WAIT,
             token_exchanges: Arc::new(Semaphore::new(MAX_CONCURRENT_TOKEN_EXCHANGES)),
+            status_challenges: Arc::new(Semaphore::new(MAX_CONCURRENT_STATUS_CHALLENGES)),
             passport_reads: Arc::new(Semaphore::new(MAX_CONCURRENT_PASSPORT_READS)),
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
             request_timeout: REQUEST_TIMEOUT,
@@ -282,6 +307,7 @@ impl<S: Store> ConsumerAppState<S> {
             mutation_timeout: MUTATION_TIMEOUT,
             read_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS / 2)),
             write_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS / 2)),
+            history_cursor_mac,
             #[cfg(test)]
             test_unix_now: None,
         })
@@ -293,11 +319,22 @@ impl<S: Store> ConsumerAppState<S> {
         service: Arc<Mutex<PersistedService<S>>>,
         public_issuer: &str,
     ) -> Result<Self, &'static str> {
+        // `from_shared` is synchronous because it is used while the router is assembled. The
+        // service is not held by a request at this point; fail closed if a caller tries to
+        // rebuild a router while a command still owns it rather than silently minting a second
+        // cursor domain.
+        let history_cursor_mac = {
+            let service_guard = service
+                .try_lock()
+                .map_err(|_| "service lock unavailable while building consumer router")?;
+            Arc::new(service_guard.consumer_history_cursor_mac())
+        };
         Ok(Self {
             service,
             problem_base: security::ProblemTypeBase::from_public_issuer(public_issuer)?,
             lock_wait: SERVICE_LOCK_WAIT,
             token_exchanges: Arc::new(Semaphore::new(MAX_CONCURRENT_TOKEN_EXCHANGES)),
+            status_challenges: Arc::new(Semaphore::new(MAX_CONCURRENT_STATUS_CHALLENGES)),
             passport_reads: Arc::new(Semaphore::new(MAX_CONCURRENT_PASSPORT_READS)),
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
             request_timeout: REQUEST_TIMEOUT,
@@ -306,6 +343,7 @@ impl<S: Store> ConsumerAppState<S> {
             mutation_timeout: MUTATION_TIMEOUT,
             read_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS / 2)),
             write_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS / 2)),
+            history_cursor_mac,
             #[cfg(test)]
             test_unix_now: None,
         })
@@ -322,11 +360,13 @@ impl<S: Store> ConsumerAppState<S> {
         unix_now: Arc<std::sync::atomic::AtomicU64>,
         lock_wait: Duration,
     ) -> Result<Self, &'static str> {
+        let history_cursor_mac = Arc::new(service.consumer_history_cursor_mac());
         Ok(Self {
             service: Arc::new(Mutex::new(service)),
             problem_base: security::ProblemTypeBase::from_public_issuer(public_issuer)?,
             lock_wait,
             token_exchanges: Arc::new(Semaphore::new(MAX_CONCURRENT_TOKEN_EXCHANGES)),
+            status_challenges: Arc::new(Semaphore::new(MAX_CONCURRENT_STATUS_CHALLENGES)),
             passport_reads: Arc::new(Semaphore::new(MAX_CONCURRENT_PASSPORT_READS)),
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
             request_timeout: REQUEST_TIMEOUT,
@@ -335,6 +375,7 @@ impl<S: Store> ConsumerAppState<S> {
             mutation_timeout: MUTATION_TIMEOUT,
             read_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS / 2)),
             write_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS / 2)),
+            history_cursor_mac,
             test_unix_now: Some(unix_now),
         })
     }
@@ -535,6 +576,7 @@ impl<S: Store> Clone for ConsumerAppState<S> {
             problem_base: self.problem_base.clone(),
             lock_wait: self.lock_wait,
             token_exchanges: Arc::clone(&self.token_exchanges),
+            status_challenges: Arc::clone(&self.status_challenges),
             passport_reads: Arc::clone(&self.passport_reads),
             in_flight: Arc::clone(&self.in_flight),
             request_timeout: self.request_timeout,
@@ -543,6 +585,7 @@ impl<S: Store> Clone for ConsumerAppState<S> {
             mutation_timeout: self.mutation_timeout,
             read_capacity: Arc::clone(&self.read_capacity),
             write_capacity: Arc::clone(&self.write_capacity),
+            history_cursor_mac: Arc::clone(&self.history_cursor_mac),
             #[cfg(test)]
             test_unix_now: self.test_unix_now.clone(),
         }
@@ -590,6 +633,17 @@ fn build_consumer_router<S: Store + 'static>(
             "/management/client-lifecycle-operations/{operation_id}",
             get(get_client_lifecycle_operation::<S>),
         )
+        .route("/history", post(consumer_business_history::<S>))
+        .route(
+            "/history/detail",
+            post(consumer_business_history_detail::<S>),
+        )
+        .route("/management/history", get(management_business_history::<S>))
+        .route(
+            "/management/history/{event_id}",
+            get(management_business_history_detail::<S>),
+        )
+        .route("/management/clients", get(management_clients::<S>))
         .route(
             "/management/registration-requests",
             get(list_registration_requests::<S>),
@@ -628,9 +682,21 @@ fn build_consumer_router<S: Store + 'static>(
             get(get_dispute_state::<S>),
         )
         .layer(DefaultBodyLimit::max(max_request_bytes));
+    // Applicant status is authenticated by the dedicated proof domain, never by a workload
+    // bearer.  Keep these routes outside `protected` so a browser can obtain a challenge and
+    // submit one proof without accidentally entering token exchange or management scope.
+    let status = Router::new()
+        .route(
+            "/registration-status/challenge",
+            post(issue_registration_status_challenge::<S>),
+        )
+        .route("/registration-status", post(check_registration_status::<S>))
+        .layer(DefaultBodyLimit::max(
+            max_request_bytes.min(MAX_STATUS_BODY_BYTES),
+        ));
 
     Router::new()
-        .nest("/api/v1", token.merge(protected))
+        .nest("/api/v1", token.merge(protected).merge(status))
         .fallback(|| async {
             ApiError::NotFound {
                 resource: "route".to_owned(),
@@ -651,6 +717,289 @@ fn build_consumer_router<S: Store + 'static>(
         // problem code are exactly what the caller received.
         .layer(middleware::from_fn(telemetry::observe_request))
         .with_state(state)
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct ManagementHistoryQuery {
+    pub cursor: Option<String>,
+    pub limit: Option<u16>,
+    #[serde(rename = "from")]
+    pub from_unix_seconds: Option<u64>,
+    #[serde(rename = "to")]
+    pub to_unix_seconds: Option<u64>,
+    pub kind: Option<ratahq_store::BusinessEventKind>,
+    pub state: Option<String>,
+    #[serde(rename = "query")]
+    pub identifier: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryCursor {
+    position: u64,
+    upper_revision: u64,
+    retention_before_unix_seconds: u64,
+    filter_digest: String,
+    scope_digest: String,
+    tag: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct HistoryCursorMaterial<'a> {
+    position: u64,
+    upper_revision: u64,
+    retention_before_unix_seconds: u64,
+    filter_digest: &'a str,
+    scope_digest: &'a str,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct HistoryFilterBinding<'a> {
+    limit: Option<u16>,
+    kind: Option<ratahq_store::BusinessEventKind>,
+    state: Option<&'a str>,
+    from_unix_seconds: Option<u64>,
+    to_unix_seconds: Option<u64>,
+    identifier: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct HistoryFilters<'a> {
+    limit: Option<u16>,
+    kind: Option<ratahq_store::BusinessEventKind>,
+    state: Option<&'a str>,
+    from_unix_seconds: Option<u64>,
+    to_unix_seconds: Option<u64>,
+    identifier: Option<&'a str>,
+}
+
+type DecodedHistoryCursor = (Option<u64>, Option<u64>, Option<String>, Option<u64>);
+
+fn history_filter_digest(filters: &HistoryFilters<'_>) -> Result<String, ApiError> {
+    let binding = HistoryFilterBinding {
+        // The store treats an omitted limit as the default.  Bind the effective value so a
+        // cursor from `{}` remains usable when a bridge replays the same page as
+        // `{"limit":50}` (and vice versa).
+        limit: Some(filters.limit.unwrap_or(DEFAULT_HISTORY_LIMIT)),
+        kind: filters.kind,
+        state: filters.state,
+        from_unix_seconds: filters.from_unix_seconds,
+        to_unix_seconds: filters.to_unix_seconds,
+        identifier: filters.identifier,
+    };
+    let bytes = serde_json::to_vec(&binding).map_err(|_| ApiError::DependencyUnavailable)?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+fn history_scope_digest(scope: &ratahq_store::HistoryScope) -> Result<String, ApiError> {
+    let bytes = serde_json::to_vec(scope).map_err(|_| ApiError::DependencyUnavailable)?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+/// Validate the authority and retention binding carried by a cursor against the page that the
+/// service returned.  The service derives the cutoff from the request's current clock, so a later
+/// page naturally has a cutoff at or after the one that minted the cursor.  Advancing is safe:
+/// the service applies the current cutoff before returning rows.  A cutoff moving backwards can
+/// only mean a clock/policy inconsistency (or a cursor minted under a different policy), and is
+/// rejected so pagination never broadens its retention window.
+fn validate_history_cursor_binding(
+    cursor_scope_digest: &str,
+    cursor_retention_before: u64,
+    page: &BusinessHistoryPageView,
+) -> Result<(), ApiError> {
+    if cursor_scope_digest != history_scope_digest(&page.scope)? {
+        return Err(ApiError::MalformedRequest {
+            reason: "history cursor is bound to another authority scope".to_owned(),
+        });
+    }
+    if cursor_retention_before > page.retention_before_unix_seconds {
+        return Err(ApiError::MalformedRequest {
+            reason: "history cursor retention boundary is ahead of the current policy".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn cursor_tag(
+    mac: &ConsumerHistoryCursorMac,
+    material: &HistoryCursorMaterial<'_>,
+) -> Result<String, ApiError> {
+    let bytes = serde_json::to_vec(material).map_err(|_| ApiError::DependencyUnavailable)?;
+    Ok(URL_SAFE_NO_PAD.encode(mac.tag(&bytes)))
+}
+
+fn decode_history_cursor(
+    cursor: Option<&str>,
+    mac: &ConsumerHistoryCursorMac,
+    filters: &HistoryFilters<'_>,
+) -> Result<DecodedHistoryCursor, ApiError> {
+    let Some(cursor) = cursor else {
+        return Ok((None, None, None, None));
+    };
+    if cursor.is_empty() || cursor.len() > 4096 {
+        return Err(ApiError::MalformedRequest {
+            reason: "history cursor is invalid".to_owned(),
+        });
+    }
+    let encoded = URL_SAFE_NO_PAD
+        .decode(cursor)
+        .map_err(|_| ApiError::MalformedRequest {
+            reason: "history cursor is invalid".to_owned(),
+        })?;
+    let parsed: HistoryCursor =
+        serde_json::from_slice(&encoded).map_err(|_| ApiError::MalformedRequest {
+            reason: "history cursor is invalid".to_owned(),
+        })?;
+    let filter_digest = history_filter_digest(filters)?;
+    let expected_tag = cursor_tag(
+        mac,
+        &HistoryCursorMaterial {
+            position: parsed.position,
+            upper_revision: parsed.upper_revision,
+            retention_before_unix_seconds: parsed.retention_before_unix_seconds,
+            filter_digest: &parsed.filter_digest,
+            scope_digest: &parsed.scope_digest,
+        },
+    )?;
+    let tag_bytes =
+        URL_SAFE_NO_PAD
+            .decode(&parsed.tag)
+            .map_err(|_| ApiError::MalformedRequest {
+                reason: "history cursor is invalid".to_owned(),
+            })?;
+    let expected_tag_bytes = URL_SAFE_NO_PAD
+        .decode(expected_tag)
+        .map_err(|_| ApiError::DependencyUnavailable)?;
+    if tag_bytes.len() != expected_tag_bytes.len()
+        || !bool::from(tag_bytes.ct_eq(&expected_tag_bytes))
+    {
+        return Err(ApiError::MalformedRequest {
+            reason: "history cursor authentication failed".to_owned(),
+        });
+    }
+    if parsed.position == 0
+        || parsed.upper_revision == 0
+        || parsed.retention_before_unix_seconds == 0
+        || parsed.filter_digest != filter_digest
+        || parsed.scope_digest.is_empty()
+    {
+        return Err(ApiError::MalformedRequest {
+            reason: "history cursor does not match its filters".to_owned(),
+        });
+    }
+    Ok((
+        Some(parsed.position),
+        Some(parsed.upper_revision),
+        Some(parsed.scope_digest),
+        Some(parsed.retention_before_unix_seconds),
+    ))
+}
+
+fn history_request(
+    request: BusinessHistoryRequest,
+    mac: &ConsumerHistoryCursorMac,
+) -> Result<(ServiceHistoryRequest, Option<(String, u64)>), ApiError> {
+    let filters = HistoryFilters {
+        limit: request.limit,
+        kind: request.kind,
+        state: request.state.as_deref(),
+        from_unix_seconds: request.from_unix_seconds,
+        to_unix_seconds: request.to_unix_seconds,
+        identifier: request.identifier.as_deref(),
+    };
+    let (cursor_position, upper_revision, scope_digest, retention_before_unix_seconds) =
+        decode_history_cursor(request.cursor.as_deref(), mac, &filters)?;
+    Ok((
+        ServiceHistoryRequest {
+            cursor_position,
+            upper_revision,
+            limit: request.limit,
+            kind: request.kind,
+            state: request.state,
+            from_unix_seconds: request.from_unix_seconds,
+            to_unix_seconds: request.to_unix_seconds,
+            identifier: request.identifier,
+        },
+        scope_digest.zip(retention_before_unix_seconds),
+    ))
+}
+
+fn management_history_request(
+    query: ManagementHistoryQuery,
+    mac: &ConsumerHistoryCursorMac,
+) -> Result<(ServiceHistoryRequest, Option<(String, u64)>), ApiError> {
+    history_request(
+        BusinessHistoryRequest {
+            cursor: query.cursor,
+            limit: query.limit,
+            from_unix_seconds: query.from_unix_seconds,
+            to_unix_seconds: query.to_unix_seconds,
+            kind: query.kind,
+            state: query.state,
+            identifier: query.identifier,
+        },
+        mac,
+    )
+}
+
+fn encode_history_cursor(
+    position: Option<u64>,
+    upper_revision: u64,
+    retention_before_unix_seconds: u64,
+    scope: &ratahq_store::HistoryScope,
+    mac: &ConsumerHistoryCursorMac,
+    filters: &HistoryFilters<'_>,
+) -> Result<Option<String>, ApiError> {
+    let Some(position) = position else {
+        return Ok(None);
+    };
+    if position == 0 || upper_revision == 0 || retention_before_unix_seconds == 0 {
+        return Err(ApiError::DependencyUnavailable);
+    }
+    let filter_digest = history_filter_digest(filters)?;
+    let scope_digest = history_scope_digest(scope)?;
+    let tag = cursor_tag(
+        mac,
+        &HistoryCursorMaterial {
+            position,
+            upper_revision,
+            retention_before_unix_seconds,
+            filter_digest: &filter_digest,
+            scope_digest: &scope_digest,
+        },
+    )?;
+    let cursor = HistoryCursor {
+        position,
+        upper_revision,
+        retention_before_unix_seconds,
+        filter_digest,
+        scope_digest,
+        tag,
+    };
+    let bytes = serde_json::to_vec(&cursor).map_err(|_| ApiError::DependencyUnavailable)?;
+    Ok(Some(URL_SAFE_NO_PAD.encode(bytes)))
+}
+
+fn history_response(
+    page: BusinessHistoryPageView,
+    mac: &ConsumerHistoryCursorMac,
+    filters: &HistoryFilters<'_>,
+) -> Result<Json<BusinessHistoryResponse>, ApiError> {
+    let next_cursor = encode_history_cursor(
+        page.next_cursor_position,
+        page.upper_revision,
+        page.retention_before_unix_seconds,
+        &page.scope,
+        mac,
+        filters,
+    )?;
+    Ok(Json(BusinessHistoryResponse {
+        events: page.events,
+        has_more: next_cursor.is_some(),
+        next_cursor,
+        upper_revision: page.upper_revision,
+    }))
 }
 
 /// Process-wide admission: shed beyond `MAX_IN_FLIGHT_REQUESTS` and bound each request by
@@ -1051,6 +1400,175 @@ async fn refuse_registration_request<S: Store + 'static>(
     .await
 }
 
+async fn consumer_business_history<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    StrictJson(request): StrictJson<BusinessHistoryRequest>,
+) -> Result<Json<BusinessHistoryResponse>, ApiError> {
+    let filters = request.clone();
+    let (request, cursor_binding) = history_request(request, &state.history_cursor_mac)?;
+    let (service, now) = state.lock_for_authorized_now().await?;
+    let page = service
+        .consumer_business_history(token.expose_to_service(), request, now)
+        .await
+        .map_err(map_protected_error)?;
+    if let Some((cursor_scope_digest, cursor_retention_before)) = cursor_binding {
+        validate_history_cursor_binding(&cursor_scope_digest, cursor_retention_before, &page)?;
+    }
+    let response_filters = HistoryFilters {
+        limit: filters.limit,
+        kind: filters.kind,
+        state: filters.state.as_deref(),
+        from_unix_seconds: filters.from_unix_seconds,
+        to_unix_seconds: filters.to_unix_seconds,
+        identifier: filters.identifier.as_deref(),
+    };
+    history_response(page, &state.history_cursor_mac, &response_filters)
+}
+
+async fn issue_registration_status_challenge<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    StrictJson(request): StrictJson<RegistrationStatusChallengeRequest>,
+) -> Result<Json<RegistrationStatusChallengeResponse>, ApiError> {
+    let _capacity = Arc::clone(&state.status_challenges)
+        .try_acquire_owned()
+        .map_err(|_| ApiError::TypedRefusal {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: "registration-status-capacity-exhausted",
+            detail: "status challenge capacity is exhausted".to_owned(),
+        })?;
+    let (service, now) = state.lock_for_authorized_now().await?;
+    service
+        .issue_registration_status_challenge(
+            &request.application_id,
+            &request.key_id,
+            request.verifying_key,
+            now,
+        )
+        .await
+        .map(Json)
+        .map_err(map_protected_error)
+}
+
+async fn check_registration_status<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    StrictJson(request): StrictJson<RegistrationStatusRequest>,
+) -> Result<Json<RegistrationStatusResponse>, ApiError> {
+    let (service, now) = state.lock_for_authorized_now().await?;
+    service
+        .check_registration_status(&request.challenge_id, &request.proof, now)
+        .await
+        .map_err(map_protected_error)?
+        .ok_or_else(registration_status_not_found)
+        .map(Json)
+}
+
+fn registration_status_not_found() -> ApiError {
+    ApiError::TypedRefusal {
+        status: StatusCode::NOT_FOUND,
+        code: "registration-status-not-found",
+        detail: "registration status is unavailable in this authority context".to_owned(),
+    }
+}
+
+async fn consumer_business_history_detail<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    StrictJson(request): StrictJson<BusinessHistoryDetailRequest>,
+) -> Result<Json<BusinessHistoryDetailResponse>, ApiError> {
+    validate_history_event_id(&request.event_id)?;
+    let (service, now) = state.lock_for_authorized_now().await?;
+    let event = service
+        .consumer_business_history_detail(token.expose_to_service(), &request.event_id, now)
+        .await
+        .map_err(map_protected_error)?
+        .ok_or_else(history_not_found)?;
+    Ok(Json(BusinessHistoryDetailResponse {
+        detail: event.summary.clone(),
+        event,
+    }))
+}
+
+async fn management_business_history<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    ApiQuery(query): ApiQuery<ManagementHistoryQuery>,
+) -> Result<Json<BusinessHistoryResponse>, ApiError> {
+    let filters = query.clone();
+    let (request, cursor_binding) = management_history_request(query, &state.history_cursor_mac)?;
+    let (service, now) = state.lock_for_authorized_now().await?;
+    let page = service
+        .management_business_history(token.expose_to_service(), request, now)
+        .await
+        .map_err(map_protected_error)?;
+    if let Some((cursor_scope_digest, cursor_retention_before)) = cursor_binding {
+        validate_history_cursor_binding(&cursor_scope_digest, cursor_retention_before, &page)?;
+    }
+    let response_filters = HistoryFilters {
+        limit: filters.limit,
+        kind: filters.kind,
+        state: filters.state.as_deref(),
+        from_unix_seconds: filters.from_unix_seconds,
+        to_unix_seconds: filters.to_unix_seconds,
+        identifier: filters.identifier.as_deref(),
+    };
+    history_response(page, &state.history_cursor_mac, &response_filters)
+}
+
+async fn management_business_history_detail<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    ApiPath(event_id): ApiPath<String>,
+) -> Result<Json<BusinessHistoryDetailResponse>, ApiError> {
+    validate_history_event_id(&event_id)?;
+    let (service, now) = state.lock_for_authorized_now().await?;
+    let event = service
+        .management_business_history_detail(token.expose_to_service(), &event_id, now)
+        .await
+        .map_err(map_protected_error)?
+        .ok_or_else(history_not_found)?;
+    Ok(Json(BusinessHistoryDetailResponse {
+        detail: event.summary.clone(),
+        event,
+    }))
+}
+
+async fn management_clients<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+) -> Result<Json<ClientInventoryResponse>, ApiError> {
+    let (service, now) = state.lock_for_authorized_now().await?;
+    let inventory = service
+        .management_client_inventory(token.expose_to_service(), now)
+        .map_err(map_protected_error)?;
+    Ok(Json(ClientInventoryResponse {
+        clients: inventory.clients,
+        observed_at_unix_seconds: now,
+    }))
+}
+
+fn validate_history_event_id(event_id: &str) -> Result<(), ApiError> {
+    if event_id.is_empty()
+        || event_id.len() > 256
+        || event_id.chars().any(char::is_control)
+        || event_id == "."
+        || event_id == ".."
+    {
+        return Err(ApiError::MalformedRequest {
+            reason: "event_id is invalid".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn history_not_found() -> ApiError {
+    ApiError::TypedRefusal {
+        status: StatusCode::NOT_FOUND,
+        code: "history-event-not-found",
+        detail: "history event is unavailable in this authority context".to_owned(),
+    }
+}
+
 async fn list_registration_requests<S: Store>(
     State(state): State<ConsumerAppState<S>>,
     token: BearerToken,
@@ -1381,7 +1899,105 @@ fn map_protected_client_error(reason: ClientAuthError) -> ApiError {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::expect_used)]
+
     use super::*;
+
+    #[tokio::test]
+    async fn history_cursor_mac_is_stable_across_service_restarts_and_router_adapters() {
+        let first = crate::test_support::initialized_service_at(1_700_000_000).await;
+        let second = crate::test_support::initialized_service_at(1_700_000_001).await;
+        let first_mac = first.consumer_history_cursor_mac();
+        let second_mac = second.consumer_history_cursor_mac();
+        assert_eq!(
+            first_mac.tag(b"history-test"),
+            second_mac.tag(b"history-test")
+        );
+
+        let first_state = ConsumerAppState::for_test(
+            first,
+            crate::test_support::PUBLIC_ISSUER,
+            std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1_700_000_000)),
+            SERVICE_LOCK_WAIT,
+        )
+        .expect("first adapter");
+        let second_state = ConsumerAppState::for_test(
+            second,
+            crate::test_support::PUBLIC_ISSUER,
+            std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1_700_000_001)),
+            SERVICE_LOCK_WAIT,
+        )
+        .expect("second adapter");
+        assert_eq!(
+            first_state.history_cursor_mac.tag(b"adapter-test"),
+            second_state.history_cursor_mac.tag(b"adapter-test")
+        );
+
+        let scope = ratahq_store::HistoryScope::Tenant {
+            tenant_id: "tenant-http-management".to_owned(),
+        };
+        let cursor = encode_history_cursor(
+            Some(2),
+            3,
+            1_600_000_000,
+            &scope,
+            &first_state.history_cursor_mac,
+            &HistoryFilters {
+                limit: Some(DEFAULT_HISTORY_LIMIT),
+                ..HistoryFilters::default()
+            },
+        )
+        .expect("cursor encoding")
+        .expect("cursor boundary");
+        assert_eq!(
+            decode_history_cursor(
+                Some(&cursor),
+                &second_state.history_cursor_mac,
+                &HistoryFilters {
+                    limit: Some(DEFAULT_HISTORY_LIMIT),
+                    ..HistoryFilters::default()
+                },
+            )
+            .expect("cursor remains valid after restart")
+            .0,
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn history_cursor_accepts_natural_retention_advance_but_not_rollback() {
+        let scope = ratahq_store::HistoryScope::Tenant {
+            tenant_id: "tenant-http-management".to_owned(),
+        };
+        let page_at_mint = BusinessHistoryPageView {
+            events: Vec::new(),
+            next_cursor_position: Some(2),
+            upper_revision: 3,
+            retention_before_unix_seconds: 1_700_000_000,
+            scope: scope.clone(),
+        };
+        let page_one_second_later = BusinessHistoryPageView {
+            retention_before_unix_seconds: 1_700_000_001,
+            ..page_at_mint.clone()
+        };
+        let scope_digest = history_scope_digest(&scope).expect("scope digest");
+
+        validate_history_cursor_binding(
+            &scope_digest,
+            page_at_mint.retention_before_unix_seconds,
+            &page_one_second_later,
+        )
+        .expect("the current retention cutoff may advance between pages");
+
+        let page_with_older_cutoff = BusinessHistoryPageView {
+            retention_before_unix_seconds: 1_699_999_999,
+            ..page_at_mint
+        };
+        assert!(matches!(
+            validate_history_cursor_binding(&scope_digest, 1_700_000_000, &page_with_older_cutoff,),
+            Err(ApiError::MalformedRequest { .. })
+        ));
+    }
 
     fn assert_client_mapping(
         reason: ClientAuthError,
@@ -1677,5 +2293,102 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn history_cursor_is_opaque_and_filter_bound() {
+        let mac = crate::test_support::initialized_service_at(1_700_000_000)
+            .await
+            .consumer_history_cursor_mac();
+        let scope = ratahq_store::HistoryScope::Workload {
+            client_id: "client-test".to_owned(),
+            application_id: "application-test".to_owned(),
+            tenant_id: "tenant-test".to_owned(),
+        };
+        let filters = HistoryFilters {
+            limit: Some(50),
+            kind: Some(ratahq_store::BusinessEventKind::ClaimSubmitted),
+            state: Some("active"),
+            from_unix_seconds: Some(10),
+            to_unix_seconds: Some(20),
+            identifier: Some("claim-7"),
+        };
+        let cursor = encode_history_cursor(Some(7), 11, 1_700_000_000, &scope, &mac, &filters)
+            .expect("cursor encoding")
+            .expect("next page cursor");
+        assert!(!cursor.contains("claim-7"));
+        assert_eq!(
+            decode_history_cursor(Some(&cursor), &mac, &filters,).expect("matching filters"),
+            (
+                Some(7),
+                Some(11),
+                Some(history_scope_digest(&scope).expect("scope digest")),
+                Some(1_700_000_000),
+            )
+        );
+        assert!(matches!(
+            decode_history_cursor(
+                Some(&cursor),
+                &mac,
+                &HistoryFilters {
+                    state: Some("disputed"),
+                    ..filters
+                },
+            ),
+            Err(ApiError::MalformedRequest { .. })
+        ));
+        let mut forged = serde_json::from_slice::<serde_json::Value>(
+            &URL_SAFE_NO_PAD.decode(&cursor).expect("cursor bytes"),
+        )
+        .expect("cursor object");
+        forged["position"] = serde_json::json!(8);
+        let forged = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&forged).expect("cursor json"));
+        assert!(matches!(
+            decode_history_cursor(Some(&forged), &mac, &filters,),
+            Err(ApiError::MalformedRequest { .. })
+        ));
+        let mut stale = serde_json::from_slice::<serde_json::Value>(
+            &URL_SAFE_NO_PAD.decode(&cursor).expect("cursor bytes"),
+        )
+        .expect("cursor object");
+        stale["retention_before_unix_seconds"] = serde_json::json!(1_700_000_001);
+        let stale = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&stale).expect("cursor json"));
+        assert!(matches!(
+            decode_history_cursor(Some(&stale), &mac, &filters,),
+            Err(ApiError::MalformedRequest { .. })
+        ));
+        let decoded = decode_history_cursor(Some(&cursor), &mac, &filters).expect("decode cursor");
+        let other_scope = ratahq_store::HistoryScope::Workload {
+            client_id: "client-other".to_owned(),
+            application_id: "application-other".to_owned(),
+            tenant_id: "tenant-other".to_owned(),
+        };
+        assert_ne!(
+            decoded.2,
+            Some(history_scope_digest(&other_scope).expect("other scope digest"))
+        );
+    }
+
+    #[tokio::test]
+    async fn history_response_never_emits_a_cursor_without_a_page_boundary() {
+        let page = BusinessHistoryPageView {
+            events: Vec::new(),
+            next_cursor_position: None,
+            upper_revision: 0,
+            retention_before_unix_seconds: 1_700_000_000,
+            scope: ratahq_store::HistoryScope::Tenant {
+                tenant_id: "tenant-test".to_owned(),
+            },
+        };
+        let Json(response) = history_response(
+            page,
+            &crate::test_support::initialized_service_at(1_700_000_000)
+                .await
+                .consumer_history_cursor_mac(),
+            &HistoryFilters::default(),
+        )
+        .expect("empty history response");
+        assert_eq!(response.next_cursor, None);
+        assert!(!response.has_more);
     }
 }

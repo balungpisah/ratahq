@@ -1,0 +1,20 @@
+{
+  "original": {
+    "history_count": 10,
+    "history_digest": "59ab52c058c3c9e1ebf7464b06f700ad",
+    "archive_count": 1,
+    "archive_digest": "8ffd9ffc974d2fe10da7520042351732",
+    "challenge_count": 8,
+    "challenge_digest": "f41a8e2efc3676d468fb996796ab259b"
+  },
+  "restored": {
+    "history_count": 10,
+    "history_digest": "59ab52c058c3c9e1ebf7464b06f700ad",
+    "archive_count": 1,
+    "archive_digest": "8ffd9ffc974d2fe10da7520042351732",
+    "challenge_count": 8,
+    "challenge_digest": "f41a8e2efc3676d468fb996796ab259b"
+  },
+  "comparison": "exact serialized row digests",
+  "application_restarted_on_restored_database": false
+}

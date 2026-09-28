@@ -1,0 +1,194 @@
+real-edge-journey: using runtime image ratahq:browser-remediation-20260928-api and shell image ratahq-shell:browser-remediation-20260928-shell
+{
+  "summary_version": 1,
+  "bootstrap_authority": "local-operator-configuration",
+  "independent_governance_approval": false,
+  "directory": "/bootstrap/runtime",
+  "public_origin": "https://ratahq.t02.test",
+  "token_audience": "https://ratahq.t02.test/api/v1/token",
+  "management_tenant_id": "tenant-local-demo",
+  "management_application_id": "application-local-management",
+  "management_client_id": "client-local-management",
+  "management_key_id": "key-local-management",
+  "demo_application_id": "application-local-demo",
+  "demo_client_id": "client-local-demo",
+  "demo_key_id": "key-local-demo",
+  "expected_participation_epoch": 1,
+  "owner_presentation_grant_id": "owner-grant-local-demo",
+  "demo_subject": "subject-demo-alex",
+  "demo_purpose": "living_record",
+  "demo_recipient": "context-local-demo",
+  "demo_context_ref": "context-local-demo",
+  "demo_period_starts_at_unix_seconds": 1790525349,
+  "demo_period_ends_at_unix_seconds": 1822147749,
+  "files": {
+    "runtime": "runtime.json",
+    "genesis_plan": "genesis-plan.json",
+    "management_bootstrap": "management-bootstrap.json",
+    "custody": "custody.json",
+    "manager_credential": "manager-credential.json",
+    "demo_credential": "demo-credential.json",
+    "bootstrap_summary": "bootstrap-summary.json"
+  }
+}
+real-edge-journey: starting disposable postgres/api/caddy project ratahq-t02-036c38a1
+ Network ratahq-t02-036c38a1_backend Creating
+ Volume ratahq-t02-036c38a1_caddy-data Creating
+ Volume ratahq-t02-036c38a1_postgres-data Creating
+ Network ratahq-t02-036c38a1_backend Creating
+ Network ratahq-t02-036c38a1_edge Creating
+ Volume ratahq-t02-036c38a1_postgres-data Creating
+ Volume ratahq-t02-036c38a1_caddy-config Creating
+ Volume ratahq-t02-036c38a1_caddy-config Creating
+ Volume ratahq-t02-036c38a1_caddy-data Creating
+ Network ratahq-t02-036c38a1_edge Creating
+ Volume ratahq-t02-036c38a1_postgres-data Created
+ Volume ratahq-t02-036c38a1_postgres-data Created
+ Volume ratahq-t02-036c38a1_caddy-config Created
+ Volume ratahq-t02-036c38a1_caddy-config Created
+ Volume ratahq-t02-036c38a1_caddy-data Created
+ Volume ratahq-t02-036c38a1_caddy-data Created
+ Container ratahq-t02-036c38a1-caddy-volumes-1 Creating
+ Network ratahq-t02-036c38a1_edge Created
+ Network ratahq-t02-036c38a1_edge Created
+ Network ratahq-t02-036c38a1_backend Created
+ Network ratahq-t02-036c38a1_backend Created
+ Container ratahq-t02-036c38a1-postgres-1 Creating
+ Container ratahq-t02-036c38a1-caddy-volumes-1 Created
+ Container ratahq-t02-036c38a1-postgres-1 Created
+ Container ratahq-t02-036c38a1-migrate-1 Creating
+ Container ratahq-t02-036c38a1-migrate-1 Created
+ Container ratahq-t02-036c38a1-grant-runtime-1 Creating
+ Container ratahq-t02-036c38a1-grant-runtime-1 Created
+ Container ratahq-t02-036c38a1-ratahq-1 Creating
+ Container ratahq-t02-036c38a1-ratahq-1 Created
+ Container ratahq-t02-036c38a1-caddy-1 Creating
+ Container ratahq-t02-036c38a1-caddy-1 Created
+ Container ratahq-t02-036c38a1-caddy-volumes-1 Starting
+ Container ratahq-t02-036c38a1-postgres-1 Starting
+ Container ratahq-t02-036c38a1-caddy-volumes-1 Started
+ Container ratahq-t02-036c38a1-postgres-1 Started
+ Container ratahq-t02-036c38a1-postgres-1 Waiting
+ Container ratahq-t02-036c38a1-postgres-1 Healthy
+ Container ratahq-t02-036c38a1-migrate-1 Starting
+ Container ratahq-t02-036c38a1-migrate-1 Started
+ Container ratahq-t02-036c38a1-migrate-1 Waiting
+ Container ratahq-t02-036c38a1-migrate-1 Exited
+ Container ratahq-t02-036c38a1-grant-runtime-1 Starting
+ Container ratahq-t02-036c38a1-grant-runtime-1 Started
+ Container ratahq-t02-036c38a1-grant-runtime-1 Waiting
+ Container ratahq-t02-036c38a1-grant-runtime-1 Exited
+ Container ratahq-t02-036c38a1-ratahq-1 Starting
+ Container ratahq-t02-036c38a1-ratahq-1 Started
+ Container ratahq-t02-036c38a1-ratahq-1 Waiting
+ Container ratahq-t02-036c38a1-caddy-volumes-1 Waiting
+ Container ratahq-t02-036c38a1-caddy-volumes-1 Exited
+ Container ratahq-t02-036c38a1-ratahq-1 Healthy
+ Container ratahq-t02-036c38a1-caddy-1 Starting
+ Container ratahq-t02-036c38a1-caddy-1 Started
+ Container ratahq-t02-036c38a1-caddy-1 Waiting
+ Container ratahq-t02-036c38a1-grant-runtime-1 Waiting
+ Container ratahq-t02-036c38a1-caddy-volumes-1 Waiting
+ Container ratahq-t02-036c38a1-postgres-1 Waiting
+ Container ratahq-t02-036c38a1-migrate-1 Waiting
+ Container ratahq-t02-036c38a1-ratahq-1 Waiting
+ Container ratahq-t02-036c38a1-caddy-volumes-1 Exited
+ Container ratahq-t02-036c38a1-postgres-1 Healthy
+ Container ratahq-t02-036c38a1-migrate-1 Exited
+ Container ratahq-t02-036c38a1-ratahq-1 Healthy
+ Container ratahq-t02-036c38a1-grant-runtime-1 Exited
+ Container ratahq-t02-036c38a1-caddy-1 Healthy
+ ratahq-t02-036c38a1-caddy-1 Copying ratahq-t02-036c38a1-caddy-1:/data/caddy/pki/authorities/local/root.crt to /private/var/folders/jl/0ytjkq411f96wd9_txdvchs40000gn/T/ratahq-t02.6O1EO6ZA/development/runtime/edge-root.crt
+ ratahq-t02-036c38a1-caddy-1 Copied ratahq-t02-036c38a1-caddy-1:/data/caddy/pki/authorities/local/root.crt to /private/var/folders/jl/0ytjkq411f96wd9_txdvchs40000gn/T/ratahq-t02.6O1EO6ZA/development/runtime/edge-root.crt
+real-edge-journey: API edge is ready on https://ratahq.t02.test:53891/readyz
+ Container ratahq-t02-036c38a1-ratahq-1 Running
+ Container ratahq-t02-036c38a1-postgres-1 Running
+ Container ratahq-t02-036c38a1-caddy-1 Running
+ Container ratahq-t02-036c38a1-shell-1 Creating
+ Container ratahq-t02-036c38a1-shell-1 Created
+ Container ratahq-t02-036c38a1-caddy-volumes-1 Starting
+ Container ratahq-t02-036c38a1-postgres-1 Waiting
+ Container ratahq-t02-036c38a1-caddy-volumes-1 Started
+ Container ratahq-t02-036c38a1-postgres-1 Healthy
+ Container ratahq-t02-036c38a1-migrate-1 Starting
+ Container ratahq-t02-036c38a1-migrate-1 Started
+ Container ratahq-t02-036c38a1-migrate-1 Waiting
+ Container ratahq-t02-036c38a1-migrate-1 Exited
+ Container ratahq-t02-036c38a1-grant-runtime-1 Starting
+ Container ratahq-t02-036c38a1-grant-runtime-1 Started
+ Container ratahq-t02-036c38a1-grant-runtime-1 Waiting
+ Container ratahq-t02-036c38a1-grant-runtime-1 Exited
+ Container ratahq-t02-036c38a1-ratahq-1 Waiting
+ Container ratahq-t02-036c38a1-caddy-volumes-1 Waiting
+ Container ratahq-t02-036c38a1-caddy-volumes-1 Exited
+ Container ratahq-t02-036c38a1-ratahq-1 Healthy
+ Container ratahq-t02-036c38a1-shell-1 Starting
+ Container ratahq-t02-036c38a1-shell-1 Started
+ Container ratahq-t02-036c38a1-shell-1 Waiting
+ Container ratahq-t02-036c38a1-ratahq-1 Waiting
+ Container ratahq-t02-036c38a1-migrate-1 Waiting
+ Container ratahq-t02-036c38a1-postgres-1 Waiting
+ Container ratahq-t02-036c38a1-caddy-1 Waiting
+ Container ratahq-t02-036c38a1-caddy-volumes-1 Waiting
+ Container ratahq-t02-036c38a1-grant-runtime-1 Waiting
+ Container ratahq-t02-036c38a1-caddy-volumes-1 Exited
+ Container ratahq-t02-036c38a1-ratahq-1 Healthy
+ Container ratahq-t02-036c38a1-grant-runtime-1 Exited
+ Container ratahq-t02-036c38a1-migrate-1 Exited
+ Container ratahq-t02-036c38a1-caddy-1 Healthy
+ Container ratahq-t02-036c38a1-postgres-1 Healthy
+ Container ratahq-t02-036c38a1-shell-1 Healthy
+real-edge-journey: shell edge is ready on https://shell.ratahq.t02.test:53891/readyz
+DEVELOPMENT_EDGE_POLICY_OK
+SHELL_EDGE_POLICY_OK
+real-edge-journey: onboarded application-local-demo as client-local-demo
+real-edge-journey: T02_TYPED_REFUSAL_OK unauthenticated typed-claim invalid-token
+T02_TYPED_REFUSAL_OK
+T02_TOKEN_EXCHANGE_OK
+T02_CLAIM_SUBMIT_OK
+T02_LIFECYCLE_SUBMIT_OK
+T02_GRANT_BOUND_PROJECTION_OK
+T02_DISPUTE_QUERY_OK
+T02_SHELL_SUBMIT_OK
+T02_SHELL_DISPUTE_QUERY_OK
+T02_ENCODED_IDENTIFIERS_OK
+REAL_EDGE_JOURNEY_OK
+EDGE_DENIALS_OK
+ Container ratahq-t02-036c38a1-shell-1 Stopping
+ Container ratahq-t02-036c38a1-shell-1 Stopped
+ Container ratahq-t02-036c38a1-shell-1 Removing
+ Container ratahq-t02-036c38a1-shell-1 Removed
+ Container ratahq-t02-036c38a1-caddy-1 Stopping
+ Container ratahq-t02-036c38a1-caddy-1 Stopped
+ Container ratahq-t02-036c38a1-caddy-1 Removing
+ Container ratahq-t02-036c38a1-caddy-1 Removed
+ Container ratahq-t02-036c38a1-caddy-volumes-1 Stopping
+ Container ratahq-t02-036c38a1-ratahq-1 Stopping
+ Container ratahq-t02-036c38a1-caddy-volumes-1 Stopped
+ Container ratahq-t02-036c38a1-caddy-volumes-1 Removing
+ Container ratahq-t02-036c38a1-caddy-volumes-1 Removed
+ Container ratahq-t02-036c38a1-ratahq-1 Stopped
+ Container ratahq-t02-036c38a1-ratahq-1 Removing
+ Container ratahq-t02-036c38a1-ratahq-1 Removed
+ Container ratahq-t02-036c38a1-grant-runtime-1 Stopping
+ Container ratahq-t02-036c38a1-grant-runtime-1 Stopped
+ Container ratahq-t02-036c38a1-grant-runtime-1 Removing
+ Container ratahq-t02-036c38a1-grant-runtime-1 Removed
+ Container ratahq-t02-036c38a1-migrate-1 Stopping
+ Container ratahq-t02-036c38a1-migrate-1 Stopped
+ Container ratahq-t02-036c38a1-migrate-1 Removing
+ Container ratahq-t02-036c38a1-migrate-1 Removed
+ Container ratahq-t02-036c38a1-postgres-1 Stopping
+ Container ratahq-t02-036c38a1-postgres-1 Stopped
+ Container ratahq-t02-036c38a1-postgres-1 Removing
+ Container ratahq-t02-036c38a1-postgres-1 Removed
+ Network ratahq-t02-036c38a1_backend Removing
+ Network ratahq-t02-036c38a1_edge Removing
+ Volume ratahq-t02-036c38a1_caddy-config Removing
+ Volume ratahq-t02-036c38a1_caddy-data Removing
+ Volume ratahq-t02-036c38a1_postgres-data Removing
+ Volume ratahq-t02-036c38a1_caddy-config Removed
+ Volume ratahq-t02-036c38a1_caddy-data Removed
+ Volume ratahq-t02-036c38a1_postgres-data Removed
+ Network ratahq-t02-036c38a1_backend Removed
+ Network ratahq-t02-036c38a1_edge Removed

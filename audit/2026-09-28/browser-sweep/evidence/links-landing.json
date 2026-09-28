@@ -1,0 +1,72 @@
+[
+  {
+    "text": "Skip to content",
+    "href": "#main",
+    "targetExists": true
+  },
+  {
+    "text": "RataHQ",
+    "href": "/",
+    "targetExists": true
+  },
+  {
+    "text": "Workbench",
+    "href": "/workbench",
+    "targetExists": true
+  },
+  {
+    "text": "Join",
+    "href": "/join",
+    "targetExists": true
+  },
+  {
+    "text": "Console",
+    "href": "/consumer",
+    "targetExists": true
+  },
+  {
+    "text": "Start",
+    "href": "#start",
+    "targetExists": true
+  },
+  {
+    "text": "Path",
+    "href": "#path",
+    "targetExists": true
+  },
+  {
+    "text": "Record",
+    "href": "#record",
+    "targetExists": true
+  },
+  {
+    "text": "Integrate",
+    "href": "#integrate",
+    "targetExists": true
+  },
+  {
+    "text": "Request access",
+    "href": "/join",
+    "targetExists": true
+  },
+  {
+    "text": "Explore the workbench",
+    "href": "/workbench",
+    "targetExists": true
+  },
+  {
+    "text": "Workbench\nInspect the live record through a shared demo workload. Nothing to install, nothing to log into.",
+    "href": "/workbench",
+    "targetExists": true
+  },
+  {
+    "text": "Join\nGenerate a keypair in your browser and file the public half. An operator reviews every request.",
+    "href": "/join",
+    "targetExists": true
+  },
+  {
+    "text": "Console\nApproved clients unlock with their credential file and act, one signed proof per action.",
+    "href": "/consumer",
+    "targetExists": true
+  }
+]

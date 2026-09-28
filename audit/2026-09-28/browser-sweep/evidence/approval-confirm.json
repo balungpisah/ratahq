@@ -1,0 +1,5 @@
+{
+  "confirm-dialog": {
+    "text": "Confirm registration approval\n\nThis sends one management write to RataHQ. The same idempotency key makes a retry safe.\n\nAction\nPOST /operator/registration-requests/fb0d82b05e05a350c12ecd898899edb994da723e9d07e149ff2f22b19dea1234/approve\nApplication\nbrowser-sweep-app\nKey\nkey-browser-sweep\nSubjects\nsubject-browser-sweep\nReason\n(none)\nIdempotency key\n08916e89c310c8eb821acedd5719b7d9\nTarget\nmanagement origin (server-side)\nCancel\nApprove request"
+  }
+}

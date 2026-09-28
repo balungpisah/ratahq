@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:business-history-summary",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "label": {"type": "string", "minLength": 1, "maxLength": 512},
+    "state": {"type": "string", "minLength": 1, "maxLength": 128},
+    "epoch": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+    "signal_type": {"type": "string", "minLength": 1, "maxLength": 512},
+    "subject_count": {"type": "integer", "minimum": 0, "maximum": 65535},
+    "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 512}
+  }
+}

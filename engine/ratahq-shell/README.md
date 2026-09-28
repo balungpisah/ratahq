@@ -1,8 +1,9 @@
 # ratahq-shell
 
-`ratahq-shell` is the browser-facing backend-for-frontend and the only RataHQ integration
-workbench. It serves one framework-free HTML, CSS, and JavaScript document and forwards supported
-same-origin actions through `ratahq-consumer-client`.
+`ratahq-shell` is the browser-facing backend-for-frontend for the integration workbench, public
+registration/status journey, approved consumer console, and operator console. It serves framework-
+free HTML, CSS, and JavaScript documents and forwards supported same-origin actions through
+`ratahq-consumer-client`.
 
 The binary entrypoint is `ratahq-shell`. `ratahq-shell --help`, `-h`, `--version`, and `-V` return
 without reading runtime configuration, loading credentials, or contacting an upstream. Any other
@@ -14,6 +15,11 @@ The process has two roles:
 
 - **demo workbench** (no browser authentication, rate-limited): submit typed claims, submit
   lifecycle events, read dispute state, and page through owner-presented Passport signals;
+- **public join/status** (no workload credential in the browser): file public application material
+  and check pending/approved/refused status using a proof made from the applicant's downloaded
+  credential file; the seed remains in that file and never crosses the BFF;
+- **approved consumer** (caller-signed assertions): submit claims/lifecycle events, read Passport,
+  and page durable business history scoped by the authenticated workload;
 - **operator** (session login in the browser, bearer secret for scripts; via the
   `operator.<domain>` edge or the SSH tunnel fallback): the `/operator` console for shell
   health, readiness, alerts, activity, traffic, onboarding, client lifecycle, dispute reads,
@@ -26,7 +32,9 @@ Browser → `ratahq-shell` → `ratahq-api`. The browser never talks directly to
 The browser may see the JSON it supplied, upstream result or problem JSON, HTTP status,
 `x-request-id`, and a shell-generated `Idempotency-Key`. It never sees a workload private key,
 client assertion, RataHQ bearer token, management credential, or operator token. Those stay in the
-process and in owner-only files read at boot. Nothing secret is logged or stored by the page.
+process and in owner-only files read at boot. Applicant status proofs and challenge nonces are
+single-use transport values; they are never logged or stored by the page after use. Nothing secret
+is logged or stored by the page.
 
 This workbench submits as one configured demo workload. It is not a user login, a complete human
 dossier, a cross-platform identity merge, or a person-scoring product. Passport counts are
@@ -165,6 +173,31 @@ their canonical code and status. Unknown or untrusted failures collapse to
 are ignored. There is no `/demo/token`, demo management route, browser credential input, or CORS
 allowance.
 
+### Public join and consumer BFF
+
+- `POST /join/requests`: forwards only the public filing fields (`application_id`, `key_id`,
+  `verifying_key`, `contact`, and `subjects`). The shell supplies the server timestamp and returns
+  the idempotency key in a response header. A retry with the same key remains compatible with the
+  service's stored filing fingerprint.
+- `POST /join/status/challenge`: issues a uniform, short-lived applicant challenge for an
+  application/key pair. It is separately rate-limited and never reveals whether a filing exists.
+- `POST /join/status`: consumes one dedicated registration-status proof and returns only the typed
+  pending/approved/refused/expired registration result. It never mints a workload token or returns
+  credential seed material.
+- `POST /consumer/verify`, `/consumer/typed-claims`, `/consumer/lifecycle-events`,
+  `/consumer/projection`, and `/consumer/dispute-state`: exchange the caller-supplied assertion
+  once and forward one scoped request.
+- `POST /consumer/history`: pages committed business events with an opaque scope-bound cursor;
+  the default page is 50 and the maximum is 200.
+- `POST /consumer/history/detail`: reads one authorized event summary. History excludes failed
+  attempts, reads, login telemetry, raw claims, evidence, assertions, tokens, and seeds.
+
+The operator BFF adds `GET /operator/history`, `GET /operator/history/{event_id}`, and
+`GET /operator/clients`. These routes require the existing operator gate and use authoritative
+management scope; query parameters cannot select another tenant or client. `GET
+/operator/registration-requests/{request_id}` is a typed registration lookup and is never treated
+as a generic management operation lookup.
+
 The demo rate limit (10 requests/s, burst 20, per client) is keyed on the connection peer. Behind
 a reverse proxy every peer is the proxy, which would make that limit global, so
 `RATAHQ_SHELL_TRUSTED_PROXY` names the one proxy whose `X-Forwarded-For` is believed: from that
@@ -174,7 +207,8 @@ bucket. `X-Forwarded-For` from any other peer is ignored. A DNS name is resolved
 (at most every 10 s, off the request path) when an unknown peer arrives, so a recreated proxy
 container is recognized. It is never inferred from "any private address".
 
-Every limiter (demo, operator login including SSO, join) groups client addresses into buckets:
+Every limiter (demo, operator login including SSO, join filing, and applicant status) groups client
+addresses into buckets:
 an IPv4 address is its own bucket (IPv4-mapped IPv6 counts as IPv4) and an IPv6 address shares
 one bucket with its whole /64, so rotating addresses inside one prefix buys no extra requests.
 Each limiter tracks at most 10,000 buckets; a new client at a full table evicts the
@@ -197,10 +231,11 @@ aborted.
   stamps `last_checked_at_unix_ms` (and `last_state` when the result carries `state`/`status`) on
   matching history entries.
 - `GET /operator/operations`: `{"operations":[...], "capacity":100}`, newest first. Each entry:
-  `action` (`onboard`|`client-lifecycle`), `application_id` (the subject: application id for
+  `action` (`onboard`|`client-lifecycle`|`registration-approve`|`registration-refuse`), `application_id` (the subject: application id for
   onboard, client id for lifecycle), `submitted_at_unix_ms`, `outcome`
   (`accepted`|`refused`|`unavailable`), `status`, `code`, `request_id`, `operation_id`,
-  `last_state`, `last_checked_at_unix_ms`.
+  `last_state`, `last_checked_at_unix_ms`, and optional `request_id_param` for a typed
+  registration lookup after a decision leaves the pending queue.
 - `POST /operator/session`: exchange the operator secret for a session cookie; `200` carries
   `{"csrf_token"}` plus a `Secure`, `HttpOnly`, `SameSite=Strict` cookie. `GET /operator/session`
   re-issues the CSRF token for a live cookie; `DELETE /operator/session` logs out. Login is
@@ -258,11 +293,14 @@ keeps the API CSP. Readiness, traffic, and alerts share one upstream sample cach
 seconds, with at most one sample in flight even when callers disconnect mid-sample (the sample
 finishes in the background and is cached); an unauthenticated or wrong-token read never reaches
 upstream. The metrics body is bounded to 1 MiB and only parsed
-numeric and label values reach the browser. Activity and history are in-memory rings (500 and 100
-entries) and reset on restart. The public
-edge never forwards them: `/operator`, `/operator/*`, `/metrics`, `/api/v1/token`, and retired
-`/demo/trust` paths receive edge-owned 404s. The edge forwards the workbench GETs and all four Demo
-BFF routes above, with method restrictions and encoded subject/claim matching.
+numeric and label values reach the browser. Activity and operator operation telemetry remain
+in-memory rings (500 and 100 entries) and reset on restart; committed business history is the
+durable service-owned ledger exposed through the history routes above and retained independently
+for the configured period. The public
+edge never forwards private telemetry: `/operator`, `/operator/*`, `/metrics`, `/api/v1/token`, and retired
+`/demo/trust` paths receive edge-owned 404s. The edge forwards the workbench GETs and the explicitly
+listed Demo, join/status, consumer, and operator BFF routes above, with method restrictions and
+encoded subject/claim matching.
 
 ## Browser verification journeys
 
@@ -299,8 +337,8 @@ or manual browser verification.
    - Expect HTTP `200`, a real upstream lifecycle result in `#response-output`, and an admitted
      state in `#dispute-summary`.
    - Submit `#dispute-form`; expect the real state and participation epoch. Select `Revocation` or
-     `Finality` only when valid for the current state. For `Correction` or `Supersession`, replace
-     `replacement_claim_id` in `#lifecycle-body` with a real admitted claim ID.
+     `Finality` only when valid for the current state. `Correction` must leave
+     `replacement_claim_id` null; `Supersession` must name a real admitted replacement claim ID.
 
 5. **Passport and pagination**
    - Use the same subject, grant, recipient, and a period covering the captured claims in

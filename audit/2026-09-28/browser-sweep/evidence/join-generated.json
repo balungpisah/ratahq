@@ -1,0 +1,15 @@
+{
+  "join-generate-result": {
+    "text": "Keypair generated in this page.\n\nClient ID on approval\nclient-browser-sweep-app\nSeed\npage memory only \u2014 download the file"
+  },
+  "join-download": {
+    "text": "Download credential file",
+    "value": "",
+    "disabled": false
+  },
+  "join-submit": {
+    "text": "Submit request",
+    "value": "",
+    "disabled": true
+  }
+}

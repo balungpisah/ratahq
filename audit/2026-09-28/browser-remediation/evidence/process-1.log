@@ -1,0 +1,272 @@
+== Production Consumer Path v1 gate: postgres ==
+starting disposable PostgreSQL container from postgres:18.6-alpine
+PostgreSQL 18.6 is ready on an ephemeral loopback port
+   Compiling ratahq-store v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-store)
+   Compiling ratahq-store-postgres v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-store-postgres)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 13.58s
+     Running tests/postgres_semantics.rs (target/debug/deps/postgres_semantics-def323c72cb7465d)
+
+running 54 tests
+test a_write_that_cannot_begin_is_reported_not_committed ... ok
+test a_stale_expectation_refuses_and_writes_nothing ... ok
+test absent_records_read_as_none ... ok
+test artifacts_are_keyed_by_their_own_digest_and_conflict ... ok
+test business_history_reads_apply_retention_cutoff_against_postgres ... ok
+test concurrent_appends_keep_the_sequence_gapless ... ok
+test atomic_service_operation_is_concurrent_partitioned_and_restart_durable ... ok
+test concurrent_partition_numbers_stay_unique ... ok
+test concurrent_service_snapshot_writers_leave_exactly_one_winner ... ok
+test continuity_rosters_replace_whole_and_journal_against_postgres ... ok
+test contribution_indexed_reads_select_scope_versions_and_refuse_corruption ... ok
+test contribution_projection_count_and_page_share_snapshot_during_lifecycle_commit ... ok
+test contribution_projection_fetches_and_checks_only_bounded_payloads ... ok
+test contribution_projection_matches_reference_contract ... ok
+test contribution_projection_pages_are_bounded_by_stored_bytes ... ok
+test contribution_records_are_atomic_fenced_replay_safe_and_digest_checked ... ok
+test empty_service_snapshots_are_refused_before_storage ... ok
+test erasure_requires_its_stored_transition_and_tombstones_against_postgres ... ok
+test evidence_gates_refuse_invalid_input_before_storage_against_postgres ... ok
+test evidence_records_are_immutable_and_deliveries_are_idempotent_against_postgres ... ok
+test expectations_that_disagree_about_the_row_existing_refuse ... ok
+test expired_operation_key_neither_replays_nor_conflicts ... ok
+test grant_overlap_is_independent_of_eligibility_and_preserves_wide_identities ... ok
+test explicit_migration_and_runtime_verification_are_separated ... ok
+test identical_service_snapshot_bytes_still_advance_the_revision ... ok
+test immutable_records_are_idempotent_and_conflict_refused ... ok
+test invalid_records_are_refused_before_storage ... ok
+test journal_head_reports_the_last_sequence_without_gap_verification ... ok
+test journal_high_water_refuses_a_holed_journal ... ok
+test journal_pages_by_sequence ... ok
+test membership_index_skips_stable_eligibility_and_reads_sequence_from_current ... ok
+test operation_history_backfill_pages_by_stable_cursor_against_postgres ... ok
+test operation_id_lookup_is_exact_partitioned_pruned_and_unique ... ok
+test oversized_historical_service_snapshot_is_refused_before_transfer ... ok
+test partition_numbers_are_unique_exhausted_and_restored ... ok
+test projection_apply_resolves_partitions_by_primary_key_without_relation_predicate_lock ... ok
+test projection_revision_counts_and_payload_share_one_snapshot_under_writes ... ok
+test registration_archive_pending_row_transitions_to_decision ... ok
+test remediation_math_01_postgres_adapter_put_artifact_matrix ... ok
+test remediation_persist_03_transition_cas_is_atomic_against_postgres ... ok
+test rosters_replace_and_journal ... ok
+test operation_purge_is_capped_oldest_first_and_releases_ids_eagerly ... ok
+test runtime_readiness_refuses_column_grants_role_membership_and_database_create ... ok
+test runtime_readiness_refuses_definer_functions_ownership_and_maintain ... ok
+test service_snapshot_is_the_only_revision_authority ... ok
+test service_snapshot_revisions_start_at_one_and_advance ... ok
+test service_snapshot_row_lock_wait_is_bounded_and_fails_closed ... ok
+test service_snapshots_replace_whole_and_journal ... ok
+test serving_sessions_apply_bounds_and_statement_timeout_fails_closed_without_retry ... ok
+test temporal_projection_batches_cancel_deltas_and_remove_old_partitions ... ok
+test temporal_projection_matches_memory_for_arbitrary_ranges_and_sparse_pages ... ok
+test transitions_require_their_stored_target_and_are_immutable_against_postgres ... ok
+test writes_and_readback_proceed_while_every_serving_connection_is_held_by_reads ... ok
+test runtime_readiness_requires_primary_writable_and_least_privilege_dml ... ok
+
+test result: ok. 54 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 89.03s
+
+PRODUCTION_CONSUMER_POSTGRES_OK
+== Production Consumer Path v1 gate: process ==
+   Compiling ratahq-service v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-service)
+   Compiling ratahq-consumer-client v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-consumer-client)
+   Compiling ratahq-api v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-api)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 13.16s
+{"event":"migrations-complete","level":"info","ts":1790611881.716642}
+ratahq-api migrations complete
+   Compiling ratahq-api v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-api)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.18s
+     Running tests/production_consumer_process.rs (target/debug/deps/production_consumer_process-236104f321d4ae54)
+
+running 1 test
+{"event":"migrations-complete","level":"info","ts":1790611888.182469}
+ratahq-api migrations complete
+{"clock_step_tolerance_millis":2000,"event":"startup-begin","instance_id":"instance-j2","level":"info","ts":1790611888.192839,"version":"0.1.0"}
+{"event":"startup-database-verified","level":"info","ts":1790611888.758917}
+{"event":"startup-service-restored","level":"info","ts":1790611888.767097}
+{"event":"startup-genesis-settled","level":"info","ts":1790611888.786823}
+{"event":"startup-management-bootstrap-settled","level":"info","ts":1790611888.803827}
+{"event":"database-health-changed","healthy":true,"level":"info","ts":1790611888.810277}
+{"event":"listening","level":"info","listen_address":"127.0.0.1:58464","startup_ms":663,"ts":1790611888.856785}
+ratahq-api listening on 127.0.0.1:58464
+{"code":null,"duration_ms":16,"event":"http-request","level":"info","method":"POST","request_id":"rqh-f09c2dab0c42e8c1","route":"/api/v1/token","status":200,"ts":1790611888.875279}
+{"code":"invalid-client","duration_ms":1,"event":"http-request","level":"warn","method":"POST","request_id":"rqh-8cf24497922cf97f","route":"/api/v1/token","status":401,"ts":1790611888.87904}
+{"code":null,"duration_ms":45,"event":"http-request","level":"info","method":"POST","request_id":"rqh-b4c323f5aa36bf55","route":"/api/v1/management/applications","status":200,"ts":1790611888.925535}
+{"code":null,"duration_ms":27,"event":"http-request","level":"info","method":"POST","request_id":"rqh-19159a53259e6ce5","route":"/api/v1/management/applications","status":200,"ts":1790611888.9529}
+{"code":null,"duration_ms":15,"event":"http-request","level":"info","method":"POST","request_id":"rqh-2618d1090eacc125","route":"/api/v1/token","status":200,"ts":1790611888.969194}
+{"code":null,"duration_ms":15,"event":"http-request","level":"info","method":"POST","request_id":"rqh-8972765a66c89a92","route":"/api/v1/token","status":200,"ts":1790611888.98552}
+{"code":"access_token_scope_insufficient","duration_ms":0,"event":"http-request","level":"warn","method":"POST","request_id":"rqh-29b3926bfaf8dcdc","route":"/api/v1/contribution/typed-claims","status":403,"ts":1790611888.986508}
+{"code":null,"duration_ms":51,"event":"http-request","level":"info","method":"POST","request_id":"rqh-0af80d9b81e5bbad","route":"/api/v1/contribution/typed-claims","status":200,"ts":1790611889.037517}
+{"code":null,"duration_ms":52,"event":"http-request","level":"info","method":"POST","request_id":"rqh-d545750d39f6eb57","route":"/api/v1/contribution/typed-claims","status":200,"ts":1790611889.09014}
+{"code":"claim-not-found","duration_ms":6,"event":"http-request","level":"warn","method":"GET","request_id":"rqh-d49bf0a12651bba6","route":"/api/v1/contribution/claims/{claim_id}/dispute-state","status":404,"ts":1790611889.096666}
+{"code":"claim-not-found","duration_ms":3,"event":"http-request","level":"warn","method":"GET","request_id":"rqh-37924ee4cc20d8b5","route":"/api/v1/contribution/claims/{claim_id}/dispute-state","status":404,"ts":1790611889.100344}
+{"code":"payload-too-large","duration_ms":1,"event":"http-request","level":"warn","method":"POST","request_id":"rqh-bb19a76b351395c2","route":"/api/v1/contribution/typed-claims","status":413,"ts":1790611889.101532}
+{"code":null,"duration_ms":32,"event":"http-request","level":"info","method":"POST","request_id":"rqh-3460ef4960a91a6b","route":"/api/v1/management/clients/{client_id}/lifecycle","status":200,"ts":1790611889.133645}
+{"code":null,"duration_ms":2,"event":"http-request","level":"info","method":"POST","request_id":"rqh-acc4eab17ebe4783","route":"/api/v1/management/clients/{client_id}/lifecycle","status":200,"ts":1790611889.136126}
+{"code":"invalid-client","duration_ms":0,"event":"http-request","level":"warn","method":"POST","request_id":"rqh-ad444484b635ae42","route":"/api/v1/token","status":401,"ts":1790611889.137384}
+{"code":"workload_authority_stale","duration_ms":0,"event":"http-request","level":"warn","method":"POST","request_id":"rqh-5853cc5ecb664590","route":"/api/v1/contribution/typed-claims","status":409,"ts":1790611889.138472}
+{"code":null,"duration_ms":24,"event":"http-request","level":"info","method":"POST","request_id":"rqh-783ad405abd758a3","route":"/api/v1/token","status":200,"ts":1790611889.162726}
+{"code":null,"duration_ms":37,"event":"http-request","level":"info","method":"POST","request_id":"rqh-8a98291ff284bd5d","route":"/api/v1/contribution/typed-claims","status":200,"ts":1790611889.200229}
+{"code":null,"duration_ms":23,"event":"http-request","level":"info","method":"POST","request_id":"rqh-502189ed39ac2c8f","route":"/api/v1/management/clients/{client_id}/lifecycle","status":200,"ts":1790611889.223587}
+{"code":"workload_authority_revoked","duration_ms":0,"event":"http-request","level":"warn","method":"POST","request_id":"rqh-710a2915a612d493","route":"/api/v1/contribution/typed-claims","status":403,"ts":1790611889.224561}
+{"code":"invalid-client","duration_ms":0,"event":"http-request","level":"warn","method":"POST","request_id":"rqh-b9f268edcaa18144","route":"/api/v1/token","status":401,"ts":1790611889.225445}
+{"event":"shutdown-begin","level":"info","reason":"signal","ts":1790611889.230082}
+{"event":"shutdown-complete","level":"info","outcome":"clean","shutdown_ms":0,"ts":1790611889.230704}
+test process_proves_genesis_onboarding_auth_and_bounded_isolation ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 1.86s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.15s
+     Running tests/production_consumer_process.rs (target/debug/deps/production_consumer_process-236104f321d4ae54)
+
+running 1 test
+{"event":"migrations-complete","level":"info","ts":1790611890.232145}
+ratahq-api migrations complete
+{"clock_step_tolerance_millis":2000,"event":"startup-begin","instance_id":"instance-j3","level":"info","ts":1790611890.242458,"version":"0.1.0"}
+{"event":"startup-database-verified","level":"info","ts":1790611890.741857}
+{"event":"startup-service-restored","level":"info","ts":1790611890.748125}
+{"event":"startup-genesis-settled","level":"info","ts":1790611890.763343}
+{"event":"startup-management-bootstrap-settled","level":"info","ts":1790611890.779388}
+{"event":"database-health-changed","healthy":true,"level":"info","ts":1790611890.783702}
+{"event":"listening","level":"info","listen_address":"127.0.0.1:58553","startup_ms":589,"ts":1790611890.831691}
+ratahq-api listening on 127.0.0.1:58553
+{"code":null,"duration_ms":13,"event":"http-request","level":"info","method":"POST","request_id":"rqh-c2434837f4dea305","route":"/api/v1/token","status":200,"ts":1790611890.846645}
+{"code":null,"duration_ms":35,"event":"http-request","level":"info","method":"POST","request_id":"rqh-d1b6dc11e909ebac","route":"/api/v1/management/applications","status":200,"ts":1790611890.882789}
+{"code":null,"duration_ms":15,"event":"http-request","level":"info","method":"POST","request_id":"rqh-ea687c7ced153167","route":"/api/v1/token","status":200,"ts":1790611890.898302}
+{"code":null,"duration_ms":44,"event":"http-request","level":"info","method":"POST","request_id":"rqh-bafbf41afb9f11b0","route":"/api/v1/contribution/typed-claims","status":200,"ts":1790611890.943335}
+{"code":null,"duration_ms":4,"event":"http-request","level":"info","method":"POST","request_id":"rqh-a64bacb6f5c9c1e7","route":"/api/v1/contribution/typed-claims","status":200,"ts":1790611890.948003}
+{"code":"idempotency-conflict","duration_ms":5,"event":"http-request","level":"warn","method":"POST","request_id":"rqh-b853458c01f743cf","route":"/api/v1/contribution/typed-claims","status":409,"ts":1790611890.953793}
+{"code":null,"duration_ms":47,"event":"http-request","level":"info","method":"POST","request_id":"rqh-6d333753b18d4fee","route":"/api/v1/contribution/lifecycle-events","status":200,"ts":1790611891.001742}
+{"code":null,"duration_ms":2,"event":"http-request","level":"info","method":"POST","request_id":"rqh-aa024d967c979f80","route":"/api/v1/contribution/lifecycle-events","status":200,"ts":1790611891.004532}
+{"code":"idempotency-conflict","duration_ms":2,"event":"http-request","level":"warn","method":"POST","request_id":"rqh-f96cddd9a5225960","route":"/api/v1/contribution/lifecycle-events","status":409,"ts":1790611891.00737}
+{"code":null,"duration_ms":2,"event":"http-request","level":"info","method":"GET","request_id":"rqh-b4dfe1b77da36549","route":"/api/v1/contribution/claims/{claim_id}/dispute-state","status":200,"ts":1790611891.009614}
+ratahq-pcv1-process-20260928161103-93080
+{"event":"database-health-changed","healthy":false,"level":"warn","ts":1790611896.787265}
+ratahq-pcv1-process-20260928161103-93080
+{"event":"database-health-changed","healthy":true,"level":"info","ts":1790611897.871321}
+{"code":null,"duration_ms":97,"event":"http-request","level":"info","method":"POST","request_id":"rqh-bf51d4ac7ba18818","route":"/api/v1/contribution/typed-claims","status":200,"ts":1790611898.007823}
+{"code":null,"duration_ms":4,"event":"http-request","level":"info","method":"GET","request_id":"rqh-a3bb153ee0b5ae93","route":"/api/v1/contribution/claims/{claim_id}/dispute-state","status":200,"ts":1790611898.012164}
+ratahq-pcv1-process-20260928161103-93080
+{"event":"database-health-changed","healthy":false,"level":"warn","ts":1790611903.875846}
+ratahq-pcv1-process-20260928161103-93080
+{"event":"database-health-changed","healthy":true,"level":"info","ts":1790611910.981216}
+ratahq-pcv1-process-20260928161103-93080
+{"event":"database-health-changed","healthy":false,"level":"warn","ts":1790611916.98511}
+{"code":"dependency-unavailable","duration_ms":5011,"event":"http-request","level":"error","method":"POST","request_id":"rqh-8104d5fc18cab65b","route":"/api/v1/token","status":503,"ts":1790611922.020165}
+ratahq-pcv1-process-20260928161103-93080
+{"event":"database-health-changed","healthy":true,"level":"info","ts":1790611924.067081}
+{"code":null,"duration_ms":28,"event":"http-request","level":"info","method":"POST","request_id":"rqh-08d9fa51b1edba11","route":"/api/v1/token","status":200,"ts":1790611924.121094}
+{"code":null,"duration_ms":108,"event":"http-request","level":"info","method":"POST","request_id":"rqh-238b03e8b518637a","route":"/api/v1/contribution/typed-claims","status":200,"ts":1790611924.230106}
+{"code":null,"duration_ms":5,"event":"http-request","level":"info","method":"POST","request_id":"rqh-4a4964dd6ed640fc","route":"/api/v1/contribution/typed-claims","status":200,"ts":1790611924.237223}
+{"code":null,"duration_ms":75,"event":"http-request","level":"info","method":"POST","request_id":"rqh-77934a7c2f5d8afd","route":"/api/v1/contribution/typed-claims","status":200,"ts":1790611924.312967}
+{"event":"shutdown-begin","level":"info","reason":"signal","ts":1790611924.317319}
+{"event":"shutdown-complete","level":"info","outcome":"clean","shutdown_ms":0,"ts":1790611924.317831}
+{"clock_step_tolerance_millis":2000,"event":"startup-begin","instance_id":"instance-j3","level":"info","ts":1790611924.327941,"version":"0.1.0"}
+{"event":"startup-database-verified","level":"info","ts":1790611924.891526}
+{"event":"startup-service-restored","level":"info","ts":1790611924.961451}
+{"event":"startup-genesis-settled","level":"info","ts":1790611924.961828}
+{"event":"startup-management-bootstrap-settled","level":"info","ts":1790611924.979529}
+{"event":"database-health-changed","healthy":true,"level":"info","ts":1790611924.983464}
+{"event":"listening","level":"info","listen_address":"127.0.0.1:58553","startup_ms":704,"ts":1790611925.032107}
+ratahq-api listening on 127.0.0.1:58553
+{"code":null,"duration_ms":4,"event":"http-request","level":"info","method":"POST","request_id":"rqh-79e23666270dc07c","route":"/api/v1/contribution/typed-claims","status":200,"ts":1790611925.040085}
+{"code":null,"duration_ms":4,"event":"http-request","level":"info","method":"POST","request_id":"rqh-913c3e2baa5bb43b","route":"/api/v1/contribution/typed-claims","status":200,"ts":1790611925.044945}
+{"code":null,"duration_ms":2,"event":"http-request","level":"info","method":"POST","request_id":"rqh-e371d7d5b5c7d7e4","route":"/api/v1/contribution/typed-claims","status":200,"ts":1790611925.04778}
+{"code":null,"duration_ms":2,"event":"http-request","level":"info","method":"GET","request_id":"rqh-3a4cf2687e9b5d07","route":"/api/v1/contribution/claims/{claim_id}/dispute-state","status":200,"ts":1790611925.050129}
+{"code":null,"duration_ms":2,"event":"http-request","level":"info","method":"POST","request_id":"rqh-43091ebb3615b154","route":"/api/v1/contribution/lifecycle-events","status":200,"ts":1790611925.052502}
+{"event":"shutdown-begin","level":"info","reason":"signal","ts":1790611925.056883}
+{"event":"shutdown-complete","level":"info","outcome":"clean","shutdown_ms":0,"ts":1790611925.0574}
+test process_proves_result_retry_conflict_restart_and_recovery ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 35.58s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.38s
+     Running tests/production_consumer_process.rs (target/debug/deps/production_consumer_process-236104f321d4ae54)
+
+running 1 test
+{"event":"migrations-complete","level":"info","ts":1790611926.40237}
+ratahq-api migrations complete
+{"clock_step_tolerance_millis":2000,"event":"startup-begin","instance_id":"instance-j4","level":"info","ts":1790611927.744032,"version":"0.1.0"}
+{"event":"startup-database-verified","level":"info","ts":1790611928.317755}
+{"event":"startup-service-restored","level":"info","ts":1790611928.324596}
+{"event":"startup-genesis-settled","level":"info","ts":1790611928.341547}
+{"event":"startup-management-bootstrap-settled","level":"info","ts":1790611928.358484}
+{"event":"database-health-changed","healthy":true,"level":"info","ts":1790611928.362873}
+{"event":"listening","level":"info","listen_address":"127.0.0.1:59906","startup_ms":668,"ts":1790611928.412247}
+ratahq-api listening on 127.0.0.1:59906
+{"code":"malformed-request","duration_ms":1,"event":"http-request","level":"warn","method":"POST","request_id":"rqh-998e9a1817eb0350","route":"/api/v1/token","status":400,"ts":1790611928.414053}
+{"code":null,"duration_ms":16,"event":"http-request","level":"info","method":"POST","request_id":"rqh-4ef6612463e14ae1","route":"/api/v1/token","status":200,"ts":1790611928.431424}
+{"code":"invalid-client","duration_ms":1,"event":"http-request","level":"warn","method":"POST","request_id":"rqh-d51059f2037906b3","route":"/api/v1/token","status":401,"ts":1790611928.433839}
+{"code":"malformed-request","duration_ms":0,"event":"http-request","level":"warn","method":"POST","request_id":"rqh-5dbdd186650ae0ca","route":"/api/v1/management/applications","status":400,"ts":1790611928.435107}
+{"code":"malformed-request","duration_ms":0,"event":"http-request","level":"warn","method":"POST","request_id":"rqh-aec4aaf8832cb83e","route":"/api/v1/management/applications","status":400,"ts":1790611928.435997}
+{"code":null,"duration_ms":42,"event":"http-request","level":"info","method":"POST","request_id":"rqh-b0adfd1528985d5f","route":"/api/v1/management/applications","status":200,"ts":1790611928.478568}
+{"code":null,"duration_ms":14,"event":"http-request","level":"info","method":"POST","request_id":"rqh-c922cd0f3307e1c2","route":"/api/v1/token","status":200,"ts":1790611928.493664}
+{"code":"invalid-token","duration_ms":0,"event":"http-request","level":"warn","method":"POST","request_id":"rqh-0d2ba481cecf3a67","route":"/api/v1/contribution/typed-claims","status":401,"ts":1790611928.494418}
+{"code":"invalid-token","duration_ms":0,"event":"http-request","level":"warn","method":"POST","request_id":"rqh-1bc9a3272d4a3cab","route":"/api/v1/contribution/typed-claims","status":401,"ts":1790611928.495047}
+{"code":"malformed-request","duration_ms":0,"event":"http-request","level":"warn","method":"POST","request_id":"rqh-e37e316b66e2f082","route":"/api/v1/contribution/typed-claims","status":400,"ts":1790611928.495425}
+{"code":null,"duration_ms":82,"event":"http-request","level":"info","method":"POST","request_id":"rqh-d70c77222c581ca9","route":"/api/v1/contribution/typed-claims","status":200,"ts":1790611928.578258}
+{"code":"participation-epoch-mismatch","duration_ms":5,"event":"http-request","level":"warn","method":"POST","request_id":"rqh-b860875bb31c1015","route":"/api/v1/contribution/typed-claims","status":409,"ts":1790611928.584158}
+{"code":null,"duration_ms":44,"event":"http-request","level":"info","method":"POST","request_id":"rqh-b4d2452e48e74ebc","route":"/api/v1/contribution/typed-claims","status":200,"ts":1790611928.628881}
+{"code":"access_token_scope_insufficient","duration_ms":0,"event":"http-request","level":"warn","method":"GET","request_id":"rqh-579f08dc55f1f40a","route":"/api/v1/contribution/claims/{claim_id}/dispute-state","status":403,"ts":1790611928.62963}
+{"event":"shutdown-begin","level":"info","reason":"signal","ts":1790611928.633431}
+{"event":"shutdown-complete","level":"info","outcome":"clean","shutdown_ms":0,"ts":1790611928.633984}
+test process_refuses_all_negative_cases_without_bypass ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 3.09s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.16s
+     Running tests/production_consumer_process.rs (target/debug/deps/production_consumer_process-236104f321d4ae54)
+
+running 1 test
+{"event":"migrations-complete","level":"info","ts":1790611929.648088}
+ratahq-api migrations complete
+{"clock_step_tolerance_millis":2000,"event":"startup-begin","instance_id":"instance-j6","level":"info","ts":1790611929.674504,"version":"0.1.0"}
+{"event":"startup-database-verified","level":"info","ts":1790611930.262524}
+{"event":"startup-service-restored","level":"info","ts":1790611930.271617}
+{"event":"startup-genesis-settled","level":"info","ts":1790611930.290821}
+{"event":"startup-management-bootstrap-settled","level":"info","ts":1790611930.307325}
+{"event":"database-health-changed","healthy":true,"level":"info","ts":1790611930.311022}
+{"event":"listening","level":"info","listen_address":"127.0.0.1:60018","startup_ms":686,"ts":1790611930.360623}
+ratahq-api listening on 127.0.0.1:60018
+{"code":null,"duration_ms":14,"event":"http-request","level":"info","method":"POST","request_id":"rqh-444882a5809d9e77","route":"/api/v1/token","status":200,"ts":1790611930.376117}
+{"code":null,"duration_ms":55,"event":"http-request","level":"info","method":"POST","request_id":"rqh-b6531d6ed537e1da","route":"/api/v1/management/applications","status":200,"ts":1790611930.431884}
+{"code":null,"duration_ms":24,"event":"http-request","level":"info","method":"POST","request_id":"rqh-0d8d34d7cb9e7338","route":"/api/v1/token","status":200,"ts":1790611930.457123}
+{"code":null,"duration_ms":78,"event":"http-request","level":"info","method":"POST","request_id":"rqh-b28d2f2d9af3bed4","route":"/api/v1/contribution/typed-claims","status":200,"ts":1790611930.535796}
+{"code":null,"duration_ms":51,"event":"http-request","level":"info","method":"POST","request_id":"rqh-52447efb8256bc3c","route":"/api/v1/contribution/lifecycle-events","status":200,"ts":1790611930.587563}
+{"code":null,"duration_ms":7,"event":"http-request","level":"info","method":"GET","request_id":"rqh-e40d1f4b68ee3943","route":"/api/v1/contribution/claims/{claim_id}/dispute-state","status":200,"ts":1790611930.594908}
+{"clock_step_tolerance_millis":2000,"event":"startup-begin","instance_id":"instance-j6","level":"info","ts":1790611931.301314,"version":"0.1.0"}
+{"event":"startup-database-verified","level":"info","ts":1790611931.914341}
+{"event":"startup-service-restored","level":"info","ts":1790611931.977119}
+{"event":"startup-genesis-settled","level":"info","ts":1790611931.977512}
+{"event":"startup-management-bootstrap-settled","level":"info","ts":1790611931.995104}
+{"event":"database-health-changed","healthy":true,"level":"info","ts":1790611932.001983}
+{"event":"listening","level":"info","listen_address":"127.0.0.1:60130","startup_ms":747,"ts":1790611932.048836}
+ratahq-api listening on 127.0.0.1:60130
+{"code":null,"duration_ms":17,"event":"http-request","level":"info","method":"POST","request_id":"rqh-d630e92dc33c41b0","route":"/api/v1/token","status":200,"ts":1790611932.066905}
+{"code":"invalid-client","duration_ms":1,"event":"http-request","level":"warn","method":"POST","request_id":"rqh-5761283e963af23a","route":"/api/v1/token","status":401,"ts":1790611932.068316}
+{"code":null,"duration_ms":4,"event":"http-request","level":"info","method":"GET","request_id":"rqh-df85f5d07148e91a","route":"/api/v1/contribution/claims/{claim_id}/dispute-state","status":200,"ts":1790611932.072678}
+{"code":null,"duration_ms":5,"event":"http-request","level":"info","method":"POST","request_id":"rqh-838fa2d4eb0209ca","route":"/api/v1/contribution/typed-claims","status":200,"ts":1790611932.078096}
+{"code":"idempotency-conflict","duration_ms":5,"event":"http-request","level":"warn","method":"POST","request_id":"rqh-85de0360849f735c","route":"/api/v1/contribution/typed-claims","status":409,"ts":1790611932.083646}
+{"code":"claim-not-found","duration_ms":3,"event":"http-request","level":"warn","method":"GET","request_id":"rqh-875f0b10fc230b5e","route":"/api/v1/contribution/claims/{claim_id}/dispute-state","status":404,"ts":1790611932.087246}
+{"event":"shutdown-begin","level":"info","reason":"signal","ts":1790611932.091678}
+{"event":"shutdown-complete","level":"info","outcome":"clean","shutdown_ms":0,"ts":1790611932.09227}
+{"clock_step_tolerance_millis":2000,"event":"startup-begin","instance_id":"instance-j6","level":"info","ts":1790611932.102392,"version":"0.1.0"}
+{"event":"startup-database-verified","level":"info","ts":1790611932.685783}
+{"event":"startup-service-restored","level":"info","ts":1790611932.740992}
+{"event":"startup-genesis-settled","level":"info","ts":1790611932.741376}
+{"event":"startup-management-bootstrap-settled","level":"info","ts":1790611932.757488}
+{"event":"database-health-changed","healthy":true,"level":"info","ts":1790611932.762802}
+{"event":"listening","level":"info","listen_address":"127.0.0.1:60130","startup_ms":708,"ts":1790611932.810826}
+ratahq-api listening on 127.0.0.1:60130
+{"code":null,"duration_ms":17,"event":"http-request","level":"info","method":"POST","request_id":"rqh-f0debf43bd6aecc4","route":"/api/v1/token","status":200,"ts":1790611932.829385}
+{"code":null,"duration_ms":3,"event":"http-request","level":"info","method":"GET","request_id":"rqh-73b7408929135343","route":"/api/v1/contribution/claims/{claim_id}/dispute-state","status":200,"ts":1790611932.83296}
+{"code":null,"duration_ms":3,"event":"http-request","level":"info","method":"GET","request_id":"rqh-e318084acc33856d","route":"/api/v1/contribution/claims/{claim_id}/dispute-state","status":200,"ts":1790611932.836244}
+{"code":null,"duration_ms":7,"event":"http-request","level":"info","method":"POST","request_id":"rqh-ca659ada70c4863a","route":"/api/v1/contribution/typed-claims","status":200,"ts":1790611932.843302}
+{"event":"shutdown-begin","level":"info","reason":"signal","ts":1790611932.848301}
+{"event":"shutdown-complete","level":"info","outcome":"clean","shutdown_ms":0,"ts":1790611932.848923}
+{"event":"shutdown-begin","level":"info","reason":"signal","ts":1790611932.855981}
+{"event":"shutdown-complete","level":"info","outcome":"clean","shutdown_ms":0,"ts":1790611932.856558}
+test process_proves_backup_restore_into_isolated_database ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 4.13s
+
+PRODUCTION_CONSUMER_PROCESS_JOURNEY_OK
+PRODUCTION_CONSUMER_SCOPED_GATES_OK (2 selected gates)

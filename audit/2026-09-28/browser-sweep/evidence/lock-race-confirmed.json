@@ -1,0 +1,17 @@
+{
+  "ui": {
+    "consumer-unlock-result": {
+      "text": "Unlocked and verified.\n\nClient\nclient-local-demo\nProof expires\n2026-09-28T10:59:45.000Z\nNote\neach action below signs its own fresh proof"
+    },
+    "consumer-dispute-submit": {
+      "text": "Sign and read dispute state",
+      "value": "",
+      "disabled": false
+    },
+    "consumer-dispute-result": {
+      "text": ""
+    }
+  },
+  "requestsBeforeClick": 4,
+  "requestsAfterClick": 4
+}

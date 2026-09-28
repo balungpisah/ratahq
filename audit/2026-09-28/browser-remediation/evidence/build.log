@@ -1,0 +1,16 @@
+   Compiling ratahq-store v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-store)
+warning: unused import: `RegistrationArchiveDecision`
+  --> ratahq-store/src/memory.rs:28:5
+   |
+28 |     RegistrationArchiveDecision, RegistrationArchiveRecord, StatusChallengeRecord,
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+   Compiling ratahq-service v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-service)
+   Compiling ratahq-store-postgres v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-store-postgres)
+warning: `ratahq-store` (lib) generated 1 warning (run `cargo fix --lib -p ratahq-store` to apply 1 suggestion)
+   Compiling ratahq-consumer-client v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-consumer-client)
+   Compiling ratahq-shell v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-shell)
+   Compiling ratahq-api v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-api)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 15.49s

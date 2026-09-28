@@ -3,11 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="RataHQ consumer console. Unlock with an approved credential file, sign each action in this page, submit claims and read projections.">
+  <meta name="description" content="RataHQ consumer console for approved clients. Sign claims, inspect passport records, and reconcile durable business history.">
   <title>Consumer console · RataHQ</title>
   <link rel="stylesheet" href="/static/app.css">
 </head>
-<body class="workbench">
+<body class="workbench consumer-surface">
   <a class="skip-link" href="#main">Skip to console</a>
   <header class="topbar">
     <div class="topbar-inner">
@@ -15,54 +15,57 @@
         <svg class="icon brand-mark" viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="2.5" width="15" height="15" rx="3"/><circle cx="10" cy="10" r="2.6" fill="currentColor" stroke="none"/></svg>
         <span>RataHQ</span>
       </a>
-      <div class="surface-switch" aria-label="Surface">
+      <div role="group" class="surface-switch" aria-label="Surface">
         <a href="/">Home</a>
-        <a href="/workbench">Workbench</a>
         <a href="/join">Join</a>
         <span aria-current="page">Console</span>
       </div>
       <nav class="section-nav" aria-label="Console sections">
-        <a href="#unlock">Unlock</a>
-        <a href="#claim">Claim</a>
+        <a href="#overview">Overview</a>
+        <a href="#claim">Submit claim</a>
         <a href="#lifecycle">Lifecycle</a>
-        <a href="#projection">Projection</a>
-        <a href="#dispute">Dispute</a>
+        <a href="#passport">Passport</a>
+        <a href="#history">History</a>
       </nav>
     </div>
   </header>
 
   <main id="main" tabindex="-1">
-    <section class="intro" aria-labelledby="intro-title">
+    <section class="intro consumer-intro" aria-labelledby="intro-title">
       <div>
-        <p class="kicker">Approved consumers</p>
+        <p class="kicker">Approved consumer console</p>
         <h1 id="intro-title">Act as your client.</h1>
       </div>
       <div class="intro-copy">
-        <p>Unlock with the credential file you downloaded when you joined. Every action below signs a fresh one-use proof in this page and sends it with that action only: nothing is kept, nothing is reused, and approval stays verifiable at each step.</p>
-        <p class="boundary"><strong>Credential boundary:</strong> the seed is read from your file into page memory and never leaves it. Requests carry signatures, never the seed — and unlocking fails until your registration is approved.</p>
+        <p>After approval, use the credential file you downloaded when you applied. This console gives integration teams a guided path for sending claims, changing lifecycle state, reading a passport, and reviewing committed business actions.</p>
+        <p class="boundary"><strong>Credential boundary:</strong> your seed is read from the file into page memory and never sent. Every request gets a fresh one-use EdDSA proof; lock forgets it immediately.</p>
       </div>
     </section>
 
-    <section id="unlock" class="workflow" aria-labelledby="unlock-title" tabindex="-1">
+    <section id="unlock" class="workflow consumer-unlock" aria-labelledby="unlock-title" tabindex="-1">
       <header class="section-heading">
-        <p class="section-label">01 / Unlock</p>
+        <p class="section-label">01 / Access</p>
         <h2 id="unlock-title">Unlock with your credential file</h2>
-        <p>Pick the <code>credential-&lt;application&gt;.json</code> file from registration. Unlocking verifies it against the live service; actions stay disabled until it succeeds.</p>
+        <p>Choose the downloaded <code>credential-&lt;application&gt;.json</code>. Approval is checked against the live service before any action is enabled.</p>
       </header>
 
       <form id="unlock-form" class="workbench-grid" novalidate>
         <div class="editor-column">
           <div class="field">
             <label for="consumer-file">Credential file</label>
-            <input id="consumer-file" type="file" accept="application/json,.json" required>
-            <p class="field-note">Parsed locally. The file never leaves your machine except as signatures you explicitly send.</p>
+            <input id="consumer-file" type="file" accept="application/json,.json" required aria-describedby="consumer-file-note consumer-unlock-error">
+            <p id="consumer-file-note" class="field-note">Parsed locally. The file is not uploaded; only signed request proofs cross the boundary.</p>
           </div>
           <button id="consumer-unlock" class="primary-action" type="submit">Unlock and verify</button>
-          <p id="consumer-secure-note" class="field-note" hidden>This page needs a secure context (https or localhost) for signing.</p>
+          <p id="consumer-secure-note" class="field-note" hidden>This page needs a secure context (HTTPS or localhost) for signing.</p>
+          <p id="consumer-unlock-error" class="field-error" role="alert"></p>
         </div>
 
         <aside class="binding-column" aria-label="Unlocked client">
-          <h3>Client</h3>
+          <div class="label-row">
+            <h3>Current client</h3>
+            <span id="consumer-session-state" class="pill">Locked</span>
+          </div>
           <div class="field">
             <label for="consumer-client-id">Client ID</label>
             <input id="consumer-client-id" type="text" readonly autocomplete="off" spellcheck="false" placeholder="Unlock first">
@@ -72,55 +75,185 @@
             <input id="consumer-key-id" type="text" readonly autocomplete="off" spellcheck="false" placeholder="Unlock first">
           </div>
           <button id="consumer-lock" class="secondary-action" type="button" disabled>Lock and forget seed</button>
-          <div id="consumer-unlock-result" class="result-panel" aria-live="polite"></div>
+          <div id="consumer-unlock-result" class="result-panel" aria-live="polite" aria-atomic="true"></div>
         </aside>
       </form>
     </section>
 
+    <section id="overview" class="workflow consumer-overview" aria-labelledby="overview-title" tabindex="-1">
+      <header class="section-heading">
+        <p class="section-label">02 / Overview</p>
+        <h2 id="overview-title">A clear path from proof to record</h2>
+        <p>Start with a template, keep the advanced JSON when you need it, and hand a returned identifier to the next step only when the next form is still a clean draft.</p>
+      </header>
+      <div role="group" class="concepts consumer-guidance" aria-label="Console guidance">
+        <article>
+          <p class="section-label">Capture</p>
+          <h3>Send one claim</h3>
+          <p>Choose one of six examples or edit the full JSON. The idempotency key is fixed before signing.</p>
+          <a class="secondary-action aligned-action" href="#claim">Open claim composer</a>
+        </article>
+        <article>
+          <p class="section-label">Change</p>
+          <h3>Explain a lifecycle event</h3>
+          <p>Correction does not take a replacement. Supersession does. The form checks that distinction before a request.</p>
+          <a class="secondary-action aligned-action" href="#lifecycle">Open lifecycle</a>
+        </article>
+        <article>
+          <p class="section-label">Inspect</p>
+          <h3>Read every authorized signal</h3>
+          <p>Passport responses stay complete, can be paged, copied, or downloaded, and never disappear into a short preview.</p>
+          <a class="secondary-action aligned-action" href="#passport">Open passport</a>
+        </article>
+        <article>
+          <p class="section-label">Reconcile</p>
+          <h3>Follow committed actions</h3>
+          <p>History records successful business actions for your client. A lost write response is shown as unknown until reconciled.</p>
+          <a class="secondary-action aligned-action" href="#history">Open history</a>
+        </article>
+      </div>
+      <div id="consumer-overview-status" class="result-panel" aria-live="polite" aria-atomic="true"></div>
+    </section>
+
     <section id="claim" class="workflow" aria-labelledby="claim-title" tabindex="-1">
       <header class="section-heading">
-        <p class="section-label">02 / Claim</p>
-        <h2 id="claim-title">Submit a typed claim</h2>
-        <p>One signed submission under your client. The shell exchanges the signature once and forwards a single call.</p>
+        <p class="section-label">03 / Submit claim</p>
+        <h2 id="claim-title">Capture a typed claim</h2>
+        <p>Templates are starting points. The advanced editor remains the source of truth, so fields the service does not yet display survive your handoff.</p>
       </header>
-
       <form id="claim-form" class="workbench-grid" novalidate>
         <div class="editor-column">
           <div class="field">
-            <label for="consumer-claim">Claim JSON</label>
-            <textarea id="consumer-claim" rows="8" autocomplete="off" spellcheck="false" placeholder='{"signal_type": "...", "category": "...", ...}'></textarea>
-            <p class="field-note">The full claim object, envelope included. Validation errors name the missing field.</p>
+            <label for="consumer-claim-template">Start with a template</label>
+            <select id="consumer-claim-template" aria-describedby="consumer-claim-template-note">
+              <option value="">Choose a template…</option>
+              <option value="community">Community appreciation</option>
+              <option value="collaboration">Task completed</option>
+              <option value="marketplace">Delivery review</option>
+              <option value="learning">Self-declared skill</option>
+              <option value="credential">Course credential</option>
+              <option value="inference">Disclosed inference</option>
+            </select>
+            <p id="consumer-claim-template-note" class="field-note">Choosing a template replaces only this editor. A dirty editor asks first.</p>
           </div>
+          <fieldset class="field consumer-guided-fields">
+            <legend>Guided fields <span>(update the advanced JSON without dropping extra properties)</span></legend>
+            <div class="consumer-form-grid">
+              <div class="field">
+                <label for="consumer-guided-subject">Subject</label>
+                <input id="consumer-guided-subject" type="text" autocomplete="off" spellcheck="false" maxlength="512" placeholder="subject-001">
+              </div>
+              <div class="field">
+                <label for="consumer-guided-actor">Actor</label>
+                <input id="consumer-guided-actor" type="text" autocomplete="off" spellcheck="false" maxlength="128" placeholder="subject-001">
+              </div>
+            </div>
+            <div class="consumer-form-grid">
+              <div class="field">
+                <label for="consumer-guided-category">Category</label>
+                <input id="consumer-guided-category" type="text" autocomplete="off" spellcheck="false" maxlength="128" placeholder="reaction">
+              </div>
+              <div class="field">
+                <label for="consumer-guided-vantage">Vantage</label>
+                <input id="consumer-guided-vantage" type="text" autocomplete="off" spellcheck="false" maxlength="128" placeholder="direct">
+              </div>
+            </div>
+            <div class="field">
+              <label for="consumer-guided-claim">Claim statement</label>
+              <input id="consumer-guided-claim" type="text" autocomplete="off" spellcheck="false" maxlength="2048" placeholder="What happened or what is being declared?">
+            </div>
+            <div class="field">
+              <label for="consumer-guided-context">Context reference</label>
+              <input id="consumer-guided-context" type="text" autocomplete="off" spellcheck="false" maxlength="512" placeholder="integration-001">
+            </div>
+            <button id="consumer-guided-apply" class="secondary-action aligned-action" type="button">Apply guided fields to JSON</button>
+            <p class="field-note">Unknown JSON properties remain in place. Clear a guided field only when the service contract allows the property to be absent.</p>
+          </fieldset>
           <div class="field">
-            <label for="consumer-claim-epoch">Expected participation epoch</label>
-            <input id="consumer-claim-epoch" type="number" min="1" step="1" value="1" required>
+            <label for="consumer-claim">Claim JSON <span>(complete object)</span></label>
+            <textarea id="consumer-claim" rows="14" autocomplete="off" spellcheck="false" aria-describedby="consumer-claim-note" placeholder='{"signal_type":"community:appreciation/v1", "subject":"…"}'></textarea>
+            <p id="consumer-claim-note" class="field-note">The complete JSON object is sent as written. Unsupported properties remain intact.</p>
           </div>
-          <div class="field">
-            <label for="consumer-claim-grant">Owner presentation grant ID</label>
-            <input id="consumer-claim-grant" type="text" autocomplete="off" spellcheck="false" required maxlength="128" placeholder="owner-grant-001">
+          <div class="consumer-form-grid">
+            <div class="field">
+              <label for="consumer-claim-epoch">Expected participation epoch</label>
+              <input id="consumer-claim-epoch" type="number" min="1" step="1" value="1" required>
+            </div>
+            <div class="field">
+              <label for="consumer-claim-grant">Owner presentation grant ID</label>
+              <input id="consumer-claim-grant" type="text" autocomplete="off" spellcheck="false" required maxlength="128" placeholder="owner-grant-consumer-00001">
+            </div>
           </div>
           <button id="consumer-claim-submit" class="primary-action" type="submit" disabled>Sign and submit claim</button>
         </div>
-
         <aside class="binding-column" aria-label="Claim result">
-          <h3>Result</h3>
-          <div id="consumer-claim-result" class="result-panel" aria-live="polite"></div>
+          <div class="label-row"><h3>Submission result</h3><span id="consumer-claim-state" class="pill">Ready</span></div>
+          <div id="consumer-claim-result" class="result-panel" aria-live="polite" aria-atomic="true"></div>
+          <div id="consumer-claim-handoff" class="handoff-panel" hidden>
+            <h4>Continue with this claim</h4>
+            <p>These actions populate only empty fields. Existing drafts remain untouched.</p>
+            <div class="button-row">
+              <button id="consumer-claim-to-lifecycle" class="secondary-action" type="button">Use in lifecycle</button>
+              <button id="consumer-claim-to-dispute" class="secondary-action" type="button">Check dispute</button>
+            </div>
+          </div>
+          <div class="result-tools">
+            <button id="consumer-claim-copy" class="ghost-action" type="button" disabled>Copy full response</button>
+            <button id="consumer-claim-download" class="ghost-action" type="button" disabled>Download JSON</button>
+          </div>
         </aside>
       </form>
     </section>
 
     <section id="lifecycle" class="workflow" aria-labelledby="lifecycle-title" tabindex="-1">
       <header class="section-heading">
-        <p class="section-label">03 / Lifecycle</p>
-        <h2 id="lifecycle-title">Submit a lifecycle event</h2>
-        <p>State transitions on your own records, signed like every other action.</p>
+        <p class="section-label">04 / Lifecycle</p>
+        <h2 id="lifecycle-title">Record a lifecycle change</h2>
+        <p>Use the guided fields for common transitions or open the event JSON and preserve the exact shape your integration owns.</p>
       </header>
-
       <form id="lifecycle-form" class="workbench-grid" novalidate>
         <div class="editor-column">
+          <div class="consumer-form-grid">
+            <div class="field">
+              <label for="consumer-event-kind">Transition</label>
+              <select id="consumer-event-kind">
+                <option value="Dispute">Dispute</option>
+                <option value="Finality">Finality</option>
+                <option value="Withdrawal">Withdrawal</option>
+                <option value="Correction">Correction</option>
+                <option value="Supersession">Supersession</option>
+                <option value="Revocation">Revocation</option>
+                <option value="Expiry">Expiry</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="consumer-event-claim-id">Target claim ID</label>
+              <input id="consumer-event-claim-id" type="text" autocomplete="off" spellcheck="false" maxlength="128" placeholder="claim-001">
+            </div>
+          </div>
+          <div class="consumer-form-grid">
+            <div class="field">
+              <label for="consumer-event-actor">Actor</label>
+              <input id="consumer-event-actor" type="text" autocomplete="off" spellcheck="false" maxlength="128" placeholder="subject-001">
+            </div>
+            <div class="field">
+              <label for="consumer-event-occurred">Occurred on <span>(UTC)</span></label>
+              <input id="consumer-event-occurred" type="date" autocomplete="off">
+            </div>
+          </div>
           <div class="field">
-            <label for="consumer-event">Event JSON</label>
-            <textarea id="consumer-event" rows="6" autocomplete="off" spellcheck="false" placeholder='{"event": {...}, ...}'></textarea>
+            <label for="consumer-event-reason">Reason</label>
+            <input id="consumer-event-reason" type="text" autocomplete="off" spellcheck="false" maxlength="512" placeholder="Describe the change and its source.">
+          </div>
+          <div class="field" id="consumer-replacement-field" hidden>
+            <label for="consumer-event-replacement">Replacement claim ID <span>(Supersession only)</span></label>
+            <input id="consumer-event-replacement" type="text" autocomplete="off" spellcheck="false" maxlength="128" placeholder="replacement-claim-001">
+            <p class="field-note">Correction must leave this empty. Supersession must name the claim that replaces this one.</p>
+          </div>
+          <div class="field">
+            <label for="consumer-event">Event JSON <span>(optional advanced editor)</span></label>
+            <textarea id="consumer-event" rows="12" autocomplete="off" spellcheck="false" placeholder='{"event":{"kind":"Dispute", "target_claim_id":"claim-001"}}'></textarea>
+            <p class="field-note">Leave this blank to use the guided fields. Editing it sends your complete object and preserves extra properties.</p>
           </div>
           <div class="field">
             <label for="consumer-event-epoch">Expected participation epoch</label>
@@ -128,76 +261,161 @@
           </div>
           <button id="consumer-event-submit" class="primary-action" type="submit" disabled>Sign and submit event</button>
         </div>
-
-        <aside class="binding-column" aria-label="Event result">
-          <h3>Result</h3>
-          <div id="consumer-event-result" class="result-panel" aria-live="polite"></div>
+        <aside class="binding-column" aria-label="Lifecycle result">
+          <div class="label-row"><h3>Transition result</h3><span id="consumer-event-state" class="pill">Ready</span></div>
+          <div id="consumer-event-result" class="result-panel" aria-live="polite" aria-atomic="true"></div>
+          <div class="result-tools">
+            <button id="consumer-event-copy" class="ghost-action" type="button" disabled>Copy full response</button>
+            <button id="consumer-event-download" class="ghost-action" type="button" disabled>Download JSON</button>
+          </div>
+          <div class="sub-workflow">
+            <h3>Dispute lookup</h3>
+            <p class="field-note">Check the current state of a claim without creating a lifecycle event.</p>
+            <div id="dispute-form" role="group" aria-labelledby="dispute-lookup-title">
+              <span id="dispute-lookup-title" class="visually-hidden">Dispute lookup fields</span>
+              <div class="field">
+                <label for="consumer-claim-id">Claim ID</label>
+                <input id="consumer-claim-id" type="text" autocomplete="off" spellcheck="false" required maxlength="128" placeholder="claim-001">
+              </div>
+              <button id="consumer-dispute-submit" class="secondary-action" type="button" disabled>Read dispute state</button>
+              <div id="consumer-dispute-result" class="result-panel" aria-live="polite" aria-atomic="true"></div>
+            </div>
+          </div>
         </aside>
       </form>
     </section>
 
-    <section id="projection" class="workflow" aria-labelledby="projection-title" tabindex="-1">
+    <section id="passport" class="workflow" aria-labelledby="passport-title" tabindex="-1">
       <header class="section-heading">
-        <p class="section-label">04 / Projection</p>
-        <h2 id="projection-title">Read a passport projection</h2>
-        <p>Your view of one subject's passport over a consent period. Reads sign too: the proof travels in the request body, never the URL.</p>
+        <p class="section-label">05 / Passport</p>
+        <h2 id="passport-title">Read the complete authorized projection</h2>
+        <p>Choose a UTC period and a page size. Results remain complete and can be carried into an integration without copying from a truncated preview.</p>
       </header>
-
       <form id="projection-form" class="workbench-grid" novalidate>
         <div class="editor-column">
-          <div class="field">
-            <label for="consumer-subject">Subject</label>
-            <input id="consumer-subject" type="text" autocomplete="off" spellcheck="false" required maxlength="512" placeholder="carol">
+          <div class="consumer-form-grid">
+            <div class="field">
+              <label for="consumer-subject">Subject</label>
+              <input id="consumer-subject" type="text" autocomplete="off" spellcheck="false" required maxlength="512" placeholder="subject-001">
+            </div>
+            <div class="field">
+              <label for="consumer-projection-grant">Owner presentation grant ID</label>
+              <input id="consumer-projection-grant" type="text" autocomplete="off" spellcheck="false" required maxlength="128" placeholder="owner-grant-consumer-00001">
+            </div>
           </div>
-          <div class="field">
-            <label for="consumer-projection-grant">Owner presentation grant ID</label>
-            <input id="consumer-projection-grant" type="text" autocomplete="off" spellcheck="false" required maxlength="128" placeholder="owner-grant-001">
+          <div class="consumer-form-grid">
+            <div class="field">
+              <label for="consumer-purpose">Purpose</label>
+              <input id="consumer-purpose" type="text" autocomplete="off" spellcheck="false" required maxlength="128" placeholder="living_record">
+            </div>
+            <div class="field">
+              <label for="consumer-recipient">Recipient</label>
+              <input id="consumer-recipient" type="text" autocomplete="off" spellcheck="false" required maxlength="128" placeholder="integration-001">
+            </div>
           </div>
-          <div class="field">
-            <label for="consumer-purpose">Purpose</label>
-            <input id="consumer-purpose" type="text" autocomplete="off" spellcheck="false" required maxlength="128" placeholder="living_record">
+          <div class="consumer-form-grid">
+            <div class="field">
+              <label for="consumer-period-start">Period starts <span>(UTC)</span></label>
+              <input id="consumer-period-start" type="date" required>
+            </div>
+            <div class="field">
+              <label for="consumer-period-end">Period ends <span>(UTC)</span></label>
+              <input id="consumer-period-end" type="date" required>
+            </div>
           </div>
-          <div class="field">
-            <label for="consumer-recipient">Recipient</label>
-            <input id="consumer-recipient" type="text" autocomplete="off" spellcheck="false" required maxlength="128" placeholder="kegiatan-one">
+          <div class="consumer-form-grid">
+            <div class="field">
+              <label for="consumer-passport-limit">Records per page</label>
+              <input id="consumer-passport-limit" type="number" min="1" max="200" step="1" value="50">
+            </div>
+            <div class="field">
+              <label for="consumer-passport-cursor">After claim ID <span>(optional)</span></label>
+              <input id="consumer-passport-cursor" type="text" autocomplete="off" spellcheck="false" maxlength="512" placeholder="first page">
+            </div>
           </div>
-          <div class="field">
-            <label for="consumer-period-start">Period starts at (unix seconds)</label>
-            <input id="consumer-period-start" type="number" min="0" step="1" value="1" required>
+          <div class="button-row">
+            <button id="consumer-projection-submit" class="primary-action" type="submit" disabled>Sign and read projection</button>
+            <button id="consumer-passport-previous" class="secondary-action" type="button" disabled>Previous page</button>
+            <button id="consumer-passport-next" class="secondary-action" type="button" disabled>Next page</button>
           </div>
-          <div class="field">
-            <label for="consumer-period-end">Period ends at (unix seconds)</label>
-            <input id="consumer-period-end" type="number" min="0" step="1" value="2" required>
-          </div>
-          <button id="consumer-projection-submit" class="primary-action" type="submit" disabled>Sign and read projection</button>
+          <p id="consumer-passport-page-status" class="field-note" aria-live="polite">No projection loaded.</p>
         </div>
-
-        <aside class="binding-column" aria-label="Projection result">
-          <h3>Result</h3>
-          <div id="consumer-projection-result" class="result-panel" aria-live="polite"></div>
+        <aside class="binding-column" aria-label="Passport result">
+          <div class="label-row"><h3>Projection result</h3><span id="consumer-projection-state" class="pill">Ready</span></div>
+          <div id="consumer-projection-result" class="result-panel" aria-live="polite" aria-atomic="true"></div>
+          <div id="consumer-passport-results" class="consumer-json-result" aria-live="polite"></div>
+          <div class="result-tools">
+            <button id="consumer-projection-copy" class="ghost-action" type="button" disabled>Copy full response</button>
+            <button id="consumer-projection-download" class="ghost-action" type="button" disabled>Download JSON</button>
+          </div>
         </aside>
       </form>
     </section>
 
-    <section id="dispute" class="workflow" aria-labelledby="dispute-title" tabindex="-1">
+    <section id="history" class="workflow" aria-labelledby="history-title" tabindex="-1">
       <header class="section-heading">
-        <p class="section-label">05 / Dispute</p>
-        <h2 id="dispute-title">Read a dispute state</h2>
-        <p>Where one claim stands in review.</p>
+        <p class="section-label">06 / History</p>
+        <h2 id="history-title">Reconcile committed business actions</h2>
+        <p>History is scoped to this client and records durable business outcomes. Reads, failed attempts, proofs, seeds, and claim payloads are never placed here.</p>
       </header>
-
-      <form id="dispute-form" class="workbench-grid" novalidate>
+      <form id="history-form" class="workbench-grid" novalidate>
         <div class="editor-column">
-          <div class="field">
-            <label for="consumer-claim-id">Claim ID</label>
-            <input id="consumer-claim-id" type="text" autocomplete="off" spellcheck="false" required maxlength="128" placeholder="claim-001">
+          <div class="consumer-form-grid">
+            <div class="field">
+              <label for="consumer-history-kind">Action type</label>
+              <select id="consumer-history-kind">
+                <option value="">All business actions</option>
+                <option value="claim-submitted">Claim submitted</option>
+                <option value="lifecycle-changed">Lifecycle changed</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="consumer-history-filter-state">Business state</label>
+              <select id="consumer-history-filter-state">
+                <option value="">All business states</option>
+                <option value="active">Active</option>
+                <option value="disputed">Disputed</option>
+                <option value="withdrawn">Withdrawn</option>
+                <option value="corrected">Corrected</option>
+                <option value="superseded">Superseded</option>
+                <option value="revoked">Revoked</option>
+                <option value="expired">Expired</option>
+                <option value="final">Final</option>
+              </select>
+            </div>
           </div>
-          <button id="consumer-dispute-submit" class="primary-action" type="submit" disabled>Sign and read dispute state</button>
+          <div class="consumer-form-grid">
+            <div class="field">
+              <label for="consumer-history-from">From <span>(UTC, optional)</span></label>
+              <input id="consumer-history-from" type="date">
+            </div>
+            <div class="field">
+              <label for="consumer-history-to">To <span>(UTC, optional)</span></label>
+              <input id="consumer-history-to" type="date">
+            </div>
+          </div>
+          <div class="field">
+            <label for="consumer-history-search">Search identifier</label>
+            <input id="consumer-history-search" type="search" autocomplete="off" spellcheck="false" maxlength="256" placeholder="operation, claim, or event ID">
+          </div>
+          <div class="field">
+            <label for="consumer-history-limit">Records per page</label>
+            <input id="consumer-history-limit" type="number" min="1" max="200" step="1" value="50">
+          </div>
+          <div class="button-row">
+            <button id="consumer-history-load" class="primary-action" type="submit" disabled>Load history</button>
+            <button id="consumer-history-next" class="secondary-action" type="button" disabled>Next page</button>
+          </div>
+          <p id="consumer-history-page-status" class="field-note" aria-live="polite">History has not been loaded.</p>
         </div>
-
-        <aside class="binding-column" aria-label="Dispute result">
-          <h3>Result</h3>
-          <div id="consumer-dispute-result" class="result-panel" aria-live="polite"></div>
+        <aside class="binding-column" aria-label="Business history results">
+          <div class="label-row"><h3>Committed actions</h3><span id="consumer-history-state" class="pill">Ready</span></div>
+          <div id="consumer-history-result" class="result-panel" aria-live="polite" aria-atomic="true"></div>
+          <div id="consumer-history-list" class="consumer-history-list" aria-live="polite" aria-atomic="false"></div>
+          <div class="result-tools">
+            <button id="consumer-history-copy" class="ghost-action" type="button" disabled>Copy full response</button>
+            <button id="consumer-history-download" class="ghost-action" type="button" disabled>Download JSON</button>
+          </div>
         </aside>
       </form>
     </section>
@@ -205,7 +423,7 @@
 
   <footer class="site-footer">
     <p>RataHQ shell · consumer console</p>
-    <p>Each action signs a fresh one-use proof from the unlocked file. Proofs expire in two minutes and are never reused; the seed never leaves this page.</p>
+    <p>Each action signs a fresh one-use proof. Seeds stay in memory only and leave with Lock, navigation, or tab close.</p>
   </footer>
 
   <script src="/static/noble-ed25519.js"></script>

@@ -1,0 +1,10 @@
+{
+  "transport": "mocked; static document only",
+  "requests": [
+    "/join/requests"
+  ],
+  "result": "Request filed \u2014 pending operator review.\n\nRequest\nreq-probe\nApplication\nfrontend-probe\nStatus\npending",
+  "submitDisabled": true,
+  "contactDisabled": true,
+  "contactReadOnly": false
+}

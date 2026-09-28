@@ -1,0 +1,11 @@
+{
+  "response-status": {
+    "text": "200 OK"
+  },
+  "response-output": {
+    "text": "{\n  \"claim_id\": \"receipt-demo-e82dc2d453079efa\",\n  \"lifecycle_event_ids\": [\n    \"event-demo-dispute-920082fdba4a4bf2\"\n  ],\n  \"participation_epoch\": 1,\n  \"state\": \"disputed\"\n}"
+  },
+  "dispute-summary": {
+    "text": "Claim receipt-demo-e82dc2d453079efa is disputed. Participation epoch 1."
+  }
+}

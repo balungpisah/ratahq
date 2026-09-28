@@ -1,0 +1,251 @@
+[link @1 href=http://127.0.0.1:56064/workbench#main] Skip to workbench
+  [text] Skip to workbench
+[banner]
+  [link @2 href=http://127.0.0.1:56064/] RataHQ home
+    [text] RataHQ
+  [link @3 href=http://127.0.0.1:56064/] Home
+    [text] Home
+  [text] Workbench
+  [link @4 href=http://127.0.0.1:56064/join] Join
+    [text] Join
+  [link @5 href=http://127.0.0.1:56064/consumer] Console
+    [text] Console
+  [nav] Workbench workflows
+    [link @6 href=http://127.0.0.1:56064/workbench#capture] Capture
+      [text] Capture
+    [link @7 href=http://127.0.0.1:56064/workbench#lifecycle] Lifecycle
+      [text] Lifecycle
+    [link @8 href=http://127.0.0.1:56064/workbench#passport] Passport
+      [text] Passport
+    [link @9 href=http://127.0.0.1:56064/workbench#exchange] Exchange
+      [text] Exchange
+[main]
+  [p]
+    [text] SAME-ORIGIN DEMO WORKLOAD
+  [h1] Inspect the record, not a person score.
+    [text] Inspect the record, not a person score.
+  [p]
+    [text] This page sends real requests through the shell workload to RataHQ using generated local bootstrap data, never real person data. It is not a user login, management console, social graph, or complete human dossier.
+  [p]
+    [text] Credential boundary:
+    [text]  workload keys, client assertions, and bearer tokens stay in the BFF process. The browser sends no secret.
+  [h2] Observation
+    [text] Observation
+  [p]
+    [text] A platform records an act it could witness. Evidence and known gaps bound what the record can support.
+  [h2] Expression
+    [text] Expression
+  [p]
+    [text] A person states a reaction, declaration, or testimony. Negative and uncertain expressions remain meaningful records.
+  [h2] Inference
+    [text] Inference
+  [p]
+    [text] A declared method interprets prior evidence. It carries basis, criteria, and limitations; it never becomes witnessed fact.
+  [h2] Incentives
+    [text] Incentives
+  [p]
+    [text] Mechanisms describe participation context. They are provenance, not an automatic competence weight or motivation score.
+  [p]
+    [text] 01 / CAPTURE
+  [h2] Submit a typed contribution signal
+    [text] Submit a typed contribution signal
+  [p]
+    [text] Choose a canonical platform mapping, edit it, then send the shell envelope to the real typed-claim demo route.
+  [form]
+    [text] Canonical example
+    [select @10] Canonical example
+      [option @11] Community appreciation
+      [option @12] Collaboration observation
+      [option @13] Marketplace delivery reaction
+      [option @14] Learning self-declaration
+      [option @15] Learning credential
+      [option @16] Evidence-bound interpretation
+    [p]
+      [text] Human expression. A reaction records appreciation with direct vantage; it is testimony, not platform observation.
+    [text] Canonical claim JSON
+    [text] sent as
+    [text] claim
+    [input @17] Canonical claim JSON
+      [text] {
+      [text]   "intended_use": "living_record",
+      [text]   "subject": "subject-demo-alex",
+      [text]   "recorded_at": "2026-09-28T10:36:56.999Z",
+      [text]   "receipt": "receipt-demo-7192b3ca03cd6213",
+      [text]   "context_ref": "context-local-demo",
+      [text]   "contest_path": "demo://subjects/subject-demo-alex/cases/7192b3ca03cd6213",
+      [text]   "sensitivity": "member-visible",
+      [text]   "period": {
+      [text]     "from": "2026-09-28T00:00:00.000Z",
+      [text]     "to": "2026-09-28T23:59:59.000Z"
+      [text]   },
+      [text]   "signal_type": "community:appreciation/v1",
+      [text]   "category": "reaction",
+      [text]   "authority": "human",
+      [text]   "actor": "subject-demo-morgan",
+      [text]   "claim": "Alex's context note helped me make a safer decision.",
+      [text]   "value": {
+      [text]     "sentiment": "positive",
+      [text]     "response": "appreciation"
+      [text]   },
+      [text]   "incentive_context": {
+      [text]     "mechanisms": [
+      [text]       "relatedness",
+      [text]       "meaning"
+      [text]     ],
+      [text]     "description": "The community invites acknowledgements after a decision note is used."
+      [text]   },
+      [text]   "evidence": [
+      [text]     "demo://community/decision-notes/42"
+      [text]   ],
+      [text]   "entitlement": "member who used the cited note",
+      [text]   "vantage": "direct",
+      [text]   "known_gaps": "the response describes one member's experience",
+      [text]   "claimed_at": "2026-09-28T10:36:56.999Z"
+      [text] }
+    [p]
+      [text] Browser envelope:
+      [text] { "claim": <editor JSON>, "expected_participation_epoch": …, "owner_presentation_grant_id": … }
+    [aside] Capture bindings
+      [h3] Admission bindings
+        [text] Admission bindings
+      [text] Expected participation epoch
+      [spinbutton @18] Expected participation epoch
+        [text] 1
+      [text] Owner presentation grant ID
+      [input @19] Owner presentation grant ID
+        [text] owner-grant-local-demo
+      [text] Idempotency key
+      [text] (optional)
+      [input @20] Idempotency key (optional)
+      [btn @21] Submit signal
+        [text] Submit signal
+      [p]
+        [text] A successful response is the upstream JSON unchanged. The shell returns its generated idempotency key in a response header.
+  [p]
+    [text] 02 / LIFECYCLE
+  [h2] Change a claim without rewriting history
+    [text] Change a claim without rewriting history
+  [p]
+    [text] Dispute, finalize, withdraw, correct, supersede, revoke, or expire an existing claim. State changes remain separate events.
+  [form]
+    [text] Full upstream lifecycle request JSON
+    [text] sent as outer
+    [text] event
+    [input @22] Full upstream lifecycle request JSON
+      [text] {
+      [text]   "event": {
+      [text]     "event_id": "event-demo-dispute-cad6f4cfcbe5d459",
+      [text]     "target_claim_id": "",
+      [text]     "kind": "Dispute",
+      [text]     "actor": "subject-demo-alex",
+      [text]     "reason": "subject requested review of the claim",
+      [text]     "occurred_at_unix_seconds": 1790591817,
+      [text]     "replacement_claim_id": null
+      [text]   }
+      [text] }
+    [p]
+      [text] The editor must contain
+      [text] { "event": { … } }
+      [text] . The browser wraps that complete upstream object as
+      [text] { "event": <editor JSON>, "expected_participation_epoch": … }
+      [text] .
+    [btn @23] Submit lifecycle event
+      [text] Submit lifecycle event
+  [h3] Transition bindings
+    [text] Transition bindings
+  [text] Transition
+  [select @24] Transition
+    [option @25] Dispute
+    [option @26] Finality
+    [option @27] Withdrawal
+    [option @28] Correction
+    [option @29] Supersession
+    [option @30] Revocation
+    [option @31] Expiry
+  [p]
+    [text] Correction and Supersession require a real replacement claim ID in the JSON editor.
+  [text] Expected participation epoch
+  [spinbutton @32] Expected participation epoch
+    [text] 1
+  [text] Idempotency key
+  [text] (optional)
+  [input @33] Idempotency key (optional)
+  [form]
+    [h3] Read lifecycle state
+      [text] Read lifecycle state
+    [p]
+      [text] Use the last admitted claim or paste any authorized opaque claim ID.
+    [text] Claim ID
+    [input @34] Claim ID
+    [btn @35] Read dispute state
+      [text] Read dispute state
+    [text] No lifecycle state read yet.
+  [p]
+    [text] 03 / PASSPORT
+  [h2] Read an authorized page of signals
+    [text] Read an authorized page of signals
+  [p]
+    [text] The projection is scoped to this platform workload, owner grant, purpose, recipient, and period. Missing records do not prove inactivity or nondisclosure.
+  [form]
+    [text] Subject
+    [input @36] Subject
+      [text] subject-demo-alex
+    [text] Owner presentation grant ID
+    [input @37] Owner presentation grant ID
+      [text] owner-grant-local-demo
+    [text] Purpose
+    [select @38] Purpose
+      [option @39] living_record
+      [option @40] standing_evidence
+      [option @41] safety
+    [text] Recipient
+    [input @42] Recipient
+      [text] context-local-demo
+    [text] Period starts
+    [text] (Unix seconds)
+    [spinbutton @43] Period starts (Unix seconds)
+      [text] 1790553600
+    [text] Period ends
+    [text] (Unix seconds)
+    [spinbutton @44] Period ends (Unix seconds)
+      [text] 1790639999
+    [text] After claim ID
+    [text] (optional)
+    [input @45] After claim ID (optional)
+    [text] Page limit
+    [spinbutton @46] Page limit
+      [text] 20
+    [btn @47] Fetch Passport page
+      [text] Fetch Passport page
+  [p]
+    [text] No page fetched.
+  [btn @48 disabled] Previous page
+    [text] Previous page
+  [btn @49 disabled] Next page
+    [text] Next page
+  [text] Fetch a page to inspect authorized signals, provenance, lifecycle state, and raw claim JSON.
+  [p]
+    [text] 04 / EXCHANGE
+  [h2] Last browser to BFF exchange
+    [text] Last browser to BFF exchange
+  [p]
+    [text] Errors remain errors. A refused, non-JSON, or unreachable response is never rendered as an admitted ledger result.
+  [text] Idle
+  [text] No request sent
+  [text] HTTP status
+  [text] Not sent
+  [text] x-request-id
+  [text] Not available
+  [text] Idempotency-Key
+  [text] Not available
+  [h3] Request
+    [text] Request
+  [text] No request sent.
+  [h3] Response
+    [text] Response
+  [text] No response received.
+[footer]
+  [p]
+    [text] RataHQ shell · integration workbench
+  [p]
+    [text] Management, token exchange, private keys, and cross-platform identity merging are absent from this surface. Operator controls live on a separate surface behind the operator bearer and never reach the public edge.

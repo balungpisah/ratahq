@@ -1,0 +1,5 @@
+{
+  "transport": "mocked; static document only",
+  "requests": [],
+  "result": "Correction does not take a replacement claim ID; set replacement_claim_id to null."
+}

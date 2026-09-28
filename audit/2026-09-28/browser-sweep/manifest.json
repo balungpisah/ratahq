@@ -1,0 +1,16 @@
+{
+  "revision": "c516687735617524f1c55d8c77e622d91ddd965f",
+  "ghostchrome": "v0.7.1",
+  "axe_core": "4.13.0",
+  "date": "2026-09-28",
+  "scope": "local checkout and locally reproduced public Caddy policy",
+  "binaries": {
+    "ratahq-api": "5a8bc15b77b86669ee6c9894706ac4076995631db1ef233a260585e3b9f3da8f",
+    "ratahq-shell": "5fa619e40f83102ec529e2b3324613d15488a54096fc419a7fd967bcb2d42d4b"
+  },
+  "finding_counts": {
+    "P1": 3,
+    "P2": 15,
+    "P3": 2
+  }
+}

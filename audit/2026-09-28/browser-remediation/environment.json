@@ -1,0 +1,40 @@
+{
+  "url": "http://127.0.0.1:62783",
+  "operator_url": "http://127.0.0.1:62732",
+  "api_url": "http://127.0.0.1:62731",
+  "fixture": "/var/folders/jl/0ytjkq411f96wd9_txdvchs40000gn/T/ratahq-browser-remediation-6rooe_bm/fixture",
+  "pid": 30657,
+  "bootstrap": {
+    "summary_version": 1,
+    "bootstrap_authority": "local-operator-configuration",
+    "independent_governance_approval": false,
+    "directory": "/private/var/folders/jl/0ytjkq411f96wd9_txdvchs40000gn/T/ratahq-browser-remediation-6rooe_bm/fixture",
+    "public_origin": "https://api.ratahq.test",
+    "token_audience": "https://api.ratahq.test/api/v1/token",
+    "management_tenant_id": "tenant-local-demo",
+    "management_application_id": "application-local-management",
+    "management_client_id": "client-local-management",
+    "management_key_id": "key-local-management",
+    "demo_application_id": "application-local-demo",
+    "demo_client_id": "client-local-demo",
+    "demo_key_id": "key-local-demo",
+    "expected_participation_epoch": 1,
+    "owner_presentation_grant_id": "owner-grant-local-demo",
+    "demo_subject": "subject-demo-alex",
+    "demo_purpose": "living_record",
+    "demo_recipient": "context-local-demo",
+    "demo_context_ref": "context-local-demo",
+    "demo_period_starts_at_unix_seconds": 1790524187,
+    "demo_period_ends_at_unix_seconds": 1822146587,
+    "files": {
+      "runtime": "runtime.json",
+      "genesis_plan": "genesis-plan.json",
+      "management_bootstrap": "management-bootstrap.json",
+      "custody": "custody.json",
+      "manager_credential": "manager-credential.json",
+      "demo_credential": "demo-credential.json",
+      "bootstrap_summary": "bootstrap-summary.json"
+    }
+  },
+  "container": "ratahq-benchmark-753e1675a6e14079a4181bf358932c4c"
+}

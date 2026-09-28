@@ -1,0 +1,11 @@
+{
+  "exchange-state": {
+    "text": "Refused\nSubmit typed contribution signal returned HTTP 400"
+  },
+  "response-status": {
+    "text": "400 Bad Request"
+  },
+  "response-output": {
+    "text": "{\n  \"type\": \"about:blank\",\n  \"title\": \"Bad Request\",\n  \"status\": 400,\n  \"code\": \"malformed-request\",\n  \"detail\": \"contribution binding is invalid\",\n  \"request_id\": \"rqh-288763bb91c103fa\"\n}"
+  }
+}

@@ -1,0 +1,372 @@
+{
+  "verified_at_utc": "2026-09-28T16:13:34.236745+00:00",
+  "git_head": "c516687735617524f1c55d8c77e622d91ddd965f",
+  "tracked_diff_sha256": "560439a54cbd9b63e7ddfe6d883af7856be4263633b67ccf3d552cafc1c1ef5e",
+  "source_file_sha256": {
+    "GATES.md": "e0267db031aff8baa3c9ff2bb195021f505d1f986e548e7d364f5d95fc23de0e",
+    "api/production-consumer-v1/SHA256SUMS": "6f0eddc8f30c7cf793b0125d9725b648d355b56a7c775f3dd9119b59bcebba20",
+    "api/production-consumer-v1/openapi.json": "8179c67b78393666661d3263014bf4bac404db20aa81784f8c24ead5dc756895",
+    "api/production-consumer-v1/schemas/business-history-detail-request.schema.json": "5ecac887ed2befdb32feb29abaf7246eb6e546331b80c36f7847d413c0c4481b",
+    "api/production-consumer-v1/schemas/business-history-detail-response.schema.json": "dbc67ed52bcbae695cf11242b9fffb5ff739c8693536a45ccece1e98d84444b1",
+    "api/production-consumer-v1/schemas/business-history-event.schema.json": "82de487491a944242dea361fc540d96128e96cf4c224de83c6b4329de7a0411e",
+    "api/production-consumer-v1/schemas/business-history-request.schema.json": "8b2f067721692babfa519af6e755400eb57d9ab369eae367f3da063052b8865e",
+    "api/production-consumer-v1/schemas/business-history-response.schema.json": "6002f71b93cdbbea2156d66c8391c80679ea5dc69f542460288a06842f473e7b",
+    "api/production-consumer-v1/schemas/business-history-scope.schema.json": "4150ad064b05bb093647b11648e92b5e222df6ca8e1708ffff1088fa33830bb0",
+    "api/production-consumer-v1/schemas/business-history-summary.schema.json": "53073dfbedfda41394946f27c9d45cbaf81d8f29be28cd407202a904c72829d4",
+    "api/production-consumer-v1/schemas/business-history-target.schema.json": "5cbff49b0d60525b58904d172bc02dc1e61054f851a59c7edad767543ae7d07b",
+    "api/production-consumer-v1/schemas/client-inventory-response.schema.json": "dcddacda9c611d861ded59929583900dec230cd3c445a2314989e0456725d349",
+    "api/production-consumer-v1/schemas/registration-status-challenge-request.schema.json": "0ed743c7037362850bf2dee28116c8263e67a4b223424b5ce0585fccb33742f8",
+    "api/production-consumer-v1/schemas/registration-status-challenge-response.schema.json": "8379e8a6b65e25e784b650799f4b302bc3556792db2195fc518c4740caa94679",
+    "api/production-consumer-v1/schemas/registration-status-request.schema.json": "bfc84cbb9f22fde0acec8ac7b4d0fbb3b62ad20c52b327d2bec3445afb32c379",
+    "api/production-consumer-v1/schemas/registration-status-response.schema.json": "6032e71cdb72314f2fc2fc39744b8ebab3358a7554473fa840fefc32073da286",
+    "deploy/development/Caddyfile": "471a01a383826d3130b2b7c0b04f5e245de2f534db9cf3c20815186baf423753",
+    "deploy/development/README.md": "ef5da3733da1a8f879000d9f1122b20c455090afbcc9d2dc717a48705514a3e1",
+    "deploy/development/compose.yaml": "616e0caa78002b5f6b9a7c7b75b55e4ac5e355c7f4285ac4000cab5c7862d2bc",
+    "deploy/sql/least-privilege.sql.example": "0193c8fe085264981137788d655a8f676dde23e7e450526211697e5da33322f3",
+    "engine/ratahq-api/src/consumer.rs": "f2e6760a74febd0757c9481960715b5af6dfc8c24ec2f2debf6f668a55db636d",
+    "engine/ratahq-api/src/dto.rs": "f5a53f65390a22eb286dbe08e41169dfbfce077f762c36d0e6b291a82349e8b7",
+    "engine/ratahq-api/src/passport_concurrency.rs": "cb53e5e7d2b5e7cc5203c3fdedeb6fad2b055c4102aa71ee91a430cbc7e172b3",
+    "engine/ratahq-api/tests/consumer_api.rs": "8e94f1602b7f7c235cc117c128e69af7a217fea2f617422e7f2dc495527dcff8",
+    "engine/ratahq-api/tests/consumer_boundary_http.rs": "ab090cfda02fdf19a14a8b6cc3053a403a2ef3d8e25f3585194a3fabe8eea87c",
+    "engine/ratahq-consumer-client/src/lib.rs": "f9b3c223da1128a34d7c4aebf28a6e033dd4c7d30840279f8c7e38f0022615f0",
+    "engine/ratahq-service/src/client_auth.rs": "eded4377b9fffa08208237042fd2ddb238aeb761217d54a312213028dde59269",
+    "engine/ratahq-service/src/consumer.rs": "16d148a6e83ce5e05f0ea11b1b6fd2d1332f55731d2e3483955d088d0b738fa3",
+    "engine/ratahq-service/src/custody.rs": "b1726ff4e26fe36bd9bccfb0649f07a14dc7d3b305edebd1b235b13fc6b6b416",
+    "engine/ratahq-service/src/lib.rs": "4a9d6c98c7c32b345de85327b416bba638e5f6d00313d6e7a62d7909689baabb",
+    "engine/ratahq-service/src/persistence.rs": "7f44ce636e41091511a9d9c5ce049f0d6208834447825767b1aa7cb226a34cd8",
+    "engine/ratahq-service/src/persistence/registration_status.rs": "b2a5868e27634c461b22a361afd0254758392cbb73c949b6806b0a0ac8e038cb",
+    "engine/ratahq-service/src/service.rs": "b8c5accc0775956c44bcb1229911727cd280f5ed90567cba637aced782995585",
+    "engine/ratahq-service/src/staging_oracle_tests.rs": "8686a29c5f94b6841e108409079f2d8117f5ac7e1c4e7b60705e04f21561fa3a",
+    "engine/ratahq-service/tests/consumer_restart_replay.rs": "198bf3a7b34a30dbe20b2357c70d951a747cbbeeb7aa8bc65c7f06e3a8fb5519",
+    "engine/ratahq-service/tests/consumer_service_journey.rs": "fa3fb33e7135045492b0991b35dc8a7b19ee5bdd787e8d600bb073564587d068",
+    "engine/ratahq-shell/README.md": "7ebd18cf1bb355dbe521670d657c02ea4002353530f71be4283346d83e1f83ca",
+    "engine/ratahq-shell/src/app.rs": "45324e6ce75eafac3b01c83ac2eec926088fa9e33f133105f55e3cac44b9e766",
+    "engine/ratahq-shell/src/console.rs": "60e5e185e1cba1dd8197ec86cecc02ca52406dbbc13c9e88bdcddde79a3a0020",
+    "engine/ratahq-shell/src/consumer.rs": "c83b1491d5bdf67bbe2901752ff403bad459c53c4e365ea847fc01a8588b007b",
+    "engine/ratahq-shell/src/demo.rs": "b029f510712dfd2c3d512a3fb10b28ca5d62fe3877741a0c339f06e7a28e44db",
+    "engine/ratahq-shell/src/error.rs": "3b8c3d7d2c1ab84e5b4be88a2ceedf44fdbce31809a2d77ca2a22ae28ef584df",
+    "engine/ratahq-shell/src/join.rs": "3f543fde5f7a63338b139c7ad9b4e0dd1fead187e4711a033002b6024fc378ab",
+    "engine/ratahq-shell/src/operator.rs": "268dedb68966aad01cd2fd16b2e21e11d35911ce33c1d1b7ac57c650d68345fa",
+    "engine/ratahq-shell/static/app.css": "d38be9ecac662944d463d91d0998268043f8da145fedc83683c134dc5d52dcc9",
+    "engine/ratahq-shell/static/app.js": "276b16e0c26e0a9a4ef5e94eca7cd43407e40e2ea1a25adde5203f315ccace56",
+    "engine/ratahq-shell/static/consumer.html": "93358287028beb4b2e7330c26c09a1170bc2977c6c5836868f501ec8c7f9d700",
+    "engine/ratahq-shell/static/consumer.js": "9d4a37e4e28de8a757a694c3c3e2230c6235660709bdeb49e5b34424bb559d68",
+    "engine/ratahq-shell/static/index.html": "4fe5a40200c82634ad3f2599e178553c2eca5d137c077fc7182893a786999dd2",
+    "engine/ratahq-shell/static/join.html": "01ecfa5f499c12a3ab3da284758bce32d367170050f725bb427cac5914a49408",
+    "engine/ratahq-shell/static/join.js": "d8f41f0f33913cf0c609cb73f9d96bc846c31f5f6c9c92a9bde533cc299ce0d6",
+    "engine/ratahq-shell/static/landing.html": "28250d0dcfe1ab53ebe2275fa04963224e8d473e78ab2c1fd28ec32f7c4d2525",
+    "engine/ratahq-shell/static/operator.html": "ae1b0d4722fcc1c61520392bd97bf2c866b725c77d7ab44af5578bf36142a813",
+    "engine/ratahq-shell/static/operator.js": "333f6c6ebf391836fadb182e5817452290b530e82e563bdf2e38572554d6b9df",
+    "engine/ratahq-shell/tests/integration.rs": "51ee584a416fd5be95bc7d5d61f7596c2cbfb8e949b2b5d4d55f515ebfe8c378",
+    "engine/ratahq-shell/tests/operator_console.rs": "a546e78fd9a3986817b9045fb8566b8c2e57bac0fda33c1f70252752308d612b",
+    "engine/ratahq-store-postgres/migrations/0002_browser_remediation.sql": "749b031f77250a3f63afb7c41b364e26f8f9c33a3865d9a81eca635233d8a893",
+    "engine/ratahq-store-postgres/migrations/0003_business_history_high_water.sql": "0866bf841087e363cb9852b257fe0ec259f5f491d05b2b36553387d88b48cefe",
+    "engine/ratahq-store-postgres/src/lib.rs": "b3746936c2844451f581f38d0772e7da31cda0794d40af5f969fdf832385c36f",
+    "engine/ratahq-store-postgres/tests/postgres_semantics.rs": "5d9f5211be0cfee0c6892ee84c64e930fa9cdd48e05b07e3b3a8fc78e6e2e3cd",
+    "engine/ratahq-store/src/lib.rs": "68c5f1c1581672f28f1007277a2cea8cd676f66bd55b813ac9858e945eb2e983",
+    "engine/ratahq-store/src/memory.rs": "3773045d50a8929c70be2070d7ac4272166abe5cdbf3c9dc4e28704f06b2394e",
+    "scripts/check_public_contract.py": "8f20ea4e85efdad3f1fced8d6e3624de61aedf60f9e90eba262628ac222f4b25",
+    "scripts/development/check-edge-route-contract.py": "fbe855b3ce880803ddcf5099d74225f59228543bda99b5788e29f1886c36dfac",
+    "scripts/development/check-real-edge-journey.sh": "00751958823ad021701af4a667588ac66c90b14e493cf7a27482978f1ebdfe96",
+    "scripts/development/check-shell-edge-policy.sh": "d2f303e1f711edc89390e17a7ff4b29e8ede5eae0bb5e827e95823a289e2b6b8",
+    "scripts/production-consumer/benchmark-concurrency.py": "d9200a7b58d735aa5793732d6ef743473d29205bf82c00206f1195f1add43b4d",
+    "scripts/production-consumer/check-packaging.sh": "424d22df1e633e86fa4b4ebf33ef9b9a00ffb11215f2b807c11b8e71d75eee4f",
+    "scripts/production-consumer/check-surface.sh": "d5139f68844fd95a829bcaa83410ac11c68ff5fcf8d91b141e932a3d6559bb16",
+    "scripts/production-consumer/process-journey.sh": "241ea9fa0605b70ecfd544e62f1f127a5cc7413a0f5f4508ed737a38f9b94c1c"
+  },
+  "native_binary_sha256": {
+    "ratahq-api": "cdb0843d08ee7d043164ef344d74fc5bd80a11bd0410323e808b7457263aeb84",
+    "ratahq-shell": "9eeff7b82739785ae4c152aff04f0a4f57894b2f5a10da770db243fdb4339a98"
+  },
+  "container_image_ids": {
+    "ratahq:browser-remediation-20260928-api": "sha256:b3eeee2e7ebf4c6d323c6eaa62a8a156d9c7345dfb8fd116b8ec7e6561556ca1",
+    "ratahq-shell:browser-remediation-20260928-shell": "sha256:f7a92a5d6339efa8837bd4843d2fef32eff2f6d86dc05df195dc09265f5db556"
+  },
+  "ghostchrome": "ghostchrome version v0.7.1",
+  "checks": {
+    "rust": [
+      {
+        "command": [
+          "cargo",
+          "fmt",
+          "--manifest-path",
+          "engine/Cargo.toml",
+          "--all",
+          "--",
+          "--check"
+        ],
+        "exit_code": 0,
+        "seconds": 1.49,
+        "log": "evidence/rust-1.log"
+      },
+      {
+        "command": [
+          "cargo",
+          "clippy",
+          "--manifest-path",
+          "engine/Cargo.toml",
+          "--workspace",
+          "--all-targets",
+          "--all-features",
+          "--",
+          "-D",
+          "warnings"
+        ],
+        "exit_code": 0,
+        "seconds": 35.31,
+        "log": "evidence/rust-2.log"
+      },
+      {
+        "command": [
+          "cargo",
+          "check",
+          "--manifest-path",
+          "engine/Cargo.toml",
+          "--workspace",
+          "--all-targets"
+        ],
+        "exit_code": 0,
+        "seconds": 20.91,
+        "log": "evidence/rust-3.log"
+      },
+      {
+        "command": [
+          "cargo",
+          "test",
+          "--manifest-path",
+          "engine/Cargo.toml",
+          "--workspace",
+          "--lib"
+        ],
+        "exit_code": 0,
+        "seconds": 79.68,
+        "log": "evidence/rust-4.log"
+      },
+      {
+        "command": [
+          "cargo",
+          "test",
+          "--manifest-path",
+          "engine/Cargo.toml",
+          "-p",
+          "ratahq-shell"
+        ],
+        "exit_code": 0,
+        "seconds": 53.27,
+        "log": "evidence/rust-5.log"
+      }
+    ],
+    "static": [
+      {
+        "command": [
+          "python3",
+          "/Users/laptopdp/Developer/sabrang/ratahq/audit/2026-09-28/browser-remediation/static-semantics.py"
+        ],
+        "exit_code": 0,
+        "seconds": 0.07,
+        "log": "evidence/static-1.log"
+      },
+      {
+        "command": [
+          "node",
+          "--check",
+          "engine/ratahq-shell/static/app.js"
+        ],
+        "exit_code": 0,
+        "seconds": 0.12,
+        "log": "evidence/static-2.log"
+      },
+      {
+        "command": [
+          "node",
+          "--check",
+          "engine/ratahq-shell/static/consumer.js"
+        ],
+        "exit_code": 0,
+        "seconds": 0.04,
+        "log": "evidence/static-3.log"
+      },
+      {
+        "command": [
+          "node",
+          "--check",
+          "engine/ratahq-shell/static/join.js"
+        ],
+        "exit_code": 0,
+        "seconds": 0.04,
+        "log": "evidence/static-4.log"
+      },
+      {
+        "command": [
+          "node",
+          "--check",
+          "engine/ratahq-shell/static/operator.js"
+        ],
+        "exit_code": 0,
+        "seconds": 0.04,
+        "log": "evidence/static-5.log"
+      },
+      {
+        "command": [
+          "git",
+          "diff",
+          "--check"
+        ],
+        "exit_code": 0,
+        "seconds": 0.12,
+        "log": "evidence/static-6.log"
+      }
+    ],
+    "contracts": [
+      {
+        "command": [
+          "bash",
+          "scripts/production-consumer/run-scoped-gates.sh",
+          "contract",
+          "public-contract",
+          "surface",
+          "config",
+          "runbook",
+          "readiness",
+          "reviews",
+          "diff-hygiene",
+          "contract-audit",
+          "observability"
+        ],
+        "exit_code": 0,
+        "log": "evidence/contracts-final.log"
+      },
+      {
+        "command": [
+          "bash",
+          "scripts/production-consumer/check-packaging.sh"
+        ],
+        "exit_code": 0,
+        "log": "evidence/contracts-1.log",
+        "note": "Packaging gate passed in the earlier grouped run; subsequent contract-audit failure was fixed and separately rerun in contracts-final.log."
+      }
+    ],
+    "process": [
+      {
+        "command": [
+          "bash",
+          "scripts/production-consumer/run-scoped-gates.sh",
+          "postgres",
+          "process"
+        ],
+        "exit_code": 0,
+        "seconds": null,
+        "log": "evidence/process-1.log",
+        "note": "Final rerun after generation-v2 fix: 54 PostgreSQL tests and all selected process journeys passed."
+      },
+      {
+        "command": [
+          "bash",
+          "scripts/development/check-real-edge-journey.sh"
+        ],
+        "exit_code": 0,
+        "seconds": null,
+        "log": "evidence/process-2.log",
+        "environment": {
+          "REAL_EDGE_RUNTIME_IMAGE": "ratahq:browser-remediation-20260928-api",
+          "REAL_EDGE_SHELL_IMAGE": "ratahq-shell:browser-remediation-20260928-shell"
+        },
+        "note": "Final rerun after generation-v2 fix with explicitly rebuilt images."
+      }
+    ]
+  },
+  "additional_checks": [
+    {
+      "command": "cargo test -p ratahq-service --test consumer_service_journey --test consumer_restart_replay",
+      "exit_code": 0,
+      "log": "evidence/service-integration-final.log",
+      "tests_passed": 64
+    },
+    {
+      "command": "cargo clippy -p ratahq-service --all-targets --all-features -- -D warnings",
+      "exit_code": 0,
+      "log": "evidence/service-clippy-final.log"
+    }
+  ],
+  "workspace_lib_tests_passed": 963,
+  "limitations": [
+    "Native screen reader and native browser zoom not exercised; CSS 200% reflow and keyboard/axe checks were exercised.",
+    "No deployment or external production admission performed."
+  ],
+  "evidence_sha256": {
+    "evidence/B01-complete-paginated-projection.json": "54de927a69363f56ca15698350978b977ecedffa6bf97a2c5822bfa3f0b82aab",
+    "evidence/B02-duplicate-submit.json": "e915d867e855c3c345f4e2d3bb2d611b0cf753f1ce34742972cbd0ee14a30f19",
+    "evidence/B03-lock-generation.json": "7bdf7df98c3bdfa6a9babab3d3c1d6e7340baf56936d27b0d81b1c2aed230850",
+    "evidence/B05-correction-validation-frontend.json": "88516413abd0fb23abb7afc0ee11116b9225c5b18f886279d56c81303faf2893",
+    "evidence/B05-live-correction-null.json": "c14bbe05265d56f8244533699bb95b222f44b0c3661390ae879ef88cd9b30bf7",
+    "evidence/B06-public-navigation.json": "70b7fefe78fa6c1224143d0ee58e99ced6799e6356d3a071826bd54d6263fb53",
+    "evidence/B07-reloaded-approval-check.json": "363d86de1071545a6f320bd71d9cc1afbdb586b3e58d5657a4301c4fcd40f663",
+    "evidence/B08-B17-local-result-frontend.json": "b97538fa9008fe3a13e4320afca7bf4b6b91ea552042ee9aeb15c29a81663662",
+    "evidence/B08-live-result.json": "1aca0bb51a2d2ab7fbd4c8452447576c59d9a02978b4945378187348283483bc",
+    "evidence/B09-revoked-client-lock.json": "d9e11e11e4918e07f067bd2b0bcee9e54ef6bcee6a9a076c26d3dcc6a231e128",
+    "evidence/B10-unknown-outcome.json": "7dfc4c4bbc2e22ba3bc94ed3890662386106d0a4377fa3bbd033145f77c232c5",
+    "evidence/B13-filed-download.json": "780ecb243dc9ae00d42fe12324c1d3dda6a11963267345e712a3e48141dc8e2d",
+    "evidence/B13-filed-redownload-frontend.json": "cba8584127c16ca044bb093236e686b9cda50fb696394b575b5af15f2177bb8c",
+    "evidence/B14-six-guided-templates.json": "0f2612081d5d1056d7d30e5a388c565b42d6d46c2f5572bdac352400d3925edf",
+    "evidence/B15-approved-inventory.json": "dce82ef718ee6d61c830f41b9b361d14c399eca3a8447944d2985d0d521a5598",
+    "evidence/B16-initial-queue.json": "136ea7355476b392fd3a3c1f9e75fa5a22f4066a896ce21efbf92b3716852c7b",
+    "evidence/B17-live-local-workbench-feedback.json": "956c5b6b2696663ab0dc3892136ec52cc108fa4609f48b1bfc346065324fddd6",
+    "evidence/B18-empty-date-frontend.json": "90cd6fa510273eaf1794eed2a441fcc5a4924d1938a5edcb3547d88a455214d8",
+    "evidence/B18-live-empty-date.json": "6d1092b85f9c8eaa70ba7942157d3a13b2de76274c1424ec2ed121a20e13710f",
+    "evidence/B19-failed-third-page-frontend.json": "d83b8cd9344edb197620c89a91c59298ced6ee831a50b9dd0cd3845b147b8f45",
+    "evidence/B19-live-pagination-error.json": "18f63b21fe93cbd00c8cfc70daee17bb07b7f73dd43aecf435ca1915ea199c1e",
+    "evidence/B20-live-retry-after.json": "5d7817fd7f94cd0ce20e7e770003af62e5847b5aec2ad2a06093f075753b2381",
+    "evidence/applicant-approved.json": "92936e009837d01b8731f68e6262b51528602d252849f06c714eb6c06da26120",
+    "evidence/applicant-pending.json": "64ca767ae2645898cb916f3e13c190a551b8936593646ace6890b699467ffcd0",
+    "evidence/approved-console-unlock.json": "814fc0c41fafa4817aaf5de1f97e8ac82f3438fe5e6c2e870910555308043d09",
+    "evidence/axe-consumer-authenticated.json": "e54069fd1ad8c32ea524776d878618c90c94d833f814b62abade7ac568bd9fae",
+    "evidence/axe-consumer.json": "3b004711bc6e598901533496f18cb7c3b6e2be26c75e748b68c39f65f7829d87",
+    "evidence/axe-join.json": "8f38e0759b8646897799588e4821aae8dc1b350028fe07214b5e40bcd531b01d",
+    "evidence/axe-landing.json": "eef187c17e4276d03da69b21661624d3b7cc3248e998c9f5e9c3438d653908d7",
+    "evidence/axe-operator-incomplete-detail.json": "e8cd791a935de56d66de148509b806c7f1478d12a81e9f0f4596ded8369105ad",
+    "evidence/axe-operator.json": "cc9214eb76e7a61fe5e139b31a89e6dc436a8ed05eebba443869b19dec44c8f0",
+    "evidence/axe-workbench.json": "3b004711bc6e598901533496f18cb7c3b6e2be26c75e748b68c39f65f7829d87",
+    "evidence/backend-source-probe.json": "33be41cfa10dceeedf145d4b0e590250195a5dc74b2a4c6c717b077501b615ed",
+    "evidence/backup-restore-api.json": "828855598f5d012256fe5129cac782cdd2c1567fbe34e548fd35107d0a0715f9",
+    "evidence/backup-restore-history-status.json": "245d32c0b22437b717e199d3f58ddf0adf861951cb19f45b3c6778ff9fac8853",
+    "evidence/bff-status-problem-code.json": "ecd624a9a5a60264b58bad9ef9f2fbbc4462bbca42b838eb3369ef4a3bd93b85",
+    "evidence/contracts-checks.json": "c83ddc4172f344042dfc7de383f91eec4ad9389f1fd1f84c9ad8f894aacff993",
+    "evidence/credential-storage-boundary.json": "4b0cca5a7e969efb525fc5d009854b77a05d40f542896c46404501ac5dff35ca",
+    "evidence/cross-browser.json": "a72a48cf73ea740dc1006d2bf57dd514ec5bf1f99bc0e7e169d24d279e5bac7f",
+    "evidence/css-zoom-consumer.json": "782c8c37f135888957abdf60e986ba69a84f54930ec284d78955772b810f195c",
+    "evidence/css-zoom-join.json": "782c8c37f135888957abdf60e986ba69a84f54930ec284d78955772b810f195c",
+    "evidence/css-zoom-landing.json": "782c8c37f135888957abdf60e986ba69a84f54930ec284d78955772b810f195c",
+    "evidence/css-zoom-operator.json": "782c8c37f135888957abdf60e986ba69a84f54930ec284d78955772b810f195c",
+    "evidence/css-zoom-workbench.json": "782c8c37f135888957abdf60e986ba69a84f54930ec284d78955772b810f195c",
+    "evidence/final-upgrade.json": "8f50d63ad318efd6e3c08752665e6c84bb294fc4f25bcd9cb17b9436700fe080",
+    "evidence/frontend-regressions.json": "c5869a64aef156df25264f91eba954618f83f44c9a27b2e7035e44a91085d8c0",
+    "evidence/history-after-replay-prune.json": "6b9e093de7e51f713fe01984d18ac83574c5029142cbab7f829728470dedaeda",
+    "evidence/history-atomic-rollback.json": "2282d57eb462e1cd9b75d4d844d1def4826235def1eee0d376dac17e9be9ef15",
+    "evidence/history-authorized-detail.json": "1e8a60633427544594c7df0b12ac1ad9b363aa09018116ed502691e643fe5336",
+    "evidence/history-cursor-restart.json": "13100e271693a73a90b9296b7855da7943f0d3d342a67f1aa79c4a7603959270",
+    "evidence/history-effective-retention.json": "1730ba4afab40d27fb43aac786381cad39b9e96c5b3410e0213b0e8bdbf03fdb",
+    "evidence/history-pagination-scope-replay.json": "d2c2001979cdf4da54b6353cc2cbe5418d920cd41a5c616b0b12c31fdfe0416d",
+    "evidence/join-adversarial-frontend.json": "7b014444272517a96563bdbba9211c816ae92c1ed5fb594b1aca411966c5ddd9",
+    "evidence/keyboard-console.json": "86069db04f0144bfd5cde1b318100252c195ccc9de827da069a0abcd84169f0c",
+    "evidence/layout-failures.json": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+    "evidence/legacy-receipt-replay.json": "b0ea8c4b402f0e719a35bcd5cfd4eb17b136629ae90fee17e0672f8148557893",
+    "evidence/links-consumer.json": "375e0ae5fbd12fd5fbe572abb8af7ae13b133a97152727d042f3e38764b4cd41",
+    "evidence/links-join.json": "ca3278bcebc2eaba253792599afa77df3a65a556add6da31eba8bb62f4addd07",
+    "evidence/links-landing.json": "af999f4bd63718960d2d3d1f6b2434b323a58ad7f3f8ec8dcbca0572fb19d9cb",
+    "evidence/links-operator.json": "f9178188cc662dc357bc7b4ffc862679c3620a0508ab28debd0627a3bb0cec80",
+    "evidence/links-workbench.json": "89e62b8b65e42189972f7c9c3ffb82f22bd573c7021271bb01eb515bcf578f97",
+    "evidence/operator-manual-contrast.json": "6b189f032d0b9844beddbfc89ca235c440049a478529a896a863b0941dbcf418",
+    "evidence/process-checks.json": "4b4eb1dcb102def8e410c206d08b75f0843e92a52ac196a10c3e184a5a4cac2f",
+    "evidence/registration-retry-refused-expired.json": "b336161b830070fa6186beafc7ab7569fde73653b908f3f3170a0c32be0f1143",
+    "evidence/responsive-layout.json": "f398f2a7f59330bbdc267f4ddcf8fbef7a1399822a4c322d275ecce8629f26fc",
+    "evidence/restart.json": "4cdfdf7b61dab81e7591c5381cea03447bb67698c2b44cc669589847aa66259b",
+    "evidence/rust-checks.json": "0cf41efbe5236063eab82161ed945eaf3ba48ac51a943ff02ad10c18f2f75bf2",
+    "evidence/seven-lifecycle-live.json": "045abf7c3ba5859cb53331be756441dc43da6c03239aa2746e83ecee8d8c5c43",
+    "evidence/static-checks.json": "5d1210d54df150350603c79deb224a47710183d06fada84d4d322ab37493b510",
+    "evidence/static-preview.json": "ec95293898d5209686769953d7117666e11fb5f26e7ef04ee831d54a9632ab6e",
+    "evidence/status-proof-live.json": "e67dcc6dd81a3c0c2a5e83825a9f2fa9a7219284a5a58ef53b4a5c55ed8bd358",
+    "evidence/unknown-reconciled-exact-key.json": "fdce5e197a81d6697ccc25896a0ee3656d482ccdfc19bc6b17600acc71134a01",
+    "evidence/upgrade-simulation.json": "fbe6af74a71fb4bee2f713ac8b64025914f9b2689caf988841cbf3d49f953206"
+  },
+  "audit_normalization": "Trailing whitespace and extra terminal blank lines normalized for repository diff hygiene before publication; observation contents unchanged."
+}

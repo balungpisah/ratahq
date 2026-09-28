@@ -1,0 +1,26 @@
+    Blocking waiting for file lock on build directory
+   Compiling ratahq-authz v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-authz)
+   Compiling ratahq-authn v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-authn)
+   Compiling ratahq-store v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-store)
+   Compiling ratahq-identity v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-identity)
+   Compiling ratahq-tenancy v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-tenancy)
+   Compiling ratahq-service v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-service)
+warning: unused import: `base64::Engine`
+   --> ratahq-service/src/persistence/registration_status.rs:416:9
+    |
+416 |     use base64::Engine as _;
+    |         ^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `ratahq-service` (lib test) generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 28.37s
+     Running unittests src/lib.rs (engine/target/debug/deps/ratahq_service-cbe74ad1a7e1c180)
+
+running 4 tests
+test persistence::registration_status::tests::status_projection_derives_expiry_without_maintenance_prune ... ok
+test persistence::registration_status::tests::wrong_type_audience_key_and_expiry_are_rejected ... ok
+test persistence::registration_status::tests::valid_proof_and_wire_digest_are_accepted ... ok
+test persistence::registration_status::tests::wrong_algorithm_audience_nonce_and_key_binding_are_rejected ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 203 filtered out; finished in 0.00s

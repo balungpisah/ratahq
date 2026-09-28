@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:business-history-event",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["event_id", "schema_version", "scope", "actor_client_id", "kind", "target", "recorded_at_unix_seconds", "result_state", "summary", "provenance", "coverage_revision", "service_revision", "event_position"],
+  "properties": {
+    "event_id": {"type": "string", "minLength": 1, "maxLength": 256},
+    "schema_version": {"type": "integer", "const": 1},
+    "scope": {"$ref": "business-history-scope.schema.json"},
+    "actor_client_id": {"$ref": "common.schema.json#/$defs/identifier"},
+    "kind": {"enum": ["claim-submitted", "lifecycle-changed", "client-onboarded", "client-rotated", "client-disabled", "registration-filed", "registration-approved", "registration-refused"]},
+    "target": {"$ref": "business-history-target.schema.json"},
+    "operation_id": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "recorded_at_unix_seconds": {"type": "integer", "minimum": 1},
+    "result_state": {"type": "string", "minLength": 1, "maxLength": 128},
+    "summary": {"$ref": "business-history-summary.schema.json"},
+    "provenance": {"enum": ["atomic-operation", "sealed-state-backfill"]},
+    "coverage_revision": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+    "service_revision": {"type": "integer", "minimum": 1},
+    "event_position": {"type": "integer", "minimum": 1}
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "invalid": [
+    {
+      "id": "dispute-form"
+    },
+    {
+      "id": "dispute-claim-id",
+      "message": "Please fill out this field."
+    },
+    {
+      "id": "passport-form"
+    },
+    {
+      "id": "passport-limit",
+      "message": "Value must be greater than or equal to 1."
+    }
+  ],
+  "focused": "passport-limit"
+}

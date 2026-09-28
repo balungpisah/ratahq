@@ -1,0 +1,5 @@
+{
+  "transport": "mocked; static document only",
+  "text": "Signal admitted \u00b7 claim claim-probe \u00b7 active \u00b7 epoch 2 \u00b7 operation op-probe.",
+  "localPanel": "capture"
+}

@@ -1,0 +1,8 @@
+{
+  "response-output": {
+    "text": "{\n  \"type\": \"about:blank\",\n  \"title\": \"Conflict\",\n  \"status\": 409,\n  \"code\": \"participation-epoch-mismatch\",\n  \"detail\": \"the expected participation epoch is not current\",\n  \"request_id\": \"rqh-bab5f12c3009154f\"\n}"
+  },
+  "response-status": {
+    "text": "409 Conflict"
+  }
+}

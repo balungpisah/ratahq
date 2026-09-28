@@ -38,8 +38,9 @@ use crate::{
         AuthorizedWorkload, ClientAssertionRequest, LifecycleExpectation,
         MAX_PENDING_REGISTRATION_REQUESTS, MAX_REGISTRATION_APPLICATION_ID_BYTES,
         MAX_REGISTRATION_CONTACT_BYTES, MAX_REGISTRATION_REASON_BYTES, MAX_REGISTRATION_SUBJECTS,
-        RegisteredWorkloadClient, RetentionPolicy, StoredRegistrationDecision,
-        StoredRegistrationRequest, TokenEntropy, TokenOutcome, WorkloadGrant,
+        PENDING_REGISTRATION_REQUEST_TTL_SECONDS, RegisteredWorkloadClient, RetentionPolicy,
+        StoredRegistrationDecision, StoredRegistrationRequest, TokenEntropy, TokenOutcome,
+        WorkloadGrant,
     },
     error::ServiceError,
     service::RataHqService,
@@ -826,11 +827,63 @@ pub struct OperationView<T> {
     pub result_bytes: Vec<u8>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BusinessHistoryRequest {
+    pub cursor_position: Option<u64>,
+    pub upper_revision: Option<u64>,
+    pub limit: Option<u16>,
+    pub kind: Option<ratahq_store::BusinessEventKind>,
+    pub state: Option<String>,
+    pub from_unix_seconds: Option<u64>,
+    pub to_unix_seconds: Option<u64>,
+    pub identifier: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BusinessHistoryPageView {
+    pub events: Vec<ratahq_store::BusinessHistoryEvent>,
+    pub next_cursor_position: Option<u64>,
+    pub upper_revision: u64,
+    /// Effective server-side retention cutoff used for every row in this page. The API binds
+    /// this value into its opaque cursor so a later page cannot silently change the logical
+    /// retention boundary if physical cleanup is delayed.
+    pub retention_before_unix_seconds: u64,
+    /// The service-derived scope used for the page. API adapters use this only to bind an
+    /// opaque cursor; it is never caller supplied and is already represented by each event.
+    pub scope: ratahq_store::HistoryScope,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientInventoryRow {
+    pub client_id: String,
+    pub application_id: String,
+    pub tenant_id: String,
+    pub workload_id: String,
+    pub key_id: String,
+    pub client_epoch: u64,
+    pub key_epoch: u64,
+    pub grant_epoch: u64,
+    pub enabled: bool,
+    pub registration_status: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientInventoryView {
+    pub clients: Vec<ClientInventoryRow>,
+}
+
 /// An authorized, validated command and its canonical durable intent. Only this module can
 /// construct one; persistence checks its immutable operation row before staging the command.
+type ReplayFingerprint<C> = fn(&C, u64) -> Result<String, ServiceError>;
+
 pub(crate) struct PreparedConsumerOperation<C> {
     command: C,
     intent: ConsumerOperationIntent,
+    replay_fingerprint: Option<ReplayFingerprint<C>>,
 }
 
 impl<C> PreparedConsumerOperation<C> {
@@ -848,6 +901,20 @@ impl<C> PreparedConsumerOperation<C> {
 
     pub(crate) fn workload(&self) -> &AuthorizedWorkload {
         &self.intent.workload
+    }
+
+    /// Registration HTTP wrappers may stamp a fresh server-side creation time when a client
+    /// retries after losing the response. The durable command fingerprint remains authoritative;
+    /// this helper permits only the one documented timestamp substitution when comparing an old
+    /// registration operation and never changes the stored fingerprint.
+    pub(crate) fn fingerprint_with_created_at(
+        &self,
+        created_at_unix_seconds: u64,
+    ) -> Result<String, ServiceError> {
+        self.replay_fingerprint
+            .ok_or_else(|| ServiceError::StartRefused {
+                detail: "operation does not support timestamp-only replay".to_owned(),
+            })?(&self.command, created_at_unix_seconds)
     }
 }
 
@@ -935,7 +1002,7 @@ impl ConsumerOperationIntent {
         idempotency_key: &str,
         fingerprint: String,
     ) -> Self {
-        let operation_id = operation_key(&workload, kind, idempotency_key);
+        let operation_id = operation_key(&workload, kind, idempotency_key, &fingerprint);
         let key = ratahq_store::OperationKey {
             client_id: workload.client_id.clone(),
             application_id: workload.application_id.clone(),
@@ -1138,7 +1205,11 @@ impl RataHqService {
             &command.idempotency_key,
             fingerprint(&command)?,
         );
-        Ok(PreparedConsumerOperation { command, intent })
+        Ok(PreparedConsumerOperation {
+            command,
+            intent,
+            replay_fingerprint: None,
+        })
     }
 
     pub(crate) fn prepare_client_lifecycle(
@@ -1162,7 +1233,11 @@ impl RataHqService {
             &command.idempotency_key,
             fingerprint(&command)?,
         );
-        Ok(PreparedConsumerOperation { command, intent })
+        Ok(PreparedConsumerOperation {
+            command,
+            intent,
+            replay_fingerprint: None,
+        })
     }
 
     pub(crate) fn prepare_trust_input(
@@ -1188,7 +1263,11 @@ impl RataHqService {
             &command.idempotency_key,
             fingerprint(&command)?,
         );
-        Ok(PreparedConsumerOperation { command, intent })
+        Ok(PreparedConsumerOperation {
+            command,
+            intent,
+            replay_fingerprint: None,
+        })
     }
 
     pub(crate) fn prepare_typed_claim(
@@ -1209,7 +1288,11 @@ impl RataHqService {
             &command.idempotency_key,
             fingerprint,
         );
-        Ok(PreparedConsumerOperation { command, intent })
+        Ok(PreparedConsumerOperation {
+            command,
+            intent,
+            replay_fingerprint: None,
+        })
     }
 
     pub(crate) fn prepare_contribution_lifecycle_event(
@@ -1227,7 +1310,11 @@ impl RataHqService {
             &command.idempotency_key,
             lifecycle_fingerprint(&command)?,
         );
-        Ok(PreparedConsumerOperation { command, intent })
+        Ok(PreparedConsumerOperation {
+            command,
+            intent,
+            replay_fingerprint: None,
+        })
     }
 
     pub(crate) fn onboard_workload(
@@ -1235,7 +1322,9 @@ impl RataHqService {
         prepared: PreparedConsumerOperation<ManagementOnboardingCommand>,
         now: u64,
     ) -> Result<OperationView<OnboardingResult>, ServiceError> {
-        let PreparedConsumerOperation { command, intent } = prepared;
+        let PreparedConsumerOperation {
+            command, intent, ..
+        } = prepared;
         self.client_authority_mut().observe_service_time(now)?;
         let operation_key = &intent.operation_id;
         let authority_bytes = self
@@ -1433,7 +1522,11 @@ impl RataHqService {
             &command.idempotency_key,
             fingerprint(&command)?,
         );
-        Ok(PreparedConsumerOperation { command, intent })
+        Ok(PreparedConsumerOperation {
+            command,
+            intent,
+            replay_fingerprint: Some(registration_filing_fingerprint_with_created_at),
+        })
     }
 
     pub(crate) fn file_registration_request(
@@ -1441,7 +1534,9 @@ impl RataHqService {
         prepared: PreparedConsumerOperation<RegistrationFilingCommand>,
         now: u64,
     ) -> Result<OperationView<RegistrationFilingResult>, ServiceError> {
-        let PreparedConsumerOperation { command, intent } = prepared;
+        let PreparedConsumerOperation {
+            command, intent, ..
+        } = prepared;
         self.client_authority_mut().observe_service_time(now)?;
         // Lapsed requests neither hold the queue nor block their application's refiling.
         self.client_authority_mut()
@@ -1495,7 +1590,29 @@ impl RataHqService {
             application_id: command.application_id.clone(),
             status: "pending".to_owned(),
         };
-        store_view(self, intent, command.created_at_unix_seconds, now, result)
+        let archive = ratahq_store::RegistrationArchiveRecord {
+            // The persistence wrapper fills the operator partition immediately before the
+            // store transaction; the synchronous service only knows the applicant workload
+            // scope here.
+            operator_principal: String::new(),
+            scope_tenant_id: Some(intent.workload.tenant_id.clone()),
+            request_id: intent.operation_id.clone(),
+            application_id: command.application_id.clone(),
+            key_id: command.key_id.clone(),
+            verifying_key: command.verifying_key,
+            contact: command.contact.clone(),
+            subjects: command.subjects.clone(),
+            filed_at_unix_seconds: now,
+            pending_expires_at_unix_seconds: now
+                .saturating_add(PENDING_REGISTRATION_REQUEST_TTL_SECONDS),
+            retention_deadline_unix_seconds: now.saturating_add(self.history_retention_seconds()),
+            provenance: "atomic-operation".to_owned(),
+            coverage_revision: 0,
+            decision: None,
+        };
+        let view = store_view(self, intent, command.created_at_unix_seconds, now, result)?;
+        self.stage_registration_archive(archive)?;
+        Ok(view)
     }
 
     pub(crate) fn prepare_registration_decision(
@@ -1537,7 +1654,11 @@ impl RataHqService {
             &command.idempotency_key,
             fingerprint(&command)?,
         );
-        Ok(PreparedConsumerOperation { command, intent })
+        Ok(PreparedConsumerOperation {
+            command,
+            intent,
+            replay_fingerprint: Some(registration_decision_fingerprint_with_created_at),
+        })
     }
 
     pub(crate) fn decide_registration_request(
@@ -1545,7 +1666,9 @@ impl RataHqService {
         prepared: PreparedConsumerOperation<RegistrationDecisionCommand>,
         now: u64,
     ) -> Result<OperationView<RegistrationDecisionResult>, ServiceError> {
-        let PreparedConsumerOperation { command, intent } = prepared;
+        let PreparedConsumerOperation {
+            command, intent, ..
+        } = prepared;
         self.client_authority_mut().observe_service_time(now)?;
         // A lapsed request is gone: deciding it is deciding an unknown request.
         self.client_authority_mut()
@@ -1598,6 +1721,36 @@ impl RataHqService {
             approved_workload_id: None,
             tenant_id: None,
         };
+        let archive = ratahq_store::RegistrationArchiveRecord {
+            operator_principal: String::new(),
+            scope_tenant_id: self
+                .client_authority()
+                .registration(&stored.filed_by_client_id)
+                .map(|registration| registration.tenant_id.clone()),
+            request_id: stored.request_id.clone(),
+            application_id: stored.application_id.clone(),
+            key_id: stored.key_id.clone(),
+            verifying_key: stored.verifying_key,
+            contact: stored.contact.clone(),
+            subjects: stored.subjects.clone(),
+            filed_at_unix_seconds: stored.filed_at_unix_seconds,
+            pending_expires_at_unix_seconds: stored
+                .filed_at_unix_seconds
+                .saturating_add(PENDING_REGISTRATION_REQUEST_TTL_SECONDS),
+            retention_deadline_unix_seconds: now.saturating_add(self.history_retention_seconds()),
+            provenance: "atomic-operation".to_owned(),
+            coverage_revision: 0,
+            decision: Some(ratahq_store::RegistrationArchiveDecision {
+                status: "refused".to_owned(),
+                decided_by_client_id: decision.decided_by_client_id.clone(),
+                decided_at_unix_seconds: decision.decided_at_unix_seconds,
+                operation_id: decision.operation_id.clone(),
+                reason: decision.reason.clone(),
+                approved_client_id: None,
+                approved_workload_id: None,
+                tenant_id: None,
+            }),
+        };
         self.client_authority_mut()
             .decide_registration_request(&stored.request_id, decision)
             .map_err(|_| ServiceError::StartRefused {
@@ -1612,7 +1765,9 @@ impl RataHqService {
             workload_id: None,
             tenant_id: None,
         };
-        store_view(self, intent, command.created_at_unix_seconds, now, result)
+        let view = store_view(self, intent, command.created_at_unix_seconds, now, result)?;
+        self.stage_registration_archive(archive)?;
+        Ok(view)
     }
 
     /// Approve one pending request: register its application, client, grant and authority
@@ -1665,6 +1820,18 @@ impl RataHqService {
             .ok_or_else(|| ServiceError::StartRefused {
                 detail: "approving manager registration is missing".to_owned(),
             })?;
+        if manager_registration.tenant_id
+            != self
+                .client_authority()
+                .registration(&stored.filed_by_client_id)
+                .map(|registration| registration.tenant_id.as_str())
+                .unwrap_or_default()
+        {
+            return consumer_refusal(
+                "registration-tenant-mismatch",
+                "a registration must be approved by a manager in its filing tenant",
+            );
+        }
         let manager_grant = self
             .client_authority()
             .grant(&manager.client_id)
@@ -1842,6 +2009,37 @@ impl RataHqService {
             approved_workload_id: Some(ids.workload_id.clone()),
             tenant_id: Some(ids.tenant_id.clone()),
         };
+        let archive = ratahq_store::RegistrationArchiveRecord {
+            operator_principal: String::new(),
+            scope_tenant_id: decision.tenant_id.clone().or_else(|| {
+                self.client_authority()
+                    .registration(&stored.filed_by_client_id)
+                    .map(|registration| registration.tenant_id.clone())
+            }),
+            request_id: stored.request_id.clone(),
+            application_id: stored.application_id.clone(),
+            key_id: stored.key_id.clone(),
+            verifying_key: stored.verifying_key,
+            contact: stored.contact.clone(),
+            subjects: stored.subjects.clone(),
+            filed_at_unix_seconds: stored.filed_at_unix_seconds,
+            pending_expires_at_unix_seconds: stored
+                .filed_at_unix_seconds
+                .saturating_add(PENDING_REGISTRATION_REQUEST_TTL_SECONDS),
+            retention_deadline_unix_seconds: now.saturating_add(self.history_retention_seconds()),
+            provenance: "atomic-operation".to_owned(),
+            coverage_revision: 0,
+            decision: Some(ratahq_store::RegistrationArchiveDecision {
+                status: "approved".to_owned(),
+                decided_by_client_id: decision.decided_by_client_id.clone(),
+                decided_at_unix_seconds: decision.decided_at_unix_seconds,
+                operation_id: decision.operation_id.clone(),
+                reason: decision.reason.clone(),
+                approved_client_id: decision.approved_client_id.clone(),
+                approved_workload_id: decision.approved_workload_id.clone(),
+                tenant_id: decision.tenant_id.clone(),
+            }),
+        };
         self.client_authority_mut()
             .decide_registration_request(&stored.request_id, decision)
             .map_err(|_| ServiceError::StartRefused {
@@ -1856,7 +2054,9 @@ impl RataHqService {
             workload_id: Some(ids.workload_id),
             tenant_id: Some(ids.tenant_id),
         };
-        store_view(self, intent, command.created_at_unix_seconds, now, result)
+        let view = store_view(self, intent, command.created_at_unix_seconds, now, result)?;
+        self.stage_registration_archive(archive)?;
+        Ok(view)
     }
 
     pub(crate) fn registration_request_view(
@@ -1915,7 +2115,9 @@ impl RataHqService {
         prepared: PreparedConsumerOperation<ClientLifecycleCommand>,
         now: u64,
     ) -> Result<OperationView<ClientLifecycleResult>, ServiceError> {
-        let PreparedConsumerOperation { command, intent } = prepared;
+        let PreparedConsumerOperation {
+            command, intent, ..
+        } = prepared;
         self.client_authority_mut().observe_service_time(now)?;
         let manager = &intent.workload;
         let operation_id = &intent.operation_id;
@@ -1956,7 +2158,9 @@ impl RataHqService {
         prepared: PreparedConsumerOperation<ConsumerSubmissionCommand>,
         now: u64,
     ) -> Result<OperationView<TrustResult>, ServiceError> {
-        let PreparedConsumerOperation { command, intent } = prepared;
+        let PreparedConsumerOperation {
+            command, intent, ..
+        } = prepared;
         self.client_authority_mut().observe_service_time(now)?;
         let workload = &intent.workload;
         let operation_key = &intent.operation_id;
@@ -2030,7 +2234,9 @@ impl RataHqService {
         rows: TypedClaimRows,
         now: u64,
     ) -> Result<OperationView<TypedClaimResult>, ServiceError> {
-        let PreparedConsumerOperation { command, intent } = prepared;
+        let PreparedConsumerOperation {
+            command, intent, ..
+        } = prepared;
         self.client_authority_mut().observe_service_time(now)?;
         let operation_id = &intent.operation_id;
         let subject_epoch = rows
@@ -2082,7 +2288,9 @@ impl RataHqService {
         rows: LifecycleEventRows,
         now: u64,
     ) -> Result<OperationView<LifecycleEventResult>, ServiceError> {
-        let PreparedConsumerOperation { command, intent } = prepared;
+        let PreparedConsumerOperation {
+            command, intent, ..
+        } = prepared;
         self.client_authority_mut().observe_service_time(now)?;
         let workload = &intent.workload;
         let operation_id = &intent.operation_id;
@@ -2976,6 +3184,178 @@ fn store_view<T: Serialize + DeserializeOwned>(
     result: T,
 ) -> Result<OperationView<T>, ServiceError> {
     let bytes = encode(&result)?;
+    let result_json: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|error| ServiceError::StartRefused {
+            detail: format!("consumer result did not decode for history: {error}"),
+        })?;
+    let operation_id = intent.operation_id.clone();
+    let operation_kind = intent.key.operation_kind.clone();
+    let history_kind = match operation_kind.as_str() {
+        "onboard" => ratahq_store::BusinessEventKind::ClientOnboarded,
+        "client-lifecycle" => {
+            if result_json
+                .get("enabled")
+                .and_then(serde_json::Value::as_bool)
+                == Some(false)
+            {
+                ratahq_store::BusinessEventKind::ClientDisabled
+            } else {
+                ratahq_store::BusinessEventKind::ClientRotated
+            }
+        }
+        "typed-claim" | "submit" => ratahq_store::BusinessEventKind::ClaimSubmitted,
+        "lifecycle-event" => ratahq_store::BusinessEventKind::LifecycleChanged,
+        "registration-request" => ratahq_store::BusinessEventKind::RegistrationFiled,
+        "registration-decision" => {
+            if result_json
+                .get("decision")
+                .and_then(serde_json::Value::as_str)
+                == Some("approved")
+            {
+                ratahq_store::BusinessEventKind::RegistrationApproved
+            } else {
+                ratahq_store::BusinessEventKind::RegistrationRefused
+            }
+        }
+        _ => {
+            return Err(ServiceError::StartRefused {
+                detail: format!("unsupported business operation kind {operation_kind}"),
+            });
+        }
+    };
+    let target_id = if operation_kind == "lifecycle-event" {
+        result_json
+            .get("event_id")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                result_json
+                    .get("claim_id")
+                    .and_then(serde_json::Value::as_str)
+            })
+            .unwrap_or(&operation_id)
+            .to_owned()
+    } else {
+        [
+            "claim_id",
+            "request_id",
+            "client_id",
+            "application_id",
+            "event_id",
+        ]
+        .into_iter()
+        .find_map(|key| result_json.get(key).and_then(serde_json::Value::as_str))
+        .unwrap_or(&operation_id)
+        .to_owned()
+    };
+    let target_secondary_id = (operation_kind == "lifecycle-event")
+        .then(|| {
+            result_json
+                .get("claim_id")
+                .and_then(serde_json::Value::as_str)
+        })
+        .flatten()
+        .map(str::to_owned);
+    let state = result_json
+        .get("state")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            result_json
+                .get("decision")
+                .and_then(serde_json::Value::as_str)
+        })
+        .unwrap_or(if operation_kind == "registration-request" {
+            "pending"
+        } else {
+            "committed"
+        })
+        .to_owned();
+    // The authenticated workload remains the actor, while state-changing management actions
+    // are visible to the workload they affected. Tenant history includes this workload event
+    // through the store's tenant/workload scope relation. A filing has no approved client yet,
+    // so it uses the deterministic workload coordinates that approval will create; this keeps
+    // the filed event with the applicant's eventual client instead of a shared filing/demo
+    // credential. Approved decisions use the newly approved client coordinates as well.
+    let affected_scope = match operation_kind.as_str() {
+        "registration-request" => result_json
+            .get("application_id")
+            .and_then(serde_json::Value::as_str)
+            .map(|application_id| {
+                registration_history_scope(application_id, &intent.workload.tenant_id)
+            }),
+        "onboard" | "registration-decision"
+            if operation_kind == "onboard"
+                || result_json
+                    .get("decision")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("approved") =>
+        {
+            result_json
+                .get("client_id")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|client_id| {
+                    let application_id = result_json
+                        .get("application_id")
+                        .and_then(serde_json::Value::as_str)?;
+                    let tenant_id = result_json
+                        .get("tenant_id")
+                        .and_then(serde_json::Value::as_str)?;
+                    Some(ratahq_store::HistoryScope::Workload {
+                        client_id: client_id.to_owned(),
+                        application_id: application_id.to_owned(),
+                        tenant_id: tenant_id.to_owned(),
+                    })
+                })
+        }
+        "client-lifecycle" => result_json
+            .get("client_id")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|client_id| {
+                service
+                    .client_authority()
+                    .registration(client_id)
+                    .map(|registration| ratahq_store::HistoryScope::Workload {
+                        client_id: registration.client_id.clone(),
+                        application_id: registration.application_id.clone(),
+                        tenant_id: registration.tenant_id.clone(),
+                    })
+            }),
+        _ => None,
+    };
+    let history_scope = affected_scope.unwrap_or_else(|| ratahq_store::HistoryScope::Workload {
+        client_id: intent.workload.client_id.clone(),
+        application_id: intent.workload.application_id.clone(),
+        tenant_id: intent.workload.tenant_id.clone(),
+    });
+    let event = ratahq_store::BusinessHistoryEvent {
+        event_id: format!("history-{operation_id}"),
+        schema_version: 1,
+        scope: history_scope,
+        actor_client_id: intent.workload.client_id.clone(),
+        kind: history_kind,
+        target: ratahq_store::HistoryTarget {
+            resource_type: operation_kind.clone(),
+            resource_id: target_id,
+            secondary_id: target_secondary_id,
+        },
+        operation_id: Some(operation_id),
+        recorded_at_unix_seconds: now,
+        result_state: state.clone(),
+        summary: ratahq_store::BusinessEventSummary {
+            label: Some(operation_kind),
+            state: Some(state),
+            epoch: result_json
+                .get("participation_epoch")
+                .or_else(|| result_json.get("client_epoch"))
+                .and_then(serde_json::Value::as_u64),
+            signal_type: None,
+            subject_count: None,
+            idempotency_key: Some(intent.key.idempotency_key.clone()),
+        },
+        provenance: "atomic-operation".to_owned(),
+        coverage_revision: 0,
+        service_revision: 0,
+        event_position: 0,
+    };
     let prune_before_unix_seconds = service
         .client_authority_mut()
         .prepare_operation(created_at_unix_seconds, now)?;
@@ -2990,6 +3370,11 @@ fn store_view<T: Serialize + DeserializeOwned>(
         prune_before_unix_seconds,
         records: Vec::new(),
         expected_record_count: service.client_authority().contribution_record_count(),
+        history: ratahq_store::BusinessHistoryWrite {
+            events: vec![event],
+            retention_before_unix_seconds: now.saturating_sub(service.history_retention_seconds()),
+            registration_archive: None,
+        },
     })?;
     decode_view(bytes)
 }
@@ -3002,20 +3387,46 @@ fn decode_view<T: DeserializeOwned>(bytes: Vec<u8>) -> Result<OperationView<T>, 
     })
 }
 
+pub(crate) fn registration_history_scope(
+    application_id: &str,
+    tenant_id: &str,
+) -> ratahq_store::HistoryScope {
+    ratahq_store::HistoryScope::Workload {
+        client_id: format!("client-{application_id}"),
+        application_id: application_id.to_owned(),
+        tenant_id: tenant_id.to_owned(),
+    }
+}
+
 pub(crate) fn decode_operation_view<T: DeserializeOwned>(
     bytes: Vec<u8>,
 ) -> Result<OperationView<T>, ServiceError> {
     decode_view(bytes)
 }
 
-fn operation_key(workload: &AuthorizedWorkload, kind: &str, idempotency_key: &str) -> String {
-    digest(&[
+fn operation_key(
+    workload: &AuthorizedWorkload,
+    kind: &str,
+    idempotency_key: &str,
+    semantic_fingerprint: &str,
+) -> String {
+    let scoped_key = digest(&[
         workload.client_id.as_str(),
         workload.application_id.as_str(),
         workload.tenant_id.as_str(),
         "v1",
         kind,
         idempotency_key,
+    ]);
+    // OperationKey is the durable lookup identity and remains unchanged so a surviving receipt
+    // always replays its stored operation ID/fingerprint. A newly staged generation also binds
+    // its opaque operation/event/archive identity to canonical meaning. After receipt pruning a
+    // changed command can therefore coexist with retained history under the same client key;
+    // semantically identical typed claim/lifecycle retries keep the same generation identity.
+    digest(&[
+        "ratahq-operation-generation-v2",
+        scoped_key.as_str(),
+        semantic_fingerprint,
     ])
     .trim_start_matches("sha256:")
     .to_owned()
@@ -3023,6 +3434,28 @@ fn operation_key(workload: &AuthorizedWorkload, kind: &str, idempotency_key: &st
 
 fn fingerprint<T: Serialize>(value: &T) -> Result<String, ServiceError> {
     Ok(format!("sha256:{:x}", Sha256::digest(encode(value)?)))
+}
+
+/// Registration retries may receive a fresh transport wrapper timestamp after a lost response.
+/// Rebuild the typed command and run the exact same serializer used for the original fingerprint;
+/// serializing through `serde_json::Value` would reorder object keys and reject every otherwise
+/// identical retry.
+fn registration_filing_fingerprint_with_created_at(
+    command: &RegistrationFilingCommand,
+    created_at_unix_seconds: u64,
+) -> Result<String, ServiceError> {
+    let mut candidate = command.clone();
+    candidate.created_at_unix_seconds = created_at_unix_seconds;
+    fingerprint(&candidate)
+}
+
+fn registration_decision_fingerprint_with_created_at(
+    command: &RegistrationDecisionCommand,
+    created_at_unix_seconds: u64,
+) -> Result<String, ServiceError> {
+    let mut candidate = command.clone();
+    candidate.created_at_unix_seconds = created_at_unix_seconds;
+    fingerprint(&candidate)
 }
 
 fn lifecycle_fingerprint(command: &SubmitLifecycleEventCommand) -> Result<String, ServiceError> {
@@ -3126,6 +3559,29 @@ fn consumer_refusal<T>(code: &'static str, detail: &'static str) -> Result<T, Se
 mod lifecycle_wire_tests {
     use super::*;
 
+    fn filing_command(created_at_unix_seconds: u64) -> RegistrationFilingCommand {
+        RegistrationFilingCommand {
+            idempotency_key: "registration-replay-key-1234567890".to_owned(),
+            created_at_unix_seconds,
+            application_id: "application-replay".to_owned(),
+            key_id: "key-replay".to_owned(),
+            verifying_key: [7; 32],
+            contact: "applicant@example.test".to_owned(),
+            subjects: vec!["subject-replay".to_owned()],
+        }
+    }
+
+    fn decision_command(created_at_unix_seconds: u64) -> RegistrationDecisionCommand {
+        RegistrationDecisionCommand {
+            idempotency_key: "decision-replay-key-1234567890".to_owned(),
+            created_at_unix_seconds,
+            request_id: "request-replay".to_owned(),
+            decision: RegistrationDecision::Approve,
+            reason: None,
+            operator_principal: "operator-replay".to_owned(),
+        }
+    }
+
     fn command(created_at_unix_seconds: u64) -> SubmitLifecycleEventCommand {
         SubmitLifecycleEventCommand {
             idempotency_key: "abcdefghijklmnopqrstuvwxyz123456".to_owned(),
@@ -3164,6 +3620,85 @@ mod lifecycle_wire_tests {
         assert_ne!(
             lifecycle_fingerprint(&first)?,
             lifecycle_fingerprint(&different_event)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn registration_timestamp_replay_uses_typed_field_order() -> Result<(), ServiceError> {
+        let filing = filing_command(10);
+        let later_filing = filing_command(20);
+        assert_eq!(
+            registration_filing_fingerprint_with_created_at(&filing, 20)?,
+            fingerprint(&later_filing)?,
+            "timestamp-only filing replay must use the original typed serializer"
+        );
+        let decision = decision_command(10);
+        let later_decision = decision_command(20);
+        assert_eq!(
+            registration_decision_fingerprint_with_created_at(&decision, 20)?,
+            fingerprint(&later_decision)?,
+            "timestamp-only decision replay must use the original typed serializer"
+        );
+        let mut changed = later_filing;
+        changed.subjects.push("different-subject".to_owned());
+        assert_ne!(
+            registration_filing_fingerprint_with_created_at(&filing, 20)?,
+            fingerprint(&changed)?,
+            "semantic filing changes remain idempotency conflicts"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn operation_generation_identity_is_semantic_and_scope_bound() -> Result<(), ServiceError> {
+        let workload = AuthorizedWorkload {
+            client_id: "client-operation-generation".to_owned(),
+            workload_id: "workload-operation-generation".to_owned(),
+            application_id: "application-operation-generation".to_owned(),
+            tenant_id: "tenant-operation-generation".to_owned(),
+            environment: "production".to_owned(),
+            audience: "https://api.ratahq.test/v1".to_owned(),
+            purpose: "consumer-trust".to_owned(),
+            scope: SUBMISSION_SCOPE.to_owned(),
+        };
+        let first_fingerprint = lifecycle_fingerprint(&command(10))?;
+        let same_semantic_fingerprint = lifecycle_fingerprint(&command(10 + 8 * 24 * 60 * 60))?;
+        assert_eq!(first_fingerprint, same_semantic_fingerprint);
+        assert_eq!(
+            operation_key(
+                &workload,
+                LifecycleEventResult::OPERATION_KIND,
+                "operation-generation-key",
+                &first_fingerprint,
+            ),
+            operation_key(
+                &workload,
+                LifecycleEventResult::OPERATION_KIND,
+                "operation-generation-key",
+                &same_semantic_fingerprint,
+            ),
+            "receipt-time-only lifecycle retries remain one semantic generation"
+        );
+
+        let mut changed = command(10);
+        changed.event.reason = "different semantic event".to_owned();
+        let changed_fingerprint = lifecycle_fingerprint(&changed)?;
+        assert_ne!(first_fingerprint, changed_fingerprint);
+        assert_ne!(
+            operation_key(
+                &workload,
+                LifecycleEventResult::OPERATION_KIND,
+                "operation-generation-key",
+                &first_fingerprint,
+            ),
+            operation_key(
+                &workload,
+                LifecycleEventResult::OPERATION_KIND,
+                "operation-generation-key",
+                &changed_fingerprint,
+            ),
+            "a changed semantic generation receives a distinct retained-history identity"
         );
         Ok(())
     }

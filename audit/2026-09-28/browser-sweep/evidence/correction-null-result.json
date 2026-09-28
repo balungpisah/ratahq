@@ -1,0 +1,8 @@
+{
+  "response-status": {
+    "text": "409 Conflict"
+  },
+  "response-output": {
+    "text": "{\n  \"type\": \"about:blank\",\n  \"title\": \"Conflict\",\n  \"status\": 409,\n  \"code\": \"lifecycle-event-conflict\",\n  \"detail\": \"event identifier already names a different lifecycle event\",\n  \"request_id\": \"rqh-71d74e8736de1b10\"\n}"
+  }
+}

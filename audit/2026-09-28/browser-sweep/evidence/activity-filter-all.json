@@ -1,0 +1,8 @@
+{
+  "activity-feed": {
+    "text": "10:42:52Z\nrequest\nPOST /operator/applications 422\n8 ms \u00b7 rqh-1ef28a1662f8faf1\n10:42:52Z\noperator\nonboard application-local-demo refused application-onboarding-closed\nrqh-1ef28a1662f8faf1\n10:42:12Z\nrequest\nPOST /operator/session 200\n0 ms \u00b7 rqh-a6ec0588b65ae85d\n10:42:12Z\nrequest\nGET /operator/session 401\n0 ms \u00b7 rqh-cc063526f3d34240\n10:40:03Z\nrequest\nPOST /operator/registration-requests/{request_id}/approve 200\n44 ms \u00b7 rqh-b3e213f0cdd154d6\n10:40:03Z\noperator\nregistration-approve browser-sweep-app accepted\nop 258d9bc83a5b\u2026\n10:39:20Z\nrequest\nPOST /operator/session 200\n3 ms \u00b7 rqh-fc1c43c005320daa\n10:39:20Z\nrequest\nPOST /operator/session 401\n0 ms \u00b7 rqh-050c198b6c438911\n10:39:20Z\nrequest\nGET /operator/session 401\n8 ms \u00b7 rqh-c96f035c274cf46c"
+  },
+  "activity-empty": {
+    "text": "No events match this filter."
+  }
+}

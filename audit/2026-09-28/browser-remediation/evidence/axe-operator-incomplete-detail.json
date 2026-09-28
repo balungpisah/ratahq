@@ -1,0 +1,2415 @@
+[
+  {
+    "id": "color-contrast",
+    "nodes": [
+      {
+        "target": [
+          "#verdict-text"
+        ],
+        "html": "<span id=\"verdict-text\">Action needed \u00b7 2 paging alerts firing</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "12.6pt (16.8px)",
+              "fontWeight": "normal",
+              "messageKey": "bgGradient",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<div id=\"attention\" class=\"attention is-refused\" role=\"region\" aria-label=\"Attention\">",
+                "target": [
+                  "#attention"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined due to a background gradient"
+          }
+        ]
+      },
+      {
+        "target": [
+          "#attention-meta"
+        ],
+        "html": "<p id=\"attention-meta\" class=\"attention-meta\">sampled 15:17:52Z</p>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.2pt (10.88px)",
+              "fontWeight": "normal",
+              "messageKey": "bgGradient",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<div id=\"attention\" class=\"attention is-refused\" role=\"region\" aria-label=\"Attention\">",
+                "target": [
+                  "#attention"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined due to a background gradient"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"16\"] > time[datetime=\"2026-09-28T15:16:04.666Z\"][title=\"2026-09-28 15:16:04Z\"]"
+        ],
+        "html": "<time datetime=\"2026-09-28T15:16:04.666Z\" title=\"2026-09-28 15:16:04Z\">15:16:04Z</time>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.4pt (11.2px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"16\"] > .feed-kind"
+        ],
+        "html": "<span class=\"feed-kind\">alert</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.2pt (10.88px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"16\"] > .feed-message"
+        ],
+        "html": "<span class=\"feed-message\"><b>RataHQTargetDown</b> firing \u2192 <span class=\"is-ok\">ok</span></span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"16\"] > .feed-message > b"
+        ],
+        "html": "<b>RataHQTargetDown</b>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"16\"] > .feed-message > .is-ok"
+        ],
+        "html": "<span class=\"is-ok\">ok</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"15\"] > time[datetime=\"2026-09-28T15:16:04.666Z\"][title=\"2026-09-28 15:16:04Z\"]"
+        ],
+        "html": "<time datetime=\"2026-09-28T15:16:04.666Z\" title=\"2026-09-28 15:16:04Z\">15:16:04Z</time>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.4pt (11.2px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"15\"] > .feed-kind"
+        ],
+        "html": "<span class=\"feed-kind\">readiness</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.2pt (10.88px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"15\"] > .feed-message"
+        ],
+        "html": "<span class=\"feed-message\"><b>management</b> unreachable \u2192 <span class=\"is-ok\">ready</span></span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"15\"] > .feed-message > b"
+        ],
+        "html": "<b>management</b>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"15\"] > .feed-message > .is-ok"
+        ],
+        "html": "<span class=\"is-ok\">ready</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"14\"] > time[datetime=\"2026-09-28T15:16:04.666Z\"][title=\"2026-09-28 15:16:04Z\"]"
+        ],
+        "html": "<time datetime=\"2026-09-28T15:16:04.666Z\" title=\"2026-09-28 15:16:04Z\">15:16:04Z</time>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.4pt (11.2px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"14\"] > .feed-kind"
+        ],
+        "html": "<span class=\"feed-kind\">readiness</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.2pt (10.88px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"14\"] > .feed-message"
+        ],
+        "html": "<span class=\"feed-message\"><b>edge</b> unreachable \u2192 <span class=\"is-ok\">ready</span></span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"14\"] > .feed-message > b"
+        ],
+        "html": "<b>edge</b>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"14\"] > .feed-message > .is-ok"
+        ],
+        "html": "<span class=\"is-ok\">ready</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"13\"] > time[datetime=\"2026-09-28T15:15:54.596Z\"][title=\"2026-09-28 15:15:54Z\"]"
+        ],
+        "html": "<time datetime=\"2026-09-28T15:15:54.596Z\" title=\"2026-09-28 15:15:54Z\">15:15:54Z</time>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.4pt (11.2px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"13\"] > .feed-kind"
+        ],
+        "html": "<span class=\"feed-kind\">alert</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.2pt (10.88px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"13\"] > .feed-message"
+        ],
+        "html": "<span class=\"feed-message\"><b>ShellEdgeNotReady</b> ok \u2192 <span class=\"is-refused\">firing</span></span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"13\"] > .feed-message > b"
+        ],
+        "html": "<b>ShellEdgeNotReady</b>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"13\"] > .feed-message > .is-refused"
+        ],
+        "html": "<span class=\"is-refused\">firing</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"12\"] > time[datetime=\"2026-09-28T15:15:54.596Z\"][title=\"2026-09-28 15:15:54Z\"]"
+        ],
+        "html": "<time datetime=\"2026-09-28T15:15:54.596Z\" title=\"2026-09-28 15:15:54Z\">15:15:54Z</time>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.4pt (11.2px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"12\"] > .feed-kind"
+        ],
+        "html": "<span class=\"feed-kind\">alert</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.2pt (10.88px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"12\"] > .feed-message"
+        ],
+        "html": "<span class=\"feed-message\"><b>RataHQClockDrifting</b> ok \u2192 <span class=\"is-degraded\">unknown</span></span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"12\"] > .feed-message > b"
+        ],
+        "html": "<b>RataHQClockDrifting</b>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"12\"] > .feed-message > .is-degraded"
+        ],
+        "html": "<span class=\"is-degraded\">unknown</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"11\"] > time[datetime=\"2026-09-28T15:15:54.596Z\"][title=\"2026-09-28 15:15:54Z\"]"
+        ],
+        "html": "<time datetime=\"2026-09-28T15:15:54.596Z\" title=\"2026-09-28 15:15:54Z\">15:15:54Z</time>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.4pt (11.2px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"11\"] > .feed-kind"
+        ],
+        "html": "<span class=\"feed-kind\">alert</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.2pt (10.88px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"11\"] > .feed-message"
+        ],
+        "html": "<span class=\"feed-message\"><b>RataHQClockStepped</b> ok \u2192 <span class=\"is-degraded\">unknown</span></span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"11\"] > .feed-message > b"
+        ],
+        "html": "<b>RataHQClockStepped</b>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"11\"] > .feed-message > .is-degraded"
+        ],
+        "html": "<span class=\"is-degraded\">unknown</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"10\"] > time[datetime=\"2026-09-28T15:15:54.596Z\"][title=\"2026-09-28 15:15:54Z\"]"
+        ],
+        "html": "<time datetime=\"2026-09-28T15:15:54.596Z\" title=\"2026-09-28 15:15:54Z\">15:15:54Z</time>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.4pt (11.2px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"10\"] > .feed-kind"
+        ],
+        "html": "<span class=\"feed-kind\">alert</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.2pt (10.88px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"10\"] > .feed-message"
+        ],
+        "html": "<span class=\"feed-message\"><b>RataHQServicePoisoned</b> ok \u2192 <span class=\"is-degraded\">unknown</span></span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"10\"] > .feed-message > b"
+        ],
+        "html": "<b>RataHQServicePoisoned</b>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"10\"] > .feed-message > .is-degraded"
+        ],
+        "html": "<span class=\"is-degraded\">unknown</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"9\"] > time[datetime=\"2026-09-28T15:15:54.596Z\"][title=\"2026-09-28 15:15:54Z\"]"
+        ],
+        "html": "<time datetime=\"2026-09-28T15:15:54.596Z\" title=\"2026-09-28 15:15:54Z\">15:15:54Z</time>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.4pt (11.2px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"9\"] > .feed-kind"
+        ],
+        "html": "<span class=\"feed-kind\">alert</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.2pt (10.88px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"9\"] > .feed-message"
+        ],
+        "html": "<span class=\"feed-message\"><b>RataHQDatabaseUnhealthy</b> ok \u2192 <span class=\"is-degraded\">unknown</span></span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"9\"] > .feed-message > b"
+        ],
+        "html": "<b>RataHQDatabaseUnhealthy</b>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"9\"] > .feed-message > .is-degraded"
+        ],
+        "html": "<span class=\"is-degraded\">unknown</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"8\"] > time[datetime=\"2026-09-28T15:15:54.596Z\"][title=\"2026-09-28 15:15:54Z\"]"
+        ],
+        "html": "<time datetime=\"2026-09-28T15:15:54.596Z\" title=\"2026-09-28 15:15:54Z\">15:15:54Z</time>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.4pt (11.2px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"8\"] > .feed-kind"
+        ],
+        "html": "<span class=\"feed-kind\">alert</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.2pt (10.88px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"8\"] > .feed-message"
+        ],
+        "html": "<span class=\"feed-message\"><b>RataHQNotAccepting</b> ok \u2192 <span class=\"is-degraded\">unknown</span></span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"8\"] > .feed-message > b"
+        ],
+        "html": "<b>RataHQNotAccepting</b>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"8\"] > .feed-message > .is-degraded"
+        ],
+        "html": "<span class=\"is-degraded\">unknown</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"7\"] > time[datetime=\"2026-09-28T15:15:54.596Z\"][title=\"2026-09-28 15:15:54Z\"]"
+        ],
+        "html": "<time datetime=\"2026-09-28T15:15:54.596Z\" title=\"2026-09-28 15:15:54Z\">15:15:54Z</time>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.4pt (11.2px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"7\"] > .feed-kind"
+        ],
+        "html": "<span class=\"feed-kind\">alert</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.2pt (10.88px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"7\"] > .feed-message"
+        ],
+        "html": "<span class=\"feed-message\"><b>RataHQTargetDown</b> ok \u2192 <span class=\"is-refused\">firing</span></span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"7\"] > .feed-message > b"
+        ],
+        "html": "<b>RataHQTargetDown</b>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"7\"] > .feed-message > .is-refused"
+        ],
+        "html": "<span class=\"is-refused\">firing</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"6\"] > time[datetime=\"2026-09-28T15:15:54.596Z\"][title=\"2026-09-28 15:15:54Z\"]"
+        ],
+        "html": "<time datetime=\"2026-09-28T15:15:54.596Z\" title=\"2026-09-28 15:15:54Z\">15:15:54Z</time>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.4pt (11.2px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"6\"] > .feed-kind"
+        ],
+        "html": "<span class=\"feed-kind\">readiness</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.2pt (10.88px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"6\"] > .feed-message"
+        ],
+        "html": "<span class=\"feed-message\"><b>management</b> ready \u2192 <span class=\"is-refused\">unreachable</span></span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"6\"] > .feed-message > b"
+        ],
+        "html": "<b>management</b>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"6\"] > .feed-message > .is-refused"
+        ],
+        "html": "<span class=\"is-refused\">unreachable</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"5\"] > time[datetime=\"2026-09-28T15:15:54.596Z\"][title=\"2026-09-28 15:15:54Z\"]"
+        ],
+        "html": "<time datetime=\"2026-09-28T15:15:54.596Z\" title=\"2026-09-28 15:15:54Z\">15:15:54Z</time>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.4pt (11.2px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"5\"] > .feed-kind"
+        ],
+        "html": "<span class=\"feed-kind\">readiness</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.2pt (10.88px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"5\"] > .feed-message"
+        ],
+        "html": "<span class=\"feed-message\"><b>edge</b> ready \u2192 <span class=\"is-refused\">unreachable</span></span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"5\"] > .feed-message > b"
+        ],
+        "html": "<b>edge</b>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"5\"] > .feed-message > .is-refused"
+        ],
+        "html": "<span class=\"is-refused\">unreachable</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"4\"] > time[datetime=\"2026-09-28T15:15:09.931Z\"][title=\"2026-09-28 15:15:09Z\"]"
+        ],
+        "html": "<time datetime=\"2026-09-28T15:15:09.931Z\" title=\"2026-09-28 15:15:09Z\">15:15:09Z</time>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.4pt (11.2px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"4\"] > .feed-kind"
+        ],
+        "html": "<span class=\"feed-kind\">request</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.2pt (10.88px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"4\"] > .feed-message"
+        ],
+        "html": "<span class=\"feed-message\" title=\"POST /operator/registration-requests/{request_id}/approve \u2192 200\"><b>POST</b> /operator/registration-requests/{request_id}/approve <span class=\"is-ok\">200</span></span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"4\"] > .feed-message > b"
+        ],
+        "html": "<b>POST</b>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"4\"] > .feed-message > .is-ok"
+        ],
+        "html": "<span class=\"is-ok\">200</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"4\"] > .feed-meta"
+        ],
+        "html": "<span class=\"feed-meta\">169 ms \u00b7 rqh-4b9d2cb5186c9dbd</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.2pt (10.88px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"3\"] > time[datetime=\"2026-09-28T15:15:09.931Z\"][title=\"2026-09-28 15:15:09Z\"]"
+        ],
+        "html": "<time datetime=\"2026-09-28T15:15:09.931Z\" title=\"2026-09-28 15:15:09Z\">15:15:09Z</time>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.4pt (11.2px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"3\"] > .feed-kind"
+        ],
+        "html": "<span class=\"feed-kind\">operator</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.2pt (10.88px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"3\"] > .feed-message"
+        ],
+        "html": "<span class=\"feed-message\"><b>registration-approve</b> remedy-8756b91581 <span class=\"is-ok\">accepted</span></span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"3\"] > .feed-message > b"
+        ],
+        "html": "<b>registration-approve</b>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"3\"] > .feed-message > .is-ok"
+        ],
+        "html": "<span class=\"is-ok\">accepted</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"3\"] > .feed-meta"
+        ],
+        "html": "<span class=\"feed-meta\">op 89b644c9e07a\u2026</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.2pt (10.88px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "time[datetime=\"2026-09-28T15:15:08.749Z\"]"
+        ],
+        "html": "<time datetime=\"2026-09-28T15:15:08.749Z\" title=\"2026-09-28 15:15:08Z\">15:15:08Z</time>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.4pt (11.2px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"2\"] > .feed-kind"
+        ],
+        "html": "<span class=\"feed-kind\">request</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.2pt (10.88px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"2\"] > .feed-message[title=\"POST /operator/session \u2192 200\"]"
+        ],
+        "html": "<span class=\"feed-message\" title=\"POST /operator/session \u2192 200\"><b>POST</b> /operator/session <span class=\"is-ok\">200</span></span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"2\"] > .feed-message[title=\"POST /operator/session \u2192 200\"] > b"
+        ],
+        "html": "<b>POST</b>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"2\"] > .feed-message[title=\"POST /operator/session \u2192 200\"] > .is-ok"
+        ],
+        "html": "<span class=\"is-ok\">200</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"2\"] > .feed-meta"
+        ],
+        "html": "<span class=\"feed-meta\">0 ms \u00b7 rqh-92211e222ecb087a</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.2pt (10.88px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "time[datetime=\"2026-09-28T15:15:08.217Z\"]"
+        ],
+        "html": "<time datetime=\"2026-09-28T15:15:08.217Z\" title=\"2026-09-28 15:15:08Z\">15:15:08Z</time>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.4pt (11.2px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"1\"] > .feed-kind"
+        ],
+        "html": "<span class=\"feed-kind\">request</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.2pt (10.88px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"1\"] > .feed-message[title=\"GET /operator/session \u2192 401\"]"
+        ],
+        "html": "<span class=\"feed-message\" title=\"GET /operator/session \u2192 401\"><b>GET</b> /operator/session <span class=\"is-degraded\">401</span></span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"1\"] > .feed-message[title=\"GET /operator/session \u2192 401\"] > b"
+        ],
+        "html": "<b>GET</b>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"1\"] > .feed-message[title=\"GET /operator/session \u2192 401\"] > .is-degraded"
+        ],
+        "html": "<span class=\"is-degraded\">401</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "9.1pt (12.16px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      },
+      {
+        "target": [
+          "li[data-seq=\"1\"] > .feed-meta"
+        ],
+        "html": "<span class=\"feed-meta\">0 ms \u00b7 rqh-2d5d6dca71fe6e43</span>",
+        "checks": [
+          {
+            "id": "color-contrast",
+            "data": {
+              "contrastRatio": 0,
+              "fontSize": "8.2pt (10.88px)",
+              "fontWeight": "normal",
+              "messageKey": "elmPartiallyObscured",
+              "expectedContrastRatio": "4.5:1"
+            },
+            "relatedNodes": [
+              {
+                "html": "<section id=\"activity\" class=\"panel\" aria-labelledby=\"activity-title\" tabindex=\"-1\">",
+                "target": [
+                  "#activity"
+                ]
+              }
+            ],
+            "impact": "serious",
+            "message": "Element's background color could not be determined because it's partially obscured by another element"
+          }
+        ]
+      }
+    ]
+  }
+]

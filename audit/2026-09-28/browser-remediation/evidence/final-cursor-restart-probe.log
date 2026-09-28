@@ -1,0 +1,10 @@
+Traceback (most recent call last):
+  File "/Users/laptopdp/Developer/sabrang/ratahq/audit/2026-09-28/browser-remediation/cursor-restart-probe.py", line 5, in <module>
+    S=json.loads((OUT/'journey-state.json').read_text());client=b.Client(b.Edge(urllib.parse.urlparse(ENV['api_url']).port),json.loads(pathlib.Path(S['credential_file']).read_text()),ENV['bootstrap']['token_audience']);client.exchange_token()
+                                                                                                                                                                                                                           ~~~~~~~~~~~~~~~~~~~~~^^
+  File "/Users/laptopdp/Developer/sabrang/ratahq/scripts/production-consumer/benchmark-concurrency.py", line 140, in exchange_token
+    require(status == 200, f"token exchange status {status}")
+    ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/laptopdp/Developer/sabrang/ratahq/scripts/production-consumer/benchmark-concurrency.py", line 51, in require
+    raise RuntimeError(message)
+RuntimeError: token exchange status 401

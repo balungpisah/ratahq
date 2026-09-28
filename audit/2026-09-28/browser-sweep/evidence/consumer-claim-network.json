@@ -1,0 +1,17 @@
+[
+  {
+    "path": "/consumer/config",
+    "status": 200,
+    "body": "{\"token_audience\":\"https://api.ratahq.test/api/v1/token\"}"
+  },
+  {
+    "path": "/consumer/config",
+    "status": 200,
+    "body": "{\"token_audience\":\"https://api.ratahq.test/api/v1/token\"}"
+  },
+  {
+    "path": "/consumer/typed-claims",
+    "status": 200,
+    "body": "{\"result\":{\"claim_id\":\"receipt-demo-de6b195ee9e51b37\",\"operation_id\":\"76935dcbb269298c0dff3c1ea4f1001e15a21444d5f9375a813431011932afae\",\"participation_epoch\":1,\"state\":\"active\"}}"
+  }
+]

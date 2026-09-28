@@ -1,0 +1,8 @@
+{
+  "approvals-list": {
+    "text": "browser-sweep-app\nApplication\nbrowser-sweep-app\nRequest\nfb0d82b05e05\u2026\nKey\nkey-browser-sweep\nVerifying key\npdhqAIMuJK-BJZh8JjWfqW9_sJ-M8VVQTmvzS9tvBGQ\nContact\nbrowser-audit@example.invalid\nSubjects\nsubject-browser-sweep\nFiled by\nclient-local-demo\nFiled at\n2026-09-28 10:39:18Z\nStatus\napproved\nDecided by\nclient-local-management\nDecision operation\n258d9bc83a5b2bd1120dda9bb85cb854e015134bbf91044529ac70dcb388d448\nClient\nclient-browser-sweep-app\nbrowser-refuse\nApplication\nbrowser-refuse\nRequest\n1816852b31e4\u2026\nKey\nkey-v1\nVerifying key\n0wU1BcM3E0OB8cTJ1wI-ryEejDeg8uSEL9a0OdwE0Ec\nContact\naudit@example.invalid\nSubjects\nsubject-browser-refuse\nFiled by\nclient-local-demo\nFiled at\n2026-09-28 10:45:36Z\nStatus\nrefused\nDecided by\nclient-local-management\nDecision operation\n6570efa2cc0ceda0912b1cab2af3752c5f34cefa977f2697de306629e1832476\nReason\nDisposable browser audit refusal\nbrowser-fullflow\nApplication\nbrowser-fullflow\nRequest\nc280b09a21b2\u2026\nKey\nkey-v1\nVerifying key\neiODDk_5oKOOiZRwF21J3CKazFXocRilEcYA6BsJk7I\nContact\naudit@example.invalid\nSubjects\nsubject-browser-fullflow\nFiled by\nclient-local-demo\nFiled at\n2026-09-28 10:45:45Z\nStatus\napproved\nDecided by\nclient-local-management\nDecision operation\nf74090b1d394c787b417ff010238d5974c7297fd1c6a12add10217b8da05ebdd\nClient\nclient-browser-fullflow"
+  },
+  "approvals-meta": {
+    "text": "3 all"
+  }
+}

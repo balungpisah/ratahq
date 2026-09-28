@@ -1,0 +1,5 @@
+{
+  "lookup-result": {
+    "text": "Lookup refused\n\nHTTP\n404\nCode\noperation-not-found\nDetail\noperation is unavailable in this authority context\nRequest\nrqh-c4ccd8fee1d84f36\nSource\nmanagement upstream; the session is still valid"
+  }
+}

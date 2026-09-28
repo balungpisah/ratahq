@@ -1,0 +1,2 @@
+history-after-replay-prune {"post_prune_reused_key_status": 200, "retained_receipt_conflict_status": 409, "fresh_key_status": 200, "old_history_unchanged": true, "distinct_operation_ids": true, "retained_events": 2, "service_remains_available": true, "simulation": "Only synthetic operation receipt removed to model shorter replay retention."}
+HISTORY_REPLAY_RETENTION_INDEPENDENT_OK

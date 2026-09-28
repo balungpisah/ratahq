@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:registration-status-request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["challenge_id", "proof"],
+  "properties": {
+    "challenge_id": {"type": "string", "minLength": 1, "maxLength": 512},
+    "proof": {"type": "string", "minLength": 1, "maxLength": 16384}
+  }
+}

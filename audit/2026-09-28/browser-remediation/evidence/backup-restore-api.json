@@ -1,0 +1,15 @@
+{
+  "before": {
+    "history": 77,
+    "archives": 3,
+    "revision": 123
+  },
+  "restored": {
+    "history": 77,
+    "archives": 3,
+    "revision": 123
+  },
+  "ready": true,
+  "applicant_status": "approved",
+  "authorized_history_events": 70
+}

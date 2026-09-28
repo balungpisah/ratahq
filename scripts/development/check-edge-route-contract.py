@@ -44,6 +44,8 @@ SHELL_ROUTES = (
     ("GET", "/demo/contribution/claims/{claim_id}/dispute-state"),
     ("GET", "/demo/passport/subjects/{subject}/projection"),
     ("POST", "/join/requests"),
+    ("POST", "/join/status/challenge"),
+    ("POST", "/join/status"),
     ("GET", "/consumer"),
     ("GET", "/consumer/config"),
     ("POST", "/consumer/verify"),
@@ -51,6 +53,8 @@ SHELL_ROUTES = (
     ("POST", "/consumer/lifecycle-events"),
     ("POST", "/consumer/projection"),
     ("POST", "/consumer/dispute-state"),
+    ("POST", "/consumer/history"),
+    ("POST", "/consumer/history/detail"),
 )
 # Source of truth: the same build_router, operator side. The operator site forwards
 # only the console document, its two static assets, probes, and /operator/* JSON.
@@ -61,11 +65,15 @@ PUBLIC_ROUTES = (
     ("GET", "/consumer/config"),
     ("GET", "/static/consumer.js"),
     ("POST", "/join/requests"),
+    ("POST", "/join/status/challenge"),
+    ("POST", "/join/status"),
     ("POST", "/consumer/verify"),
     ("POST", "/consumer/typed-claims"),
     ("POST", "/consumer/lifecycle-events"),
     ("POST", "/consumer/projection"),
     ("POST", "/consumer/dispute-state"),
+    ("POST", "/consumer/history"),
+    ("POST", "/consumer/history/detail"),
 )
 PUBLIC_DENY_MESSAGE = "Not available here."
 OPERATOR_ROUTES = (
@@ -83,7 +91,10 @@ OPERATOR_ROUTES = (
     ("GET", "/operator/alerts"),
     ("GET", "/operator/activity"),
     ("GET", "/operator/operations"),
+    ("GET", "/operator/history"),
+    ("GET", "/operator/clients"),
     ("GET", "/operator/operations/{operation_id}"),
+    ("GET", "/operator/history/{event_id}"),
     ("POST", "/operator/applications"),
     ("POST", "/operator/clients/{client_id}/lifecycle"),
     ("GET", "/operator/client-lifecycle-operations/{operation_id}"),
@@ -106,6 +117,8 @@ OPERATOR_DENY_PATHS = (
     "/operator/activity",
     "/operator/applications",
     "/operator/operations/contract-id",
+    "/operator/history/contract-id",
+    "/operator/clients",
     "/operator/clients/contract-id/lifecycle",
     "/operator/client-lifecycle-operations/contract-id",
     "/operator/disputes/contract-id",

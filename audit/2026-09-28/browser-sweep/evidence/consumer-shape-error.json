@@ -1,0 +1,5 @@
+{
+  "consumer-claim-result": {
+    "text": "The claim was refused.\n\nCode\nmalformed-request\nDetail\nmalformed request: Failed to deserialize the JSON body into the target type: missing field `signal_type` at line 1 column 2\nRequest\nrqh-4560a0841a71090a"
+  }
+}

@@ -1,0 +1,5 @@
+{
+  "approvals-list": {
+    "text": "browser-sweep-app\nApplication\nbrowser-sweep-app\nRequest\nfb0d82b05e05\u2026\nKey\nkey-browser-sweep\nVerifying key\npdhqAIMuJK-BJZh8JjWfqW9_sJ-M8VVQTmvzS9tvBGQ\nContact\nbrowser-audit@example.invalid\nSubjects\nsubject-browser-sweep\nFiled by\nclient-local-demo\nFiled at\n2026-09-28 10:39:18Z\nStatus\napproved\nDecided by\nclient-local-management\nDecision operation\n258d9bc83a5b2bd1120dda9bb85cb854e015134bbf91044529ac70dcb388d448\nClient\nclient-browser-sweep-app"
+  }
+}

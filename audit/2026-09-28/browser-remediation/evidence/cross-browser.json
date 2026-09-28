@@ -1,0 +1,218 @@
+[
+  {
+    "engine": "chromium",
+    "path": "/",
+    "status": 200,
+    "errors": [],
+    "title": "RataHQ · Integration trust records",
+    "mainCount": 1,
+    "width": 1366,
+    "scrollWidth": 1366,
+    "headings": [
+      "Carry a scoped trust record into the next workflow."
+    ]
+  },
+  {
+    "engine": "chromium",
+    "path": "/join",
+    "status": 200,
+    "errors": [],
+    "title": "Join RataHQ · credential request",
+    "mainCount": 1,
+    "width": 1366,
+    "scrollWidth": 1366,
+    "headings": [
+      "Bring a workload into the record."
+    ]
+  },
+  {
+    "engine": "chromium",
+    "path": "/consumer",
+    "status": 200,
+    "errors": [],
+    "title": "Consumer console · RataHQ",
+    "mainCount": 1,
+    "width": 1366,
+    "scrollWidth": 1366,
+    "headings": [
+      "Act as your client."
+    ]
+  },
+  {
+    "engine": "chromium",
+    "path": "/workbench",
+    "status": 200,
+    "errors": [],
+    "title": "RataHQ integration workbench",
+    "mainCount": 1,
+    "width": 1366,
+    "scrollWidth": 1366,
+    "headings": [
+      "Inspect the record, not a person score."
+    ]
+  },
+  {
+    "engine": "chromium",
+    "path": "/operator",
+    "status": 200,
+    "errors": [],
+    "title": "RataHQ operator console",
+    "mainCount": 1,
+    "width": 1366,
+    "scrollWidth": 1366,
+    "headings": [
+      "Operator token required",
+      "Operator role is not enabled",
+      "Deployment overview"
+    ]
+  },
+  {
+    "engine": "chromium",
+    "journey": "credential signing, authenticated history, lock",
+    "passed": true
+  },
+  {
+    "engine": "firefox",
+    "path": "/",
+    "status": 200,
+    "errors": [],
+    "title": "RataHQ · Integration trust records",
+    "mainCount": 1,
+    "width": 1366,
+    "scrollWidth": 1366,
+    "headings": [
+      "Carry a scoped trust record into the next workflow."
+    ]
+  },
+  {
+    "engine": "firefox",
+    "path": "/join",
+    "status": 200,
+    "errors": [],
+    "title": "Join RataHQ · credential request",
+    "mainCount": 1,
+    "width": 1366,
+    "scrollWidth": 1366,
+    "headings": [
+      "Bring a workload into the record."
+    ]
+  },
+  {
+    "engine": "firefox",
+    "path": "/consumer",
+    "status": 200,
+    "errors": [],
+    "title": "Consumer console · RataHQ",
+    "mainCount": 1,
+    "width": 1366,
+    "scrollWidth": 1366,
+    "headings": [
+      "Act as your client."
+    ]
+  },
+  {
+    "engine": "firefox",
+    "path": "/workbench",
+    "status": 200,
+    "errors": [],
+    "title": "RataHQ integration workbench",
+    "mainCount": 1,
+    "width": 1366,
+    "scrollWidth": 1366,
+    "headings": [
+      "Inspect the record, not a person score."
+    ]
+  },
+  {
+    "engine": "firefox",
+    "path": "/operator",
+    "status": 200,
+    "errors": [],
+    "title": "RataHQ operator console",
+    "mainCount": 1,
+    "width": 1366,
+    "scrollWidth": 1366,
+    "headings": [
+      "Operator token required",
+      "Operator role is not enabled",
+      "Deployment overview"
+    ]
+  },
+  {
+    "engine": "firefox",
+    "journey": "credential signing, authenticated history, lock",
+    "passed": true
+  },
+  {
+    "engine": "webkit",
+    "path": "/",
+    "status": 200,
+    "errors": [],
+    "title": "RataHQ · Integration trust records",
+    "mainCount": 1,
+    "width": 1366,
+    "scrollWidth": 1366,
+    "headings": [
+      "Carry a scoped trust record into the next workflow."
+    ]
+  },
+  {
+    "engine": "webkit",
+    "path": "/join",
+    "status": 200,
+    "errors": [],
+    "title": "Join RataHQ · credential request",
+    "mainCount": 1,
+    "width": 1366,
+    "scrollWidth": 1366,
+    "headings": [
+      "Bring a workload into the record."
+    ]
+  },
+  {
+    "engine": "webkit",
+    "path": "/consumer",
+    "status": 200,
+    "errors": [],
+    "title": "Consumer console · RataHQ",
+    "mainCount": 1,
+    "width": 1366,
+    "scrollWidth": 1366,
+    "headings": [
+      "Act as your client."
+    ]
+  },
+  {
+    "engine": "webkit",
+    "path": "/workbench",
+    "status": 200,
+    "errors": [],
+    "title": "RataHQ integration workbench",
+    "mainCount": 1,
+    "width": 1366,
+    "scrollWidth": 1366,
+    "headings": [
+      "Inspect the record, not a person score."
+    ]
+  },
+  {
+    "engine": "webkit",
+    "path": "/operator",
+    "status": 200,
+    "errors": [],
+    "title": "RataHQ operator console",
+    "mainCount": 1,
+    "width": 1366,
+    "scrollWidth": 1366,
+    "headings": [
+      "Operator token required",
+      "Operator role is not enabled",
+      "Deployment overview"
+    ]
+  },
+  {
+    "engine": "webkit",
+    "journey": "credential signing, authenticated history, lock",
+    "passed": true
+  }
+]

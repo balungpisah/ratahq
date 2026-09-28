@@ -1,0 +1,37 @@
+[
+  {
+    "text": "Skip to registration",
+    "href": "#main",
+    "targetExists": true
+  },
+  {
+    "text": "RataHQ",
+    "href": "/",
+    "targetExists": true
+  },
+  {
+    "text": "Home",
+    "href": "/",
+    "targetExists": true
+  },
+  {
+    "text": "Workbench",
+    "href": "/workbench",
+    "targetExists": true
+  },
+  {
+    "text": "Console",
+    "href": "/consumer",
+    "targetExists": true
+  },
+  {
+    "text": "Generate",
+    "href": "#generate",
+    "targetExists": true
+  },
+  {
+    "text": "Request",
+    "href": "#request",
+    "targetExists": true
+  }
+]

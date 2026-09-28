@@ -1,0 +1,5 @@
+{
+  "join-generate-result": {
+    "text": "Application ID is not canonical.\n\nRule\nalphanumeric ends, [A-Za-z0-9._-] inside, at most 64 characters"
+  }
+}

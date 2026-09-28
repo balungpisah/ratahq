@@ -1,0 +1,27 @@
+[
+  {
+    "text": "Skip to workbench",
+    "href": "#main",
+    "targetExists": true
+  },
+  {
+    "text": "Capture",
+    "href": "#capture",
+    "targetExists": true
+  },
+  {
+    "text": "Lifecycle",
+    "href": "#lifecycle",
+    "targetExists": true
+  },
+  {
+    "text": "Passport",
+    "href": "#passport",
+    "targetExists": true
+  },
+  {
+    "text": "Exchange",
+    "href": "#exchange",
+    "targetExists": true
+  }
+]

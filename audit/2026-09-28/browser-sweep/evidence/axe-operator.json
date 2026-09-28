@@ -1,0 +1,670 @@
+{
+  "violations": [
+    {
+      "id": "aria-allowed-role",
+      "impact": "minor",
+      "description": "Ensure role attribute has an appropriate value for the element",
+      "nodes": [
+        {
+          "target": [
+            "#activity-feed"
+          ],
+          "summary": "Fix any of the following:\n  ARIA role log is not allowed for given element"
+        }
+      ]
+    },
+    {
+      "id": "color-contrast",
+      "impact": "serious",
+      "description": "Ensure the contrast between foreground and background colors meets WCAG 2 AA minimum contrast ratio thresholds",
+      "nodes": [
+        {
+          "target": [
+            "#attention-meta"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.2pt (10.88px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#tile-shell-label > .panel-meta"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.2pt (10.88px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#tile-shell > .tile-facts[data-slot=\"facts\"] > dt:nth-child(1)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.6pt (11.52px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#tile-shell > .tile-facts[data-slot=\"facts\"] > dt:nth-child(3)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.6pt (11.52px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#tile-shell > .tile-facts[data-slot=\"facts\"] > dt:nth-child(5)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.6pt (11.52px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#tile-edge-label > .panel-meta"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.2pt (10.88px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#tile-edge > .tile-facts[data-slot=\"facts\"] > dt:nth-child(1)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.6pt (11.52px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#tile-edge > .tile-facts[data-slot=\"facts\"] > dt:nth-child(3)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.6pt (11.52px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#tile-edge > .tile-facts[data-slot=\"facts\"] > dt:nth-child(5)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.6pt (11.52px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#tile-management-label > .panel-meta"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.2pt (10.88px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#tile-management > .tile-facts[data-slot=\"facts\"] > dt:nth-child(1)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.6pt (11.52px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#tile-management > .tile-facts[data-slot=\"facts\"] > dt:nth-child(3)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.6pt (11.52px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#tile-management > .tile-facts[data-slot=\"facts\"] > dt:nth-child(5)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.6pt (11.52px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#tile-process-label > .panel-meta"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.2pt (10.88px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#tile-process > .tile-facts[data-slot=\"facts\"] > dt:nth-child(1)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.6pt (11.52px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#tile-process > .tile-facts[data-slot=\"facts\"] > dt:nth-child(3)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.6pt (11.52px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#tile-process > .tile-facts[data-slot=\"facts\"] > dt:nth-child(5)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.6pt (11.52px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            ".component:nth-child(1) > .component-name"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.2pt (10.88px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            ".component:nth-child(2) > .component-name"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.2pt (10.88px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            ".component:nth-child(3) > .component-name"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.2pt (10.88px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            ".component:nth-child(4) > .component-name"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.2pt (10.88px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            ".component:nth-child(5) > .component-name"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.2pt (10.88px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            ".component:nth-child(6) > .component-name"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.2pt (10.88px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "time[datetime=\"2026-09-28T10:43:54.199Z\"]"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.4pt (11.2px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "time[datetime=\"2026-09-28T10:43:53.610Z\"]"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.4pt (11.2px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "time[datetime=\"2026-09-28T10:43:53.178Z\"]"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.4pt (11.2px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "time[datetime=\"2026-09-28T10:43:51.785Z\"]"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.4pt (11.2px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "li[data-seq=\"17\"] > time[datetime=\"2026-09-28T10:43:50.720Z\"][title=\"2026-09-28 10:43:50Z\"]"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.4pt (11.2px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "li[data-seq=\"16\"] > time[datetime=\"2026-09-28T10:43:50.720Z\"][title=\"2026-09-28 10:43:50Z\"]"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.4pt (11.2px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "li[data-seq=\"15\"] > time[datetime=\"2026-09-28T10:43:47.693Z\"][title=\"2026-09-28 10:43:47Z\"]"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.4pt (11.2px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "li[data-seq=\"14\"] > time[datetime=\"2026-09-28T10:43:47.693Z\"][title=\"2026-09-28 10:43:47Z\"]"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.4pt (11.2px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "li[data-seq=\"13\"] > time[datetime=\"2026-09-28T10:43:07.501Z\"][title=\"2026-09-28 10:43:07Z\"]"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.4pt (11.2px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "li[data-seq=\"12\"] > time[datetime=\"2026-09-28T10:43:07.501Z\"][title=\"2026-09-28 10:43:07Z\"]"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.4pt (11.2px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "time[datetime=\"2026-09-28T10:42:55.568Z\"]"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.4pt (11.2px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "time[datetime=\"2026-09-28T10:42:54.610Z\"]"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.4pt (11.2px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "li[data-seq=\"9\"] > time[datetime=\"2026-09-28T10:42:52.623Z\"][title=\"2026-09-28 10:42:52Z\"]"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.4pt (11.2px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "li[data-seq=\"8\"] > time[datetime=\"2026-09-28T10:42:52.623Z\"][title=\"2026-09-28 10:42:52Z\"]"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.4pt (11.2px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "time[datetime=\"2026-09-28T10:42:12.361Z\"]"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.4pt (11.2px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "time[datetime=\"2026-09-28T10:42:12.277Z\"]"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.4pt (11.2px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "li[data-seq=\"5\"] > time[datetime=\"2026-09-28T10:40:03.549Z\"][title=\"2026-09-28 10:40:03Z\"]"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.4pt (11.2px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "li[data-seq=\"4\"] > time[datetime=\"2026-09-28T10:40:03.549Z\"][title=\"2026-09-28 10:40:03Z\"]"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.4pt (11.2px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "time[datetime=\"2026-09-28T10:39:20.980Z\"]"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.4pt (11.2px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#activity-note"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.6pt (11.52px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#alerts-meta"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.2pt (10.88px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#alerts-body > table > thead > tr > th:nth-child(1)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 7.9pt (10.56px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#alerts-body > table > thead > tr > th:nth-child(2)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 7.9pt (10.56px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#alerts-body > table > thead > tr > th:nth-child(3)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 7.9pt (10.56px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#alerts-body > table > thead > tr > th:nth-child(4)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 7.9pt (10.56px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#alerts > .panel-note"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.6pt (11.52px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#traffic-meta"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.2pt (10.88px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "div:nth-child(1) > table > thead > tr > th:nth-child(1)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 7.9pt (10.56px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "div:nth-child(1) > table > thead > tr > th:nth-child(2)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 7.9pt (10.56px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "div:nth-child(1) > table > thead > tr > th:nth-child(3)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 7.9pt (10.56px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#traffic-body > div:nth-child(2) > table > thead > tr > th:nth-child(1)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 7.9pt (10.56px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#traffic-body > div:nth-child(2) > table > thead > tr > th:nth-child(2)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 7.9pt (10.56px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "div:nth-child(3) > table > thead > tr > th:nth-child(1)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 7.9pt (10.56px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "div:nth-child(3) > table > thead > tr > th:nth-child(3)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 7.9pt (10.56px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "div:nth-child(3) > table > thead > tr > th:nth-child(4)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 7.9pt (10.56px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#traffic > .panel-note"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.6pt (11.52px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#operations-meta"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.2pt (10.88px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#operations-body > table > thead > tr > th:nth-child(1)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 7.9pt (10.56px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#operations-body > table > thead > tr > th:nth-child(2)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 7.9pt (10.56px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#operations-body > table > thead > tr > th:nth-child(3)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 7.9pt (10.56px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#operations-body > table > thead > tr > th:nth-child(4)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 7.9pt (10.56px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "th:nth-child(5)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.49 (foreground color: #5f6c69, background color: #0c1011, font size: 7.9pt (10.56px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "th:nth-child(6)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.49 (foreground color: #5f6c69, background color: #0c1011, font size: 7.9pt (10.56px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#lifecycle > .panel-note"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.6pt (11.52px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#roster > .panel-header > .panel-meta"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.2pt (10.88px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#roster-identity > dt:nth-child(1)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 9.1pt (12.16px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#roster-identity > dt:nth-child(3)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 9.1pt (12.16px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#roster-identity > dt:nth-child(5)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 9.1pt (12.16px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "dt:nth-child(7)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 9.1pt (12.16px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "dt:nth-child(9)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 9.1pt (12.16px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "dt:nth-child(11)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 9.1pt (12.16px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#roster-apps > table > thead > tr > th:nth-child(1)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 7.9pt (10.56px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#roster-apps > table > thead > tr > th:nth-child(2)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 7.9pt (10.56px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "#roster-apps > table > thead > tr > th:nth-child(3)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 7.9pt (10.56px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            ".not-exposed"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.6pt (11.52px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "footer > p:nth-child(1)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.49 (foreground color: #5f6c69, background color: #0c1011, font size: 8.9pt (11.84px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "footer > p:nth-child(2)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.49 (foreground color: #5f6c69, background color: #0c1011, font size: 8.9pt (11.84px), font weight: normal). Expected contrast ratio of 4.5:1"
+        }
+      ]
+    },
+    {
+      "id": "empty-table-header",
+      "impact": "minor",
+      "description": "Ensure table headers have discernible text",
+      "nodes": [
+        {
+          "target": [
+            "th:nth-child(7)"
+          ],
+          "summary": "Fix any of the following:\n  Element does not have text that is visible to screen readers"
+        }
+      ]
+    },
+    {
+      "id": "listitem",
+      "impact": "serious",
+      "description": "Ensure <li> elements are used semantically",
+      "nodes": [
+        {
+          "target": [
+            "li[data-seq=\"21\"]"
+          ],
+          "summary": "Fix any of the following:\n  List item parent element has a role that is not role=\"list\""
+        },
+        {
+          "target": [
+            "li[data-seq=\"20\"]"
+          ],
+          "summary": "Fix any of the following:\n  List item parent element has a role that is not role=\"list\""
+        },
+        {
+          "target": [
+            "li[data-seq=\"19\"]"
+          ],
+          "summary": "Fix any of the following:\n  List item parent element has a role that is not role=\"list\""
+        },
+        {
+          "target": [
+            "li[data-seq=\"18\"]"
+          ],
+          "summary": "Fix any of the following:\n  List item parent element has a role that is not role=\"list\""
+        },
+        {
+          "target": [
+            "li[data-seq=\"17\"]"
+          ],
+          "summary": "Fix any of the following:\n  List item parent element has a role that is not role=\"list\""
+        },
+        {
+          "target": [
+            "li[data-seq=\"16\"]"
+          ],
+          "summary": "Fix any of the following:\n  List item parent element has a role that is not role=\"list\""
+        },
+        {
+          "target": [
+            "li[data-seq=\"15\"]"
+          ],
+          "summary": "Fix any of the following:\n  List item parent element has a role that is not role=\"list\""
+        },
+        {
+          "target": [
+            "li[data-seq=\"14\"]"
+          ],
+          "summary": "Fix any of the following:\n  List item parent element has a role that is not role=\"list\""
+        },
+        {
+          "target": [
+            "li[data-seq=\"13\"]"
+          ],
+          "summary": "Fix any of the following:\n  List item parent element has a role that is not role=\"list\""
+        },
+        {
+          "target": [
+            "li[data-seq=\"12\"]"
+          ],
+          "summary": "Fix any of the following:\n  List item parent element has a role that is not role=\"list\""
+        },
+        {
+          "target": [
+            "li[data-seq=\"11\"]"
+          ],
+          "summary": "Fix any of the following:\n  List item parent element has a role that is not role=\"list\""
+        },
+        {
+          "target": [
+            "li[data-seq=\"10\"]"
+          ],
+          "summary": "Fix any of the following:\n  List item parent element has a role that is not role=\"list\""
+        },
+        {
+          "target": [
+            "li[data-seq=\"9\"]"
+          ],
+          "summary": "Fix any of the following:\n  List item parent element has a role that is not role=\"list\""
+        },
+        {
+          "target": [
+            "li[data-seq=\"8\"]"
+          ],
+          "summary": "Fix any of the following:\n  List item parent element has a role that is not role=\"list\""
+        },
+        {
+          "target": [
+            "li[data-seq=\"7\"]"
+          ],
+          "summary": "Fix any of the following:\n  List item parent element has a role that is not role=\"list\""
+        },
+        {
+          "target": [
+            "li[data-seq=\"6\"]"
+          ],
+          "summary": "Fix any of the following:\n  List item parent element has a role that is not role=\"list\""
+        },
+        {
+          "target": [
+            "li[data-seq=\"5\"]"
+          ],
+          "summary": "Fix any of the following:\n  List item parent element has a role that is not role=\"list\""
+        },
+        {
+          "target": [
+            "li[data-seq=\"4\"]"
+          ],
+          "summary": "Fix any of the following:\n  List item parent element has a role that is not role=\"list\""
+        },
+        {
+          "target": [
+            "li[data-seq=\"3\"]"
+          ],
+          "summary": "Fix any of the following:\n  List item parent element has a role that is not role=\"list\""
+        },
+        {
+          "target": [
+            "li[data-seq=\"2\"]"
+          ],
+          "summary": "Fix any of the following:\n  List item parent element has a role that is not role=\"list\""
+        },
+        {
+          "target": [
+            "li[data-seq=\"1\"]"
+          ],
+          "summary": "Fix any of the following:\n  List item parent element has a role that is not role=\"list\""
+        }
+      ]
+    },
+    {
+      "id": "scrollable-region-focusable",
+      "impact": "serious",
+      "description": "Ensure elements that have scrollable content are accessible by keyboard in Safari",
+      "nodes": [
+        {
+          "target": [
+            "#activity-feed"
+          ],
+          "summary": "Fix any of the following:\n  Element should have focusable content\n  Element should be focusable"
+        }
+      ]
+    }
+  ],
+  "incomplete": [
+    {
+      "id": "color-contrast",
+      "nodes": 13
+    }
+  ],
+  "passes": 52
+}

@@ -1,0 +1,235 @@
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on build directory
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 12.84s
+     Running unittests src/lib.rs (engine/target/debug/deps/ratahq_service-cbe74ad1a7e1c180)
+
+running 211 tests
+test client_auth::retention_tests::idempotency_key_profile_has_exact_shared_boundaries ... ok
+test client_auth::retention_tests::consumer_identifier_profile_is_exact_at_128_bytes ... ok
+test client_auth::registration_queue_tests::restore_migrates_version_8_without_queue ... ok
+test client_auth::retention_tests::operation_window_preserves_time_boundaries_without_retaining_receipts ... ok
+test client_auth::retention_tests::retention_policy_refuses_unbounded_token_cardinality ... ok
+test client_auth::registration_queue_tests::restore_refuses_invalid_queue_content ... ok
+test client_auth::registration_queue_tests::restore_refuses_version_8_with_queue_content ... ok
+test client_auth::retention_tests::register_refuses_a_second_client_on_an_occupied_tenant_application ... ok
+test client_auth::registration_queue_tests::lapsed_pending_requests_prune_at_the_trusted_now_and_decided_ones_do_not ... ok
+test client_auth::wire_profile_tests::remediation_sec_risk_03_unpadded_base64url_matches_client_engine ... ok
+test client_auth::retention_tests::token_capacity_prunes_expiry_before_refusing_new_issuance ... ok
+test consumer::lifecycle_wire_tests::lifecycle_fingerprint_excludes_service_receipt_time ... ok
+test client_auth::retention_tests::restore_refuses_semantically_invalid_onboarding_packages ... ok
+test context_contracts::tests::descriptor_admission_refuses_related_mapping_laundering ... ok
+test context_contracts::tests::expired_mappings_dependency_windows_and_zero_versions_fail_closed ... ok
+test consumer::lifecycle_wire_tests::registration_timestamp_replay_uses_typed_field_order ... ok
+test context_contracts::tests::excessive_or_disconnected_mapping_paths_fail_closed ... ok
+test context_contracts::tests::invalid_unknown_and_expired_pack_states_fail_closed ... ok
+test context_contracts::tests::incompatible_and_unreviewed_mappings_fail_closed ... ok
+test context_contracts::tests::listed_and_unlisted_rooms_share_the_same_integrity_contract ... ok
+test context_contracts::tests::incompatibility_exclusivity_is_symmetric_in_both_directions ... ok
+test context_contracts::tests::excessive_purposes_and_event_types_fail_closed ... ok
+test context_contracts::tests::reliability_transfer_and_semantic_laundering_fail_closed ... ok
+test context_contracts::tests::remediation_math_07_exact_expiry_boundary_and_future_effective_mapping ... ok
+test context_contracts::tests::remediation_math_07_expired_mapping_cannot_be_reused_through_active_set ... ok
+test context_contracts::tests::remediation_math_07_room_cannot_outlive_selected_mapping ... ok
+test context_contracts::tests::remediation_math_07_secondary_context_and_equal_mapping_expiry ... ok
+test context_contracts::tests::room_secondary_context_bounds_and_justifications_fail_closed ... ok
+test contextual_release::tests::exact_package_and_separate_current_external_authority_are_both_required ... ok
+test contextual_release::tests::failure_staleness_digest_drift_rollback_unknown_control_and_inactive_lifecycle_refuse ... ok
+test custody::tests::a_secret_reused_across_two_domains_refuses ... ok
+test context_contracts::tests::unknown_json_fields_are_refused ... ok
+test context_contracts::tests::remediation_math_08_pack_qualified_endpoints_group_incompatibility ... ok
+test context_contracts::tests::vocabulary_pack_is_versioned_digest_bound_and_deterministic ... ok
+test custody::tests::an_unusable_session_key_identifier_refuses ... ok
+test context_contracts::tests::pack_and_mapping_set_collection_bounds_fail_closed ... ok
+test custody::tests::every_all_zero_secret_refuses_by_name ... ok
+test directory::tests::an_unenrolled_binding_has_no_principal ... ok
+test client_auth::registration_queue_tests::queue_rejects_repeat_filing_and_prunes_oldest_decided ... ok
+test directory::tests::enrolment_is_readable_and_ordered ... ok
+test directory::tests::re_enrolling_a_binding_refuses_rather_than_silently_changing_its_role ... ok
+test custody::tests::debug_output_carries_no_secret_material ... ok
+test custody::tests::every_published_key_differs_from_every_other ... ok
+test directory::tests::withdrawing_an_unenrolled_binding_refuses_rather_than_succeeding_silently ... ok
+test directory::tests::withdrawal_removes_the_role_entirely ... ok
+test directory_snapshot::tests::a_malformed_verification_key_refuses_at_configuration ... ok
+test custody::tests::distinct_secrets_establish_custody ... ok
+test directory_snapshot::tests::a_malformed_signature_refuses_before_verification ... ok
+test directory_snapshot::tests::every_signing_domain_in_the_workspace_is_distinct ... ok
+test directory_snapshot::tests::the_signer_debug_output_redacts_the_key ... ok
+test custody::tests::identical_secrets_and_instance_id_derive_the_same_binding ... ok
+test custody::tests::identical_secrets_with_distinct_instance_ids_derive_distinct_bindings ... ok
+test directory_snapshot::tests::a_signed_directory_snapshot_verifies ... ok
+test directory_snapshot::tests::a_mutated_directory_snapshot_refuses ... ok
+test directory_snapshot::tests::a_signature_from_the_wrong_key_refuses ... ok
+test evidence_contracts::tests::copied_deliveries_share_one_dependency_budget ... ok
+test evidence_contracts::tests::boundary_actions_and_safety_reports_remain_scoped ... ok
+test evidence_contracts::tests::correction_successor_lineage_is_grounded_in_the_ledger ... ok
+test evidence_contracts::tests::appeal_authority_is_plural_and_refuses_the_disputing_handle ... ok
+test evidence_contracts::tests::delivery_identity_keys_on_tenant_epoch_and_idempotency_key ... ok
+test evidence_contracts::tests::a_refused_transition_leaves_deliveries_unchanged ... ok
+test evidence_contracts::tests::evidence_admission_is_versioned_digest_bound_and_deterministic ... ok
+test evidence_contracts::tests::duplicate_delivery_is_idempotent_and_conflicting_delivery_fails_closed ... ok
+test evidence_contracts::tests::evidence_context_bounds_fail_closed ... ok
+test evidence_contracts::tests::malformed_signature_and_digest_shapes_fail_closed ... ok
+test evidence_contracts::tests::expired_or_invalid_lifecycle_evidence_fails_closed ... ok
+test evidence_contracts::tests::re_entry_budget_refuses_the_second_cycle ... ok
+test evidence_contracts::tests::portable_claims_require_plural_issuance_and_one_declared_meaning ... ok
+test evidence_contracts::tests::redelivered_transition_is_an_idempotent_no_op ... ok
+test evidence_contracts::tests::lifecycle_transitions_follow_the_declared_state_machine ... ok
+test evidence_contracts::tests::remediation_math_11_duplicate_resolution_delivery_does_not_reactivate ... ok
+test evidence_contracts::tests::safety_report_self_corroboration_fails_closed ... ok
+test evidence_contracts::tests::tampered_content_fails_closed_on_digest_mismatch ... ok
+test evidence_contracts::tests::resolutions_require_plural_authority_and_live_active_targets ... ok
+test evidence_contracts::tests::unknown_schema_versions_and_unknown_json_fields_fail_closed ... ok
+test evidence_contracts::tests::self_directed_assessments_and_outcomes_fail_closed ... ok
+test evidence_contracts::tests::remediation_math_11_fresh_delivery_cannot_reset_withdrawn_or_erased_record ... ok
+test evidence_persistence::tests::continuity_registry_establishment_fails_closed ... ok
+test evidence_contracts::tests::transition_lineage_binds_predecessor_and_successor_rules ... ok
+test evidence_persistence::tests::authority_conflicts_and_dependencies_are_bounded ... ok
+test evidence_persistence::tests::a_manifest_sealed_for_another_tenant_is_foreign ... ok
+test evidence_persistence::tests::authority_bounds_and_independence_grounding_are_enforced ... ok
+test evidence_persistence::tests::derivation_governor_artifacts_require_this_ledgers_governor_and_tenant ... ok
+test evidence_persistence::tests::content_digest_must_bind_content_before_the_duplicate_short_circuit ... ok
+test evidence_persistence::tests::admitted_evidence_persists_and_rebuilds_byte_equivalently ... ok
+test evidence_persistence::tests::continuity_roster_is_forward_only_signed_and_nondisclosing ... ok
+test evidence_persistence::tests::inspection_visibility_matrix_fails_closed ... ok
+test evidence_persistence::tests::durable_duplicate_delivery_is_idempotent_and_conflicts_refuse ... ok
+test evidence_persistence::tests::ingestion_time_is_ledger_stamped_and_distinct_from_occurred_at ... ok
+test evidence_persistence::tests::key_registry_establishment_fails_closed ... ok
+test evidence_persistence::tests::inspection_is_authorized_against_the_stored_declaration_not_a_synthesized_one ... ok
+test evidence_persistence::tests::erasure_tombstones_preserve_identity_and_refuse_resurrection ... ok
+test evidence_persistence::tests::manifest_collection_retries_across_cooperative_writer_revision ... ok
+test evidence_persistence::tests::post_open_metadata_tamper_refuses_derivation_records ... ok
+test evidence_persistence::tests::later_duplicate_erasure_retry_uses_original_persisted_ingestion_time ... ok
+test evidence_persistence::tests::post_open_retention_metadata_tamper_refuses_retention_disposition ... ok
+test evidence_persistence::tests::post_open_metadata_tamper_refuses_authorize_inspection ... ok
+test evidence_persistence::tests::derivation_retries_across_cooperative_writer_revision ... ok
+test evidence_persistence::tests::propagated_or_inferred_provenance_is_refused_and_nothing_is_stored ... ok
+test evidence_persistence::tests::protected_references_are_bounded_and_digest_verified ... ok
+test evidence_persistence::tests::rebuild_refuses_corrupt_history ... ok
+test evidence_persistence::tests::rebuild_refuses_an_empty_registry_when_records_exist ... ok
+test evidence_persistence::tests::rebuild_completes_a_pending_erasure ... ok
+test evidence_persistence::tests::post_open_transition_tamper_refuses_authorize_inspection ... ok
+test evidence_persistence::tests::rebuild_refuses_tampered_record_bytes_even_with_a_recomputed_witness ... ok
+test evidence_persistence::tests::rebuild_refuses_a_stored_propagated_provenance_row ... ok
+test evidence_persistence::tests::rebuild_refuses_a_deleted_erasure_transition_as_resurrection ... ok
+test evidence_persistence::tests::rebuild_refuses_a_journal_with_an_excised_middle_row ... ok
+test evidence_persistence::tests::remediation_persist_03_dropped_transition_future_never_serves_stale_authority ... ok
+test evidence_persistence::tests::remediation_persist_03_simultaneous_handles_leave_one_transition ... ok
+test evidence_persistence::tests::remediation_persist_03_cancellation_and_commit_then_error_reconcile ... ok
+test evidence_persistence::tests::remediation_persist_08_identical_local_ids_are_store_global ... ok
+test evidence_persistence::tests::remediation_persist_09_public_key_holder_cannot_recompute_attestation ... ok
+test evidence_persistence::tests::remediation_persist_04_stale_second_handle_denies_after_durable_erasure ... ok
+test evidence_persistence::tests::rollback_and_stale_snapshots_are_refused ... ok
+test evidence_persistence::tests::remediation_persist_04_pending_erasure_denies_and_retry_is_honest ... ok
+test evidence_persistence::tests::signature_authentication_fails_closed ... ok
+test evidence_persistence::tests::stale_roster_revision_publish_is_refused_by_the_store_fence ... ok
+test evidence_persistence::tests::stored_roster_signature_is_re_verified_on_open ... ok
+test evidence_persistence::tests::same_second_transitions_replay_in_journal_order_not_identifier_order ... ok
+test persistence::browser_history_compatibility_tests::archive_backfill_preserves_existing_metadata_but_rejects_business_drift ... ok
+test persistence::browser_history_compatibility_tests::filing_history_scope_targets_the_future_approved_workload ... ok
+test persistence::browser_history_compatibility_tests::history_backfill_ignores_source_metadata_but_rejects_identity_drift ... ok
+test evidence_persistence::tests::tombstone_failure_after_view_swap_leaves_a_pending_erasure_rebuild_completes ... ok
+test evidence_persistence::tests::remediation_persist_03_stale_two_writer_refuses_unreplayable_pairs ... ok
+test evidence_persistence::tests::unsigned_or_forged_manifests_are_refused_before_coordinate_comparison ... ok
+test persistence::lifecycle_tests::commit_guard_drop_only_poisons_an_unresolved_commit ... ok
+test persistence::join_reads_tests::ready_futures_return_both_outcomes_in_order ... ok
+test persistence::join_reads_tests::both_futures_are_polled_before_either_completes ... ok
+test evidence_persistence::tests::remediation_persist_05_manifest_binds_payload_and_tombstone ... ok
+test persistence::genesis_capability_tests::genesis_capability_and_one_shot_guards_refuse_substitution_and_replay ... ok
+test persistence::registration_status::tests::status_projection_derives_expiry_without_maintenance_prune ... ok
+test evidence_persistence::tests::remediation_persist_09_metadata_and_journal_witness_binding ... ok
+test persistence::registration_status::tests::valid_proof_and_wire_digest_are_accepted ... ok
+test persistence::registration_status::tests::wrong_algorithm_audience_nonce_and_key_binding_are_rejected ... ok
+test persistence::registration_status::tests::wrong_type_audience_key_and_expiry_are_rejected ... ok
+test reliability_derivation::tests::abstention_collects_every_applicable_reason ... ok
+test reliability_derivation::tests::caller_named_source_continuity_must_match_authenticated_assessment ... ok
+test reliability_derivation::tests::beta_quantiles_enclose_independent_closed_form_references ... ok
+test reliability_derivation::tests::every_governed_parameter_bound_refuses ... ok
+test reliability_derivation::tests::invariant_2_current_event_self_weighting_refuses ... ok
+test reliability_derivation::tests::invariant_3_passport_created_validation_refuses ... ok
+test reliability_derivation::tests::invariant_1_terminal_before_cutoff_refuses ... ok
+test reliability_derivation::tests::invariant_4_propagated_values_refuse_reentry_as_truth ... ok
+test reliability_derivation::tests::invariant_5_majority_self_resolution_refuses ... ok
+test reliability_derivation::tests::invariant_6_observation_and_confounding_remain_explicit ... ok
+test evidence_persistence::tests::v2_tombstone_mac_refuses_every_field_rewrite_even_with_recomputed_store_witnesses ... ok
+test reliability_derivation::tests::invariant_8_unrelated_source_population_cannot_multiply_budget ... ok
+test reliability_derivation::tests::invariant_7_copied_observation_has_one_dependency ... ok
+test reliability_derivation::tests::matched_popularity_feedback_scenario_has_no_budget_multiplication ... ok
+test reliability_derivation::tests::outward_rounding_is_monotone_conservative ... ok
+test reliability_derivation::tests::post_outcome_trial_declaration_without_durable_precommit_refuses ... ok
+test reliability_derivation::tests::invariant_12_nonreproducing_snapshot_refuses ... ok
+test reliability_derivation::tests::remediation_math_02_post_outcome_and_tampered_commitment_refuse ... ok
+test reliability_derivation::tests::remediation_math_02_chronological_register_before_outcome ... ok
+test reliability_derivation::tests::remediation_math_02_registration_binds_every_prospective_coordinate_only ... ok
+test reliability_derivation::tests::matched_sybil_scenario_has_no_budget_multiplication ... ok
+test reliability_derivation::tests::matched_copied_evidence_scenario_has_no_budget_multiplication ... ok
+test reliability_derivation::tests::remediation_math_03_same_controller_adjudication_abstains_even_for_singleton ... ok
+test reliability_derivation::tests::exact_ledger_cut_derives_and_replays_byte_identically ... ok
+test reliability_derivation::tests::remediation_math_02_registered_outcome_type_must_match_the_settled_outcome ... ok
+test reliability_derivation::tests::remediation_math_03_unknown_terminal_control_abstains_for_each_singleton_role ... ok
+test reliability_derivation::tests::remediation_math_02_unforeseen_unfavorable_still_derives ... ok
+test reliability_derivation::tests::remediation_math_03_transitive_declared_dependencies_collapse_permutation_invariant ... ok
+test reliability_derivation::tests::remediation_math_04_unresolved_and_mixed_maturity_are_order_independent ... ok
+test reliability_derivation::tests::remediation_math_05_wilson_lower_bound_matches_independent_references ... ok
+test reliability_derivation::tests::remediation_math_04_duplicate_permutation_and_unrelated_population_are_invariant ... ok
+test reliability_derivation::tests::remediation_math_06_published_rationals_round_trip_fromstr ... ok
+test reliability_derivation::tests::remediation_math_06_wire_guard_refuses_exact_65_digit_posterior_before_intervals ... ok
+test reliability_derivation::tests::remediation_math_09_stewardship_stays_quarantined_and_unscorable ... ok
+test reliability_derivation::tests::remediation_math_09_zero_bonus_emits_no_affirmative_stewardship_eligibility ... ok
+test reliability_derivation::tests::remediation_math_10_schema_v3_removes_inert_options_and_build_identity_claims ... ok
+test reliability_derivation::tests::unknown_control_is_typed_abstention_not_accusation ... ok
+test reliability_derivation::tests::unrelated_established_roster_entries_do_not_block_source_derivation ... ok
+test evidence_persistence::tests::continuity_roster_entries_are_bounded ... ok
+test room_moderation_projection::tests::consumer_policy_cannot_change_passport_parameters_or_bounds ... ok
+test room_moderation_projection::tests::incomplete_or_duplicate_governed_grouping_refuses ... ok
+test room_moderation_projection::tests::current_epoch_or_post_freeze_snapshot_refuses ... ok
+test room_moderation_projection::tests::newcomer_without_history_receives_nonzero_equal_control_baseline ... ok
+test room_moderation_projection::tests::prior_reliability_bonus_is_exact_and_capped_by_policy ... ok
+test room_moderation_projection::tests::production_contract_remains_outside_projection_module ... ok
+test room_moderation_projection::tests::projection_replay_is_byte_identical_and_tampering_refuses ... ok
+test room_moderation_projection::tests::principal_group_cannot_multiply_bonus_across_distinct_controls ... ok
+test room_moderation_projection::tests::reciprocal_group_cannot_multiply_bonus_across_distinct_controls ... ok
+test room_moderation_projection::tests::remediation_math_06_room_adjacent_64_digit_product_round_trips ... ok
+test room_moderation_projection::tests::remediation_math_06_room_unencodable_product_refuses ... ok
+test room_moderation_projection::tests::shared_control_cannot_multiply_bonus_budget ... ok
+test room_moderation_projection::tests::shared_control_handles_split_one_positive_baseline_without_group_disclosure ... ok
+test sealed_bytes::tests::bytes_round_trip_exactly_and_shrink_the_wire ... ok
+test sealed_bytes::tests::malformed_base64_is_refused_not_coerced ... ok
+test room_moderation_projection::tests::remediation_math_06_room_projection_rationals_round_trip ... ok
+test reliability_derivation::tests::matched_reciprocal_ring_scenario_has_no_budget_multiplication ... ok
+test service::tests::contribution_without_atomic_operation_refuses_and_restores_checkpoint ... ok
+test service::tests::refused_staged_contribution_restores_checkpoint_and_discards_pending ... ok
+test service::tests::remediation_persist_10_action_mismatch_is_independent_of_role ... ok
+test service::tests::remediation_persist_10_authorization_context_fills_actor_from_principal ... ok
+test service::tests::remediation_persist_10_decoder_does_not_absorb_restore_freshness ... ok
+test service::tests::remediation_persist_10_explicit_prohibition_denies_independently_of_role ... ok
+test service::tests::remediation_persist_10_foreign_directory_key_refuses_decode ... ok
+test service::tests::remediation_persist_10_install_still_binds_expected_revision ... ok
+test service::tests::remediation_persist_10_registry_role_mapping_refuses_unmapped_roles ... ok
+test service::tests::remediation_persist_10_role_competence_is_independent_of_authorization ... ok
+test service::tests::remediation_persist_10_target_mismatch_is_independent_of_action ... ok
+test service::tests::remediation_persist_10_verified_composite_rejects_spliced_components ... ok
+test reliability_derivation::tests::remediation_math_03_partition_caps_vary_independently ... ok
+test reliability_derivation::tests::remediation_math_05_tiny_upper_bound_encloses_independent_decimal_oracle ... ok
+test reliability_derivation::tests::remediation_math_05_closed_forms_have_independent_algebraic_enclosures ... ok
+test service::snapshot_capacity_tests::excessive_growth_preserves_live_and_durable_authority_and_does_not_poison ... ok
+test persistence::staging_oracle_tests::checkpoint_staging_is_byte_identical_to_the_reference_path ... FAILED
+test reliability_derivation::tests::remediation_math_06_adjacent_64_digit_posterior_publishes_and_round_trips ... ok
+test service::snapshot_capacity_tests::recovery_reserve_remains_available_after_ordinary_admission_stops ... ok
+
+failures:
+
+---- persistence::staging_oracle_tests::checkpoint_staging_is_byte_identical_to_the_reference_path stdout ----
+
+thread 'persistence::staging_oracle_tests::checkpoint_staging_is_byte_identical_to_the_reference_path' (293715065) panicked at ratahq-service/src/staging_oracle_tests.rs:279:28:
+registration outcome missing request id: Err(Poisoned)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    persistence::staging_oracle_tests::checkpoint_staging_is_byte_identical_to_the_reference_path
+
+test result: FAILED. 210 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 17.01s
+
+error: test failed, to rerun pass `-p ratahq-service --lib`

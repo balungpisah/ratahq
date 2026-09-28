@@ -1,0 +1,19 @@
+{
+  "ui": {
+    "consumer-claim-result": {
+      "text": "The claim was refused.\n\nCode\nclaim-conflict\nDetail\nclaim identifier already names a different admitted claim\nRequest\nrqh-ff04e9159a48577e"
+    }
+  },
+  "network": [
+    {
+      "path": "/consumer/typed-claims",
+      "status": 200,
+      "body": "{\"result\":{\"claim_id\":\"receipt-browser-double-submit\",\"operation_id\":\"447b459f6d998730064d53fc18a79b300867c690ad31f29715ba0d3af3d1027c\",\"participation_epoch\":1,\"state\":\"active\"}}"
+    },
+    {
+      "path": "/consumer/typed-claims",
+      "status": 409,
+      "body": "{\"type\":\"about:blank\",\"title\":\"Conflict\",\"status\":409,\"code\":\"claim-conflict\",\"detail\":\"claim identifier already names a different admitted claim\",\"request_id\":\"rqh-ff04e9159a48577e\"}"
+    }
+  ]
+}

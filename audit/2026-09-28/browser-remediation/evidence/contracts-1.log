@@ -1,0 +1,332 @@
+== Production Consumer Path v1 gate: contract ==
+PRODUCTION_CONSUMER_CONTRACT_OK
+== Production Consumer Path v1 gate: public-contract ==
+PRODUCTION_CONSUMER_PUBLIC_CONTRACT_OK
+== Production Consumer Path v1 gate: surface ==
+PRODUCTION_CONSUMER_SURFACE_OK
+== Production Consumer Path v1 gate: config ==
+PRODUCTION_CONSUMER_CONFIG_OK
+== Production Consumer Path v1 gate: packaging ==
+#0 building with "desktop-linux" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 5.23kB 0.0s done
+#1 DONE 0.0s
+
+#2 resolve image config for docker-image://docker.io/docker/dockerfile:1.7
+#2 DONE 1.8s
+
+#3 docker-image://docker.io/docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
+#3 resolve docker.io/docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e 0.0s done
+#3 CACHED
+
+#4 [internal] load metadata for docker.io/library/rust:1.97.1-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97
+#4 DONE 1.5s
+
+#5 [internal] load metadata for docker.io/library/debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171
+#5 DONE 1.5s
+
+#6 [internal] load .dockerignore
+#6 transferring context: 482B done
+#6 DONE 0.0s
+
+#7 [internal] load build context
+#7 DONE 0.0s
+
+#8 [runtime-base 1/3] FROM docker.io/library/debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171
+#8 resolve docker.io/library/debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171 0.0s done
+#8 DONE 0.0s
+
+#9 [builder 1/4] FROM docker.io/library/rust:1.97.1-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97
+#9 resolve docker.io/library/rust:1.97.1-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97 0.0s done
+#9 DONE 0.0s
+
+#10 [runtime-base 2/3] RUN apt-get update &&     DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends &&     apt-get install --no-install-recommends -y ca-certificates curl &&     rm -rf /var/lib/apt/lists/* &&     groupadd --system --gid 65532 ratahq &&     useradd --system --uid 65532 --gid ratahq --no-create-home --home-dir /nonexistent ratahq
+#10 CACHED
+
+#11 [runtime-base 3/3] WORKDIR /nonexistent
+#11 CACHED
+
+#7 [internal] load build context
+#7 transferring context: 1.46MB 0.0s done
+#7 DONE 0.0s
+
+#12 [builder 2/4] WORKDIR /build
+#12 CACHED
+
+#13 [builder 3/4] COPY engine/ ./engine/
+#13 DONE 0.1s
+
+#14 [builder 4/4] RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked     --mount=type=cache,target=/build/engine/target,sharing=locked     find engine -path engine/target -prune -o -type f -exec touch {} + &&     cargo build --manifest-path engine/Cargo.toml --locked --release --bin ratahq-api --bin ratahq-shell --bin ratahq-consumer &&     install -D -m 0555 engine/target/release/ratahq-api /out/ratahq-api &&     install -D -m 0555 engine/target/release/ratahq-shell /out/ratahq-shell &&     install -D -m 0555 engine/target/release/ratahq-consumer /out/ratahq-consumer
+#14 1.348    Compiling ratahq-engine v0.1.0 (/build/engine/ratahq-engine)
+#14 1.353    Compiling ratahq-authz v0.1.0 (/build/engine/ratahq-authz)
+#14 1.354    Compiling foldhash v0.2.0
+#14 1.355    Compiling strsim v0.11.1
+#14 1.359    Compiling tinyvec v1.12.0
+#14 1.359    Compiling sqlx-core v0.9.0
+#14 1.359    Compiling crossbeam-utils v0.8.22
+#14 1.361    Compiling stringprep v0.1.5
+#14 1.699    Compiling darling_core v0.24.1
+#14 1.813    Compiling hashbrown v0.16.1
+#14 2.047    Compiling sha2 v0.11.0
+#14 2.196    Compiling elliptic-curve v0.13.8
+#14 2.452    Compiling atoi v2.0.0
+#14 2.896    Compiling hkdf v0.13.0
+#14 2.972    Compiling rand v0.10.2
+#14 3.017    Compiling parking_lot v0.12.5
+#14 3.368    Compiling rand_chacha v0.3.1
+#14 3.580    Compiling futures-channel v0.3.34
+#14 3.886    Compiling md-5 v0.11.0
+#14 4.154    Compiling serde_path_to_error v0.1.20
+#14 4.171    Compiling byteorder v1.5.0
+#14 4.331    Compiling parking v2.2.1
+#14 4.508    Compiling ratahq-tenancy v0.1.0 (/build/engine/ratahq-tenancy)
+#14 4.526    Compiling hex v0.4.3
+#14 4.669    Compiling dotenvy v0.15.7
+#14 4.760    Compiling whoami v2.1.3
+#14 4.908    Compiling ratahq-store v0.1.0 (/build/engine/ratahq-store)
+#14 5.005    Compiling ratahq-identity v0.1.0 (/build/engine/ratahq-identity)
+#14 5.054    Compiling ratahq-authn v0.1.0 (/build/engine/ratahq-authn)
+#14 6.188    Compiling crc-catalog v2.5.0
+#14 6.364    Compiling bitflags v2.13.1
+#14 6.771    Compiling hashbrown v0.17.1
+#14 7.213    Compiling sqlx-postgres v0.9.0
+#14 7.732    Compiling indexmap v2.14.1
+#14 9.424    Compiling ratahq-service v0.1.0 (/build/engine/ratahq-service)
+#14 14.84    Compiling crc v3.4.0
+#14 15.28    Compiling darling_macro v0.24.1
+#14 16.38    Compiling event-listener v5.4.2
+#14 16.76    Compiling rand v0.8.8
+#14 17.52    Compiling futures-intrusive v0.5.0
+#14 18.85    Compiling hashlink v0.11.1
+#14 20.18    Compiling unicode-normalization v0.1.25
+#14 20.25    Compiling crossbeam-queue v0.3.13
+#14 20.32    Compiling rfc6979 v0.4.0
+#14 20.72    Compiling chacha20 v0.10.2
+#14 20.82    Compiling tokio-stream v0.1.19
+#14 21.18    Compiling hmac v0.13.0
+#14 21.38    Compiling curve25519-dalek v4.1.3
+#14 21.42    Compiling mime v0.3.17
+#14 21.97    Compiling spin v0.9.9
+#14 22.18    Compiling thiserror v1.0.69
+#14 22.32    Compiling num-bigint-dig v0.8.6
+#14 22.39    Compiling unicode-properties v0.1.4
+#14 22.48    Compiling unicode-bidi v0.3.18
+#14 22.59    Compiling heck v0.5.0
+#14 22.68    Compiling lazy_static v1.5.0
+#14 22.76    Compiling sqlx-macros-core v0.9.0
+#14 22.81    Compiling axum-core v0.5.6
+#14 26.83    Compiling ecdsa v0.16.9
+#14 26.93    Compiling darling v0.24.1
+#14 27.08    Compiling primeorder v0.13.6
+#14 27.19    Compiling num-iter v0.1.46
+#14 27.92    Compiling thiserror-impl v1.0.69
+#14 28.85    Compiling matchit v0.8.4
+#14 31.29    Compiling iana-time-zone v0.1.65
+#14 31.40    Compiling axum v0.8.9
+#14 32.32    Compiling chrono v0.4.45
+#14 33.66    Compiling serde_with_macros v3.23.0
+#14 37.43    Compiling ratahq-consumer-client v0.1.0 (/build/engine/ratahq-consumer-client)
+#14 38.03    Compiling sqlx-macros v0.9.0
+#14 47.61    Compiling ed25519 v2.2.3
+#14 52.11    Compiling pkcs1 v0.7.5
+#14 52.80    Compiling ordered-float v2.10.1
+#14 53.74    Compiling serde-value v0.7.0
+#14 56.90    Compiling sqlx v0.9.0
+#14 57.42    Compiling rsa v0.9.10
+#14 57.44    Compiling ed25519-dalek v2.2.0
+#14 57.69    Compiling serde_with v3.23.0
+#14 57.91    Compiling oauth2 v5.0.0
+#14 58.44    Compiling p256 v0.13.2
+#14 59.89    Compiling p384 v0.13.1
+#14 61.73    Compiling itertools v0.10.5
+#14 62.85    Compiling serde_plain v1.0.2
+#14 65.25    Compiling dyn-clone v1.0.20
+#14 66.24    Compiling base64 v0.21.7
+#14 70.61    Compiling ratahq-store-postgres v0.1.0 (/build/engine/ratahq-store-postgres)
+#14 71.85    Compiling openidconnect v4.0.1
+#14 84.28    Compiling ratahq-api v0.1.0 (/build/engine/ratahq-api)
+#14 89.86    Compiling ratahq-shell v0.1.0 (/build/engine/ratahq-shell)
+#14 171.8     Finished `release` profile [optimized] target(s) in 2m 51s
+#14 DONE 172.4s
+
+#15 [runtime 1/1] COPY --from=builder --chown=65532:65532 /out/ratahq-api /usr/local/bin/ratahq-api
+#15 DONE 0.1s
+
+#16 exporting to image
+#16 exporting layers
+#16 exporting layers 1.4s done
+#16 exporting manifest sha256:ded86a17adcbf3831f8e476955da92a9e18eadf630347bb3cb298c7facfc29fc 0.1s done
+#16 exporting config sha256:de6f5276b29637c73f75123e45f7c1d9fa518afb8f8abcdfecc2a7c30c918278 0.1s done
+#16 exporting attestation manifest sha256:4e9143c1843e466081ec0d69385a60352543eb353679238b28f9a66e37e2de05 0.0s done
+#16 exporting manifest list sha256:3345c93145c7a17a5dda12653f60f9e6b7a233bbbe9bba0c53028a8b09472afa 0.0s done
+#16 naming to docker.io/library/ratahq-packaging-runtime:5e79eb8584f54964 done
+#16 unpacking to docker.io/library/ratahq-packaging-runtime:5e79eb8584f54964
+#16 unpacking to docker.io/library/ratahq-packaging-runtime:5e79eb8584f54964 0.5s done
+#16 DONE 2.1s
+#0 building with "desktop-linux" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 5.23kB 0.0s done
+#1 DONE 0.0s
+
+#2 resolve image config for docker-image://docker.io/docker/dockerfile:1.7
+#2 DONE 1.0s
+
+#3 docker-image://docker.io/docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
+#3 resolve docker.io/docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e 0.0s done
+#3 CACHED
+
+#4 [internal] load metadata for docker.io/library/rust:1.97.1-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97
+#4 DONE 0.0s
+
+#5 [internal] load metadata for docker.io/library/debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171
+#5 DONE 0.0s
+
+#6 [internal] load .dockerignore
+#6 transferring context: 482B 0.0s done
+#6 DONE 0.0s
+
+#7 [builder 1/4] FROM docker.io/library/rust:1.97.1-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97
+#7 resolve docker.io/library/rust:1.97.1-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97 0.0s done
+#7 DONE 0.0s
+
+#8 [runtime-base 1/3] FROM docker.io/library/debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171
+#8 resolve docker.io/library/debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171 0.0s done
+#8 DONE 0.0s
+
+#9 [runtime-base 2/3] RUN apt-get update &&     DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends &&     apt-get install --no-install-recommends -y ca-certificates curl &&     rm -rf /var/lib/apt/lists/* &&     groupadd --system --gid 65532 ratahq &&     useradd --system --uid 65532 --gid ratahq --no-create-home --home-dir /nonexistent ratahq
+#9 CACHED
+
+#10 [runtime-base 3/3] WORKDIR /nonexistent
+#10 CACHED
+
+#11 [internal] load build context
+#11 transferring context: 590.27kB 0.1s done
+#11 DONE 0.1s
+
+#12 [builder 2/4] WORKDIR /build
+#12 CACHED
+
+#13 [builder 3/4] COPY engine/ ./engine/
+#13 DONE 0.4s
+
+#14 [builder 4/4] RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked     --mount=type=cache,target=/build/engine/target,sharing=locked     find engine -path engine/target -prune -o -type f -exec touch {} + &&     cargo build --manifest-path engine/Cargo.toml --locked --release --bin ratahq-api --bin ratahq-shell --bin ratahq-consumer &&     install -D -m 0555 engine/target/release/ratahq-api /out/ratahq-api &&     install -D -m 0555 engine/target/release/ratahq-shell /out/ratahq-shell &&     install -D -m 0555 engine/target/release/ratahq-consumer /out/ratahq-consumer
+#14 3.523    Compiling ratahq-engine v0.1.0 (/build/engine/ratahq-engine)
+#14 3.526    Compiling ratahq-authz v0.1.0 (/build/engine/ratahq-authz)
+#14 5.791    Compiling ratahq-tenancy v0.1.0 (/build/engine/ratahq-tenancy)
+#14 6.977    Compiling ratahq-store v0.1.0 (/build/engine/ratahq-store)
+#14 7.166    Compiling ratahq-identity v0.1.0 (/build/engine/ratahq-identity)
+#14 7.170    Compiling ratahq-authn v0.1.0 (/build/engine/ratahq-authn)
+#14 14.46    Compiling ratahq-store-postgres v0.1.0 (/build/engine/ratahq-store-postgres)
+#14 16.16    Compiling ratahq-service v0.1.0 (/build/engine/ratahq-service)
+#14 36.57    Compiling ratahq-consumer-client v0.1.0 (/build/engine/ratahq-consumer-client)
+#14 37.80    Compiling ratahq-api v0.1.0 (/build/engine/ratahq-api)
+#14 37.80    Compiling ratahq-shell v0.1.0 (/build/engine/ratahq-shell)
+#14 88.58     Finished `release` profile [optimized] target(s) in 1m 26s
+#14 DONE 89.2s
+
+#15 [shell 1/1] COPY --from=builder --chown=65532:65532 /out/ratahq-shell /usr/local/bin/ratahq-shell
+#15 DONE 0.2s
+
+#16 exporting to image
+#16 exporting layers
+#16 exporting layers 0.7s done
+#16 exporting manifest sha256:bad12d2623587e222bff9b2993e2a39743e16af8d8b80a0639b7d02ab37f628c 0.0s done
+#16 exporting config sha256:e381a8c7924579f7267ac35ad0e9958cef91f7a518ba3859adcc55c9a943b302 0.0s done
+#16 exporting attestation manifest sha256:b78aa78bdce3ca3f9a981883996271d3886fc8fb738bf44da1289b9f27aa285b 0.0s done
+#16 exporting manifest list sha256:446b807010c5100f5537244d2165116d91e76091d8c57e4938203d924b505a44 0.0s done
+#16 naming to docker.io/library/ratahq-packaging-shell:5e79eb8584f54964 done
+#16 unpacking to docker.io/library/ratahq-packaging-shell:5e79eb8584f54964 0.1s done
+#16 DONE 1.0s
+#0 building with "desktop-linux" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 5.23kB done
+#1 DONE 0.0s
+
+#2 resolve image config for docker-image://docker.io/docker/dockerfile:1.7
+#2 DONE 1.4s
+
+#3 docker-image://docker.io/docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
+#3 resolve docker.io/docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e 0.0s done
+#3 CACHED
+
+#4 [internal] load metadata for docker.io/library/debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171
+#4 DONE 0.0s
+
+#5 [internal] load metadata for docker.io/library/rust:1.97.1-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97
+#5 DONE 0.0s
+
+#6 [internal] load .dockerignore
+#6 transferring context: 482B done
+#6 DONE 0.0s
+
+#7 [internal] load build context
+#7 DONE 0.0s
+
+#8 [runtime-base 1/3] FROM docker.io/library/debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171
+#8 resolve docker.io/library/debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171
+#8 resolve docker.io/library/debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171 0.0s done
+#8 DONE 0.0s
+
+#9 [runtime-base 2/3] RUN apt-get update &&     DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends &&     apt-get install --no-install-recommends -y ca-certificates curl &&     rm -rf /var/lib/apt/lists/* &&     groupadd --system --gid 65532 ratahq &&     useradd --system --uid 65532 --gid ratahq --no-create-home --home-dir /nonexistent ratahq
+#9 CACHED
+
+#10 [builder 1/4] FROM docker.io/library/rust:1.97.1-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97
+#10 resolve docker.io/library/rust:1.97.1-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97 0.0s done
+#10 DONE 0.0s
+
+#11 [runtime-base 3/3] WORKDIR /nonexistent
+#11 CACHED
+
+#7 [internal] load build context
+#7 transferring context: 241.71kB 0.0s done
+#7 DONE 0.1s
+
+#12 [builder 2/4] WORKDIR /build
+#12 CACHED
+
+#13 [builder 3/4] COPY engine/ ./engine/
+#13 DONE 0.2s
+
+#14 [builder 4/4] RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked     --mount=type=cache,target=/build/engine/target,sharing=locked     find engine -path engine/target -prune -o -type f -exec touch {} + &&     cargo build --manifest-path engine/Cargo.toml --locked --release --bin ratahq-api --bin ratahq-shell --bin ratahq-consumer &&     install -D -m 0555 engine/target/release/ratahq-api /out/ratahq-api &&     install -D -m 0555 engine/target/release/ratahq-shell /out/ratahq-shell &&     install -D -m 0555 engine/target/release/ratahq-consumer /out/ratahq-consumer
+#14 3.845    Compiling ratahq-engine v0.1.0 (/build/engine/ratahq-engine)
+#14 3.850    Compiling ratahq-authz v0.1.0 (/build/engine/ratahq-authz)
+#14 7.109    Compiling ratahq-tenancy v0.1.0 (/build/engine/ratahq-tenancy)
+#14 8.930    Compiling ratahq-store v0.1.0 (/build/engine/ratahq-store)
+#14 9.182    Compiling ratahq-authn v0.1.0 (/build/engine/ratahq-authn)
+#14 9.275    Compiling ratahq-identity v0.1.0 (/build/engine/ratahq-identity)
+#14 18.09    Compiling ratahq-store-postgres v0.1.0 (/build/engine/ratahq-store-postgres)
+#14 25.28    Compiling ratahq-service v0.1.0 (/build/engine/ratahq-service)
+#14 48.61    Compiling ratahq-consumer-client v0.1.0 (/build/engine/ratahq-consumer-client)
+#14 50.43    Compiling ratahq-shell v0.1.0 (/build/engine/ratahq-shell)
+#14 50.43    Compiling ratahq-api v0.1.0 (/build/engine/ratahq-api)
+#14 167.3     Finished `release` profile [optimized] target(s) in 2m 45s
+#14 DONE 168.1s
+
+#15 [consumer 1/2] COPY --from=builder --chown=65532:65532 /out/ratahq-consumer /usr/local/bin/ratahq-consumer
+#15 DONE 0.2s
+
+#16 [consumer 2/2] WORKDIR /work
+#16 DONE 0.1s
+
+#17 exporting to image
+#17 exporting layers
+#17 exporting layers 0.4s done
+#17 exporting manifest sha256:6cbf60f8e8e5af8a87ca8f2faf16be979c7edad806bddf7d67f18e5bfa241c1f 0.0s done
+#17 exporting config sha256:9b86ba176c58f7b874ee6358605354380f07b10e5c77f0e9b484b5f41a857f5b done
+#17 exporting attestation manifest sha256:d4d8f6a48c7c99eba4ae9fdcd90a0901062ab660066138d637d2b6cccb1e28c1 0.0s done
+#17 exporting manifest list sha256:5388fb2dd73363ce07d672fab06cf70f235f8d25029443403d48d1bf87ade5ab 0.1s done
+#17 naming to docker.io/library/ratahq-packaging-consumer:5e79eb8584f54964
+#17 naming to docker.io/library/ratahq-packaging-consumer:5e79eb8584f54964 0.0s done
+#17 unpacking to docker.io/library/ratahq-packaging-consumer:5e79eb8584f54964
+#17 unpacking to docker.io/library/ratahq-packaging-consumer:5e79eb8584f54964 0.4s done
+#17 DONE 1.0s
+PRODUCTION_CONSUMER_PACKAGING_OK
+== Production Consumer Path v1 gate: runbook ==
+PRODUCTION_CONSUMER_RUNBOOK_OK
+== Production Consumer Path v1 gate: diff-hygiene ==
+PRODUCTION_CONSUMER_DIFF_HYGIENE_OK
+== Production Consumer Path v1 gate: contract-audit ==
+PRODUCTION_CONSUMER_CONTRACT_AUDIT_REFUSED: gate inventory drift: missing=[] extra=['backend-browser-remediation.md']

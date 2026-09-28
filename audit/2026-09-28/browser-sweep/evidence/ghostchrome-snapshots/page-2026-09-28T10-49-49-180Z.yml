@@ -1,0 +1,56 @@
+- link "Skip to console" [ref=e1]
+- banner:
+  - link "RataHQ home" [ref=e2]
+  - link "Home" [ref=e3]
+  - link "Workbench" [ref=e4]
+  - link "Join" [ref=e5]
+  - navigation "Console sections"
+    - link "Unlock" [ref=e6]
+    - link "Claim" [ref=e7]
+    - link "Lifecycle" [ref=e8]
+    - link "Projection" [ref=e9]
+    - link "Dispute" [ref=e10]
+- main:
+  - heading "Act as your client." [level=1]
+  - heading "Unlock with your credential file" [level=2]
+  - form:
+    - button "Credential file" [ref=e11]
+    - button "Unlock and verify" [ref=e12]
+    - complementary "Unlocked client"
+      - heading "Client" [level=3]
+      - textbox "Client ID" [ref=e13]
+      - textbox "Key ID" [ref=e14]
+      - button "Lock and forget seed" [ref=e15]
+  - heading "Submit a typed claim" [level=2]
+  - form:
+    - textbox "Claim JSON" [ref=e16]
+    - spinbutton "Expected participation epoch" [ref=e17]
+    - textbox "Owner presentation grant ID" [ref=e18]
+    - button "Sign and submit claim" [ref=e19]
+    - complementary "Claim result"
+      - heading "Result" [level=3]
+  - heading "Submit a lifecycle event" [level=2]
+  - form:
+    - textbox "Event JSON" [ref=e20]
+    - spinbutton "Expected participation epoch" [ref=e21]
+    - button "Sign and submit event" [ref=e22]
+    - complementary "Event result"
+      - heading "Result" [level=3]
+  - heading "Read a passport projection" [level=2]
+  - form:
+    - textbox "Subject" [ref=e23]
+    - textbox "Owner presentation grant ID" [ref=e24]
+    - textbox "Purpose" [ref=e25]
+    - textbox "Recipient" [ref=e26]
+    - spinbutton "Period starts at (unix seconds)" [ref=e27]
+    - spinbutton "Period ends at (unix seconds)" [ref=e28]
+    - button "Sign and read projection" [ref=e29]
+    - complementary "Projection result"
+      - heading "Result" [level=3]
+  - heading "Read a dispute state" [level=2]
+  - form:
+    - textbox "Claim ID" [ref=e30]
+    - button "Sign and read dispute state" [ref=e31]
+    - complementary "Dispute result"
+      - heading "Result" [level=3]
+- contentinfo

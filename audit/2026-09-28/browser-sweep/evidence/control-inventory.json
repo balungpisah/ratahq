@@ -1,0 +1,1323 @@
+[
+  {
+    "path": "/",
+    "controls": [
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "#main",
+        "label": "Skip to content",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "/",
+        "label": "RataHQ home",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "/workbench",
+        "label": "Workbench",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "/join",
+        "label": "Join",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "/consumer",
+        "label": "Console",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "#start",
+        "label": "Start",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "#path",
+        "label": "Path",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "#record",
+        "label": "Record",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "#integrate",
+        "label": "Integrate",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "/join",
+        "label": "Request access",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "/workbench",
+        "label": "Explore the workbench",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "/workbench",
+        "label": "Workbench\nInspect the live record through a shared demo workload. Nothing to install, nothing to log into.",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "/join",
+        "label": "Join\nGenerate a keypair in your browser and file the public half. An operator reviews every request.",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "/consumer",
+        "label": "Console\nApproved clients unlock with their credential file and act, one signed proof per action.",
+        "visible": true
+      }
+    ]
+  },
+  {
+    "path": "/workbench",
+    "controls": [
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "#main",
+        "label": "Skip to workbench",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "/",
+        "label": "RataHQ home",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "/",
+        "label": "Home",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "/join",
+        "label": "Join",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "/consumer",
+        "label": "Console",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "#capture",
+        "label": "Capture",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "#lifecycle",
+        "label": "Lifecycle",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "#passport",
+        "label": "Passport",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "#exchange",
+        "label": "Exchange",
+        "visible": true
+      },
+      {
+        "tag": "SELECT",
+        "id": "capture-example",
+        "type": "select-one",
+        "name": "",
+        "href": null,
+        "label": "Canonical example",
+        "visible": true
+      },
+      {
+        "tag": "TEXTAREA",
+        "id": "capture-body",
+        "type": "textarea",
+        "name": "",
+        "href": null,
+        "label": "Canonical claim JSON",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "capture-epoch",
+        "type": "number",
+        "name": "",
+        "href": null,
+        "label": "Expected participation epoch",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "capture-grant",
+        "type": "text",
+        "name": "",
+        "href": null,
+        "label": "Owner presentation grant ID",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "capture-key",
+        "type": "text",
+        "name": "",
+        "href": null,
+        "label": "Idempotency key (optional)",
+        "visible": true
+      },
+      {
+        "tag": "BUTTON",
+        "id": "capture-submit",
+        "type": "submit",
+        "name": "",
+        "href": null,
+        "label": "Submit signal",
+        "visible": true
+      },
+      {
+        "tag": "TEXTAREA",
+        "id": "lifecycle-body",
+        "type": "textarea",
+        "name": "",
+        "href": null,
+        "label": "Full upstream lifecycle request JSON",
+        "visible": true
+      },
+      {
+        "tag": "BUTTON",
+        "id": "lifecycle-submit",
+        "type": "submit",
+        "name": "",
+        "href": null,
+        "label": "Submit lifecycle event",
+        "visible": true
+      },
+      {
+        "tag": "SELECT",
+        "id": "lifecycle-kind",
+        "type": "select-one",
+        "name": "",
+        "href": null,
+        "label": "Transition",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "lifecycle-epoch",
+        "type": "number",
+        "name": "",
+        "href": null,
+        "label": "Expected participation epoch",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "lifecycle-key",
+        "type": "text",
+        "name": "",
+        "href": null,
+        "label": "Idempotency key (optional)",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "dispute-claim-id",
+        "type": "text",
+        "name": "",
+        "href": null,
+        "label": "Claim ID",
+        "visible": true
+      },
+      {
+        "tag": "BUTTON",
+        "id": "dispute-submit",
+        "type": "submit",
+        "name": "",
+        "href": null,
+        "label": "Read dispute state",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "passport-subject",
+        "type": "text",
+        "name": "",
+        "href": null,
+        "label": "Subject",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "passport-grant",
+        "type": "text",
+        "name": "",
+        "href": null,
+        "label": "Owner presentation grant ID",
+        "visible": true
+      },
+      {
+        "tag": "SELECT",
+        "id": "passport-purpose",
+        "type": "select-one",
+        "name": "",
+        "href": null,
+        "label": "Purpose",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "passport-recipient",
+        "type": "text",
+        "name": "",
+        "href": null,
+        "label": "Recipient",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "passport-start",
+        "type": "number",
+        "name": "",
+        "href": null,
+        "label": "Period starts (Unix seconds)",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "passport-end",
+        "type": "number",
+        "name": "",
+        "href": null,
+        "label": "Period ends (Unix seconds)",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "passport-cursor",
+        "type": "text",
+        "name": "",
+        "href": null,
+        "label": "After claim ID (optional)",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "passport-limit",
+        "type": "number",
+        "name": "",
+        "href": null,
+        "label": "Page limit",
+        "visible": true
+      },
+      {
+        "tag": "BUTTON",
+        "id": "passport-submit",
+        "type": "submit",
+        "name": "",
+        "href": null,
+        "label": "Fetch Passport page",
+        "visible": true
+      },
+      {
+        "tag": "BUTTON",
+        "id": "passport-previous",
+        "type": "button",
+        "name": "",
+        "href": null,
+        "label": "Previous page",
+        "visible": true
+      },
+      {
+        "tag": "BUTTON",
+        "id": "passport-next",
+        "type": "button",
+        "name": "",
+        "href": null,
+        "label": "Next page",
+        "visible": true
+      }
+    ]
+  },
+  {
+    "path": "/join",
+    "controls": [
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "#main",
+        "label": "Skip to registration",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "/",
+        "label": "RataHQ home",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "/",
+        "label": "Home",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "/workbench",
+        "label": "Workbench",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "/consumer",
+        "label": "Console",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "#generate",
+        "label": "Generate",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "#request",
+        "label": "Request",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "join-application",
+        "type": "text",
+        "name": "",
+        "href": null,
+        "label": "Application ID",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "join-key-id",
+        "type": "text",
+        "name": "",
+        "href": null,
+        "label": "Key ID",
+        "visible": true
+      },
+      {
+        "tag": "BUTTON",
+        "id": "join-generate",
+        "type": "submit",
+        "name": "",
+        "href": null,
+        "label": "Generate keypair",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "join-verifying",
+        "type": "text",
+        "name": "",
+        "href": null,
+        "label": "Verifying key (public half, 43 base64url characters)",
+        "visible": true
+      },
+      {
+        "tag": "BUTTON",
+        "id": "join-download",
+        "type": "button",
+        "name": "",
+        "href": null,
+        "label": "Download credential file",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "join-contact",
+        "type": "text",
+        "name": "",
+        "href": null,
+        "label": "Contact",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "join-subjects",
+        "type": "text",
+        "name": "",
+        "href": null,
+        "label": "Initial subjects (1 to 8, comma or space separated)",
+        "visible": true
+      },
+      {
+        "tag": "BUTTON",
+        "id": "join-submit",
+        "type": "submit",
+        "name": "",
+        "href": null,
+        "label": "Submit request",
+        "visible": true
+      }
+    ]
+  },
+  {
+    "path": "/consumer",
+    "controls": [
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "#main",
+        "label": "Skip to console",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "/",
+        "label": "RataHQ home",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "/",
+        "label": "Home",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "/workbench",
+        "label": "Workbench",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "/join",
+        "label": "Join",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "#unlock",
+        "label": "Unlock",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "#claim",
+        "label": "Claim",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "#lifecycle",
+        "label": "Lifecycle",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "#projection",
+        "label": "Projection",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "#dispute",
+        "label": "Dispute",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "consumer-file",
+        "type": "file",
+        "name": "",
+        "href": null,
+        "label": "Credential file",
+        "visible": true
+      },
+      {
+        "tag": "BUTTON",
+        "id": "consumer-unlock",
+        "type": "submit",
+        "name": "",
+        "href": null,
+        "label": "Unlock and verify",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "consumer-client-id",
+        "type": "text",
+        "name": "",
+        "href": null,
+        "label": "Client ID",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "consumer-key-id",
+        "type": "text",
+        "name": "",
+        "href": null,
+        "label": "Key ID",
+        "visible": true
+      },
+      {
+        "tag": "BUTTON",
+        "id": "consumer-lock",
+        "type": "button",
+        "name": "",
+        "href": null,
+        "label": "Lock and forget seed",
+        "visible": true
+      },
+      {
+        "tag": "TEXTAREA",
+        "id": "consumer-claim",
+        "type": "textarea",
+        "name": "",
+        "href": null,
+        "label": "Claim JSON",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "consumer-claim-epoch",
+        "type": "number",
+        "name": "",
+        "href": null,
+        "label": "Expected participation epoch",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "consumer-claim-grant",
+        "type": "text",
+        "name": "",
+        "href": null,
+        "label": "Owner presentation grant ID",
+        "visible": true
+      },
+      {
+        "tag": "BUTTON",
+        "id": "consumer-claim-submit",
+        "type": "submit",
+        "name": "",
+        "href": null,
+        "label": "Sign and submit claim",
+        "visible": true
+      },
+      {
+        "tag": "TEXTAREA",
+        "id": "consumer-event",
+        "type": "textarea",
+        "name": "",
+        "href": null,
+        "label": "Event JSON",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "consumer-event-epoch",
+        "type": "number",
+        "name": "",
+        "href": null,
+        "label": "Expected participation epoch",
+        "visible": true
+      },
+      {
+        "tag": "BUTTON",
+        "id": "consumer-event-submit",
+        "type": "submit",
+        "name": "",
+        "href": null,
+        "label": "Sign and submit event",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "consumer-subject",
+        "type": "text",
+        "name": "",
+        "href": null,
+        "label": "Subject",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "consumer-projection-grant",
+        "type": "text",
+        "name": "",
+        "href": null,
+        "label": "Owner presentation grant ID",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "consumer-purpose",
+        "type": "text",
+        "name": "",
+        "href": null,
+        "label": "Purpose",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "consumer-recipient",
+        "type": "text",
+        "name": "",
+        "href": null,
+        "label": "Recipient",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "consumer-period-start",
+        "type": "number",
+        "name": "",
+        "href": null,
+        "label": "Period starts at (unix seconds)",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "consumer-period-end",
+        "type": "number",
+        "name": "",
+        "href": null,
+        "label": "Period ends at (unix seconds)",
+        "visible": true
+      },
+      {
+        "tag": "BUTTON",
+        "id": "consumer-projection-submit",
+        "type": "submit",
+        "name": "",
+        "href": null,
+        "label": "Sign and read projection",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "consumer-claim-id",
+        "type": "text",
+        "name": "",
+        "href": null,
+        "label": "Claim ID",
+        "visible": true
+      },
+      {
+        "tag": "BUTTON",
+        "id": "consumer-dispute-submit",
+        "type": "submit",
+        "name": "",
+        "href": null,
+        "label": "Sign and read dispute state",
+        "visible": true
+      }
+    ]
+  },
+  {
+    "path": "/operator",
+    "controls": [
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "#console",
+        "label": "Skip to console",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "/operator",
+        "label": "RataHQ operator console home",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "#overview",
+        "label": "Overview",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "#activity",
+        "label": "Activity",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "#alerts",
+        "label": "Alerts",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "#traffic",
+        "label": "Traffic",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "#operations",
+        "label": "Operations",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "#approvals",
+        "label": "Approvals",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "#lifecycle",
+        "label": "Lifecycle",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "#disputes",
+        "label": "Disputes",
+        "visible": true
+      },
+      {
+        "tag": "A",
+        "id": "",
+        "type": "",
+        "name": "",
+        "href": "#roster",
+        "label": "Roster",
+        "visible": true
+      },
+      {
+        "tag": "BUTTON",
+        "id": "poll-toggle",
+        "type": "button",
+        "name": "",
+        "href": null,
+        "label": "Pause",
+        "visible": true
+      },
+      {
+        "tag": "BUTTON",
+        "id": "lock-button",
+        "type": "button",
+        "name": "",
+        "href": null,
+        "label": "Lock",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "gate-token",
+        "type": "password",
+        "name": "",
+        "href": null,
+        "label": "Operator token",
+        "visible": false
+      },
+      {
+        "tag": "BUTTON",
+        "id": "gate-submit",
+        "type": "submit",
+        "name": "",
+        "href": null,
+        "label": "Unlock console",
+        "visible": false
+      },
+      {
+        "tag": "A",
+        "id": "gate-sso-link",
+        "type": "",
+        "name": "",
+        "href": "/operator/oidc/login",
+        "label": "Sign in with single sign-on",
+        "visible": false
+      },
+      {
+        "tag": "BUTTON",
+        "id": "",
+        "type": "button",
+        "name": "",
+        "href": null,
+        "label": "All",
+        "visible": true
+      },
+      {
+        "tag": "BUTTON",
+        "id": "",
+        "type": "button",
+        "name": "",
+        "href": null,
+        "label": "Problems",
+        "visible": true
+      },
+      {
+        "tag": "BUTTON",
+        "id": "",
+        "type": "button",
+        "name": "",
+        "href": null,
+        "label": "State changes",
+        "visible": true
+      },
+      {
+        "tag": "BUTTON",
+        "id": "",
+        "type": "button",
+        "name": "",
+        "href": null,
+        "label": "Operator",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "onboard-app",
+        "type": "text",
+        "name": "",
+        "href": null,
+        "label": "Application ID",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "onboard-key",
+        "type": "text",
+        "name": "",
+        "href": null,
+        "label": "Idempotency key",
+        "visible": true
+      },
+      {
+        "tag": "BUTTON",
+        "id": "onboard-key-regen",
+        "type": "button",
+        "name": "",
+        "href": null,
+        "label": "Generate a new idempotency key",
+        "visible": true
+      },
+      {
+        "tag": "BUTTON",
+        "id": "onboard-submit",
+        "type": "submit",
+        "name": "",
+        "href": null,
+        "label": "Review onboarding\u2026",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "lookup-id",
+        "type": "text",
+        "name": "",
+        "href": null,
+        "label": "Operation ID (64 lowercase hex)",
+        "visible": true
+      },
+      {
+        "tag": "BUTTON",
+        "id": "lookup-submit",
+        "type": "submit",
+        "name": "",
+        "href": null,
+        "label": "Read operation",
+        "visible": true
+      },
+      {
+        "tag": "BUTTON",
+        "id": "",
+        "type": "button",
+        "name": "",
+        "href": null,
+        "label": "Check operation f74090b1d394c787b417ff010238d5974c7297fd1c6a12add10217b8da05ebdd",
+        "visible": true
+      },
+      {
+        "tag": "BUTTON",
+        "id": "",
+        "type": "button",
+        "name": "",
+        "href": null,
+        "label": "Check operation 6570efa2cc0ceda0912b1cab2af3752c5f34cefa977f2697de306629e1832476",
+        "visible": true
+      },
+      {
+        "tag": "BUTTON",
+        "id": "",
+        "type": "button",
+        "name": "",
+        "href": null,
+        "label": "Check operation c9e1d87ee283a7397729fc8722d1ba2d78e2ed1ecd403aaaa6719366527ff3da",
+        "visible": true
+      },
+      {
+        "tag": "BUTTON",
+        "id": "",
+        "type": "button",
+        "name": "",
+        "href": null,
+        "label": "Check operation a3728b7fa292f99fdafebb7736615fb93be96ae9660cd02631299d3336ba3619",
+        "visible": true
+      },
+      {
+        "tag": "BUTTON",
+        "id": "",
+        "type": "button",
+        "name": "",
+        "href": null,
+        "label": "Check operation 258d9bc83a5b2bd1120dda9bb85cb854e015134bbf91044529ac70dcb388d448",
+        "visible": true
+      },
+      {
+        "tag": "SELECT",
+        "id": "approvals-filter",
+        "type": "select-one",
+        "name": "",
+        "href": null,
+        "label": "Show",
+        "visible": true
+      },
+      {
+        "tag": "BUTTON",
+        "id": "approvals-refresh",
+        "type": "submit",
+        "name": "",
+        "href": null,
+        "label": "Refresh queue",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "lifecycle-client",
+        "type": "text",
+        "name": "",
+        "href": null,
+        "label": "Client ID",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "",
+        "type": "radio",
+        "name": "lifecycle-action",
+        "href": null,
+        "label": "Rotate key",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "",
+        "type": "radio",
+        "name": "lifecycle-action",
+        "href": null,
+        "label": "Disable authority",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "lifecycle-key-id",
+        "type": "text",
+        "name": "",
+        "href": null,
+        "label": "New key ID",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "lifecycle-verifying",
+        "type": "text",
+        "name": "",
+        "href": null,
+        "label": "New verifying key (43 unpadded base64url characters)",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "lifecycle-epoch-client",
+        "type": "number",
+        "name": "",
+        "href": null,
+        "label": "Client",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "lifecycle-epoch-key",
+        "type": "number",
+        "name": "",
+        "href": null,
+        "label": "Key",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "lifecycle-epoch-grant",
+        "type": "number",
+        "name": "",
+        "href": null,
+        "label": "Grant",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "lifecycle-key",
+        "type": "text",
+        "name": "",
+        "href": null,
+        "label": "Idempotency key",
+        "visible": true
+      },
+      {
+        "tag": "BUTTON",
+        "id": "lifecycle-key-regen",
+        "type": "button",
+        "name": "",
+        "href": null,
+        "label": "Generate a new idempotency key",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "lifecycle-created",
+        "type": "hidden",
+        "name": "",
+        "href": null,
+        "label": "",
+        "visible": false
+      },
+      {
+        "tag": "BUTTON",
+        "id": "lifecycle-submit",
+        "type": "submit",
+        "name": "",
+        "href": null,
+        "label": "Review lifecycle change\u2026",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "lifecycle-lookup-id",
+        "type": "text",
+        "name": "",
+        "href": null,
+        "label": "Operation ID (64 lowercase hex)",
+        "visible": true
+      },
+      {
+        "tag": "BUTTON",
+        "id": "lifecycle-lookup-submit",
+        "type": "submit",
+        "name": "",
+        "href": null,
+        "label": "Read operation",
+        "visible": true
+      },
+      {
+        "tag": "INPUT",
+        "id": "dispute-claim",
+        "type": "text",
+        "name": "",
+        "href": null,
+        "label": "Claim ID",
+        "visible": true
+      },
+      {
+        "tag": "BUTTON",
+        "id": "dispute-submit",
+        "type": "submit",
+        "name": "",
+        "href": null,
+        "label": "Read dispute state",
+        "visible": true
+      },
+      {
+        "tag": "BUTTON",
+        "id": "",
+        "type": "submit",
+        "name": "",
+        "href": null,
+        "label": "Cancel",
+        "visible": false
+      },
+      {
+        "tag": "BUTTON",
+        "id": "confirm-accept",
+        "type": "submit",
+        "name": "",
+        "href": null,
+        "label": "Onboard application",
+        "visible": false
+      }
+    ]
+  }
+]

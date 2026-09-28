@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:registration-status-challenge-response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["challenge_id", "nonce", "expires_at_unix_seconds", "proof_audience", "proof_type"],
+  "properties": {
+    "challenge_id": {"type": "string", "minLength": 1, "maxLength": 512},
+    "nonce": {"type": "string", "minLength": 43, "maxLength": 43, "pattern": "^[A-Za-z0-9_-]{43}$"},
+    "expires_at_unix_seconds": {"type": "integer", "minimum": 1},
+    "proof_audience": {"type": "string", "const": "ratahq-registration-status"},
+    "proof_type": {"const": "ratahq-registration-status+jwt"}
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "consumer-unlock-result": {
+    "text": "Unlocked and verified.\n\nClient\nclient-local-demo\nProof expires\n2026-09-28T10:51:02.000Z\nNote\neach action below signs its own fresh proof"
+  },
+  "consumer-client-id": {
+    "text": "",
+    "value": "client-local-demo",
+    "disabled": false
+  },
+  "consumer-claim-submit": {
+    "text": "Sign and submit claim",
+    "value": "",
+    "disabled": false
+  },
+  "consumer-lock": {
+    "text": "Lock and forget seed",
+    "value": "",
+    "disabled": false
+  }
+}

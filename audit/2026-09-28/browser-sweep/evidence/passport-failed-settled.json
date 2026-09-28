@@ -1,0 +1,16 @@
+{
+  "passport-results": {
+    "text": "Passport request failed with HTTP 422. Inspect the Exchange response; no result page was rendered."
+  },
+  "passport-page-status": {
+    "text": "After cursor: start \u00b7 next cursor: receipt-browser-double-submit"
+  },
+  "passport-next": {
+    "text": "Next page",
+    "value": "",
+    "disabled": true
+  },
+  "response-status": {
+    "text": "422 Unprocessable Entity"
+  }
+}

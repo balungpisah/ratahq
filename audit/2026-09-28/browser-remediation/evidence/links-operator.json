@@ -1,0 +1,32 @@
+[
+  {
+    "text": "Skip to console",
+    "href": "#console",
+    "targetExists": true
+  },
+  {
+    "text": "Overview",
+    "href": "#overview",
+    "targetExists": true
+  },
+  {
+    "text": "Registrations",
+    "href": "#approvals",
+    "targetExists": true
+  },
+  {
+    "text": "Applications & clients",
+    "href": "#clients",
+    "targetExists": true
+  },
+  {
+    "text": "Business history",
+    "href": "#history",
+    "targetExists": true
+  },
+  {
+    "text": "Diagnostics",
+    "href": "#diagnostics",
+    "targetExists": true
+  }
+]

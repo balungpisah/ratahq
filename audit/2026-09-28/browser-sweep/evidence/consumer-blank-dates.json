@@ -1,0 +1,14 @@
+{
+  "ui": {
+    "consumer-projection-result": {
+      "text": "The projection was refused.\n\nCode\nowner-presentation-refused\nDetail\nno admitted claim binds this subject, purpose, recipient, period, and owner-presented grant\nRequest\nrqh-82b297206bb77281"
+    }
+  },
+  "request": [
+    {
+      "path": "/consumer/projection",
+      "status": 422,
+      "body": "{\"type\":\"about:blank\",\"title\":\"Unprocessable Entity\",\"status\":422,\"code\":\"owner-presentation-refused\",\"detail\":\"no admitted claim binds this subject, purpose, recipient, period, and owner-presented grant\",\"request_id\":\"rqh-82b297206bb77281\"}"
+    }
+  ]
+}

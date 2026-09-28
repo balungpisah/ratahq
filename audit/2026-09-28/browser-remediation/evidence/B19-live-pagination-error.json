@@ -1,0 +1,20 @@
+{
+  "consumer-passport-cursor": {
+    "text": "",
+    "value": "",
+    "disabled": false
+  },
+  "consumer-passport-next": {
+    "text": "Next page",
+    "value": "",
+    "disabled": true
+  },
+  "consumer-passport-previous": {
+    "text": "Previous page",
+    "value": "",
+    "disabled": true
+  },
+  "consumer-passport-page-status": {
+    "text": "Projection failed; page cursor reset."
+  }
+}

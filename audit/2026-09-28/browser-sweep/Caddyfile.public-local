@@ -1,0 +1,53 @@
+{
+ admin off
+ auto_https off
+}
+http://:8080 {
+	request_body {
+		max_size 1MiB
+	}
+	header {
+		-Server
+		Cache-Control "no-store"
+		Referrer-Policy "no-referrer"
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+	}
+
+	@declared_oversized expression `{http.request.header.Content-Length} != "" && int({http.request.header.Content-Length}) > 1048576`
+	handle @declared_oversized {
+		respond 413
+	}
+
+	@public_read {
+		method GET
+		path / /join /consumer /consumer/config /static/*
+	}
+	handle @public_read {
+		reverse_proxy host.docker.internal:56064
+	}
+
+	@public_join_filing {
+		method POST
+		path /join/requests
+	}
+	handle @public_join_filing {
+		reverse_proxy host.docker.internal:56064
+	}
+
+	@public_consumer_api {
+		method POST
+		path /consumer/verify /consumer/typed-claims /consumer/lifecycle-events /consumer/projection /consumer/dispute-state
+	}
+	handle @public_consumer_api {
+		reverse_proxy host.docker.internal:56064
+	}
+
+	# Friendly denial: same words for unknown paths and private surfaces, so
+	# the edge leaks no route inventory. Single-quoted attributes keep the
+	# body a valid double-quoted Caddyfile string.
+	handle {
+		header Content-Type "text/html; charset=utf-8"
+		respond "<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Not available here · RataHQ</title><link rel=stylesheet href='/static/app.css'></head><body class=landing><main><section class=hero><div class=hero-copy><h1>Not available here.</h1><p class=lede>This address serves the landing page, join, and console. The workbench stays on the private network.</p><p class=hero-ctas><a class='primary-action aligned-action landing-cta' href='/'>Back to the landing page</a></p></div></section></main></body></html>" 404
+	}
+}

@@ -1,0 +1,17 @@
+{
+  "consumer-unlock-result": {
+    "text": "Unlocked and verified.\n\nClient\nclient-browser-sweep-app\nProof expires\n2026-09-28T10:52:59.000Z\nNote\neach action below signs its own fresh proof"
+  },
+  "consumer-claim-result": {
+    "text": "Claim submitted.\n\nOperation\n181540be328fff714a2b870eaf87ee950fc3c0fb366dc01a2ffb10af7161e0a3"
+  },
+  "consumer-event-result": {
+    "text": "The event was refused.\n\nCode\nclaim-not-found\nDetail\ntarget claim is not admitted for this workload\nRequest\nrqh-d674cf2f760d963e"
+  },
+  "consumer-projection-result": {
+    "text": "The projection was refused.\n\nCode\nowner-presentation-refused\nDetail\nno admitted claim binds this subject, purpose, recipient, period, and owner-presented grant\nRequest\nrqh-5a1b2dac7d7d3587"
+  },
+  "consumer-dispute-result": {
+    "text": "The dispute state was refused.\n\nCode\nclaim-not-found\nDetail\nclaim is not admitted for this workload\nRequest\nrqh-f516323998185a94"
+  }
+}

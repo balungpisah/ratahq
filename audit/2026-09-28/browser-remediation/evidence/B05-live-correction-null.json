@@ -1,0 +1,17 @@
+{
+  "status": 200,
+  "result": {
+    "result": {
+      "claim_id": "receipt-demo-96e8b9c07ed302e4",
+      "event_id": "event-correction-c85ea73efd77",
+      "operation_id": "0635b7f1ab94341690469e122665dfb669a428824c7bc1b18f80c2411ec04d9c",
+      "participation_epoch": 1,
+      "state": "corrected"
+    }
+  },
+  "local": {
+    "lifecycle-local-result": {
+      "text": "Lifecycle event admitted \u00b7 event event-correction-c85ea73efd77. Claim receipt-demo-96e8b9c07ed302e4 is corrected \u00b7 operation 0635b7f1ab94341690469e122665dfb669a428824c7bc1b18f80c2411ec04d9c."
+    }
+  }
+}

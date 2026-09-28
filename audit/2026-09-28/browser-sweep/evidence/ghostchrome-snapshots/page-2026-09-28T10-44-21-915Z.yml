@@ -1,0 +1,25 @@
+- link "Skip to registration" [ref=e1]
+- banner:
+  - link "RataHQ home" [ref=e2]
+  - link "Home" [ref=e3]
+  - link "Workbench" [ref=e4]
+  - link "Console" [ref=e5]
+- main:
+  - heading "Request a credential." [level=1]
+  - heading "Generate a keypair in this page" [level=2]
+  - form:
+    - textbox "Application ID" [ref=e6]
+    - textbox "Key ID" [ref=e7]
+    - button "Generate keypair" [ref=e8]
+    - complementary "Generated credential"
+      - heading "Credential" [level=3]
+      - textbox "Verifying key (public half, 43 base64url characters)" [ref=e9]
+      - button "Download credential file" [ref=e10 disabled]
+  - heading "Submit the public half for review" [level=2]
+  - form:
+    - textbox "Contact" [ref=e11]
+    - textbox "Initial subjects (1 to 8, comma or space separated)" [ref=e12]
+    - button "Submit request" [ref=e13 disabled]
+    - complementary "Filing preview"
+      - heading "What gets sent" [level=3]
+- contentinfo

@@ -1,0 +1,8 @@
+{
+  "onboard-result": {
+    "text": "Not sent\n\nReason\nEnter the preapproved application ID."
+  },
+  "operations-body": {
+    "text": "SUBMITTED\tACTION\tSUBJECT\tOUTCOME\tOPERATION\tLAST STATE\t\n10:40:03Z\tregistration-approve\tbrowser-sweep-app\t\naccepted\n\t258d9bc83a5b\u2026\tapproved\tCheck"
+  }
+}

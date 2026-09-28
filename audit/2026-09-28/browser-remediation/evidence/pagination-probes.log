@@ -1,0 +1,2 @@
+history-pagination-scope-replay {"pages": [50, 20], "unique_events": 70, "upper_revision": 97, "identical_replay": "same result and one event", "semantic_replay": 409, "cross_scope_cursor": "rejected", "filter_change": "rejected", "tamper": "rejected", "cross_scope_detail": 404}
+PAGINATION_SCOPE_REPLAY_OK

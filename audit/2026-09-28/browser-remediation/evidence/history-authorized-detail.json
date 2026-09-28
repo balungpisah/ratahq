@@ -1,0 +1,35 @@
+{
+  "detail": {
+    "idempotency_key": "5c1fcee456d3435b88f264a454ec6d11",
+    "label": "registration-request",
+    "state": "pending"
+  },
+  "event": {
+    "actor_client_id": "client-local-demo",
+    "coverage_revision": 11,
+    "event_id": "history-56613daac0bf8020d41edd12eb4448bdf265d3f42bbd23b35f13e459ca4f289b",
+    "event_position": 4,
+    "kind": "registration-filed",
+    "operation_id": "56613daac0bf8020d41edd12eb4448bdf265d3f42bbd23b35f13e459ca4f289b",
+    "provenance": "atomic-operation",
+    "recorded_at_unix_seconds": 1790611013,
+    "result_state": "pending",
+    "schema_version": 1,
+    "scope": {
+      "application_id": "remedy-564af21f7b",
+      "client_id": "client-remedy-564af21f7b",
+      "kind": "workload",
+      "tenant_id": "tenant-local-demo"
+    },
+    "service_revision": 11,
+    "summary": {
+      "idempotency_key": "5c1fcee456d3435b88f264a454ec6d11",
+      "label": "registration-request",
+      "state": "pending"
+    },
+    "target": {
+      "resource_id": "56613daac0bf8020d41edd12eb4448bdf265d3f42bbd23b35f13e459ca4f289b",
+      "resource_type": "registration-request"
+    }
+  }
+}

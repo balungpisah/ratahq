@@ -1,0 +1,240 @@
+[
+  {
+    "id": "poll-toggle",
+    "text": "Pause",
+    "type": "button",
+    "value": "",
+    "disabled": false
+  },
+  {
+    "id": "lock-button",
+    "text": "Lock",
+    "type": "button",
+    "value": "",
+    "disabled": false
+  },
+  {
+    "id": "gate-token",
+    "text": "",
+    "type": "password",
+    "value": "redacted",
+    "disabled": false
+  },
+  {
+    "id": "gate-submit",
+    "text": "Unlock console",
+    "type": "submit",
+    "value": "",
+    "disabled": false
+  },
+  {
+    "id": "",
+    "text": "All",
+    "type": "button",
+    "value": "",
+    "disabled": false
+  },
+  {
+    "id": "",
+    "text": "Problems",
+    "type": "button",
+    "value": "",
+    "disabled": false
+  },
+  {
+    "id": "",
+    "text": "State changes",
+    "type": "button",
+    "value": "",
+    "disabled": false
+  },
+  {
+    "id": "",
+    "text": "Operator",
+    "type": "button",
+    "value": "",
+    "disabled": false
+  },
+  {
+    "id": "onboard-app",
+    "text": "",
+    "type": "text",
+    "value": "",
+    "disabled": false
+  },
+  {
+    "id": "onboard-key",
+    "text": "",
+    "type": "text",
+    "value": "f253870d8d1628db82cebb337edd32a4",
+    "disabled": false
+  },
+  {
+    "id": "onboard-key-regen",
+    "text": "",
+    "type": "button",
+    "value": "",
+    "disabled": false
+  },
+  {
+    "id": "onboard-submit",
+    "text": "Review onboarding\u2026",
+    "type": "submit",
+    "value": "",
+    "disabled": false
+  },
+  {
+    "id": "lookup-id",
+    "text": "",
+    "type": "text",
+    "value": "",
+    "disabled": false
+  },
+  {
+    "id": "lookup-submit",
+    "text": "Read operation",
+    "type": "submit",
+    "value": "",
+    "disabled": false
+  },
+  {
+    "id": "approvals-filter",
+    "text": "Pending\nApproved\nRefused\nAll",
+    "type": "select-one",
+    "value": "pending",
+    "disabled": false
+  },
+  {
+    "id": "approvals-refresh",
+    "text": "Refresh queue",
+    "type": "submit",
+    "value": "",
+    "disabled": false
+  },
+  {
+    "id": "lifecycle-client",
+    "text": "",
+    "type": "text",
+    "value": "",
+    "disabled": false
+  },
+  {
+    "id": "",
+    "text": "",
+    "type": "radio",
+    "value": "rotate-key",
+    "disabled": false
+  },
+  {
+    "id": "",
+    "text": "",
+    "type": "radio",
+    "value": "disable-authority",
+    "disabled": false
+  },
+  {
+    "id": "lifecycle-key-id",
+    "text": "",
+    "type": "text",
+    "value": "",
+    "disabled": false
+  },
+  {
+    "id": "lifecycle-verifying",
+    "text": "",
+    "type": "text",
+    "value": "",
+    "disabled": false
+  },
+  {
+    "id": "lifecycle-epoch-client",
+    "text": "",
+    "type": "number",
+    "value": "",
+    "disabled": false
+  },
+  {
+    "id": "lifecycle-epoch-key",
+    "text": "",
+    "type": "number",
+    "value": "",
+    "disabled": false
+  },
+  {
+    "id": "lifecycle-epoch-grant",
+    "text": "",
+    "type": "number",
+    "value": "",
+    "disabled": false
+  },
+  {
+    "id": "lifecycle-key",
+    "text": "",
+    "type": "text",
+    "value": "a693b756f5c374b5d266da52a354f16c",
+    "disabled": false
+  },
+  {
+    "id": "lifecycle-key-regen",
+    "text": "",
+    "type": "button",
+    "value": "",
+    "disabled": false
+  },
+  {
+    "id": "lifecycle-created",
+    "text": "",
+    "type": "hidden",
+    "value": "",
+    "disabled": false
+  },
+  {
+    "id": "lifecycle-submit",
+    "text": "Review lifecycle change\u2026",
+    "type": "submit",
+    "value": "",
+    "disabled": false
+  },
+  {
+    "id": "lifecycle-lookup-id",
+    "text": "",
+    "type": "text",
+    "value": "",
+    "disabled": false
+  },
+  {
+    "id": "lifecycle-lookup-submit",
+    "text": "Read operation",
+    "type": "submit",
+    "value": "",
+    "disabled": false
+  },
+  {
+    "id": "dispute-claim",
+    "text": "",
+    "type": "text",
+    "value": "",
+    "disabled": false
+  },
+  {
+    "id": "dispute-submit",
+    "text": "Read dispute state",
+    "type": "submit",
+    "value": "",
+    "disabled": false
+  },
+  {
+    "id": "",
+    "text": "Cancel",
+    "type": "submit",
+    "value": "cancel",
+    "disabled": false
+  },
+  {
+    "id": "confirm-accept",
+    "text": "Onboard application",
+    "type": "submit",
+    "value": "confirm",
+    "disabled": false
+  }
+]

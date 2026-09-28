@@ -822,6 +822,14 @@ impl ClientAuthAuthority {
         self.state.registrations.get(client_id)
     }
 
+    pub(crate) fn registered_clients(&self) -> impl Iterator<Item = &RegisteredWorkloadClient> {
+        self.state.registrations.values()
+    }
+
+    pub(crate) fn is_registration_approved_client(&self, client_id: &str) -> bool {
+        self.state.registration_approved_clients.contains(client_id)
+    }
+
     pub(crate) fn put_application_authority(
         &mut self,
         application_id: &str,

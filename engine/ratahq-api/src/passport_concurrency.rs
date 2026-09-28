@@ -175,6 +175,32 @@ impl Store for GatedStore {
             )
             .await
     }
+    #[allow(clippy::too_many_arguments)]
+    async fn put_service_snapshot_and_operation_with_history(
+        &self,
+        operator: &OperatorPrincipal,
+        snapshot: &SealedServiceSnapshot,
+        expected: SnapshotRevision,
+        operation: &OperationRecord,
+        prune_before_unix_seconds: u64,
+        records: &[ContributionRecordWrite],
+        expected_record_count: u64,
+        history: &ratahq_store::BusinessHistoryWrite,
+    ) -> Result<AtomicServiceOperationOutcome, StoreError> {
+        self.gate.hold_write().await;
+        self.inner
+            .put_service_snapshot_and_operation_with_history(
+                operator,
+                snapshot,
+                expected,
+                operation,
+                prune_before_unix_seconds,
+                records,
+                expected_record_count,
+                history,
+            )
+            .await
+    }
     async fn list_contribution_records(
         &self,
         operator: &OperatorPrincipal,

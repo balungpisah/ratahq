@@ -1,0 +1,19 @@
+{
+  "response-status": {
+    "text": "Not received"
+  },
+  "passport-results": {
+    "text": "subject-demo-alex\n\nliving_record for context-local-demo\n\n1 signal on this page. Counts cover the full authorized selection and are not a ranking.\n\nCoverage states: observed-activity\n\ncollaboration:task-completed/v1\nactive 1\ndisputed 0\ncommunity:appreciation/v1\nactive 1\ndisputed 0\ninference:follow-through-pattern/v1\nactive 1\ndisputed 0\nlearning:course-credential/v1\nactive 1\ndisputed 0\nlearning:self-declared-skill/v1\nactive 1\ndisputed 0\nmarketplace:delivery-review/v1\nactive 1\ndisputed 0\nlearning:self-declared-skill/v1\n\nClaim receipt-demo-0ac66d9339ec3779 \u00b7 category self_declaration \u00b7 evidence self-declared\n\nI can facilitate a structured incident retrospective.\n\nactive\nOrigin\nhuman\nWitness source\napplication-local-demo\nActor\nsubject-demo-alex\nContext\ncontext-local-demo\nKnown gaps\nno independent assessor verified this declaration\nEvidence\n[\"demo://learning/reflections/retrospective-03\"]\nRaw signal and provenance 1"
+  },
+  "passport-summary": null,
+  "passport-next": {
+    "text": "Next page",
+    "value": "",
+    "disabled": false
+  },
+  "passport-previous": {
+    "text": "Previous page",
+    "value": "",
+    "disabled": true
+  }
+}

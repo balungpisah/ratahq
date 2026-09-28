@@ -1,0 +1,2 @@
+registration-retry-refused-expired [{"probe": "timestamp-only-replay", "status": 200, "same_result": true}, {"probe": "refused", "request_id": "c07704e160cb2535031c12ec5244095079be8175f2c8a5b2ca8ca99397b117c9", "status": "refused", "expiry_fixture": false}, {"probe": "timestamp-only-replay", "status": 200, "same_result": true}, {"probe": "expired", "request_id": "95dd37d0a3b7c85c1982243bb31ec1fb988c4a7f6e21cc2434dc59bb1a84b0cb", "status": "expired", "expiry_fixture": true}]
+REGISTRATION_STATES_RETRY_OK

@@ -58,6 +58,12 @@ pub enum Error {
     InvalidPassportLimit,
     #[error("invalid registration queue status: expected pending, approved, refused or all")]
     InvalidRegistrationStatus,
+    #[error("invalid business history query")]
+    InvalidHistoryQuery,
+    #[error("invalid business history cursor")]
+    InvalidHistoryCursor,
+    #[error("invalid registration status request")]
+    InvalidRegistrationStatusRequest,
     #[error("invalid application id")]
     InvalidApplicationId,
     #[error("invalid idempotency key")]
@@ -93,6 +99,10 @@ pub enum Error {
         status: StatusCode,
         code: Option<String>,
         detail: Option<String>,
+        /// Numeric `Retry-After` seconds from the upstream problem response, when present.
+        /// This is additive so bridge callers can preserve retry guidance without parsing raw
+        /// headers; existing callers may ignore it with `..`.
+        retry_after: Option<u64>,
     },
     #[error("RataHQ response was not valid JSON")]
     ResponseJson,
@@ -766,6 +776,71 @@ impl AssertionBearer {
         self.get_once(client_id, assertion, &url)
     }
 
+    /// Read the authenticated workload's committed business history. The browser bridge may
+    /// pass its request envelope through unchanged; only the history filter fields are forwarded
+    /// to the versioned API, so browser assertions and identifiers can never become API body
+    /// fields. One supplied assertion is exchanged exactly once and the resulting bearer is
+    /// used for exactly one history request.
+    pub fn get_consumer_history(
+        &self,
+        client_id: &str,
+        assertion: &str,
+        query: &Value,
+    ) -> Result<Value, Error> {
+        let body = history_query_body(query)?;
+        let url = self
+            .origin
+            .join("api/v1/history")
+            .map_err(|_| Error::InvalidOrigin)?;
+        self.post_once(client_id, assertion, &url, &body, None, None, None)
+    }
+
+    /// Read one history event under the same workload authorization as its page query.
+    pub fn get_consumer_history_detail(
+        &self,
+        client_id: &str,
+        assertion: &str,
+        event_id: &str,
+    ) -> Result<Value, Error> {
+        validate_event_id(event_id)?;
+        let url = self
+            .origin
+            .join("api/v1/history/detail")
+            .map_err(|_| Error::InvalidOrigin)?;
+        self.post_once(
+            client_id,
+            assertion,
+            &url,
+            &json!({"event_id": event_id}),
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// Issue a public applicant status challenge. This deliberately bypasses token exchange:
+    /// status proof is a separate capability domain and must never be converted into a workload
+    /// bearer. The body is validated before it leaves the process.
+    pub fn issue_status_challenge(&self, body: &Value) -> Result<Value, Error> {
+        validate_status_challenge_body(body)?;
+        let url = self
+            .origin
+            .join("api/v1/registration-status/challenge")
+            .map_err(|_| Error::InvalidOrigin)?;
+        send_public_post(&self.http, &url, body)
+    }
+
+    /// Consume a dedicated applicant status proof. No token exchange or workload credential is
+    /// involved. The endpoint can only return the public registration status envelope.
+    pub fn check_registration_status(&self, body: &Value) -> Result<Value, Error> {
+        validate_status_check_body(body)?;
+        let url = self
+            .origin
+            .join("api/v1/registration-status")
+            .map_err(|_| Error::InvalidOrigin)?;
+        send_public_post(&self.http, &url, body)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn post_once(
         &self,
@@ -936,6 +1011,15 @@ fn send_post(
         request = request.header("Owner-Presentation-Grant-Id", grant_id);
     }
     parse(request.json(body).send().map_err(|_| Error::Transport)?)
+}
+
+fn send_public_post(http: &Client, url: &Url, body: &Value) -> Result<Value, Error> {
+    parse(
+        http.post(url.clone())
+            .json(body)
+            .send()
+            .map_err(|_| Error::Transport)?,
+    )
 }
 
 impl ConsumerClient {
@@ -1150,6 +1234,47 @@ impl ConsumerClient {
             .join(&format!(
                 "api/v1/management/client-lifecycle-operations/{operation_id}"
             ))
+            .map_err(|_| Error::InvalidOrigin)?;
+        self.get_with_retry(&url)
+    }
+
+    /// Read the manager's tenant-scoped committed business history. The query is the raw
+    /// percent-encoded query component supplied by the bridge; it is validated against the
+    /// endpoint's allowlist before attaching it to the origin URL.
+    pub fn get_operator_history(&self, query: &str) -> Result<Value, Error> {
+        let query = validate_management_history_query(query)?;
+        let mut url = self
+            .origin
+            .join("api/v1/management/history")
+            .map_err(|_| Error::InvalidOrigin)?;
+        if !query.is_empty() {
+            url.set_query(Some(&query));
+        }
+        self.get_with_retry(&url)
+    }
+
+    /// Read one authorized tenant history event.
+    pub fn get_operator_history_detail(&self, event_id: &str) -> Result<Value, Error> {
+        validate_event_id(event_id)?;
+        let url = self
+            .origin
+            .join("api/v1/management/history/")
+            .map_err(|_| Error::InvalidOrigin)?;
+        let mut url = url;
+        url.path_segments_mut()
+            .map_err(|_| Error::InvalidOrigin)?
+            .pop_if_empty()
+            .push(event_id);
+        self.get_with_retry(&url)
+    }
+
+    /// Read the authoritative live client inventory. This is sourced from service authority,
+    /// including clients approved through registration, rather than reconstructed from console
+    /// telemetry or business history.
+    pub fn get_operator_clients(&self) -> Result<Value, Error> {
+        let url = self
+            .origin
+            .join("api/v1/management/clients")
             .map_err(|_| Error::InvalidOrigin)?;
         self.get_with_retry(&url)
     }
@@ -1378,6 +1503,236 @@ fn validate_claim_identifier(value: &str) -> Result<(), Error> {
     validate_contribution_reference(value, 128)
 }
 
+fn validate_event_id(value: &str) -> Result<(), Error> {
+    validate_contribution_reference(value, 256).map_err(|_| Error::InvalidHistoryCursor)
+}
+
+fn validate_management_history_query(query: &str) -> Result<String, Error> {
+    let query = query.strip_prefix('?').unwrap_or(query);
+    if query.len() > 4096 || query.chars().any(char::is_control) {
+        return Err(Error::InvalidHistoryQuery);
+    }
+    if query.is_empty() {
+        return Ok(String::new());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for pair in query.split('&') {
+        let (raw_name, raw_value) = pair.split_once('=').ok_or(Error::InvalidHistoryQuery)?;
+        if raw_name.is_empty() || raw_value.len() > 4096 || raw_value.contains('#') {
+            return Err(Error::InvalidHistoryQuery);
+        }
+        let mut decoded = url::form_urlencoded::parse(pair.as_bytes());
+        let (name, value) = decoded.next().ok_or(Error::InvalidHistoryQuery)?;
+        if decoded.next().is_some()
+            || !matches!(
+                name.as_ref(),
+                "cursor" | "limit" | "from" | "to" | "kind" | "state" | "query"
+            )
+            || !seen.insert(name.to_string())
+            || value.is_empty()
+            || value.chars().any(char::is_control)
+        {
+            return Err(Error::InvalidHistoryQuery);
+        }
+        match name.as_ref() {
+            "cursor" => {
+                if value.len() > 4096
+                    || value
+                        .bytes()
+                        .any(|byte| !(byte.is_ascii_alphanumeric() || b"-_".contains(&byte)))
+                {
+                    return Err(Error::InvalidHistoryCursor);
+                }
+            }
+            "limit" => {
+                let limit = value
+                    .parse::<u16>()
+                    .map_err(|_| Error::InvalidHistoryQuery)?;
+                if !(1..=200).contains(&limit) {
+                    return Err(Error::InvalidHistoryQuery);
+                }
+            }
+            "from" | "to" => {
+                value
+                    .parse::<u64>()
+                    .map_err(|_| Error::InvalidHistoryQuery)?;
+            }
+            "kind" => {
+                if !matches!(
+                    value.as_ref(),
+                    "claim-submitted"
+                        | "lifecycle-changed"
+                        | "client-onboarded"
+                        | "client-rotated"
+                        | "client-disabled"
+                        | "registration-filed"
+                        | "registration-approved"
+                        | "registration-refused"
+                ) {
+                    return Err(Error::InvalidHistoryQuery);
+                }
+            }
+            "state" | "query" => {
+                if value.len() > 512 {
+                    return Err(Error::InvalidHistoryQuery);
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    Ok(query.to_owned())
+}
+
+/// Keep the browser-facing history envelope out of the versioned API body. The BFF is allowed
+/// to send its client/assertion coordinates alongside the filters, but those values are used
+/// only by this method's authentication ceremony. Every actual filter is bounded here as well,
+/// before an HTTP request is made.
+fn history_query_body(query: &Value) -> Result<Value, Error> {
+    let object = query.as_object().ok_or(Error::InvalidHistoryQuery)?;
+    let mut output = serde_json::Map::new();
+    for (name, value) in object {
+        if matches!(name.as_str(), "client_id" | "client_assertion") {
+            continue;
+        }
+        if !matches!(
+            name.as_str(),
+            "cursor"
+                | "limit"
+                | "from_unix_seconds"
+                | "to_unix_seconds"
+                | "kind"
+                | "state"
+                | "query"
+        ) {
+            return Err(Error::InvalidHistoryQuery);
+        }
+        match name.as_str() {
+            "cursor" => {
+                if !value.is_null() {
+                    let cursor = value.as_str().ok_or(Error::InvalidHistoryCursor)?;
+                    if cursor.is_empty()
+                        || cursor.len() > 4096
+                        || cursor
+                            .bytes()
+                            .any(|byte| !(byte.is_ascii_alphanumeric() || b"-_".contains(&byte)))
+                    {
+                        return Err(Error::InvalidHistoryCursor);
+                    }
+                }
+            }
+            "limit" => {
+                let limit = value.as_u64().ok_or(Error::InvalidHistoryQuery)?;
+                if !(1..=200).contains(&limit) {
+                    return Err(Error::InvalidHistoryQuery);
+                }
+            }
+            "from_unix_seconds" | "to_unix_seconds" => {
+                if !value.is_null() && value.as_u64().is_none() {
+                    return Err(Error::InvalidHistoryQuery);
+                }
+            }
+            "kind" => {
+                if let Some(kind) = value.as_str()
+                    && !matches!(
+                        kind,
+                        "claim-submitted"
+                            | "lifecycle-changed"
+                            | "client-onboarded"
+                            | "client-rotated"
+                            | "client-disabled"
+                            | "registration-filed"
+                            | "registration-approved"
+                            | "registration-refused"
+                    )
+                {
+                    return Err(Error::InvalidHistoryQuery);
+                }
+                if !value.is_null() && value.as_str().is_none() {
+                    return Err(Error::InvalidHistoryQuery);
+                }
+            }
+            "state" | "query" => {
+                if let Some(text) = value.as_str() {
+                    if text.is_empty() || text.len() > 512 || text.chars().any(char::is_control) {
+                        return Err(Error::InvalidHistoryQuery);
+                    }
+                } else if !value.is_null() {
+                    return Err(Error::InvalidHistoryQuery);
+                }
+            }
+            _ => unreachable!(),
+        }
+        output.insert(name.clone(), value.clone());
+    }
+    Ok(Value::Object(output))
+}
+
+fn validate_status_challenge_body(body: &Value) -> Result<(), Error> {
+    let object = body
+        .as_object()
+        .ok_or(Error::InvalidRegistrationStatusRequest)?;
+    for key in object.keys() {
+        if !matches!(key.as_str(), "application_id" | "key_id" | "verifying_key") {
+            return Err(Error::InvalidRegistrationStatusRequest);
+        }
+    }
+    let application_id = object
+        .get("application_id")
+        .and_then(Value::as_str)
+        .ok_or(Error::InvalidRegistrationStatusRequest)?;
+    let key_id = object
+        .get("key_id")
+        .and_then(Value::as_str)
+        .ok_or(Error::InvalidRegistrationStatusRequest)?;
+    validate_consumer_identifier(application_id)
+        .map_err(|_| Error::InvalidRegistrationStatusRequest)?;
+    validate_consumer_identifier(key_id).map_err(|_| Error::InvalidRegistrationStatusRequest)?;
+    let encoded = object
+        .get("verifying_key")
+        .and_then(Value::as_str)
+        .ok_or(Error::InvalidRegistrationStatusRequest)?;
+    if encoded.len() != 43
+        || encoded.as_bytes()[42] == b'='
+        || URL_SAFE_NO_PAD
+            .decode(encoded)
+            .map_or(true, |bytes| bytes.len() != 32)
+    {
+        return Err(Error::InvalidRegistrationStatusRequest);
+    }
+    Ok(())
+}
+
+fn validate_status_check_body(body: &Value) -> Result<(), Error> {
+    let object = body
+        .as_object()
+        .ok_or(Error::InvalidRegistrationStatusRequest)?;
+    if object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "challenge_id" | "proof"))
+    {
+        return Err(Error::InvalidRegistrationStatusRequest);
+    }
+    let challenge_id = object
+        .get("challenge_id")
+        .and_then(Value::as_str)
+        .ok_or(Error::InvalidRegistrationStatusRequest)?;
+    let proof = object
+        .get("proof")
+        .and_then(Value::as_str)
+        .ok_or(Error::InvalidRegistrationStatusRequest)?;
+    if challenge_id.is_empty()
+        || challenge_id.len() > 256
+        || challenge_id.chars().any(char::is_control)
+        || proof.is_empty()
+        || proof.len() > 16 * 1024
+        || proof.chars().any(char::is_control)
+        || proof.split('.').count() != 3
+    {
+        return Err(Error::InvalidRegistrationStatusRequest);
+    }
+    Ok(())
+}
+
 fn validate_subject_identifier(value: &str) -> Result<(), Error> {
     validate_contribution_reference(value, 512)
 }
@@ -1519,6 +1874,11 @@ pub fn validate_token_audience_for(origin: &Url, input: &str) -> Result<String, 
 
 fn parse(response: Response) -> Result<Value, Error> {
     let status = response.status();
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok());
     if response
         .content_length()
         .is_some_and(|length| length > MAX_RESPONSE_BYTES)
@@ -1551,6 +1911,7 @@ fn parse(response: Response) -> Result<Value, Error> {
         status,
         code: public("code"),
         detail: public("detail"),
+        retry_after,
     })
 }
 
@@ -1612,6 +1973,17 @@ mod tests {
         write!(
             stream,
             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            bytes.len()
+        )
+        .unwrap();
+        stream.write_all(&bytes).unwrap();
+    }
+
+    fn respond_with_retry_after(mut stream: TcpStream, status: &str, body: Value, seconds: u64) {
+        let bytes = serde_json::to_vec(&body).unwrap();
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nRetry-After: {seconds}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             bytes.len()
         )
         .unwrap();
@@ -1976,6 +2348,35 @@ mod tests {
         assert!(!error.to_string().chars().any(char::is_control), "{error}");
     }
 
+    #[test]
+    fn upstream_retry_after_is_preserved_as_typed_metadata() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = read_request(&stream);
+            respond_with_retry_after(
+                stream,
+                "429 Too Many Requests",
+                json!({"code": "registration-status-capacity-exhausted"}),
+                17,
+            );
+        });
+        let client = cached_test_client(&address);
+        let error = client
+            .get_management_operation(&management_operation_id())
+            .unwrap_err();
+        server.join().unwrap();
+        assert!(matches!(
+            error,
+            Error::Http {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                retry_after: Some(17),
+                ..
+            }
+        ));
+    }
+
     /// Finding 6: the origin is refused, not normalized, when the parser would have to repair
     /// it; IPv6 loopback is an http loopback origin like 127.0.0.1.
     #[test]
@@ -2275,6 +2676,104 @@ mod tests {
                 Err(Error::InvalidProjectionBinding)
             ));
         }
+        assert!(matches!(
+            client.get_operator_history("limit=0"),
+            Err(Error::InvalidHistoryQuery)
+        ));
+        assert!(matches!(
+            client.get_operator_history("query=ok&query=again"),
+            Err(Error::InvalidHistoryQuery)
+        ));
+        let malformed_history = json!({
+            "client_id": "client-one",
+            "client_assertion": "header.payload.signature",
+            "limit": 201,
+        });
+        let bearer = AssertionBearer::new("https://example.test", Duration::from_secs(1)).unwrap();
+        assert!(matches!(
+            bearer.get_consumer_history(
+                "client-one",
+                "header.payload.signature",
+                &malformed_history,
+            ),
+            Err(Error::InvalidHistoryQuery)
+        ));
+        assert!(matches!(
+            bearer.get_consumer_history_detail(
+                "client-one",
+                "header.payload.signature",
+                "line\nbreak",
+            ),
+            Err(Error::InvalidHistoryCursor)
+        ));
+        assert!(matches!(
+            bearer
+                .issue_status_challenge(&json!({"application_id": "bad id", "key_id": "key-one"})),
+            Err(Error::InvalidRegistrationStatusRequest)
+        ));
+        assert!(matches!(
+            bearer.check_registration_status(
+                &json!({"challenge_id": "challenge-one", "proof": "short"})
+            ),
+            Err(Error::InvalidRegistrationStatusRequest)
+        ));
+    }
+
+    #[test]
+    fn public_status_methods_never_exchange_a_workload_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = serve_until(listener, Arc::clone(&stop), |stream| {
+            let (headers, body) = read_request(&stream);
+            assert!(!headers.to_ascii_lowercase().contains("authorization:"));
+            if headers.starts_with("POST /api/v1/registration-status/challenge HTTP/1.1") {
+                assert_eq!(body["application_id"], "application-one");
+                assert_eq!(body["key_id"], "key-one");
+                assert!(body.get("seed").is_none());
+                respond(
+                    stream,
+                    "200 OK",
+                    json!({
+                        "challenge_id":"ch_test",
+                        "nonce":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                        "expires_at_unix_seconds":200,
+                        "proof_audience":"ratahq-registration-status",
+                        "proof_type":"ratahq-registration-status+jwt"
+                    }),
+                );
+            } else {
+                assert!(headers.starts_with("POST /api/v1/registration-status HTTP/1.1"));
+                assert_eq!(body["challenge_id"], "ch_test");
+                assert!(body.get("seed").is_none());
+                respond(
+                    stream,
+                    "200 OK",
+                    json!({"status":"pending","request_id":"req-one"}),
+                );
+            }
+        });
+        let bearer =
+            AssertionBearer::new(&format!("http://{address}"), Duration::from_secs(5)).unwrap();
+        let credential = Credential::generate("application-one", "key-one").unwrap();
+        let public = credential.public().unwrap();
+        let challenge = bearer
+            .issue_status_challenge(&json!({
+                "application_id": public.client_id,
+                "key_id": public.key_id,
+                "verifying_key": URL_SAFE_NO_PAD.encode(public.verifying_key),
+            }))
+            .unwrap();
+        assert_eq!(challenge["challenge_id"], "ch_test");
+        let status = bearer
+            .check_registration_status(&json!({
+                "challenge_id": "ch_test",
+                "proof": "header.claims.signature",
+            }))
+            .unwrap();
+        assert_eq!(status["status"], "pending");
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
     }
 
     #[test]

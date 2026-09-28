@@ -1,0 +1,3 @@
+final-upgrade {"database": {"history": 80, "maximum": 80, "high_water": 80, "migrations": [1, 2, 3]}, "affected_client_events": ["claim-submitted", "client-disabled", "lifecycle-changed", "registration-approved", "registration-filed"], "manager_tenant_scope": true, "original_file_status_after_client_disabled": "approved", "ready": true}
+bff-status-problem-code {"status": 422, "code": "registration-status-invalid"}
+FINAL_UPGRADE_OK

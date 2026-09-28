@@ -1,0 +1,10 @@
+{
+  "join-submit": {
+    "text": "Request already filed",
+    "value": "",
+    "disabled": true
+  },
+  "join-request-result": {
+    "text": "Request filed \u2014 pending operator review.\n\nRequest\n56613daac0bf8020d41edd12eb4448bdf265d3f42bbd23b35f13e459ca4f289b\nApplication\nremedy-564af21f7b\nStatus\npending"
+  }
+}

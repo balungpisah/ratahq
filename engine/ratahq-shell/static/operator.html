@@ -38,14 +38,10 @@
       </nav>
       <nav class="section-nav" id="section-nav" aria-label="Console sections" hidden>
         <a href="#overview">Overview</a>
-        <a href="#activity">Activity</a>
-        <a href="#alerts">Alerts</a>
-        <a href="#traffic">Traffic</a>
-        <a href="#operations">Operations</a>
-        <a href="#approvals">Approvals</a>
-        <a href="#lifecycle">Lifecycle</a>
-        <a href="#disputes">Disputes</a>
-        <a href="#roster">Roster</a>
+        <a href="#approvals">Registrations</a>
+        <a href="#clients">Applications &amp; clients</a>
+        <a href="#history">Business history</a>
+        <a href="#diagnostics">Diagnostics</a>
       </nav>
       <div class="topbar-status" id="topbar-status" hidden>
         <span id="global-health" class="pill" role="status">Sampling</span>
@@ -130,7 +126,7 @@
         <div id="components" class="component-strip" role="group" aria-label="Readiness components"></div>
       </section>
 
-      <div class="console-columns">
+      <div role="group" id="diagnostics" class="console-columns" aria-label="Deployment diagnostics">
         <section id="activity" class="panel" aria-labelledby="activity-title" tabindex="-1">
           <header class="panel-header">
             <h2 id="activity-title"><svg class="icon" aria-hidden="true"><use href="#i-pulse"/></svg>Activity</h2>
@@ -141,7 +137,9 @@
               <button type="button" data-filter="operator" aria-pressed="false">Operator</button>
             </div>
           </header>
-          <ol id="activity-feed" class="feed" role="log" aria-live="polite" aria-relevant="additions" aria-label="Activity, newest first"></ol>
+          <div id="activity-feed-region" class="feed-region" role="log" aria-live="polite" aria-relevant="additions" aria-label="Activity, newest first" tabindex="0">
+            <ol id="activity-feed" class="feed" aria-label="Activity events, newest first"></ol>
+          </div>
           <p id="activity-empty" class="panel-empty" hidden></p>
           <p class="panel-note" id="activity-note">Newest first. This shell's own requests, readiness and alert transitions, and operator actions since it started. Console polling is not recorded.</p>
         </section>
@@ -212,6 +210,21 @@
         </div>
       </section>
 
+      <section id="clients" class="panel" aria-labelledby="clients-title" tabindex="-1">
+        <header class="panel-header">
+          <div>
+            <h2 id="clients-title"><svg class="icon" aria-hidden="true"><use href="#i-users"/></svg>Applications &amp; clients</h2>
+            <p class="panel-note">Live authority inventory from the management origin. Registration approvals remain visible after the shell restarts.</p>
+          </div>
+          <div class="panel-header-actions">
+            <span class="panel-meta" id="clients-meta">Not loaded</span>
+            <button id="clients-refresh" class="secondary-action" type="button">Refresh clients</button>
+          </div>
+        </header>
+        <div id="clients-state" class="inline-result empty-state" role="status" aria-live="polite">Client inventory has not been loaded.</div>
+        <div id="clients-body" class="table-scroll" aria-live="polite"></div>
+      </section>
+
       <section id="approvals" class="panel" aria-labelledby="approvals-title" tabindex="-1">
         <header class="panel-header">
           <h2 id="approvals-title"><svg class="icon" aria-hidden="true"><use href="#i-users"/></svg>Registration approvals</h2>
@@ -238,6 +251,67 @@
             <div id="approvals-result" class="result-panel" aria-live="polite"></div>
           </div>
         </div>
+      </section>
+
+      <section id="history" class="panel" aria-labelledby="history-title" tabindex="-1">
+        <header class="panel-header">
+          <div>
+            <h2 id="history-title"><svg class="icon" aria-hidden="true"><use href="#i-pulse"/></svg>Business history</h2>
+            <p class="panel-note">Committed business actions only. Reads, login attempts, failed writes, credentials, claims, and evidence payloads are excluded.</p>
+          </div>
+          <span class="panel-meta" id="history-meta">Not loaded</span>
+        </header>
+        <form id="history-filter-form" class="history-filters" novalidate>
+          <div class="field">
+            <label for="history-kind">Action</label>
+            <select id="history-kind">
+              <option value="">All actions</option>
+              <option value="claim-submitted">Claim submitted</option>
+              <option value="lifecycle-changed">Lifecycle event</option>
+              <option value="client-onboarded">Client onboarded</option>
+              <option value="client-rotated">Client key rotated</option>
+              <option value="client-disabled">Client disabled</option>
+              <option value="registration-filed">Registration filed</option>
+              <option value="registration-approved">Registration approved</option>
+              <option value="registration-refused">Registration refused</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="history-result-state">Result state</label>
+            <input id="history-result-state" type="text" autocomplete="off" spellcheck="false" placeholder="committed">
+          </div>
+          <div class="field">
+            <label for="history-identifier">Identifier</label>
+            <input id="history-identifier" type="search" autocomplete="off" spellcheck="false" placeholder="client, application, or operation">
+          </div>
+          <div class="field">
+            <label for="history-from">From (UTC)</label>
+            <input id="history-from" type="date" inputmode="numeric">
+          </div>
+          <div class="field">
+            <label for="history-to">Through (UTC)</label>
+            <input id="history-to" type="date" inputmode="numeric">
+          </div>
+          <div class="field">
+            <label for="history-limit">Rows</label>
+            <select id="history-limit">
+              <option value="50" selected>50</option>
+              <option value="100">100</option>
+              <option value="200">200</option>
+            </select>
+          </div>
+          <div class="history-filter-actions">
+            <button id="history-submit" class="primary-action" type="submit">Load history</button>
+            <button id="history-clear" class="secondary-action" type="button">Clear filters</button>
+          </div>
+        </form>
+        <div id="history-state" class="inline-result empty-state" role="status" aria-live="polite">Choose filters, then load the first page.</div>
+        <div id="history-body" class="table-scroll" aria-live="polite"></div>
+        <div class="history-pagination">
+          <span id="history-page" aria-live="polite">No page loaded.</span>
+          <button id="history-next" class="secondary-action" type="button" disabled>Load next page</button>
+        </div>
+        <div id="history-detail" class="result-panel" aria-live="polite"></div>
       </section>
 
       <section id="lifecycle" class="panel" aria-labelledby="lifecycle-title" tabindex="-1">

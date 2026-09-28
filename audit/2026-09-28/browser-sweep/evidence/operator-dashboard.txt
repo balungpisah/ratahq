@@ -1,0 +1,393 @@
+[link @1 href=http://127.0.0.1:56027/operator#console] Skip to console
+  [text] Skip to console
+[banner]
+  [link @2 href=http://127.0.0.1:56027/operator] RataHQ operator console home
+    [text] RataHQ
+  [nav] Surface
+    [text] Operator
+  [nav] Console sections
+    [link @3 href=http://127.0.0.1:56027/operator#overview] Overview
+      [text] Overview
+    [link @4 href=http://127.0.0.1:56027/operator#activity] Activity
+      [text] Activity
+    [link @5 href=http://127.0.0.1:56027/operator#alerts] Alerts
+      [text] Alerts
+    [link @6 href=http://127.0.0.1:56027/operator#traffic] Traffic
+      [text] Traffic
+    [link @7 href=http://127.0.0.1:56027/operator#operations] Operations
+      [text] Operations
+    [link @8 href=http://127.0.0.1:56027/operator#approvals] Approvals
+      [text] Approvals
+    [link @9 href=http://127.0.0.1:56027/operator#lifecycle] Lifecycle
+      [text] Lifecycle
+    [link @10 href=http://127.0.0.1:56027/operator#disputes] Disputes
+      [text] Disputes
+    [link @11 href=http://127.0.0.1:56027/operator#roster] Roster
+      [text] Roster
+  [text] HEALTHY
+  [text] sampled 1s ago
+  [btn @12] Pause
+    [text] Pause
+  [btn @13] Lock
+    [text] Lock
+[main]
+  [h1] Deployment overview
+    [text] Deployment overview
+  [text] Healthy · nothing firing
+  [li]
+    [text] 7 rules evaluated, all ok. Nothing needs you right now.
+  [p]
+    [text] sampled 10:39:21Z
+  [p]
+    [text] SHELL
+    [text] THIS PROCESS
+  [text] Live
+  [text] Version
+  [text] 0.1.0
+  [text] Up
+  [text] 1m 44s
+  [text] Started
+  [text] 2026-09-28 10:37:38Z
+  [p]
+    [text] EDGE READINESS
+    [text] /READYZ
+  [text] Ready
+  [text] HTTP
+  [text] 200
+  [text] Latency
+  [text] 4 ms
+  [text] Origin
+  [text] http://127.0.0.1:56026
+  [p]
+    [text] MANAGEMENT ORIGIN
+    [text] /READYZ
+  [text] Ready
+  [text] HTTP
+  [text] 200
+  [text] Latency
+  [text] 3 ms
+  [text] Origin
+  [text] tunnel origin (server-side)
+  [p]
+    [text] RATAHQ PROCESS
+    [text] /METRICS
+  [text] Serving
+  [text] Version
+  [text] 0.1.0
+  [text] Up
+  [text] 1m 45s
+  [text] Started
+  [text] 2026-09-28 10:37:37Z
+  [text] accepting
+  [text] healthy
+  [text] database
+  [text] healthy
+  [text] service
+  [text] healthy
+  [text] clock
+  [text] healthy
+  [text] clock drift
+  [text] +0.000 s
+  [text] clock steps
+  [text] 0 back · 0 fwd
+  [h2] Activity
+    [text] Activity
+  [btn @14] All
+    [text] All
+  [btn @15] Problems
+    [text] Problems
+  [btn @16] State changes
+    [text] State changes
+  [btn @17] Operator
+    [text] Operator
+  [text] 10:39:20Z
+  [text] request
+  [text] POST
+  [text]  /operator/session
+  [text] 200
+  [text] 3 ms · rqh-fc1c43c005320daa
+  [text] 10:39:20Z
+  [text] request
+  [text] POST
+  [text]  /operator/session
+  [text] 401
+  [text] 0 ms · rqh-050c198b6c438911
+  [text] 10:39:20Z
+  [text] request
+  [text] GET
+  [text]  /operator/session
+  [text] 401
+  [text] 8 ms · rqh-c96f035c274cf46c
+  [p]
+    [text] Newest first. This shell's own requests, readiness and alert transitions, and operator actions since it started. Console polling is not recorded.
+  [h2] Alerts
+    [text] Alerts
+  [text] 0 firing · 19 rules
+  [table]
+    [colheader] STATE
+      [text] STATE
+    [colheader] RULE
+      [text] RULE
+    [colheader] SEV
+      [text] SEV
+    [colheader] SINCE
+      [text] SINCE
+    [text] ok
+    [text] RataHQTargetDown
+    [text] RataHQ process is not scrapeable
+    [text] page
+    [text] 10:39:21Z
+    [text] ok
+    [text] RataHQNotAccepting
+    [text] RataHQ has withdrawn from readiness
+    [text] page
+    [text] 10:39:21Z
+    [text] ok
+    [text] RataHQDatabaseUnhealthy
+    [text] RataHQ cannot verify its PostgreSQL runtime posture
+    [text] page
+    [text] 10:39:21Z
+    [text] ok
+    [text] RataHQServicePoisoned
+    [text] RataHQ owning service is poisoned; the process is exiting for supervisor restart
+    [text] page
+    [text] 10:39:21Z
+    [text] ok
+    [text] RataHQClockStepped
+    [text] Host wall clock stepped beyond tolerance
+    [text] page
+    [text] 10:39:21Z
+    [text] ok
+    [text] RataHQClockDrifting
+    [text] Wall clock is drifting against the monotonic clock
+    [text] warn
+    [text] 10:39:21Z
+    [text] ok
+    [text] ShellEdgeNotReady
+    [text] The shell cannot reach a ready public API edge
+    [text] page
+    [text] 10:39:21Z
+  [text] 12 rate-window rules: evaluated in Prometheus only, not here
+  [p]
+    [text] Evaluated by this shell from live gauges on each sample, without
+    [text] for:
+    [text]  windows. Rate-based rules run in Prometheus only. Alertmanager routing and silences: not exposed by this build.
+  [h2] Consumer traffic
+    [text] Consumer traffic
+  [text] sampled 10:39:21Z
+  [p]
+    [text] Requests by route
+  [table]
+    [colheader] ROUTE
+      [text] ROUTE
+    [colheader] STATUS
+      [text] STATUS
+    [colheader] COUNT
+      [text] COUNT
+    [text] POST /api/v1/contribution/typed-claims
+    [text] 200
+    [text] 6
+    [text] GET /api/v1/passport/subjects/{subject}/projection
+    [text] 200
+    [text] 3
+    [text] POST /api/v1/token
+    [text] 200
+    [text] 2
+    [text] GET /api/v1/contribution/claims/{claim_id}/dispute-state
+    [text] 200
+    [text] 1
+    [text] POST /api/v1/contribution/lifecycle-events
+    [text] 200
+    [text] 1
+    [text] POST /api/v1/management/applications
+    [text] 200
+    [text] 1
+    [text] GET /api/v1/passport/subjects/{subject}/projection
+    [text] 422
+    [text] 1
+    [text] POST /api/v1/registration-requests
+    [text] 200
+    [text] 1
+  [p]
+    [text] Typed problems by code
+  [table]
+    [colheader] CODE
+      [text] CODE
+    [colheader] COUNT
+      [text] COUNT
+    [text] owner-presentation-refused
+    [text] 1
+  [p]
+    [text] Latency by route
+  [table]
+    [colheader] ROUTE
+      [text] ROUTE
+    [colheader] N
+      [text] N
+    [colheader] MEAN
+      [text] MEAN
+    [colheader] P95 ≤
+      [text] P95 ≤
+    [text] /api/v1/contribution/claims/{claim_id}/dispute-state
+    [text] 1
+    [text] 3.64 ms
+    [text] 5.00 ms
+    [text] /api/v1/contribution/lifecycle-events
+    [text] 1
+    [text] 36.1 ms
+    [text] 50.0 ms
+    [text] /api/v1/contribution/typed-claims
+    [text] 6
+    [text] 59.9 ms
+    [text] 100.0 ms
+    [text] /api/v1/management/applications
+    [text] 1
+    [text] 24.5 ms
+    [text] 25.0 ms
+    [text] /api/v1/passport/subjects/{subject}/projection
+    [text] 4
+    [text] 28.6 ms
+    [text] 50.0 ms
+    [text] /api/v1/registration-requests
+    [text] 1
+    [text] 56.4 ms
+    [text] 100.0 ms
+    [text] /api/v1/token
+    [text] 2
+    [text] 41.8 ms
+    [text] 100.0 ms
+  [p]
+    [text] Counters since the RataHQ process started, read from its
+    [text] /metrics
+    [text] .
+  [h2] Operations
+    [text] Operations
+  [text] 0 of last 100
+  [form]
+    [h3] Onboard a preapproved application
+      [text] Onboard a preapproved application
+    [text] Application ID
+    [input @18] Application ID
+    [p]
+      [text] Must already be in the deployed management bootstrap. Onboarding activates it; it does not approve it.
+    [text] Idempotency key
+    [input @19] Idempotency key
+      [text] f253870d8d1628db82cebb337edd32a4
+    [btn @20] Generate a new idempotency key
+    [p]
+      [text] Kept after a refusal so a retry is the same request. Replaced after success.
+    [btn @21] Review onboarding…
+      [text] Review onboarding…
+  [form]
+    [h3] Look up an operation
+      [text] Look up an operation
+    [text] Operation ID
+    [text] (64 lowercase hex)
+    [input @22] Operation ID (64 lowercase hex)
+    [btn @23] Read operation
+      [text] Read operation
+  [p]
+    [text] Submitted through this shell since it started
+  [p]
+    [text] No management writes have been submitted through this shell since it started.
+  [h2] Registration approvals
+    [text] Registration approvals
+  [form]
+    [h3] Queue
+      [text] Queue
+    [text] Show
+    [select @24] Show
+      [option @25] Pending
+      [option @26] Approved
+      [option @27] Refused
+      [option @28] All
+    [btn @29] Refresh queue
+      [text] Refresh queue
+    [p]
+      [text] Approving creates the application, client, grant, and seeded authority under this deployment's manager tenant. Refusing needs a reason.
+  [h3] Requests
+    [text] Requests
+  [h2] Client lifecycle
+    [text] Client lifecycle
+  [form]
+    [h3] Rotate a key or disable authority
+      [text] Rotate a key or disable authority
+    [text] Client ID
+    [input @30] Client ID
+    [text] Action
+    [radio @31 checked] Rotate key
+    [radio @32 unchecked] Disable authority
+    [text] New key ID
+    [input @33] New key ID
+    [text] New verifying key
+    [text] (43 unpadded base64url characters)
+    [input @34] New verifying key (43 unpadded base64url characters)
+    [p]
+      [text] The public half only. The matching seed never leaves the workload.
+    [text] Expected epochs
+    [text] (compare-and-swap: take them from the last result)
+    [text] Client
+    [spinbutton @35] Client
+    [text] Key
+    [spinbutton @36] Key
+    [text] Grant
+    [spinbutton @37] Grant
+    [p]
+      [text] A change applies only when these match the live registration; a mismatch is refused without writing.
+    [text] Idempotency key
+    [input @38] Idempotency key
+      [text] a693b756f5c374b5d266da52a354f16c
+    [btn @39] Generate a new idempotency key
+    [p]
+      [text] Kept after a refusal so a retry is the same request. Replaced after success.
+    [btn @40] Review lifecycle change…
+      [text] Review lifecycle change…
+  [form]
+    [h3] Look up a lifecycle operation
+      [text] Look up a lifecycle operation
+    [text] Operation ID
+    [text] (64 lowercase hex)
+    [input @41] Operation ID (64 lowercase hex)
+    [btn @42] Read operation
+      [text] Read operation
+  [p]
+    [text] Submissions are journaled in Operations with action
+    [text] client-lifecycle
+    [text] . Disabling revokes the client's authority; rotate to a new key instead when the client stays active.
+  [h2] Disputes
+    [text] Disputes
+  [form]
+    [h3] Read a claim's dispute state
+      [text] Read a claim's dispute state
+    [text] Claim ID
+    [input @43] Claim ID
+    [btn @44] Read dispute state
+      [text] Read dispute state
+  [h2] Roster
+    [text] Roster
+  [text] what this shell knows
+  [p]
+    [text] Shell workload identity
+  [text] Client ID
+  [text] client-local-management
+  [text] Key ID
+  [text] key-local-management
+  [text] Token audience
+  [text] https://api.ratahq.test/api/v1/token
+  [text] Public origin
+  [text] http://127.0.0.1:56026
+  [text] Management
+  [text] enabled
+  [text] Shell version
+  [text] 0.1.0
+  [p]
+    [text] Applications seen by this shell
+  [p]
+    [text] No applications seen by this shell since it started.
+  [text] —
+  [text] Full client and application roster: not exposed by this build
+[footer]
+  [p]
+    [text] RataHQ shell · operator console
+  [p]
+    [text] Read-only telemetry comes from this shell and the management origin. Workload credentials never reach the browser.

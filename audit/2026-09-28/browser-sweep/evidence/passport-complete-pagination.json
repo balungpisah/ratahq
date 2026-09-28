@@ -1,0 +1,73 @@
+[
+  {
+    "status": "200 OK",
+    "page": "After cursor: start \u00b7 next cursor: receipt-demo-0ac66d9339ec3779",
+    "nextDisabled": false,
+    "ids": [
+      "receipt-browser-double-submit",
+      "receipt-demo-0ac66d9339ec3779"
+    ]
+  },
+  {
+    "status": "200 OK",
+    "page": "After cursor: receipt-demo-0ac66d9339ec3779 \u00b7 next cursor: receipt-demo-1a767a01c6e8af97",
+    "nextDisabled": false,
+    "ids": [
+      "receipt-demo-0b977faca250feae",
+      "receipt-demo-1a767a01c6e8af97"
+    ]
+  },
+  {
+    "status": "200 OK",
+    "page": "After cursor: receipt-demo-1a767a01c6e8af97 \u00b7 next cursor: receipt-demo-3470f99f28eb3b8d",
+    "nextDisabled": false,
+    "ids": [
+      "receipt-demo-2403f16ca604debf",
+      "receipt-demo-3470f99f28eb3b8d"
+    ]
+  },
+  {
+    "status": "200 OK",
+    "page": "After cursor: receipt-demo-3470f99f28eb3b8d \u00b7 next cursor: receipt-demo-743ef9cc66135ed5",
+    "nextDisabled": false,
+    "ids": [
+      "receipt-demo-694c570c9012356d",
+      "receipt-demo-743ef9cc66135ed5"
+    ]
+  },
+  {
+    "status": "200 OK",
+    "page": "After cursor: receipt-demo-743ef9cc66135ed5 \u00b7 next cursor: receipt-demo-af805fa1f3a3b9f6",
+    "nextDisabled": false,
+    "ids": [
+      "receipt-demo-8fcb0faee4cb6748",
+      "receipt-demo-af805fa1f3a3b9f6"
+    ]
+  },
+  {
+    "status": "200 OK",
+    "page": "After cursor: receipt-demo-af805fa1f3a3b9f6 \u00b7 next cursor: receipt-demo-c29d7501044a94cd",
+    "nextDisabled": false,
+    "ids": [
+      "receipt-demo-c292a47000a35f0f",
+      "receipt-demo-c29d7501044a94cd"
+    ]
+  },
+  {
+    "status": "200 OK",
+    "page": "After cursor: receipt-demo-c29d7501044a94cd \u00b7 next cursor: receipt-demo-e82dc2d453079efa",
+    "nextDisabled": false,
+    "ids": [
+      "receipt-demo-de6b195ee9e51b37",
+      "receipt-demo-e82dc2d453079efa"
+    ]
+  },
+  {
+    "status": "200 OK",
+    "page": "After cursor: receipt-demo-e82dc2d453079efa \u00b7 next cursor: none",
+    "nextDisabled": true,
+    "ids": [
+      "receipt-demo-f42e3933e8616f6e"
+    ]
+  }
+]

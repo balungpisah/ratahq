@@ -1,0 +1,38 @@
+{
+  "server": {
+    "command": "python3 -m http.server 8795",
+    "working_directory": "engine/ratahq-shell",
+    "preview_base": "http://127.0.0.1:8795/static",
+    "browser": "GhostChrome 0.7.1 Chromium"
+  },
+  "routes": [
+    { "page": "landing", "viewport": 390, "scroll_width": 390, "body_width": 390, "screenshot": "landing-390-current.png" },
+    { "page": "landing", "viewport": 1366, "scroll_width": 1366, "body_width": 1366, "screenshot": "landing-1366-current.png" },
+    { "page": "index", "viewport": 390, "scroll_width": 390, "body_width": 390, "screenshot": "index-390-current.png" },
+    { "page": "index", "viewport": 1366, "scroll_width": 1366, "body_width": 1366, "screenshot": "index-1366-current.png" },
+    { "page": "join", "viewport": 390, "scroll_width": 390, "body_width": 390, "screenshot": "join-390-current.png" },
+    { "page": "join", "viewport": 1366, "scroll_width": 1366, "body_width": 1366, "screenshot": "join-1366-current.png" },
+    { "page": "consumer", "viewport": 390, "scroll_width": 390, "body_width": 390, "screenshot": "consumer-390-current.png" },
+    { "page": "consumer", "viewport": 1366, "scroll_width": 1366, "body_width": 1366, "screenshot": "consumer-1366-current.png" },
+    { "page": "operator", "viewport": 390, "scroll_width": 390, "body_width": 390, "screenshot": "operator-390-current.png" },
+    { "page": "operator", "viewport": 1366, "scroll_width": 1366, "body_width": 1366, "screenshot": "operator-1366-current.png" }
+  ],
+  "inspected": [
+    "landing-390-current.png",
+    "landing-1366-current.png",
+    "index-390-current.png",
+    "index-1366-current.png",
+    "join-390-current.png",
+    "join-1366-current.png",
+    "consumer-390-current.png",
+    "consumer-1366-current.png",
+    "consumer-overview-1366-current.png",
+    "operator-390-current.png",
+    "operator-1366-current.png"
+  ],
+  "notes": [
+    "Static preview uses local HTML/CSS only; it does not establish backend or BFF behavior.",
+    "The locked operator view is the only state available without the real operator fixture; live dashboard verification remains pending.",
+    "The consumer surface still contains a Workbench navigation link in its owner HTML; the public navigation integration check must remove or gate that link before the final visual gate can pass."
+  ]
+}

@@ -1,0 +1,5 @@
+   Compiling ratahq-service v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-service)
+   Compiling ratahq-consumer-client v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-consumer-client)
+   Compiling ratahq-api v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-api)
+   Compiling ratahq-shell v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-shell)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 14.86s

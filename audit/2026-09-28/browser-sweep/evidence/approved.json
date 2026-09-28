@@ -1,0 +1,11 @@
+{
+  "approvals-result": {
+    "text": "Decision recorded\n\nApplication\nbrowser-sweep-app\nDecision\napproved\nClient\nclient-browser-sweep-app\nOperation\n258d9bc83a5b2bd1120dda9bb85cb854e015134bbf91044529ac70dcb388d448\nRequest\nrqh-b3e213f0cdd154d6\nRaw response"
+  },
+  "approvals-list": {
+    "text": "No requests in this view."
+  },
+  "roster-apps": {
+    "text": "No applications seen by this shell since it started."
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "exchange-state": {
+    "text": "Local input error\nClaim JSON"
+  },
+  "response-status": {
+    "text": "Not received"
+  },
+  "response-output": {
+    "text": "Expected property name or '}' in JSON at position 1 (line 1 column 2)"
+  }
+}

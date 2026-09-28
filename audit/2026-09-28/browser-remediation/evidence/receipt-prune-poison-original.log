@@ -1,0 +1,6 @@
+{"code":"idempotency-conflict","duration_ms":34,"event":"http-request","level":"warn","method":"POST","request_id":"rqh-8d096dca1abfabc9","route":"/api/v1/contribution/typed-claims","status":409,"ts":1790610707.913084}
+{"event":"service-poisoned","level":"error","ts":1790610707.952442}
+{"event":"shutdown-begin","level":"info","reason":"poisoned","ts":1790610707.953242}
+{"event":"shutdown-complete","level":"error","outcome":"durable service became poisoned; restart required","shutdown_ms":0,"ts":1790610707.954209}
+{"event":"process-refused","level":"error","reason":"durable service became poisoned; restart required","ts":1790610707.954608}
+ratahq-api refused: durable service became poisoned; restart required

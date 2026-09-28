@@ -1,0 +1,76 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.49s
+     Running tests/consumer_restart_replay.rs (engine/target/debug/deps/consumer_restart_replay-0aa4a5c19cc06b1b)
+
+running 29 tests
+test a_consumer_write_proven_not_committed_is_retryable_without_poisoning ... ok
+test ambiguous_contribution_success_preserves_replay_but_fences_stale_passport_reads ... ok
+test complete_service_state_is_atomic_and_durable ... ok
+test bootstrap_reinstall_accepts_registration_approved_clients_after_restart ... ok
+test contribution_rows_without_a_complete_snapshot_refuse_start_and_restore ... ok
+test contribution_chain_refuses_changed_head_missing_or_extra_rows_without_writing ... ok
+test corrupt_event_preflight_refuses_without_hiding_a_committed_operation_replay ... ok
+test overlapping_operation_retry_preserves_its_live_checkpoint ... ok
+test corrupted_contribution_rows_refuse_reads_and_write_preflights_without_hydrating_at_start ... ok
+test passport_and_dispute_reads_refuse_payload_projection_disagreement ... ok
+test passport_capability_cannot_cross_instances_even_with_identical_store_and_authority ... ok
+test passport_decodes_only_the_cursor_bounded_page_and_its_lookahead ... ok
+test passport_in_flight_lifecycle_read_keeps_its_coherent_old_snapshot ... ok
+test passport_preserves_count_width_boundaries_without_wrapping ... ok
+test passport_poison_during_fetch_refuses_success_and_store_failure ... ok
+test passport_public_read_resamples_expiry_before_releasing_success_or_store_failure ... ok
+test passport_refuses_foreign_scope_disordered_and_out_of_bound_store_pages ... ok
+test passport_refuses_missing_rolled_back_and_external_snapshot_revisions ... ok
+test refused_cancelled_and_ambiguous_commands_preserve_one_lineage ... ok
+test passport_revocation_during_fetch_refuses_success_and_decode_failure ... ok
+test registration_queue_survives_restart ... ok
+test remediation_persist_02_cancellation_revocation_poisons_before_store_read ... ok
+test remediation_persist_02_clean_restart_restores_authoritative_access ... ok
+test remediation_persist_02_unobservable_revocation_poisons_before_store_read ... ok
+test restart_revalidates_complete_authority_and_refuses_bad_composites ... ok
+test remediation_sec_05_atomic_lifecycle_separates_pending_work_from_terminal_poison ... ok
+test subject_epochs_derive_from_first_admission_and_survive_withdrawal_and_restart ... ok
+test unavailable_contribution_reads_refuse_queries_and_startup_without_mutation ... ok
+test sealed_authority_size_is_flat_between_consecutive_admissions ... ok
+
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.92s
+
+     Running tests/consumer_service_journey.rs (engine/target/debug/deps/consumer_service_journey-c24b1cfc986201a7)
+
+running 35 tests
+test bounded_admission_and_service_derived_coordinates_fail_closed ... ok
+test bounded_onboarding_packages_are_exact_and_one_use ... ok
+test computation_separates_direct_evidence_from_contextual_abstention ... ok
+test complete_admission_provenance_is_deterministic_and_durable ... ok
+test expired_operation_rows_are_absent_before_the_purge_reaches_them ... ok
+test cross_tenant_replay_and_management_refuse_without_mutation ... ok
+test lifecycle_authority_is_tenant_scoped_and_fail_closed ... ok
+test lifecycle_identifiers_share_the_claim_id_bound ... ok
+test lifecycle_retry_conflict_and_restart_are_exact ... ok
+test malformed_rotated_key_and_noncanonical_idempotency_refuse ... ok
+test management_lifecycle_rotates_and_revokes_durably ... ok
+test management_onboards_and_consumers_cannot_widen_authority ... ok
+test operation_read_through_another_kind_is_absent_not_unreadable ... ok
+test passport_keeps_purpose_confidentiality_and_empty_match_semantics ... ok
+test passport_pages_keep_global_counts_and_latest_lifecycle_dispositions ... ok
+test lifecycle_history_per_claim_is_bounded ... ok
+test per_client_retention_shares_survive_restart_and_isolate_noisy_neighbors ... ok
+test registration_file_approve_first_call ... ok
+test registration_filing_conflicts_and_rechecks_at_decision ... ok
+test registration_filing_validates_applicant_input ... ok
+test registration_management_plane_requires_management_scope ... ok
+test passport_pages_split_large_claims_by_stored_bytes_without_loss ... ok
+test registration_queue_capacity_frees_when_pending_requests_lapse ... ok
+test registration_refuse_records_reason_and_conflicts ... ok
+test remediation_persist_01_active_finality_remains_eligible_and_terminal ... ok
+test remediation_persist_01_dispute_cannot_resurrect_ineligible_claims ... ok
+test remediation_persist_01_inactive_finality_keeps_projection_excluded ... ok
+test remediation_persist_01_repeat_dispute_is_refused ... ok
+test registration_queue_exhausted_at_capacity ... ok
+test remediation_persist_01_supersession_cannot_double_count_after_finality ... ok
+test remediation_persist_01_restart_preserves_finality_disposition ... ok
+test retry_conflict_stale_and_isolation_outcomes_are_typed ... ok
+test token_exchange_preverification_is_read_only_and_matches_commit_refusals ... ok
+test remediation_persist_01_supersession_requires_an_eligible_same_subject_replacement ... ok
+test two_live_tenants_are_mutually_isolated ... ok
+
+test result: ok. 35 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.23s

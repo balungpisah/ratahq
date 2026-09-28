@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:registration-status-challenge-request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["application_id", "key_id", "verifying_key"],
+  "properties": {
+    "application_id": {"$ref": "common.schema.json#/$defs/identifier"},
+    "key_id": {"$ref": "common.schema.json#/$defs/identifier"},
+    "verifying_key": {"type": "string", "minLength": 43, "maxLength": 43, "pattern": "^[A-Za-z0-9_-]{43}$"}
+  }
+}

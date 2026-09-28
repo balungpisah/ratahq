@@ -1,0 +1,8 @@
+{
+  "roster-apps": {
+    "text": "APPLICATION\tLATEST OUTCOME\tSEEN\napplication-local-demo\t\nrefused\n\t10:42:52Z"
+  },
+  "operations-body": {
+    "text": "SUBMITTED\tACTION\tSUBJECT\tOUTCOME\tOPERATION\tLAST STATE\t\n10:43:07Z\tclient-lifecycle\tclient-browser-sweep-app\t\nrefused \u00b7 client-lifecycle-stale\n\tnone issued\t\u2014\t\n10:42:52Z\tonboard\tapplication-local-demo\t\nrefused \u00b7 application-onboarding-closed\n\tnone issued\t\u2014\t\n10:40:03Z\tregistration-approve\tbrowser-sweep-app\t\naccepted\n\t258d9bc83a5b\u2026\tapproved\tCheck"
+  }
+}

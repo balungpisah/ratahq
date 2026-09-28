@@ -1,0 +1,10 @@
+{
+  "poll-toggle": {
+    "text": "Resume",
+    "value": "",
+    "disabled": false
+  },
+  "sample-state": {
+    "text": "paused \u00b7 last 4s ago"
+  }
+}

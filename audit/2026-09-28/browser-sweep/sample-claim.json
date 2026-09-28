@@ -1,0 +1,36 @@
+{
+  "intended_use": "living_record",
+  "subject": "subject-demo-alex",
+  "recorded_at": "2026-09-28T10:39:07.720Z",
+  "receipt": "receipt-demo-de6b195ee9e51b37",
+  "context_ref": "context-local-demo",
+  "contest_path": "demo://subjects/subject-demo-alex/cases/de6b195ee9e51b37",
+  "sensitivity": "member-visible",
+  "period": {
+    "from": "2026-09-28T00:00:00.000Z",
+    "to": "2026-09-28T23:59:59.000Z"
+  },
+  "signal_type": "community:appreciation/v1",
+  "category": "reaction",
+  "authority": "human",
+  "actor": "subject-demo-morgan",
+  "claim": "Alex's context note helped me make a safer decision.",
+  "value": {
+    "sentiment": "positive",
+    "response": "appreciation"
+  },
+  "incentive_context": {
+    "mechanisms": [
+      "relatedness",
+      "meaning"
+    ],
+    "description": "The community invites acknowledgements after a decision note is used."
+  },
+  "evidence": [
+    "demo://community/decision-notes/42"
+  ],
+  "entitlement": "member who used the cited note",
+  "vantage": "direct",
+  "known_gaps": "the response describes one member's experience",
+  "claimed_at": "2026-09-28T10:39:07.720Z"
+}

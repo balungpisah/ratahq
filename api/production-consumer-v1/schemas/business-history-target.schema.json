@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:business-history-target",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["resource_type", "resource_id"],
+  "properties": {
+    "resource_type": {"type": "string", "minLength": 1, "maxLength": 128},
+    "resource_id": {"type": "string", "minLength": 1, "maxLength": 512},
+    "secondary_id": {"type": ["string", "null"], "maxLength": 512}
+  }
+}

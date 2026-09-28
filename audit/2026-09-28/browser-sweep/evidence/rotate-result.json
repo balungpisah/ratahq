@@ -1,0 +1,10 @@
+{
+  "lifecycle-result": {
+    "text": "Not sent\n\nReason\nVerifying key must be 43 unpadded base64url characters."
+  },
+  "lifecycle-lookup-id": {
+    "text": "",
+    "value": "",
+    "disabled": false
+  }
+}

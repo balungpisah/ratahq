@@ -1,0 +1,177 @@
+[
+  {
+    "id": "B01",
+    "passed": true,
+    "observation": "Complete Passport pages contain 57 records; downloaded JSON preserves long text and full response.",
+    "evidence": [
+      "evidence/B01-complete-paginated-projection.json"
+    ]
+  },
+  {
+    "id": "B02",
+    "passed": true,
+    "observation": "Immediate double activation sends one mutation.",
+    "evidence": [
+      "evidence/B02-duplicate-submit.json"
+    ]
+  },
+  {
+    "id": "B03",
+    "passed": true,
+    "observation": "Lock during delayed real verification stays locked after the response arrives.",
+    "evidence": [
+      "evidence/B03-lock-generation.json"
+    ]
+  },
+  {
+    "id": "B04",
+    "passed": true,
+    "observation": "All five surfaces fit 320/390/768/1366/1920 pixels and 200% CSS enlargement.",
+    "evidence": [
+      "evidence/responsive-layout.json",
+      "evidence/layout-failures.json",
+      "evidence/css-zoom-operator.json"
+    ]
+  },
+  {
+    "id": "B05",
+    "passed": true,
+    "observation": "Real Correction with null replacement succeeds; invalid replacement is blocked locally.",
+    "evidence": [
+      "evidence/B05-live-correction-null.json",
+      "evidence/B05-correction-validation-frontend.json"
+    ]
+  },
+  {
+    "id": "B06",
+    "passed": true,
+    "observation": "Public landing has no dead Workbench link; disabled route returns404 and enabled development route200.",
+    "evidence": [
+      "evidence/B06-public-navigation.json"
+    ]
+  },
+  {
+    "id": "B07",
+    "passed": true,
+    "observation": "Check after reload requests the typed registration record and returns approved200.",
+    "evidence": [
+      "evidence/B07-reloaded-approval-check.json"
+    ]
+  },
+  {
+    "id": "B08",
+    "passed": true,
+    "observation": "Real mutation result includes claim identity, state, epoch and handoff.",
+    "evidence": [
+      "evidence/B08-live-result.json"
+    ]
+  },
+  {
+    "id": "B09",
+    "passed": true,
+    "observation": "Real disabled client receives invalid-client; console clears identity and locks writes.",
+    "evidence": [
+      "evidence/B09-revoked-client-lock.json"
+    ]
+  },
+  {
+    "id": "B10",
+    "passed": true,
+    "observation": "Lost committed response is unknown, then exact-key authorized history reconciliation resolves it.",
+    "evidence": [
+      "evidence/B10-unknown-outcome.json",
+      "evidence/unknown-reconciled-exact-key.json"
+    ]
+  },
+  {
+    "id": "B11",
+    "passed": true,
+    "observation": "All five axe scans have zero violations; gradient/clipped operator text manually measured at >=5.15:1.",
+    "evidence": [
+      "evidence/axe-landing.json",
+      "evidence/axe-workbench.json",
+      "evidence/axe-join.json",
+      "evidence/axe-consumer.json",
+      "evidence/axe-operator.json",
+      "evidence/operator-manual-contrast.json"
+    ]
+  },
+  {
+    "id": "B12",
+    "passed": true,
+    "observation": "Static DOM semantics and axe checks pass; regions, lists and tables use appropriate labels/roles.",
+    "evidence": [
+      "evidence/static-1.log",
+      "evidence/axe-operator.json"
+    ]
+  },
+  {
+    "id": "B13",
+    "passed": true,
+    "observation": "Re-downloading filed credentials keeps submission disabled; timestamp-only retry replays and semantic changes409.",
+    "evidence": [
+      "evidence/B13-filed-download.json",
+      "evidence/registration-retry-refused-expired.json"
+    ]
+  },
+  {
+    "id": "B14",
+    "passed": true,
+    "observation": "All six guided claim templates successfully submit against the real API.",
+    "evidence": [
+      "evidence/B14-six-guided-templates.json"
+    ]
+  },
+  {
+    "id": "B15",
+    "passed": true,
+    "observation": "Approved applicant appears in authoritative client inventory.",
+    "evidence": [
+      "evidence/B15-approved-inventory.json"
+    ]
+  },
+  {
+    "id": "B16",
+    "passed": true,
+    "observation": "Initial queue loads automatically; refresh preserves draft, focus and selection, including failed refresh.",
+    "evidence": [
+      "evidence/B16-initial-queue.json",
+      "evidence/frontend-regressions.json"
+    ]
+  },
+  {
+    "id": "B17",
+    "passed": true,
+    "observation": "Real workbench mutations show adjacent complete results.",
+    "evidence": [
+      "evidence/B17-live-local-workbench-feedback.json"
+    ]
+  },
+  {
+    "id": "B18",
+    "passed": true,
+    "observation": "Blank UTC date blocks transport and focuses field; unsafe epochs and reversed ranges blocked.",
+    "evidence": [
+      "evidence/B18-live-empty-date.json",
+      "evidence/B18-empty-date-frontend.json",
+      "evidence/frontend-regressions.json"
+    ]
+  },
+  {
+    "id": "B19",
+    "passed": true,
+    "observation": "Failed later-page projection clears cursor, navigation and status together.",
+    "evidence": [
+      "evidence/B19-live-pagination-error.json",
+      "evidence/B19-failed-third-page-frontend.json"
+    ]
+  },
+  {
+    "id": "B20",
+    "passed": true,
+    "observation": "Real rate limit returns429 plus Retry-After and filing UI explains wait.",
+    "evidence": [
+      "evidence/B20-live-retry-after.json"
+    ]
+  }
+]

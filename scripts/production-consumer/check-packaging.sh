@@ -35,7 +35,8 @@ owned_containers=()
 
 cleanup() {
     local resource actual
-    set +e
+    # Bash 3 treats an empty array as unset under nounset, including in EXIT traps.
+    set +eu
     for resource in "${owned_containers[@]}"; do
         actual=$(docker container inspect --format "{{ index .Config.Labels \"$OWNER_LABEL_KEY\" }}" "$resource" 2>/dev/null)
         if [ "$actual" = "$suffix" ]; then

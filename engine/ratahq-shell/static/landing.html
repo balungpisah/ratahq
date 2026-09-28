@@ -3,8 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="RataHQ is portable trust infrastructure. A durable ledger of scoped assertions helps trust earned somewhere become a start somewhere new.">
-  <title>RataHQ · Portable trust infrastructure</title>
+  <meta name="description" content="RataHQ gives integration teams a documented, scoped trust record with browser based registration and a signed consumer console.">
+  <meta name="theme-color" content="#0c1213">
+  <title>RataHQ · Integration trust records</title>
   <link rel="stylesheet" href="/static/app.css">
 </head>
 <body class="landing">
@@ -15,9 +16,8 @@
         <svg class="icon brand-mark" viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="2.5" width="15" height="15" rx="3"/><circle cx="10" cy="10" r="2.6" fill="currentColor" stroke="none"/></svg>
         <span>RataHQ</span>
       </a>
-      <div class="surface-switch" aria-label="Surface">
+      <div role="group" class="surface-switch" aria-label="Surface">
         <span aria-current="page">Home</span>
-        <a href="/workbench">Workbench</a>
         <a href="/join">Join</a>
         <a href="/consumer">Console</a>
       </div>
@@ -33,22 +33,22 @@
   <main id="main" tabindex="-1">
     <section class="hero" aria-labelledby="hero-title">
       <div class="hero-copy">
-        <p class="kicker">Portable trust infrastructure</p>
-        <h1 id="hero-title">Trust earned somewhere travels somewhere new.</h1>
-        <p class="lede">RataHQ keeps a durable ledger of scoped trust assertions, so one community's experience becomes another's starting point.</p>
+        <p class="kicker">For integration teams</p>
+        <h1 id="hero-title">Carry a scoped trust record into the next workflow.</h1>
+        <p class="lede">RataHQ gives service integrations a documented record of assertions and lifecycle events, with a browser based registration path and one signed proof per consumer action.</p>
         <p class="hero-ctas">
           <a class="primary-action aligned-action landing-cta" href="/join">Request access</a>
-          <a class="secondary-action aligned-action landing-cta" href="/workbench">Explore the workbench</a>
+          <a class="secondary-action aligned-action landing-cta" href="/consumer">Open the consumer console</a>
         </p>
       </div>
-      <figure class="hero-record" aria-label="One trust record, exactly as the API returns it">
-        <figcaption>One record, exactly as the API returns it</figcaption>
+      <figure class="hero-record" aria-label="Illustrative trust record">
+        <figcaption>Illustrative record shape · demo values</figcaption>
         <dl>
           <div><dt>claim_id</dt><dd>receipt-demo-9f31ac</dd></div>
           <div><dt>signal_type</dt><dd>community:appreciation/v1</dd></div>
           <div><dt>state</dt><dd class="is-live">active</dd></div>
           <div><dt>actor</dt><dd>subject-demo-morgan</dd></div>
-          <div><dt>known_gaps</dt><dd>one member's direct experience</dd></div>
+          <div><dt>known_gaps</dt><dd>direct experience only</dd></div>
         </dl>
       </figure>
     </section>
@@ -57,9 +57,9 @@
       <h2 id="start-title">Start where you are.</h2>
       <ul>
         <li>
-          <a href="/workbench">
-            <strong>Workbench</strong>
-            <span>Inspect the live record through a shared demo workload. Nothing to install, nothing to log into.</span>
+          <a href="/consumer">
+            <strong>Consumer console</strong>
+            <span>Open the signed action console with the credential file issued after approval.</span>
           </a>
         </li>
         <li>
@@ -69,9 +69,15 @@
           </a>
         </li>
         <li>
-          <a href="/consumer">
-            <strong>Console</strong>
-            <span>Approved clients unlock with their credential file and act, one signed proof per action.</span>
+          <a href="/join#status">
+            <strong>Check application status</strong>
+            <span>Use the credential file you downloaded to check a pending, approved, refused, or expired request.</span>
+          </a>
+        </li>
+        <li>
+          <a href="#integrate">
+            <strong>Integration path</strong>
+            <span>Use the documented client from your service once the operator has approved your request.</span>
           </a>
         </li>
       </ul>
@@ -126,14 +132,11 @@
     <section id="integrate" class="integrate" aria-labelledby="integrate-title" tabindex="-1">
       <div>
         <h2 id="integrate-title">Built for service-to-service.</h2>
-        <p>Backends call RataHQ directly with the consumer client: key custody stays server-side, every request carries a signed assertion, and responses are plain JSON over the documented API. No browser session, no shared secret on the wire.</p>
+        <p>After approval, use the downloaded credential file with the consumer client. Backends keep that file server-side, exchange signed assertions for scoped access, and receive plain JSON responses. Generating a different key does not replace the approved credential.</p>
       </div>
-      <pre><code>ratahq-consumer key generate --client-id acme-shop \
-  --key-id key-v1 --output credential.json
-
-ratahq-consumer submit-typed-claim \
+      <pre><code>ratahq-consumer submit-typed-claim \
   --base-url https://ratahq.example \
-  --credential credential.json \
+  --credential credential-harbor-market.json \
   --input claim.json \
   --expected-participation-epoch 1 \
   --owner-presentation-grant-id owner-grant-00001</code></pre>
@@ -141,8 +144,8 @@ ratahq-consumer submit-typed-claim \
   </main>
 
   <footer class="site-footer">
-    <p>RataHQ · portable trust infrastructure</p>
-    <p>Workload keys never reach the browser except on the join and console surfaces, where they never leave the page.</p>
+    <p>RataHQ · scoped trust records for integrations</p>
+    <p>Workload keys stay in their intended boundary: the browser only generates or reads a credential seed locally.</p>
   </footer>
 </body>
 </html>

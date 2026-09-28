@@ -1,0 +1,21 @@
+{
+  "response-status": {
+    "text": "200 OK"
+  },
+  "passport-summary": null,
+  "passport-cursor": {
+    "text": "",
+    "value": "",
+    "disabled": false
+  },
+  "passport-next": {
+    "text": "Next page",
+    "value": "",
+    "disabled": false
+  },
+  "passport-previous": {
+    "text": "Previous page",
+    "value": "",
+    "disabled": true
+  }
+}

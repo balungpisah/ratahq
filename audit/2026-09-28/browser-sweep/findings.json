@@ -1,0 +1,292 @@
+[
+  {
+    "id": "B01",
+    "priority": "P1",
+    "title": "Consumer projections are silently cut off at 480 characters",
+    "kind": "Functionality",
+    "reproduce": "Unlock a valid consumer, submit a claim, and read its projection.",
+    "observed": "The HTTP 200 body contains the complete signals, but the UI shows only the first 480 characters of JSON. Even the single-claim new-user projection ends at claim_text without showing its value. There is no expand, download, raw-response view, or paging control.",
+    "recommendation": "Render the signals and full response; support next_cursor so a consumer can inspect every authorized record.",
+    "source": "engine/ratahq-shell/static/consumer.js:410",
+    "evidence": [
+      "consumer-projection-success.json",
+      "consumer-projection-network.json",
+      "fullflow-projection.json",
+      "projection-truncated.png"
+    ]
+  },
+  {
+    "id": "B02",
+    "priority": "P1",
+    "title": "Double submission saves a claim but tells the user it was refused",
+    "kind": "Functionality",
+    "reproduce": "Unlock, enter a valid fresh claim, then activate Sign and submit claim twice before the first response finishes. The probe delays delivery of real responses by 800 ms to reproduce an ordinary slow connection.",
+    "observed": "Both writes run: the first returns 200 and the second 409 claim-conflict. The last visible result is The claim was refused, despite the saved claim. The button remains enabled while requests are pending; consumer actions do not retain an idempotency key for retries.",
+    "recommendation": "Disable each mutation while pending, show progress, preserve a key for the logical submission, and distinguish replay from a new write.",
+    "source": "engine/ratahq-shell/static/consumer.js:313",
+    "evidence": [
+      "consumer-double-submit.json"
+    ]
+  },
+  {
+    "id": "B03",
+    "priority": "P1",
+    "title": "A late unlock response reverses the visible Lock state",
+    "kind": "Functionality",
+    "reproduce": "While unlocked, start Unlock and verify again. Delay delivery of its real verification response by two seconds, press Lock and forget seed, then let verification finish.",
+    "observed": "The UI changes back to Unlocked and verified and re-enables actions. The credential has actually been cleared: clicking Read dispute sends no request and shows no result (four captured requests before and after). This is a stale-response/UI defect, not evidence of a server authorization bypass.",
+    "recommendation": "Invalidate pending unlock attempts on lock/navigation and check that the same credential generation is still current before applying results.",
+    "source": "engine/ratahq-shell/static/consumer.js:202",
+    "evidence": [
+      "consumer-lock-immediate.json",
+      "lock-race-confirmed.json",
+      "lock-race.png"
+    ]
+  },
+  {
+    "id": "B04",
+    "priority": "P2",
+    "title": "Operator tables force the entire mobile page to shrink",
+    "kind": "Responsive layout",
+    "reproduce": "Unlock the operator console with activity/operation data and set a 390 px viewport.",
+    "observed": "documentElement.clientWidth is 390, but scrollWidth is 848 and visualViewport.scale is about 0.46. Tables escape their containers; the whole dashboard becomes tiny. The earlier, smaller dataset already expanded it to 640 px. Public surfaces do not show this overflow at 320/390/768/1366 px.",
+    "recommendation": "Contain table overflow in named keyboard-accessible regions or render narrow-screen rows; keep document width equal to viewport width.",
+    "source": "engine/ratahq-shell/static/app.css:1933",
+    "evidence": [
+      "operator-mobile-overflow.json",
+      "responsive-layout.json",
+      "operator-390.png"
+    ]
+  },
+  {
+    "id": "B05",
+    "priority": "P2",
+    "title": "Correction instructions contradict the lifecycle contract",
+    "kind": "Functionality / guidance",
+    "reproduce": "Admit a claim, select Correction, and follow the visible instruction to supply a real replacement claim ID.",
+    "observed": "The backend returns 422 lifecycle-transition-invalid: only Supersession requires replacement_claim_id. Leaving replacement_claim_id null successfully creates corrected state. The page and README explicitly tell users Correction requires a replacement.",
+    "recommendation": "Describe replacement_claim_id as Supersession-only, align the examples and documentation, and validate the distinction before sending.",
+    "source": "engine/ratahq-shell/static/index.html:148",
+    "evidence": [
+      "all-lifecycle-transitions.json",
+      "correction-default-result.json"
+    ]
+  },
+  {
+    "id": "B06",
+    "priority": "P2",
+    "title": "The public landing page promotes a blocked workbench",
+    "kind": "Navigation",
+    "reproduce": "Open the public site through its repository Caddy route policy; click Explore the workbench. Reproduced with that exact public-site block on a disposable local HTTP edge.",
+    "observed": "Landing, Join, and Console return 200, but the advertised Workbench CTA and navigation return the edge-owned 404 Not available here. The failure is deterministic from the shipped allowlist. No deployed-site URL was provided, so this is local edge-policy evidence.",
+    "recommendation": "Hide private-workbench navigation on the public host, or link to an explicitly described accessible demo location.",
+    "source": "deploy/development/Caddyfile:126; engine/ratahq-shell/static/landing.html:41",
+    "evidence": [
+      "public-workbench-dead-end.json",
+      "public-route-status.json"
+    ]
+  },
+  {
+    "id": "B07",
+    "priority": "P2",
+    "title": "Check on a successful registration approval returns operation-not-found",
+    "kind": "Functionality",
+    "reproduce": "Approve a registration, then press Check on its Operations history row.",
+    "observed": "Approval succeeds and is recorded, but Check uses the general management-operation lookup and returns 404 operation-not-found, operation is unavailable in this authority context. Directly pasting the issued approval operation ID does the same. Lifecycle-operation lookup works.",
+    "recommendation": "Route registration decisions to a supported readback, or present the registration decision record instead of offering an incompatible operation lookup.",
+    "source": "engine/ratahq-shell/static/operator.js:798",
+    "evidence": [
+      "approved.json",
+      "approval-check-result.json",
+      "approval-operation-lookup.json",
+      "rotate-lookup-confirmed.json"
+    ]
+  },
+  {
+    "id": "B08",
+    "priority": "P2",
+    "title": "Consumer write results discard the IDs and state needed for the next action",
+    "kind": "Functionality / usability",
+    "reproduce": "Submit a valid consumer claim, then try to use its lifecycle or dispute form.",
+    "observed": "The response includes claim_id, participation_epoch and state, but the UI displays only Operation. It does not fill the claim ID or event editor and offers no raw response. Event success likewise omits the resulting state. The workbench already performs the useful handoff.",
+    "recommendation": "Display/copy claim ID, state and epoch, expose the full response, and populate subsequent forms without overwriting user edits.",
+    "source": "engine/ratahq-shell/static/consumer.js:342",
+    "evidence": [
+      "consumer-claim-settled.json",
+      "consumer-claim-network.json",
+      "consumer-claim-success.json",
+      "consumer-event-network.json"
+    ]
+  },
+  {
+    "id": "B09",
+    "priority": "P2",
+    "title": "Revoked credentials remain labeled Unlocked and verified",
+    "kind": "Authentication UX",
+    "reproduce": "Unlock a consumer, rotate its key in the operator console, then perform another consumer read using the old file.",
+    "observed": "The backend correctly refuses invalid-client, but the green Unlocked and verified result remains and all action buttons stay enabled. The operator console handles expired sessions by returning to its gate; the consumer does not.",
+    "recommendation": "On authentication-invalid responses, clear the active credential, disable actions, and explain that a current credential is needed.",
+    "source": "engine/ratahq-shell/static/consumer.js:428",
+    "evidence": [
+      "revoked-credential-ui.json",
+      "operator-session-expired.json"
+    ]
+  },
+  {
+    "id": "B10",
+    "priority": "P2",
+    "title": "Consumer network failures are presented as a server refusal with HTTP 0",
+    "kind": "Error recovery",
+    "reproduce": "Unlock a consumer, simulate fetch rejecting as it does when offline, and submit a dispute read.",
+    "observed": "The screen says The dispute state was refused / HTTP status 0. It does not say the server could not be reached or distinguish an unknown write outcome from a business refusal. api() records network:true, but action handlers discard it.",
+    "recommendation": "Show an unreachable/offline state with a retry path; for interrupted writes, explicitly preserve the uncertain outcome and retry identity.",
+    "source": "engine/ratahq-shell/static/consumer.js:162",
+    "evidence": [
+      "consumer-network-error.json",
+      "workbench-network-error.json"
+    ]
+  },
+  {
+    "id": "B11",
+    "priority": "P2",
+    "title": "Secondary text fails contrast checks on all five surfaces",
+    "kind": "Accessibility",
+    "reproduce": "Run axe-core 4.13.0 inside the GhostChrome-controlled browser on each page.",
+    "observed": "All five pages have color-contrast violations. Example: #5f6c69 on #121819 is 3.27:1 at roughly 11\u201312 px, below 4.5:1 for normal text. Operator metadata, timestamps and table headers are particularly affected. The result counts depend on displayed data.",
+    "recommendation": "Raise the faint-text token contrast and retest all surface/background combinations, including status and muted rows.",
+    "source": "engine/ratahq-shell/static/app.css:21",
+    "evidence": [
+      "axe-landing.json",
+      "axe-workbench.json",
+      "axe-join.json",
+      "axe-consumer.json",
+      "axe-operator.json"
+    ]
+  },
+  {
+    "id": "B12",
+    "priority": "P2",
+    "title": "Operator activity is not keyboard-scrollable and has invalid list semantics",
+    "kind": "Accessibility",
+    "reproduce": "Fill the operator activity feed, inspect keyboard focusability, and run axe.",
+    "observed": "The scrolling feed has no tabindex or focusable descendants. An ol has role=log, leaving its li children without a list parent; axe flags both role and listitem errors. The Operations table also has an empty action-column header.",
+    "recommendation": "Put the live-log role on an appropriate wrapper, retain list semantics, make the overflow region keyboard reachable and labeled, and give the action column a visually hidden heading.",
+    "source": "engine/ratahq-shell/static/operator.html:144; engine/ratahq-shell/static/operator.js:792",
+    "evidence": [
+      "operator-feed-keyboard.json",
+      "axe-operator.json"
+    ]
+  },
+  {
+    "id": "B13",
+    "priority": "P2",
+    "title": "A filed registration can be accidentally submitted again",
+    "kind": "Functionality",
+    "reproduce": "Successfully file a registration, then edit Contact or download the credential again.",
+    "observed": "Submit request becomes enabled again while the old success result remains. refreshFilingState checks only key generation/download, not whether that key/application was already filed. Each filing creates a fresh idempotency key, so this is not a safe replay.",
+    "recommendation": "Track the filed request, keep it in a submitted state, and require an explicit new-request/edit flow with a stable retry identity.",
+    "source": "engine/ratahq-shell/static/join.js:102",
+    "evidence": [
+      "join-resubmit-enabled.json",
+      "join-download-reenables-filed.json"
+    ]
+  },
+  {
+    "id": "B14",
+    "priority": "P2",
+    "title": "First successful consumer use requires out-of-band schema knowledge",
+    "kind": "Usability gap",
+    "reproduce": "Follow registration and approval into a newly unlocked consumer console without consulting repository code.",
+    "observed": "Claim and event editors are empty; their placeholders contain ellipses rather than usable examples. There is no in-product schema/help link or template loader, and grant/context/purpose bindings are not guided. The full flow succeeded only after the audit copied and adapted a workbench example. This is a usability assessment, not a backend rejection bug.",
+    "recommendation": "Offer valid editable templates, explain how bindings relate, link complete schema documentation, and carry appropriate setup values into the first action.",
+    "source": "engine/ratahq-shell/static/consumer.html:87",
+    "evidence": [
+      "consumer-initial.txt",
+      "consumer-default-fields.json",
+      "fullflow-claim.json",
+      "fullflow-lifecycle.json"
+    ]
+  },
+  {
+    "id": "B15",
+    "priority": "P2",
+    "title": "Roster omits applications this console just approved",
+    "kind": "Functionality",
+    "reproduce": "Approve a self-service application and inspect Applications seen by this shell.",
+    "observed": "It initially says No applications seen by this shell since it started, despite the successful approval in Operations. After another onboarding attempt, it lists that attempted app but still omits approved registrations. renderRosterApps discards every action other than onboard.",
+    "recommendation": "Include successful registration approvals in the shell-observed roster and label its intentionally limited scope precisely.",
+    "source": "engine/ratahq-shell/static/operator.js:831",
+    "evidence": [
+      "approved.json",
+      "operator-final-roster.json"
+    ]
+  },
+  {
+    "id": "B16",
+    "priority": "P3",
+    "title": "The approval queue initially looks blank rather than loading or empty",
+    "kind": "Usability",
+    "reproduce": "Sign in or reload an existing operator session while pending or approved registration data exists.",
+    "observed": "Requests and its count remain blank until Refresh queue is pressed. Neither initial entry nor normal polling loads approvals; there is no Not loaded message to distinguish this from an empty queue.",
+    "recommendation": "Load the default queue on entry and show loading, empty, error and refresh states explicitly.",
+    "source": "engine/ratahq-shell/static/operator.js:1388",
+    "evidence": [
+      "operator-dashboard.txt",
+      "operator-resume-queue.json",
+      "approvals-pending.json"
+    ]
+  },
+  {
+    "id": "B17",
+    "priority": "P2",
+    "title": "Workbench submit feedback is several screens away from the action",
+    "kind": "Usability",
+    "reproduce": "Click Submit signal through GhostChrome\u2019s semantic button click at a normal desktop viewport.",
+    "observed": "The button was at y\u2248357 in an 800 px viewport; the success/error exchange was at y\u22482728. The page neither moves focus nor shows an adjacent capture result, so a sighted user receives no durable local confirmation and may resubmit.",
+    "recommendation": "Show concise status and a result ID next to each form, with a link to the detailed exchange; preserve accessible live announcements.",
+    "source": "engine/ratahq-shell/static/app.js:451; engine/ratahq-shell/static/index.html:232",
+    "evidence": [
+      "workbench-feedback-position.json"
+    ]
+  },
+  {
+    "id": "B18",
+    "priority": "P2",
+    "title": "Blank consumer dates become Unix zero instead of validation errors",
+    "kind": "Validation / usability",
+    "reproduce": "Fill valid projection bindings, clear both required date fields, and submit.",
+    "observed": "The novalidate form converts empty strings with Number(\"\") to 0 and sends the request. The UI reports owner-presentation-refused instead of missing dates. Initial values 1 and 2 also represent January 1970, making the first projection need unnecessary epoch arithmetic.",
+    "recommendation": "Reject empty fields before numeric conversion, use safe integers, and provide date/time controls with meaningful defaults and visible timezone.",
+    "source": "engine/ratahq-shell/static/consumer.js:379; engine/ratahq-shell/static/consumer.html:166",
+    "evidence": [
+      "consumer-blank-dates.json",
+      "consumer-default-fields.json"
+    ]
+  },
+  {
+    "id": "B19",
+    "priority": "P3",
+    "title": "Failed Passport reads retain stale paging status",
+    "kind": "State feedback",
+    "reproduce": "Fetch a valid Passport page with a next cursor, then submit a mismatched grant.",
+    "observed": "The results correctly become an error and Next disables, but the page-status line still says After cursor: start \u00b7 next cursor: <old claim>. It describes the old successful selection beside a failed current request.",
+    "recommendation": "Reset or clearly mark cursor metadata when a fetch fails, and keep the result, status line and controls synchronized.",
+    "source": "engine/ratahq-shell/static/app.js:757",
+    "evidence": [
+      "passport-failed-settled.json"
+    ]
+  },
+  {
+    "id": "B20",
+    "priority": "P2",
+    "title": "Registration throttling provides no useful recovery guidance",
+    "kind": "Error recovery",
+    "reproduce": "After using the local join burst, attempt another filing (re-downloading a filed credential can re-enable this accidentally).",
+    "observed": "The UI says Filing refused / operation-capacity-exhausted / registration filing capacity is exhausted. This is the shell\u2019s per-IP throttle (burst 3, replenishment one per ten minutes), but the response does not explain waiting, shared-IP effects, or when to retry. It can be mistaken for a full operator queue.",
+    "recommendation": "Use distinct rate-limit messaging and Retry-After guidance, preserve the form and credential, and avoid unnecessary duplicate filing attempts.",
+    "source": "engine/ratahq-shell/src/app.rs:627; engine/ratahq-shell/src/join.rs:28",
+    "evidence": [
+      "join-rate-or-duplicate.json"
+    ]
+  }
+]

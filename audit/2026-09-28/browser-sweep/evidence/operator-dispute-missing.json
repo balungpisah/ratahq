@@ -1,0 +1,5 @@
+{
+  "dispute-result": {
+    "text": "Lookup refused\n\nHTTP\n404\nCode\nclaim-not-found\nDetail\nclaim is not admitted for this workload\nRequest\nrqh-03df76f83aaeed4c\nSource\nmanagement upstream; the session is still valid"
+  }
+}

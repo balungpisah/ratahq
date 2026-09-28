@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:registration-status-response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["request_id", "application_id", "status", "filed_at_unix_seconds", "expires_at_unix_seconds", "reason", "approved_client_id", "approved_workload_id", "tenant_id"],
+  "properties": {
+    "request_id": {"type": "string", "minLength": 1, "maxLength": 512},
+    "application_id": {"$ref": "common.schema.json#/$defs/identifier"},
+    "status": {"type": "string", "enum": ["pending", "approved", "refused", "expired"]},
+    "filed_at_unix_seconds": {"type": "integer", "minimum": 1},
+    "expires_at_unix_seconds": {"type": "integer", "minimum": 1},
+    "reason": {"type": ["string", "null"], "maxLength": 2048},
+    "approved_client_id": {"anyOf": [{"$ref": "common.schema.json#/$defs/identifier"}, {"type": "null"}]},
+    "approved_workload_id": {"anyOf": [{"$ref": "common.schema.json#/$defs/identifier"}, {"type": "null"}]},
+    "tenant_id": {"anyOf": [{"$ref": "common.schema.json#/$defs/identifier"}, {"type": "null"}]}
+  }
+}

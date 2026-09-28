@@ -73,6 +73,7 @@ struct StateInner {
     rate_limiter: RateLimiter,
     login_limiter: RateLimiter,
     join_limiter: RateLimiter,
+    status_limiter: RateLimiter,
     oidc: Option<crate::oidc::OidcState>,
     sessions: SessionTable,
     trusted_proxies: Arc<TrustedProxies>,
@@ -162,6 +163,10 @@ impl ShellState {
                     crate::join::JOIN_REFILL_PER_SECOND,
                     crate::join::JOIN_BURST,
                 ),
+                status_limiter: RateLimiter::new(
+                    crate::join::STATUS_REFILL_PER_SECOND,
+                    crate::join::STATUS_BURST,
+                ),
                 oidc,
                 sessions: SessionTable::new(),
                 trusted_proxies: TrustedProxies::new(trusted_proxy),
@@ -224,6 +229,9 @@ impl ShellState {
     pub fn join_allowed(&self, ip: std::net::IpAddr) -> bool {
         self.inner.join_limiter.allow(ip)
     }
+    pub fn status_allowed(&self, ip: std::net::IpAddr) -> bool {
+        self.inner.status_limiter.allow(ip)
+    }
     pub fn trusted_proxies(&self) -> &Arc<TrustedProxies> {
         &self.inner.trusted_proxies
     }
@@ -248,6 +256,16 @@ impl ShellState {
         (
             self.inner.readiness_client.clone(),
             Arc::clone(&self.inner.readiness_url),
+        )
+    }
+
+    /// Return the pinned, unauthenticated HTTP client for the two public
+    /// registration-status calls. This client has no configured credential or
+    /// token cache; applicant proof is the only authorization input.
+    pub(crate) fn status_probe(&self) -> (reqwest::blocking::Client, String) {
+        (
+            self.inner.readiness_client.clone(),
+            self.inner.base_url.clone(),
         )
     }
 }
@@ -322,6 +340,9 @@ pub fn build_router(state: ShellState) -> axum::Router {
         .route("/applications", post(operator::onboard))
         .route("/operations", get(operator::operations))
         .route("/operations/{operation_id}", get(operator::operation))
+        .route("/history", get(operator::history))
+        .route("/history/{event_id}", get(operator::history_detail))
+        .route("/clients", get(operator::clients))
         .route(
             "/clients/{client_id}/lifecycle",
             post(operator::client_lifecycle),
@@ -370,6 +391,14 @@ pub fn build_router(state: ShellState) -> axum::Router {
             state.clone(),
             join_rate_limit,
         ));
+    let join_status_routes = axum::Router::new()
+        .route("/status/challenge", post(crate::join::status_challenge))
+        .route("/status", post(crate::join::status))
+        .route_layer(axum::extract::DefaultBodyLimit::max(MAX_DEMO_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            status_rate_limit,
+        ));
 
     // Approved-consumer actions over caller-signed assertions. Same demo
     // limiter and body cap as the workbench proxy: public, per-IP, bounded.
@@ -383,6 +412,8 @@ pub fn build_router(state: ShellState) -> axum::Router {
         )
         .route("/projection", post(crate::consumer::projection))
         .route("/dispute-state", post(crate::consumer::dispute_state))
+        .route("/history", post(crate::consumer::history))
+        .route("/history/detail", post(crate::consumer::history_detail))
         .route_layer(axum::extract::DefaultBodyLimit::max(MAX_DEMO_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -408,6 +439,7 @@ pub fn build_router(state: ShellState) -> axum::Router {
             .route("/static/noble-ed25519.js", get(noble_ed25519_js))
             .nest("/demo", demo_routes)
             .nest("/join", join_routes)
+            .nest("/join", join_status_routes)
             .nest("/consumer", consumer_routes);
     }
     router
@@ -593,12 +625,17 @@ async fn demo_rate_limit(
     if allow {
         next.run(request).await
     } else {
-        problem_response(
+        let mut response = problem_response(
             StatusCode::TOO_MANY_REQUESTS,
             "operation-capacity-exhausted",
-            "demo request capacity is exhausted".to_owned(),
+            "demo request capacity is exhausted; retry after 1 second".to_owned(),
             request_id.as_str(),
-        )
+        );
+        response.headers_mut().insert(
+            HeaderName::from_static("retry-after"),
+            HeaderValue::from_static("1"),
+        );
+        response
     }
 }
 
@@ -621,12 +658,50 @@ async fn join_rate_limit(
     if allow {
         next.run(request).await
     } else {
-        problem_response(
+        let mut response = problem_response(
             StatusCode::TOO_MANY_REQUESTS,
             "operation-capacity-exhausted",
-            "registration filing capacity is exhausted".to_owned(),
+            "registration filing capacity is exhausted; retry after 600 seconds".to_owned(),
             request_id.as_str(),
-        )
+        );
+        response.headers_mut().insert(
+            HeaderName::from_static("retry-after"),
+            HeaderValue::from_static("600"),
+        );
+        response
+    }
+}
+
+/// Applicant status has its own bucket so an applicant can poll a pending
+/// request without consuming the filing bucket. The retry delay is explicit
+/// and machine-readable for browser guidance.
+async fn status_rate_limit(
+    State(state): State<ShellState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let request_id = RequestId::from_extensions(request.extensions());
+    let allow = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .is_none_or(|info| {
+            let key = client_key(info.0.ip(), request.headers(), &state.inner.trusted_proxies);
+            state.inner.status_limiter.allow(key)
+        });
+    if allow {
+        next.run(request).await
+    } else {
+        let mut response = problem_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "status-capacity-exhausted",
+            "status checks are temporarily limited; retry after 30 seconds".to_owned(),
+            request_id.as_str(),
+        );
+        response.headers_mut().insert(
+            HeaderName::from_static("retry-after"),
+            HeaderValue::from_static("30"),
+        );
+        response
     }
 }
 

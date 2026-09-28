@@ -1,0 +1,22 @@
+[
+  "intended_use",
+  "subject",
+  "recorded_at",
+  "receipt",
+  "context_ref",
+  "contest_path",
+  "sensitivity",
+  "period",
+  "signal_type",
+  "category",
+  "authority",
+  "actor",
+  "claim",
+  "value",
+  "incentive_context",
+  "evidence",
+  "entitlement",
+  "vantage",
+  "known_gaps",
+  "claimed_at"
+]

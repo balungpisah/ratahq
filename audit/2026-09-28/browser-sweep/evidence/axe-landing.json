@@ -1,0 +1,66 @@
+{
+  "violations": [
+    {
+      "id": "color-contrast",
+      "impact": "serious",
+      "description": "Ensure the contrast between foreground and background colors meets WCAG 2 AA minimum contrast ratio thresholds",
+      "nodes": [
+        {
+          "target": [
+            "figcaption"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 8.6pt (11.52px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "div:nth-child(1) > dt"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 9.1pt (12.16px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "div:nth-child(2) > dt"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 9.1pt (12.16px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "div:nth-child(3) > dt"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 9.1pt (12.16px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "div:nth-child(4) > dt"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 9.1pt (12.16px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "div:nth-child(5) > dt"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.27 (foreground color: #5f6c69, background color: #121819, font size: 9.1pt (12.16px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "footer > p:nth-child(1)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.49 (foreground color: #5f6c69, background color: #0c1011, font size: 8.9pt (11.84px), font weight: normal). Expected contrast ratio of 4.5:1"
+        },
+        {
+          "target": [
+            "footer > p:nth-child(2)"
+          ],
+          "summary": "Fix any of the following:\n  Element has insufficient color contrast of 3.49 (foreground color: #5f6c69, background color: #0c1011, font size: 8.9pt (11.84px), font weight: normal). Expected contrast ratio of 4.5:1"
+        }
+      ]
+    }
+  ],
+  "incomplete": [
+    {
+      "id": "aria-prohibited-attr",
+      "nodes": 1
+    }
+  ],
+  "passes": 34
+}

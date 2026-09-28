@@ -127,23 +127,25 @@ use ratahq_engine::{
     OperatorPrincipal,
 };
 use ratahq_store::{
-    AtomicServiceOperationOutcome, ContributionChainHead, ContributionProjectionCounts,
+    AtomicServiceOperationOutcome, BusinessHistoryEvent, BusinessHistoryPage, BusinessHistoryQuery,
+    BusinessHistoryWrite, ContributionChainHead, ContributionProjectionCounts,
     ContributionProjectionFields, ContributionProjectionPage, ContributionProjectionQuery,
     ContributionProjectionState, ContributionRecordKind, ContributionRecordWrite,
     EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload, EvidencePutOutcome,
     EvidenceRecordEnvelope, EvidenceTransitionEnvelope, JournalRecord,
-    MAX_CONTRIBUTION_PROJECTION_PAGE_BYTES, MAX_EVIDENCE_LIFECYCLE_REVISION, MAX_JOURNAL_PAGE,
-    MAX_OPERATION_PURGE_PER_COMMIT, OperationKey, OperationRecord, SealedContinuityRoster,
-    SealedServiceSnapshot, SnapshotRevision, Store, StoreError, StoreEvent, StoredContinuityRoster,
-    StoredContributionRecord, StoredEvidenceRecord, StoredEvidenceTransition,
-    StoredServiceSnapshot, bytes_sha256, check_continuity_roster,
-    check_contribution_projection_query, check_contribution_record,
-    check_contribution_record_chain, check_contribution_record_key, check_evidence_delivery_key,
-    check_evidence_erasure_request, check_evidence_record_envelope,
-    check_evidence_transition_envelope, check_operation, check_operation_key,
-    check_sealed_service_snapshot, check_store_key, check_stored_contribution_record,
-    content_sha256, contribution_chain_genesis_sha256, contribution_chain_step_sha256,
-    contribution_record_sha256,
+    MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT, MAX_CONTRIBUTION_PROJECTION_PAGE_BYTES,
+    MAX_EVIDENCE_LIFECYCLE_REVISION, MAX_JOURNAL_PAGE, MAX_OPERATION_PURGE_PER_COMMIT,
+    OperationKey, OperationRecord, RegistrationArchiveRecord, SealedContinuityRoster,
+    SealedServiceSnapshot, SnapshotRevision, StatusChallengeRecord, Store, StoreError, StoreEvent,
+    StoredContinuityRoster, StoredContributionRecord, StoredEvidenceRecord,
+    StoredEvidenceTransition, StoredServiceSnapshot, bytes_sha256, check_business_history_event,
+    check_business_history_query, check_continuity_roster, check_contribution_projection_query,
+    check_contribution_record, check_contribution_record_chain, check_contribution_record_key,
+    check_evidence_delivery_key, check_evidence_erasure_request, check_evidence_record_envelope,
+    check_evidence_transition_envelope, check_history_scope, check_operation, check_operation_key,
+    check_registration_archive, check_sealed_service_snapshot, check_status_challenge,
+    check_store_key, check_stored_contribution_record, content_sha256,
+    contribution_chain_genesis_sha256, contribution_chain_step_sha256, contribution_record_sha256,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -205,6 +207,16 @@ const REQUIRED_TABLE_PRIVILEGES: &[(&str, &[&str])] = &[
     (
         "continuity_rosters",
         &["SELECT", "INSERT", "UPDATE", "DELETE"],
+    ),
+    ("business_history", &["SELECT", "INSERT", "DELETE"]),
+    (
+        "registration_archives",
+        &["SELECT", "INSERT", "UPDATE", "DELETE"],
+    ),
+    ("status_challenges", &["SELECT", "INSERT", "DELETE"]),
+    (
+        "business_history_high_water",
+        &["SELECT", "INSERT", "UPDATE"],
     ),
 ];
 
@@ -916,6 +928,236 @@ fn to_json<T: Serialize>(value: &T) -> Result<Value, StoreError> {
     })
 }
 
+/// Lock and return the durable per-operator history cursor fence.  It is separate from the
+/// payload table so retention can erase every visible event without allowing a later append to
+/// reuse an old cursor position.
+async fn lock_business_history_high_water(
+    connection: &mut PgConnection,
+    operator: &str,
+) -> Result<i64, AttemptError> {
+    sqlx::query(
+        "INSERT INTO business_history_high_water (operator_principal, event_position)
+         SELECT $1, COALESCE(MAX(event_position), 0)
+         FROM business_history WHERE operator_principal = $1
+         ON CONFLICT (operator_principal) DO NOTHING",
+    )
+    .bind(operator)
+    .execute(&mut *connection)
+    .await?;
+    Ok(sqlx::query_scalar(
+        "SELECT event_position FROM business_history_high_water
+         WHERE operator_principal = $1 FOR UPDATE",
+    )
+    .bind(operator)
+    .fetch_one(&mut *connection)
+    .await?)
+}
+
+async fn update_business_history_high_water(
+    connection: &mut PgConnection,
+    operator: &str,
+    event_position: i64,
+) -> Result<(), AttemptError> {
+    sqlx::query(
+        "UPDATE business_history_high_water SET event_position = $2
+         WHERE operator_principal = $1",
+    )
+    .bind(operator)
+    .bind(event_position)
+    .execute(&mut *connection)
+    .await?;
+    Ok(())
+}
+
+async fn insert_business_history_row(
+    connection: &mut PgConnection,
+    operator: &str,
+    position: i64,
+    source: &BusinessHistoryEvent,
+    service_revision: i64,
+) -> Result<(), AttemptError> {
+    let mut persisted = source.clone();
+    persisted.event_position = u64::try_from(position).map_err(|_| {
+        AttemptError::Refused(StoreError::Backend {
+            reason: "business history position is not representable".to_owned(),
+        })
+    })?;
+    persisted.service_revision = u64::try_from(service_revision).map_err(|_| {
+        AttemptError::Refused(StoreError::Backend {
+            reason: "business history service revision is not representable".to_owned(),
+        })
+    })?;
+    if persisted.coverage_revision == 0 {
+        persisted.coverage_revision = persisted.service_revision;
+    }
+    let event_json = to_json(&persisted)?;
+    let (scope_kind, scope_client_id, scope_application_id, scope_tenant_id) =
+        history_scope_columns(&persisted.scope);
+    sqlx::query(
+        "INSERT INTO business_history
+         (operator_principal, event_position, event_id, schema_version,
+          scope_kind, scope_client_id, scope_application_id, scope_tenant_id,
+          actor_client_id, event_kind, target_type, target_id, target_secondary_id,
+          operation_id, recorded_at_unix_seconds, result_state, summary, service_revision, event)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)",
+    )
+    .bind(operator)
+    .bind(position)
+    .bind(&persisted.event_id)
+    .bind(i16::try_from(persisted.schema_version).map_err(|_| {
+        AttemptError::Refused(StoreError::RecordRefused {
+            reason: "business history schema version is not PostgreSQL-representable".to_owned(),
+        })
+    })?)
+    .bind(scope_kind)
+    .bind(scope_client_id)
+    .bind(scope_application_id)
+    .bind(scope_tenant_id)
+    .bind(&persisted.actor_client_id)
+    .bind(persisted.kind.as_str())
+    .bind(&persisted.target.resource_type)
+    .bind(&persisted.target.resource_id)
+    .bind(&persisted.target.secondary_id)
+    .bind(&persisted.operation_id)
+    .bind(
+        i64::try_from(persisted.recorded_at_unix_seconds).map_err(|_| {
+            AttemptError::Refused(StoreError::RecordRefused {
+                reason: "business history recorded time is not PostgreSQL-representable".to_owned(),
+            })
+        })?,
+    )
+    .bind(&persisted.result_state)
+    .bind(to_json(&persisted.summary)?)
+    .bind(service_revision)
+    .bind(event_json)
+    .execute(connection)
+    .await
+    .map_err(|error| {
+        if error.as_database_error().is_some_and(|database| {
+            database.is_unique_violation()
+                && database.constraint() == Some("business_history_event_id")
+        }) {
+            AttemptError::Refused(StoreError::IdempotencyConflict {
+                key: persisted.event_id.clone(),
+            })
+        } else {
+            AttemptError::from(error)
+        }
+    })?;
+    Ok(())
+}
+
+async fn persist_registration_archive(
+    connection: &mut PgConnection,
+    archive: &RegistrationArchiveRecord,
+) -> Result<(), AttemptError> {
+    let archive_json = to_json(archive)?;
+    if archive.decision.is_none() {
+        sqlx::query(
+            "INSERT INTO registration_archives
+             (operator_principal, request_id, application_id, key_id, verifying_key,
+              scope_tenant_id, filed_at_unix_seconds, pending_expires_at_unix_seconds,
+              retention_deadline_unix_seconds, archive)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+        )
+        .bind(&archive.operator_principal)
+        .bind(&archive.request_id)
+        .bind(&archive.application_id)
+        .bind(&archive.key_id)
+        .bind(archive.verifying_key.as_slice())
+        .bind(&archive.scope_tenant_id)
+        .bind(i64::try_from(archive.filed_at_unix_seconds).map_err(|_| {
+            AttemptError::Refused(StoreError::RecordRefused {
+                reason: "registration archive filing time is not PostgreSQL-representable"
+                    .to_owned(),
+            })
+        })?)
+        .bind(
+            i64::try_from(archive.pending_expires_at_unix_seconds).map_err(|_| {
+                AttemptError::Refused(StoreError::RecordRefused {
+                    reason: "registration archive expiry is not PostgreSQL-representable"
+                        .to_owned(),
+                })
+            })?,
+        )
+        .bind(
+            i64::try_from(archive.retention_deadline_unix_seconds).map_err(|_| {
+                AttemptError::Refused(StoreError::RecordRefused {
+                    reason: "registration archive retention is not PostgreSQL-representable"
+                        .to_owned(),
+                })
+            })?,
+        )
+        .bind(archive_json)
+        .execute(&mut *connection)
+        .await
+        .map_err(|error| {
+            if error
+                .as_database_error()
+                .is_some_and(|database| database.is_unique_violation())
+            {
+                AttemptError::Refused(StoreError::IdempotencyConflict {
+                    key: format!("{}:{}", archive.operator_principal, archive.request_id),
+                })
+            } else {
+                AttemptError::from(error)
+            }
+        })?;
+    } else {
+        let expected_status = archive
+            .decision
+            .as_ref()
+            .map(|decision| decision.status.as_str());
+        let updated = sqlx::query(
+            "UPDATE registration_archives SET archive = $3, scope_tenant_id = $4,
+                    retention_deadline_unix_seconds = $5
+             WHERE operator_principal = $1 AND request_id = $2 AND archive->>'decision' IS NULL",
+        )
+        .bind(&archive.operator_principal)
+        .bind(&archive.request_id)
+        .bind(archive_json)
+        .bind(&archive.scope_tenant_id)
+        .bind(
+            i64::try_from(archive.retention_deadline_unix_seconds).map_err(|_| {
+                AttemptError::Refused(StoreError::RecordRefused {
+                    reason: "registration archive retention is not PostgreSQL-representable"
+                        .to_owned(),
+                })
+            })?,
+        )
+        .execute(&mut *connection)
+        .await?;
+        if updated.rows_affected() != 1 {
+            let existing = sqlx::query_scalar::<_, Value>(
+                "SELECT archive FROM registration_archives
+                 WHERE operator_principal = $1 AND request_id = $2",
+            )
+            .bind(&archive.operator_principal)
+            .bind(&archive.request_id)
+            .fetch_optional(&mut *connection)
+            .await?;
+            let existing = existing
+                .map(|value| from_json::<RegistrationArchiveRecord>(value, "registration archive"))
+                .transpose()
+                .map_err(AttemptError::Refused)?;
+            if existing
+                .as_ref()
+                .and_then(|record| record.decision.as_ref())
+                .is_some_and(|decision| Some(decision.status.as_str()) == expected_status)
+            {
+                // A convergent re-decision records a new operation/history row while retaining
+                // the original archive decision and provenance.
+                return Ok(());
+            }
+            return Err(AttemptError::Refused(StoreError::RecordRefused {
+                reason: "registration archive is missing its pending filing or already decided"
+                    .to_owned(),
+            }));
+        }
+    }
+    Ok(())
+}
+
 fn from_json<T: DeserializeOwned>(content: Value, label: &str) -> Result<T, StoreError> {
     serde_json::from_value(content).map_err(|error| StoreError::Backend {
         reason: format!("stored {label} row does not deserialize: {error}"),
@@ -989,6 +1231,59 @@ fn contribution_kind_name(kind: ContributionRecordKind) -> &'static str {
     match kind {
         ContributionRecordKind::Claim => "claim",
         ContributionRecordKind::Event => "event",
+    }
+}
+
+fn history_scope_columns(
+    scope: &ratahq_store::HistoryScope,
+) -> (&'static str, Option<&str>, Option<&str>, &str) {
+    match scope {
+        ratahq_store::HistoryScope::Workload {
+            client_id,
+            application_id,
+            tenant_id,
+        } => ("workload", Some(client_id), Some(application_id), tenant_id),
+        ratahq_store::HistoryScope::Tenant { tenant_id } => ("tenant", None, None, tenant_id),
+    }
+}
+
+fn history_scope_matches(
+    left: &ratahq_store::HistoryScope,
+    right: &ratahq_store::HistoryScope,
+) -> bool {
+    match (left, right) {
+        (
+            ratahq_store::HistoryScope::Workload {
+                client_id: left_client,
+                application_id: left_application,
+                tenant_id: left_tenant,
+            },
+            ratahq_store::HistoryScope::Workload {
+                client_id: right_client,
+                application_id: right_application,
+                tenant_id: right_tenant,
+            },
+        ) => {
+            left_client == right_client
+                && left_application == right_application
+                && left_tenant == right_tenant
+        }
+        (
+            ratahq_store::HistoryScope::Tenant { tenant_id: left },
+            ratahq_store::HistoryScope::Tenant { tenant_id: right },
+        ) => left == right,
+        (
+            ratahq_store::HistoryScope::Workload {
+                tenant_id: left, ..
+            },
+            ratahq_store::HistoryScope::Tenant { tenant_id: right },
+        )
+        | (
+            ratahq_store::HistoryScope::Tenant { tenant_id: left },
+            ratahq_store::HistoryScope::Workload {
+                tenant_id: right, ..
+            },
+        ) => left == right,
     }
 }
 
@@ -1537,10 +1832,45 @@ impl Store for PostgresStore {
         records: &[ContributionRecordWrite],
         expected_record_count: u64,
     ) -> Result<AtomicServiceOperationOutcome, StoreError> {
+        let empty_history = BusinessHistoryWrite {
+            events: Vec::new(),
+            retention_before_unix_seconds: 0,
+            registration_archive: None,
+        };
+        self.put_service_snapshot_and_operation_with_history(
+            operator,
+            snapshot,
+            expected,
+            operation,
+            prune_before_unix_seconds,
+            records,
+            expected_record_count,
+            &empty_history,
+        )
+        .await
+    }
+
+    async fn put_service_snapshot_and_operation_with_history(
+        &self,
+        operator: &OperatorPrincipal,
+        snapshot: &SealedServiceSnapshot,
+        expected: SnapshotRevision,
+        operation: &OperationRecord,
+        prune_before_unix_seconds: u64,
+        records: &[ContributionRecordWrite],
+        expected_record_count: u64,
+        history: &BusinessHistoryWrite,
+    ) -> Result<AtomicServiceOperationOutcome, StoreError> {
         check_sealed_service_snapshot(snapshot)?;
         check_operation(operation)?;
         for record in records {
             check_contribution_record(record)?;
+        }
+        if let Some(archive) = &history.registration_archive {
+            check_registration_archive(archive)?;
+        }
+        for event in &history.events {
+            check_business_history_event(event)?;
         }
         let records: Arc<[(ContributionRecordWrite, String)]> = records
             .iter()
@@ -1556,6 +1886,9 @@ impl Store for PostgresStore {
         let snapshot_digest = bytes_sha256(&bytes);
         let operation = operation.clone();
         let result_digest = bytes_sha256(&operation.result_bytes);
+        let history_events = history.events.clone();
+        let history_retention_before = history.retention_before_unix_seconds;
+        let registration_archive = history.registration_archive.clone();
         let cutoff =
             i64::try_from(prune_before_unix_seconds).map_err(|_| StoreError::RecordRefused {
                 reason: "operation retention cutoff is not PostgreSQL-representable".to_owned(),
@@ -1572,6 +1905,8 @@ impl Store for PostgresStore {
             let operation = operation.clone();
             let result_digest = result_digest.clone();
             let records = records.clone();
+            let history_events = history_events.clone();
+            let registration_archive = registration_archive.clone();
             Box::pin(async move {
                 let key = &operation.key;
                 // One statement, one round trip, for the whole disposition read. The DELETE
@@ -1660,6 +1995,38 @@ impl Store for PostgresStore {
                 let next = SnapshotRevision(expected.0.checked_add(1).ok_or_else(|| StoreError::Backend {
                     reason: "service snapshot revision numbering is exhausted".to_owned(),
                 })?);
+                let auxiliary_purge_limit = i64::try_from(
+                    ratahq_store::MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT,
+                )
+                .map_err(|_| StoreError::Backend {
+                    reason: "auxiliary retention purge bound is not PostgreSQL-representable"
+                        .to_owned(),
+                })?;
+                // Archives and challenges have logical expiry at the service boundary and this
+                // bounded physical cleanup keeps the durable tables from growing forever.  The
+                // ctid batches are part of this transaction, so a later refusal rolls them back.
+                sqlx::query(
+                    "DELETE FROM registration_archives WHERE ctid IN (
+                         SELECT ctid FROM registration_archives
+                         WHERE operator_principal = $1 AND retention_deadline_unix_seconds < $2
+                         ORDER BY retention_deadline_unix_seconds, request_id LIMIT $3)",
+                )
+                .bind(&operator)
+                .bind(recorded_at)
+                .bind(auxiliary_purge_limit)
+                .execute(&mut *connection)
+                .await?;
+                sqlx::query(
+                    "DELETE FROM status_challenges WHERE ctid IN (
+                         SELECT ctid FROM status_challenges
+                         WHERE operator_principal = $1 AND expires_at_unix_seconds < $2
+                         ORDER BY expires_at_unix_seconds, challenge_id LIMIT $3)",
+                )
+                .bind(&operator)
+                .bind(recorded_at)
+                .bind(auxiliary_purge_limit)
+                .execute(&mut *connection)
+                .await?;
                 // Amortized retention, mirroring the in-memory reference: each commit
                 // purges at most MAX_OPERATION_PURGE_PER_COMMIT expired rows, oldest
                 // first via the retention index, so the first commit after a long idle
@@ -1838,6 +2205,104 @@ impl Store for PostgresStore {
                         ),
                     }));
                 }
+                if let Some(archive) = &registration_archive {
+                    persist_registration_archive(&mut *connection, archive).await?;
+                }
+                if !history_events.is_empty() {
+                    let mut position =
+                        lock_business_history_high_water(&mut *connection, &operator).await?;
+                    for source in &history_events {
+                        position = position.checked_add(1).ok_or_else(|| {
+                            AttemptError::Refused(StoreError::Backend {
+                                reason: "business history position numbering is exhausted".to_owned(),
+                            })
+                        })?;
+                        let mut persisted = source.clone();
+                        persisted.event_position = u64::try_from(position).map_err(|_| {
+                            AttemptError::Refused(StoreError::Backend {
+                                reason: "business history position is not representable".to_owned(),
+                            })
+                        })?;
+                        persisted.service_revision = next.0;
+                        if persisted.coverage_revision == 0 {
+                            persisted.coverage_revision = persisted.service_revision;
+                        }
+                        let event_json = to_json(&persisted)?;
+                        let (scope_kind, scope_client_id, scope_application_id, scope_tenant_id) =
+                            history_scope_columns(&source.scope);
+                        sqlx::query(
+                            "INSERT INTO business_history
+                             (operator_principal, event_position, event_id, schema_version,
+                              scope_kind, scope_client_id, scope_application_id, scope_tenant_id,
+                              actor_client_id, event_kind, target_type, target_id, target_secondary_id,
+                              operation_id, recorded_at_unix_seconds, result_state, summary, service_revision, event)
+                             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)",
+                        )
+                        .bind(&operator)
+                        .bind(position)
+                        .bind(&source.event_id)
+                        .bind(i16::try_from(source.schema_version).map_err(|_| {
+                            AttemptError::Refused(StoreError::RecordRefused {
+                                reason: "business history schema version is not PostgreSQL-representable".to_owned(),
+                            })
+                        })?)
+                        .bind(scope_kind)
+                        .bind(scope_client_id)
+                        .bind(scope_application_id)
+                        .bind(scope_tenant_id)
+                        .bind(&source.actor_client_id)
+                        .bind(source.kind.as_str())
+                        .bind(&source.target.resource_type)
+                        .bind(&source.target.resource_id)
+                        .bind(&source.target.secondary_id)
+                        .bind(&source.operation_id)
+                        .bind(i64::try_from(source.recorded_at_unix_seconds).map_err(|_| {
+                            AttemptError::Refused(StoreError::RecordRefused {
+                                reason: "business history recorded time is not PostgreSQL-representable".to_owned(),
+                            })
+                        })?)
+                        .bind(&source.result_state)
+                        .bind(to_json(&source.summary)?)
+                        .bind(revision_for_row(next)?)
+                        .bind(event_json)
+                        .execute(&mut *connection)
+                        .await
+                        .map_err(|error| {
+                            if error.as_database_error().is_some_and(|database| {
+                                database.is_unique_violation()
+                                    && database.constraint() == Some("business_history_event_id")
+                            }) {
+                                AttemptError::Refused(StoreError::IdempotencyConflict {
+                                    key: source.event_id.clone(),
+                                })
+                            } else {
+                                AttemptError::from(error)
+                            }
+                        })?;
+                    }
+                    update_business_history_high_water(&mut *connection, &operator, position)
+                        .await?;
+                    sqlx::query(
+                        "DELETE FROM business_history WHERE ctid IN (
+                           SELECT ctid FROM business_history
+                           WHERE operator_principal = $1 AND recorded_at_unix_seconds < $2
+                           ORDER BY recorded_at_unix_seconds, event_position
+                           LIMIT $3)",
+                    )
+                    .bind(&operator)
+                    .bind(i64::try_from(history_retention_before).map_err(|_| {
+                        AttemptError::Refused(StoreError::RecordRefused {
+                            reason: "business history retention cutoff is not PostgreSQL-representable".to_owned(),
+                        })
+                    })?)
+                    .bind(i64::try_from(MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT).map_err(|_| {
+                        AttemptError::Refused(StoreError::Backend {
+                            reason: "business history purge bound is not PostgreSQL-representable".to_owned(),
+                        })
+                    })?)
+                    .execute(&mut *connection)
+                    .await?;
+                }
                 let event = to_json(&StoreEvent::ServiceSnapshotReplaced {
                     operator_principal: operator.clone(),
                     service_snapshot_sha256: snapshot_digest,
@@ -1877,6 +2342,646 @@ impl Store for PostgresStore {
             })
         })
         .await
+    }
+
+    async fn append_business_history(
+        &self,
+        operator: &OperatorPrincipal,
+        events: &[BusinessHistoryEvent],
+        retention_before_unix_seconds: u64,
+    ) -> Result<(), StoreError> {
+        for event in events {
+            check_business_history_event(event)?;
+        }
+        let operator = operator.to_string();
+        let retention_before = i64::try_from(retention_before_unix_seconds).map_err(|_| {
+            StoreError::RecordRefused {
+                reason: "business history retention cutoff is not PostgreSQL-representable"
+                    .to_owned(),
+            }
+        })?;
+        self.in_serializable_transaction(move |connection| {
+            let operator = operator.clone();
+            let events = events.to_vec();
+            Box::pin(async move {
+                let mut position =
+                    lock_business_history_high_water(&mut *connection, &operator).await?;
+                let service_revision: i64 = sqlx::query_scalar(
+                    "SELECT COALESCE(revision, 0) FROM service_snapshots WHERE operator_principal = $1",
+                )
+                .bind(&operator)
+                .fetch_optional(&mut *connection)
+                .await?
+                .flatten()
+                .unwrap_or(0);
+                for source in &events {
+                    position = position.checked_add(1).ok_or_else(|| {
+                        AttemptError::Refused(StoreError::Backend {
+                            reason: "business history position numbering is exhausted".to_owned(),
+                        })
+                    })?;
+                    insert_business_history_row(
+                        &mut *connection,
+                        &operator,
+                        position,
+                        source,
+                        service_revision,
+                    )
+                    .await?;
+                }
+                update_business_history_high_water(&mut *connection, &operator, position)
+                    .await?;
+                sqlx::query(
+                    "DELETE FROM business_history WHERE ctid IN (
+                       SELECT ctid FROM business_history
+                       WHERE operator_principal = $1 AND recorded_at_unix_seconds < $2
+                       ORDER BY recorded_at_unix_seconds, event_position
+                       LIMIT $3)",
+                )
+                .bind(&operator)
+                .bind(retention_before)
+                .bind(i64::try_from(MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT).map_err(|_| {
+                    StoreError::Backend {
+                        reason: "business history purge bound is not PostgreSQL-representable".to_owned(),
+                    }
+                })?)
+                .execute(&mut *connection)
+                .await?;
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    async fn list_operations_for_history_backfill(
+        &self,
+        operator: &OperatorPrincipal,
+        after_created_at_unix_seconds: Option<u64>,
+        after_operation_id: Option<&str>,
+        limit: u16,
+    ) -> Result<Vec<OperationRecord>, StoreError> {
+        if limit == 0 || limit > ratahq_store::MAX_OPERATION_HISTORY_BACKFILL_PAGE {
+            return Err(StoreError::RecordRefused {
+                reason: "operation history backfill page is outside its bound".to_owned(),
+            });
+        }
+        if after_operation_id.is_some() != after_created_at_unix_seconds.is_some() {
+            return Err(StoreError::RecordRefused {
+                reason: "operation history backfill cursor is incomplete".to_owned(),
+            });
+        }
+        if let Some(operation_id) = after_operation_id {
+            check_store_key(operation_id, "operation history backfill cursor")?;
+        }
+        let after_created_at = after_created_at_unix_seconds
+            .map(|value| {
+                i64::try_from(value).map_err(|_| StoreError::RecordRefused {
+                    reason: "operation history backfill cursor is not PostgreSQL-representable"
+                        .to_owned(),
+                })
+            })
+            .transpose()?;
+        let rows = sqlx::query(
+            "SELECT client_id, application_id, tenant_id, api_major, operation_kind,
+                    idempotency_key, operation_id, semantic_fingerprint_sha256,
+                    created_at_unix_seconds, result_bytes, result_sha256
+             FROM operations
+             WHERE operator_principal = $1
+               AND ($2::bigint IS NULL OR created_at_unix_seconds > $2
+                    OR (created_at_unix_seconds = $2 AND operation_id > $3))
+             ORDER BY created_at_unix_seconds, operation_id
+             LIMIT $4",
+        )
+        .bind(operator.as_str())
+        .bind(after_created_at)
+        .bind(after_operation_id)
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(read_failed)?;
+        rows.into_iter()
+            .map(|row| {
+                let key = OperationKey {
+                    client_id: row.try_get("client_id").map_err(read_failed)?,
+                    application_id: row.try_get("application_id").map_err(read_failed)?,
+                    tenant_id: row.try_get("tenant_id").map_err(read_failed)?,
+                    api_major: row.try_get("api_major").map_err(read_failed)?,
+                    operation_kind: row.try_get("operation_kind").map_err(read_failed)?,
+                    idempotency_key: row.try_get("idempotency_key").map_err(read_failed)?,
+                };
+                operation_row(&row, key)
+            })
+            .collect()
+    }
+
+    async fn business_history(
+        &self,
+        operator: &OperatorPrincipal,
+        query: &BusinessHistoryQuery,
+    ) -> Result<BusinessHistoryPage, StoreError> {
+        check_business_history_query(query)?;
+        let operator_name = operator.to_string();
+        let retention_before =
+            i64::try_from(query.retention_before_unix_seconds).map_err(|_| {
+                StoreError::RecordRefused {
+                    reason: "business history retention cutoff is not PostgreSQL-representable"
+                        .to_owned(),
+                }
+            })?;
+        let upper_revision = match query.upper_revision {
+            Some(value) => value,
+            None => sqlx::query_scalar::<_, Option<i64>>(
+                "SELECT revision FROM service_snapshots WHERE operator_principal = $1",
+            )
+            .bind(&operator_name)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(read_failed)?
+            .map(revision_from_row)
+            .transpose()?
+            .map(|revision| revision.0)
+            .unwrap_or(0),
+        };
+        let after = query.cursor_position.unwrap_or(0);
+        let kind = query.kind.map(|value| value.as_str());
+        let state = query.state.as_deref();
+        let identifier = query
+            .identifier
+            .as_deref()
+            .map(|value| format!("%{value}%"));
+        let from = query
+            .from_unix_seconds
+            .map(|value| {
+                i64::try_from(value).map_err(|_| StoreError::RecordRefused {
+                    reason: "history lower time bound is not PostgreSQL-representable".to_owned(),
+                })
+            })
+            .transpose()?;
+        let to = query
+            .to_unix_seconds
+            .map(|value| {
+                i64::try_from(value).map_err(|_| StoreError::RecordRefused {
+                    reason: "history upper time bound is not PostgreSQL-representable".to_owned(),
+                })
+            })
+            .transpose()?;
+        let workload_coordinates = match &query.scope {
+            ratahq_store::HistoryScope::Workload {
+                client_id,
+                application_id,
+                ..
+            } => Some((client_id.as_str(), application_id.as_str())),
+            ratahq_store::HistoryScope::Tenant { .. } => None,
+        };
+        let mut statement = sqlx::query(
+            "SELECT event_position, service_revision, recorded_at_unix_seconds, event FROM business_history
+             WHERE operator_principal = $1 AND event_position > $2 AND service_revision <= $3
+               AND scope_tenant_id = $4
+               AND (($5::text IS NULL AND $6::text IS NULL)
+                    OR (scope_kind = 'workload' AND scope_client_id = $5 AND scope_application_id = $6))
+               AND ($7::text IS NULL OR event_kind = $7)
+               AND ($8::text IS NULL OR result_state = $8)
+               AND ($9::bigint IS NULL OR recorded_at_unix_seconds >= $9)
+               AND ($10::bigint IS NULL OR recorded_at_unix_seconds <= $10)
+               AND recorded_at_unix_seconds >= $11
+               AND ($12::text IS NULL OR event_id LIKE $12 OR target_id LIKE $12 OR target_secondary_id LIKE $12
+                    OR summary->>'idempotency_key' LIKE $12)
+             ORDER BY event_position LIMIT $13",
+        )
+            .bind(&operator_name)
+            .bind(i64::try_from(after).map_err(|_| StoreError::RecordRefused {
+                reason: "history cursor is not PostgreSQL-representable".to_owned(),
+            })?)
+            .bind(revision_for_row(SnapshotRevision(upper_revision))?);
+        statement = statement.bind(query.scope.tenant_id());
+        if let Some((client_id, application_id)) = workload_coordinates {
+            statement = statement.bind(client_id).bind(application_id);
+        } else {
+            statement = statement
+                .bind(Option::<&str>::None)
+                .bind(Option::<&str>::None);
+        }
+        statement = statement
+            .bind(kind)
+            .bind(state)
+            .bind(from)
+            .bind(to)
+            .bind(retention_before)
+            .bind(identifier.as_deref())
+            .bind(i64::from(query.limit) + 1);
+        let rows = statement.fetch_all(&self.pool).await.map_err(read_failed)?;
+        let mut events = Vec::with_capacity(query.limit as usize);
+        for row in rows.into_iter().take(query.limit as usize + 1) {
+            let position: u64 = u64::try_from(
+                row.try_get::<i64, _>("event_position")
+                    .map_err(read_failed)?,
+            )
+            .map_err(|_| StoreError::Backend {
+                reason: "stored business history position is negative".to_owned(),
+            })?;
+            let persisted_revision = u64::try_from(
+                row.try_get::<i64, _>("service_revision")
+                    .map_err(read_failed)?,
+            )
+            .map_err(|_| StoreError::Backend {
+                reason: "stored business history revision is negative".to_owned(),
+            })?;
+            let persisted_recorded_at = u64::try_from(
+                row.try_get::<i64, _>("recorded_at_unix_seconds")
+                    .map_err(read_failed)?,
+            )
+            .map_err(|_| StoreError::Backend {
+                reason: "stored business history recorded time is negative".to_owned(),
+            })?;
+            let mut event: BusinessHistoryEvent = from_json(
+                row.try_get("event").map_err(read_failed)?,
+                "business history",
+            )?;
+            if event.event_position != 0 && event.event_position != position {
+                return Err(StoreError::Backend {
+                    reason: "stored business history position disagrees with its key".to_owned(),
+                });
+            }
+            if event.service_revision != persisted_revision {
+                return Err(StoreError::Backend {
+                    reason: "stored business history revision disagrees with its key".to_owned(),
+                });
+            }
+            if event.recorded_at_unix_seconds != persisted_recorded_at {
+                return Err(StoreError::Backend {
+                    reason: "stored business history recorded time disagrees with its key"
+                        .to_owned(),
+                });
+            }
+            event.event_position = position;
+            check_business_history_event(&event)?;
+            events.push(event);
+        }
+        let next_cursor_position = (events.len() > query.limit as usize)
+            .then(|| events[query.limit as usize - 1].event_position);
+        events.truncate(query.limit as usize);
+        Ok(BusinessHistoryPage {
+            events,
+            next_cursor_position,
+            upper_revision,
+            retention_before_unix_seconds: query.retention_before_unix_seconds,
+        })
+    }
+
+    async fn business_history_detail(
+        &self,
+        operator: &OperatorPrincipal,
+        scope: &ratahq_store::HistoryScope,
+        event_id: &str,
+        retention_before_unix_seconds: u64,
+    ) -> Result<Option<BusinessHistoryEvent>, StoreError> {
+        check_history_scope(scope)?;
+        check_store_key(event_id, "business history event id")?;
+        let retention_before = i64::try_from(retention_before_unix_seconds).map_err(|_| {
+            StoreError::RecordRefused {
+                reason: "business history retention cutoff is not PostgreSQL-representable"
+                    .to_owned(),
+            }
+        })?;
+        let row = sqlx::query(
+            "SELECT event_position, service_revision, recorded_at_unix_seconds, event
+             FROM business_history
+             WHERE operator_principal = $1 AND event_id = $2
+               AND recorded_at_unix_seconds >= $3",
+        )
+        .bind(operator.as_str())
+        .bind(event_id)
+        .bind(retention_before)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(read_failed)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let position = u64::try_from(
+            row.try_get::<i64, _>("event_position")
+                .map_err(read_failed)?,
+        )
+        .map_err(|_| StoreError::Backend {
+            reason: "stored business history position is negative".to_owned(),
+        })?;
+        let persisted_revision = u64::try_from(
+            row.try_get::<i64, _>("service_revision")
+                .map_err(read_failed)?,
+        )
+        .map_err(|_| StoreError::Backend {
+            reason: "stored business history revision is negative".to_owned(),
+        })?;
+        let persisted_recorded_at = u64::try_from(
+            row.try_get::<i64, _>("recorded_at_unix_seconds")
+                .map_err(read_failed)?,
+        )
+        .map_err(|_| StoreError::Backend {
+            reason: "stored business history recorded time is negative".to_owned(),
+        })?;
+        let mut event: BusinessHistoryEvent = from_json(
+            row.try_get("event").map_err(read_failed)?,
+            "business history",
+        )?;
+        if event.event_position != 0 && event.event_position != position {
+            return Err(StoreError::Backend {
+                reason: "stored business history position disagrees with its key".to_owned(),
+            });
+        }
+        if event.service_revision != persisted_revision {
+            return Err(StoreError::Backend {
+                reason: "stored business history revision disagrees with its key".to_owned(),
+            });
+        }
+        if event.recorded_at_unix_seconds != persisted_recorded_at {
+            return Err(StoreError::Backend {
+                reason: "stored business history recorded time disagrees with its key".to_owned(),
+            });
+        }
+        event.event_position = position;
+        if !history_scope_matches(&event.scope, scope) {
+            return Ok(None);
+        }
+        check_business_history_event(&event)?;
+        Ok(Some(event))
+    }
+
+    async fn registration_archives(
+        &self,
+        operator: &OperatorPrincipal,
+        application_id: &str,
+        key_id: &str,
+        verifying_key: &[u8; 32],
+    ) -> Result<Vec<RegistrationArchiveRecord>, StoreError> {
+        check_store_key(application_id, "registration archive application id")?;
+        check_store_key(key_id, "registration archive key id")?;
+        let rows = sqlx::query(
+            "SELECT archive FROM registration_archives
+             WHERE operator_principal = $1 AND application_id = $2 AND key_id = $3
+               AND verifying_key = $4
+             ORDER BY filed_at_unix_seconds, request_id",
+        )
+        .bind(operator.as_str())
+        .bind(application_id)
+        .bind(key_id)
+        .bind(verifying_key.as_slice())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(read_failed)?;
+        rows.into_iter()
+            .map(|row| {
+                let archive: RegistrationArchiveRecord = from_json(
+                    row.try_get("archive").map_err(read_failed)?,
+                    "registration archive",
+                )?;
+                check_registration_archive(&archive)?;
+                Ok(archive)
+            })
+            .collect()
+    }
+
+    async fn put_registration_archive(
+        &self,
+        operator: &OperatorPrincipal,
+        archive: &RegistrationArchiveRecord,
+    ) -> Result<(), StoreError> {
+        check_registration_archive(archive)?;
+        if archive.operator_principal != operator.as_str() {
+            return Err(StoreError::RecordRefused {
+                reason: "registration archive operator does not match its store partition"
+                    .to_owned(),
+            });
+        }
+        let archive_json = to_json(archive)?;
+        let expected_json = archive_json.clone();
+        let result = sqlx::query(
+            "INSERT INTO registration_archives
+             (operator_principal, request_id, application_id, key_id, verifying_key,
+              scope_tenant_id, filed_at_unix_seconds, pending_expires_at_unix_seconds,
+              retention_deadline_unix_seconds, archive)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+             ON CONFLICT (operator_principal, request_id) DO NOTHING",
+        )
+        .bind(&archive.operator_principal)
+        .bind(&archive.request_id)
+        .bind(&archive.application_id)
+        .bind(&archive.key_id)
+        .bind(archive.verifying_key.as_slice())
+        .bind(&archive.scope_tenant_id)
+        .bind(i64::try_from(archive.filed_at_unix_seconds).map_err(|_| {
+            StoreError::RecordRefused {
+                reason: "registration archive filing time is not PostgreSQL-representable"
+                    .to_owned(),
+            }
+        })?)
+        .bind(
+            i64::try_from(archive.pending_expires_at_unix_seconds).map_err(|_| {
+                StoreError::RecordRefused {
+                    reason: "registration archive expiry is not PostgreSQL-representable"
+                        .to_owned(),
+                }
+            })?,
+        )
+        .bind(
+            i64::try_from(archive.retention_deadline_unix_seconds).map_err(|_| {
+                StoreError::RecordRefused {
+                    reason: "registration archive retention is not PostgreSQL-representable"
+                        .to_owned(),
+                }
+            })?,
+        )
+        .bind(archive_json)
+        .execute(&self.writer)
+        .await
+        .map_err(|error| StoreError::NotCommitted {
+            reason: error.to_string(),
+        })?;
+        if result.rows_affected() == 0 {
+            let existing = sqlx::query_scalar::<_, Value>(
+                "SELECT archive FROM registration_archives
+                 WHERE operator_principal = $1 AND request_id = $2",
+            )
+            .bind(operator.as_str())
+            .bind(&archive.request_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(read_failed)?;
+            if existing
+                .as_ref()
+                .is_some_and(|value| *value == expected_json)
+            {
+                return Ok(());
+            }
+            return Err(StoreError::IdempotencyConflict {
+                key: format!("{}:{}", operator, archive.request_id),
+            });
+        }
+        Ok(())
+    }
+
+    async fn put_status_challenge(
+        &self,
+        operator: &OperatorPrincipal,
+        challenge: &StatusChallengeRecord,
+    ) -> Result<(), StoreError> {
+        check_status_challenge(challenge)?;
+        if challenge.operator_principal != operator.as_str() {
+            return Err(StoreError::RecordRefused {
+                reason: "status challenge operator does not match its store partition".to_owned(),
+            });
+        }
+        sqlx::query(
+            "INSERT INTO status_challenges
+             (operator_principal, challenge_id, application_id, key_id, verifying_key,
+              nonce_digest, issued_at_unix_seconds, expires_at_unix_seconds)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
+        )
+        .bind(&challenge.operator_principal)
+        .bind(&challenge.challenge_id)
+        .bind(&challenge.application_id)
+        .bind(&challenge.key_id)
+        .bind(challenge.verifying_key.as_slice())
+        .bind(&challenge.nonce_digest)
+        .bind(
+            i64::try_from(challenge.issued_at_unix_seconds).map_err(|_| {
+                StoreError::RecordRefused {
+                    reason: "status challenge issue time is not PostgreSQL-representable"
+                        .to_owned(),
+                }
+            })?,
+        )
+        .bind(
+            i64::try_from(challenge.expires_at_unix_seconds).map_err(|_| {
+                StoreError::RecordRefused {
+                    reason: "status challenge expiry is not PostgreSQL-representable".to_owned(),
+                }
+            })?,
+        )
+        .execute(&self.writer)
+        .await
+        .map_err(|error| {
+            if error
+                .as_database_error()
+                .is_some_and(|database| database.is_unique_violation())
+            {
+                StoreError::IdempotencyConflict {
+                    key: challenge.challenge_id.clone(),
+                }
+            } else {
+                StoreError::NotCommitted {
+                    reason: error.to_string(),
+                }
+            }
+        })?;
+        Ok(())
+    }
+
+    async fn consume_status_challenge(
+        &self,
+        operator: &OperatorPrincipal,
+        challenge_id: &str,
+        now_unix_seconds: u64,
+    ) -> Result<Option<StatusChallengeRecord>, StoreError> {
+        check_store_key(challenge_id, "status challenge id")?;
+        let now = i64::try_from(now_unix_seconds).map_err(|_| StoreError::RecordRefused {
+            reason: "status challenge clock is not PostgreSQL-representable".to_owned(),
+        })?;
+        let row = sqlx::query(
+            "DELETE FROM status_challenges
+             WHERE operator_principal = $1 AND challenge_id = $2
+               AND expires_at_unix_seconds >= $3
+             RETURNING operator_principal, challenge_id, application_id, key_id, verifying_key,
+                       nonce_digest, issued_at_unix_seconds, expires_at_unix_seconds",
+        )
+        .bind(operator.as_str())
+        .bind(challenge_id)
+        .bind(now)
+        .fetch_optional(&self.writer)
+        .await
+        .map_err(|error| StoreError::NotCommitted {
+            reason: error.to_string(),
+        })?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let bytes: Vec<u8> = row.try_get("verifying_key").map_err(read_failed)?;
+        let verifying_key: [u8; 32] = bytes.try_into().map_err(|_| StoreError::Backend {
+            reason: "stored status challenge verifying key is not 32 bytes".to_owned(),
+        })?;
+        let challenge = StatusChallengeRecord {
+            operator_principal: row.try_get("operator_principal").map_err(read_failed)?,
+            challenge_id: row.try_get("challenge_id").map_err(read_failed)?,
+            application_id: row.try_get("application_id").map_err(read_failed)?,
+            key_id: row.try_get("key_id").map_err(read_failed)?,
+            verifying_key,
+            nonce_digest: row.try_get("nonce_digest").map_err(read_failed)?,
+            issued_at_unix_seconds: u64::try_from(
+                row.try_get::<i64, _>("issued_at_unix_seconds")
+                    .map_err(read_failed)?,
+            )
+            .map_err(|_| StoreError::Backend {
+                reason: "stored status challenge issue time is negative".to_owned(),
+            })?,
+            expires_at_unix_seconds: u64::try_from(
+                row.try_get::<i64, _>("expires_at_unix_seconds")
+                    .map_err(read_failed)?,
+            )
+            .map_err(|_| StoreError::Backend {
+                reason: "stored status challenge expiry is negative".to_owned(),
+            })?,
+        };
+        check_status_challenge(&challenge)?;
+        Ok(Some(challenge))
+    }
+
+    async fn get_status_challenge(
+        &self,
+        operator: &OperatorPrincipal,
+        challenge_id: &str,
+    ) -> Result<Option<StatusChallengeRecord>, StoreError> {
+        check_store_key(challenge_id, "status challenge id")?;
+        let row = sqlx::query(
+            "SELECT operator_principal, challenge_id, application_id, key_id, verifying_key,
+                    nonce_digest, issued_at_unix_seconds, expires_at_unix_seconds
+             FROM status_challenges
+             WHERE operator_principal = $1 AND challenge_id = $2",
+        )
+        .bind(operator.as_str())
+        .bind(challenge_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(read_failed)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let bytes: Vec<u8> = row.try_get("verifying_key").map_err(read_failed)?;
+        let verifying_key: [u8; 32] = bytes.try_into().map_err(|_| StoreError::Backend {
+            reason: "stored status challenge verifying key is not 32 bytes".to_owned(),
+        })?;
+        let challenge = StatusChallengeRecord {
+            operator_principal: row.try_get("operator_principal").map_err(read_failed)?,
+            challenge_id: row.try_get("challenge_id").map_err(read_failed)?,
+            application_id: row.try_get("application_id").map_err(read_failed)?,
+            key_id: row.try_get("key_id").map_err(read_failed)?,
+            verifying_key,
+            nonce_digest: row.try_get("nonce_digest").map_err(read_failed)?,
+            issued_at_unix_seconds: u64::try_from(
+                row.try_get::<i64, _>("issued_at_unix_seconds")
+                    .map_err(read_failed)?,
+            )
+            .map_err(|_| StoreError::Backend {
+                reason: "stored status challenge issue time is negative".to_owned(),
+            })?,
+            expires_at_unix_seconds: u64::try_from(
+                row.try_get::<i64, _>("expires_at_unix_seconds")
+                    .map_err(read_failed)?,
+            )
+            .map_err(|_| StoreError::Backend {
+                reason: "stored status challenge expiry is negative".to_owned(),
+            })?,
+        };
+        check_status_challenge(&challenge)?;
+        Ok(Some(challenge))
     }
 
     async fn list_contribution_records(

@@ -1,0 +1,2 @@
+history-atomic-rollback {"failure_status": 503, "before": {"history": 72, "operations": 72, "contributions": 76, "revision": 100}, "after": {"history": 72, "operations": 72, "contributions": 76, "revision": 100}, "api_restarted": true}
+HISTORY_ATOMIC_ROLLBACK_OK

@@ -6,7 +6,7 @@
 use std::{
     net::SocketAddr,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -29,13 +29,15 @@ const TOKEN: &str = "operator-console-secret-token-1234";
 const OP_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const DOC_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 const API_CSP: &str = "default-src 'none'; frame-ancestors 'none'";
-const CONSOLE_ENDPOINTS: [&str; 6] = [
+const CONSOLE_ENDPOINTS: [&str; 8] = [
     "/operator/status",
     "/operator/readiness",
     "/operator/traffic",
     "/operator/alerts",
     "/operator/activity",
     "/operator/operations",
+    "/operator/history",
+    "/operator/clients",
 ];
 
 #[derive(Clone, Default)]
@@ -47,6 +49,8 @@ struct Upstream {
     metrics_in_flight: Arc<AtomicUsize>,
     metrics_max_in_flight: Arc<AtomicUsize>,
     oversized_metrics: Arc<AtomicBool>,
+    registration_decided: Arc<AtomicBool>,
+    registration_status: Arc<Mutex<String>>,
 }
 
 fn metrics_text(degraded: bool) -> String {
@@ -295,6 +299,7 @@ fn registration_view(request_id: &str, status: &str) -> serde_json::Value {
 }
 
 async fn upstream_registration_list(
+    State(upstream): State<Upstream>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let status = params.get("status").cloned().unwrap_or_default();
@@ -305,20 +310,33 @@ async fn upstream_registration_list(
         )
             .into_response();
     }
+    let requests = if status == "pending" && upstream.registration_decided.load(Ordering::SeqCst) {
+        Vec::new()
+    } else {
+        vec![registration_view(OP_ID, "pending")]
+    };
     (
         StatusCode::OK,
-        Json(serde_json::json!({"requests": [registration_view(OP_ID, "pending")]})),
+        Json(serde_json::json!({"requests": requests})),
     )
         .into_response()
 }
 
 async fn upstream_registration_request(
+    State(upstream): State<Upstream>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Response {
-    (StatusCode::OK, Json(registration_view(&id, "pending"))).into_response()
+    let status = upstream.registration_status.lock().unwrap().clone();
+    let status = if status.is_empty() {
+        "pending"
+    } else {
+        status.as_str()
+    };
+    (StatusCode::OK, Json(registration_view(&id, status))).into_response()
 }
 
 async fn upstream_registration_decision(
+    State(upstream): State<Upstream>,
     axum::extract::Path((id, action)): axum::extract::Path<(String, String)>,
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
@@ -355,6 +373,12 @@ async fn upstream_registration_decision(
             .into_response();
     }
     let approved = action == "approve";
+    upstream.registration_decided.store(true, Ordering::SeqCst);
+    *upstream.registration_status.lock().unwrap() = if approved {
+        "approved".to_owned()
+    } else {
+        "refused".to_owned()
+    };
     (
         StatusCode::OK,
         Json(serde_json::json!({"result": {
@@ -403,6 +427,94 @@ async fn upstream_dispute_state(
         .into_response()
 }
 
+async fn upstream_history() -> Response {
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "events": [{
+                "event_id": "evt-management-1",
+                "schema_version": 1,
+                "scope": {
+                    "client_id": "client-one",
+                    "application_id": "application-one",
+                    "tenant_id": "tenant-one"
+                },
+                "actor_client_id": "client-one",
+                "kind": "client-onboarded",
+                "target": {
+                    "resource_type": "client",
+                    "resource_id": "client-one",
+                    "secondary_id": null
+                },
+                "operation_id": "operation-one",
+                "recorded_at_unix_seconds": 1,
+                "result_state": "active",
+                "summary": {"label": "client-one", "state": "active"},
+                "service_revision": 1
+            }],
+            "next_cursor": null,
+            "upper_revision": 1,
+            "has_more": false
+        })),
+    )
+        .into_response()
+}
+
+async fn upstream_history_detail(
+    axum::extract::Path(event_id): axum::extract::Path<String>,
+) -> Response {
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "event": {
+                "event_id": event_id,
+                "schema_version": 1,
+                "scope": {
+                    "client_id": "client-one",
+                    "application_id": "application-one",
+                    "tenant_id": "tenant-one"
+                },
+                "actor_client_id": "client-one",
+                "kind": "client-onboarded",
+                "target": {
+                    "resource_type": "client",
+                    "resource_id": "client-one",
+                    "secondary_id": null
+                },
+                "operation_id": "operation-one",
+                "recorded_at_unix_seconds": 1,
+                "result_state": "active",
+                "summary": {"label": "client-one", "state": "active"},
+                "service_revision": 1
+            },
+            "detail": {"label": "client-one", "state": "active"}
+        })),
+    )
+        .into_response()
+}
+
+async fn upstream_clients() -> Response {
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "clients": [{
+                "client_id": "client-one",
+                "application_id": "application-one",
+                "tenant_id": "tenant-one",
+                "workload_id": "workload-one",
+                "key_id": "key-one",
+                "client_epoch": 1,
+                "key_epoch": 1,
+                "grant_epoch": 1,
+                "enabled": true,
+                "registration_status": "approved"
+            }],
+            "observed_at_unix_seconds": 1
+        })),
+    )
+        .into_response()
+}
+
 async fn spawn_upstream(upstream: Upstream) -> String {
     let app = Router::new()
         .route("/readyz", get(upstream_ready))
@@ -425,6 +537,12 @@ async fn spawn_upstream(upstream: Upstream) -> String {
             "/api/v1/contribution/claims/{claim_id}/dispute-state",
             get(upstream_dispute_state),
         )
+        .route("/api/v1/management/history", get(upstream_history))
+        .route(
+            "/api/v1/management/history/{event_id}",
+            get(upstream_history_detail),
+        )
+        .route("/api/v1/management/clients", get(upstream_clients))
         .route(
             "/api/v1/management/registration-requests",
             get(upstream_registration_list),
@@ -1750,11 +1868,23 @@ async fn registration_queue_lists_and_decisions_journal() {
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0]["action"], "registration-refuse");
     assert_eq!(entries[0]["application_id"], "application-applicant");
+    assert_eq!(entries[0]["request_id_param"], OP_ID);
     assert_eq!(entries[0]["outcome"], "accepted");
     assert_eq!(entries[0]["last_state"], "refused");
     assert_eq!(entries[1]["action"], "registration-approve");
+    assert_eq!(entries[1]["request_id_param"], OP_ID);
     assert_eq!(entries[1]["operation_id"], OP_ID);
     assert_eq!(entries[1]["last_state"], "approved");
+
+    // A decided request leaves the default pending queue. The journal still
+    // carries the typed route parameter, so a reloaded console can check the
+    // registration record without rebuilding the transient application map.
+    let (_, pending) = get_json(&shell, "/operator/registration-requests").await;
+    assert!(pending["requests"].as_array().unwrap().is_empty());
+    let (status, record) =
+        get_json(&shell, &format!("/operator/registration-requests/{OP_ID}")).await;
+    assert_eq!(status, 200, "{record}");
+    assert_eq!(record["status"], "refused");
 }
 
 #[tokio::test]

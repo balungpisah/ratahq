@@ -1,0 +1,25 @@
+{
+  "consumer-client-id": {
+    "text": "",
+    "value": "",
+    "disabled": false
+  },
+  "consumer-key-id": {
+    "text": "",
+    "value": "",
+    "disabled": false
+  },
+  "consumer-unlock-result": {
+    "text": "Locked. The credential was cleared from this session."
+  },
+  "consumer-claim-submit": {
+    "text": "Sign and submit claim",
+    "value": "",
+    "disabled": true
+  },
+  "consumer-event-submit": {
+    "text": "Sign and submit event",
+    "value": "",
+    "disabled": true
+  }
+}
