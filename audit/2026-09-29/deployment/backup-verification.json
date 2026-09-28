@@ -1,0 +1,25 @@
+{
+  "backup_id": "ratahq-20260928T190828Z-adc0444460dce9f7",
+  "ciphertext_sha256": "fdf2fd3077aaa0ba965871979e5c55c81bc82880a08c7477f3d2446a4ea897be",
+  "plaintext_sha256": "f468ca61412f69f429974aa845b96819aca40907e1e2e293e842a5b85e93f259",
+  "row_counts": {
+    "_sqlx_migrations": 1,
+    "artifacts": 0,
+    "continuity_rosters": 0,
+    "contribution_projection_counts": 20,
+    "contribution_projection_current": 7,
+    "contribution_projection_members": 119,
+    "contribution_projection_partitions": 1,
+    "contribution_records": 9,
+    "evidence_deliveries": 0,
+    "evidence_records": 0,
+    "evidence_transitions": 0,
+    "journal": 32,
+    "manifests": 0,
+    "operations": 8,
+    "rosters": 0,
+    "service_snapshots": 1,
+    "snapshots": 0
+  },
+  "checksums_verified": true
+}

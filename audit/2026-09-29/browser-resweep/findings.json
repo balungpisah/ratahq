@@ -1,0 +1,102 @@
+{
+  "sweep": "post-remediation live browser sweep",
+  "date": "2026-09-29",
+  "scope": "https://ratahq.org (landing, join, consumer) + https://op.ratahq.org/operator (authenticated)",
+  "revision": "53feb676688cf575fc35b9997d9356a90b290c92",
+  "method": "GhostChrome CLI driving managed Chrome against the deployed host; live credential unlock (demo workload), one synthetic registration filed and refused, consumer claim+lifecycle+projection+history exercised on the live demo workload.",
+  "prior_baseline": "audit/2026-09-28/browser-sweep (20 findings) — see REPORT.md remediation column below",
+  "new_findings": [
+    {
+      "id": "R01",
+      "priority": "P2",
+      "title": "Passport bindings are undiscoverable inside the product",
+      "where": "consumer console > Passport (Subject / Owner presentation grant ID / Purpose / Recipient)",
+      "observed": "No in-product surface returns a caller's owner_presentation_grant_id. /consumer/verify returns only {expires_at, scope}; registration-status returns client_id/workload_id/tenant_id; the operator decision record returns no grant id either. Placeholders (owner-grant-consumer-00001, living_record, integration-001) are guesses. Sweep attempts produced three owner-presentation-refused refusals before the binding rule (claim context_ref must equal the grant's recipient, claim subject must equal grant's subject) was inferred from repository code.",
+      "user_impact": "A newly approved applicant can unlock the console and submit claims but cannot read a projection without out-of-band knowledge. 'Immediately understood' fails at the passport step.",
+      "fix_direction": "Return the seeded grant/purpose/recipient/context bindings in registration-status (approved case) or in /consumer/verify; prefill the passport form from them; or link a discoverable 'where do I find these values' explainer.",
+      "evidence": "live refusals rqh-7ec1fa7277f8ab50, rqh-384db734e538c958, rqh-f29538718955cde4, rqh-9212961a661d7430"
+    },
+    {
+      "id": "R02",
+      "priority": "P2",
+      "title": "Consumer claim templates default to bindings no demo grant covers",
+      "where": "consumer console > Submit claim templates",
+      "observed": "Every template renders subject 'subject-001' and context_ref 'integration-001'. The live demo grant (owner-grant-local-demo) binds subject-demo-alex + context-local-demo. A claim commits with template defaults, then any passport read with the placeholder bindings is refused — the committed record is unreachable through the shown defaults.",
+      "user_impact": "The first end-to-end loop a new operator tries (template claim -> read it back) breaks on a mismatch the UI never explains.",
+      "fix_direction": "Generate template subject/context_ref from the unlocked client's own bindings (once R01 exposes them) or annotate templates: 'these identifiers are yours to choose; passport reads require a grant matching subject+context_ref'.",
+      "evidence": "claim receipt-consumer-2d3adc8454 committed for subject-001; passport refused for subject-001 + all binding variants"
+    },
+    {
+      "id": "R03",
+      "priority": "P3",
+      "title": "Join status expiry renders in ambiguous locale format without a timezone",
+      "where": "/join > applicant status result ('Expires 10/6/2026, 3:32:40 AM')",
+      "observed": "formatUnixTime uses Date.toLocaleString() (join.js:812), producing 10/6/2026 (Oct 6 US-style; Jun 10 elsewhere) and a local time with no zone label. Every other surface uses ISO+Z or explicit UTC stamps.",
+      "fix_direction": "Render ISO 8601 with 'Z' (e.g. 2026-10-06 20:32:40Z), consistent with operator utcStamp.",
+      "source": "engine/ratahq-shell/static/join.js:812"
+    },
+    {
+      "id": "R04",
+      "priority": "P3",
+      "title": "'snapshot N' in history status is unexplained jargon",
+      "where": "consumer + operator history page-status ('11 committed actions · final page · snapshot 53')",
+      "observed": "The number is the ledger upper_revision the page was read at. Nothing in the UI says that; a first-time reader cannot tell whether 53 is a count, a cursor, or an error code.",
+      "fix_direction": "Rename to 'as of ledger revision 53' or add a title attribute/tooltip defining it.",
+      "source": "consumer.js:1562, operator.js:1023"
+    },
+    {
+      "id": "R05",
+      "priority": "P3",
+      "title": "'Use in lifecycle' handoff leaves Actor empty",
+      "where": "consumer console claim result handoff",
+      "observed": "The handoff fills target claim id and leaves the form otherwise blank; the claim's subject (the plausible disputing actor) is known and could prefill Actor.",
+      "fix_direction": "Prefill actor with the claim's subject on handoff; leave editable."
+    },
+    {
+      "id": "R06",
+      "priority": "P3",
+      "title": "Minor copy ambiguities",
+      "items": [
+        "Landing nav anchor 'Path' does not telegraph 'the journey/steps section'.",
+        "Landing CLI sample posts to https://ratahq.example on the real site — a copy-paste trap; use the real origin or a clearly-marked placeholder comment.",
+        "Join step 2 result line 'Secret — held in page memory until download' understates lifecycle: the seed stays in memory for re-download until navigation/reset.",
+        "Operator 'Applications & clients' (live inventory) vs 'Applications seen by this shell' (roster) can read as contradictory; the roster caption scopes it, but a skim sees two app lists.",
+        "Operator 'Origin https://ratahq.internal' is actually the token audience/upstream origin; the label next to 'tunnel origin (server-side)' is fine, but 'ratahq.internal' on a live console may read as a leak rather than the configured audience."
+      ]
+    }
+  ],
+  "verified_fixed_on_live": [
+    "B01 projection truncation: full signal JSON + envelope render, expandable",
+    "B04 operator mobile overflow: 390px viewport, scrollWidth==clientWidth==390, scale 1.0",
+    "B06 workbench promotion: landing has no workbench CTA; /workbench serves explicit 'Not available here' with explanation",
+    "B07 registration Check: opens typed Registration record panel (request, status, decision, reason)",
+    "B08 handoff: result shows Operation/Claim/State/Epoch/Idempotency key + 'Use in lifecycle' / 'Check dispute' + full JSON",
+    "B16 queue empty state: 'The queue is loaded and current' explicit",
+    "B19 stale paging: 'Projection failed; page cursor reset.' clears state",
+    "B09 revoked credential: refused credential unlock shows 'not verified / invalid-client', stays Locked; code re-locks on authFailure",
+    "B02 double-submit: submit controls disabled while pending (consumer.js:527 ACTION_SUBMITS)",
+    "B05 correction copy: 'Correction does not take a replacement. Supersession does.'",
+    "B13 re-filing: 'Request already filed' state, submit disabled after filing",
+    "B18 blank dates: type=date pickers + pre-submit validation, no unix-zero path",
+    "B20 rate limit: 'Registration filing is rate limited. Retry in about N minutes.' + countdown + frozen retry identity",
+    "B12 activity feed: role=log on focusable region (tabindex=0), ACTIONS column header present",
+    "B15 roster scope: labeled 'seen by this shell since it started'"
+  ],
+  "journey_evidence": {
+    "join_filed": {"request_id": "86553163ff79d262444196e5405974a49fcaa5f458c2fa929a9ce065f1850d1b", "application_id": "sweep-ux-2909"},
+    "operator_refusal": {"operation": "registration-refuse", "outcome": "accepted", "confirmation_dialog": true},
+    "applicant_status_after": "refused + reason + 'new request needs a newly downloaded credential file'",
+    "consumer_claims": ["receipt-consumer-2d3adc8454 (active)", "receipt-sweep-1d43d221 (active)"],
+    "consumer_lifecycle": "event-consumer-dispute-8205b58fbcaa -> disputed",
+    "consumer_passport": "1 signal, counts_by_type, full envelope, next_cursor null",
+    "consumer_history": "11 committed actions, final page, snapshot 53",
+    "console_errors": "0 on landing, join, consumer",
+    "mobile_390px": "scrollWidth == clientWidth on /, /join, /consumer, /operator"
+  },
+  "not_exercised": [
+    "key rotation / authority disable mutations (would disturb live demo client)",
+    "operator onboard of a preapproved package (none pending)",
+    "workbench /demo routes (private-network only, off public edge by design)",
+    "SSO sign-in path, session idle/absolute expiry, rate-limit trip on live"
+  ]
+}

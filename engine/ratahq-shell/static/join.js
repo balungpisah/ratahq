@@ -406,7 +406,7 @@ async function generateKey(event) {
     el.verifying.value = state.keypair.verifyingB64;
     renderResult(el.generateResult, "ok", "Keypair generated in this page.", [
       ["Client on approval", `client-${values.applicationId}`],
-      ["Secret", "held in page memory until download"],
+      ["Secret", "kept in page memory; gone when this page is left or reset"],
     ]);
     renderResult(el.keyResult, "degraded", "Download required before filing.", [["Boundary", "The seed is never included in the request."]]);
     setPhase("generated");
@@ -809,7 +809,7 @@ function formatUnixTime(value) {
   const number = typeof value === "number" ? value : Number(value);
   if (!Number.isFinite(number) || number <= 0) return "not supplied";
   const date = new Date(number < 1e12 ? number * 1_000 : number);
-  return Number.isNaN(date.valueOf()) ? "not supplied" : date.toLocaleString();
+  return Number.isNaN(date.valueOf()) ? "not supplied" : `${date.toISOString().slice(0, 19).replace("T", " ")}Z`;
 }
 
 async function checkStatus(automatic = false) {

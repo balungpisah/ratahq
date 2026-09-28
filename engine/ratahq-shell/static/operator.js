@@ -503,7 +503,7 @@ function renderOverview() {
     renderTile(tile, PROBE_TONE[probe.state] || "degraded", PROBE_LABEL[probe.state] || String(probe.state), [
       ["HTTP", Number.isFinite(probe.http_status) ? String(probe.http_status) : "no response"],
       ["Latency", Number.isFinite(probe.latency_ms) ? `${probe.latency_ms} ms` : null],
-      ["Origin", origin],
+      ["Upstream", origin],
     ]);
   };
   probeTile(el.tileEdge, "edge", status ? status.base_url : null);
@@ -1020,7 +1020,7 @@ function renderHistory(payload, append = false) {
     }
   }
   const shown = el.historyBody.querySelectorAll("tbody > tr").length;
-  el.historyMeta.textContent = `${shown} shown${state.history.upperRevision !== null ? ` · snapshot ${state.history.upperRevision}` : ""}`;
+  el.historyMeta.textContent = `${shown} shown${state.history.upperRevision !== null ? ` · at ledger revision ${state.history.upperRevision}` : ""}`;
   el.historyPage.textContent = state.history.nextCursor ? `${shown} shown · more records available` : `${shown} shown · end of history`;
   el.historyNext.disabled = !state.history.nextCursor || state.history.loading;
 }
@@ -1218,7 +1218,7 @@ function renderRosterApps() {
     if (!entry || op.submitted_at_unix_ms > entry.submitted_at_unix_ms) byApp.set(op.application_id, op);
   }
   if (byApp.size === 0) {
-    el.rosterApps.replaceChildren(node("p", { className: "panel-empty", text: "No applications seen by this shell since it started." }));
+    el.rosterApps.replaceChildren(node("p", { className: "panel-empty", text: "No applications submitted by this shell since it started." }));
     return;
   }
   el.rosterApps.replaceChildren(table([

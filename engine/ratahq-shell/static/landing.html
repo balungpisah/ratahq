@@ -23,7 +23,7 @@
       </div>
       <nav class="section-nav" aria-label="On this page">
         <a href="#start">Start</a>
-        <a href="#path">Path</a>
+        <a href="#path">How it works</a>
         <a href="#record">Record</a>
         <a href="#integrate">Integrate</a>
       </nav>
@@ -135,7 +135,7 @@
         <p>After approval, use the downloaded credential file with the consumer client. Backends keep that file server-side, exchange signed assertions for scoped access, and receive plain JSON responses. Generating a different key does not replace the approved credential.</p>
       </div>
       <pre><code>ratahq-consumer submit-typed-claim \
-  --base-url https://ratahq.example \
+  --base-url https://&lt;your-ratahq-origin&gt; \
   --credential credential-harbor-market.json \
   --input claim.json \
   --expected-participation-epoch 1 \
