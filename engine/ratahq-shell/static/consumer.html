@@ -181,7 +181,8 @@
             </div>
             <div class="field">
               <label for="consumer-claim-grant">Owner presentation grant ID</label>
-              <input id="consumer-claim-grant" type="text" autocomplete="off" spellcheck="false" required maxlength="128" placeholder="owner-grant-consumer-00001">
+              <input id="consumer-claim-grant" type="text" autocomplete="off" spellcheck="false" required maxlength="128" placeholder="owner-grant-consumer-00001" aria-describedby="consumer-claim-grant-note">
+              <p id="consumer-claim-grant-note" class="field-note">An identifier you declare; it is stamped on this claim. A passport read must name the same grant, subject, purpose, recipient and period.</p>
             </div>
           </div>
           <button id="consumer-claim-submit" class="primary-action" type="submit" disabled>Sign and submit claim</button>
@@ -191,10 +192,11 @@
           <div id="consumer-claim-result" class="result-panel" aria-live="polite" aria-atomic="true"></div>
           <div id="consumer-claim-handoff" class="handoff-panel" hidden>
             <h4>Continue with this claim</h4>
-            <p>These actions populate only empty fields. Existing drafts remain untouched.</p>
+            <p>These actions fill only empty fields and widen the passport period to cover the claim; the rest of your draft is untouched.</p>
             <div class="button-row">
               <button id="consumer-claim-to-lifecycle" class="secondary-action" type="button">Use in lifecycle</button>
               <button id="consumer-claim-to-dispute" class="secondary-action" type="button">Check dispute</button>
+              <button id="consumer-claim-to-passport" class="secondary-action" type="button">Read this subject's passport</button>
             </div>
           </div>
           <div class="result-tools">
@@ -289,7 +291,7 @@
       <header class="section-heading">
         <p class="section-label">05 / Passport</p>
         <h2 id="passport-title">Read the complete authorized projection</h2>
-        <p>Choose a UTC period and a page size. Results remain complete and can be carried into an integration without copying from a truncated preview.</p>
+        <p>A read only sees claims stamped with the bindings you name here — grant, subject, purpose, recipient and period must match the submitted claim. Use "Read this subject's passport" after committing a claim, or type the bindings yourself.</p>
       </header>
       <form id="projection-form" class="workbench-grid" novalidate>
         <div class="editor-column">
@@ -300,7 +302,8 @@
             </div>
             <div class="field">
               <label for="consumer-projection-grant">Owner presentation grant ID</label>
-              <input id="consumer-projection-grant" type="text" autocomplete="off" spellcheck="false" required maxlength="128" placeholder="owner-grant-consumer-00001">
+              <input id="consumer-projection-grant" type="text" autocomplete="off" spellcheck="false" required maxlength="128" placeholder="owner-grant-consumer-00001" aria-describedby="consumer-projection-grant-note">
+              <p id="consumer-projection-grant-note" class="field-note">The identifier you stamped on the claims you want to read. Purpose maps to the claim's <code>intended_use</code>, recipient to its <code>context_ref</code>.</p>
             </div>
           </div>
           <div class="consumer-form-grid">

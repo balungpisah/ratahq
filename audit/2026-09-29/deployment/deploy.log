@@ -1,0 +1,77 @@
+ Container sabrang-development-shell-1 Stopping
+ Container sabrang-development-shell-operator-1 Stopping
+ Container sabrang-development-shell-operator-1 Stopped
+ Container sabrang-development-shell-1 Stopped
+ Container sabrang-development-ratahq-1 Stopping
+ Container sabrang-development-ratahq-1 Stopped
+ Container sabrang-development-migrate-1 Recreate
+ Container sabrang-development-migrate-1 Recreated
+Attaching to migrate-1
+ Container sabrang-development-migrate-1 Starting
+ Container sabrang-development-migrate-1 Started
+migrate-1  | {"event":"migrations-complete","level":"info","ts":1790623112.6101117}
+migrate-1  | ratahq-api migrations complete
+
+[Kmigrate-1 exited with code 0
+ Compose Stopping Aborting on container exit...
+ Container sabrang-development-migrate-1 Stopping
+ Container sabrang-development-migrate-1 Stopped
+ Container sabrang-development-grant-runtime-1 Recreate
+ Container sabrang-development-grant-runtime-1 Recreated
+Attaching to grant-runtime-1
+ Container sabrang-development-grant-runtime-1 Starting
+ Container sabrang-development-grant-runtime-1 Started
+grant-runtime-1  | REVOKE
+grant-runtime-1  | GRANT
+grant-runtime-1  | REVOKE
+grant-runtime-1  | REVOKE
+grant-runtime-1  | REVOKE
+grant-runtime-1  | GRANT
+grant-runtime-1  | GRANT
+grant-runtime-1  | GRANT
+grant-runtime-1  | GRANT
+grant-runtime-1  | GRANT
+grant-runtime-1  | GRANT
+grant-runtime-1  | GRANT
+grant-runtime-1  | GRANT
+grant-runtime-1  | GRANT
+grant-runtime-1  | GRANT
+grant-runtime-1  | GRANT
+grant-runtime-1  | GRANT
+grant-runtime-1  | GRANT
+grant-runtime-1  | GRANT
+grant-runtime-1  | GRANT
+grant-runtime-1  | GRANT
+grant-runtime-1  | GRANT
+grant-runtime-1  | REVOKE
+
+[Kgrant-runtime-1 exited with code 0
+ Compose Stopping Aborting on container exit...
+ Container sabrang-development-grant-runtime-1 Stopping
+ Container sabrang-development-grant-runtime-1 Stopped
+ Container sabrang-development-ratahq-1 Recreate
+ Container sabrang-development-ratahq-1 Recreated
+ Container sabrang-development-ratahq-1 Starting
+ Container sabrang-development-ratahq-1 Started
+ Container sabrang-development-shell-1 Recreate
+ Container sabrang-development-shell-operator-1 Recreate
+ Container sabrang-development-shell-1 Recreated
+ Container sabrang-development-shell-operator-1 Recreated
+ Container sabrang-development-shell-operator-1 Starting
+ Container sabrang-development-shell-1 Starting
+ Container sabrang-development-shell-operator-1 Started
+ Container sabrang-development-shell-1 Started
+ Container sabrang-development-caddy-1 Recreate
+ Container sabrang-development-caddy-1 Recreated
+ Container sabrang-development-caddy-1 Starting
+ Container sabrang-development-caddy-1 Started
+DEPLOYMENT_RECORDED: /opt/sabrang/ratahq/DEPLOYED-REVISION revision=53feb676688cf575fc35b9997d9356a90b290c92 services=11
+alertmanager running healthy
+caddy running
+oidc-egress running healthy
+postgres running healthy
+prometheus running healthy
+ratahq running healthy
+shell running healthy
+shell-operator running healthy
+DEPLOYMENT_SWITCH_OK

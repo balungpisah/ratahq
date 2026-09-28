@@ -55,6 +55,7 @@ const el = {
   claimHandoff: $("consumer-claim-handoff"),
   claimToLifecycle: $("consumer-claim-to-lifecycle"),
   claimToDispute: $("consumer-claim-to-dispute"),
+  claimToPassport: $("consumer-claim-to-passport"),
   claimCopy: $("consumer-claim-copy"),
   claimDownload: $("consumer-claim-download"),
   eventForm: $("lifecycle-form"),
@@ -553,6 +554,17 @@ function setLocked(locked, note, clearFile = true) {
   if (note) renderResult(el.unlockResult, "refused", note, []);
 }
 
+// The grant ID is declared by the caller on each claim, not issued by the
+// service. Suggesting the client-derived convention gives the first
+// claim-to-passport loop a coherent default; the field stays editable.
+function suggestGrant(clientId) {
+  const suffix = typeof clientId === "string" && clientId.startsWith("client-") ? clientId.slice(7) : clientId;
+  const suggestion = `owner-grant-${suffix}`;
+  if (!validGrant(suggestion)) return;
+  fillIfBlank(el.claimGrant, suggestion);
+  fillIfBlank(el.projectionGrant, suggestion);
+}
+
 function setUnlocked(clientId, keyId) {
   credential.locked = false;
   if (has(el.clientId)) el.clientId.value = clientId;
@@ -560,6 +572,7 @@ function setUnlocked(clientId, keyId) {
   setPill(el.sessionState, "Unlocked", "ok");
   setActionButtons(false);
   setDisabled(el.lock, false);
+  suggestGrant(clientId);
   showStoredUnresolved(clientId);
 }
 
@@ -1049,7 +1062,7 @@ async function runMutation(action, path, payload, node, stateNode, submitNode, k
     setPill(stateNode, "Committed", "ok");
     renderComplete(node, "ok", action === "claim" ? "Claim committed." : "Lifecycle event committed.", actionRows(result.data, result), result.data);
     setResponseTools(action === "claim" ? el.claimCopy : el.eventCopy, action === "claim" ? el.claimDownload : el.eventDownload, action, result.data);
-    if (action === "claim") handleClaimHandoff(result.data);
+    if (action === "claim") handleClaimHandoff(result.data, pending.payload);
     setDisabled(submitNode, false);
   } catch (error) {
     delete state.mutations[action];
@@ -1075,9 +1088,23 @@ function extractClaimId(data) {
   return nested.claim_id || value.claim_id || null;
 }
 
-function handleClaimHandoff(data) {
+// The claim envelope's consent bindings are caller-declared at submit time
+// (grant, subject, context_ref as recipient, intended_use as purpose, period).
+// Keep them with the result so the passport read can name the same bindings.
+function handleClaimHandoff(data, payload) {
   const claimId = extractClaimId(data);
-  state.lastClaim = claimId ? { id: String(claimId), response: data } : null;
+  const claim = payload && typeof payload.claim === "object" && payload.claim !== null ? payload.claim : {};
+  const period = claim.period && typeof claim.period === "object" ? claim.period : {};
+  state.lastClaim = claimId ? {
+    id: String(claimId),
+    response: data,
+    subject: typeof claim.subject === "string" ? claim.subject : null,
+    grant: typeof payload?.owner_presentation_grant_id === "string" ? payload.owner_presentation_grant_id : null,
+    purpose: typeof claim.intended_use === "string" ? claim.intended_use : null,
+    recipient: typeof claim.context_ref === "string" ? claim.context_ref : null,
+    periodStart: typeof period.from === "string" ? period.from.slice(0, 10) : null,
+    periodEnd: typeof period.to === "string" ? period.to.slice(0, 10) : null,
+  } : null;
   setHidden(el.claimHandoff, !claimId);
 }
 
@@ -1095,6 +1122,7 @@ function useClaimInLifecycle() {
     renderResult(el.eventResult, "degraded", "Lifecycle draft kept intact.", [["Next", "Clear Target claim ID if you want to use the returned claim."]]);
     return;
   }
+  if (state.lastClaim.subject) fillIfBlank(el.eventActor, state.lastClaim.subject);
   document.getElementById("lifecycle")?.scrollIntoView?.({ behavior: "smooth", block: "start" });
   focusNode(el.eventKind);
 }
@@ -1108,6 +1136,49 @@ function useClaimInDispute() {
   }
   document.getElementById("lifecycle")?.scrollIntoView?.({ behavior: "smooth", block: "start" });
   focusNode(el.disputeClaimId);
+}
+
+function useClaimInPassport() {
+  const last = state.lastClaim;
+  if (!last?.id) return;
+  const fields = [
+    [el.subject, last.subject],
+    [el.projectionGrant, last.grant],
+    [el.purpose, last.purpose],
+    [el.recipient, last.recipient],
+  ];
+  let touched = 0;
+  for (const [node, value] of fields) {
+    if (typeof value === "string" && value !== "" && fillIfBlank(node, value)) touched += 1;
+  }
+  // Date fields carry defaults; widen them to cover the claim's period but
+  // never narrow a range the caller set. YYYY-MM-DD compares as text, and a
+  // malformed claim timestamp is skipped rather than blanking a field.
+  const validDay = (value) => /^\d{4}-\d{2}-\d{2}$/.test(value);
+  if (validDay(last.periodStart ?? "") && has(el.periodStart) && (el.periodStart.value.trim() === "" || el.periodStart.value > last.periodStart)) {
+    el.periodStart.value = last.periodStart;
+    setInvalid(el.periodStart, false);
+    touched += 1;
+  }
+  if (validDay(last.periodEnd ?? "") && has(el.periodEnd) && (el.periodEnd.value.trim() === "" || el.periodEnd.value < last.periodEnd)) {
+    el.periodEnd.value = last.periodEnd;
+    setInvalid(el.periodEnd, false);
+    touched += 1;
+  }
+  if (touched === 0) {
+    renderResult(el.projectionResult, "degraded", "Passport draft kept intact.", [["Next", "Clear the fields you want to replace with this claim's bindings."]]);
+    return;
+  }
+  // New bindings select a different projection; a stale page cursor or the
+  // previous result list do not belong to it.
+  state.passport = { cursor: null, next: null, previous: [], loaded: false };
+  if (has(el.passportCursor)) el.passportCursor.value = "";
+  if (has(el.passportResults)) el.passportResults.innerHTML = "";
+  setDisabled(el.passportNext, true);
+  setDisabled(el.passportPrevious, true);
+  setText(el.passportPageStatus, "Bindings set from the committed claim. Read the projection.");
+  document.getElementById("passport")?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+  focusNode(el.projectionSubmit);
 }
 
 async function submitClaim(event) {
@@ -1559,7 +1630,7 @@ async function loadHistory(event, mode = "first") {
   state.history.upperRevision = data.upper_revision || data.snapshot_revision || data.revision || state.history.upperRevision;
   state.history.loaded = true;
   setDisabled(el.historyNext, !state.history.cursor);
-  setText(el.historyPageStatus, `${events.length} committed action${events.length === 1 ? "" : "s"}${state.history.cursor ? " · next page available" : " · final page"}${state.history.upperRevision ? ` · snapshot ${state.history.upperRevision}` : ""}`);
+  setText(el.historyPageStatus, `${events.length} committed action${events.length === 1 ? "" : "s"}${state.history.cursor ? " · next page available" : " · final page"}${state.history.upperRevision ? ` · at ledger revision ${state.history.upperRevision}` : ""}`);
   renderHistoryList(events);
   const unresolved = reconcileHistory(events);
   renderComplete(el.historyResult, "ok", events.length ? "History loaded." : "History is empty.", [["Records", events.length], ["Scope", credential.clientId], ["Retention", "Configured by the operator"]], result.data);
@@ -1641,6 +1712,7 @@ function boot() {
   el.historyNext?.addEventListener?.("click", () => void loadHistory(null, "next"));
   el.claimToLifecycle?.addEventListener?.("click", useClaimInLifecycle);
   el.claimToDispute?.addEventListener?.("click", useClaimInDispute);
+  el.claimToPassport?.addEventListener?.("click", useClaimInPassport);
   wireResponseTools(el.claimCopy, el.claimDownload, "claim", "ratahq-claim-response.json");
   wireResponseTools(el.eventCopy, el.eventDownload, "lifecycle", "ratahq-lifecycle-response.json");
   wireResponseTools(el.projectionCopy, el.projectionDownload, "projection", "ratahq-projection-response.json");

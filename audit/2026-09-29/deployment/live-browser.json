@@ -1,0 +1,23 @@
+{
+  "application_id": "deploy-smoke-53feb676-d0339905",
+  "request_id": "85f62ce97dd426a61d4618bb9944b0b3bef63ee9f00122ae8dcb47817ea15726",
+  "origin": "https://ratahq.org",
+  "filing_status": 200,
+  "original_file_pending": true,
+  "original_file_refused": true,
+  "operator_decision": {
+    "decision_status": "refused",
+    "request_id": "85f62ce97dd426a61d4618bb9944b0b3bef63ee9f00122ae8dcb47817ea15726",
+    "decision_operation_id": "85ddd00abab9bd2591ed6f3ecee484965594eaa9cd4d99048e34219bc9a112e2"
+  },
+  "synthetic_application_left_inactive": true,
+  "/": {
+    "loaded": true,
+    "no_horizontal_overflow": true
+  },
+  "/consumer": {
+    "loaded": true,
+    "no_horizontal_overflow": true
+  },
+  "operator_login_loaded": true
+}

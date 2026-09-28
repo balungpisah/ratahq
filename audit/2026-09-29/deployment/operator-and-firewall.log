@@ -1,0 +1,13 @@
+Traceback (most recent call last):
+  File "/opt/sabrang/ratahq-live-operator-probe.py", line 6, in <module>
+    source=next(pathlib.Path(m['Source'])/target[len(m['Destination']):].lstrip('/') for m in operator['Mounts'] if target==m['Destination'] or target.startswith(m['Destination']+'/'));token=source.read_text().strip();ip=next(x['IPAddress'] for x in api['NetworkSettings']['Networks'].values() if x['IPAddress']);base='http://'+ip+':8890'
+                                                                                                                                                                                               ^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/pathlib.py", line 1029, in read_text
+    with self.open(mode='r', encoding=encoding, errors=errors) as f:
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/pathlib.py", line 1015, in open
+    return io.open(self, mode, buffering, encoding, errors, newline)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+PermissionError: [Errno 13] Permission denied: '/opt/sabrang/ratahq/deploy/development/runtime/operator-token'
+  policy open (from /etc/ratahq/edge-firewall.env): no RATAHQ-EDGE chain or jump may exist
+EDGE_FIREWALL_POSTURE_OK policy=open

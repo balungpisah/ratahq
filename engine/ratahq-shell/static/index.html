@@ -101,6 +101,7 @@
           <div class="field">
             <label for="capture-grant">Owner presentation grant ID</label>
             <input id="capture-grant" type="text" value="owner-grant-local-demo" autocomplete="off" spellcheck="false" required>
+            <p class="field-note">Declared on this claim; a passport read must name the same grant, subject, purpose, recipient and period.</p>
           </div>
           <div class="field">
             <label for="capture-key">Idempotency key <span>(optional)</span></label>
@@ -187,6 +188,7 @@
         <div class="field field-wide">
           <label for="passport-grant">Owner presentation grant ID</label>
           <input id="passport-grant" type="text" value="owner-grant-local-demo" autocomplete="off" spellcheck="false" required>
+          <p class="field-note">Reads claims stamped with this identifier. Purpose maps to <code>intended_use</code>, recipient to <code>context_ref</code>.</p>
         </div>
         <div class="field">
           <label for="passport-purpose">Purpose</label>
