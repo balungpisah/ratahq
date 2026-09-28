@@ -764,6 +764,11 @@ impl IdentityRegister {
         (register, ConstitutionalBootstrap::new())
     }
 
+    /// Write the canonical snapshot without cloning the register or signing it.
+    pub fn write_snapshot(&self, writer: impl std::io::Write) -> serde_json::Result<()> {
+        serde_json::to_writer(writer, self)
+    }
+
     /// Seal the register for persistence under a custody-held signing key.
     ///
     /// The sealed bytes include the handle-derivation key in plaintext. The signature proves
@@ -773,9 +778,10 @@ impl IdentityRegister {
             serde_json::to_vec(self).map_err(|error| IdentityError::RecordSerialization {
                 reason: error.to_string(),
             })?;
+        let signature_hex = signer.sign_snapshot(&snapshot);
         Ok(SealedRegisterSnapshot {
-            snapshot: snapshot.clone(),
-            signature_hex: signer.sign_snapshot(&snapshot),
+            snapshot,
+            signature_hex,
         })
     }
 

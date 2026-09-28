@@ -2,7 +2,7 @@
 //!
 //! `GET /operator/oidc/login` mints a self-authenticating `state` and redirects
 //! the browser to the provider. The provider returns to
-//! `GET /operator/oidc/callback`, where the shell checks the `state`, exchanges
+//! `GET /operator/oidc/callback`, where the shell checks the browser cookie and `state`, exchanges
 //! the code, validates the ID token (issuer, audience, signature over fresh
 //! JWKS, expiry, nonce), checks the (`iss`, `sub`) allowlist, and mints the
 //! same session cookie the token login issues. Every failure renders a small
@@ -24,7 +24,7 @@ use std::{
 
 use axum::{
     extract::{Query, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -33,7 +33,7 @@ use openidconnect::{
     AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointMaybeSet, EndpointNotSet,
     EndpointSet, IssuerUrl, Nonce, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope,
     TokenResponse,
-    core::{CoreAuthenticationFlow, CoreClient, CoreJsonWebKeySet, CoreProviderMetadata},
+    core::{CoreAuthenticationFlow, CoreClient, CoreProviderMetadata},
 };
 
 /// Client built from Discovery metadata: authorization endpoint set (logins
@@ -48,6 +48,7 @@ type OidcClient = CoreClient<
 >;
 use serde::Deserialize;
 use sha2::Sha256;
+use subtle::ConstantTimeEq;
 
 use crate::{
     app::ShellState,
@@ -78,6 +79,43 @@ const STATE_BYTES: usize = STATE_BODY_BYTES + STATE_TAG_BYTES;
 const LABEL_STATE: &[u8] = b"ratahq-shell/oidc/state/v1";
 const LABEL_PKCE: &[u8] = b"ratahq-shell/oidc/pkce-verifier/v1";
 const LABEL_NONCE: &[u8] = b"ratahq-shell/oidc/nonce/v1";
+const LABEL_BROWSER: &[u8] = b"ratahq-shell/oidc/browser/v1";
+const BROWSER_COOKIE: &str = "__Host-ratahq-oidc-binding";
+const MAX_PROVIDER_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// One bounded transport for discovery, signing keys, and token exchange. A
+/// timeout bounds latency, not allocation; reject an oversized body as it arrives.
+async fn bounded_provider_request(
+    client: reqwest::Client,
+    request: openidconnect::HttpRequest,
+) -> Result<openidconnect::HttpResponse, std::io::Error> {
+    let request = request.try_into().map_err(std::io::Error::other)?;
+    let mut response = client
+        .execute(request)
+        .await
+        .map_err(std::io::Error::other)?;
+    let oversized = || std::io::Error::other("OIDC provider response exceeds byte limit");
+    if response
+        .content_length()
+        .is_some_and(|n| n > MAX_PROVIDER_RESPONSE_BYTES as u64)
+    {
+        return Err(oversized());
+    }
+    let mut result = axum::http::Response::builder()
+        .status(response.status())
+        .version(response.version());
+    for (name, value) in response.headers() {
+        result = result.header(name, value);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(std::io::Error::other)? {
+        if chunk.len() > MAX_PROVIDER_RESPONSE_BYTES - body.len() {
+            return Err(oversized());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    result.body(body).map_err(std::io::Error::other)
+}
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -136,6 +174,32 @@ impl PendingLogins {
             PkceCodeVerifier::new(self.derive(LABEL_PKCE, state)?),
             Nonce::new(self.derive(LABEL_NONCE, state)?),
         ))
+    }
+
+    fn browser_binding(&self, state: &str) -> Option<String> {
+        let state: [u8; STATE_BYTES] = URL_SAFE_NO_PAD.decode(state).ok()?.try_into().ok()?;
+        self.derive(LABEL_BROWSER, &state)
+    }
+
+    fn matches_browser(&self, state: &str, headers: &HeaderMap) -> bool {
+        let Some(expected) = self.browser_binding(state) else {
+            return false;
+        };
+        let mut found = None;
+        for value in headers.get_all(header::COOKIE) {
+            let Ok(value) = value.to_str() else {
+                return false;
+            };
+            for pair in value.split(';') {
+                if let Some((name, value)) = pair.trim().split_once('=')
+                    && name == BROWSER_COOKIE
+                    && found.replace(value).is_some()
+                {
+                    return false;
+                }
+            }
+        }
+        found.is_some_and(|value| bool::from(expected.as_bytes().ct_eq(value.as_bytes())))
     }
 
     /// Mint one handshake. Returns the `state` to send, or `None` only when
@@ -365,7 +429,8 @@ pub async fn login(
             );
         }
     };
-    let metadata = match CoreProviderMetadata::discover_async(issuer, &oidc.http).await {
+    let http = |request| bounded_provider_request(oidc.http.clone(), request);
+    let metadata = match CoreProviderMetadata::discover_async(issuer, &http).await {
         Ok(metadata) => metadata,
         Err(_) => {
             return error_page(
@@ -392,6 +457,27 @@ pub async fn login(
             request_id.as_str(),
         );
     };
+    // A distinct secret stays in the initiating browser. The signed state and
+    // PKCE verifier alone identify a server transaction, not the browser returning
+    // it. A host-only cookie also prevents a sibling origin planting a binding.
+    let cookie = oidc
+        .pending
+        .browser_binding(&state_value)
+        .and_then(|binding| {
+            let ttl = PENDING_LOGIN_TTL.as_secs();
+            let value = format!(
+                "{BROWSER_COOKIE}={binding}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={ttl}"
+            );
+            HeaderValue::from_str(&value).ok()
+        });
+    let Some(cookie) = cookie else {
+        return error_page(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Login unavailable",
+            "The sign-in handshake could not be started. Try again.",
+            request_id.as_str(),
+        );
+    };
     let (authorize_url, _, _) = client
         .authorize_url(
             CoreAuthenticationFlow::AuthorizationCode,
@@ -401,11 +487,13 @@ pub async fn login(
         .add_scope(Scope::new("email".to_owned()))
         .set_pkce_challenge(challenge)
         .url();
-    (
+    let mut response = (
         StatusCode::FOUND,
         [(header::LOCATION, authorize_url.as_str())],
     )
-        .into_response()
+        .into_response();
+    response.headers_mut().insert(header::SET_COOKIE, cookie);
+    response
 }
 
 #[derive(Debug, Deserialize)]
@@ -467,7 +555,12 @@ pub async fn callback(
             request_id.as_str(),
         );
     }
-    let Some((verifier, nonce)) = oidc.pending.take(&state_value) else {
+    let handshake = oidc
+        .pending
+        .matches_browser(&state_value, &headers)
+        .then(|| oidc.pending.take(&state_value))
+        .flatten();
+    let Some((verifier, nonce)) = handshake else {
         return error_page(
             StatusCode::BAD_REQUEST,
             "Login expired",
@@ -486,7 +579,8 @@ pub async fn callback(
             );
         }
     };
-    let metadata = match CoreProviderMetadata::discover_async(issuer, &oidc.http).await {
+    let http = |request| bounded_provider_request(oidc.http.clone(), request);
+    let metadata = match CoreProviderMetadata::discover_async(issuer, &http).await {
         Ok(metadata) => metadata,
         Err(_) => {
             return error_page(
@@ -497,40 +591,7 @@ pub async fn callback(
             );
         }
     };
-    let jwks_url = metadata.jwks_uri().url().clone();
-    let jwks_body = match oidc.http.get(jwks_url).send().await {
-        Ok(response) if response.status().is_success() => match response.text().await {
-            Ok(body) if body.len() <= 65536 => body,
-            _ => {
-                return error_page(
-                    StatusCode::BAD_GATEWAY,
-                    "Login failed",
-                    "The sign-in service keys were unreadable. Try again.",
-                    request_id.as_str(),
-                );
-            }
-        },
-        _ => {
-            return error_page(
-                StatusCode::BAD_GATEWAY,
-                "Login failed",
-                "The sign-in service keys were unreachable. Try again.",
-                request_id.as_str(),
-            );
-        }
-    };
-    let jwks: CoreJsonWebKeySet = match serde_json::from_str(&jwks_body) {
-        Ok(jwks) => jwks,
-        Err(_) => {
-            return error_page(
-                StatusCode::BAD_GATEWAY,
-                "Login failed",
-                "The sign-in service keys were unreadable. Try again.",
-                request_id.as_str(),
-            );
-        }
-    };
-    let Some(client) = oidc_client(config, metadata.set_jwks(jwks)) else {
+    let Some(client) = oidc_client(config, metadata) else {
         return error_page(
             StatusCode::SERVICE_UNAVAILABLE,
             "Login unavailable",
@@ -551,7 +612,7 @@ pub async fn callback(
     };
     let token = match exchange
         .set_pkce_verifier(verifier)
-        .request_async(&oidc.http)
+        .request_async(&http)
         .await
     {
         Ok(token) => token,
@@ -645,6 +706,75 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    #[tokio::test]
+    async fn remediation_sweep_oidc_provider_bodies_are_bounded_before_completion() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for chunked in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                assert!(stream.read(&mut request).await.unwrap() > 0);
+                let wire = if chunked {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n",
+                        MAX_PROVIDER_RESPONSE_BYTES + 1,
+                        "x".repeat(MAX_PROVIDER_RESPONSE_BYTES + 1)
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                        MAX_PROVIDER_RESPONSE_BYTES + 1
+                    )
+                };
+                stream.write_all(wire.as_bytes()).await.unwrap();
+                // No EOF or final chunk: a post-download check would hang here.
+                std::future::pending::<()>().await;
+            });
+            let request = axum::http::Request::builder()
+                .uri(format!("http://{address}/"))
+                .body(Vec::new())
+                .unwrap();
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                bounded_provider_request(
+                    reqwest::Client::builder().no_proxy().build().unwrap(),
+                    request,
+                ),
+            )
+            .await;
+            server.abort();
+            let _ = server.await;
+            let error = result
+                .expect("must refuse without waiting for EOF")
+                .unwrap_err();
+            assert!(error.to_string().contains("exceeds byte limit"), "{error}");
+        }
+    }
+
+    #[test]
+    fn remediation_sweep_oidc_browser_binding_refuses_ambiguous_cookies() {
+        let table = PendingLogins::new().unwrap();
+        let (state, _, _) = table.start().unwrap();
+        let binding = table.browser_binding(&state).unwrap();
+        let cookie = HeaderValue::from_str(&format!("{BROWSER_COOKIE}={binding}")).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, cookie.clone());
+        assert!(table.matches_browser(&state, &headers));
+        headers.append(header::COOKIE, cookie);
+        assert!(!table.matches_browser(&state, &headers));
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!(
+                "{BROWSER_COOKIE}={binding}; {BROWSER_COOKIE}={binding}"
+            ))
+            .unwrap(),
+        );
+        assert!(!table.matches_browser(&state, &headers));
+    }
 
     #[test]
     fn pending_roundtrip_is_single_use() {

@@ -1,0 +1,170 @@
+[
+  {
+    "count": 0,
+    "exit_code": 0,
+    "image_id": "sha256:9fe5cbc1eb526858cd13ea8b2016abd696687a6fe03f1504b06869ae5ae18918",
+    "command": [
+      "docker",
+      "run",
+      "--rm",
+      "--network",
+      "none",
+      "--cpus",
+      "1",
+      "--memory",
+      "512m",
+      "--memory-swap",
+      "512m",
+      "-e",
+      "RATAHQ_CAPACITY_COUNT=0",
+      "ratahq-capacity-sweep:20260928"
+    ]
+  },
+  {
+    "count": 500,
+    "exit_code": 0,
+    "image_id": "sha256:9fe5cbc1eb526858cd13ea8b2016abd696687a6fe03f1504b06869ae5ae18918",
+    "command": [
+      "docker",
+      "run",
+      "--rm",
+      "--network",
+      "none",
+      "--cpus",
+      "1",
+      "--memory",
+      "512m",
+      "--memory-swap",
+      "512m",
+      "-e",
+      "RATAHQ_CAPACITY_COUNT=500",
+      "ratahq-capacity-sweep:20260928"
+    ]
+  },
+  {
+    "count": 1000,
+    "exit_code": 0,
+    "image_id": "sha256:9fe5cbc1eb526858cd13ea8b2016abd696687a6fe03f1504b06869ae5ae18918",
+    "command": [
+      "docker",
+      "run",
+      "--rm",
+      "--network",
+      "none",
+      "--cpus",
+      "1",
+      "--memory",
+      "512m",
+      "--memory-swap",
+      "512m",
+      "-e",
+      "RATAHQ_CAPACITY_COUNT=1000",
+      "ratahq-capacity-sweep:20260928"
+    ]
+  },
+  {
+    "count": 1500,
+    "exit_code": 0,
+    "image_id": "sha256:9fe5cbc1eb526858cd13ea8b2016abd696687a6fe03f1504b06869ae5ae18918",
+    "command": [
+      "docker",
+      "run",
+      "--rm",
+      "--network",
+      "none",
+      "--cpus",
+      "1",
+      "--memory",
+      "512m",
+      "--memory-swap",
+      "512m",
+      "-e",
+      "RATAHQ_CAPACITY_COUNT=1500",
+      "ratahq-capacity-sweep:20260928"
+    ]
+  },
+  {
+    "count": 1700,
+    "exit_code": 0,
+    "image_id": "sha256:9fe5cbc1eb526858cd13ea8b2016abd696687a6fe03f1504b06869ae5ae18918",
+    "command": [
+      "docker",
+      "run",
+      "--rm",
+      "--network",
+      "none",
+      "--cpus",
+      "1",
+      "--memory",
+      "512m",
+      "--memory-swap",
+      "512m",
+      "-e",
+      "RATAHQ_CAPACITY_COUNT=1700",
+      "ratahq-capacity-sweep:20260928"
+    ]
+  },
+  {
+    "count": 2000,
+    "exit_code": 0,
+    "image_id": "sha256:9fe5cbc1eb526858cd13ea8b2016abd696687a6fe03f1504b06869ae5ae18918",
+    "command": [
+      "docker",
+      "run",
+      "--rm",
+      "--network",
+      "none",
+      "--cpus",
+      "1",
+      "--memory",
+      "512m",
+      "--memory-swap",
+      "512m",
+      "-e",
+      "RATAHQ_CAPACITY_COUNT=2000",
+      "ratahq-capacity-sweep:20260928"
+    ]
+  },
+  {
+    "count": 2300,
+    "exit_code": 0,
+    "image_id": "sha256:9fe5cbc1eb526858cd13ea8b2016abd696687a6fe03f1504b06869ae5ae18918",
+    "command": [
+      "docker",
+      "run",
+      "--rm",
+      "--network",
+      "none",
+      "--cpus",
+      "1",
+      "--memory",
+      "512m",
+      "--memory-swap",
+      "512m",
+      "-e",
+      "RATAHQ_CAPACITY_COUNT=2300",
+      "ratahq-capacity-sweep:20260928"
+    ]
+  },
+  {
+    "count": 2500,
+    "exit_code": 0,
+    "image_id": "sha256:9fe5cbc1eb526858cd13ea8b2016abd696687a6fe03f1504b06869ae5ae18918",
+    "command": [
+      "docker",
+      "run",
+      "--rm",
+      "--network",
+      "none",
+      "--cpus",
+      "1",
+      "--memory",
+      "512m",
+      "--memory-swap",
+      "512m",
+      "-e",
+      "RATAHQ_CAPACITY_COUNT=2500",
+      "ratahq-capacity-sweep:20260928"
+    ]
+  }
+]

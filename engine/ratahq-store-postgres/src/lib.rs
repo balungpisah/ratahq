@@ -1500,17 +1500,22 @@ impl Store for PostgresStore {
         // Writer pool: this is the single writer's start-up read and its exact readback after
         // an unacknowledged write, which must not queue behind concurrent Passport reads.
         let row = sqlx::query(
-            "SELECT snapshot_bytes, snapshot_sha256, revision FROM service_snapshots \
-             WHERE operator_principal = $1",
+            "SELECT CASE WHEN octet_length(snapshot_bytes) <= $2 THEN snapshot_bytes END AS snapshot_bytes, \
+             snapshot_sha256, revision FROM service_snapshots WHERE operator_principal = $1",
         )
         .bind(operator.as_str())
+        .bind(ratahq_store::MAX_SERVICE_SNAPSHOT_BYTES as i64)
         .fetch_optional(&self.writer)
         .await
         .map_err(read_failed)?;
         let Some(row) = row else {
             return Ok(None);
         };
-        let bytes: Vec<u8> = row.try_get("snapshot_bytes").map_err(read_failed)?;
+        // One MVCC statement: never transfer an oversized historical/corrupt row.
+        let bytes: Option<Vec<u8>> = row.try_get("snapshot_bytes").map_err(read_failed)?;
+        let bytes = bytes.ok_or_else(|| StoreError::RecordRefused {
+            reason: "service snapshot exceeds the runtime capacity budget".to_owned(),
+        })?;
         let digest: String = row.try_get("snapshot_sha256").map_err(read_failed)?;
         let revision: i64 = row.try_get("revision").map_err(read_failed)?;
         verify_bytes_digest(&bytes, &digest, "service snapshot")?;

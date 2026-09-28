@@ -7,7 +7,7 @@ defmodule RatahqConsumer.MixProject do
       version: "0.1.0",
       elixir: "~> 1.18",
       start_permanent: Mix.env() == :prod,
-      deps: [],
+      deps: [{:mint, "~> 1.10.1"}],
       description: "Thin first-party client for the RataHQ production-consumer-v1 API",
       package: package()
     ]
@@ -15,7 +15,7 @@ defmodule RatahqConsumer.MixProject do
 
   def application do
     [
-      extra_applications: [:logger, :inets, :ssl, :crypto, :public_key]
+      extra_applications: [:logger, :ssl, :crypto, :public_key]
     ]
   end
 

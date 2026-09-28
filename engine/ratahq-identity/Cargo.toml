@@ -6,6 +6,7 @@ publish.workspace = true
 description = "Canonical human identity, application membership and conflict lifecycle (wave 1 pending)"
 
 [dependencies]
+hex.workspace = true
 ed25519-dalek.workspace = true
 ratahq-engine.workspace = true
 serde.workspace = true

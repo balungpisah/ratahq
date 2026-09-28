@@ -1,0 +1,13 @@
+
+running 1 test
+test service::snapshot_capacity_tests::snapshot_capacity_profile ... CAPACITY count=2500 admission=Err(PersistenceFailed { detail: "authority snapshot exceeds the runtime capacity budget (6288381 bytes); growth refused before publication" }) build_ms=469
+CAPACITY write_p95_us=9813
+CAPACITY read_p95_us=4151
+CAPACITY restart_p95_us=8270
+CAPACITY raw_bytes=10214 encoded_bytes=14710
+CAPACITY VmHWM:	  293724 kB
+CAPACITY VmRSS:	  293016 kB
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 204 filtered out; finished in 0.79s
+

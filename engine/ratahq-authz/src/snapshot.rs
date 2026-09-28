@@ -122,23 +122,53 @@ pub(crate) fn encode_pdp_snapshot(
     policies: &PolicyRegistry,
     delegations: &crate::delegation::DelegationLedger,
 ) -> Result<Vec<u8>, AuthzError> {
-    let wire = PdpSnapshotWire {
-        schema_version: PDP_SNAPSHOT_SCHEMA_VERSION,
-        registry: serde_json::to_string(registry).map_err(|error| AuthzError::Serialization {
+    let mut snapshot = Vec::new();
+    write_pdp_snapshot(&mut snapshot, registry, policies, delegations).map_err(|error| {
+        AuthzError::Serialization {
             reason: error.to_string(),
-        })?,
-        policies: serde_json::to_string(policies).map_err(|error| AuthzError::Serialization {
-            reason: error.to_string(),
-        })?,
-        delegations: serde_json::to_string(delegations).map_err(|error| {
-            AuthzError::Serialization {
-                reason: error.to_string(),
+        }
+    })?;
+    Ok(snapshot)
+}
+
+/// Preserve the existing nested-JSON-string wire format while streaming its bytes.
+/// Inner JSON never contains unescaped control bytes, so only quote/backslash need
+/// escaping again. This avoids allocating three complete intermediate strings.
+pub(crate) fn write_pdp_snapshot(
+    mut writer: impl std::io::Write,
+    registry: &ContextRegistry,
+    policies: &PolicyRegistry,
+    delegations: &crate::delegation::DelegationLedger,
+) -> serde_json::Result<()> {
+    use std::io::Write;
+    struct Quoted<'a, W>(&'a mut W);
+    impl<W: Write> Write for Quoted<'_, W> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let mut start = 0;
+            for (index, byte) in bytes.iter().enumerate() {
+                if matches!(byte, b'"' | b'\\') {
+                    self.0.write_all(&bytes[start..index])?;
+                    self.0.write_all(&[b'\\', *byte])?;
+                    start = index + 1;
+                }
             }
-        })?,
-    };
-    serde_json::to_vec(&wire).map_err(|error| AuthzError::Serialization {
-        reason: error.to_string(),
-    })
+            self.0.write_all(&bytes[start..])?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
+    let io = serde_json::Error::io;
+    writer.write_all(b"{\"schema_version\":").map_err(io)?;
+    serde_json::to_writer(&mut writer, &PDP_SNAPSHOT_SCHEMA_VERSION)?;
+    writer.write_all(b",\"registry\":\"").map_err(io)?;
+    serde_json::to_writer(Quoted(&mut writer), registry)?;
+    writer.write_all(b"\",\"policies\":\"").map_err(io)?;
+    serde_json::to_writer(Quoted(&mut writer), policies)?;
+    writer.write_all(b"\",\"delegations\":\"").map_err(io)?;
+    serde_json::to_writer(Quoted(&mut writer), delegations)?;
+    writer.write_all(b"\"}").map_err(io)
 }
 
 /// Decode sealed snapshot bytes into the components [`crate::pdp::PolicyDecisionPoint::restore`]
@@ -196,7 +226,7 @@ fn decode_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    hex::encode(bytes)
 }
 
 fn hex_nibble(byte: u8) -> Option<u8> {
@@ -204,5 +234,34 @@ fn hex_nibble(byte: u8) -> Option<u8> {
         b'0'..=b'9' => Some(byte - b'0'),
         b'a'..=b'f' => Some(byte - b'a' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod streaming_wire_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn streaming_preserves_the_nested_json_string_wire_exactly() {
+        let mut registry = ContextRegistry::new();
+        registry
+            .register_application(
+                crate::ApplicationId::new("wire-application").unwrap(),
+                crate::TenantId::new("wire-tenant").unwrap(),
+            )
+            .unwrap();
+        let policies = PolicyRegistry::new();
+        let delegations = crate::delegation::DelegationLedger::new();
+        let original = PdpSnapshotWire {
+            schema_version: PDP_SNAPSHOT_SCHEMA_VERSION,
+            registry: serde_json::to_string(&registry).unwrap(),
+            policies: serde_json::to_string(&policies).unwrap(),
+            delegations: serde_json::to_string(&delegations).unwrap(),
+        };
+        assert_eq!(
+            encode_pdp_snapshot(&registry, &policies, &delegations).unwrap(),
+            serde_json::to_vec(&original).unwrap()
+        );
     }
 }

@@ -1,0 +1,81 @@
+{
+  "base_revision": "d4bbcc3bf8e165d1733d8c2eba48a85223083227",
+  "date": "2026-09-28",
+  "status": "sweep complete; three fixed findings and two open capacity findings",
+  "changed_sources_sha256": {
+    "engine/ratahq-shell/src/oidc.rs": "49771de396aab6ebb1361069a7d170587dcf27c7b4746870d781d82175a3285a",
+    "engine/ratahq-shell/tests/operator_oidc.rs": "d44fb8da0522725ab0fbbb66e036f1ed4d5581e61401139c9d0149ebf84d7b76",
+    "operations/operator-console.md": "7488d750cd15b5b423fddd3fe4078740e9e713dbdfc9c6087b903c865de7b60f"
+  },
+  "checks": [
+    {
+      "command": "bash scripts/production-consumer/workspace-gate.sh",
+      "exit_code": 0,
+      "result": "PRODUCTION_CONSUMER_WORKSPACE_OK",
+      "passed": 1458,
+      "failed": 0,
+      "ignored": 0,
+      "test_binary_summaries": 46,
+      "database": "disposable PostgreSQL 18.6 container; process, restart, real adapter and workspace tests"
+    },
+    {
+      "command": "bash scripts/verify.sh",
+      "exit_code": 0,
+      "result": "VERIFY_OK: static checks and documentation gates passed",
+      "includes": [
+        "engine and research oracle formatting, clippy, check, rustdoc warnings denied",
+        "knowledge and production documentation aggregates",
+        "release research oracle tests"
+      ]
+    },
+    {
+      "command": "mix test",
+      "cwd": "sdk/elixir",
+      "exit_code": 0,
+      "passed": 29
+    },
+    {
+      "command": "mix format --check-formatted && mix compile --warnings-as-errors",
+      "cwd": "sdk/elixir",
+      "exit_code": 0
+    },
+    {
+      "command": "cargo audit --file engine/Cargo.lock --json",
+      "exit_code": 0,
+      "ignored_advisory": "RUSTSEC-2023-0071",
+      "report": "cargo-audit.json"
+    },
+    {
+      "command": "cargo audit --file experiments/standing-propagation-oracle/Cargo.lock --json",
+      "exit_code": 0,
+      "report": "oracle-cargo-audit.json"
+    },
+    {
+      "command": "cargo audit --file <repo>/engine/Cargo.lock --json --no-fetch",
+      "cwd": "/tmp",
+      "exit_code": 1,
+      "advisories": [
+        "RUSTSEC-2023-0071"
+      ],
+      "report": "cargo-audit-unfiltered.json"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0
+    }
+  ],
+  "regressions": [
+    "remediation_sweep_oidc_callback_requires_the_initiating_browser",
+    "remediation_sweep_oidc_browser_binding_refuses_ambiguous_cookies",
+    "remediation_sweep_oidc_provider_bodies_are_bounded_before_completion"
+  ],
+  "before_evidence": {
+    "oidc": "Added missing-cookie regression failed: actual 302, expected 400; oidc-before.txt",
+    "elixir": "100,000,000-byte Content-Length not rejected before EOF; elixir-response-limit-probe.txt"
+  },
+  "limits": [
+    "No deployment or production admission update",
+    "No near-limit snapshot allocation or production load test",
+    "SSO browser semantics tested through HTTP clients plus cookie-attribute assertions, not a live external IdP/browser"
+  ]
+}

@@ -50,6 +50,57 @@ Operational bounds are part of the admission contract. `max_request_bytes` is po
 at most 1 MiB; `shutdown_grace_seconds` is 1 through 120. The API applies the repository's
 smaller per-field and per-collection bounds after the transport limit.
 
+## Authority capacity and upgrades
+
+The 512 MiB Kubernetes process has an **8 MiB encoded snapshot** limit. Ordinary
+commands may publish **4 MiB of canonical authority payloads**, counted across
+identity, sessions, policies, directory, registry and client authority. The hard
+payload ceiling is 6,288,381 bytes (the encoded budget minus its base64/envelope
+reserve). Management token issuance and client revocation/key rotation can use the
+space above 4 MiB; normal registration and consumer issuance cannot. The trusted
+in-process `commit_recovery` seam uses the same hard limit. This reserve is finite.
+
+Capacity is checked before staging copies and before allocating candidate JSON or
+signing buffers. Refused growth keeps the prior revision and remains readable;
+it does not poison the service. Contribution records and operation receipts remain
+outside the authority snapshot. The API admits at most 64 requests (32 reads and
+32 writes), with a separate 16-page Passport limit, to leave room for authority.
+
+Before upgrading an existing database, run
+`psql -X -v ON_ERROR_STOP=1 -f scripts/production-consumer/snapshot-capacity-preflight.sql`
+through the environment's approved database access path. It uses a read-only transaction
+with bounded statement/lock waits and emits aggregate sizes and refusal counts, without
+authority bytes or identifiers. Any SQL error, format refusal, encoded/payload refusal,
+or ordinary-write refusal needs investigation before rollout. An empty database is not
+evidence about an existing installation. This is a size/format prerequisite; startup
+must still verify signatures, bindings, schema and configuration.
+Rows above 8 MiB are refused **before transfer to the process**.
+The snapshot wire format remains version 8; no bytes are truncated or discarded.
+An existing state above the 4 MiB ordinary budget can restart within the hard
+limit, but only recovery operations can mutate it. Do not upgrade an oversized
+installation without a governed capacity/migration plan; merely raising a storage
+constant does not establish a safe memory envelope. Review token/replay retention
+and approved package sizes before admitting growth. Irreversible identity history
+cannot safely be trimmed to regain space; sustained growth needs a separately
+reviewed persistence change.
+
+Local fixture measurements and reproduction commands live in
+[`snapshot-capacity.md`](../audit/2026-09-28/system-sweep/snapshot-capacity.md).
+They exercise the real staging/restore code under a 512 MiB container limit, with
+reserved background memory. They do not replace the deployed PostgreSQL/HTTP
+load and recovery admission gates.
+
+For an isolated full HTTP/PostgreSQL regression run, build `ratahq-api` in release
+mode and run `scripts/production-consumer/benchmark-concurrency.py --candidate
+/absolute/path/to/ratahq-api --output /path/to/results.json --repetitions 2`.
+The harness creates synthetic credentials and disposable databases, checks reads,
+writes and mixed traffic, and holds 520 incomplete writers to prove admission shedding
+and reserved read capacity. Every trial checks exact replay, conflicting retry,
+pagination totals, snapshot capacity and the same outcomes after a graceful API
+restart with the previously issued token. This loopback run measures local regression
+behavior; deployed TLS, proxy behavior, container limits and host SLOs need their own
+observations.
+
 ## Database preparation and least privilege
 
 Use separate migration and runtime roles. The migration role owns the deployment schema; the
@@ -147,8 +198,8 @@ connections longer than 10 seconds (Caddy's default is about 2 minutes) could se
 non-replayable POST on a connection the process is closing and return 502. The tradeoff is one
 TCP connect per request on the proxy-to-backend hop. Each `/api/v1` request is bounded to 120 seconds end to end (longer than the
 slowest healthy write: 15-second body arrival plus a 30-second service-lock wait plus a 60-second
-owned commit, and longer than two 30-second service-lock waits for reads) and at most 512 run at once,
-partitioned into 256 GET/HEAD requests and 256 other requests. Exhausting either the global or class capacity returns 503
+owned commit, and longer than two 30-second service-lock waits for reads) and at most 64 run at once,
+partitioned into 32 GET/HEAD requests and 32 other requests. Exhausting either the global or class capacity returns 503
 `dependency-unavailable` without queueing. This reserves read capacity during write overload
 and write capacity during read overload; it is not per-tenant fairness. The request body must
 arrive within 15 seconds of admission; a body still arriving then is refused as 503

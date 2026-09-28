@@ -1,12 +1,8 @@
 defmodule RatahqConsumer.HTTP do
   @moduledoc false
 
-  # :httpc transport. The service pins a private CA, so callers supply
-  # `cacerts` (DER list) or `cacertfile`. Responses are bounded to
-  # @max_response_bytes — enforced on the buffered body; :httpc does not
-  # deliver a status code in streaming mode, so streaming cannot replace
-  # this check without losing typed problem handling.
-
+  # Mint emits response data incrementally for every status and framing mode.
+  # Each request owns its connection, so slow reads cannot queue token mints.
   alias RatahqConsumer.Error
 
   @max_response_bytes 4 * 1024 * 1024
@@ -33,23 +29,6 @@ defmodule RatahqConsumer.HTTP do
   @doc "Worst-case wall time of one request; the clock includes queueing."
   def max_request_ms, do: @request_timeout
 
-  # :httpc queues a request behind busy keep-alive connections to the
-  # same host, so the default profile (2 sessions) lets slow reads delay
-  # everything else. Token mints get their own profile so an API read can
-  # never delay (and time out) a mint; API reads get a wider pool.
-  @profiles %{token: {:ratahq_consumer_token, 2}, api: {:ratahq_consumer_api, 32}}
-
-  defp profile(pool) do
-    {name, max_sessions} = Map.fetch!(@profiles, pool)
-
-    case :inets.start(:httpc, profile: name) do
-      {:ok, _pid} -> :ok = :httpc.set_options([max_sessions: max_sessions], name)
-      {:error, {:already_started, _pid}} -> :ok
-    end
-
-    name
-  end
-
   @type request ::
           {method :: atom(), url :: String.t(), headers :: [{String.t(), String.t()}],
            body :: binary() | nil}
@@ -58,26 +37,43 @@ defmodule RatahqConsumer.HTTP do
           {:ok, non_neg_integer(), [{String.t(), String.t()}], binary()}
           | {:error, Error.t()}
   def request({method, url, headers, body}, opts) do
-    http_request = build_request(url, headers, body)
-    # Never follow redirects: :httpc would re-send the body (a client
-    # assertion or bearer-authenticated payload) to the Location target,
-    # even across a downgrade to http://. A 3xx surfaces as a typed error.
-    http_opts = [
-      timeout: @request_timeout,
-      connect_timeout: @connect_timeout,
-      autoredirect: false,
-      ssl: ssl_opts(opts)
+    uri = URI.parse(url)
+    scheme = if uri.scheme == "https", do: :https, else: :http
+    deadline = System.monotonic_time(:millisecond) + @request_timeout
+    transport_opts = if scheme == :https, do: ssl_opts(opts), else: []
+
+    connect_opts = [
+      protocols: [:http1],
+      mode: :passive,
+      max_header_list_size: 10_240,
+      transport_opts: Keyword.put(transport_opts, :timeout, @connect_timeout)
     ]
 
-    request_opts = [body_format: :binary, full_result: true]
-    profile = profile(Keyword.get(opts, :pool, :api))
+    case Mint.HTTP.connect(scheme, uri.host, uri.port, connect_opts) do
+      {:ok, conn} ->
+        try do
+          path = (uri.path || "/") <> if(uri.query, do: "?" <> uri.query, else: "")
 
-    case :httpc.request(method, http_request, http_opts, request_opts, profile) do
-      {:ok, {{_version, status, _reason}, resp_headers, resp_body}} ->
-        if byte_size(resp_body) > @max_response_bytes do
-          {:error, Error.local(:response_too_large)}
-        else
-          {:ok, status, normalize_headers(resp_headers), resp_body}
+          has_content_type =
+            Enum.any?(headers, fn {name, _} -> String.downcase(name) == "content-type" end)
+
+          headers =
+            if body && !has_content_type,
+              do: [{"content-type", "application/json"} | headers],
+              else: headers
+
+          case Mint.HTTP.request(
+                 conn,
+                 method |> Atom.to_string() |> String.upcase(),
+                 path,
+                 headers,
+                 body
+               ) do
+            {:ok, conn, ref} -> receive_response(conn, ref, deadline, {nil, [], [], 0})
+            {:error, _conn, reason} -> {:error, Error.local({:transport, reason})}
+          end
+        after
+          Mint.HTTP.close(conn)
         end
 
       {:error, reason} ->
@@ -85,22 +81,74 @@ defmodule RatahqConsumer.HTTP do
     end
   end
 
-  defp build_request(url, headers, body) do
-    url = String.to_charlist(url)
+  defp receive_response(conn, ref, deadline, state) do
+    remaining = deadline - System.monotonic_time(:millisecond)
 
-    headers =
-      for {name, value} <- headers, do: {String.to_charlist(name), String.to_charlist(value)}
+    if remaining <= 0 do
+      {:error, Error.local(:timeout)}
+    else
+      case Mint.HTTP.recv(conn, 0, remaining) do
+        {:ok, conn, responses} ->
+          case consume(responses, ref, state) do
+            {:continue, state} -> receive_response(conn, ref, deadline, state)
+            result -> result
+          end
 
-    case body do
-      nil -> {url, headers}
-      binary -> {url, headers, ~c"application/json", binary}
+        {:error, _conn, reason, _responses} ->
+          {:error, Error.local({:transport, reason})}
+      end
     end
   end
 
-  defp normalize_headers(headers) do
-    for {name, value} <- headers,
-        do: {name |> List.to_string() |> String.downcase(), List.to_string(value)}
+  defp consume([], _ref, state), do: {:continue, state}
+
+  defp consume([{:status, ref, status} | rest], ref, {_, headers, chunks, size}),
+    do: consume(rest, ref, {status, headers, chunks, size})
+
+  defp consume([{:headers, ref, headers} | rest], ref, {status, previous, chunks, size}) do
+    oversized =
+      Enum.any?(headers, fn
+        {"content-length", length} ->
+          case Integer.parse(length) do
+            {length, ""} -> length > @max_response_bytes
+            _ -> false
+          end
+
+        _ ->
+          false
+      end)
+
+    header_bytes =
+      Enum.reduce(previous ++ headers, 0, fn {name, value}, sum ->
+        sum + byte_size(name) + byte_size(value) + 4
+      end)
+
+    cond do
+      oversized -> {:error, Error.local(:response_too_large)}
+      header_bytes > 10_240 -> {:error, Error.local(:response_headers_too_large)}
+      true -> consume(rest, ref, {status, previous ++ headers, chunks, size})
+    end
   end
+
+  defp consume([{:data, ref, data} | rest], ref, {status, headers, chunks, size}) do
+    if byte_size(data) > @max_response_bytes - size do
+      {:error, Error.local(:response_too_large)}
+    else
+      consume(rest, ref, {status, headers, retain_chunk(chunks, data), size + byte_size(data)})
+    end
+  end
+
+  defp consume([{:done, ref} | _], ref, {status, headers, chunks, _size}),
+    do: {:ok, status, headers, chunks |> Enum.reverse() |> IO.iodata_to_binary()}
+
+  # Coalesce tiny fragments so the body limit also bounds list overhead; copy
+  # new chunks so a small sub-binary cannot retain a large transport buffer.
+  defp retain_chunk(chunks, ""), do: chunks
+
+  defp retain_chunk([head | tail], data) when byte_size(head) + byte_size(data) <= 16_384,
+    do: [head <> data | tail]
+
+  defp retain_chunk(chunks, data), do: [:binary.copy(data) | chunks]
 
   defp ssl_opts(opts) do
     # Only allowlisted caller keys survive; verify_peer and the CA are

@@ -5243,3 +5243,30 @@ async fn a_write_that_cannot_begin_is_reported_not_committed() {
     assert_eq!(revision, 1, "nothing was written");
     harness.teardown().await;
 }
+
+#[tokio::test]
+async fn oversized_historical_service_snapshot_is_refused_before_transfer() {
+    let Some(harness) = harness().await else {
+        return;
+    };
+    let operator = OperatorPrincipal::new("capacity-read-operator").unwrap();
+    harness
+        .store
+        .put_service_snapshot(&operator, &service_snapshot(b"small"), None)
+        .await
+        .unwrap();
+    // Model a row written by an older deployment. Create its bytes server-side;
+    // the new adapter must return a capacity refusal, not transfer then hash them.
+    sqlx::query(AssertSqlSafe(format!(
+        "UPDATE \"{}\".service_snapshots SET snapshot_bytes = decode(repeat('aa', $1), 'hex') WHERE operator_principal = $2",
+        harness.schema
+    )))
+    .bind((ratahq_store::MAX_SERVICE_SNAPSHOT_BYTES + 1) as i32)
+    .bind(operator.as_str())
+    .execute(&harness.admin).await.unwrap();
+    assert!(matches!(
+        harness.store.get_service_snapshot(&operator).await,
+        Err(StoreError::RecordRefused { .. })
+    ));
+    harness.teardown().await;
+}

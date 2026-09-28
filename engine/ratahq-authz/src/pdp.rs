@@ -352,6 +352,16 @@ impl PolicyDecisionPoint {
         Ok(restored)
     }
 
+    /// Write the canonical snapshot without allocating nested JSON strings or signing it.
+    pub fn write_snapshot(&self, writer: impl std::io::Write) -> serde_json::Result<()> {
+        crate::snapshot::write_pdp_snapshot(
+            writer,
+            &self.registry,
+            &self.policies,
+            &self.delegations,
+        )
+    }
+
     /// Seal the durable authority state for persistence under a custody-held signing key.
     ///
     /// The snapshot covers the context registry, policy registry, and delegation ledger
@@ -360,9 +370,10 @@ impl PolicyDecisionPoint {
     /// restore.
     pub fn seal(&self, signer: &SnapshotSigner) -> Result<SealedPdpSnapshot, AuthzError> {
         let snapshot = encode_pdp_snapshot(&self.registry, &self.policies, &self.delegations)?;
+        let signature_hex = signer.sign_snapshot(&snapshot);
         Ok(SealedPdpSnapshot {
-            snapshot: snapshot.clone(),
-            signature_hex: signer.sign_snapshot(&snapshot),
+            snapshot,
+            signature_hex,
         })
     }
 

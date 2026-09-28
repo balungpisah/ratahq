@@ -1,0 +1,10 @@
+SDK result after oversized headers (nil means still buffering/waiting): nil
+SDK result after server closes: {:error,
+ %RatahqConsumer.Error{
+   message: "transport failure: {:shutdown, :server_closed}",
+   code: nil,
+   status: nil,
+   type: nil,
+   request_id: nil,
+   reason: {:transport, {:shutdown, :server_closed}}
+ }}

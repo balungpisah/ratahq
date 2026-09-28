@@ -504,9 +504,10 @@ pub enum StoreEvent {
     },
 }
 
-/// PostgreSQL `bytea` is limited to 1 GiB. The complete-service publication budget sits below
-/// that so a row, transaction and driver still have headroom. See [`capacity`].
-pub const MAX_SERVICE_SNAPSHOT_BYTES: usize = 512 * 1024 * 1024;
+/// Encoded authority budget for the 512 MiB deployment. Staging, decoding and signing
+/// need substantially more memory than the stored bytes. Oversized historical rows are
+/// refused on read as well as write; this is an operational limit, not a wire version.
+pub const MAX_SERVICE_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
 
 /// The largest sealed registry component the complete service snapshot may contain.
 ///

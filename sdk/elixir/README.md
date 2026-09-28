@@ -1,8 +1,9 @@
 # ratahq_consumer
 
 Thin first-party Elixir client for the RataHQ `production-consumer-v1`
-API — the client the Wala integration uses. Zero dependencies: Ed25519
-signing is OTP `:crypto`, JSON is `:json`, transport is `:httpc`.
+API — the client the Wala integration uses. Ed25519 signing is OTP `:crypto`, JSON is `:json`, and Mint provides streaming
+HTTP transport. Each request owns a connection; slow API reads cannot queue token
+mints. Redirects are returned to the caller without following them.
 
 The authoritative contract is `api/production-consumer-v1/` in the RataHQ
 repository — `openapi.json` for shapes, `problem-types.json` for the
@@ -15,7 +16,7 @@ closed error registry, `GETTING-STARTED.md` for the onboarding ceremony.
 - Token exchange against `/api/v1/token`, cached in a `Session` process
   and refreshed 30 seconds before `expires_at`
 - Typed `problem+json` errors — `code`, `status`, `type`, `request_id`
-- Bounded responses (4 MiB) and contract-valid idempotency keys
+- Receive-time bounded responses (4 MiB body, 10 KiB headers) and contract-valid idempotency keys
 - Pinned-CA TLS (`cacerts`/`cacertfile`); verification is never disabled,
   and `ssl_opts` accepts handshake tuning only — trust options such as
   `verify_fun` are refused
@@ -52,7 +53,7 @@ closed error registry, `GETTING-STARTED.md` for the onboarding ceremony.
 
 `Session.request/5` is the authenticated escape hatch for contract
 routes not yet wrapped. Tests inject `:transport` and `:now`, so the
-suite runs with no network.
+unit tests need no external service. Transport regressions use loopback TCP/TLS servers.
 
 ## Status
 

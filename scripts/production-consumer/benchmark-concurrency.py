@@ -3,8 +3,9 @@
 
 Run: python3 scripts/production-consumer/benchmark-concurrency.py \
     --before /absolute/baseline --after /absolute/current --output results.json
+Or validate one build: --candidate /absolute/current --output results.json
 Requires Docker, ps, cryptography, and compatible release binaries. Init and all
-migrations use --after. One synthetic offline fixture is shared by every fresh
+migrations use --after (or --candidate). One synthetic offline fixture is shared by every fresh
 trial DB; no real credentials or data are accepted. HTTP is direct loopback (no
 TLS/edge). Compiler/build flags cannot be recovered from binaries: record them
 with --build-settings. Live trials are deliberately not part of --self-test.
@@ -216,6 +217,18 @@ def verify(client, bootstrap, expected, replay):
     return {"admissions": active, "expected": expected, "identical_replay": True, "divergent_replay_409": True}
 
 
+def work_metrics(client):
+    status, data, _ = client.request("GET", "/metrics")
+    require(status == 200, "work metrics unavailable")
+    result = {}
+    for line in data.decode().splitlines():
+        if line.startswith("ratahq_work_duration_seconds_"):
+            key, value = line.rsplit(" ", 1)
+            result[key] = float(value)
+    require(bool(result), "work metrics missing")
+    return result
+
+
 GRANTS = """
 GRANT USAGE ON SCHEMA public TO bench_runtime;
 GRANT SELECT, INSERT ON journal, contribution_records, snapshots, manifests, artifacts TO bench_runtime;
@@ -261,7 +274,7 @@ def postgres():
 
 def sql(container, database, statement):
     return run(["docker", "exec", "-i", container, "psql", "-U", "postgres", "-d", database,
-                "-v", "ON_ERROR_STOP=1"], input=statement)
+                "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1"], input=statement)
 
 
 def stop_child(child):
@@ -274,7 +287,7 @@ def stop_child(child):
             child.wait(timeout=3)
 
 
-def slow_case(client, bootstrap, pid):
+def slow_case(client, bootstrap, pid, expected_write_slots=None):
     sockets = []
     start = time.perf_counter()
     deadline = start + 8
@@ -292,17 +305,27 @@ def slow_case(client, bootstrap, pid):
                 sockets.append(sock)
                 sock.sendall(header.replace(b"benchmark-slowbody-000000000001",
                                             f"benchmark-slowbody-{index:012d}".encode()))
-            time.sleep(.2)
-            readable, _, _ = select.select(sockets, [], [], 0)
+            # Allow the server to classify every header before measuring held slots.
+            waiting = set(sockets)
             refused = Counter()
-            for sock in readable:
-                data = sock.recv(4096, socket.MSG_PEEK)
-                require(data.startswith(b"HTTP/1.1 "), "slow-body socket closed or malformed refusal")
-                status = int(data.split(b" ", 2)[1])
-                refused[status] += 1
-                require(status in (429, 503), f"unexpected slow-body fixture status {status}")
-            pending = len(sockets) - len(readable)
-            require(pending >= 256, f"slow-body fixture holds only {pending} pending sockets")
+            settle_deadline = time.perf_counter() + 1
+            while time.perf_counter() < settle_deadline:
+                readable, _, _ = select.select(list(waiting), [], [], .05)
+                for sock in readable:
+                    data = sock.recv(4096, socket.MSG_PEEK)
+                    require(data.startswith(b"HTTP/1.1 "), "slow-body socket closed or malformed refusal")
+                    if b"\r\n" not in data:
+                        continue
+                    status = int(data.split(b" ", 2)[1])
+                    refused[status] += 1
+                    require(status in (429, 503), f"unexpected slow-body fixture status {status}")
+                    waiting.remove(sock)
+                if expected_write_slots is not None and len(waiting) == expected_write_slots:
+                    break
+            pending = len(waiting)
+            require(0 < pending < len(sockets), f"slow-body fixture did not hold and shed requests: {pending}")
+            if expected_write_slots is not None:
+                require(pending == expected_write_slots, f"held {pending} writes, expected {expected_write_slots}")
             def read_one(i):
                 conn = client.edge.connection()
                 conn.timeout = max(.01, min(1, deadline - time.perf_counter()))
@@ -314,7 +337,8 @@ def slow_case(client, bootstrap, pid):
                 finally:
                     conn.close()
             reads_start = time.perf_counter()
-            with ThreadPoolExecutor(64) as pool:
+            # Stay inside the current read class while its write class is full.
+            with ThreadPoolExecutor(32) as pool:
                 rows = list(pool.map(read_one, range(64)))
             result = summarize(rows, time.perf_counter() - reads_start)
             probe = Edge(client.edge.port, .5).connection()
@@ -329,6 +353,11 @@ def slow_case(client, bootstrap, pid):
                 probe.close()
         result.update(resources=monitor.result, opened_sockets=len(sockets),
                       pending_sockets_before_reads=pending, socket_refusals=dict(refused))
+        require(result["readiness"] == 200, "readiness failed under slow writers")
+        require(result["successful"] > 0, "slow writers starved all reads")
+        require(all(row["status"] in (200, 503) for row in rows), "unexpected read result under slow writers")
+        if expected_write_slots is not None:
+            require(result["successful"] == len(rows), "slow writers consumed reserved read capacity")
     finally:
         for sock in sockets:
             sock.close()
@@ -337,7 +366,26 @@ def slow_case(client, bootstrap, pid):
     return result
 
 
-def trial(binary, after, container, endpoint, directory, bootstrap, port, number, scenario, workers, count, template):
+def wait_ready(child, port):
+    for _ in range(200):
+        require(child.poll() is None, "API exited during startup; output suppressed")
+        probe = Edge(port, .2).connection()
+        try:
+            probe.request("GET", "/readyz")
+            response = probe.getresponse()
+            response.read()
+            if response.status == 200:
+                return
+        except OSError:
+            pass
+        finally:
+            probe.close()
+        time.sleep(.1)
+    raise RuntimeError("API readiness timeout")
+
+
+def trial(binary, after, container, endpoint, directory, bootstrap, port, number, scenario, workers, count, template,
+          expected_write_slots=None):
     db = f"trial_{number}"
     sql(container, "postgres", f"CREATE DATABASE {db}; REVOKE TEMPORARY ON DATABASE {db} FROM PUBLIC; GRANT CONNECT ON DATABASE {db} TO bench_runtime;")
     env = {k: v for k, v in os.environ.items() if not k.startswith("RATAHQ_")}
@@ -350,22 +398,7 @@ def trial(binary, after, container, endpoint, directory, bootstrap, port, number
     connections = []
     try:
         edge = Edge(port)
-        for _ in range(200):
-            require(child.poll() is None, "API exited during startup; output suppressed")
-            probe = Edge(port, .2).connection()
-            try:
-                probe.request("GET", "/readyz")
-                response = probe.getresponse()
-                response.read()
-                if response.status == 200:
-                    break
-            except OSError:
-                pass
-            finally:
-                probe.close()
-            time.sleep(.1)
-        else:
-            raise RuntimeError("API readiness timeout")
+        wait_ready(child, port)
         def client(credential):
             c = Client(edge, json.loads((directory / bootstrap["files"][credential]).read_text()), bootstrap["token_audience"])
             connections.append(c.conn)
@@ -389,8 +422,9 @@ def trial(binary, after, container, endpoint, directory, bootstrap, port, number
         for _ in range(32):
             status, _, _ = demo.request("GET", STRESS.passport_path(bootstrap, bootstrap["demo_subject"]))
             require(status == 200, f"warmup status {status}")
+        before_metrics = work_metrics(demo)
         if scenario == "slow-body":
-            result = slow_case(demo, bootstrap, child.pid)
+            result = slow_case(demo, bootstrap, child.pid, expected_write_slots)
             writes = 0
         else:
             clients = [client("demo_credential") for _ in range(workers)]
@@ -401,7 +435,25 @@ def trial(binary, after, container, endpoint, directory, bootstrap, port, number
                 result = load(demo, clients, count, scenario, bootstrap, template)
             result["resources"] = monitor.result
             writes = sum(r["kind"] == "write" and r["status"] == 200 for r in result["raw"])
+        result["work_metrics_delta"] = {key: value - before_metrics.get(key, 0)
+                                        for key, value in work_metrics(demo).items()}
         result["checks"] = verify(demo, bootstrap, 64 + writes, replay)
+        result["snapshot_preflight"] = json.loads(sql(container, db,
+            (ROOT / "scripts/production-consumer/snapshot-capacity-preflight.sql").read_text()))
+        require(result["snapshot_preflight"]["snapshot_rows"] == 1, "expected one service snapshot")
+        require(not any(value for key, value in result["snapshot_preflight"].items() if key.endswith("refusals")),
+                "snapshot failed upgrade preflight")
+        # Admission totals and the exact seeded retry must survive a real process restart.
+        # Keep the issued bearer token: obtaining a fresh token would hide lost auth state.
+        for conn in connections:
+            conn.close()
+        child.terminate()
+        require(child.wait(timeout=15) == 0, "API did not stop gracefully")
+        started = time.perf_counter()
+        child = subprocess.Popen([binary], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        wait_ready(child, port)
+        result["restart_ready_seconds"] = time.perf_counter() - started
+        result["restart_checks"] = verify(demo, bootstrap, 64 + writes, replay)
         result["healthy_ok"] = scenario == "slow-body" or result["successful"] == count
         return result
     finally:
@@ -415,10 +467,12 @@ def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--before")
     p.add_argument("--after")
+    p.add_argument("--candidate", help="validate one build; mutually exclusive with --before/--after")
+    p.add_argument("--write-slots", type=int, default=32, help="expected held writes in candidate slow-body check")
     p.add_argument("--output", type=Path)
     p.add_argument("--requests", type=int, default=1000)
     p.add_argument("--repetitions", type=int, default=4)
-    p.add_argument("--workers", default="8,64")
+    p.add_argument("--workers", default="8,32")
     p.add_argument("--cases", help="optional ordered scenario:workers pairs, e.g. write:64,mix:8")
     p.add_argument("--smoke", action="store_true", help="64 requests, one repetition; seeds/warmup/slow sockets unchanged")
     p.add_argument("--build-settings", default="unknown: supply compiler versions and build flags for both binaries")
@@ -439,31 +493,38 @@ def main():
         log("parse/helper self-tests passed")
         return 0
     require(args.output is not None, "--output required")
-    for binary in (args.before, args.after):
-        require(binary and Path(binary).is_absolute() and os.access(binary, os.X_OK), "absolute executable --before/--after required")
+    require(not args.candidate or not (args.before or args.after), "--candidate cannot be combined with --before/--after")
+    binaries = {"candidate": args.candidate} if args.candidate else {"before": args.before, "after": args.after}
+    after = args.candidate or args.after
+    for binary in binaries.values():
+        require(binary and Path(binary).is_absolute() and os.access(binary, os.X_OK), "absolute executable binaries required")
+    require(0 < args.write_slots < 520, "--write-slots must be between 1 and 519")
     workers = [int(v) for v in args.workers.split(",")]
     if args.smoke:
         args.requests, args.repetitions = 64, 1
     require(args.requests > 0 and args.requests % 2 == 0 and args.repetitions > 0 and workers and min(workers) > 0,
             "positive counts and even requests required for exact 50:50 mix")
     require(max(workers) <= args.requests, "workers must not exceed requests")
-    scenarios = [(s, w) for s in ("read", "write", "mix") for w in workers] + [("slow-body", 64)]
+    scenarios = [(s, w) for s in ("read", "write", "mix") for w in workers] + [("slow-body", 32)]
     if args.cases:
         scenarios = [(s, int(w)) for s, w in (case.split(":") for case in args.cases.split(","))]
         require(all(s in ("read", "write", "mix", "slow-body") and 0 < w <= args.requests for s, w in scenarios), "invalid case selector")
+        require(all(s != "slow-body" or w == 32 for s, w in scenarios), "slow-body uses exactly 32 read workers")
     log("Fixture: shared after-binary offline init; fresh DB, 64 seeds, 32 warmup reads per trial; synthetic loopback only")
     report = {"platform": platform.platform(), "python": sys.version, "build_settings": args.build_settings,
               "harness_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
               "binaries": {name: {"path": str(Path(value)), "sha256": hashlib.sha256(Path(value).read_bytes()).hexdigest()}
-                           for name, value in (("before", args.before), ("after", args.after))},
+                           for name, value in binaries.items()},
               "settings": {"requests": args.requests, "workers": workers, "repetitions": args.repetitions,
                            "cases": scenarios, "seeds": 64, "warmup_reads": 32, "postgres": IMAGE, "transport": "loopback HTTP, no retries",
                            "latencies": "nearest-rank, all statuses, request through full response body",
                            "goodput": "HTTP 200 / wall seconds including worker completion",
                            "mix": "even index read, odd index write; equal-size write bodies",
-                           "slow_body": "520 headers-only POSTs, Content-Length 4096; 64 concurrent GETs; <10s",
-                           "order": "AB,BA alternating per scenario/concurrency", "migration_binary": "after"}, "trials": []}
-    require(report["binaries"]["before"]["sha256"] != report["binaries"]["after"]["sha256"],
+                           "slow_body": "520 headers-only POSTs, Content-Length 4096; 64 GETs over 32 workers; <10s",
+                           "expected_write_slots": args.write_slots if args.candidate else None,
+                           "order": "single candidate" if args.candidate else "AB,BA alternating per scenario/concurrency",
+                           "migration_binary": "candidate" if args.candidate else "after"}, "trials": []}
+    require(args.candidate or report["binaries"]["before"]["sha256"] != report["binaries"]["after"]["sha256"],
             "before and after binaries have identical SHA256")
     try:
         with tempfile.TemporaryDirectory(prefix="ratahq-benchmark-") as temp, postgres() as (container, endpoint):
@@ -473,16 +534,18 @@ def main():
                 reservation.bind(("127.0.0.1", 0))
                 port = reservation.getsockname()[1]
             directory = Path(temp) / "fixture"
-            run([args.after, "init", "--directory", str(directory), "--public-origin", "https://api.ratahq.test",
+            run([after, "init", "--directory", str(directory), "--public-origin", "https://api.ratahq.test",
                  "--listen", f"127.0.0.1:{port}"])
             bootstrap = json.loads((directory / "bootstrap-summary.json").read_text())
             template = STRESS.claim_body(bootstrap, "unused", bootstrap["demo_subject"])
             for scenario, concurrency in scenarios:
                 for repetition in range(args.repetitions):
-                    for variant in (("before", "after") if repetition % 2 == 0 else ("after", "before")):
+                    variants = ("candidate",) if args.candidate else (("before", "after") if repetition % 2 == 0 else ("after", "before"))
+                    for variant in variants:
                         log(f"{scenario} workers={concurrency} repetition={repetition + 1} variant={variant}")
-                        result = trial(getattr(args, variant), args.after, container, endpoint, directory, bootstrap, port,
-                                       len(report["trials"]), scenario, concurrency, args.requests, template)
+                        result = trial(binaries[variant], after, container, endpoint, directory, bootstrap, port,
+                                       len(report["trials"]), scenario, concurrency, args.requests, template,
+                                       args.write_slots if args.candidate else None)
                         result.update(variant=variant, scenario=scenario, workers=concurrency, repetition=repetition + 1)
                         report["trials"].append(result)
                         args.output.write_text(json.dumps(report, indent=2) + "\n")

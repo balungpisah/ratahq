@@ -500,6 +500,10 @@ impl ClientAuthAuthority {
         })
     }
 
+    pub(crate) fn write_snapshot(&self, writer: impl std::io::Write) -> serde_json::Result<()> {
+        serde_json::to_writer(writer, &self.state)
+    }
+
     pub fn snapshot(&self) -> ClientAuthState {
         self.state.clone()
     }
@@ -2149,7 +2153,7 @@ mod retention_tests {
     }
 
     #[test]
-    fn policy_ceiling_keeps_worst_case_authority_below_store_snapshot_limit() {
+    fn retention_policy_refuses_unbounded_token_cardinality() {
         let mut unbounded = policy();
         unbounded.max_tokens = MAX_RETAINED_TOKENS + 1;
         assert_eq!(
@@ -2157,15 +2161,8 @@ mod retention_tests {
             ClientAuthError::InvalidOperation
         );
 
-        // Conservative JSON upper bound: every retained token may carry 32 maximum-length
-        // scopes plus all fixed maximum-length coordinates; assertion replays receive similarly
-        // padded bounds. Operation receipts live only in the store, outside sealed authority.
-        let token_bytes = (32 + 12) * MAX_CONSUMER_IDENTIFIER_BYTES + 2_048;
-        let replay_bytes = 4 * MAX_CONSUMER_IDENTIFIER_BYTES + 512;
-        let worst_case = MAX_RETAINED_TOKENS * token_bytes
-            + MAX_RETAINED_ASSERTIONS * replay_bytes
-            + 4 * 1024 * 1024;
-        assert!(worst_case < ratahq_store::MAX_SERVICE_SNAPSHOT_BYTES);
+        // Cardinality is not a byte/memory budget. The owning service separately
+        // counts all six authority encodings before staging and before sealing.
     }
 
     #[test]

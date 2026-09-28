@@ -61,7 +61,7 @@ use crate::{
     record::{ApplicationRecord, QuotaProfile, TenantRecord},
     snapshot::{
         RegistrySnapshotDocument, RegistrySnapshotSigner, RegistrySnapshotVerifyingKey,
-        SealedRegistrySnapshot, decode_document, encode_document,
+        SealedRegistrySnapshot, decode_document,
     },
 };
 
@@ -178,7 +178,7 @@ pub struct TransitionApplication {
 /// pre-command copy to reinstall. It is a whole-registry copy, so it is not cheap, and it is not
 /// a licence to hold a second live registry — two registries against one durable row would
 /// defeat the revision fence.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct ApplicationRegistry {
     tenants: BTreeMap<TenantId, TenantRecord>,
     applications: BTreeMap<ApplicationId, ApplicationRecord>,
@@ -886,6 +886,11 @@ impl ApplicationRegistry {
         })
     }
 
+    /// Write the canonical snapshot without cloning the registry or signing it.
+    pub fn write_snapshot(&self, writer: impl std::io::Write) -> serde_json::Result<()> {
+        serde_json::to_writer(writer, self)
+    }
+
     // -- sealing -------------------------------------------------------------------------
 
     /// Seal the whole registry under a custody-held key.
@@ -909,19 +914,10 @@ impl ApplicationRegistry {
         for history in self.histories.values() {
             check_reactivation_epoch_chronology(history, &self.credentials)?;
         }
-        let document = RegistrySnapshotDocument {
-            tenants: self.tenants.clone(),
-            applications: self.applications.clone(),
-            histories: self.histories.clone(),
-            credentials: self.credentials.clone(),
-            tombstones: self.tombstones.clone(),
-            attempts: self.attempts.clone(),
-            singleton_owner: self.singleton_owner.clone(),
-            singleton_ever_owned: self.singleton_ever_owned.clone(),
-            tombstoned_tenant: self.tombstoned_tenant.clone(),
-            genesis: self.genesis.clone(),
-        };
-        let bytes = encode_document(&document)?;
+        let bytes =
+            serde_json::to_vec(self).map_err(|error| TenancyError::RecordSerialization {
+                reason: error.to_string(),
+            })?;
         let signature_hex = signer.sign_snapshot(&bytes);
         Ok(SealedRegistrySnapshot {
             snapshot: bytes,

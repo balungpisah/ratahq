@@ -1,0 +1,221 @@
+{
+  "base_revision": "d4bbcc3bf8e165d1733d8c2eba48a85223083227",
+  "date": "2026-09-28",
+  "status": "all five code findings addressed; local gates, constrained capacity fixtures, HTTP/PostgreSQL load and graceful restart checks passed; deployed admission not refreshed",
+  "initial_sweep": "verification-initial.json",
+  "changed_sources_sha256": {
+    ".github/workflows/verification.yml": "2d9881563abf218444ee1e26ab95ca27a7631556100e545ac962db9635f4ef3e",
+    "engine/Cargo.lock": "f393f1a695413a223fabe6ff057fd4dc32406c3fb9cf48d7a6ced126d9ed974f",
+    "engine/Cargo.toml": "e2bd1ce7d915153ce1c8597b7dc9e7deda84cabd9717d90c3325d9577404280a",
+    "engine/ratahq-api/src/consumer.rs": "d0f0c61cd70a48d94cb09d9262157c6780bafc09e153735d84bf7a9c1eeb8011",
+    "engine/ratahq-authn/Cargo.toml": "46a4c682034f3872a1231bd6e9d6bf280e9c483e06737017fe2104995d613236",
+    "engine/ratahq-authn/src/authority_snapshot.rs": "ea356b0658795df134d3ddc62e5a368b1130d7071d97dadd26fd439d768bf8e4",
+    "engine/ratahq-authn/src/domain.rs": "9b59ba5b4aa9edc5f5e3ff394a2f8823e67a14e5b0e87be7c85a78f4402ff94c",
+    "engine/ratahq-authn/src/session.rs": "0051f0b4d219d941df1589aa7f451828873beed32dcc25b261e988fca09e137a",
+    "engine/ratahq-authz/Cargo.toml": "8155f0600e8b52eea84585005f6b329b48e5adec5999bde1207a6f2c1bfc895e",
+    "engine/ratahq-authz/src/pdp.rs": "4d3b89c62ed4b654028567335380641eaf0d023ba053ba3d6c648c43ff5b2896",
+    "engine/ratahq-authz/src/snapshot.rs": "9bd8ededa4c6aa1a6a9b2f1a1ec01f72f03f2f59eb782badd3a8275c2c4a46ce",
+    "engine/ratahq-identity/Cargo.toml": "70c094006b1620b78dadfc89736723d5a55a621d7c16c6e2081f85ce7da9401f",
+    "engine/ratahq-identity/src/register.rs": "a2f2ed121317f7af6efbbdf5c2c19bc08a7ae4d46aac92217679a3c0d3773621",
+    "engine/ratahq-identity/src/snapshot.rs": "08ec8dff02d3d1569e463c6e6d7409cf0187ef00eef5f5a82b3aa1ba80b8d22d",
+    "engine/ratahq-service/Cargo.toml": "6c900c5a5d5bfac39f5507dceb38144195a2704c0ee5d9593a9b06ec9875fc25",
+    "engine/ratahq-service/src/client_auth.rs": "bb01004874753defb5944a083e61e4da4a04fa67cfe89a020028b9dade8c50b2",
+    "engine/ratahq-service/src/directory_snapshot.rs": "a4975a041e70dd8b9f54b92b61eb2ea15e87dfe02570e7bce20a18c3faa1cd02",
+    "engine/ratahq-service/src/lib.rs": "0f2fe3bc792ee80a571e7052f7cd864231b83221c03a525af518d6f49d048d9f",
+    "engine/ratahq-service/src/persistence.rs": "c113d4dd64b44dd42de86ca82a2ee038b8cd37e45a6ee7d1204907b07cb66a35",
+    "engine/ratahq-service/src/sealed_bytes.rs": "fe3aefd3a0c3b03a0c9fe06e8aefe82cc526893d0a030be5825a0ded65acb1a8",
+    "engine/ratahq-service/src/service.rs": "a3c1fcf227cc35e9d291bbebcd36c8fc2862626d8a37f47afe43b347c7912c19",
+    "engine/ratahq-service/src/snapshot_capacity.rs": "19103c818d330b3a103d217bc0852a4e8bc3ba08d4fc46c08d7c1088e13d5e38",
+    "engine/ratahq-service/src/snapshot_capacity_tests.rs": "d8b738db48dad3f73d8fa01364c9feee196f29dae5fc433964c730fed67c7016",
+    "engine/ratahq-service/tests/remediation_persist_07.rs": "e566ce5458753f156fc8263fc4232d05ec5adf32202fc3848a36e9d9bc8656f8",
+    "engine/ratahq-shell/src/oidc.rs": "49771de396aab6ebb1361069a7d170587dcf27c7b4746870d781d82175a3285a",
+    "engine/ratahq-shell/tests/operator_oidc.rs": "d44fb8da0522725ab0fbbb66e036f1ed4d5581e61401139c9d0149ebf84d7b76",
+    "engine/ratahq-store-postgres/src/lib.rs": "91afdee045a9e4f6b109dc30be77c0950f48255edc4190c464b44bed85fa3d19",
+    "engine/ratahq-store-postgres/tests/postgres_semantics.rs": "bc64f47ec217638084d2829a0f743a4cadd2ee80944c7d2b4892243a648f9d8e",
+    "engine/ratahq-store/src/capacity.rs": "2e08620e9c3928a0edba1178f947a5142a1e9e22546f5e12b7917678a5bbb649",
+    "engine/ratahq-store/src/lib.rs": "6091a058f038686471b328d011fff2d79f831adbb7c00b8e946c2808114802b3",
+    "engine/ratahq-store/src/memory.rs": "d21cd7235e7e80cad0fe1d70fc0db6a9517112e9de8656dd6c27a0a7e4dcc1d9",
+    "engine/ratahq-tenancy/Cargo.toml": "314bee871dd214291e59e3d1614672a8953b2b0071e739197bbca904a193c148",
+    "engine/ratahq-tenancy/src/registry.rs": "befb9ed5414c99e7308c0672d4b0ecfe18ed442fb9ac241d5330877c0e1f9034",
+    "engine/ratahq-tenancy/src/snapshot.rs": "d7a2b1656ccb8a733565c7bd2b1ab1e40b23b59c3033566c55c1c58e6f32be8c",
+    "operations/operator-console.md": "7488d750cd15b5b423fddd3fe4078740e9e713dbdfc9c6087b903c865de7b60f",
+    "operations/production-consumer-v1.md": "8660878fa7eaf77d4ec35fafd2758b604e35bc8d47bca102344781b9099e72a9",
+    "sdk/elixir/README.md": "1062249b8dc4b450589d1e57a22059d6d925753affb6cf5e54432c14b755f915",
+    "sdk/elixir/lib/ratahq_consumer/client.ex": "94d2da88d9a886e7908b1d9f85930044b9b4ba77763ef72185fe9e082f57ef8c",
+    "sdk/elixir/lib/ratahq_consumer/http.ex": "328926fd144c179b949afbf2a5f6bac0f58303fcabb94208733bd155c5f1f5e1",
+    "sdk/elixir/lib/ratahq_consumer/session.ex": "f824cdb055d836d1d2ae88d79482e8bdd3ee4ece178f2218e52fe898463747be",
+    "sdk/elixir/mix.exs": "69d246853991615ba10dd27e3692aa950910feef658cbd9bb58c2e790972807c",
+    "sdk/elixir/mix.lock": "316cac1665e7fa4c63c6c91420c412e4c7124f36140d8b28df7f9495056880c1",
+    "sdk/elixir/test/http_bounds_test.exs": "eb111b29b897f49f9080e94361b39bfb0a4a2dda0a0ba5b7d8e2eaa607629f6b",
+    "sdk/elixir/test/ratahq_consumer_test.exs": "1536e40571549bbe6c77b15be262ee047ba85e987df7a566f64fc7b90890af3d",
+    "scripts/production-consumer/benchmark-concurrency.py": "1ee3ccbca02393681f318dfe3a0b3694727e94907d18da08f223563627a950d6",
+    "scripts/production-consumer/snapshot-capacity-preflight.sql": "3bacc74da81687da4cb0d95c3fbfa14432bd75f3d416560b857898dde4401ed3",
+    "scripts/production-consumer/test_snapshot_capacity_preflight.py": "8c85c957fde7f995c9372271a0a268bdcae58cde36fbfadd02306d73e7657a4e"
+  },
+  "checks": [
+    {
+      "command": "bash scripts/production-consumer/workspace-gate.sh",
+      "exit_code": 0,
+      "result": "PRODUCTION_CONSUMER_WORKSPACE_OK",
+      "passed": 1464,
+      "failed": 0,
+      "ignored": 0,
+      "test_binary_summaries": 46,
+      "database": "disposable real PostgreSQL container; all workspace targets/features and process/restart journeys"
+    },
+    {
+      "command": "bash scripts/verify.sh",
+      "exit_code": 0,
+      "result": "VERIFY_OK: static checks and documentation gates passed",
+      "includes": [
+        "engine and oracle format, clippy, check, rustdoc",
+        "production and knowledge documentation gates",
+        "release oracle tests"
+      ]
+    },
+    {
+      "command": "mix format --check-formatted; mix compile --warnings-as-errors; mix test",
+      "runtimes": [
+        "local Elixir 1.20.4 / OTP 29.0.5",
+        "pinned Elixir 1.18 container",
+        "pinned Elixir 1.20.4 container"
+      ],
+      "exit_code": 0,
+      "passed_per_runtime": 36,
+      "failed": 0
+    },
+    {
+      "command": "constrained-container snapshot_capacity_profile",
+      "exit_code": 0,
+      "runs": "capacity-runs.json",
+      "counts": [
+        0,
+        500,
+        1000,
+        1500,
+        1700,
+        2000,
+        2300,
+        2500
+      ],
+      "memory_limit_bytes": 536870912,
+      "background_bytes": 268435456,
+      "maximum_peak_rss_kib": 368428,
+      "largest_accepted_raw_bytes": 6168062,
+      "largest_accepted_encoded_bytes": 8225170,
+      "beyond_cap": "2500-application proposal refused without publication; process exits 0"
+    },
+    {
+      "command": "cargo audit --file engine/Cargo.lock --json --no-fetch",
+      "exit_code": 0,
+      "report": "cargo-audit.json",
+      "ignored_advisory": "RUSTSEC-2023-0071; unchanged public-key verification exception"
+    },
+    {
+      "command": "mix hex.audit",
+      "exit_code": 0,
+      "report": "elixir-dependency-audit.txt",
+      "result": "No retired or security advisory packages found"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0
+    },
+    {
+      "command": "candidate HTTP/PostgreSQL benchmark, 1000 requests, two repetitions, read/write/mix/slow-body at 32 workers",
+      "exit_code": 0,
+      "report": "http-postgres-load.json",
+      "trials": 8,
+      "measured_successful_requests": 6128,
+      "failed_measured_requests": 0,
+      "successful_graceful_restarts": 8,
+      "slow_writers_held_per_trial": 32,
+      "slow_writers_shed_per_trial": 488,
+      "remaining_read_requests_per_slow_trial": 64,
+      "maximum_sampled_api_rss_kib": 29568
+    },
+    {
+      "command": "python3 scripts/production-consumer/test_snapshot_capacity_preflight.py",
+      "exit_code": 0,
+      "result": "SNAPSHOT_CAPACITY_PREFLIGHT_OK",
+      "report": "snapshot-preflight-tests.txt"
+    },
+    {
+      "command": "python3 scripts/production-consumer/benchmark-concurrency.py --self-test",
+      "exit_code": 0
+    },
+    {
+      "command": "bash scripts/production-consumer/check-runbook.sh",
+      "exit_code": 0,
+      "result": "PRODUCTION_CONSUMER_RUNBOOK_OK"
+    },
+    {
+      "command": "sh scripts/test_ci_ephemeral_runner_contract.sh",
+      "exit_code": 0,
+      "result": "RATAHQ_EPHEMERAL_RUNNER_CONTRACT_OK"
+    },
+    {
+      "command": "HTTP/PostgreSQL benchmark http-postgres-mixed-ab.json",
+      "report": "http-postgres-mixed-ab.json",
+      "exit_code": 0,
+      "trials": 4,
+      "measured_successful_requests": 4000,
+      "graceful_restarts": 4,
+      "scope": "AB,BA alternating per scenario/concurrency"
+    },
+    {
+      "command": "HTTP/PostgreSQL benchmark http-postgres-mixed-profile.json",
+      "report": "http-postgres-mixed-profile.json",
+      "exit_code": 0,
+      "trials": 8,
+      "measured_successful_requests": 8000,
+      "graceful_restarts": 8,
+      "scope": "AB,BA alternating per scenario/concurrency"
+    },
+    {
+      "command": "HTTP/PostgreSQL benchmark http-postgres-final-smoke.json",
+      "report": "http-postgres-final-smoke.json",
+      "exit_code": 0,
+      "trials": 7,
+      "measured_successful_requests": 448,
+      "graceful_restarts": 7,
+      "scope": "single candidate"
+    },
+    {
+      "command": "source and harness evidence hash verification",
+      "exit_code": 0,
+      "note": "Final smoke harness differs from final source only in a corrected nonfunctional comment: it replays one seeded operation, not every accepted operation."
+    }
+  ],
+  "capacity_limits": {
+    "normal_raw_bytes": 4194304,
+    "recovery_raw_bytes": 6288381,
+    "encoded_snapshot_bytes": 8388608,
+    "http_slots": 64,
+    "read_slots": 32,
+    "write_slots": 32
+  },
+  "regressions": [
+    "remediation_sweep_oidc_callback_requires_the_initiating_browser",
+    "remediation_sweep_oidc_browser_binding_refuses_ambiguous_cookies",
+    "remediation_sweep_oidc_provider_bodies_are_bounded_before_completion",
+    "excessive_growth_preserves_live_and_durable_authority_and_does_not_poison",
+    "recovery_reserve_remains_available_after_ordinary_admission_stops",
+    "oversized_historical_service_snapshot_is_refused_before_transfer",
+    "sweep_snapshot_encoding_refuses_unsafe_runtime_growth",
+    "sweep_snapshot_decode_refuses_oversized_input_before_parsing",
+    "streaming_preserves_the_nested_json_string_wire_exactly",
+    "sdk/elixir/test/http_bounds_test.exs"
+  ],
+  "limits": [
+    "No deployment performed or deployed load/recovery admission refreshed",
+    "Capacity ramp uses real service staging/restart with InMemoryStore and reserved background memory, not full HTTP/PostgreSQL load",
+    "Fixtures do not prove allocator worst cases for every authority shape",
+    "Existing snapshots over 8 MiB refuse startup and need a migration/capacity plan",
+    "SDK opens a connection per request; connection reuse is not preserved",
+    "Existing RSA advisory policy exception remains; see original unfiltered audit",
+    "Full HTTP/PostgreSQL tests use synthetic small authority and native macOS API; no combined near-capacity HTTP/container SLO is asserted",
+    "Read-only deployed snapshot check awaits an identified target; no host contact or deployment performed",
+    "Mixed-load A/B latency varies substantially on this shared workstation; no improvement, equivalence, or deployed SLO is claimed"
+  ]
+}

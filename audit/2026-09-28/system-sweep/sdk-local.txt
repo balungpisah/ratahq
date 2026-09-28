@@ -1,0 +1,13 @@
+Compiling 2 files (.ex)
+Running ExUnit with seed: 337992, max_cases: 16
+
+.......
+14:20:00.791 [notice] TLS :client: In state :wait_cert_cr at ssl_handshake.erl:2248 generated CLIENT ALERT: Fatal - Unknown CA
+
+
+14:20:00.794 [notice] TLS :server: In state :wait_finished received CLIENT ALERT: Fatal - Unknown CA
+
+.............................
+Finished in 12.3 seconds (12.3s async, 0.00s sync)
+
+Result: 36 passed

@@ -1,0 +1,48 @@
+    Blocking waiting for file lock on build directory
+   Compiling ratahq-authz v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-authz)
+   Compiling ratahq-authn v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-authn)
+   Compiling ratahq-identity v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-identity)
+   Compiling ratahq-tenancy v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-tenancy)
+warning: function `encode_document` is never used
+   --> ratahq-tenancy/src/snapshot.rs:175:15
+    |
+175 | pub(crate) fn encode_document(
+    |               ^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+   Compiling ratahq-service v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-service)
+warning: `ratahq-tenancy` (lib) generated 1 warning
+warning: method `write_snapshot` is never used
+   --> ratahq-service/src/client_auth.rs:503:19
+    |
+392 | impl ClientAuthAuthority {
+    | ------------------------ method in this implementation
+...
+503 |     pub(crate) fn write_snapshot(&self, writer: impl std::io::Write) -> serde_json::Result<()> {
+    |                   ^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `ratahq-service` (lib) generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 25.98s
+     Running tests/remediation_persist_07.rs (target/debug/deps/remediation_persist_07-5fc3816d2be8c9cf)
+
+running 1 test
+test sweep_snapshot_encoding_refuses_unsafe_runtime_growth ... FAILED
+
+failures:
+
+---- sweep_snapshot_encoding_refuses_unsafe_runtime_growth stdout ----
+
+thread 'sweep_snapshot_encoding_refuses_unsafe_runtime_growth' (283788269) panicked at ratahq-service/tests/remediation_persist_07.rs:150:5:
+must refuse before base64 encoding and copying payloads
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    sweep_snapshot_encoding_refuses_unsafe_runtime_growth
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.43s
+
+error: test failed, to rerun pass `-p ratahq-service --test remediation_persist_07`

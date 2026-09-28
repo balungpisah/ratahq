@@ -96,8 +96,8 @@ use subtle::ConstantTimeEq;
 use crate::{
     assurance::{AssuranceCatalog, AssuranceProfile},
     authority_snapshot::{
-        AuthoritySnapshotSigner, AuthoritySnapshotVerifyingKey, AuthoritySnapshotWire,
-        SESSION_AUTHORITY_SNAPSHOT_SCHEMA_VERSION, SealedAuthoritySnapshot,
+        AuthoritySnapshotRef, AuthoritySnapshotSigner, AuthoritySnapshotVerifyingKey,
+        AuthoritySnapshotWire, SESSION_AUTHORITY_SNAPSHOT_SCHEMA_VERSION, SealedAuthoritySnapshot,
     },
     domain::{
         ApplicationId, AssuranceProfileId, CredentialHandle, FactorClass, ProviderIssuerId,
@@ -1026,7 +1026,7 @@ impl SessionAuthority {
         &self,
         signer: &AuthoritySnapshotSigner,
     ) -> Result<SealedAuthoritySnapshot, AuthnError> {
-        let wire = self.snapshot_wire();
+        let wire = self.snapshot_ref();
         let snapshot =
             serde_json::to_vec(&wire).map_err(|error| AuthnError::CanonicalEncoding {
                 context: "session-authority-snapshot",
@@ -1140,6 +1140,29 @@ impl SessionAuthority {
         })
     }
 
+    /// Write a snapshot without copying the growing authority ledgers or signing it.
+    pub fn write_snapshot(&self, writer: impl std::io::Write) -> serde_json::Result<()> {
+        serde_json::to_writer(writer, &self.snapshot_ref())
+    }
+
+    fn snapshot_ref(&self) -> AuthoritySnapshotRef<'_> {
+        AuthoritySnapshotRef {
+            schema_version: SESSION_AUTHORITY_SNAPSHOT_SCHEMA_VERSION.to_owned(),
+            session_verification_key_id: self.verification_key.key_id().clone(),
+            session_verification_key_hex: self.verification_key.verification_key_hex(),
+            catalog: self.catalog.clone().into(),
+            max_authentication_fact_age_seconds: self.max_authentication_fact_age_seconds,
+            routes: self.routes.routes_wire(),
+            store: &self.store,
+            revocations: &self.revocations,
+            fact_consumption_ledger: self.consumed.consumed_map(),
+            recovery_passkey_enrollments: &self.recovery_passkey_enrollments,
+            recovery_passkey_ceremony_consumption: &self.consumed_recovery_passkey_ceremonies,
+            journal: &self.journal,
+        }
+    }
+
+    #[cfg(test)]
     fn snapshot_wire(&self) -> AuthoritySnapshotWire {
         AuthoritySnapshotWire {
             schema_version: SESSION_AUTHORITY_SNAPSHOT_SCHEMA_VERSION.to_owned(),

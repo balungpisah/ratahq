@@ -168,18 +168,6 @@ pub struct RegistrySnapshotDocument {
     pub(crate) genesis: GenesisRegistryState,
 }
 
-/// Serialize a document to the bytes that get signed.
-///
-/// Deterministic: every collection in it is a `BTreeMap` or `BTreeSet`, so two registries holding
-/// the same content seal to the same bytes and a round trip is byte-identical.
-pub(crate) fn encode_document(
-    document: &RegistrySnapshotDocument,
-) -> Result<Vec<u8>, TenancyError> {
-    serde_json::to_vec(document).map_err(|error| TenancyError::RecordSerialization {
-        reason: error.to_string(),
-    })
-}
-
 /// Decode verified bytes into a document, re-validating every record on the way in.
 ///
 /// Each nested type's `TryFrom` runs here, so a decode failure is already a revalidation failure:
@@ -220,7 +208,7 @@ fn decode_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    hex::encode(bytes)
 }
 
 fn hex_nibble(byte: u8) -> Option<u8> {

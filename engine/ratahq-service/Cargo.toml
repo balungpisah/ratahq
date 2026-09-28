@@ -6,6 +6,7 @@ publish.workspace = true
 description = "The owning service: single authoritative state, actors authenticated before roles are believed"
 
 [dependencies]
+hex.workspace = true
 base64.workspace = true
 ed25519-dalek.workspace = true
 ratahq-authn.workspace = true

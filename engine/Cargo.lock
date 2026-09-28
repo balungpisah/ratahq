@@ -1815,6 +1815,7 @@ name = "ratahq-authn"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek 3.0.0",
+ "hex",
  "pretty_assertions",
  "ratahq-engine",
  "serde",
@@ -1829,6 +1830,7 @@ name = "ratahq-authz"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek 3.0.0",
+ "hex",
  "pretty_assertions",
  "serde",
  "serde_json",
@@ -1881,6 +1883,7 @@ name = "ratahq-identity"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek 3.0.0",
+ "hex",
  "pretty_assertions",
  "ratahq-engine",
  "serde",
@@ -1895,6 +1898,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek 3.0.0",
+ "hex",
  "parking_lot",
  "pretty_assertions",
  "ratahq-authn",
@@ -1967,6 +1971,7 @@ name = "ratahq-tenancy"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek 3.0.0",
+ "hex",
  "pretty_assertions",
  "ratahq-authz",
  "serde",
