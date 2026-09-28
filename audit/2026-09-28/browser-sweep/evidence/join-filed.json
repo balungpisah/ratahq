@@ -1,0 +1,10 @@
+{
+  "join-request-result": {
+    "text": "Request filed \u2014 pending operator review.\n\nRequest\nfb0d82b05e05a350c12ecd898899edb994da723e9d07e149ff2f22b19dea1234\nApplication\nbrowser-sweep-app\nStatus\npending"
+  },
+  "join-submit": {
+    "text": "Submit request",
+    "value": "",
+    "disabled": true
+  }
+}

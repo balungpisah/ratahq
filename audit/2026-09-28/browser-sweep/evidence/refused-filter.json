@@ -1,0 +1,5 @@
+{
+  "approvals-list": {
+    "text": "browser-refuse\nApplication\nbrowser-refuse\nRequest\n1816852b31e4\u2026\nKey\nkey-v1\nVerifying key\n0wU1BcM3E0OB8cTJ1wI-ryEejDeg8uSEL9a0OdwE0Ec\nContact\naudit@example.invalid\nSubjects\nsubject-browser-refuse\nFiled by\nclient-local-demo\nFiled at\n2026-09-28 10:45:36Z\nStatus\nrefused\nDecided by\nclient-local-management\nDecision operation\n6570efa2cc0ceda0912b1cab2af3752c5f34cefa977f2697de306629e1832476\nReason\nDisposable browser audit refusal"
+  }
+}

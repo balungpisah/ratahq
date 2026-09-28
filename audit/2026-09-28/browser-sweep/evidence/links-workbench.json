@@ -1,0 +1,47 @@
+[
+  {
+    "text": "Skip to workbench",
+    "href": "#main",
+    "targetExists": true
+  },
+  {
+    "text": "RataHQ",
+    "href": "/",
+    "targetExists": true
+  },
+  {
+    "text": "Home",
+    "href": "/",
+    "targetExists": true
+  },
+  {
+    "text": "Join",
+    "href": "/join",
+    "targetExists": true
+  },
+  {
+    "text": "Console",
+    "href": "/consumer",
+    "targetExists": true
+  },
+  {
+    "text": "Capture",
+    "href": "#capture",
+    "targetExists": true
+  },
+  {
+    "text": "Lifecycle",
+    "href": "#lifecycle",
+    "targetExists": true
+  },
+  {
+    "text": "Passport",
+    "href": "#passport",
+    "targetExists": true
+  },
+  {
+    "text": "Exchange",
+    "href": "#exchange",
+    "targetExists": true
+  }
+]

@@ -1,0 +1,286 @@
+{
+  "tokens": {
+    "--canvas": "#0c1213",
+    "--surface": "#121c1d",
+    "--surface-raised": "#192627",
+    "--surface-hover": "#203133",
+    "--ink": "#e5edeb",
+    "--muted": "#9aa9a5",
+    "--faint": "#93a39f",
+    "--refused": "#e8685e",
+    "--degraded": "#d9a441"
+  },
+  "text": [
+    {
+      "selector": "attention-verdict",
+      "color": "rgb(244, 248, 247)",
+      "fontSize": "16.8px",
+      "worst_ratio": 12.67
+    },
+    {
+      "selector": "verdict-text",
+      "color": "rgb(244, 248, 247)",
+      "fontSize": "16.8px",
+      "worst_ratio": 12.67
+    },
+    {
+      "selector": "SPAN",
+      "color": "rgb(154, 169, 165)",
+      "fontSize": "12.48px",
+      "worst_ratio": 5.55
+    },
+    {
+      "selector": "SPAN",
+      "color": "rgb(154, 169, 165)",
+      "fontSize": "12.48px",
+      "worst_ratio": 5.55
+    },
+    {
+      "selector": "SPAN",
+      "color": "rgb(154, 169, 165)",
+      "fontSize": "12.48px",
+      "worst_ratio": 5.55
+    },
+    {
+      "selector": "SPAN",
+      "color": "rgb(154, 169, 165)",
+      "fontSize": "12.48px",
+      "worst_ratio": 5.55
+    },
+    {
+      "selector": "SPAN",
+      "color": "rgb(154, 169, 165)",
+      "fontSize": "12.48px",
+      "worst_ratio": 5.55
+    },
+    {
+      "selector": "SPAN",
+      "color": "rgb(154, 169, 165)",
+      "fontSize": "12.48px",
+      "worst_ratio": 5.55
+    },
+    {
+      "selector": "SPAN",
+      "color": "rgb(154, 169, 165)",
+      "fontSize": "12.48px",
+      "worst_ratio": 5.55
+    },
+    {
+      "selector": "attention-meta",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "10.88px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    },
+    {
+      "selector": "TIME",
+      "color": "rgb(147, 163, 159)",
+      "fontSize": "11.2px",
+      "worst_ratio": 5.15
+    }
+  ],
+  "method": "WCAG sRGB contrast against every surface plus both translucent status-gradient endpoints; excludes non-text status dots. Clipped activity rows inherit the measured timestamp/text colors."
+}

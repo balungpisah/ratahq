@@ -1,0 +1,7 @@
+{
+  "transport": "mocked; static document only",
+  "cursor": "",
+  "status": "No Passport page loaded. Cursor state was reset after the failed request.",
+  "previousDisabled": true,
+  "nextDisabled": true
+}

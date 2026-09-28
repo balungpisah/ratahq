@@ -1,0 +1,5 @@
+{
+  "consumer-unlock-result": {
+    "text": "Unlocked and verified.\n\nClient\nclient-local-demo\nProof expires\n2026-09-28T10:50:05.000Z\nNote\neach action below signs its own fresh proof"
+  }
+}

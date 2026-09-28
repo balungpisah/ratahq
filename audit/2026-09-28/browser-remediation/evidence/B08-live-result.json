@@ -1,0 +1,5 @@
+{
+  "consumer-claim-result": {
+    "text": "Claim committed.\n\nOperation\ndd29f59cb6f876fed7f527274adc7168e3d2095adce01b74fe0ec9835fb18185\nClaim\nreceipt-consumer-122cc158a6\nState\nactive\nParticipation epoch\n1\nIdempotency key\nadc5d02944a94d6cbb6d71b4b42ee6f5\nFull JSON response"
+  }
+}

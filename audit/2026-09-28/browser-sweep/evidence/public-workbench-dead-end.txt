@@ -1,0 +1,7 @@
+[main]
+  [h1] Not available here.
+    [text] Not available here.
+  [p]
+    [text] This address serves the landing page, join, and console. The workbench stays on the private network.
+  [link @1 href=http://127.0.0.1:58081/] Back to the landing page
+    [text] Back to the landing page

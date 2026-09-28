@@ -1,0 +1,8 @@
+    Checking ratahq-authz v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-authz)
+    Checking ratahq-engine v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-engine)
+    Checking ratahq-tenancy v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-tenancy)
+    Checking ratahq-store v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-store)
+    Checking ratahq-authn v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-authn)
+    Checking ratahq-identity v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-identity)
+    Checking ratahq-service v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-service)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 21.55s

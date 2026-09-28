@@ -1,0 +1,11 @@
+{
+  "response-status": {
+    "text": "200 OK"
+  },
+  "response-output": {
+    "text": "{\n  \"result\": {\n    \"claim_id\": \"receipt-demo-2c74692c8c0cd82c\",\n    \"event_id\": \"event-demo-correction-93779805ee2b8548\",\n    \"operation_id\": \"5f974c0adda6eddb86a87ca0074216197cd0c9c66087055d3a88b9b1bbb7586b\",\n    \"participation_epoch\": 1,\n    \"state\": \"corrected\"\n  }\n}"
+  },
+  "exchange-state": {
+    "text": "Succeeded\nSubmit contribution lifecycle event"
+  }
+}

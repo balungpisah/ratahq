@@ -1,0 +1,332 @@
+[
+  {
+    "route": "/",
+    "width": 320,
+    "viewport": 320,
+    "clientWidth": 320,
+    "scrollWidth": 320,
+    "scale": 1,
+    "smallTargets": []
+  },
+  {
+    "route": "/",
+    "width": 390,
+    "viewport": 390,
+    "clientWidth": 390,
+    "scrollWidth": 390,
+    "scale": 1,
+    "smallTargets": []
+  },
+  {
+    "route": "/",
+    "width": 768,
+    "viewport": 768,
+    "clientWidth": 768,
+    "scrollWidth": 768,
+    "scale": 1,
+    "smallTargets": []
+  },
+  {
+    "route": "/",
+    "width": 1366,
+    "viewport": 1366,
+    "clientWidth": 1366,
+    "scrollWidth": 1366,
+    "scale": 1,
+    "smallTargets": []
+  },
+  {
+    "route": "/",
+    "width": 1920,
+    "viewport": 1920,
+    "clientWidth": 1920,
+    "scrollWidth": 1920,
+    "scale": 1,
+    "smallTargets": []
+  },
+  {
+    "route": "/workbench",
+    "width": 320,
+    "viewport": 320,
+    "clientWidth": 320,
+    "scrollWidth": 320,
+    "scale": 1,
+    "smallTargets": []
+  },
+  {
+    "route": "/workbench",
+    "width": 390,
+    "viewport": 390,
+    "clientWidth": 390,
+    "scrollWidth": 390,
+    "scale": 1,
+    "smallTargets": []
+  },
+  {
+    "route": "/workbench",
+    "width": 768,
+    "viewport": 768,
+    "clientWidth": 768,
+    "scrollWidth": 768,
+    "scale": 1,
+    "smallTargets": []
+  },
+  {
+    "route": "/workbench",
+    "width": 1366,
+    "viewport": 1366,
+    "clientWidth": 1366,
+    "scrollWidth": 1366,
+    "scale": 1,
+    "smallTargets": []
+  },
+  {
+    "route": "/workbench",
+    "width": 1920,
+    "viewport": 1920,
+    "clientWidth": 1920,
+    "scrollWidth": 1920,
+    "scale": 1,
+    "smallTargets": []
+  },
+  {
+    "route": "/join",
+    "width": 320,
+    "viewport": 320,
+    "clientWidth": 320,
+    "scrollWidth": 320,
+    "scale": 1,
+    "smallTargets": []
+  },
+  {
+    "route": "/join",
+    "width": 390,
+    "viewport": 390,
+    "clientWidth": 390,
+    "scrollWidth": 390,
+    "scale": 1,
+    "smallTargets": []
+  },
+  {
+    "route": "/join",
+    "width": 768,
+    "viewport": 768,
+    "clientWidth": 768,
+    "scrollWidth": 768,
+    "scale": 1,
+    "smallTargets": []
+  },
+  {
+    "route": "/join",
+    "width": 1366,
+    "viewport": 1366,
+    "clientWidth": 1366,
+    "scrollWidth": 1366,
+    "scale": 1,
+    "smallTargets": []
+  },
+  {
+    "route": "/join",
+    "width": 1920,
+    "viewport": 1920,
+    "clientWidth": 1920,
+    "scrollWidth": 1920,
+    "scale": 1,
+    "smallTargets": []
+  },
+  {
+    "route": "/consumer",
+    "width": 320,
+    "viewport": 320,
+    "clientWidth": 320,
+    "scrollWidth": 320,
+    "scale": 1,
+    "smallTargets": [
+      {
+        "id": "",
+        "text": "Open claim composer",
+        "height": 23.25
+      },
+      {
+        "id": "",
+        "text": "Open lifecycle",
+        "height": 23.25
+      },
+      {
+        "id": "",
+        "text": "Open passport",
+        "height": 23.25
+      },
+      {
+        "id": "",
+        "text": "Open history",
+        "height": 23.25
+      }
+    ]
+  },
+  {
+    "route": "/consumer",
+    "width": 390,
+    "viewport": 390,
+    "clientWidth": 390,
+    "scrollWidth": 390,
+    "scale": 1,
+    "smallTargets": [
+      {
+        "id": "",
+        "text": "Open claim composer",
+        "height": 23.25
+      },
+      {
+        "id": "",
+        "text": "Open lifecycle",
+        "height": 23.25
+      },
+      {
+        "id": "",
+        "text": "Open passport",
+        "height": 23.25
+      },
+      {
+        "id": "",
+        "text": "Open history",
+        "height": 23.25
+      }
+    ]
+  },
+  {
+    "route": "/consumer",
+    "width": 768,
+    "viewport": 768,
+    "clientWidth": 768,
+    "scrollWidth": 768,
+    "scale": 1,
+    "smallTargets": [
+      {
+        "id": "",
+        "text": "Open claim composer",
+        "height": 23.25
+      },
+      {
+        "id": "",
+        "text": "Open lifecycle",
+        "height": 23.25
+      },
+      {
+        "id": "",
+        "text": "Open passport",
+        "height": 23.25
+      },
+      {
+        "id": "",
+        "text": "Open history",
+        "height": 23.25
+      }
+    ]
+  },
+  {
+    "route": "/consumer",
+    "width": 1366,
+    "viewport": 1366,
+    "clientWidth": 1366,
+    "scrollWidth": 1366,
+    "scale": 1,
+    "smallTargets": [
+      {
+        "id": "",
+        "text": "Open claim composer",
+        "height": 23.25
+      },
+      {
+        "id": "",
+        "text": "Open lifecycle",
+        "height": 23.25
+      },
+      {
+        "id": "",
+        "text": "Open passport",
+        "height": 23.25
+      },
+      {
+        "id": "",
+        "text": "Open history",
+        "height": 23.25
+      }
+    ]
+  },
+  {
+    "route": "/consumer",
+    "width": 1920,
+    "viewport": 1920,
+    "clientWidth": 1920,
+    "scrollWidth": 1920,
+    "scale": 1,
+    "smallTargets": [
+      {
+        "id": "",
+        "text": "Open claim composer",
+        "height": 23.25
+      },
+      {
+        "id": "",
+        "text": "Open lifecycle",
+        "height": 23.25
+      },
+      {
+        "id": "",
+        "text": "Open passport",
+        "height": 23.25
+      },
+      {
+        "id": "",
+        "text": "Open history",
+        "height": 23.25
+      }
+    ]
+  },
+  {
+    "route": "/operator",
+    "width": 320,
+    "viewport": 320,
+    "clientWidth": 320,
+    "scrollWidth": 320,
+    "scale": 1,
+    "smallTargets": []
+  },
+  {
+    "route": "/operator",
+    "width": 390,
+    "viewport": 390,
+    "clientWidth": 390,
+    "scrollWidth": 390,
+    "scale": 1,
+    "smallTargets": []
+  },
+  {
+    "route": "/operator",
+    "width": 768,
+    "viewport": 768,
+    "clientWidth": 768,
+    "scrollWidth": 768,
+    "scale": 1,
+    "smallTargets": []
+  },
+  {
+    "route": "/operator",
+    "width": 1366,
+    "viewport": 1366,
+    "clientWidth": 1366,
+    "scrollWidth": 1366,
+    "scale": 1,
+    "smallTargets": []
+  },
+  {
+    "route": "/operator",
+    "width": 1920,
+    "viewport": 1920,
+    "clientWidth": 1920,
+    "scrollWidth": 1920,
+    "scale": 1,
+    "smallTargets": []
+  }
+]

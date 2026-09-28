@@ -1,0 +1,43 @@
+   Compiling ratahq-store v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-store)
+   Compiling ratahq-service v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-service)
+error[E0061]: this method takes 4 arguments but 3 arguments were supplied
+    --> ratahq-service/src/persistence.rs:1006:14
+     |
+1006 |             .business_history_detail(&self.operator, &scope, event_id)
+     |              ^^^^^^^^^^^^^^^^^^^^^^^---------------------------------- argument #4 of type `u64` is missing
+     |
+note: method defined here
+    --> ratahq-store/src/lib.rs:1463:8
+     |
+1463 |     fn business_history_detail(
+     |        ^^^^^^^^^^^^^^^^^^^^^^^
+help: provide the argument
+     |
+1006 |             .business_history_detail(&self.operator, &scope, event_id, /* u64 */)
+     |                                                                      +++++++++++
+
+error[E0061]: this method takes 4 arguments but 3 arguments were supplied
+    --> ratahq-service/src/persistence.rs:1056:14
+     |
+1056 |             .business_history_detail(&self.operator, &scope, event_id)
+     |              ^^^^^^^^^^^^^^^^^^^^^^^---------------------------------- argument #4 of type `u64` is missing
+     |
+note: method defined here
+    --> ratahq-store/src/lib.rs:1463:8
+     |
+1463 |     fn business_history_detail(
+     |        ^^^^^^^^^^^^^^^^^^^^^^^
+help: provide the argument
+     |
+1056 |             .business_history_detail(&self.operator, &scope, event_id, /* u64 */)
+     |                                                                      +++++++++++
+
+error[E0063]: missing field `retention_before_unix_seconds` in initializer of `BusinessHistoryQuery`
+   --> ratahq-service/src/persistence.rs:129:17
+    |
+129 |     let query = ratahq_store::BusinessHistoryQuery {
+    |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ missing `retention_before_unix_seconds`
+
+Some errors have detailed explanations: E0061, E0063.
+For more information about an error, try `rustc --explain E0061`.
+error: could not compile `ratahq-service` (lib) due to 3 previous errors

@@ -16,7 +16,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use crate::{
     app::ShellState,
     config::{generate_idempotency_key, valid_idempotency_key},
-    error::{map_client_error, problem_response},
+    error::problem_response,
     extract::{ShellBody, ShellPath, ShellQuery},
     request_id::RequestId,
 };
@@ -234,10 +234,7 @@ pub(crate) fn upstream_response(
             }
             response
         }
-        Ok(Err(error)) => {
-            let (status, code, detail) = map_client_error(error);
-            problem_response(status, &code, detail, request_id.as_str())
-        }
+        Ok(Err(error)) => crate::error::client_error_response(error, request_id.as_str()),
         Err(_) => problem_response(
             StatusCode::BAD_GATEWAY,
             "upstream-unavailable",

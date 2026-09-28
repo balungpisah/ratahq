@@ -1,0 +1,221 @@
+{
+  "innerWidth": 848,
+  "clientWidth": 390,
+  "scrollWidth": 848,
+  "visualViewport": {
+    "width": 848.5,
+    "scale": 0.4596346616744995
+  },
+  "overflow": [
+    {
+      "tag": "SPAN",
+      "id": "",
+      "cls": "is-degraded",
+      "width": 21.96875,
+      "right": 440.59375
+    },
+    {
+      "tag": "SPAN",
+      "id": "",
+      "cls": "is-ok",
+      "width": 21.96875,
+      "right": 477.203125
+    },
+    {
+      "tag": "SPAN",
+      "id": "",
+      "cls": "is-ok",
+      "width": 58.5703125,
+      "right": 491.84375
+    },
+    {
+      "tag": "SPAN",
+      "id": "",
+      "cls": "is-ok",
+      "width": 21.96875,
+      "right": 477.203125
+    },
+    {
+      "tag": "SPAN",
+      "id": "",
+      "cls": "is-ok",
+      "width": 58.5703125,
+      "right": 491.84375
+    },
+    {
+      "tag": "SPAN",
+      "id": "",
+      "cls": "is-degraded",
+      "width": 21.96875,
+      "right": 477.203125
+    },
+    {
+      "tag": "SPAN",
+      "id": "",
+      "cls": "is-refused",
+      "width": 51.25,
+      "right": 484.5234375
+    },
+    {
+      "tag": "SPAN",
+      "id": "",
+      "cls": "is-degraded",
+      "width": 21.96875,
+      "right": 396.671875
+    },
+    {
+      "tag": "SPAN",
+      "id": "",
+      "cls": "is-degraded",
+      "width": 21.96875,
+      "right": 440.59375
+    },
+    {
+      "tag": "SPAN",
+      "id": "",
+      "cls": "is-refused",
+      "width": 51.25,
+      "right": 403.984375
+    },
+    {
+      "tag": "SPAN",
+      "id": "",
+      "cls": "is-ok",
+      "width": 21.96875,
+      "right": 572.375
+    },
+    {
+      "tag": "SPAN",
+      "id": "",
+      "cls": "is-ok",
+      "width": 58.5703125,
+      "right": 469.875
+    },
+    {
+      "tag": "TABLE",
+      "id": "",
+      "cls": "data-table",
+      "width": 831.359375,
+      "right": 848.359375
+    },
+    {
+      "tag": "THEAD",
+      "id": "",
+      "cls": "",
+      "width": 831.359375,
+      "right": 848.359375
+    },
+    {
+      "tag": "TR",
+      "id": "",
+      "cls": "",
+      "width": 831.359375,
+      "right": 848.359375
+    },
+    {
+      "tag": "TH",
+      "id": "",
+      "cls": "",
+      "width": 302.96875,
+      "right": 581.7109375
+    },
+    {
+      "tag": "TH",
+      "id": "",
+      "cls": "",
+      "width": 94.34375,
+      "right": 676.0546875
+    },
+    {
+      "tag": "TH",
+      "id": "",
+      "cls": "",
+      "width": 91.03125,
+      "right": 767.0859375
+    },
+    {
+      "tag": "TH",
+      "id": "",
+      "cls": "",
+      "width": 81.2734375,
+      "right": 848.359375
+    },
+    {
+      "tag": "TBODY",
+      "id": "",
+      "cls": "",
+      "width": 831.359375,
+      "right": 848.359375
+    },
+    {
+      "tag": "TR",
+      "id": "",
+      "cls": "",
+      "width": 831.359375,
+      "right": 848.359375
+    },
+    {
+      "tag": "TD",
+      "id": "",
+      "cls": "",
+      "width": 302.96875,
+      "right": 581.7109375
+    },
+    {
+      "tag": "TD",
+      "id": "",
+      "cls": "mono",
+      "width": 94.34375,
+      "right": 676.0546875
+    },
+    {
+      "tag": "SPAN",
+      "id": "",
+      "cls": "",
+      "width": 62.421875,
+      "right": 656.9296875
+    },
+    {
+      "tag": "TD",
+      "id": "",
+      "cls": "",
+      "width": 91.03125,
+      "right": 767.0859375
+    },
+    {
+      "tag": "TD",
+      "id": "",
+      "cls": "",
+      "width": 81.2734375,
+      "right": 848.359375
+    },
+    {
+      "tag": "BUTTON",
+      "id": "",
+      "cls": "secondary-action small-action",
+      "width": 55.6796875,
+      "right": 835.5625
+    },
+    {
+      "tag": "TR",
+      "id": "",
+      "cls": "",
+      "width": 831.359375,
+      "right": 848.359375
+    },
+    {
+      "tag": "TD",
+      "id": "",
+      "cls": "",
+      "width": 302.96875,
+      "right": 581.7109375
+    },
+    {
+      "tag": "TD",
+      "id": "",
+      "cls": "mono",
+      "width": 94.34375,
+      "right": 676.0546875
+    }
+  ]
+}

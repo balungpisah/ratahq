@@ -1,0 +1,116 @@
+[
+  {
+    "kind": "community",
+    "state": {
+      "response-status": {
+        "text": "200 OK"
+      },
+      "response-output": {
+        "text": "{\n  \"result\": {\n    \"claim_id\": \"receipt-demo-694c570c9012356d\",\n    \"operation_id\": \"25eb7c224036431f32b45ebc10033612f57e16a832385b3c802fe7ee699c0b1c\",\n    \"participation_epoch\": 1,\n    \"state\": \"active\"\n  }\n}"
+      },
+      "exchange-state": {
+        "text": "Succeeded\nSubmit typed contribution signal"
+      },
+      "dispute-claim-id": {
+        "text": "",
+        "value": "receipt-demo-694c570c9012356d",
+        "disabled": false
+      }
+    }
+  },
+  {
+    "kind": "collaboration",
+    "state": {
+      "response-status": {
+        "text": "200 OK"
+      },
+      "response-output": {
+        "text": "{\n  \"result\": {\n    \"claim_id\": \"receipt-demo-3470f99f28eb3b8d\",\n    \"operation_id\": \"f24cf20566fd35e968212af539f7fceec1c8399c3eafb6d44278b071b66a3b8a\",\n    \"participation_epoch\": 1,\n    \"state\": \"active\"\n  }\n}"
+      },
+      "exchange-state": {
+        "text": "Succeeded\nSubmit typed contribution signal"
+      },
+      "dispute-claim-id": {
+        "text": "",
+        "value": "receipt-demo-3470f99f28eb3b8d",
+        "disabled": false
+      }
+    }
+  },
+  {
+    "kind": "marketplace",
+    "state": {
+      "response-status": {
+        "text": "200 OK"
+      },
+      "response-output": {
+        "text": "{\n  \"result\": {\n    \"claim_id\": \"receipt-demo-c29d7501044a94cd\",\n    \"operation_id\": \"412ebb733fc61e4c13e91b3b07354abdb1efd9b919cd80de2a596489bd61f8d3\",\n    \"participation_epoch\": 1,\n    \"state\": \"active\"\n  }\n}"
+      },
+      "exchange-state": {
+        "text": "Succeeded\nSubmit typed contribution signal"
+      },
+      "dispute-claim-id": {
+        "text": "",
+        "value": "receipt-demo-c29d7501044a94cd",
+        "disabled": false
+      }
+    }
+  },
+  {
+    "kind": "learning",
+    "state": {
+      "response-status": {
+        "text": "200 OK"
+      },
+      "response-output": {
+        "text": "{\n  \"result\": {\n    \"claim_id\": \"receipt-demo-0ac66d9339ec3779\",\n    \"operation_id\": \"92fd0738ff0788cac2078fdd6a7e570c5eac6ba75e4a2946c2c784715b7e6656\",\n    \"participation_epoch\": 1,\n    \"state\": \"active\"\n  }\n}"
+      },
+      "exchange-state": {
+        "text": "Succeeded\nSubmit typed contribution signal"
+      },
+      "dispute-claim-id": {
+        "text": "",
+        "value": "receipt-demo-0ac66d9339ec3779",
+        "disabled": false
+      }
+    }
+  },
+  {
+    "kind": "credential",
+    "state": {
+      "response-status": {
+        "text": "200 OK"
+      },
+      "response-output": {
+        "text": "{\n  \"result\": {\n    \"claim_id\": \"receipt-demo-2403f16ca604debf\",\n    \"operation_id\": \"daea22e95c1081db33b3602ceee9df79e14e5415b441032192fe33d7568ff3af\",\n    \"participation_epoch\": 1,\n    \"state\": \"active\"\n  }\n}"
+      },
+      "exchange-state": {
+        "text": "Succeeded\nSubmit typed contribution signal"
+      },
+      "dispute-claim-id": {
+        "text": "",
+        "value": "receipt-demo-2403f16ca604debf",
+        "disabled": false
+      }
+    }
+  },
+  {
+    "kind": "inference",
+    "state": {
+      "response-status": {
+        "text": "200 OK"
+      },
+      "response-output": {
+        "text": "{\n  \"result\": {\n    \"claim_id\": \"receipt-demo-e82dc2d453079efa\",\n    \"operation_id\": \"3d9d8595e06ffd28b248fa70b6da81e009791124cb789736aca6797a4135b95d\",\n    \"participation_epoch\": 1,\n    \"state\": \"active\"\n  }\n}"
+      },
+      "exchange-state": {
+        "text": "Succeeded\nSubmit typed contribution signal"
+      },
+      "dispute-claim-id": {
+        "text": "",
+        "value": "receipt-demo-e82dc2d453079efa",
+        "disabled": false
+      }
+    }
+  }
+]

@@ -1,0 +1,140 @@
+[link @1 href=http://127.0.0.1:56064/consumer#main] Skip to console
+  [text] Skip to console
+[banner]
+  [link @2 href=http://127.0.0.1:56064/] RataHQ home
+    [text] RataHQ
+  [link @3 href=http://127.0.0.1:56064/] Home
+    [text] Home
+  [link @4 href=http://127.0.0.1:56064/workbench] Workbench
+    [text] Workbench
+  [link @5 href=http://127.0.0.1:56064/join] Join
+    [text] Join
+  [text] Console
+  [nav] Console sections
+    [link @6 href=http://127.0.0.1:56064/consumer#unlock] Unlock
+      [text] Unlock
+    [link @7 href=http://127.0.0.1:56064/consumer#claim] Claim
+      [text] Claim
+    [link @8 href=http://127.0.0.1:56064/consumer#lifecycle] Lifecycle
+      [text] Lifecycle
+    [link @9 href=http://127.0.0.1:56064/consumer#projection] Projection
+      [text] Projection
+    [link @10 href=http://127.0.0.1:56064/consumer#dispute] Dispute
+      [text] Dispute
+[main]
+  [p]
+    [text] APPROVED CONSUMERS
+  [h1] Act as your client.
+    [text] Act as your client.
+  [p]
+    [text] Unlock with the credential file you downloaded when you joined. Every action below signs a fresh one-use proof in this page and sends it with that action only: nothing is kept, nothing is reused, and approval stays verifiable at each step.
+  [p]
+    [text] Credential boundary:
+    [text]  the seed is read from your file into page memory and never leaves it. Requests carry signatures, never the seed — and unlocking fails until your registration is approved.
+  [p]
+    [text] 01 / UNLOCK
+  [h2] Unlock with your credential file
+    [text] Unlock with your credential file
+  [p]
+    [text] Pick the
+    [text] credential-<application>.json
+    [text]  file from registration. Unlocking verifies it against the live service; actions stay disabled until it succeeds.
+  [form]
+    [text] Credential file
+    [btn @11] Credential file
+    [p]
+      [text] Parsed locally. The file never leaves your machine except as signatures you explicitly send.
+    [btn @12] Unlock and verify
+      [text] Unlock and verify
+    [aside] Unlocked client
+      [h3] Client
+        [text] Client
+      [text] Client ID
+      [input @13] Client ID
+      [text] Key ID
+      [input @14] Key ID
+      [btn @15 disabled] Lock and forget seed
+        [text] Lock and forget seed
+  [p]
+    [text] 02 / CLAIM
+  [h2] Submit a typed claim
+    [text] Submit a typed claim
+  [p]
+    [text] One signed submission under your client. The shell exchanges the signature once and forwards a single call.
+  [form]
+    [text] Claim JSON
+    [input @16] Claim JSON
+    [p]
+      [text] The full claim object, envelope included. Validation errors name the missing field.
+    [text] Expected participation epoch
+    [spinbutton @17] Expected participation epoch
+      [text] 1
+    [text] Owner presentation grant ID
+    [input @18] Owner presentation grant ID
+    [btn @19 disabled] Sign and submit claim
+      [text] Sign and submit claim
+    [aside] Claim result
+      [h3] Result
+        [text] Result
+  [p]
+    [text] 03 / LIFECYCLE
+  [h2] Submit a lifecycle event
+    [text] Submit a lifecycle event
+  [p]
+    [text] State transitions on your own records, signed like every other action.
+  [form]
+    [text] Event JSON
+    [input @20] Event JSON
+    [text] Expected participation epoch
+    [spinbutton @21] Expected participation epoch
+      [text] 1
+    [btn @22 disabled] Sign and submit event
+      [text] Sign and submit event
+    [aside] Event result
+      [h3] Result
+        [text] Result
+  [p]
+    [text] 04 / PROJECTION
+  [h2] Read a passport projection
+    [text] Read a passport projection
+  [p]
+    [text] Your view of one subject's passport over a consent period. Reads sign too: the proof travels in the request body, never the URL.
+  [form]
+    [text] Subject
+    [input @23] Subject
+    [text] Owner presentation grant ID
+    [input @24] Owner presentation grant ID
+    [text] Purpose
+    [input @25] Purpose
+    [text] Recipient
+    [input @26] Recipient
+    [text] Period starts at (unix seconds)
+    [spinbutton @27] Period starts at (unix seconds)
+      [text] 1
+    [text] Period ends at (unix seconds)
+    [spinbutton @28] Period ends at (unix seconds)
+      [text] 2
+    [btn @29 disabled] Sign and read projection
+      [text] Sign and read projection
+    [aside] Projection result
+      [h3] Result
+        [text] Result
+  [p]
+    [text] 05 / DISPUTE
+  [h2] Read a dispute state
+    [text] Read a dispute state
+  [p]
+    [text] Where one claim stands in review.
+  [form]
+    [text] Claim ID
+    [input @30] Claim ID
+    [btn @31 disabled] Sign and read dispute state
+      [text] Sign and read dispute state
+    [aside] Dispute result
+      [h3] Result
+        [text] Result
+[footer]
+  [p]
+    [text] RataHQ shell · consumer console
+  [p]
+    [text] Each action signs a fresh one-use proof from the unlocked file. Proofs expire in two minutes and are never reused; the seed never leaves this page.

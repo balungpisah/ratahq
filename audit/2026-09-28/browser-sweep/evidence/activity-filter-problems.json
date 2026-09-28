@@ -1,0 +1,8 @@
+{
+  "activity-feed": {
+    "text": "10:42:52Z\nrequest\nPOST /operator/applications 422\n8 ms \u00b7 rqh-1ef28a1662f8faf1\n10:42:52Z\noperator\nonboard application-local-demo refused application-onboarding-closed\nrqh-1ef28a1662f8faf1\n10:42:12Z\nrequest\nGET /operator/session 401\n0 ms \u00b7 rqh-cc063526f3d34240\n10:39:20Z\nrequest\nPOST /operator/session 401\n0 ms \u00b7 rqh-050c198b6c438911\n10:39:20Z\nrequest\nGET /operator/session 401\n8 ms \u00b7 rqh-c96f035c274cf46c"
+  },
+  "activity-empty": {
+    "text": ""
+  }
+}

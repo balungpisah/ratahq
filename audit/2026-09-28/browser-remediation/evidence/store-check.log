@@ -1,0 +1,53 @@
+    Checking ratahq-store v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-store)
+    Checking ratahq-store-postgres v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-store-postgres)
+error[E0050]: method `registration_archives` has 4 parameters but the declaration in trait `registration_archives` has 5
+    --> ratahq-store-postgres/src/lib.rs:2418:9
+     |
+2418 | /         &self,
+2419 | |         application_id: &str,
+2420 | |         key_id: &str,
+2421 | |         verifying_key: &[u8; 32],
+     | |________________________________^ expected 5 parameters, found 4
+     |
+     = note: `registration_archives` from trait: `fn(&Self, &OperatorPrincipal, &str, &str, &[u8; 32]) -> impl Future<Output = Result<Vec<RegistrationArchiveRecord>, StoreError>> + Send`
+help: add the missing parameter from the trait
+     |
+2421 |         verifying_key: &[u8; 32], verifying_key: &[u8; 32],
+     |                                 ++++++++++++++++++++++++++
+
+error[E0050]: method `put_status_challenge` has 2 parameters but the declaration in trait `put_status_challenge` has 3
+    --> ratahq-store-postgres/src/lib.rs:2447:9
+     |
+2447 | /         &self,
+2448 | |         challenge: &StatusChallengeRecord,
+     | |_________________________________________^ expected 3 parameters, found 2
+     |
+     = note: `put_status_challenge` from trait: `fn(&Self, &OperatorPrincipal, &StatusChallengeRecord) -> impl Future<Output = Result<(), StoreError>> + Send`
+help: add the missing parameter from the trait
+     |
+2448 |         challenge: &StatusChallengeRecord, challenge: &StatusChallengeRecord,
+     |                                          +++++++++++++++++++++++++++++++++++
+
+error[E0050]: method `consume_status_challenge` has 3 parameters but the declaration in trait `consume_status_challenge` has 4
+    --> ratahq-store-postgres/src/lib.rs:2489:9
+     |
+2489 | /         &self,
+2490 | |         challenge_id: &str,
+2491 | |         now_unix_seconds: u64,
+     | |_____________________________^ expected 4 parameters, found 3
+     |
+     = note: `consume_status_challenge` from trait: `fn(&Self, &OperatorPrincipal, &str, u64) -> impl Future<Output = Result<std::option::Option<StatusChallengeRecord>, StoreError>> + Send`
+help: add the missing parameter from the trait
+     |
+2491 |         now_unix_seconds: u64, now_unix_seconds: u64,
+     |                              +++++++++++++++++++++++
+
+error[E0063]: missing field `operator_principal` in initializer of `StatusChallengeRecord`
+    --> ratahq-store-postgres/src/lib.rs:2517:25
+     |
+2517 |         let challenge = StatusChallengeRecord {
+     |                         ^^^^^^^^^^^^^^^^^^^^^ missing `operator_principal`
+
+Some errors have detailed explanations: E0050, E0063.
+For more information about an error, try `rustc --explain E0050`.
+error: could not compile `ratahq-store-postgres` (lib) due to 4 previous errors

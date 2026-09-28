@@ -608,6 +608,233 @@ pub struct OperationRecord {
     pub result_bytes: Vec<u8>,
 }
 
+/// The scope in which a committed business event may be read.  Scopes are structural
+/// coordinates, never a free-form tenant filter supplied by a caller.  The service constructs
+/// this value from the authenticated workload before a write, and the store repeats the scope
+/// predicate on every history read.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields, tag = "kind", rename_all = "kebab-case")]
+pub enum HistoryScope {
+    Workload {
+        client_id: String,
+        application_id: String,
+        tenant_id: String,
+    },
+    Tenant {
+        tenant_id: String,
+    },
+}
+
+impl HistoryScope {
+    pub fn tenant_id(&self) -> &str {
+        match self {
+            Self::Workload { tenant_id, .. } | Self::Tenant { tenant_id } => tenant_id,
+        }
+    }
+
+    pub fn workload_coordinates(&self) -> Option<(&str, &str, &str)> {
+        match self {
+            Self::Workload {
+                client_id,
+                application_id,
+                tenant_id,
+            } => Some((client_id, application_id, tenant_id)),
+            Self::Tenant { .. } => None,
+        }
+    }
+}
+
+/// Business event kinds deliberately exclude reads, failed attempts, authentication and
+/// transport telemetry.  A successful passport read is not an event in this ledger: history
+/// describes committed business changes, while operational telemetry remains separate.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BusinessEventKind {
+    ClaimSubmitted,
+    LifecycleChanged,
+    ClientOnboarded,
+    ClientRotated,
+    ClientDisabled,
+    RegistrationFiled,
+    RegistrationApproved,
+    RegistrationRefused,
+}
+
+impl BusinessEventKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ClaimSubmitted => "claim-submitted",
+            Self::LifecycleChanged => "lifecycle-changed",
+            Self::ClientOnboarded => "client-onboarded",
+            Self::ClientRotated => "client-rotated",
+            Self::ClientDisabled => "client-disabled",
+            Self::RegistrationFiled => "registration-filed",
+            Self::RegistrationApproved => "registration-approved",
+            Self::RegistrationRefused => "registration-refused",
+        }
+    }
+}
+
+/// Stable typed coordinates for an event.  Payload and evidence bytes are intentionally
+/// absent; authorized current-state reads remain the source of those details.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryTarget {
+    pub resource_type: String,
+    pub resource_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BusinessEventSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_count: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+}
+
+/// A committed, secret-free business history row. `event_position` is assigned by the store;
+/// callers leave it at zero. `service_revision` is the complete-state revision that committed
+/// the row and is filled by the store on write. `recorded_at_unix_seconds` is server time.
+fn default_business_history_provenance() -> String {
+    // Migration 0002 predates the provenance field. Those rows were written by the same
+    // atomic operation path, so deserializing an old event must preserve that meaning rather
+    // than turning a recoverable legacy row into a permanent read failure.
+    "atomic-operation".to_owned()
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BusinessHistoryEvent {
+    pub event_id: String,
+    pub schema_version: u16,
+    pub scope: HistoryScope,
+    pub actor_client_id: String,
+    pub kind: BusinessEventKind,
+    pub target: HistoryTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    pub recorded_at_unix_seconds: u64,
+    pub result_state: String,
+    pub summary: BusinessEventSummary,
+    /// `atomic-operation` is assigned to live writes; `sealed-state-backfill` identifies a
+    /// recoverable pre-migration operation reconstructed from durable state.
+    #[serde(default = "default_business_history_provenance")]
+    pub provenance: String,
+    /// Snapshot revision whose durable state covered this row. Store adapters replace zero on
+    /// a live append with the committed revision; a backfill supplies its historical boundary.
+    #[serde(default)]
+    pub coverage_revision: u64,
+    #[serde(default)]
+    pub service_revision: u64,
+    #[serde(default)]
+    pub event_position: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BusinessHistoryWrite {
+    pub events: Vec<BusinessHistoryEvent>,
+    /// History may only be appended alongside a newly committed service revision.  The store
+    /// derives this from the snapshot write, so this is a validation hint for adapters and is
+    /// not caller authority.
+    pub retention_before_unix_seconds: u64,
+    /// Registration filing/decision archive mutation committed alongside the operation when
+    /// present. It stores only public key, contact and subject metadata; no seed or token.
+    pub registration_archive: Option<RegistrationArchiveRecord>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistrationArchiveRecord {
+    /// The deployment instance that owns this archive.  Request ids are generated by the
+    /// service, but are not a sufficient partition key when two authorities can see the same
+    /// applicant identity.
+    pub operator_principal: String,
+    /// The applicant workload's authoritative tenant at filing time.  This is optional only for
+    /// upgrade backfills whose old sealed queue did not retain the filing tenant; the operator
+    /// partition still remains mandatory and is the status lookup boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_tenant_id: Option<String>,
+    pub request_id: String,
+    pub application_id: String,
+    pub key_id: String,
+    pub verifying_key: [u8; 32],
+    pub contact: String,
+    pub subjects: Vec<String>,
+    pub filed_at_unix_seconds: u64,
+    pub pending_expires_at_unix_seconds: u64,
+    pub retention_deadline_unix_seconds: u64,
+    /// `atomic-operation` for a normal write or `sealed-state-backfill` for an upgrade row.
+    pub provenance: String,
+    /// Revision whose sealed queue was covered by this archive.  Persistence fills this for a
+    /// normal operation; a backfill records the already durable revision explicitly.
+    pub coverage_revision: u64,
+    pub decision: Option<RegistrationArchiveDecision>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistrationArchiveDecision {
+    pub status: String,
+    pub decided_by_client_id: String,
+    pub decided_at_unix_seconds: u64,
+    pub operation_id: String,
+    pub reason: Option<String>,
+    pub approved_client_id: Option<String>,
+    pub approved_workload_id: Option<String>,
+    pub tenant_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatusChallengeRecord {
+    /// Challenges are partitioned by the authority that issued them, just like archives.
+    pub operator_principal: String,
+    pub challenge_id: String,
+    pub application_id: String,
+    pub key_id: String,
+    pub verifying_key: [u8; 32],
+    pub nonce_digest: String,
+    pub issued_at_unix_seconds: u64,
+    pub expires_at_unix_seconds: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BusinessHistoryQuery {
+    pub scope: HistoryScope,
+    pub cursor_position: Option<u64>,
+    pub upper_revision: Option<u64>,
+    pub limit: u16,
+    pub kind: Option<BusinessEventKind>,
+    pub state: Option<String>,
+    pub from_unix_seconds: Option<u64>,
+    pub to_unix_seconds: Option<u64>,
+    pub identifier: Option<String>,
+    /// Effective server-derived retention cutoff. Adapters enforce it on every list read so
+    /// bounded physical cleanup can lag without exposing logically expired history.
+    pub retention_before_unix_seconds: u64,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BusinessHistoryPage {
+    pub events: Vec<BusinessHistoryEvent>,
+    pub next_cursor_position: Option<u64>,
+    pub upper_revision: u64,
+    /// Cutoff applied to this page. The API binds it into its opaque cursor so later pages
+    /// continue the same snapshot without accepting a caller-supplied retention boundary.
+    pub retention_before_unix_seconds: u64,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AtomicServiceOperationOutcome {
     Committed {
@@ -1150,6 +1377,201 @@ pub trait Store: Send + Sync {
             Err(v2_evidence_unsupported())
         }
     }
+
+    /// Publish the complete service candidate, immutable operation result, contribution rows,
+    /// and secret-free business events as one durable effect. Existing adapters retain source
+    /// compatibility through the default implementation; production adapters override this
+    /// method so a failed event insert cannot leave a committed operation without its history.
+    #[allow(clippy::too_many_arguments)]
+    fn put_service_snapshot_and_operation_with_history(
+        &self,
+        operator: &OperatorPrincipal,
+        snapshot: &SealedServiceSnapshot,
+        expected: SnapshotRevision,
+        operation: &OperationRecord,
+        prune_before_unix_seconds: u64,
+        records: &[ContributionRecordWrite],
+        expected_record_count: u64,
+        history: &BusinessHistoryWrite,
+    ) -> impl Future<Output = Result<AtomicServiceOperationOutcome, StoreError>> + Send {
+        async move {
+            if !history.events.is_empty() || history.registration_archive.is_some() {
+                return Err(StoreError::Backend {
+                    reason: "atomic business history is not supported by this store implementation"
+                        .to_owned(),
+                });
+            }
+            let outcome = self
+                .put_service_snapshot_and_operation(
+                    operator,
+                    snapshot,
+                    expected,
+                    operation,
+                    prune_before_unix_seconds,
+                    records,
+                    expected_record_count,
+                )
+                .await?;
+            Ok(outcome)
+        }
+    }
+
+    /// Append history rows for maintenance/recovery writes that do not publish an operation.
+    /// Normal consumer mutations must use the atomic method above.
+    fn append_business_history(
+        &self,
+        operator: &OperatorPrincipal,
+        events: &[BusinessHistoryEvent],
+        retention_before_unix_seconds: u64,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        async move {
+            let _ = (self, operator, events, retention_before_unix_seconds);
+            Err(StoreError::Backend {
+                reason: "business history is not supported by this store implementation".to_owned(),
+            })
+        }
+    }
+
+    /// Enumerate bounded pages of surviving operation receipts for the one-time upgrade history
+    /// backfill. Rows are ordered by `(created_at_unix_seconds, operation_id)`; the pair supplied
+    /// as `after` is an opaque service cursor and never caller authority.
+    fn list_operations_for_history_backfill(
+        &self,
+        operator: &OperatorPrincipal,
+        after_created_at_unix_seconds: Option<u64>,
+        after_operation_id: Option<&str>,
+        limit: u16,
+    ) -> impl Future<Output = Result<Vec<OperationRecord>, StoreError>> + Send {
+        async move {
+            let _ = (
+                self,
+                operator,
+                after_created_at_unix_seconds,
+                after_operation_id,
+                limit,
+            );
+            Err(StoreError::Backend {
+                reason: "operation history backfill is not supported by this store implementation"
+                    .to_owned(),
+            })
+        }
+    }
+
+    fn business_history(
+        &self,
+        operator: &OperatorPrincipal,
+        query: &BusinessHistoryQuery,
+    ) -> impl Future<Output = Result<BusinessHistoryPage, StoreError>> + Send {
+        async move {
+            let _ = (self, operator, query);
+            Err(StoreError::Backend {
+                reason: "business history is not supported by this store implementation".to_owned(),
+            })
+        }
+    }
+
+    fn business_history_detail(
+        &self,
+        operator: &OperatorPrincipal,
+        scope: &HistoryScope,
+        event_id: &str,
+        retention_before_unix_seconds: u64,
+    ) -> impl Future<Output = Result<Option<BusinessHistoryEvent>, StoreError>> + Send {
+        async move {
+            let _ = (
+                self,
+                operator,
+                scope,
+                event_id,
+                retention_before_unix_seconds,
+            );
+            Err(StoreError::Backend {
+                reason: "business history is not supported by this store implementation".to_owned(),
+            })
+        }
+    }
+
+    /// Read durable registration archives by the original public identity. The result is
+    /// intentionally a bounded metadata record and never includes a private seed or token.
+    fn registration_archives(
+        &self,
+        operator: &OperatorPrincipal,
+        application_id: &str,
+        key_id: &str,
+        verifying_key: &[u8; 32],
+    ) -> impl Future<Output = Result<Vec<RegistrationArchiveRecord>, StoreError>> + Send {
+        async move {
+            let _ = (self, operator, application_id, key_id, verifying_key);
+            Err(StoreError::Backend {
+                reason: "registration archives are not supported by this store implementation"
+                    .to_owned(),
+            })
+        }
+    }
+
+    /// Insert one upgrade backfill archive outside a business operation. Normal filing and
+    /// decision rows use the atomic snapshot/history method above.
+    fn put_registration_archive(
+        &self,
+        operator: &OperatorPrincipal,
+        archive: &RegistrationArchiveRecord,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        async move {
+            let _ = (self, operator, archive);
+            Err(StoreError::Backend {
+                reason:
+                    "registration archive backfill is not supported by this store implementation"
+                        .to_owned(),
+            })
+        }
+    }
+
+    fn put_status_challenge(
+        &self,
+        operator: &OperatorPrincipal,
+        challenge: &StatusChallengeRecord,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        async move {
+            let _ = (self, operator, challenge);
+            Err(StoreError::Backend {
+                reason: "status challenges are not supported by this store implementation"
+                    .to_owned(),
+            })
+        }
+    }
+
+    /// Atomically consume one applicant status challenge. A second consume, an expired record,
+    /// or an unknown challenge is indistinguishable to the caller and returns `None`.
+    fn consume_status_challenge(
+        &self,
+        operator: &OperatorPrincipal,
+        challenge_id: &str,
+        now_unix_seconds: u64,
+    ) -> impl Future<Output = Result<Option<StatusChallengeRecord>, StoreError>> + Send {
+        async move {
+            let _ = (self, operator, challenge_id, now_unix_seconds);
+            Err(StoreError::Backend {
+                reason: "status challenges are not supported by this store implementation"
+                    .to_owned(),
+            })
+        }
+    }
+
+    /// Read a challenge without consuming it. Signature verification happens before the
+    /// single-use delete so an invalid proof cannot burn a valid applicant challenge.
+    fn get_status_challenge(
+        &self,
+        operator: &OperatorPrincipal,
+        challenge_id: &str,
+    ) -> impl Future<Output = Result<Option<StatusChallengeRecord>, StoreError>> + Send {
+        async move {
+            let _ = (self, operator, challenge_id);
+            Err(StoreError::Backend {
+                reason: "status challenges are not supported by this store implementation"
+                    .to_owned(),
+            })
+        }
+    }
 }
 
 /// The fail-closed default for stores that do not implement the Contextual Passport v2
@@ -1215,6 +1637,175 @@ pub fn check_operation_key(key: &OperationKey) -> Result<(), StoreError> {
         (&key.idempotency_key, "operation idempotency key"),
     ] {
         check_key(value, label)?;
+    }
+    Ok(())
+}
+
+pub const MAX_BUSINESS_HISTORY_EVENT_BYTES: usize = 16 * 1024;
+pub const MAX_BUSINESS_HISTORY_PAGE: u16 = 200;
+pub const DEFAULT_BUSINESS_HISTORY_PAGE: u16 = 50;
+pub const DEFAULT_BUSINESS_HISTORY_RETENTION_SECONDS: u64 = 365 * 24 * 60 * 60;
+pub const MAX_BUSINESS_HISTORY_RETENTION_SECONDS: u64 = 10 * 365 * 24 * 60 * 60;
+pub const MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT: usize = 1_000;
+/// Maximum number of surviving operation receipts inspected in one upgrade-history page.
+/// Startup backfill advances this cursor across bounded transactions so a large receipt table
+/// cannot monopolize the service process.
+pub const MAX_OPERATION_HISTORY_BACKFILL_PAGE: u16 = 200;
+pub const STATUS_CHALLENGE_TTL_SECONDS: u64 = 120;
+
+pub fn check_history_scope(scope: &HistoryScope) -> Result<(), StoreError> {
+    match scope {
+        HistoryScope::Workload {
+            client_id,
+            application_id,
+            tenant_id,
+        } => {
+            check_key(client_id, "history client id")?;
+            check_key(application_id, "history application id")?;
+            check_key(tenant_id, "history tenant id")?;
+        }
+        HistoryScope::Tenant { tenant_id } => check_key(tenant_id, "history tenant id")?,
+    }
+    Ok(())
+}
+
+pub fn check_business_history_event(event: &BusinessHistoryEvent) -> Result<(), StoreError> {
+    check_key(&event.event_id, "business history event id")?;
+    if event.schema_version != 1 {
+        return refused("business history schema version is unsupported");
+    }
+    check_history_scope(&event.scope)?;
+    check_key(&event.actor_client_id, "business history actor client id")?;
+    check_key(&event.target.resource_type, "business history target type")?;
+    check_key(&event.target.resource_id, "business history target id")?;
+    if let Some(value) = event.target.secondary_id.as_deref() {
+        check_key(value, "business history target secondary id")?;
+    }
+    if let Some(operation_id) = event.operation_id.as_deref() {
+        check_key(operation_id, "business history operation id")?;
+    }
+    if !matches!(
+        event.provenance.as_str(),
+        "atomic-operation" | "sealed-state-backfill"
+    ) {
+        return refused("business history provenance is unsupported");
+    }
+    if event.recorded_at_unix_seconds == 0 || event.recorded_at_unix_seconds > i64::MAX as u64 {
+        return refused(
+            "business history recorded time must be positive and PostgreSQL-representable",
+        );
+    }
+    check_key(&event.result_state, "business history result state")?;
+    if let Some(label) = event.summary.label.as_deref() {
+        check_key(label, "business history summary label")?;
+    }
+    if let Some(state) = event.summary.state.as_deref() {
+        check_key(state, "business history summary state")?;
+    }
+    if let Some(signal_type) = event.summary.signal_type.as_deref() {
+        check_key(signal_type, "business history summary signal type")?;
+    }
+    if let Some(idempotency_key) = event.summary.idempotency_key.as_deref() {
+        check_key(idempotency_key, "business history idempotency key")?;
+    }
+    let bytes = canonical_bytes(event)?;
+    if bytes.len() > MAX_BUSINESS_HISTORY_EVENT_BYTES {
+        return refused("business history event exceeds the bounded row size");
+    }
+    Ok(())
+}
+
+pub fn check_business_history_query(query: &BusinessHistoryQuery) -> Result<(), StoreError> {
+    check_history_scope(&query.scope)?;
+    if query.limit == 0 || query.limit > MAX_BUSINESS_HISTORY_PAGE {
+        return refused(format!(
+            "business history page size must be between 1 and {MAX_BUSINESS_HISTORY_PAGE}"
+        ));
+    }
+    if query
+        .from_unix_seconds
+        .zip(query.to_unix_seconds)
+        .is_some_and(|(from, to)| from > to)
+    {
+        return refused("business history time range is reversed");
+    }
+    if query
+        .state
+        .as_ref()
+        .is_some_and(|state| state.len() > MAX_STORE_KEY_BYTES)
+    {
+        return refused("business history state is too long");
+    }
+    if query
+        .identifier
+        .as_ref()
+        .is_some_and(|value| value.len() > MAX_STORE_KEY_BYTES)
+    {
+        return refused("business history identifier is too long");
+    }
+    Ok(())
+}
+
+pub fn check_registration_archive(record: &RegistrationArchiveRecord) -> Result<(), StoreError> {
+    check_key(&record.operator_principal, "registration archive operator")?;
+    if let Some(tenant_id) = &record.scope_tenant_id {
+        check_key(tenant_id, "registration archive scope tenant")?;
+    }
+    check_key(&record.request_id, "registration archive request id")?;
+    check_key(
+        &record.application_id,
+        "registration archive application id",
+    )?;
+    check_key(&record.key_id, "registration archive key id")?;
+    if record.verifying_key.iter().all(|byte| *byte == 0) {
+        return refused("registration archive verifying key is invalid");
+    }
+    if record.contact.is_empty() || record.contact.len() > 2048 || record.subjects.is_empty() {
+        return refused("registration archive metadata is outside its bounds");
+    }
+    if record.filed_at_unix_seconds == 0
+        || record.pending_expires_at_unix_seconds < record.filed_at_unix_seconds
+        || record.retention_deadline_unix_seconds < record.filed_at_unix_seconds
+    {
+        return refused("registration archive timestamps are not ordered");
+    }
+    if !matches!(
+        record.provenance.as_str(),
+        "atomic-operation" | "sealed-state-backfill"
+    ) {
+        return refused("registration archive provenance is unsupported");
+    }
+    if let Some(decision) = &record.decision {
+        check_key(&decision.status, "registration archive status")?;
+        check_key(
+            &decision.decided_by_client_id,
+            "registration archive decision actor",
+        )?;
+        check_key(
+            &decision.operation_id,
+            "registration archive decision operation",
+        )?;
+        if decision.decided_at_unix_seconds < record.filed_at_unix_seconds {
+            return refused("registration archive decision predates filing");
+        }
+    }
+    Ok(())
+}
+
+pub fn check_status_challenge(record: &StatusChallengeRecord) -> Result<(), StoreError> {
+    check_key(&record.operator_principal, "status challenge operator")?;
+    check_key(&record.challenge_id, "status challenge id")?;
+    check_key(&record.application_id, "status challenge application id")?;
+    check_key(&record.key_id, "status challenge key id")?;
+    check_sha256(&record.nonce_digest, "status challenge nonce digest")?;
+    if record.verifying_key.iter().all(|byte| *byte == 0) {
+        return refused("status challenge verifying key is invalid");
+    }
+    if record.expires_at_unix_seconds < record.issued_at_unix_seconds
+        || record.expires_at_unix_seconds - record.issued_at_unix_seconds
+            > STATUS_CHALLENGE_TTL_SECONDS
+    {
+        return refused("status challenge lifetime exceeds the bounded window");
     }
     Ok(())
 }

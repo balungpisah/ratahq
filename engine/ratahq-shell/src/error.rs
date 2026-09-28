@@ -28,6 +28,7 @@ pub const CONSUMER_PROBLEM_CODES: &[(&str, u16)] = &[
     ("operation-not-found", 404),
     ("claim-not-found", 404),
     ("registration-request-not-found", 404),
+    ("history-event-not-found", 404),
     ("method-not-allowed", 405),
     ("idempotency-conflict", 409),
     ("idempotency-window-stale", 409),
@@ -60,6 +61,7 @@ pub const CONSUMER_PROBLEM_CODES: &[(&str, u16)] = &[
     ("projection-count-exhausted", 422),
     ("registration-request-invalid", 422),
     ("registration-decision-invalid", 422),
+    ("history-query-invalid", 422),
     ("first-party-roster-entry-absent", 422),
     ("engine-duplicate-subject", 422),
     ("engine-empty-subject-set", 422),
@@ -76,7 +78,10 @@ pub const CONSUMER_PROBLEM_CODES: &[(&str, u16)] = &[
     ("engine-conflicting-duplicate-observation", 422),
     ("assertion-replay-capacity-exhausted", 429),
     ("access-token-capacity-exhausted", 429),
+    ("registration-status-capacity-exhausted", 429),
     ("registration-queue-exhausted", 429),
+    ("registration-status-invalid", 422),
+    ("registration-status-not-found", 404),
     ("registration-capacity-exhausted", 503),
     ("dependency-unavailable", 503),
     ("serialization", 500),
@@ -192,6 +197,44 @@ pub fn map_client_error(error: ratahq_consumer_client::Error) -> (StatusCode, St
     }
 }
 
+/// Convert a typed-client failure into the shell problem envelope while retaining an upstream
+/// numeric `Retry-After` when the response was retryable. The ordinary problem mapping still
+/// supplies a safe closed-code default when the upstream omitted the header.
+pub fn client_error_response(error: ratahq_consumer_client::Error, request_id: &str) -> Response {
+    let (status, code, detail, retry_after) = map_client_error_with_retry(error);
+    problem_response_with_retry(status, &code, detail, request_id, retry_after)
+}
+
+/// Preserve typed-client retry metadata for handlers that must also journal the mapped status
+/// and code before returning the problem response.
+pub fn map_client_error_with_retry(
+    error: ratahq_consumer_client::Error,
+) -> (StatusCode, String, String, Option<u64>) {
+    let retry_after = match &error {
+        ratahq_consumer_client::Error::Http { retry_after, .. } => *retry_after,
+        _ => None,
+    };
+    let (status, code, detail) = map_client_error(error);
+    (status, code, detail, retry_after)
+}
+
+pub fn problem_response_with_retry(
+    status: StatusCode,
+    code: &str,
+    detail: String,
+    request_id: &str,
+    retry_after: Option<u64>,
+) -> Response {
+    let mut response = problem_response(status, code, detail, request_id);
+    if status == StatusCode::TOO_MANY_REQUESTS
+        && let Some(retry_after) = retry_after
+        && let Ok(value) = HeaderValue::from_str(&retry_after.to_string())
+    {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
+}
+
 fn truncate(detail: String) -> String {
     if detail.chars().count() > 512 {
         detail.chars().take(512).collect()
@@ -220,6 +263,20 @@ pub fn problem_response(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/problem+json"),
     );
+    // Preserve a useful retry contract even though the typed client exposes
+    // upstream problem bodies rather than transport headers. Filing capacity
+    // follows the public queue's one-per-ten-minute budget; applicant status
+    // capacity follows its 30-second polling bucket.
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        let retry_after = match code {
+            "registration-queue-exhausted" => "600",
+            "registration-status-capacity-exhausted" => "30",
+            _ => "1",
+        };
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static(retry_after));
+    }
     response
 }
 
@@ -238,6 +295,7 @@ mod tests {
             status: ReqwestStatus::OK,
             code: Some("operation-not-found".to_owned()),
             detail: Some("gone".to_owned()),
+            retry_after: None,
         };
         let (status, code, detail) = map_client_error(error);
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -251,6 +309,7 @@ mod tests {
             status: ReqwestStatus::IM_A_TEAPOT,
             code: Some("future-unreviewed-code".to_owned()),
             detail: Some("must not become public".to_owned()),
+            retry_after: None,
         };
         let (status, code, detail) = map_client_error(error);
         assert_eq!(status, StatusCode::BAD_GATEWAY);
@@ -264,12 +323,49 @@ mod tests {
             status: ReqwestStatus::SERVICE_UNAVAILABLE,
             code: None,
             detail: None,
+            retry_after: None,
         };
         let (status, code, _) = map_client_error(error);
         assert_eq!(
             (status, code.as_str()),
             (StatusCode::BAD_GATEWAY, "upstream-unavailable")
         );
+    }
+
+    #[test]
+    fn rate_limit_problems_carry_retry_after() {
+        let filing = problem_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "registration-queue-exhausted",
+            "queue is full".to_owned(),
+            "rqh-test-request",
+        );
+        assert_eq!(filing.headers()[header::RETRY_AFTER], "600");
+
+        let short = problem_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "status-capacity-exhausted",
+            "status checks are limited".to_owned(),
+            "rqh-test-request",
+        );
+        assert_eq!(short.headers()[header::RETRY_AFTER], "1");
+
+        let upstream_status = problem_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "registration-status-capacity-exhausted",
+            "status service is limited".to_owned(),
+            "rqh-test-request",
+        );
+        assert_eq!(upstream_status.headers()[header::RETRY_AFTER], "30");
+
+        let (status, code, _) = map_client_error(ClientError::Http {
+            status: ReqwestStatus::TOO_MANY_REQUESTS,
+            code: Some("registration-status-capacity-exhausted".to_owned()),
+            detail: Some("status service is limited".to_owned()),
+            retry_after: None,
+        });
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(code, "registration-status-capacity-exhausted");
     }
 
     #[test]

@@ -1,0 +1,19 @@
+{
+  "setup": "Disposable pre-upgrade simulation: removed only additive tables; sealed snapshot and operation receipts retained; full backup outside repository.",
+  "before": {
+    "history": 73,
+    "archives": 2,
+    "operations": 73,
+    "revision": 110
+  },
+  "after": {
+    "history": 73,
+    "archives": 2,
+    "operations": 73,
+    "revision": 111,
+    "provenance": [
+      "sealed-state-backfill"
+    ]
+  },
+  "api_restart": true
+}

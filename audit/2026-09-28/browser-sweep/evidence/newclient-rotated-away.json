@@ -1,0 +1,13 @@
+{
+  "consumer-dispute-result": {
+    "text": "The dispute state was refused.\n\nCode\nclaim-not-found\nDetail\nclaim is not admitted for this workload\nRequest\nrqh-dfd913b95d6ab24b"
+  },
+  "consumer-unlock-result": {
+    "text": "Unlocked and verified.\n\nClient\nclient-browser-sweep-app\nProof expires\n2026-09-28T10:52:59.000Z\nNote\neach action below signs its own fresh proof"
+  },
+  "consumer-dispute-submit": {
+    "text": "Sign and read dispute state",
+    "value": "",
+    "disabled": false
+  }
+}

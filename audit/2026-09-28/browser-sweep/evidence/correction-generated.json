@@ -1,0 +1,7 @@
+{
+  "lifecycle-body": {
+    "text": "",
+    "value": "{\n  \"event\": {\n    \"event_id\": \"event-demo-correction-93779805ee2b8548\",\n    \"target_claim_id\": \"receipt-demo-2c74692c8c0cd82c\",\n    \"kind\": \"Correction\",\n    \"actor\": \"subject-demo-alex\",\n    \"reason\": \"source supplied a corrected claim\",\n    \"occurred_at_unix_seconds\": 1790592392,\n    \"replacement_claim_id\": null\n  }\n}",
+    "disabled": false
+  }
+}

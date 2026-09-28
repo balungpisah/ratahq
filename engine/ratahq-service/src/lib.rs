@@ -209,26 +209,32 @@ pub use evidence_persistence::{
 };
 
 pub use consumer::{
-    AffectedParties, ApplicationActivationDecision, ApprovedConsumerPackage, ClientLifecycleAction,
-    ClientLifecycleCommand, ClientLifecycleResult, ConfidenceBand, ConsumerOperationResult,
-    ConsumerSubmissionCommand, ContextualAbstentionReason, ContextualOrientationChannel,
-    ContextualOrientationContext, ContextualOrientationCoverage, ContextualOrientationLimitation,
-    ContextualOrientationLineage, ContextualOrientationMode, ContextualOrientationOutcome,
-    ContextualOrientationPurpose, ContributionClaimEnvelope, ContributionClaimState,
-    ContributionClaimType, ContributionCoverageState, ContributionDomain, ContributionEvidenceKind,
-    ContributionIncentiveContext, ContributionLifecycleEvent, ContributionLifecycleKind,
-    ContributionOrigin, ContributionPeriod, ContributionPurpose, ContributionSensitivity,
-    DEFAULT_PASSPORT_LIMIT, DisputeState, GraphEvidenceSufficiency, InitialManagementAuthority,
-    LifecycleEventResult, MANAGEMENT_SCOPE, MAX_PASSPORT_LIMIT, ManagementOnboardingCommand,
-    OnboardingResult, OperationView, OrientationBand, OwnerPresentedProjectionRequest,
-    PassportProjection, PassportSignal, RegistrationDecision, RegistrationDecisionCommand,
-    RegistrationDecisionResult, RegistrationFilingCommand, RegistrationFilingResult,
-    RegistrationRequestListView, RegistrationRequestView, SUBMISSION_SCOPE, SignalTypeCounts,
-    SnapshotInput, SubjectContextualOrientation, SubmitLifecycleEventCommand,
-    SubmitTypedClaimCommand, TestimonyVantage, TrustResult, TypedClaimResult,
-    TypedContributionClaim,
+    AffectedParties, ApplicationActivationDecision, ApprovedConsumerPackage,
+    BusinessHistoryPageView, BusinessHistoryRequest, ClientInventoryRow, ClientInventoryView,
+    ClientLifecycleAction, ClientLifecycleCommand, ClientLifecycleResult, ConfidenceBand,
+    ConsumerOperationResult, ConsumerSubmissionCommand, ContextualAbstentionReason,
+    ContextualOrientationChannel, ContextualOrientationContext, ContextualOrientationCoverage,
+    ContextualOrientationLimitation, ContextualOrientationLineage, ContextualOrientationMode,
+    ContextualOrientationOutcome, ContextualOrientationPurpose, ContributionClaimEnvelope,
+    ContributionClaimState, ContributionClaimType, ContributionCoverageState, ContributionDomain,
+    ContributionEvidenceKind, ContributionIncentiveContext, ContributionLifecycleEvent,
+    ContributionLifecycleKind, ContributionOrigin, ContributionPeriod, ContributionPurpose,
+    ContributionSensitivity, DEFAULT_PASSPORT_LIMIT, DisputeState, GraphEvidenceSufficiency,
+    InitialManagementAuthority, LifecycleEventResult, MANAGEMENT_SCOPE, MAX_PASSPORT_LIMIT,
+    ManagementOnboardingCommand, OnboardingResult, OperationView, OrientationBand,
+    OwnerPresentedProjectionRequest, PassportProjection, PassportSignal, RegistrationDecision,
+    RegistrationDecisionCommand, RegistrationDecisionResult, RegistrationFilingCommand,
+    RegistrationFilingResult, RegistrationRequestListView, RegistrationRequestView,
+    SUBMISSION_SCOPE, SignalTypeCounts, SnapshotInput, SubjectContextualOrientation,
+    SubmitLifecycleEventCommand, SubmitTypedClaimCommand, TestimonyVantage, TrustResult,
+    TypedClaimResult, TypedContributionClaim,
 };
+pub use custody::ConsumerHistoryCursorMac;
 pub use error::ServiceError;
+pub use persistence::registration_status::{
+    REGISTRATION_STATUS_CHALLENGE_TTL_SECONDS, REGISTRATION_STATUS_PROOF_AUDIENCE,
+    REGISTRATION_STATUS_PROOF_TYPE, RegistrationStatusChallengeView, RegistrationStatusView,
+};
 pub use persistence::{
     DurableGenesisReceipt, FetchedDisputeRead, FetchedOperationRead, FetchedPassportRead,
     PersistedService, PersistenceHealth, PersistenceStatus, PreparedDisputeRead,

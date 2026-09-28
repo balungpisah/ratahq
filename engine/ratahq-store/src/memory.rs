@@ -16,23 +16,26 @@ use ratahq_engine::{
 };
 
 use crate::{
-    AtomicServiceOperationOutcome, ContributionChainHead, ContributionProjectionCounts,
+    AtomicServiceOperationOutcome, BusinessHistoryEvent, BusinessHistoryPage, BusinessHistoryQuery,
+    BusinessHistoryWrite, ContributionChainHead, ContributionProjectionCounts,
     ContributionProjectionPage, ContributionProjectionQuery, ContributionProjectionState,
     ContributionRecordKind, ContributionRecordWrite, EvidenceDeliveryKey, EvidenceErasureRequest,
     EvidencePayload, EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceTransitionEnvelope,
     JournalRecord, MAX_EVIDENCE_LIFECYCLE_REVISION, MAX_JOURNAL_PAGE,
-    MAX_OPERATION_PURGE_PER_COMMIT, OperationKey, OperationRecord, SealedContinuityRoster,
-    SealedServiceSnapshot, SnapshotRevision, Store, StoreError, StoreEvent, StoredContinuityRoster,
-    StoredContributionRecord, StoredEvidenceRecord, StoredEvidenceTransition,
-    StoredServiceSnapshot, bytes_sha256, check_continuity_roster,
-    check_contribution_projection_query, check_contribution_record,
-    check_contribution_record_chain, check_contribution_record_key, check_evidence_delivery_key,
-    check_evidence_erasure_request, check_evidence_record_envelope,
-    check_evidence_transition_envelope, check_operation, check_operation_key,
-    check_sealed_service_snapshot, check_stored_contribution_record, content_sha256,
+    MAX_OPERATION_PURGE_PER_COMMIT, OperationKey, OperationRecord, RegistrationArchiveRecord,
+    SealedContinuityRoster, SealedServiceSnapshot, SnapshotRevision, StatusChallengeRecord, Store,
+    StoreError, StoreEvent, StoredContinuityRoster, StoredContributionRecord, StoredEvidenceRecord,
+    StoredEvidenceTransition, StoredServiceSnapshot, bytes_sha256, check_business_history_event,
+    check_business_history_query, check_continuity_roster, check_contribution_projection_query,
+    check_contribution_record, check_contribution_record_chain, check_contribution_record_key,
+    check_evidence_delivery_key, check_evidence_erasure_request, check_evidence_record_envelope,
+    check_evidence_transition_envelope, check_history_scope, check_operation, check_operation_key,
+    check_registration_archive, check_sealed_service_snapshot, check_status_challenge,
+    check_store_key, check_stored_contribution_record, content_sha256,
     contribution_chain_genesis_sha256, contribution_chain_step_sha256,
     contribution_projection_row_admitted, contribution_record_sha256,
 };
+#[derive(Clone)]
 struct MemoryOperation {
     record: OperationRecord,
     result_sha256: String,
@@ -49,7 +52,7 @@ impl MemoryOperation {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct State {
     rosters: BTreeMap<String, FirstPartyControlRoster>,
     service_snapshots: BTreeMap<String, StoredServiceSnapshot>,
@@ -63,18 +66,57 @@ struct State {
     evidence_transitions: BTreeMap<String, StoredEvidenceTransition>,
     evidence_deliveries: BTreeMap<EvidenceDeliveryKey, String>,
     continuity_rosters: BTreeMap<String, StoredContinuityRoster>,
+    business_history: BTreeMap<String, Vec<BusinessHistoryEvent>>,
+    /// Event positions remain monotonic even when retention removes every visible row.  Cursors
+    /// are therefore safe across a purge and cannot accidentally resume at a reused position.
+    business_history_high_water: BTreeMap<String, u64>,
+    registration_archives: BTreeMap<(String, String), RegistrationArchiveRecord>,
+    status_challenges: BTreeMap<(String, String), StatusChallengeRecord>,
     journal: Vec<JournalRecord>,
+}
+
+#[derive(Clone, Default)]
+enum MemoryClock {
+    #[default]
+    Wall,
+    Fixed(u64),
+}
+
+impl MemoryClock {
+    fn now_unix_seconds(&self) -> Result<u64, StoreError> {
+        match self {
+            Self::Wall => now_unix_seconds(),
+            Self::Fixed(now) => Ok(*now),
+        }
+    }
 }
 
 /// Process-local reference implementation of [`Store`].
 #[derive(Clone, Default)]
 pub struct InMemoryStore {
     state: Arc<Mutex<State>>,
+    clock: Arc<MemoryClock>,
 }
 
 impl InMemoryStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Construct a deterministic reference store for tests whose service commands use a
+    /// caller-supplied clock. The default constructor deliberately remains wall-clock based so
+    /// production-like in-memory runs retain and purge auxiliary rows under the same clock
+    /// contract as the PostgreSQL adapter.
+    #[doc(hidden)]
+    pub fn new_with_clock(now_unix_seconds: u64) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(State::default())),
+            clock: Arc::new(MemoryClock::Fixed(now_unix_seconds)),
+        }
+    }
+
+    fn now_unix_seconds(&self) -> Result<u64, StoreError> {
+        self.clock.now_unix_seconds()
     }
 
     fn with_state<R>(&self, apply: impl FnOnce(&mut State) -> R) -> Result<R, StoreError> {
@@ -192,6 +234,151 @@ fn append(state: &mut State, recorded_at: u64, event: StoreEvent) {
     });
 }
 
+fn history_scope_matches(left: &crate::HistoryScope, right: &crate::HistoryScope) -> bool {
+    match (left, right) {
+        (
+            crate::HistoryScope::Workload {
+                client_id: left_client,
+                application_id: left_application,
+                tenant_id: left_tenant,
+            },
+            crate::HistoryScope::Workload {
+                client_id: right_client,
+                application_id: right_application,
+                tenant_id: right_tenant,
+            },
+        ) => {
+            left_client == right_client
+                && left_application == right_application
+                && left_tenant == right_tenant
+        }
+        (
+            crate::HistoryScope::Tenant { tenant_id: left },
+            crate::HistoryScope::Tenant { tenant_id: right },
+        ) => left == right,
+        (
+            crate::HistoryScope::Workload {
+                tenant_id: left, ..
+            },
+            crate::HistoryScope::Tenant { tenant_id: right },
+        )
+        | (
+            crate::HistoryScope::Tenant { tenant_id: left },
+            crate::HistoryScope::Workload {
+                tenant_id: right, ..
+            },
+        ) => left == right,
+    }
+}
+
+fn append_business_history_rows(
+    state: &mut State,
+    operator: &str,
+    events: &[BusinessHistoryEvent],
+    retention_before_unix_seconds: u64,
+    service_revision: u64,
+) -> Result<(), StoreError> {
+    let previous_high_water = state.business_history_high_water.get(operator).copied();
+    let rows = state
+        .business_history
+        .entry(operator.to_owned())
+        .or_default();
+    let mut known = rows
+        .iter()
+        .map(|event| event.event_id.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut position =
+        previous_high_water.unwrap_or_else(|| rows.last().map_or(0, |event| event.event_position));
+    let mut pending = Vec::with_capacity(events.len());
+    for source in events {
+        if !known.insert(source.event_id.clone()) {
+            return Err(StoreError::IdempotencyConflict {
+                key: source.event_id.clone(),
+            });
+        }
+        position = position.checked_add(1).ok_or_else(|| StoreError::Backend {
+            reason: "business history position numbering is exhausted".to_owned(),
+        })?;
+        let mut event = source.clone();
+        event.event_position = position;
+        event.service_revision = service_revision;
+        if event.coverage_revision == 0 {
+            event.coverage_revision = service_revision;
+        }
+        pending.push(event);
+    }
+    rows.extend(pending);
+    rows.retain(|event| event.recorded_at_unix_seconds >= retention_before_unix_seconds);
+    state
+        .business_history_high_water
+        .insert(operator.to_owned(), position);
+    Ok(())
+}
+
+fn validate_business_history_append(
+    state: &State,
+    operator: &str,
+    events: &[BusinessHistoryEvent],
+) -> Result<(), StoreError> {
+    let rows = state.business_history.get(operator);
+    let mut known = rows
+        .into_iter()
+        .flat_map(|events| events.iter().map(|event| event.event_id.as_str()))
+        .collect::<std::collections::BTreeSet<_>>();
+    let last_position = state
+        .business_history_high_water
+        .get(operator)
+        .copied()
+        .or_else(|| {
+            rows.and_then(|events| events.last())
+                .map(|event| event.event_position)
+        })
+        .unwrap_or(0);
+    last_position
+        .checked_add(events.len() as u64)
+        .ok_or_else(|| StoreError::Backend {
+            reason: "business history position numbering is exhausted".to_owned(),
+        })?;
+    for event in events {
+        if !known.insert(event.event_id.as_str()) {
+            return Err(StoreError::IdempotencyConflict {
+                key: event.event_id.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn purge_expired_auxiliary_rows(state: &mut State, now_unix_seconds: u64) {
+    let mut archives = state
+        .registration_archives
+        .iter()
+        .filter(|(_, archive)| archive.retention_deadline_unix_seconds < now_unix_seconds)
+        .map(|(key, archive)| (key.clone(), archive.retention_deadline_unix_seconds))
+        .collect::<Vec<_>>();
+    archives.sort_by_key(|(_, deadline)| *deadline);
+    for (key, _) in archives
+        .into_iter()
+        .take(crate::MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT)
+    {
+        state.registration_archives.remove(&key);
+    }
+
+    let mut challenges = state
+        .status_challenges
+        .iter()
+        .filter(|(_, challenge)| challenge.expires_at_unix_seconds < now_unix_seconds)
+        .map(|(key, challenge)| (key.clone(), challenge.expires_at_unix_seconds))
+        .collect::<Vec<_>>();
+    challenges.sort_by_key(|(_, expires_at)| *expires_at);
+    for (key, _) in challenges
+        .into_iter()
+        .take(crate::MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT)
+    {
+        state.status_challenges.remove(&key);
+    }
+}
+
 /// Fail closed on a corrupted evidence row, on every read path (`get` and `list` alike): the
 /// witness digest must still re-derive from whatever payload the row holds. An available row
 /// re-derives its content witness and carries no tombstone witness; an erased row re-derives
@@ -255,7 +442,7 @@ fn verify_evidence_transition_digests(stored: &StoredEvidenceTransition) -> Resu
 impl Store for InMemoryStore {
     async fn put_roster(&self, roster: &FirstPartyControlRoster) -> Result<(), StoreError> {
         let digest = content_sha256(roster)?;
-        let recorded_at = now_unix_seconds()?;
+        let recorded_at = self.now_unix_seconds()?;
         self.with_state(|state| {
             state
                 .rosters
@@ -286,7 +473,7 @@ impl Store for InMemoryStore {
     ) -> Result<SnapshotRevision, StoreError> {
         check_sealed_service_snapshot(snapshot)?;
         let digest = bytes_sha256(&snapshot.snapshot_bytes);
-        let recorded_at = now_unix_seconds()?;
+        let recorded_at = self.now_unix_seconds()?;
         let operator = operator.to_string();
         self.with_state(|state| {
             let current = state
@@ -348,18 +535,92 @@ impl Store for InMemoryStore {
         records: &[ContributionRecordWrite],
         expected_record_count: u64,
     ) -> Result<AtomicServiceOperationOutcome, StoreError> {
+        let empty_history = BusinessHistoryWrite {
+            events: Vec::new(),
+            retention_before_unix_seconds: 0,
+            registration_archive: None,
+        };
+        self.put_service_snapshot_and_operation_with_history(
+            operator,
+            snapshot,
+            expected,
+            operation,
+            prune_before_unix_seconds,
+            records,
+            expected_record_count,
+            &empty_history,
+        )
+        .await
+    }
+
+    async fn put_service_snapshot_and_operation_with_history(
+        &self,
+        operator: &OperatorPrincipal,
+        snapshot: &SealedServiceSnapshot,
+        expected: SnapshotRevision,
+        operation: &OperationRecord,
+        prune_before_unix_seconds: u64,
+        records: &[ContributionRecordWrite],
+        expected_record_count: u64,
+        history: &BusinessHistoryWrite,
+    ) -> Result<AtomicServiceOperationOutcome, StoreError> {
         check_sealed_service_snapshot(snapshot)?;
         check_operation(operation)?;
         for record in records {
             check_contribution_record(record)?;
         }
+        for event in &history.events {
+            check_business_history_event(event)?;
+        }
+        if let Some(archive) = &history.registration_archive {
+            check_registration_archive(archive)?;
+        }
         let operator = operator.to_string();
         let snapshot = snapshot.clone();
         let operation = operation.clone();
-        let recorded_at = now_unix_seconds()?;
+        let registration_archive = history.registration_archive.clone();
+        let recorded_at = self.now_unix_seconds()?;
         let digest = bytes_sha256(&snapshot.snapshot_bytes);
-        self.with_state(|state| {
+        self.with_state(|base| {
+            // Work on a complete candidate and publish it only after every fallible check and
+            // append succeeds. The reference adapter must model the PostgreSQL transaction: a
+            // late corrupt-row, archive, or history error cannot leave operation/snapshot/ledger
+            // maps partially advanced.
+            let mut state = base.clone();
             let operation_storage_key = (operator.clone(), operation.key.clone());
+            if !history.events.is_empty() {
+                validate_business_history_append(&state, &operator, &history.events)?;
+            }
+            if let Some(archive) = &registration_archive {
+                match (
+                    &archive.decision,
+                    state
+                        .registration_archives
+                        .get(&(operator.clone(), archive.request_id.clone())),
+                ) {
+                    (None, Some(_)) => {
+                        return Err(StoreError::IdempotencyConflict {
+                            key: archive.request_id.clone(),
+                        });
+                    }
+                    (Some(_), None) => {
+                        return Err(StoreError::RecordRefused {
+                            reason: "registration archive is missing its filing".to_owned(),
+                        });
+                    }
+                    (Some(decision), Some(existing))
+                        if existing
+                            .decision
+                            .as_ref()
+                            .is_some_and(|current| current.status == decision.status) => {}
+                    (Some(_), Some(existing)) if existing.decision.is_some() => {
+                        return Err(StoreError::IdempotencyConflict {
+                            key: archive.request_id.clone(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
             let current = state
                 .service_snapshots
                 .get(&operator)
@@ -480,6 +741,9 @@ impl Store for InMemoryStore {
                             reason: "service snapshot revision numbering is exhausted".to_owned(),
                         })?,
                 );
+            // Auxiliary browser state has independent retention.  Cleanup is bounded and sits
+            // after every validation/preflight branch, so a refused commit cannot erase rows.
+            purge_expired_auxiliary_rows(&mut state, recorded_at);
             // Amortized purge: delete at most MAX_OPERATION_PURGE_PER_COMMIT expired
             // rows, oldest first, so an idle backlog drains over later commits instead of
             // stalling one commit. Identifier reuse does not wait for the drain: the
@@ -526,15 +790,352 @@ impl Store for InMemoryStore {
                     .or_default()
                     .extend(additions);
             }
+            if let Some(archive) = &registration_archive {
+                if archive.decision.is_some() {
+                    let existing = state
+                        .registration_archives
+                        .get_mut(&(operator.clone(), archive.request_id.clone()))
+                        .ok_or_else(|| StoreError::RecordRefused {
+                            reason: "registration archive is missing its filing".to_owned(),
+                        })?;
+                    // A convergent re-decision records a fresh operation/history event while
+                    // preserving the first durable ruling and its original provenance.
+                    if existing.decision.is_none() {
+                        // Postgres replaces the complete pending archive row on its first
+                        // decision. Keep the reference adapter byte-for-byte equivalent: the
+                        // decision deadline is supplied by the service at decision time, and
+                        // silently retaining the filing deadline would make status retention
+                        // depend on which adapter is selected.
+                        *existing = archive.clone();
+                    }
+                } else {
+                    state.registration_archives.insert(
+                        (operator.clone(), archive.request_id.clone()),
+                        archive.clone(),
+                    );
+                }
+            }
+            if !history.events.is_empty() {
+                append_business_history_rows(
+                    &mut state,
+                    &operator,
+                    &history.events,
+                    history.retention_before_unix_seconds,
+                    next.0,
+                )?;
+            }
             append(
-                state,
+                &mut state,
                 recorded_at,
                 StoreEvent::ServiceSnapshotReplaced {
                     operator_principal: operator,
                     service_snapshot_sha256: digest,
                 },
             );
+            *base = state;
             Ok(AtomicServiceOperationOutcome::Committed { revision: next })
+        })?
+    }
+
+    async fn append_business_history(
+        &self,
+        operator: &OperatorPrincipal,
+        events: &[BusinessHistoryEvent],
+        retention_before_unix_seconds: u64,
+    ) -> Result<(), StoreError> {
+        for event in events {
+            check_business_history_event(event)?;
+        }
+        let revision = self.with_state(|state| {
+            Ok(state
+                .service_snapshots
+                .get(operator.as_str())
+                .map_or(0, |snapshot| snapshot.revision.0))
+        })??;
+        self.with_state(|state| {
+            append_business_history_rows(
+                state,
+                operator.as_str(),
+                events,
+                retention_before_unix_seconds,
+                revision,
+            )
+        })??;
+        Ok(())
+    }
+
+    async fn business_history(
+        &self,
+        operator: &OperatorPrincipal,
+        query: &BusinessHistoryQuery,
+    ) -> Result<BusinessHistoryPage, StoreError> {
+        check_business_history_query(query)?;
+        self.with_state(|state| {
+            let rows = state
+                .business_history
+                .get(operator.as_str())
+                .cloned()
+                .unwrap_or_default();
+            let upper_revision = query.upper_revision.unwrap_or_else(|| {
+                state
+                    .service_snapshots
+                    .get(operator.as_str())
+                    .map(|snapshot| snapshot.revision.0)
+                    .unwrap_or_else(|| {
+                        rows.iter()
+                            .map(|event| event.service_revision)
+                            .max()
+                            .unwrap_or(0)
+                    })
+            });
+            let after = query.cursor_position.unwrap_or(0);
+            let mut matching = rows.into_iter().filter(|event| {
+                event.event_position > after
+                    && event.service_revision <= upper_revision
+                    && event.recorded_at_unix_seconds >= query.retention_before_unix_seconds
+                    && history_scope_matches(&event.scope, &query.scope)
+                    && query.kind.is_none_or(|kind| event.kind == kind)
+                    && query
+                        .state
+                        .as_deref()
+                        .is_none_or(|state| event.result_state == state)
+                    && query
+                        .from_unix_seconds
+                        .is_none_or(|from| event.recorded_at_unix_seconds >= from)
+                    && query
+                        .to_unix_seconds
+                        .is_none_or(|to| event.recorded_at_unix_seconds <= to)
+                    && query.identifier.as_deref().is_none_or(|needle| {
+                        event.event_id.contains(needle)
+                            || event.target.resource_id.contains(needle)
+                            || event
+                                .target
+                                .secondary_id
+                                .as_deref()
+                                .is_some_and(|value| value.contains(needle))
+                            || event
+                                .summary
+                                .idempotency_key
+                                .as_deref()
+                                .is_some_and(|value| value.contains(needle))
+                    })
+            });
+            let mut events = matching
+                .by_ref()
+                .take(query.limit as usize + 1)
+                .collect::<Vec<_>>();
+            let next_cursor_position = (events.len() > query.limit as usize)
+                .then(|| events[query.limit as usize - 1].event_position);
+            events.truncate(query.limit as usize);
+            Ok(BusinessHistoryPage {
+                events,
+                next_cursor_position,
+                upper_revision,
+                retention_before_unix_seconds: query.retention_before_unix_seconds,
+            })
+        })?
+    }
+
+    async fn list_operations_for_history_backfill(
+        &self,
+        operator: &OperatorPrincipal,
+        after_created_at_unix_seconds: Option<u64>,
+        after_operation_id: Option<&str>,
+        limit: u16,
+    ) -> Result<Vec<OperationRecord>, StoreError> {
+        if limit == 0 || limit > crate::MAX_OPERATION_HISTORY_BACKFILL_PAGE {
+            return Err(StoreError::RecordRefused {
+                reason: "operation history backfill page is outside its bound".to_owned(),
+            });
+        }
+        if after_operation_id.is_some() != after_created_at_unix_seconds.is_some() {
+            return Err(StoreError::RecordRefused {
+                reason: "operation history backfill cursor is incomplete".to_owned(),
+            });
+        }
+        if after_created_at_unix_seconds.is_some_and(|value| value > i64::MAX as u64) {
+            return Err(StoreError::RecordRefused {
+                reason: "operation history backfill cursor is not PostgreSQL-representable"
+                    .to_owned(),
+            });
+        }
+        if let Some(operation_id) = after_operation_id {
+            check_store_key(operation_id, "operation history backfill cursor")?;
+        }
+        self.with_state(|state| {
+            let mut rows = state
+                .operations
+                .iter()
+                .filter(|((stored_operator, _), _)| stored_operator == operator.as_str())
+                .map(|(_, stored)| stored.verified_record())
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.sort_by(|left, right| {
+                (left.created_at_unix_seconds, &left.operation_id)
+                    .cmp(&(right.created_at_unix_seconds, &right.operation_id))
+            });
+            Ok(rows
+                .into_iter()
+                .filter(|operation| {
+                    after_created_at_unix_seconds.is_none_or(|after| {
+                        (
+                            operation.created_at_unix_seconds,
+                            operation.operation_id.as_str(),
+                        ) > (after, after_operation_id.unwrap_or_default())
+                    })
+                })
+                .take(usize::from(limit))
+                .collect())
+        })?
+    }
+
+    async fn business_history_detail(
+        &self,
+        operator: &OperatorPrincipal,
+        scope: &crate::HistoryScope,
+        event_id: &str,
+        retention_before_unix_seconds: u64,
+    ) -> Result<Option<BusinessHistoryEvent>, StoreError> {
+        check_history_scope(scope)?;
+        if event_id.is_empty() || event_id.len() > crate::MAX_STORE_KEY_BYTES {
+            return Err(StoreError::RecordRefused {
+                reason: "business history event id is not canonical".to_owned(),
+            });
+        }
+        self.with_state(|state| {
+            Ok(state
+                .business_history
+                .get(operator.as_str())
+                .and_then(|events| {
+                    events.iter().find(|event| {
+                        event.event_id == event_id
+                            && event.recorded_at_unix_seconds >= retention_before_unix_seconds
+                            && history_scope_matches(&event.scope, scope)
+                    })
+                })
+                .cloned())
+        })?
+    }
+
+    async fn registration_archives(
+        &self,
+        operator: &OperatorPrincipal,
+        application_id: &str,
+        key_id: &str,
+        verifying_key: &[u8; 32],
+    ) -> Result<Vec<RegistrationArchiveRecord>, StoreError> {
+        self.with_state(|state| {
+            let mut rows = state
+                .registration_archives
+                .values()
+                .filter(|archive| {
+                    archive.operator_principal == operator.as_str()
+                        && archive.application_id == application_id
+                        && archive.key_id == key_id
+                        && &archive.verifying_key == verifying_key
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            rows.sort_by(|left, right| {
+                (left.filed_at_unix_seconds, &left.request_id)
+                    .cmp(&(right.filed_at_unix_seconds, &right.request_id))
+            });
+            for row in &rows {
+                check_registration_archive(row)?;
+            }
+            Ok(rows)
+        })?
+    }
+
+    async fn put_registration_archive(
+        &self,
+        operator: &OperatorPrincipal,
+        archive: &RegistrationArchiveRecord,
+    ) -> Result<(), StoreError> {
+        check_registration_archive(archive)?;
+        if archive.operator_principal != operator.as_str() {
+            return Err(StoreError::RecordRefused {
+                reason: "registration archive operator does not match its store partition"
+                    .to_owned(),
+            });
+        }
+        self.with_state(|state| {
+            let key = (operator.to_string(), archive.request_id.clone());
+            if let Some(existing) = state.registration_archives.get(&key) {
+                if existing == archive {
+                    return Ok(());
+                }
+                return Err(StoreError::IdempotencyConflict {
+                    key: archive.request_id.clone(),
+                });
+            }
+            state.registration_archives.insert(key, archive.clone());
+            Ok(())
+        })?
+    }
+
+    async fn put_status_challenge(
+        &self,
+        operator: &OperatorPrincipal,
+        challenge: &StatusChallengeRecord,
+    ) -> Result<(), StoreError> {
+        check_status_challenge(challenge)?;
+        if challenge.operator_principal != operator.as_str() {
+            return Err(StoreError::RecordRefused {
+                reason: "status challenge operator does not match its store partition".to_owned(),
+            });
+        }
+        self.with_state(|state| {
+            purge_expired_auxiliary_rows(state, challenge.issued_at_unix_seconds);
+            let key = (operator.to_string(), challenge.challenge_id.clone());
+            if state.status_challenges.contains_key(&key) {
+                return Err(StoreError::IdempotencyConflict {
+                    key: challenge.challenge_id.clone(),
+                });
+            }
+            state.status_challenges.insert(key, challenge.clone());
+            Ok(())
+        })?
+    }
+
+    async fn get_status_challenge(
+        &self,
+        operator: &OperatorPrincipal,
+        challenge_id: &str,
+    ) -> Result<Option<StatusChallengeRecord>, StoreError> {
+        if challenge_id.is_empty() || challenge_id.len() > crate::MAX_STORE_KEY_BYTES {
+            return Ok(None);
+        }
+        self.with_state(|state| {
+            let challenge = state
+                .status_challenges
+                .get(&(operator.to_string(), challenge_id.to_owned()))
+                .cloned();
+            if let Some(challenge) = &challenge {
+                check_status_challenge(challenge)?;
+            }
+            Ok(challenge)
+        })?
+    }
+
+    async fn consume_status_challenge(
+        &self,
+        operator: &OperatorPrincipal,
+        challenge_id: &str,
+        now_unix_seconds: u64,
+    ) -> Result<Option<StatusChallengeRecord>, StoreError> {
+        if challenge_id.is_empty() || challenge_id.len() > crate::MAX_STORE_KEY_BYTES {
+            return Ok(None);
+        }
+        self.with_state(|state| {
+            let key = (operator.to_string(), challenge_id.to_owned());
+            let Some(challenge) = state.status_challenges.remove(&key) else {
+                return Ok(None);
+            };
+            check_status_challenge(&challenge)?;
+            if challenge.expires_at_unix_seconds < now_unix_seconds {
+                return Ok(None);
+            }
+            Ok(Some(challenge))
         })?
     }
 
@@ -743,7 +1344,7 @@ impl Store for InMemoryStore {
                 reason: error.to_string(),
             })?;
         let digest = content_sha256(snapshot)?;
-        let recorded_at = now_unix_seconds()?;
+        let recorded_at = self.now_unix_seconds()?;
         let key = (
             snapshot.consumer_id.to_string(),
             snapshot.snapshot_epoch.to_string(),
@@ -791,7 +1392,7 @@ impl Store for InMemoryStore {
             .map_err(|error| StoreError::RecordRefused {
                 reason: error.to_string(),
             })?;
-        let recorded_at = now_unix_seconds()?;
+        let recorded_at = self.now_unix_seconds()?;
         let key = manifest.mechanism_sha256.clone();
         self.with_state(|state| match state.manifests.get(&key) {
             Some(existing) if existing == manifest => Ok(()),
@@ -839,7 +1440,7 @@ impl Store for InMemoryStore {
                 reason: error.to_string(),
             })?;
         let digest = content_sha256(artifact)?;
-        let recorded_at = now_unix_seconds()?;
+        let recorded_at = self.now_unix_seconds()?;
         let key = digest.clone();
         self.with_state(|state| match state.artifacts.get(&key) {
             Some(existing) if existing == artifact => Ok(key.clone()),
@@ -911,7 +1512,7 @@ impl Store for InMemoryStore {
     ) -> Result<EvidencePutOutcome, StoreError> {
         check_evidence_record_envelope(envelope)?;
         let digest = bytes_sha256(&envelope.record_bytes);
-        let recorded_at = now_unix_seconds()?;
+        let recorded_at = self.now_unix_seconds()?;
         let envelope = envelope.clone();
         self.with_state(|state| {
             // Delivery identity is judged first: a bound key with this exact content is an
@@ -1021,7 +1622,7 @@ impl Store for InMemoryStore {
     ) -> Result<EvidencePutOutcome, StoreError> {
         check_evidence_transition_envelope(envelope)?;
         let digest = bytes_sha256(&envelope.transition_bytes);
-        let recorded_at = now_unix_seconds()?;
+        let recorded_at = self.now_unix_seconds()?;
         let envelope = envelope.clone();
         self.with_state(|state| {
             if let Some(bound) = state.evidence_deliveries.get(&envelope.delivery) {
@@ -1148,7 +1749,7 @@ impl Store for InMemoryStore {
         request: &EvidenceErasureRequest,
     ) -> Result<(), StoreError> {
         check_evidence_erasure_request(request)?;
-        let recorded_at = now_unix_seconds()?;
+        let recorded_at = self.now_unix_seconds()?;
         let request = request.clone();
         self.with_state(|state| {
             let transition = state
@@ -1234,7 +1835,7 @@ impl Store for InMemoryStore {
         // later backend surprise, and never a compare-and-set outcome.
         check_continuity_roster(tenant_id, roster)?;
         let digest = bytes_sha256(&roster.roster_bytes);
-        let recorded_at = now_unix_seconds()?;
+        let recorded_at = self.now_unix_seconds()?;
         let tenant_id = tenant_id.to_owned();
         let roster = roster.clone();
         self.with_state(|state| {
@@ -1290,6 +1891,10 @@ impl Store for InMemoryStore {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    use crate::{
+        BusinessEventKind, BusinessEventSummary, HistoryScope, HistoryTarget,
+        RegistrationArchiveDecision,
+    };
     use ratahq_engine::{
         AnchorDesignation, ConsumerId, ControllerId, DependencyId, Observation, Rational,
         SnapshotEpoch, SubjectId,
@@ -1585,6 +2190,704 @@ mod tests {
 
     fn operator(value: &str) -> OperatorPrincipal {
         OperatorPrincipal::new(value).unwrap()
+    }
+
+    fn history_event(
+        event_id: &str,
+        scope: HistoryScope,
+        recorded_at_unix_seconds: u64,
+        idempotency_key: &str,
+    ) -> BusinessHistoryEvent {
+        BusinessHistoryEvent {
+            event_id: event_id.to_owned(),
+            schema_version: 1,
+            scope,
+            actor_client_id: "client-actor".to_owned(),
+            kind: BusinessEventKind::ClaimSubmitted,
+            target: HistoryTarget {
+                resource_type: "claim".to_owned(),
+                resource_id: event_id.to_owned(),
+                secondary_id: None,
+            },
+            operation_id: Some(format!("operation-{event_id}")),
+            recorded_at_unix_seconds,
+            result_state: "committed".to_owned(),
+            summary: BusinessEventSummary {
+                label: Some("claim submitted".to_owned()),
+                state: Some("committed".to_owned()),
+                idempotency_key: Some(idempotency_key.to_owned()),
+                ..BusinessEventSummary::default()
+            },
+            provenance: "atomic-operation".to_owned(),
+            coverage_revision: 0,
+            service_revision: 0,
+            event_position: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn business_history_scopes_tenant_rows_and_uses_last_returned_cursor() {
+        let store = InMemoryStore::new();
+        let principal = operator("operator-history");
+        let workload = HistoryScope::Workload {
+            client_id: "client-history".to_owned(),
+            application_id: "application-history".to_owned(),
+            tenant_id: "tenant-history".to_owned(),
+        };
+        let other = HistoryScope::Workload {
+            client_id: "client-other".to_owned(),
+            application_id: "application-other".to_owned(),
+            tenant_id: "tenant-history".to_owned(),
+        };
+        store
+            .append_business_history(
+                &principal,
+                &[
+                    history_event("event-history-1", workload.clone(), 100, "idem-1"),
+                    history_event("event-history-2", other, 101, "idem-2"),
+                ],
+                0,
+            )
+            .await
+            .unwrap();
+
+        let first = store
+            .business_history(
+                &principal,
+                &BusinessHistoryQuery {
+                    scope: HistoryScope::Tenant {
+                        tenant_id: "tenant-history".to_owned(),
+                    },
+                    cursor_position: None,
+                    upper_revision: None,
+                    limit: 1,
+                    kind: None,
+                    state: None,
+                    from_unix_seconds: None,
+                    to_unix_seconds: None,
+                    identifier: None,
+                    retention_before_unix_seconds: 0,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.events.len(), 1);
+        assert_eq!(first.events[0].event_id, "event-history-1");
+        assert_eq!(
+            first.next_cursor_position,
+            Some(first.events[0].event_position)
+        );
+
+        let second = store
+            .business_history(
+                &principal,
+                &BusinessHistoryQuery {
+                    scope: HistoryScope::Tenant {
+                        tenant_id: "tenant-history".to_owned(),
+                    },
+                    cursor_position: first.next_cursor_position,
+                    upper_revision: Some(first.upper_revision),
+                    limit: 1,
+                    kind: None,
+                    state: None,
+                    from_unix_seconds: None,
+                    to_unix_seconds: None,
+                    identifier: None,
+                    retention_before_unix_seconds: 0,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.events.len(), 1);
+        assert_eq!(second.events[0].event_id, "event-history-2");
+        assert_eq!(second.next_cursor_position, None);
+    }
+
+    #[tokio::test]
+    async fn business_history_list_and_detail_apply_retention_cutoff() {
+        let store = InMemoryStore::new();
+        let principal = operator("operator-history-retention");
+        let scope = HistoryScope::Tenant {
+            tenant_id: "tenant-history-retention".to_owned(),
+        };
+        let old = history_event("event-history-old", scope.clone(), 100, "idem-old");
+        let current = history_event("event-history-current", scope.clone(), 200, "idem-current");
+        store
+            .put_service_snapshot(&principal, &sealed(b"retention-state-1"), None)
+            .await
+            .unwrap();
+        store
+            .put_service_snapshot(
+                &principal,
+                &sealed(b"retention-state-2"),
+                Some(SnapshotRevision(1)),
+            )
+            .await
+            .unwrap();
+        store
+            .append_business_history(&principal, &[old.clone(), current.clone()], 0)
+            .await
+            .unwrap();
+        store
+            .put_service_snapshot(
+                &principal,
+                &sealed(b"retention-state-3"),
+                Some(SnapshotRevision(2)),
+            )
+            .await
+            .unwrap();
+        let page = store
+            .business_history(
+                &principal,
+                &BusinessHistoryQuery {
+                    scope: scope.clone(),
+                    cursor_position: None,
+                    upper_revision: None,
+                    limit: 50,
+                    kind: None,
+                    state: None,
+                    from_unix_seconds: None,
+                    to_unix_seconds: None,
+                    identifier: None,
+                    retention_before_unix_seconds: 150,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.retention_before_unix_seconds, 150);
+        assert_eq!(page.upper_revision, 3);
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].event_id, current.event_id);
+        assert_eq!(
+            page.events[0].recorded_at_unix_seconds,
+            current.recorded_at_unix_seconds
+        );
+        assert_eq!(page.events[0].event_position, 2);
+        assert!(
+            store
+                .business_history_detail(&principal, &scope, &old.event_id, 150)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let detail = match store
+            .business_history_detail(&principal, &scope, &current.event_id, 150)
+            .await
+            .unwrap()
+        {
+            Some(detail) => detail,
+            None => panic!("retained event detail is missing"),
+        };
+        assert_eq!(detail.event_id, current.event_id);
+        assert_eq!(
+            detail.recorded_at_unix_seconds,
+            current.recorded_at_unix_seconds
+        );
+        assert_eq!(detail.event_position, 2);
+    }
+
+    #[tokio::test]
+    async fn business_history_append_preserves_backfill_coverage_revision() {
+        let store = InMemoryStore::new();
+        let principal = operator("operator-history-coverage");
+        let scope = HistoryScope::Tenant {
+            tenant_id: "tenant-history-coverage".to_owned(),
+        };
+        let mut event = history_event(
+            "event-history-coverage",
+            scope.clone(),
+            200,
+            "idem-coverage",
+        );
+        event.coverage_revision = 77;
+        store
+            .append_business_history(&principal, std::slice::from_ref(&event), 0)
+            .await
+            .unwrap();
+        let stored = match store
+            .business_history_detail(&principal, &scope, &event.event_id, 0)
+            .await
+            .unwrap()
+        {
+            Some(stored) => stored,
+            None => panic!("backfill history row is missing"),
+        };
+        assert_eq!(stored.coverage_revision, 77);
+    }
+
+    #[tokio::test]
+    async fn operation_history_backfill_pages_in_stable_order() {
+        let store = InMemoryStore::new();
+        let principal = operator("operator-history-backfill");
+        store
+            .put_service_snapshot(&principal, &sealed(b"backfill-state-1"), None)
+            .await
+            .unwrap();
+        let make_operation = |suffix: &str, created_at_unix_seconds: u64| OperationRecord {
+            key: OperationKey {
+                client_id: "client-history".to_owned(),
+                application_id: "application-history".to_owned(),
+                tenant_id: "tenant-history-backfill".to_owned(),
+                api_major: "v1".to_owned(),
+                operation_kind: "backfill-test".to_owned(),
+                idempotency_key: format!("idem-{suffix}"),
+            },
+            operation_id: format!("operation-{suffix}"),
+            semantic_fingerprint_sha256: format!("sha256:{}", "a".repeat(64)),
+            created_at_unix_seconds,
+            result_bytes: format!("result-{suffix}").into_bytes(),
+        };
+        let operations = [
+            make_operation("a", 100),
+            make_operation("b", 100),
+            make_operation("c", 101),
+        ];
+        for (index, operation) in operations.iter().enumerate() {
+            store
+                .put_service_snapshot_and_operation(
+                    &principal,
+                    &sealed(format!("backfill-state-{}", index + 2).as_bytes()),
+                    SnapshotRevision(index as u64 + 1),
+                    operation,
+                    0,
+                    &[],
+                    0,
+                )
+                .await
+                .unwrap();
+        }
+        let first = store
+            .list_operations_for_history_backfill(&principal, None, None, 2)
+            .await
+            .unwrap();
+        assert_eq!(
+            first
+                .iter()
+                .map(|operation| operation.operation_id.as_str())
+                .collect::<Vec<_>>(),
+            ["operation-a", "operation-b"]
+        );
+        let second = store
+            .list_operations_for_history_backfill(
+                &principal,
+                Some(first[1].created_at_unix_seconds),
+                Some(&first[1].operation_id),
+                2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            second
+                .iter()
+                .map(|operation| operation.operation_id.as_str())
+                .collect::<Vec<_>>(),
+            ["operation-c"]
+        );
+        assert!(matches!(
+            store
+                .list_operations_for_history_backfill(
+                    &principal,
+                    None,
+                    None,
+                    crate::MAX_OPERATION_HISTORY_BACKFILL_PAGE + 1,
+                )
+                .await,
+            Err(StoreError::RecordRefused { .. })
+        ));
+        assert!(matches!(
+            store
+                .list_operations_for_history_backfill(&principal, Some(100), None, 2)
+                .await,
+            Err(StoreError::RecordRefused { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn business_history_duplicate_preflight_does_not_partially_append() {
+        let store = InMemoryStore::new();
+        let principal = operator("operator-history-atomic");
+        let scope = HistoryScope::Tenant {
+            tenant_id: "tenant-history-atomic".to_owned(),
+        };
+        let first = history_event("event-history-atomic-1", scope.clone(), 100, "idem-1");
+        store
+            .append_business_history(&principal, std::slice::from_ref(&first), 0)
+            .await
+            .unwrap();
+        let second = history_event("event-history-atomic-2", scope.clone(), 101, "idem-2");
+        assert!(matches!(
+            store
+                .append_business_history(&principal, &[second.clone(), first.clone()], 0)
+                .await,
+            Err(StoreError::IdempotencyConflict { .. })
+        ));
+        let page = store
+            .business_history(
+                &principal,
+                &BusinessHistoryQuery {
+                    scope,
+                    cursor_position: None,
+                    upper_revision: None,
+                    limit: 200,
+                    kind: None,
+                    state: None,
+                    from_unix_seconds: None,
+                    to_unix_seconds: None,
+                    identifier: None,
+                    retention_before_unix_seconds: 0,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            page.events
+                .iter()
+                .map(|event| event.event_id.as_str())
+                .collect::<Vec<_>>(),
+            ["event-history-atomic-1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn atomic_history_preflight_keeps_snapshot_operation_and_rows_unchanged() {
+        let store = InMemoryStore::new();
+        let principal = operator("operator-history-publish");
+        store
+            .put_service_snapshot(&principal, &sealed(b"history-state-1"), None)
+            .await
+            .unwrap();
+        let key = OperationKey {
+            client_id: "client-history".to_owned(),
+            application_id: "application-history".to_owned(),
+            tenant_id: "tenant-history".to_owned(),
+            api_major: "v1".to_owned(),
+            operation_kind: "history-test".to_owned(),
+            idempotency_key: "history-op-1".to_owned(),
+        };
+        let operation = OperationRecord {
+            key: key.clone(),
+            operation_id: "operation-history-1".to_owned(),
+            semantic_fingerprint_sha256: format!("sha256:{}", "a".repeat(64)),
+            created_at_unix_seconds: 100,
+            result_bytes: b"result-1".to_vec(),
+        };
+        let scope = HistoryScope::Workload {
+            client_id: "client-history".to_owned(),
+            application_id: "application-history".to_owned(),
+            tenant_id: "tenant-history".to_owned(),
+        };
+        let event = history_event(
+            "event-history-publish-1",
+            scope.clone(),
+            100,
+            "history-op-1",
+        );
+        let history = BusinessHistoryWrite {
+            events: vec![event.clone()],
+            retention_before_unix_seconds: 0,
+            registration_archive: None,
+        };
+        store
+            .put_service_snapshot_and_operation_with_history(
+                &principal,
+                &sealed(b"history-state-2"),
+                SnapshotRevision(1),
+                &operation,
+                0,
+                &[],
+                0,
+                &history,
+            )
+            .await
+            .unwrap();
+
+        let second_operation = OperationRecord {
+            key: OperationKey {
+                idempotency_key: "history-op-2".to_owned(),
+                ..key
+            },
+            operation_id: "operation-history-2".to_owned(),
+            semantic_fingerprint_sha256: format!("sha256:{}", "b".repeat(64)),
+            created_at_unix_seconds: 101,
+            result_bytes: b"result-2".to_vec(),
+        };
+        let second_event = history_event("event-history-publish-2", scope, 101, "history-op-2");
+        let invalid_history = BusinessHistoryWrite {
+            // The new row comes first specifically to prove that a later duplicate cannot leave
+            // it committed after preflight fails.
+            events: vec![second_event, event],
+            retention_before_unix_seconds: 0,
+            registration_archive: None,
+        };
+        assert!(matches!(
+            store
+                .put_service_snapshot_and_operation_with_history(
+                    &principal,
+                    &sealed(b"history-state-3"),
+                    SnapshotRevision(2),
+                    &second_operation,
+                    0,
+                    &[],
+                    0,
+                    &invalid_history,
+                )
+                .await,
+            Err(StoreError::IdempotencyConflict { .. })
+        ));
+        assert_eq!(
+            store
+                .get_service_snapshot(&principal)
+                .await
+                .unwrap()
+                .unwrap()
+                .revision,
+            SnapshotRevision(2)
+        );
+        assert!(
+            store
+                .get_operation(&principal, &second_operation.key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let page = store
+            .business_history(
+                &principal,
+                &BusinessHistoryQuery {
+                    scope: HistoryScope::Tenant {
+                        tenant_id: "tenant-history".to_owned(),
+                    },
+                    cursor_position: None,
+                    upper_revision: None,
+                    limit: 200,
+                    kind: None,
+                    state: None,
+                    from_unix_seconds: None,
+                    to_unix_seconds: None,
+                    identifier: None,
+                    retention_before_unix_seconds: 0,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].event_id, "event-history-publish-1");
+    }
+
+    #[tokio::test]
+    async fn atomic_late_failure_rolls_back_expired_operation_release() {
+        let store = InMemoryStore::new();
+        let principal = operator("operator-history-late-rollback");
+        store
+            .put_service_snapshot(&principal, &sealed(b"history-state-1"), None)
+            .await
+            .unwrap();
+        let old_key = OperationKey {
+            client_id: "client-history".to_owned(),
+            application_id: "application-history".to_owned(),
+            tenant_id: "tenant-history".to_owned(),
+            api_major: "v1".to_owned(),
+            operation_kind: "history-test".to_owned(),
+            idempotency_key: "history-old".to_owned(),
+        };
+        let old_operation = OperationRecord {
+            key: old_key.clone(),
+            operation_id: "operation-history-reused".to_owned(),
+            semantic_fingerprint_sha256: format!("sha256:{}", "a".repeat(64)),
+            created_at_unix_seconds: 1,
+            result_bytes: b"old-result".to_vec(),
+        };
+        let record = ContributionRecordWrite {
+            kind: ContributionRecordKind::Claim,
+            record_key: "tenant\u{1f}application\u{1f}claim".to_owned(),
+            scope_key: "tenant\u{1f}application\u{1f}subject".to_owned(),
+            record_bytes: b"claim-bytes".to_vec(),
+            projection: Some(projection_fields()),
+        };
+        store
+            .put_service_snapshot_and_operation(
+                &principal,
+                &sealed(b"history-state-2"),
+                SnapshotRevision(1),
+                &old_operation,
+                0,
+                std::slice::from_ref(&record),
+                0,
+            )
+            .await
+            .unwrap();
+
+        // Corrupt only the stored witness. The late chain validation occurs after the expired
+        // operation-id binding would be released on a non-transactional implementation.
+        {
+            let mut state = store.state.lock().unwrap();
+            state
+                .contribution_records
+                .get_mut(principal.as_str())
+                .unwrap()[0]
+                .record_sha256 = format!("sha256:{}", "0".repeat(64));
+        }
+        let new_key = OperationKey {
+            idempotency_key: "history-new".to_owned(),
+            ..old_key.clone()
+        };
+        let new_operation = OperationRecord {
+            key: new_key.clone(),
+            operation_id: old_operation.operation_id.clone(),
+            semantic_fingerprint_sha256: format!("sha256:{}", "b".repeat(64)),
+            created_at_unix_seconds: 2,
+            result_bytes: b"new-result".to_vec(),
+        };
+        assert!(matches!(
+            store
+                .put_service_snapshot_and_operation(
+                    &principal,
+                    &sealed(b"history-state-3"),
+                    SnapshotRevision(2),
+                    &new_operation,
+                    2,
+                    &[],
+                    1,
+                )
+                .await,
+            Err(StoreError::Backend { .. })
+        ));
+        assert!(
+            store
+                .get_operation(&principal, &old_key)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .get_operation(&principal, &new_key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let state = store.state.lock().unwrap();
+        assert_eq!(
+            state
+                .service_snapshots
+                .get(principal.as_str())
+                .unwrap()
+                .revision,
+            SnapshotRevision(2)
+        );
+        assert_eq!(
+            state
+                .operation_ids
+                .get(&(principal.to_string(), old_operation.operation_id.clone())),
+            Some(&old_key)
+        );
+    }
+
+    #[tokio::test]
+    async fn registration_archive_decision_copies_deadline_and_metadata() {
+        let store = InMemoryStore::new();
+        let principal = operator("operator-history-archive");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        store
+            .put_service_snapshot(&principal, &sealed(b"archive-state-1"), None)
+            .await
+            .unwrap();
+        let make_operation =
+            |idempotency_key: &str, operation_id: &str, created_at_unix_seconds: u64| {
+                OperationRecord {
+                    key: OperationKey {
+                        client_id: "client-history-manager".to_owned(),
+                        application_id: "application-history-manager".to_owned(),
+                        tenant_id: "tenant-history-archive".to_owned(),
+                        api_major: "v1".to_owned(),
+                        operation_kind: "registration-request".to_owned(),
+                        idempotency_key: idempotency_key.to_owned(),
+                    },
+                    operation_id: operation_id.to_owned(),
+                    semantic_fingerprint_sha256: format!("sha256:{}", "a".repeat(64)),
+                    created_at_unix_seconds,
+                    result_bytes: b"archive-result".to_vec(),
+                }
+            };
+        let filing = RegistrationArchiveRecord {
+            operator_principal: principal.to_string(),
+            scope_tenant_id: Some("tenant-history-archive".to_owned()),
+            request_id: "request-history-archive".to_owned(),
+            application_id: "application-history-archive".to_owned(),
+            key_id: "key-history-archive".to_owned(),
+            verifying_key: [7_u8; 32],
+            contact: "applicant@example.test".to_owned(),
+            subjects: vec!["subject-history-archive".to_owned()],
+            filed_at_unix_seconds: now,
+            pending_expires_at_unix_seconds: now + 200,
+            retention_deadline_unix_seconds: now + 1_000,
+            provenance: "atomic-operation".to_owned(),
+            coverage_revision: 2,
+            decision: None,
+        };
+        store
+            .put_service_snapshot_and_operation_with_history(
+                &principal,
+                &sealed(b"archive-state-2"),
+                SnapshotRevision(1),
+                &make_operation("archive-file", "archive-file-operation", 100),
+                0,
+                &[],
+                0,
+                &BusinessHistoryWrite {
+                    events: Vec::new(),
+                    retention_before_unix_seconds: 0,
+                    registration_archive: Some(filing.clone()),
+                },
+            )
+            .await
+            .unwrap();
+        let decided = RegistrationArchiveRecord {
+            retention_deadline_unix_seconds: now + 2_000,
+            provenance: "atomic-operation".to_owned(),
+            coverage_revision: 3,
+            decision: Some(RegistrationArchiveDecision {
+                status: "approved".to_owned(),
+                decided_by_client_id: "client-history-manager".to_owned(),
+                decided_at_unix_seconds: now + 150,
+                operation_id: "archive-approve-operation".to_owned(),
+                reason: None,
+                approved_client_id: Some("client-history-archive".to_owned()),
+                approved_workload_id: Some("workload-history-archive".to_owned()),
+                tenant_id: Some("tenant-history-archive".to_owned()),
+            }),
+            ..filing.clone()
+        };
+        store
+            .put_service_snapshot_and_operation_with_history(
+                &principal,
+                &sealed(b"archive-state-3"),
+                SnapshotRevision(2),
+                &make_operation("archive-approve", "archive-approve-operation", now + 150),
+                0,
+                &[],
+                0,
+                &BusinessHistoryWrite {
+                    events: Vec::new(),
+                    retention_before_unix_seconds: 0,
+                    registration_archive: Some(decided.clone()),
+                },
+            )
+            .await
+            .unwrap();
+        let archives = store
+            .registration_archives(
+                &principal,
+                &filing.application_id,
+                &filing.key_id,
+                &filing.verifying_key,
+            )
+            .await
+            .unwrap();
+        assert_eq!(archives, vec![decided]);
     }
 
     #[tokio::test]

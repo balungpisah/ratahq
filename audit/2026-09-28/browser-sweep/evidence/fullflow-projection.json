@@ -1,0 +1,5 @@
+{
+  "consumer-projection-result": {
+    "text": "Projection read.\n\nBody\n{\"counts_by_type\":{\"learning:self-declared-skill/v1\":{\"active\":1,\"disputed\":0}},\"coverage_states\":[\"observed-activity\"],\"next_cursor\":null,\"owner_presentation_grant_id\":\"owner-grant-browser-fullflow\",\"period\":{\"ends_at_unix_seconds\":1790639999,\"starts_at_unix_seconds\":1790553600},\"purpose\":\"living_record\",\"recipient\":\"context-browser-fullflow\",\"signals\":[{\"claim\":{\"assisted_by\":null,\"basis\":null,\"category\":\"self_declaration\",\"claim_id\":\"receipt-browser-fullflow\",\"claim_text\":"
+  }
+}

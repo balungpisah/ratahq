@@ -1,0 +1,8 @@
+{
+  "activity-feed": {
+    "text": "10:42:52Z\noperator\nonboard application-local-demo refused application-onboarding-closed\nrqh-1ef28a1662f8faf1\n10:40:03Z\noperator\nregistration-approve browser-sweep-app accepted\nop 258d9bc83a5b\u2026"
+  },
+  "activity-empty": {
+    "text": "No events match this filter."
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:business-history-detail-response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["event", "detail"],
+  "properties": {
+    "event": {"$ref": "business-history-event.schema.json"},
+    "detail": {"$ref": "business-history-summary.schema.json"}
+  }
+}

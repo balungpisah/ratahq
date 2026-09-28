@@ -1,0 +1,27 @@
+[
+  {
+    "path": "/consumer/config",
+    "status": 200,
+    "body": "{\"token_audience\":\"https://api.ratahq.test/api/v1/token\"}"
+  },
+  {
+    "path": "/consumer/typed-claims",
+    "status": 200,
+    "body": "{\"result\":{\"claim_id\":\"receipt-browser-newclient\",\"operation_id\":\"181540be328fff714a2b870eaf87ee950fc3c0fb366dc01a2ffb10af7161e0a3\",\"participation_epoch\":1,\"state\":\"active\"}}"
+  },
+  {
+    "path": "/consumer/dispute-state",
+    "status": 404,
+    "body": "{\"type\":\"about:blank\",\"title\":\"Not Found\",\"status\":404,\"code\":\"claim-not-found\",\"detail\":\"claim is not admitted for this workload\",\"request_id\":\"rqh-f516323998185a94\"}"
+  },
+  {
+    "path": "/consumer/projection",
+    "status": 422,
+    "body": "{\"type\":\"about:blank\",\"title\":\"Unprocessable Entity\",\"status\":422,\"code\":\"owner-presentation-refused\",\"detail\":\"no admitted claim binds this subject, purpose, recipient, period, and owner-presented grant\",\"request_id\":\"rqh-5a1b2dac7d7d3587\"}"
+  },
+  {
+    "path": "/consumer/lifecycle-events",
+    "status": 404,
+    "body": "{\"type\":\"about:blank\",\"title\":\"Not Found\",\"status\":404,\"code\":\"claim-not-found\",\"detail\":\"target claim is not admitted for this workload\",\"request_id\":\"rqh-d674cf2f760d963e\"}"
+  }
+]

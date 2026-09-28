@@ -1,0 +1,10 @@
+{
+  "consumer-client-id": {
+    "text": "",
+    "value": "client-remedy-564af21f7b",
+    "disabled": false
+  },
+  "consumer-unlock-result": {
+    "text": "Unlocked and verified.\n\nClient\nclient-remedy-564af21f7b\nProof expires\n2026-09-28T16:06:58.000Z\nScope\ntrust-submit\nNote\neach action below signs its own fresh proof\nRecovery\nready\nFull JSON response"
+  }
+}

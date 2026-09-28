@@ -1,0 +1,5 @@
+{
+  "consumer-projection-result": {
+    "text": "Projection read.\n\nBody\n{\"counts_by_type\":{\"collaboration:task-completed/v1\":{\"active\":1,\"disputed\":0},\"community:appreciation/v1\":{\"active\":2,\"disputed\":0},\"inference:follow-through-pattern/v1\":{\"active\":0,\"disputed\":1},\"learning:course-credential/v1\":{\"active\":1,\"disputed\":0},\"learning:self-declared-skill/v1\":{\"active\":1,\"disputed\":0},\"marketplace:delivery-review/v1\":{\"active\":1,\"disputed\":0}},\"coverage_states\":[\"observed-activity\"],\"next_cursor\":null,\"owner_presentation_grant_id\":\"owner-grant-loc"
+  }
+}

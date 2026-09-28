@@ -1,0 +1,5 @@
+{
+  "lifecycle-result": {
+    "text": "Lifecycle change accepted\n\nClient\nclient-browser-sweep-app\nAction\ndisable-authority\nOperation\nc9e1d87ee283a7397729fc8722d1ba2d78e2ed1ecd403aaaa6719366527ff3da\nState\nnot reported\nEpochs now\nclient 2 \u00b7 key 2 \u00b7 grant 2\nRequest\nrqh-87b669de7966467a\nRaw response"
+  }
+}

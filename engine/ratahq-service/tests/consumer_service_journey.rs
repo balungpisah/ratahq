@@ -19,11 +19,12 @@ use ratahq_engine::{
 };
 use ratahq_identity::HandleDerivationKey;
 use ratahq_service::{
-    AffectedParties, ApplicationActivationDecision, ApprovedConsumerPackage, ClientLifecycleAction,
-    ClientLifecycleCommand, ConsumerSubmissionCommand, ContributionClaimEnvelope,
-    ContributionClaimState, ContributionClaimType, ContributionEvidenceKind,
-    ContributionLifecycleEvent, ContributionLifecycleKind, ContributionOrigin, ContributionPeriod,
-    ContributionPurpose, ContributionSensitivity, InitialManagementAuthority, LocalGenesisApproval,
+    AffectedParties, ApplicationActivationDecision, ApprovedConsumerPackage,
+    BusinessHistoryRequest, ClientLifecycleAction, ClientLifecycleCommand,
+    ConsumerSubmissionCommand, ContributionClaimEnvelope, ContributionClaimState,
+    ContributionClaimType, ContributionEvidenceKind, ContributionLifecycleEvent,
+    ContributionLifecycleKind, ContributionOrigin, ContributionPeriod, ContributionPurpose,
+    ContributionSensitivity, InitialManagementAuthority, LocalGenesisApproval,
     ManagementOnboardingCommand, OwnerPresentedProjectionRequest, PersistedService,
     RegistrationDecision, RegistrationDecisionCommand, RegistrationFilingCommand, RetentionPolicy,
     ServiceConfig, ServiceError, SnapshotInput, SubmitLifecycleEventCommand,
@@ -35,7 +36,7 @@ use ratahq_service::{
     custody::CustodyMaterial,
     service::InstanceId,
 };
-use ratahq_store::{ContributionRecordKind, InMemoryStore, Store};
+use ratahq_store::{BusinessEventKind, ContributionRecordKind, InMemoryStore, Store};
 use ratahq_tenancy::{
     GenesisDeploymentId, GenesisIdentity, GenesisRegistryPlan,
     domain::{
@@ -3946,14 +3947,15 @@ async fn expired_operation_rows_are_absent_before_the_purge_reaches_them() {
         service.submit_trust_input(&late, submission("expiry"), later).await,
         Err(ServiceError::ClientAuth(error)) if error.code() == "idempotency-window-stale"
     ));
-    // The expired row no longer binds its key: reuse with a new meaning commits fresh,
-    // before the purge reaches the row, and leaves the service usable.
+    // The receipt has expired, so this fresh timestamp is a new semantic generation under the
+    // same scoped key. Its operation/history identity must differ from the retained generation.
     let mut reused = submission("expiry");
     reused.created_at_unix_seconds = later;
     let fresh = service
         .submit_trust_input(&late, reused, later)
         .await
         .unwrap();
+    assert_ne!(original.result.operation_id, fresh.result.operation_id);
     assert!(!service.is_poisoned());
     assert!(
         service
@@ -3967,10 +3969,52 @@ async fn expired_operation_rows_are_absent_before_the_purge_reaches_them() {
             .unwrap()
             .is_some()
     );
+    let history = service
+        .consumer_business_history(
+            &late,
+            BusinessHistoryRequest {
+                limit: Some(20),
+                ..BusinessHistoryRequest::default()
+            },
+            later,
+        )
+        .await
+        .unwrap();
+    let operation_ids: BTreeSet<_> = history
+        .events
+        .iter()
+        .filter(|event| event.kind == BusinessEventKind::ClaimSubmitted)
+        .filter_map(|event| event.operation_id.as_deref())
+        .collect();
+    assert!(operation_ids.contains(original.result.operation_id.as_str()));
+    assert!(operation_ids.contains(fresh.result.operation_id.as_str()));
+    assert_eq!(operation_ids.len(), 2);
+
+    // The new receipt binds the reused key to this generation. A changed payload under that
+    // retained receipt is a regular 409 and leaves the service ready for the next fresh key.
+    let mut changed = submission("expiry");
+    changed.created_at_unix_seconds = later;
+    changed.snapshot.observations[0].affirmative = 4;
+    let revision_before_conflict = service.revision();
+    assert!(matches!(
+        service.submit_trust_input(&late, changed, later).await,
+        Err(ServiceError::ConsumerRefused {
+            code: "idempotency-conflict",
+            ..
+        })
+    ));
+    assert_eq!(service.revision(), revision_before_conflict);
+    assert!(!service.is_poisoned());
+
     let mut unrelated = submission("after-expiry");
     unrelated.created_at_unix_seconds = later;
-    service
+    let unrelated_result = service
         .submit_trust_input(&late, unrelated, later)
         .await
         .unwrap();
+    assert!(!service.is_poisoned());
+    assert_ne!(
+        fresh.result.operation_id,
+        unrelated_result.result.operation_id
+    );
 }

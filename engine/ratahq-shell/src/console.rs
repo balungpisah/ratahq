@@ -133,13 +133,17 @@ impl Activity {
     }
 }
 
-/// One management submission made through this shell. `action` is `onboard` or
-/// `client-lifecycle`; `application_id` is the subject (application id for onboard,
-/// client id for lifecycle).
+/// One management submission made through this shell. `action` identifies the
+/// write, `application_id` is its subject, and `request_id_param` carries the
+/// resource identifier needed by a typed follow-up lookup when one exists.
 #[derive(Clone, Debug, Serialize)]
 pub struct OperationEntry {
     pub action: &'static str,
     pub application_id: String,
+    /// The resource identifier needed by a typed follow-up lookup. Registration
+    /// decisions use this for `/operator/registration-requests/{request_id}`;
+    /// it is retained independently of the queue currently shown in the UI.
+    pub request_id_param: Option<String>,
     pub submitted_at_unix_ms: u64,
     pub outcome: &'static str,
     pub status: u16,
@@ -150,11 +154,13 @@ pub struct OperationEntry {
     pub last_checked_at_unix_ms: Option<u64>,
 }
 
-/// One journaled management write: `action` is `onboard` or `client-lifecycle`,
-/// `subject` the application or client id it targeted.
+/// One journaled management write. `subject` is the application or client id it
+/// targeted; `request_id_param` is an optional typed resource identifier kept
+/// with the entry so browser reloads do not depend on a transient queue map.
 pub struct ManagementRecord<'a> {
     pub action: &'static str,
     pub subject: &'a str,
+    pub request_id_param: Option<&'a str>,
     pub status: u16,
     pub code: Option<String>,
     pub request_id: &'a str,
@@ -461,6 +467,7 @@ impl Console {
         self.record_management(ManagementRecord {
             action: "onboard",
             subject: application_id,
+            request_id_param: None,
             status,
             code,
             request_id,
@@ -474,6 +481,7 @@ impl Console {
         let ManagementRecord {
             action,
             subject,
+            request_id_param,
             status,
             code,
             request_id,
@@ -482,9 +490,11 @@ impl Console {
         } = record;
         let outcome = management_outcome(status, code.as_deref());
         let application_id = bounded_text(subject);
+        let request_id_param = request_id_param.map(bounded_text);
         let entry = OperationEntry {
             action,
             application_id: application_id.clone(),
+            request_id_param,
             submitted_at_unix_ms: now_unix_ms(),
             outcome,
             status,

@@ -1,0 +1,23 @@
+[link @1 href=http://127.0.0.1:56027/operator#console] Skip to console
+  [text] Skip to console
+[banner]
+  [link @2 href=http://127.0.0.1:56027/operator] RataHQ operator console home
+    [text] RataHQ
+  [nav] Surface
+    [text] Operator
+[main]
+  [form]
+    [h1] Operator token required
+      [text] Operator token required
+    [p]
+      [text] Enter the operator secret once. The shell exchanges it for a session cookie and clears it from this page immediately. It is never stored in the browser, put in a URL, or saved elsewhere.
+    [text] Operator token
+    [input @3] Operator token
+    [btn @4] Unlock console
+      [text] Unlock console
+    [text] The session ended. Log in again.
+[footer]
+  [p]
+    [text] RataHQ shell · operator console
+  [p]
+    [text] Read-only telemetry comes from this shell and the management origin. Workload credentials never reach the browser.

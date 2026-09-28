@@ -1,0 +1,16 @@
+{
+  "passport-results": {
+    "text": "subject-demo-alex\n\nliving_record for context-local-demo\n\n1 signal on this page. Counts cover the full authorized selection and are not a ranking.\n\nCoverage states: observed-activity\n\ncollaboration:task-completed/v1\nactive 1\ndisputed 0\ncommunity:appreciation/v1\nactive 2\ndisputed 1\ninference:follow-through-pattern/v1\nactive 0\ndisputed 1\nlearning:course-credential/v1\nactive 1\ndisputed 0\nlearning:self-declared-skill/v1\nactive 1\ndisputed 0\nmarketplace:delivery-review/v1\nactive 1\ndisputed 0\ncommunity:appreciation/v1\n\nClaim receipt-browser-double-submit \u00b7 category reaction \u00b7 evidence human-testimony\n\nAlex's context note helped me make a safer decision.\n\nactive\nOrigin\nhuman\nWitness source\napplication-local-demo\nActor\nsubject-demo-morgan\nContext\ncontext-local-demo\nKnown gaps\nthe response describes one member's experience\nEvidence\n[\"demo://community/decision-notes/42\"]\nRaw signal and provenance 1"
+  },
+  "passport-page-status": {
+    "text": "After cursor: start \u00b7 next cursor: receipt-browser-double-submit"
+  },
+  "passport-next": {
+    "text": "Next page",
+    "value": "",
+    "disabled": false
+  },
+  "response-status": {
+    "text": "200 OK"
+  }
+}

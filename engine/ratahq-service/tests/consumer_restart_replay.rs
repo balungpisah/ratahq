@@ -65,7 +65,7 @@ const OPERATOR: &str = "operator-complete-state";
 const ATTEMPT: &str = "attempt-complete-state";
 const NOW: u64 = 2_000;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct SharedStore {
     inner: Arc<InMemoryStore>,
     block_service_put: Arc<AtomicBool>,
@@ -82,6 +82,26 @@ struct SharedStore {
     contribution_page_override: Arc<Mutex<Option<ratahq_store::ContributionProjectionPage>>>,
     block_projection: Arc<AtomicBool>,
     projection_release: Arc<tokio::sync::Notify>,
+}
+
+impl Default for SharedStore {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(InMemoryStore::new_with_clock(NOW)),
+            block_service_put: Arc::new(AtomicBool::new(false)),
+            fail_before_commit: Arc::new(AtomicBool::new(false)),
+            fail_after_service_put: Arc::new(AtomicBool::new(false)),
+            fail_reads_after_service_put: Arc::new(AtomicBool::new(false)),
+            fail_service_reads: Arc::new(AtomicBool::new(false)),
+            get_operation_calls: Arc::new(AtomicUsize::new(0)),
+            contribution_read_calls: Arc::new(AtomicUsize::new(0)),
+            fail_contribution_reads: Arc::new(AtomicBool::new(false)),
+            contribution_records_override: Arc::new(Mutex::new(None)),
+            contribution_page_override: Arc::new(Mutex::new(None)),
+            block_projection: Arc::new(AtomicBool::new(false)),
+            projection_release: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
 }
 
 impl SharedStore {
@@ -255,6 +275,53 @@ impl Store for SharedStore {
         }
         Ok(outcome)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn put_service_snapshot_and_operation_with_history(
+        &self,
+        operator: &OperatorPrincipal,
+        snapshot: &SealedServiceSnapshot,
+        expected: SnapshotRevision,
+        operation: &OperationRecord,
+        prune_before_unix_seconds: u64,
+        records: &[ratahq_store::ContributionRecordWrite],
+        expected_record_count: u64,
+        history: &ratahq_store::BusinessHistoryWrite,
+    ) -> Result<AtomicServiceOperationOutcome, StoreError> {
+        if self.block_service_put.load(Ordering::SeqCst) {
+            pending::<()>().await;
+        }
+        if self.fail_before_commit.swap(false, Ordering::SeqCst) {
+            return Err(StoreError::NotCommitted {
+                reason: "injected pre-commit atomic failure".to_owned(),
+            });
+        }
+        let outcome = self
+            .inner
+            .put_service_snapshot_and_operation_with_history(
+                operator,
+                snapshot,
+                expected,
+                operation,
+                prune_before_unix_seconds,
+                records,
+                expected_record_count,
+                history,
+            )
+            .await?;
+        if self.fail_after_service_put.swap(false, Ordering::SeqCst) {
+            if self
+                .fail_reads_after_service_put
+                .swap(false, Ordering::SeqCst)
+            {
+                self.fail_service_reads.store(true, Ordering::SeqCst);
+            }
+            return Err(StoreError::Backend {
+                reason: "injected lost atomic acknowledgement".to_owned(),
+            });
+        }
+        Ok(outcome)
+    }
     async fn list_contribution_records(
         &self,
         operator: &OperatorPrincipal,
@@ -389,6 +456,24 @@ impl Store for SharedStore {
             });
         }
         self.inner.get_operation_by_id(operator, operation_id).await
+    }
+    async fn registration_archives(
+        &self,
+        operator: &OperatorPrincipal,
+        application_id: &str,
+        key_id: &str,
+        verifying_key: &[u8; 32],
+    ) -> Result<Vec<ratahq_store::RegistrationArchiveRecord>, StoreError> {
+        self.inner
+            .registration_archives(operator, application_id, key_id, verifying_key)
+            .await
+    }
+    async fn put_registration_archive(
+        &self,
+        operator: &OperatorPrincipal,
+        archive: &ratahq_store::RegistrationArchiveRecord,
+    ) -> Result<(), StoreError> {
+        self.inner.put_registration_archive(operator, archive).await
     }
     async fn put_snapshot(&self, value: &ObservationSnapshot) -> Result<(), StoreError> {
         self.inner.put_snapshot(value).await
@@ -2807,6 +2892,16 @@ async fn registration_queue_survives_restart() {
         decided.result.client_id.as_deref(),
         Some("client-application-restart-applicant")
     );
+    drop(second);
+    let third = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    let decided_view = third
+        .registration_request(&fixture.manager, &filed.result.request_id, NOW)
+        .await
+        .unwrap();
+    assert_eq!(decided_view.status, "approved");
+    assert_eq!(decided_view.application_id, "application-restart-applicant");
 }
 
 #[tokio::test]

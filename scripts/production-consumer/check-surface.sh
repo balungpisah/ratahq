@@ -23,6 +23,13 @@ openapi = json.loads(openapi_path.read_text(encoding="utf-8"))
 
 expected = {
     "/token",
+    "/history",
+    "/history/detail",
+    "/management/history",
+    "/management/history/{event_id}",
+    "/management/clients",
+    "/registration-status/challenge",
+    "/registration-status",
     "/management/applications",
     "/management/clients/{client_id}/lifecycle",
     "/management/operations/{operation_id}",
@@ -37,6 +44,29 @@ expected = {
     "/management/registration-requests/{request_id}/approve",
     "/management/registration-requests/{request_id}/refuse",
 }
+expected_methods = {
+    "/token": "post",
+    "/history": "post",
+    "/history/detail": "post",
+    "/management/history": "get",
+    "/management/history/{event_id}": "get",
+    "/management/clients": "get",
+    "/registration-status/challenge": "post",
+    "/registration-status": "post",
+    "/management/applications": "post",
+    "/management/clients/{client_id}/lifecycle": "post",
+    "/management/operations/{operation_id}": "get",
+    "/management/client-lifecycle-operations/{operation_id}": "get",
+    "/contribution/typed-claims": "post",
+    "/contribution/lifecycle-events": "post",
+    "/passport/subjects/{subject}/projection": "get",
+    "/contribution/claims/{claim_id}/dispute-state": "get",
+    "/registration-requests": "post",
+    "/management/registration-requests": "get",
+    "/management/registration-requests/{request_id}": "get",
+    "/management/registration-requests/{request_id}/approve": "post",
+    "/management/registration-requests/{request_id}/refuse": "post",
+}
 documented = set(openapi.get("paths", {}))
 if documented != expected:
     raise SystemExit(
@@ -50,6 +80,26 @@ if routes != expected:
         "PRODUCTION_CONSUMER_SURFACE_REFUSED: router path set drift: "
         f"missing={sorted(expected-routes)} extra={sorted(routes-expected)}"
     )
+
+for path, method in expected_methods.items():
+    operation = openapi["paths"].get(path, {}).get(method)
+    if operation is None:
+        raise SystemExit(
+            f"PRODUCTION_CONSUMER_SURFACE_REFUSED: OpenAPI method drift: {method.upper()} {path}"
+        )
+    route_pattern = rf'\.route\(\s*"{re.escape(path)}"\s*,\s*{method}\s*\('
+    if re.search(route_pattern, source, flags=re.DOTALL) is None:
+        raise SystemExit(
+            f"PRODUCTION_CONSUMER_SURFACE_REFUSED: router method drift: {method.upper()} {path}"
+        )
+
+    is_public = path in {"/token", "/registration-status/challenge", "/registration-status"}
+    expected_security = [] if is_public else [{"workloadBearer": []}]
+    if operation.get("security", []) != expected_security:
+        raise SystemExit(
+            f"PRODUCTION_CONSUMER_SURFACE_REFUSED: security drift: {method.upper()} {path} "
+            f"expected={expected_security!r} found={operation.get('security', [])!r}"
+        )
 nests = re.findall(r'\.nest\(\s*"([^"]+)"', source)
 if nests != ["/api/v1"]:
     raise SystemExit(

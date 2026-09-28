@@ -1,0 +1,29 @@
+[
+  {
+    "command": [
+      "bash",
+      "scripts/production-consumer/run-scoped-gates.sh",
+      "contract",
+      "public-contract",
+      "surface",
+      "config",
+      "runbook",
+      "readiness",
+      "reviews",
+      "diff-hygiene",
+      "contract-audit",
+      "observability"
+    ],
+    "exit_code": 0,
+    "log": "evidence/contracts-final.log"
+  },
+  {
+    "command": [
+      "bash",
+      "scripts/production-consumer/check-packaging.sh"
+    ],
+    "exit_code": 0,
+    "log": "evidence/contracts-1.log",
+    "note": "Packaging gate passed in the earlier grouped run; subsequent contract-audit failure was fixed and separately rerun in contracts-final.log."
+  }
+]

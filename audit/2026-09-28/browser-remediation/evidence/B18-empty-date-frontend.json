@@ -1,0 +1,7 @@
+{
+  "transport": "mocked; static document only",
+  "requests": [],
+  "result": "Fetch a page to inspect authorized signals, provenance, lifecycle state, and raw claim JSON.",
+  "startInvalid": null,
+  "focus": "passport-start"
+}

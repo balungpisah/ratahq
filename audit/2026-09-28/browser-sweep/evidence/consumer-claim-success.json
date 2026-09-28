@@ -1,0 +1,15 @@
+{
+  "consumer-claim-result": {
+    "text": ""
+  },
+  "consumer-claim-id": {
+    "text": "",
+    "value": "",
+    "disabled": false
+  },
+  "consumer-event": {
+    "text": "",
+    "value": "",
+    "disabled": false
+  }
+}

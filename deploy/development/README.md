@@ -20,6 +20,22 @@ killed inside its own cgroup rather than by the kernel choosing a victim. Measur
 of the release images is an order of magnitude below these ceilings;
 `scripts/production-consumer/check-packaging.sh` asserts them on the rendered configuration.
 
+## Business history and applicant status
+
+The API records committed business actions and retains registration status independently of
+shorter operation-replay retention. Set `RATAHQ_HISTORY_RETENTION_SECONDS` in the Compose
+`.env` to override the default 31,536,000 seconds (365 days); the supported range is 1 through
+315,360,000 seconds. Invalid values refuse startup. Expired history is hidden immediately,
+with bounded physical cleanup on writes. The original downloaded applicant credential file
+proves access to pending, approved, refused or expired registration status; it is never uploaded.
+
+Upgrade through the embedded additive migrations 0002 and 0003 and the matching runtime grants.
+Migration 0003 preserves history pagination positions after retention removes all prior events.
+Recoverable older operations are marked with backfill provenance; pruned actions cannot be
+recreated. Keep a history-writing backend during a UI rollback. See the
+[browser remediation rollout](../../audit/2026-09-28/browser-remediation/ROLLOUT.md) for the
+backup, restore, rollout and rollback sequence.
+
 ## Edge policy
 
 Compose publishes the edge on the host's public address (`0.0.0.0` and `[::]`, tcp/80, tcp/443,
@@ -43,6 +59,11 @@ Caddy's local CA. It exposes exactly:
   `Idempotency-Key`; queue reads and decisions stay management-only. At most 100 requests wait
   undecided; one still undecided 7 days after filing lapses, stops holding a slot, and drops out
   of queue reads (its filing receipt stays in the operation ledger, and the applicant may refile);
+- `POST /api/v1/registration-status/challenge` and `POST /api/v1/registration-status`, a separate
+  proof-only applicant status boundary. Challenge issuance is uniform and the consumed proof grants
+  status lookup only; it cannot mint a workload token or recover a seed;
+- `POST /api/v1/history` and `/api/v1/history/detail`, authenticated by a scoped workload bearer
+  and limited to redacted committed business history;
 - `GET /api/v1/passport/subjects/{subject}/projection`, authenticated by a scoped bearer token and
   bound by grant, purpose, recipient, and period query parameters;
 - `GET /api/v1/contribution/claims/{claim_id}/dispute-state`, authenticated by a scoped bearer token.
@@ -106,11 +127,13 @@ in the cloud. The shell edge forwards only:
 - `GET /` (landing, zero scripts), `/static/*` (the shell serves `app.js` and `app.css`),
   `/healthz`, and `/readyz`;
 - `GET /workbench` (integration workbench document and `app.js` surface);
-- `GET /join` and `POST /join/requests` (self-service filing; the shell serves `join.js`);
+- `GET /join`, `POST /join/requests`, `POST /join/status/challenge`, and `POST /join/status`
+  (self-service filing and credential-file status proof; the shell serves `join.js`);
 - `GET /consumer`, `GET /consumer/config` (approved-consumer console; the shell serves
   `consumer.js`; both pages share the wrapped `/static/noble-ed25519.js` bundle);
 - `POST /consumer/verify`, `/consumer/typed-claims`, `/consumer/lifecycle-events`,
-  `/consumer/projection`, `/consumer/dispute-state` (one caller-signed assertion per call,
+  `/consumer/projection`, `/consumer/dispute-state`, `/consumer/history`, and
+  `/consumer/history/detail` (one caller-signed assertion per call,
   exchanged once);
 - `POST /demo/contribution/typed-claims`;
 - `POST /demo/contribution/lifecycle-events`;

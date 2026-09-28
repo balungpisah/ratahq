@@ -1,0 +1,17 @@
+[
+  {
+    "text": "Skip to registration",
+    "href": "#main",
+    "targetExists": true
+  },
+  {
+    "text": "Request",
+    "href": "#request",
+    "targetExists": true
+  },
+  {
+    "text": "Check status",
+    "href": "#status",
+    "targetExists": true
+  }
+]

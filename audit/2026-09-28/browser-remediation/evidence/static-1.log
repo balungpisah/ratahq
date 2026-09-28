@@ -1,0 +1,23 @@
+[
+  {
+    "document": "landing",
+    "problems": []
+  },
+  {
+    "document": "index",
+    "problems": []
+  },
+  {
+    "document": "join",
+    "problems": []
+  },
+  {
+    "document": "consumer",
+    "problems": []
+  },
+  {
+    "document": "operator",
+    "problems": []
+  }
+]
+STATIC_DOCUMENT_SEMANTICS_OK

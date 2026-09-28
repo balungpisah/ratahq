@@ -1,0 +1,52 @@
+[
+  {
+    "text": "Skip to console",
+    "href": "#main",
+    "targetExists": true
+  },
+  {
+    "text": "Overview",
+    "href": "#overview",
+    "targetExists": true
+  },
+  {
+    "text": "Submit claim",
+    "href": "#claim",
+    "targetExists": true
+  },
+  {
+    "text": "Lifecycle",
+    "href": "#lifecycle",
+    "targetExists": true
+  },
+  {
+    "text": "Passport",
+    "href": "#passport",
+    "targetExists": true
+  },
+  {
+    "text": "History",
+    "href": "#history",
+    "targetExists": true
+  },
+  {
+    "text": "Open claim composer",
+    "href": "#claim",
+    "targetExists": true
+  },
+  {
+    "text": "Open lifecycle",
+    "href": "#lifecycle",
+    "targetExists": true
+  },
+  {
+    "text": "Open passport",
+    "href": "#passport",
+    "targetExists": true
+  },
+  {
+    "text": "Open history",
+    "href": "#history",
+    "targetExists": true
+  }
+]

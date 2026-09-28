@@ -1,0 +1,7 @@
+== Production Consumer Path v1 gate: readiness ==
+PRODUCTION_CONSUMER_READINESS_OK
+== Production Consumer Path v1 gate: reviews ==
+PRODUCTION_CONSUMER_REVIEWS_OK
+== Production Consumer Path v1 gate: observability ==
+PRODUCTION_CONSUMER_OBSERVABILITY_OK
+PRODUCTION_CONSUMER_SCOPED_GATES_OK (3 selected gates)

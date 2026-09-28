@@ -1,0 +1,16 @@
+{
+  "response-status": {
+    "text": "Not received"
+  },
+  "response-output": {
+    "text": "Waiting for the BFF response."
+  },
+  "dispute-summary": {
+    "text": "No lifecycle state read yet."
+  },
+  "lifecycle-body": {
+    "text": "",
+    "value": "{\n  \"event\": {\n    \"event_id\": \"event-demo-dispute-920082fdba4a4bf2\",\n    \"target_claim_id\": \"receipt-demo-e82dc2d453079efa\",\n    \"kind\": \"Dispute\",\n    \"actor\": \"subject-demo-alex\",\n    \"reason\": \"subject requested review of the claim\",\n    \"occurred_at_unix_seconds\": 1790591860,\n    \"replacement_claim_id\": null\n  }\n}",
+    "disabled": false
+  }
+}

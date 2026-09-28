@@ -1,0 +1,8 @@
+{
+  "consumer-event-result": {
+    "text": "Event submitted.\n\nOperation\n2c274634dafe32d7eca333c9600be89017c5cba274a7ff3effa2e8281e61ed16"
+  },
+  "consumer-dispute-result": {
+    "text": "Dispute state read.\n\nState\ndisputed"
+  }
+}

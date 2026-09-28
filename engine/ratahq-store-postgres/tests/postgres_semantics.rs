@@ -37,11 +37,13 @@ use ratahq_engine::{
     SnapshotEpoch, SourceHopReceipt, SubjectId, TraceAtom,
 };
 use ratahq_store::{
-    AtomicServiceOperationOutcome, ContributionProjectionCounts, ContributionProjectionFields,
-    ContributionProjectionQuery, ContributionProjectionState, ContributionRecordKind,
-    ContributionRecordWrite, EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload,
-    EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceTransitionEnvelope,
-    MAX_OPERATION_PURGE_PER_COMMIT, OperationKey, OperationRecord, SealedContinuityRoster,
+    AtomicServiceOperationOutcome, BusinessEventKind, BusinessEventSummary, BusinessHistoryEvent,
+    BusinessHistoryQuery, BusinessHistoryWrite, ContributionProjectionCounts,
+    ContributionProjectionFields, ContributionProjectionQuery, ContributionProjectionState,
+    ContributionRecordKind, ContributionRecordWrite, EvidenceDeliveryKey, EvidenceErasureRequest,
+    EvidencePayload, EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceTransitionEnvelope,
+    HistoryScope, HistoryTarget, MAX_OPERATION_PURGE_PER_COMMIT, OperationKey, OperationRecord,
+    RegistrationArchiveDecision, RegistrationArchiveRecord, SealedContinuityRoster,
     SealedServiceSnapshot, SnapshotRevision, Store, StoreError, StoreEvent, StoredContinuityRoster,
     bytes_sha256,
 };
@@ -289,6 +291,14 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
         format!(
             "GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".continuity_rosters TO \"{role}\""
         ),
+        format!("GRANT SELECT, INSERT, DELETE ON \"{schema}\".business_history TO \"{role}\""),
+        format!(
+            "GRANT SELECT, INSERT, UPDATE ON \"{schema}\".business_history_high_water TO \"{role}\""
+        ),
+        format!(
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".registration_archives TO \"{role}\""
+        ),
+        format!("GRANT SELECT, INSERT, DELETE ON \"{schema}\".status_challenges TO \"{role}\""),
     ] {
         sqlx::query(AssertSqlSafe(statement))
             .execute(&admin)
@@ -526,6 +536,19 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
         ("continuity_rosters", "INSERT"),
         ("continuity_rosters", "UPDATE"),
         ("continuity_rosters", "DELETE"),
+        ("business_history", "SELECT"),
+        ("business_history", "INSERT"),
+        ("business_history", "DELETE"),
+        ("business_history_high_water", "SELECT"),
+        ("business_history_high_water", "INSERT"),
+        ("business_history_high_water", "UPDATE"),
+        ("registration_archives", "SELECT"),
+        ("registration_archives", "INSERT"),
+        ("registration_archives", "UPDATE"),
+        ("registration_archives", "DELETE"),
+        ("status_challenges", "SELECT"),
+        ("status_challenges", "INSERT"),
+        ("status_challenges", "DELETE"),
     ] {
         sqlx::query(AssertSqlSafe(format!(
             "REVOKE {privilege} ON \"{schema}\".{table} FROM \"{role}\""
@@ -592,6 +615,10 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
             "evidence_transitions",
             "evidence_deliveries",
             "continuity_rosters",
+            "business_history",
+            "business_history_high_water",
+            "registration_archives",
+            "status_challenges",
         ]
         .into_iter()
         .flat_map(|table| {
@@ -799,6 +826,16 @@ async fn runtime_readiness_refuses_column_grants_role_membership_and_database_cr
              \"{schema}\".continuity_rosters TO \"{role}\""
         ),
         format!(
+            "GRANT SELECT, INSERT, DELETE ON \"{schema}\".business_history, \
+             \"{schema}\".status_challenges TO \"{role}\""
+        ),
+        format!(
+            "GRANT SELECT, INSERT, UPDATE ON \"{schema}\".business_history_high_water TO \"{role}\""
+        ),
+        format!(
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".registration_archives TO \"{role}\""
+        ),
+        format!(
             "GRANT EXECUTE ON FUNCTION \
              \"{schema}\".contribution_partition_id(TEXT, TEXT, TEXT, TEXT, TEXT), \
              \"{schema}\".contribution_projection_apply(TEXT, BIGINT, BIGINT) TO \"{role}\""
@@ -982,6 +1019,16 @@ async fn runtime_readiness_refuses_definer_functions_ownership_and_maintain() {
             "GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".service_snapshots, \
              \"{schema}\".operations, \"{schema}\".contribution_projection_counts, \
              \"{schema}\".continuity_rosters TO \"{role}\""
+        ),
+        format!(
+            "GRANT SELECT, INSERT, DELETE ON \"{schema}\".business_history, \
+             \"{schema}\".status_challenges TO \"{role}\""
+        ),
+        format!(
+            "GRANT SELECT, INSERT, UPDATE ON \"{schema}\".business_history_high_water TO \"{role}\""
+        ),
+        format!(
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".registration_archives TO \"{role}\""
         ),
         format!(
             "GRANT EXECUTE ON FUNCTION \
@@ -1292,6 +1339,442 @@ fn operation() -> OperationRecord {
         created_at_unix_seconds: 100,
         result_bytes: b"exact-result-v1".to_vec(),
     }
+}
+
+fn history_event(
+    event_id: &str,
+    tenant_id: &str,
+    recorded_at_unix_seconds: u64,
+    operation_id: &str,
+    kind: BusinessEventKind,
+) -> BusinessHistoryEvent {
+    BusinessHistoryEvent {
+        event_id: event_id.to_owned(),
+        schema_version: 1,
+        scope: HistoryScope::Tenant {
+            tenant_id: tenant_id.to_owned(),
+        },
+        actor_client_id: "client.one".to_owned(),
+        kind,
+        target: HistoryTarget {
+            resource_type: "registration".to_owned(),
+            resource_id: event_id.to_owned(),
+            secondary_id: None,
+        },
+        operation_id: Some(operation_id.to_owned()),
+        recorded_at_unix_seconds,
+        result_state: "committed".to_owned(),
+        summary: BusinessEventSummary {
+            label: Some("registration event".to_owned()),
+            state: Some("committed".to_owned()),
+            idempotency_key: Some(format!("idem-{event_id}")),
+            ..BusinessEventSummary::default()
+        },
+        provenance: "atomic-operation".to_owned(),
+        coverage_revision: 0,
+        service_revision: 0,
+        event_position: 0,
+    }
+}
+
+/// A filing archive is written with JSON `decision: null`, then the approval transaction must
+/// update that same row. PostgreSQL's JSON operators distinguish SQL NULL from JSON null;
+/// keeping this as an adapter regression prevents the approval path from turning a valid
+/// pending archive into a poisoned service when that predicate is changed accidentally.
+#[tokio::test]
+async fn registration_archive_pending_row_transitions_to_decision() {
+    let harness = required_harness().await;
+    let store = &harness.store;
+    let operator = OperatorPrincipal::new("operator-archive-pending-decision").unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let verifying_key = [7_u8; 32];
+    let filing_archive = RegistrationArchiveRecord {
+        operator_principal: operator.to_string(),
+        scope_tenant_id: Some("tenant.one".to_owned()),
+        request_id: "request.archive".to_owned(),
+        application_id: "application.one".to_owned(),
+        key_id: "key.one".to_owned(),
+        verifying_key,
+        contact: "applicant@example.test".to_owned(),
+        subjects: vec!["subject.one".to_owned()],
+        filed_at_unix_seconds: now,
+        pending_expires_at_unix_seconds: now + 120,
+        retention_deadline_unix_seconds: now + 86_400,
+        provenance: "atomic-operation".to_owned(),
+        coverage_revision: 0,
+        decision: None,
+    };
+    let history_for = |archive, events| BusinessHistoryWrite {
+        events,
+        retention_before_unix_seconds: 0,
+        registration_archive: Some(archive),
+    };
+    let filing_event = history_event(
+        "archive-history-filing",
+        "tenant.one",
+        now,
+        "operation.filing",
+        BusinessEventKind::RegistrationFiled,
+    );
+
+    store
+        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .await
+        .unwrap();
+    let mut filing_operation = operation();
+    filing_operation.key.idempotency_key = "idem-filing".to_owned();
+    filing_operation.operation_id = "operation.filing".to_owned();
+    filing_operation.created_at_unix_seconds = now;
+    assert_eq!(
+        store
+            .put_service_snapshot_and_operation_with_history(
+                &operator,
+                &service_snapshot(b"filed"),
+                SnapshotRevision(1),
+                &filing_operation,
+                0,
+                &[],
+                0,
+                &history_for(filing_archive.clone(), vec![filing_event.clone()]),
+            )
+            .await
+            .unwrap(),
+        AtomicServiceOperationOutcome::Committed {
+            revision: SnapshotRevision(2)
+        }
+    );
+
+    let decision_is_json_null: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT archive->'decision' = 'null'::jsonb FROM \"{}\".registration_archives \
+         WHERE operator_principal = $1 AND request_id = $2",
+        harness.schema
+    )))
+    .bind(operator.as_str())
+    .bind("request.archive")
+    .fetch_one(&harness.admin)
+    .await
+    .unwrap();
+    assert!(
+        decision_is_json_null,
+        "filing must persist JSON null decision"
+    );
+
+    let decided_archive = RegistrationArchiveRecord {
+        retention_deadline_unix_seconds: now + 86_401,
+        decision: Some(RegistrationArchiveDecision {
+            status: "approved".to_owned(),
+            decided_by_client_id: "manager.one".to_owned(),
+            decided_at_unix_seconds: now + 1,
+            operation_id: "operation.approval".to_owned(),
+            reason: None,
+            approved_client_id: Some("client.one".to_owned()),
+            approved_workload_id: Some("workload.one".to_owned()),
+            tenant_id: Some("tenant.one".to_owned()),
+        }),
+        ..filing_archive.clone()
+    };
+    let mut rollback_operation = operation();
+    rollback_operation.key.idempotency_key = "idem-approval-rollback".to_owned();
+    rollback_operation.operation_id = "operation.approval-rollback".to_owned();
+    rollback_operation.semantic_fingerprint_sha256 = digest('d');
+    rollback_operation.created_at_unix_seconds = now + 1;
+    assert!(matches!(
+        store
+            .put_service_snapshot_and_operation_with_history(
+                &operator,
+                &service_snapshot(b"approval-rollback"),
+                SnapshotRevision(2),
+                &rollback_operation,
+                0,
+                &[],
+                0,
+                &history_for(decided_archive.clone(), vec![filing_event.clone()],),
+            )
+            .await,
+        Err(StoreError::IdempotencyConflict { .. })
+    ));
+    assert_eq!(
+        store
+            .get_operation(&operator, &rollback_operation.key)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .get_service_snapshot(&operator)
+            .await
+            .unwrap()
+            .unwrap()
+            .revision,
+        SnapshotRevision(2)
+    );
+    let pending_after_rollback = store
+        .registration_archives(&operator, "application.one", "key.one", &verifying_key)
+        .await
+        .unwrap();
+    assert_eq!(pending_after_rollback.len(), 1);
+    assert_eq!(pending_after_rollback[0], filing_archive);
+    let decision_is_still_json_null: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT archive->'decision' = 'null'::jsonb FROM \"{}\".registration_archives \
+         WHERE operator_principal = $1 AND request_id = $2",
+        harness.schema
+    )))
+    .bind(operator.as_str())
+    .bind("request.archive")
+    .fetch_one(&harness.admin)
+    .await
+    .unwrap();
+    assert!(decision_is_still_json_null);
+
+    let mut approval_operation = operation();
+    approval_operation.key.idempotency_key = "idem-approval".to_owned();
+    approval_operation.operation_id = "operation.approval".to_owned();
+    approval_operation.semantic_fingerprint_sha256 = digest('c');
+    approval_operation.created_at_unix_seconds = now + 1;
+    assert_eq!(
+        store
+            .put_service_snapshot_and_operation_with_history(
+                &operator,
+                &service_snapshot(b"approved"),
+                SnapshotRevision(2),
+                &approval_operation,
+                0,
+                &[],
+                0,
+                &history_for(
+                    decided_archive.clone(),
+                    vec![history_event(
+                        "archive-history-approved",
+                        "tenant.one",
+                        now + 1,
+                        "operation.approval",
+                        BusinessEventKind::RegistrationApproved,
+                    )],
+                ),
+            )
+            .await
+            .unwrap(),
+        AtomicServiceOperationOutcome::Committed {
+            revision: SnapshotRevision(3)
+        }
+    );
+
+    let archives = store
+        .registration_archives(&operator, "application.one", "key.one", &verifying_key)
+        .await
+        .unwrap();
+    assert_eq!(archives.len(), 1);
+    assert_eq!(
+        archives[0]
+            .decision
+            .as_ref()
+            .map(|decision| decision.status.as_str()),
+        Some("approved")
+    );
+    assert_eq!(archives[0], decided_archive);
+
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn operation_history_backfill_pages_by_stable_cursor_against_postgres() {
+    let harness = required_harness().await;
+    let store = &harness.store;
+    let operator = OperatorPrincipal::new("operator-history-backfill-pg").unwrap();
+    store
+        .put_service_snapshot(&operator, &service_snapshot(b"backfill-genesis"), None)
+        .await
+        .unwrap();
+    let make_operation = |suffix: &str, created_at_unix_seconds: u64| {
+        let mut value = operation();
+        value.key.client_id = "client-history-backfill".to_owned();
+        value.key.application_id = "application-history-backfill".to_owned();
+        value.key.tenant_id = "tenant-history-backfill".to_owned();
+        value.key.operation_kind = "backfill-test".to_owned();
+        value.key.idempotency_key = format!("idem-backfill-{suffix}");
+        value.operation_id = format!("operation-backfill-{suffix}");
+        value.created_at_unix_seconds = created_at_unix_seconds;
+        value.result_bytes = format!("result-backfill-{suffix}").into_bytes();
+        value
+    };
+    let operations = [
+        make_operation("a", 100),
+        make_operation("b", 100),
+        make_operation("c", 101),
+    ];
+    for (index, value) in operations.iter().enumerate() {
+        store
+            .put_service_snapshot_and_operation(
+                &operator,
+                &service_snapshot(format!("backfill-state-{}", index + 2).as_bytes()),
+                SnapshotRevision(index as u64 + 1),
+                value,
+                0,
+                &[],
+                0,
+            )
+            .await
+            .unwrap();
+    }
+    let first = store
+        .list_operations_for_history_backfill(&operator, None, None, 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        first
+            .iter()
+            .map(|value| value.operation_id.as_str())
+            .collect::<Vec<_>>(),
+        ["operation-backfill-a", "operation-backfill-b"]
+    );
+    let second = store
+        .list_operations_for_history_backfill(
+            &operator,
+            Some(first[1].created_at_unix_seconds),
+            Some(&first[1].operation_id),
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        second
+            .iter()
+            .map(|value| value.operation_id.as_str())
+            .collect::<Vec<_>>(),
+        ["operation-backfill-c"]
+    );
+    assert!(matches!(
+        store
+            .list_operations_for_history_backfill(
+                &operator,
+                None,
+                None,
+                ratahq_store::MAX_OPERATION_HISTORY_BACKFILL_PAGE + 1,
+            )
+            .await,
+        Err(StoreError::RecordRefused { .. })
+    ));
+    assert!(matches!(
+        store
+            .list_operations_for_history_backfill(&operator, None, Some("operation-backfill-a"), 2)
+            .await,
+        Err(StoreError::RecordRefused { .. })
+    ));
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn business_history_reads_apply_retention_cutoff_against_postgres() {
+    let harness = required_harness().await;
+    let store = &harness.store;
+    let operator = OperatorPrincipal::new("operator-history-retention-pg").unwrap();
+    let old = history_event(
+        "history-retention-old",
+        "tenant-history-retention-pg",
+        100,
+        "operation-history-old",
+        BusinessEventKind::ClaimSubmitted,
+    );
+    let current = history_event(
+        "history-retention-current",
+        "tenant-history-retention-pg",
+        200,
+        "operation-history-current",
+        BusinessEventKind::LifecycleChanged,
+    );
+    store
+        .put_service_snapshot(&operator, &service_snapshot(b"history-revision"), None)
+        .await
+        .unwrap();
+    store
+        .append_business_history(&operator, &[old.clone(), current.clone()], 0)
+        .await
+        .unwrap();
+    let query = BusinessHistoryQuery {
+        scope: HistoryScope::Tenant {
+            tenant_id: "tenant-history-retention-pg".to_owned(),
+        },
+        cursor_position: None,
+        upper_revision: None,
+        limit: 50,
+        kind: None,
+        state: None,
+        from_unix_seconds: None,
+        to_unix_seconds: None,
+        identifier: None,
+        retention_before_unix_seconds: 150,
+    };
+    let page = store.business_history(&operator, &query).await.unwrap();
+    assert_eq!(page.retention_before_unix_seconds, 150);
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].event_id, current.event_id);
+    assert_eq!(page.events[0].event_position, 2);
+    assert_eq!(page.events[0].coverage_revision, 1);
+    assert!(
+        store
+            .business_history_detail(&operator, &query.scope, &old.event_id, 150)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let detail = match store
+        .business_history_detail(&operator, &query.scope, &current.event_id, 150)
+        .await
+        .unwrap()
+    {
+        Some(detail) => detail,
+        None => panic!("retained PostgreSQL history detail is missing"),
+    };
+    assert_eq!(detail.event_id, current.event_id);
+    assert_eq!(detail.event_position, 2);
+    let purging = history_event(
+        "history-retention-purging",
+        "tenant-history-retention-pg",
+        300,
+        "operation-history-purging",
+        BusinessEventKind::LifecycleChanged,
+    );
+    store
+        .append_business_history(&operator, std::slice::from_ref(&purging), 250)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .business_history_detail(&operator, &query.scope, &old.event_id, 0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let after_purge = history_event(
+        "history-retention-after-purge",
+        "tenant-history-retention-pg",
+        400,
+        "operation-history-after-purge",
+        BusinessEventKind::LifecycleChanged,
+    );
+    store
+        .append_business_history(&operator, std::slice::from_ref(&after_purge), 0)
+        .await
+        .unwrap();
+    let resumed = store
+        .business_history(
+            &operator,
+            &BusinessHistoryQuery {
+                cursor_position: Some(3),
+                retention_before_unix_seconds: 0,
+                ..query.clone()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed.events.len(), 1);
+    assert_eq!(resumed.events[0].event_id, after_purge.event_id);
+    assert_eq!(resumed.events[0].event_position, 4);
+    harness.teardown().await;
 }
 
 /// The atomic write path row-locks the operator's service snapshot with `SELECT ... FOR UPDATE`

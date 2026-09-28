@@ -114,14 +114,45 @@ use ratahq_tenancy::{
     domain::{AttemptId, UnixSeconds},
 };
 
+pub mod registration_status;
+
 /// How many times a durable write is attempted before the service gives up.
 ///
 /// Retrying is safe because the write is replace-whole over the same sealed bytes and there is
 /// one writer: a repeat is byte-identical, not a second version.
 pub const MAX_WRITE_ATTEMPTS: usize = 3;
 
+fn business_history_query(
+    request: BusinessHistoryRequest,
+    scope: ratahq_store::HistoryScope,
+    retention_before_unix_seconds: u64,
+) -> Result<ratahq_store::BusinessHistoryQuery, ServiceError> {
+    let query = ratahq_store::BusinessHistoryQuery {
+        scope,
+        cursor_position: request.cursor_position,
+        upper_revision: request.upper_revision,
+        limit: request
+            .limit
+            .unwrap_or(ratahq_store::DEFAULT_BUSINESS_HISTORY_PAGE),
+        kind: request.kind,
+        state: request.state,
+        from_unix_seconds: request.from_unix_seconds,
+        to_unix_seconds: request.to_unix_seconds,
+        identifier: request.identifier,
+        retention_before_unix_seconds,
+    };
+    ratahq_store::check_business_history_query(&query).map_err(|error| {
+        ServiceError::ConsumerRefused {
+            code: "history-query-invalid",
+            detail: error.to_string(),
+        }
+    })?;
+    Ok(query)
+}
+
 use crate::{
     consumer::{
+        BusinessHistoryPageView, BusinessHistoryRequest, ClientInventoryRow, ClientInventoryView,
         ClientLifecycleCommand, ClientLifecycleResult, ConsumerSubmissionCommand,
         LifecycleEventResult, LifecycleEventRows, ManagementOnboardingCommand, OnboardingResult,
         OperationView, PreparedConsumerOperation, RegistrationDecisionCommand,
@@ -445,6 +476,8 @@ impl<S: Store> PersistedService<S> {
                     .await?
                     .as_ref(),
             )?;
+            backfill_registration_archives(&store, &operator, &service, stored.revision).await?;
+            backfill_operation_history(&store, &operator, &service, stored.revision).await?;
             // Live memory is the decode of the stored state. Reuse it as the staging checkpoint
             // only if resealing that decode reproduces it exactly, which is what staging from
             // a fresh checkpoint seal would otherwise have produced.
@@ -495,6 +528,13 @@ impl<S: Store> PersistedService<S> {
         &self.service
     }
 
+    /// Return the service-held MAC key used by the API adapter to authenticate opaque history
+    /// cursors. It remains derived from deployment custody and is never persisted or exposed on
+    /// the wire; replicas with the same custody can therefore share pagination cursors.
+    pub fn consumer_history_cursor_mac(&self) -> crate::custody::ConsumerHistoryCursorMac {
+        self.service.consumer_history_cursor_mac()
+    }
+
     /// Whether business operations must refuse, including while a commit is unresolved.
     pub fn is_poisoned(&self) -> bool {
         self.health.status() != PersistenceStatus::Ready
@@ -535,12 +575,20 @@ impl<S: Store> PersistedService<S> {
 
     /// Leave the unresolved write window after a failed durable write.
     ///
-    /// Only [`ServiceError::PersistenceRetryable`] — a write proven absent — restores
-    /// readiness. The candidate was staged on a checkpointed service and never installed, and
-    /// `self.revision` was not advanced, so live memory is exactly the pre-command durable
-    /// state. Every other failure is left to the in-flight guard, which poisons.
+    /// [`ServiceError::PersistenceRetryable`] and the store's explicit idempotency conflict —
+    /// both proven pre-commit refusals — restore readiness. The candidate was staged on a
+    /// checkpointed service and never installed, and `self.revision` was not advanced, so live
+    /// memory is exactly the pre-command durable state. Every other failure is left to the
+    /// in-flight guard, which poisons.
     fn settle_failed_write(&self, error: ServiceError) -> ServiceError {
-        if matches!(error, ServiceError::PersistenceRetryable { .. }) {
+        let safe_idempotency_conflict = matches!(
+            error,
+            ServiceError::ConsumerRefused {
+                code: "idempotency-conflict",
+                ..
+            }
+        );
+        if matches!(error, ServiceError::PersistenceRetryable { .. }) || safe_idempotency_conflict {
             self.clear_poisoned();
         }
         error
@@ -919,6 +967,175 @@ impl<S: Store> PersistedService<S> {
             .registration_request_views(presented_token, status, now)
     }
 
+    pub async fn consumer_business_history(
+        &self,
+        presented_token: &str,
+        request: BusinessHistoryRequest,
+        now: u64,
+    ) -> Result<BusinessHistoryPageView, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let workload =
+            self.service
+                .authorize(presented_token, crate::consumer::SUBMISSION_SCOPE, now)?;
+        let scope = ratahq_store::HistoryScope::Workload {
+            client_id: workload.client_id,
+            application_id: workload.application_id,
+            tenant_id: workload.tenant_id,
+        };
+        let query = business_history_query(
+            request,
+            scope.clone(),
+            now.saturating_sub(self.service.history_retention_seconds()),
+        )?;
+        let page = self
+            .store
+            .business_history(&self.operator, &query)
+            .await
+            .map_err(|error| ServiceError::DurableStateUnreadable {
+                detail: error.to_string(),
+            })?;
+        Ok(BusinessHistoryPageView {
+            events: page.events,
+            next_cursor_position: page.next_cursor_position,
+            upper_revision: page.upper_revision,
+            retention_before_unix_seconds: page.retention_before_unix_seconds,
+            scope,
+        })
+    }
+
+    pub async fn consumer_business_history_detail(
+        &self,
+        presented_token: &str,
+        event_id: &str,
+        now: u64,
+    ) -> Result<Option<ratahq_store::BusinessHistoryEvent>, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let workload =
+            self.service
+                .authorize(presented_token, crate::consumer::SUBMISSION_SCOPE, now)?;
+        let scope = ratahq_store::HistoryScope::Workload {
+            client_id: workload.client_id,
+            application_id: workload.application_id,
+            tenant_id: workload.tenant_id,
+        };
+        self.store
+            .business_history_detail(
+                &self.operator,
+                &scope,
+                event_id,
+                now.saturating_sub(self.service.history_retention_seconds()),
+            )
+            .await
+            .map_err(|error| ServiceError::DurableStateUnreadable {
+                detail: error.to_string(),
+            })
+    }
+
+    pub async fn management_business_history(
+        &self,
+        presented_token: &str,
+        request: BusinessHistoryRequest,
+        now: u64,
+    ) -> Result<BusinessHistoryPageView, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let manager =
+            self.service
+                .authorize(presented_token, crate::consumer::MANAGEMENT_SCOPE, now)?;
+        let scope = ratahq_store::HistoryScope::Tenant {
+            tenant_id: manager.tenant_id,
+        };
+        let query = business_history_query(
+            request,
+            scope.clone(),
+            now.saturating_sub(self.service.history_retention_seconds()),
+        )?;
+        let page = self
+            .store
+            .business_history(&self.operator, &query)
+            .await
+            .map_err(|error| ServiceError::DurableStateUnreadable {
+                detail: error.to_string(),
+            })?;
+        Ok(BusinessHistoryPageView {
+            events: page.events,
+            next_cursor_position: page.next_cursor_position,
+            upper_revision: page.upper_revision,
+            retention_before_unix_seconds: page.retention_before_unix_seconds,
+            scope,
+        })
+    }
+
+    pub async fn management_business_history_detail(
+        &self,
+        presented_token: &str,
+        event_id: &str,
+        now: u64,
+    ) -> Result<Option<ratahq_store::BusinessHistoryEvent>, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let manager =
+            self.service
+                .authorize(presented_token, crate::consumer::MANAGEMENT_SCOPE, now)?;
+        let scope = ratahq_store::HistoryScope::Tenant {
+            tenant_id: manager.tenant_id,
+        };
+        self.store
+            .business_history_detail(
+                &self.operator,
+                &scope,
+                event_id,
+                now.saturating_sub(self.service.history_retention_seconds()),
+            )
+            .await
+            .map_err(|error| ServiceError::DurableStateUnreadable {
+                detail: error.to_string(),
+            })
+    }
+
+    pub fn management_client_inventory(
+        &self,
+        presented_token: &str,
+        now: u64,
+    ) -> Result<ClientInventoryView, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let manager =
+            self.service
+                .authorize(presented_token, crate::consumer::MANAGEMENT_SCOPE, now)?;
+        let mut clients = self
+            .service
+            .client_authority()
+            .registered_clients()
+            .filter(|registration| registration.tenant_id == manager.tenant_id)
+            .filter_map(|registration| {
+                let grant = self
+                    .service
+                    .client_authority()
+                    .grant(&registration.client_id)?;
+                Some(ClientInventoryRow {
+                    client_id: registration.client_id.clone(),
+                    application_id: registration.application_id.clone(),
+                    tenant_id: registration.tenant_id.clone(),
+                    workload_id: registration.workload_id.clone(),
+                    key_id: registration.key_id.clone(),
+                    client_epoch: registration.client_epoch,
+                    key_epoch: registration.key_epoch,
+                    grant_epoch: grant.grant_epoch,
+                    enabled: registration.enabled,
+                    registration_status: if self
+                        .service
+                        .client_authority()
+                        .is_registration_approved_client(&registration.client_id)
+                    {
+                        "approved".to_owned()
+                    } else {
+                        "configured".to_owned()
+                    },
+                })
+            })
+            .collect::<Vec<_>>();
+        clients.sort_by(|left, right| left.client_id.cmp(&right.client_id));
+        Ok(ClientInventoryView { clients })
+    }
+
     pub async fn manage_client_lifecycle(
         &mut self,
         presented_token: &str,
@@ -1083,7 +1300,7 @@ impl<S: Store> PersistedService<S> {
 
     /// Lookup is read-only: cancellation here cannot leave an unpublished mutation. Only an
     /// absent receipt enters run(), whose write guard starts before its first store-write await.
-    async fn run_consumer_operation<C, T: serde::de::DeserializeOwned>(
+    async fn run_consumer_operation<C: serde::Serialize, T: serde::de::DeserializeOwned>(
         &mut self,
         prepared: PreparedConsumerOperation<C>,
         now: u64,
@@ -1099,7 +1316,7 @@ impl<S: Store> PersistedService<S> {
         self.run(move |service| apply(service, prepared, now)).await
     }
 
-    async fn existing_consumer_operation<C, T: serde::de::DeserializeOwned>(
+    async fn existing_consumer_operation<C: serde::Serialize, T: serde::de::DeserializeOwned>(
         &self,
         prepared: &PreparedConsumerOperation<C>,
         now: u64,
@@ -1116,11 +1333,18 @@ impl<S: Store> PersistedService<S> {
                 detail: error.to_string(),
             })?
             // An expired row the amortized purge has not reached yet neither replays nor
-            // conflicts: the store releases its key on the commit, so the request proceeds as
-            // new and an exact retry meets the staleness bound before staging.
+            // conflicts: the store releases its lookup key on the commit, so a changed semantic
+            // generation proceeds as new. An exact semantic retry still collides with its
+            // retained history identity and is refused before publication.
             .filter(|original| original.created_at_unix_seconds >= replay_cutoff)
         {
-            if original.semantic_fingerprint_sha256 != prepared.fingerprint() {
+            let same_registration_retry =
+                prepared.key().operation_kind.starts_with("registration-")
+                    && prepared.fingerprint_with_created_at(original.created_at_unix_seconds)?
+                        == original.semantic_fingerprint_sha256;
+            if original.semantic_fingerprint_sha256 != prepared.fingerprint()
+                && !same_registration_retry
+            {
                 return Err(ServiceError::ConsumerRefused {
                     code: "idempotency-conflict",
                     detail: "the operation key already names different meaning".to_owned(),
@@ -1215,6 +1439,7 @@ impl<S: Store> PersistedService<S> {
                     }
                 })?;
             }
+            self.reject_existing_history_identity(pending).await?;
         }
 
         // Deliberately before the first await. Cancellation leaves the live checkpoint in place
@@ -1259,6 +1484,50 @@ impl<S: Store> PersistedService<S> {
         Ok(outcome)
     }
 
+    /// A receipt may have passed its short replay horizon while its business-history event is
+    /// still retained. Refuse that reused semantic identity before entering the commit window;
+    /// otherwise the store's append-only event-id guard would correctly reject it only after the
+    /// service had marked itself as committing. The store-side check remains authoritative for a
+    /// concurrent writer; this read is the normal single-writer path and keeps the refusal a
+    /// regular 409 without poisoning the service.
+    async fn reject_existing_history_identity(
+        &self,
+        pending: &crate::service::PendingOperation,
+    ) -> Result<(), ServiceError> {
+        for event in &pending.history.events {
+            let existing = match self
+                .store
+                .business_history_detail(&self.operator, &event.scope, &event.event_id, 0)
+                .await
+            {
+                Ok(existing) => existing,
+                // Legacy/test adapters that do not expose history reads still get the atomic
+                // store-side conflict guard below. Production adapters implement this lookup.
+                Err(ratahq_store::StoreError::Backend { reason })
+                    if reason
+                        == "business history is not supported by this store implementation" =>
+                {
+                    continue;
+                }
+                Err(error) => {
+                    return Err(ServiceError::DurableStateUnreadable {
+                        detail: error.to_string(),
+                    });
+                }
+            };
+            if existing.is_some() {
+                return Err(ServiceError::ConsumerRefused {
+                    code: "idempotency-conflict",
+                    detail: format!(
+                        "operation history identity {} was already committed",
+                        event.event_id
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
     async fn persist_atomic_service_operation(
         &mut self,
         stored: &SealedServiceSnapshot,
@@ -1267,13 +1536,21 @@ impl<S: Store> PersistedService<S> {
         candidate_revision: SnapshotRevision,
     ) -> Result<SnapshotRevision, ServiceError> {
         let operation = &pending.record;
+        // The synchronous domain service does not own the persistence partition or the
+        // candidate revision. Bind both at the final write seam so a staged archive cannot be
+        // copied into another operator's partition or claim an uncommitted coverage revision.
+        let mut history = pending.history.clone();
+        if let Some(archive) = history.registration_archive.as_mut() {
+            archive.operator_principal = self.operator.to_string();
+            archive.coverage_revision = candidate_revision.0;
+        }
         let mut last_error = String::new();
         // Set once any attempt failed after it may have sent COMMIT.
         let mut ambiguous = false;
         for _ in 0..MAX_WRITE_ATTEMPTS {
             match self
                 .store
-                .put_service_snapshot_and_operation(
+                .put_service_snapshot_and_operation_with_history(
                     &self.operator,
                     stored,
                     current_revision,
@@ -1281,6 +1558,7 @@ impl<S: Store> PersistedService<S> {
                     pending.prune_before_unix_seconds,
                     &pending.records,
                     pending.expected_record_count,
+                    &history,
                 )
                 .await
             {
@@ -1772,6 +2050,494 @@ impl<S: Store> PersistedService<S> {
     }
 }
 
+/// Upgrade the registration queue that predates durable archives.  The sealed queue is the only
+/// source of truth available here, so each row records that bounded provenance and the exact
+/// snapshot revision covered.  Missing/pruned queue rows are deliberately not invented.
+async fn backfill_registration_archives<S: Store>(
+    store: &S,
+    operator: &ratahq_engine::OperatorPrincipal,
+    service: &RataHqService,
+    revision: SnapshotRevision,
+) -> Result<(), ServiceError> {
+    let requests = service
+        .client_authority()
+        .registration_requests()
+        .cloned()
+        .collect::<Vec<_>>();
+    for request in requests {
+        let decision =
+            request
+                .decision
+                .as_ref()
+                .map(|decision| ratahq_store::RegistrationArchiveDecision {
+                    status: if decision.approved {
+                        "approved".to_owned()
+                    } else {
+                        "refused".to_owned()
+                    },
+                    decided_by_client_id: decision.decided_by_client_id.clone(),
+                    decided_at_unix_seconds: decision.decided_at_unix_seconds,
+                    operation_id: decision.operation_id.clone(),
+                    reason: decision.reason.clone(),
+                    approved_client_id: decision.approved_client_id.clone(),
+                    approved_workload_id: decision.approved_workload_id.clone(),
+                    tenant_id: decision.tenant_id.clone(),
+                });
+        let scope_tenant_id = decision
+            .as_ref()
+            .and_then(|decision| decision.tenant_id.clone())
+            .or_else(|| {
+                service
+                    .client_authority()
+                    .registration(&request.filed_by_client_id)
+                    .map(|registration| registration.tenant_id.clone())
+            });
+        let archive = ratahq_store::RegistrationArchiveRecord {
+            operator_principal: operator.to_string(),
+            scope_tenant_id,
+            request_id: request.request_id.clone(),
+            application_id: request.application_id.clone(),
+            key_id: request.key_id.clone(),
+            verifying_key: request.verifying_key,
+            contact: request.contact.clone(),
+            subjects: request.subjects.clone(),
+            filed_at_unix_seconds: request.filed_at_unix_seconds,
+            pending_expires_at_unix_seconds: request
+                .filed_at_unix_seconds
+                .saturating_add(crate::client_auth::PENDING_REGISTRATION_REQUEST_TTL_SECONDS),
+            retention_deadline_unix_seconds: request
+                .filed_at_unix_seconds
+                .saturating_add(service.history_retention_seconds()),
+            provenance: "sealed-state-backfill".to_owned(),
+            coverage_revision: revision.0,
+            decision,
+        };
+        let existing = store
+            .registration_archives(
+                operator,
+                &archive.application_id,
+                &archive.key_id,
+                &archive.verifying_key,
+            )
+            .await
+            .map_err(|error| ServiceError::DurableStateUnreadable {
+                detail: format!(
+                    "registration archive upgrade could not inspect request {}: {error}",
+                    request.request_id
+                ),
+            })?
+            .into_iter()
+            .find(|candidate| candidate.request_id == archive.request_id);
+        if let Some(existing) = existing {
+            if registration_archive_backfill_compatible(&existing, &archive) {
+                continue;
+            }
+            return Err(ServiceError::DurableStateUnreadable {
+                detail: format!(
+                    "registration archive upgrade found conflicting durable metadata for request {}",
+                    request.request_id
+                ),
+            });
+        }
+        match store.put_registration_archive(operator, &archive).await {
+            Ok(()) => {}
+            Err(StoreError::IdempotencyConflict { .. }) => {
+                // A concurrent startup or a prior interrupted upgrade may have won the insert.
+                // Treat only a byte-for-byte metadata match as an exact retry; a differing row
+                // must stop startup rather than silently selecting stale status material.
+                let existing = store
+                    .registration_archives(
+                        operator,
+                        &archive.application_id,
+                        &archive.key_id,
+                        &archive.verifying_key,
+                    )
+                    .await
+                    .map_err(|error| ServiceError::DurableStateUnreadable {
+                        detail: format!(
+                            "registration archive upgrade could not verify request {} after conflict: {error}",
+                            request.request_id
+                        ),
+                    })?
+                    .into_iter()
+                    .find(|candidate| candidate.request_id == archive.request_id);
+                if existing.as_ref().is_none_or(|existing| {
+                    !registration_archive_backfill_compatible(existing, &archive)
+                }) {
+                    return Err(ServiceError::DurableStateUnreadable {
+                        detail: format!(
+                            "registration archive upgrade conflict differed for request {}",
+                            request.request_id
+                        ),
+                    });
+                }
+            }
+            Err(error) => {
+                return Err(ServiceError::DurableStateUnreadable {
+                    detail: format!(
+                        "registration archive upgrade could not persist request {}: {error}",
+                        request.request_id
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A normal atomic write and a sealed-state upgrade row intentionally differ in provenance,
+/// coverage revision, and (when configuration changed) the newly calculated retention deadline.
+/// Those fields belong to the durable row already present and must be preserved. The filing
+/// identity, applicant metadata, scope and decision are the immutable business facts that make
+/// an upgrade retry exact; a difference there is a startup refusal.
+fn registration_archive_backfill_compatible(
+    existing: &ratahq_store::RegistrationArchiveRecord,
+    candidate: &ratahq_store::RegistrationArchiveRecord,
+) -> bool {
+    existing.operator_principal == candidate.operator_principal
+        && existing.scope_tenant_id == candidate.scope_tenant_id
+        && existing.request_id == candidate.request_id
+        && existing.application_id == candidate.application_id
+        && existing.key_id == candidate.key_id
+        && existing.verifying_key == candidate.verifying_key
+        && existing.contact == candidate.contact
+        && existing.subjects == candidate.subjects
+        && existing.filed_at_unix_seconds == candidate.filed_at_unix_seconds
+        && existing.pending_expires_at_unix_seconds == candidate.pending_expires_at_unix_seconds
+        && existing.decision == candidate.decision
+}
+
+/// Reconstruct business history for operation receipts that survived an upgrade before the
+/// history table existed. Operation rows contain only the typed result bytes and immutable key,
+/// so the reconstruction deliberately admits the same committed operation kinds as live
+/// `store_view`; reads and unknown/opaque operations remain outside this coverage boundary.
+async fn backfill_operation_history<S: Store>(
+    store: &S,
+    operator: &ratahq_engine::OperatorPrincipal,
+    service: &RataHqService,
+    revision: SnapshotRevision,
+) -> Result<(), ServiceError> {
+    let retention_before =
+        startup_unix_seconds().saturating_sub(service.history_retention_seconds());
+    let mut after_created_at = None;
+    let mut after_operation_id = None;
+    loop {
+        let operations = match store
+            .list_operations_for_history_backfill(
+                operator,
+                after_created_at,
+                after_operation_id.as_deref(),
+                ratahq_store::MAX_OPERATION_HISTORY_BACKFILL_PAGE,
+            )
+            .await
+        {
+            Ok(operations) => operations,
+            Err(StoreError::Backend { reason })
+                if reason.contains("operation history backfill is not supported") =>
+            {
+                // Adapters that predate the browser-history contract remain usable for their
+                // existing non-history deployments. Production adapters implement the method;
+                // silently skipping here is limited to an explicit capability refusal.
+                return Ok(());
+            }
+            Err(error) => {
+                return Err(ServiceError::DurableStateUnreadable {
+                    detail: format!(
+                        "operation history upgrade could not enumerate receipts: {error}"
+                    ),
+                });
+            }
+        };
+        if operations.is_empty() {
+            break;
+        }
+        let page_len = operations.len();
+        for operation in &operations {
+            if let Some(event) = operation_history_event(service, operation, revision)? {
+                append_backfilled_history_event(store, operator, event, retention_before).await?;
+            }
+            after_created_at = Some(operation.created_at_unix_seconds);
+            after_operation_id = Some(operation.operation_id.clone());
+        }
+        if page_len < usize::from(ratahq_store::MAX_OPERATION_HISTORY_BACKFILL_PAGE) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn startup_unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+fn operation_history_event(
+    service: &RataHqService,
+    operation: &OperationRecord,
+    revision: SnapshotRevision,
+) -> Result<Option<ratahq_store::BusinessHistoryEvent>, ServiceError> {
+    let operation_kind = operation.key.operation_kind.as_str();
+    let history_kind = match operation_kind {
+        "onboard" => ratahq_store::BusinessEventKind::ClientOnboarded,
+        "client-lifecycle" => {
+            let result: serde_json::Value = serde_json::from_slice(&operation.result_bytes)
+                .map_err(|error| ServiceError::DurableStateUnreadable {
+                    detail: format!(
+                        "recoverable client lifecycle receipt {} is not decodable: {error}",
+                        operation.operation_id
+                    ),
+                })?;
+            if result.get("enabled").and_then(serde_json::Value::as_bool) == Some(false) {
+                ratahq_store::BusinessEventKind::ClientDisabled
+            } else {
+                ratahq_store::BusinessEventKind::ClientRotated
+            }
+        }
+        "typed-claim" | "submit" => ratahq_store::BusinessEventKind::ClaimSubmitted,
+        "lifecycle-event" => ratahq_store::BusinessEventKind::LifecycleChanged,
+        "registration-request" => ratahq_store::BusinessEventKind::RegistrationFiled,
+        "registration-decision" => {
+            let result: serde_json::Value = serde_json::from_slice(&operation.result_bytes)
+                .map_err(|error| ServiceError::DurableStateUnreadable {
+                    detail: format!(
+                        "recoverable registration decision receipt {} is not decodable: {error}",
+                        operation.operation_id
+                    ),
+                })?;
+            if result.get("decision").and_then(serde_json::Value::as_str) == Some("approved") {
+                ratahq_store::BusinessEventKind::RegistrationApproved
+            } else {
+                ratahq_store::BusinessEventKind::RegistrationRefused
+            }
+        }
+        // Passport reads and any future operation kind are intentionally outside business
+        // history. They carry no committed business action that can be safely reconstructed.
+        _ => return Ok(None),
+    };
+    let result_json: serde_json::Value =
+        serde_json::from_slice(&operation.result_bytes).map_err(|error| {
+            ServiceError::DurableStateUnreadable {
+                detail: format!(
+                    "recoverable operation receipt {} is not decodable: {error}",
+                    operation.operation_id
+                ),
+            }
+        })?;
+    let target_id = if operation_kind == "lifecycle-event" {
+        result_json
+            .get("event_id")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                result_json
+                    .get("claim_id")
+                    .and_then(serde_json::Value::as_str)
+            })
+            .unwrap_or(&operation.operation_id)
+            .to_owned()
+    } else {
+        [
+            "claim_id",
+            "request_id",
+            "client_id",
+            "application_id",
+            "event_id",
+        ]
+        .into_iter()
+        .find_map(|key| result_json.get(key).and_then(serde_json::Value::as_str))
+        .unwrap_or(&operation.operation_id)
+        .to_owned()
+    };
+    let target_secondary_id = (operation_kind == "lifecycle-event")
+        .then(|| {
+            result_json
+                .get("claim_id")
+                .and_then(serde_json::Value::as_str)
+        })
+        .flatten()
+        .map(str::to_owned);
+    let state = result_json
+        .get("state")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            result_json
+                .get("decision")
+                .and_then(serde_json::Value::as_str)
+        })
+        .unwrap_or(if operation_kind == "registration-request" {
+            "pending"
+        } else {
+            "committed"
+        })
+        .to_owned();
+    let affected_scope = match operation_kind {
+        "registration-request" => result_json
+            .get("application_id")
+            .and_then(serde_json::Value::as_str)
+            .map(|application_id| {
+                crate::consumer::registration_history_scope(
+                    application_id,
+                    &operation.key.tenant_id,
+                )
+            }),
+        "onboard" | "registration-decision"
+            if operation_kind == "onboard"
+                || result_json
+                    .get("decision")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("approved") =>
+        {
+            result_json
+                .get("client_id")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|client_id| {
+                    let application_id = result_json
+                        .get("application_id")
+                        .and_then(serde_json::Value::as_str)?;
+                    let tenant_id = result_json
+                        .get("tenant_id")
+                        .and_then(serde_json::Value::as_str)?;
+                    Some(ratahq_store::HistoryScope::Workload {
+                        client_id: client_id.to_owned(),
+                        application_id: application_id.to_owned(),
+                        tenant_id: tenant_id.to_owned(),
+                    })
+                })
+        }
+        "client-lifecycle" => result_json
+            .get("client_id")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|client_id| {
+                service
+                    .client_authority()
+                    .registration(client_id)
+                    .map(|registration| ratahq_store::HistoryScope::Workload {
+                        client_id: registration.client_id.clone(),
+                        application_id: registration.application_id.clone(),
+                        tenant_id: registration.tenant_id.clone(),
+                    })
+            }),
+        _ => None,
+    };
+    if operation.created_at_unix_seconds == 0 {
+        return Err(ServiceError::DurableStateUnreadable {
+            detail: format!(
+                "recoverable operation {} has no server timestamp",
+                operation.operation_id
+            ),
+        });
+    }
+    Ok(Some(ratahq_store::BusinessHistoryEvent {
+        event_id: format!("history-{}", operation.operation_id),
+        schema_version: 1,
+        scope: affected_scope.unwrap_or_else(|| ratahq_store::HistoryScope::Workload {
+            client_id: operation.key.client_id.clone(),
+            application_id: operation.key.application_id.clone(),
+            tenant_id: operation.key.tenant_id.clone(),
+        }),
+        actor_client_id: operation.key.client_id.clone(),
+        kind: history_kind,
+        target: ratahq_store::HistoryTarget {
+            resource_type: operation_kind.to_owned(),
+            resource_id: target_id,
+            secondary_id: target_secondary_id,
+        },
+        operation_id: Some(operation.operation_id.clone()),
+        recorded_at_unix_seconds: operation.created_at_unix_seconds,
+        result_state: state.clone(),
+        summary: ratahq_store::BusinessEventSummary {
+            label: Some(operation_kind.to_owned()),
+            state: Some(state),
+            epoch: result_json
+                .get("participation_epoch")
+                .or_else(|| result_json.get("client_epoch"))
+                .and_then(serde_json::Value::as_u64),
+            signal_type: None,
+            subject_count: None,
+            idempotency_key: Some(operation.key.idempotency_key.clone()),
+        },
+        provenance: "sealed-state-backfill".to_owned(),
+        coverage_revision: revision.0,
+        service_revision: 0,
+        event_position: 0,
+    }))
+}
+
+async fn append_backfilled_history_event<S: Store>(
+    store: &S,
+    operator: &ratahq_engine::OperatorPrincipal,
+    event: ratahq_store::BusinessHistoryEvent,
+    retention_before_unix_seconds: u64,
+) -> Result<(), ServiceError> {
+    let scope = event.scope.clone();
+    let event_id = event.event_id.clone();
+    match store
+        .append_business_history(
+            operator,
+            std::slice::from_ref(&event),
+            retention_before_unix_seconds,
+        )
+        .await
+    {
+        Ok(()) => Ok(()),
+        Err(StoreError::IdempotencyConflict { .. }) => {
+            let existing = store
+                .business_history_detail(operator, &scope, &event_id, 0)
+                .await
+                .map_err(|error| ServiceError::DurableStateUnreadable {
+                    detail: format!(
+                        "history backfill could not inspect conflicting event {event_id}: {error}"
+                    ),
+                })?;
+            let Some(existing) = existing else {
+                return Err(ServiceError::DurableStateUnreadable {
+                    detail: format!("history backfill conflict hid event {event_id}"),
+                });
+            };
+            let mut expected = event;
+            let mut observed = existing;
+            // Store-assigned position/revision fields are intentionally ignored for exact retry;
+            // the immutable business identity, scope, actor, result, and reconciliation summary
+            // must match. The row that was durably published first retains its recorded time,
+            // provenance, and coverage boundary.
+            expected.event_position = 0;
+            expected.service_revision = 0;
+            observed.event_position = 0;
+            observed.service_revision = 0;
+            if backfilled_history_event_compatible(&observed, &expected) {
+                Ok(())
+            } else {
+                Err(ServiceError::DurableStateUnreadable {
+                    detail: format!("history backfill conflict differed for event {event_id}"),
+                })
+            }
+        }
+        Err(error) => Err(ServiceError::DurableStateUnreadable {
+            detail: format!("history backfill could not persist event {event_id}: {error}"),
+        }),
+    }
+}
+
+/// Store-assigned position/revision, event timestamp, coverage and provenance describe the
+/// source that first published a row. They may differ when an upgrade discovers an event that
+/// was already written atomically. Identity, scope, actor, target, result and reconciliation
+/// summary must remain identical before that existing row is accepted as the coverage source.
+fn backfilled_history_event_compatible(
+    observed: &ratahq_store::BusinessHistoryEvent,
+    expected: &ratahq_store::BusinessHistoryEvent,
+) -> bool {
+    let mut observed = observed.clone();
+    let mut expected = expected.clone();
+    observed.recorded_at_unix_seconds = expected.recorded_at_unix_seconds;
+    observed.provenance = expected.provenance.clone();
+    observed.coverage_revision = expected.coverage_revision;
+    observed.service_revision = 0;
+    observed.event_position = 0;
+    expected.service_revision = 0;
+    expected.event_position = 0;
+    observed == expected
+}
+
 /// Poll two independent store reads concurrently and return both outcomes.
 ///
 /// This crate stays executor-agnostic (no tokio dependency outside tests), so the join
@@ -1922,6 +2688,106 @@ mod join_reads_tests {
         assert!(
             first_seen.load(Ordering::SeqCst),
             "the second future was polled before the first"
+        );
+    }
+}
+
+#[cfg(test)]
+mod browser_history_compatibility_tests {
+    use super::*;
+
+    fn archive() -> ratahq_store::RegistrationArchiveRecord {
+        ratahq_store::RegistrationArchiveRecord {
+            operator_principal: "operator-history".to_owned(),
+            scope_tenant_id: Some("tenant-history".to_owned()),
+            request_id: "request-history".to_owned(),
+            application_id: "application-history".to_owned(),
+            key_id: "key-history".to_owned(),
+            verifying_key: [7; 32],
+            contact: "applicant@example.test".to_owned(),
+            subjects: vec!["subject-history".to_owned()],
+            filed_at_unix_seconds: 100,
+            pending_expires_at_unix_seconds: 220,
+            retention_deadline_unix_seconds: 400,
+            provenance: "atomic-operation".to_owned(),
+            coverage_revision: 7,
+            decision: None,
+        }
+    }
+
+    fn history_event() -> ratahq_store::BusinessHistoryEvent {
+        ratahq_store::BusinessHistoryEvent {
+            event_id: "history-event".to_owned(),
+            schema_version: 1,
+            scope: ratahq_store::HistoryScope::Workload {
+                client_id: "client-history".to_owned(),
+                application_id: "application-history".to_owned(),
+                tenant_id: "tenant-history".to_owned(),
+            },
+            actor_client_id: "actor-history".to_owned(),
+            kind: ratahq_store::BusinessEventKind::ClaimSubmitted,
+            target: ratahq_store::HistoryTarget {
+                resource_type: "typed-claim".to_owned(),
+                resource_id: "claim-history".to_owned(),
+                secondary_id: None,
+            },
+            operation_id: Some("operation-history".to_owned()),
+            recorded_at_unix_seconds: 100,
+            result_state: "committed".to_owned(),
+            summary: ratahq_store::BusinessEventSummary {
+                label: Some("typed-claim".to_owned()),
+                state: Some("committed".to_owned()),
+                idempotency_key: Some("idempotency-history".to_owned()),
+                ..ratahq_store::BusinessEventSummary::default()
+            },
+            provenance: "atomic-operation".to_owned(),
+            coverage_revision: 7,
+            service_revision: 8,
+            event_position: 9,
+        }
+    }
+
+    #[test]
+    fn archive_backfill_preserves_existing_metadata_but_rejects_business_drift() {
+        let existing = archive();
+        let mut upgrade = existing.clone();
+        upgrade.retention_deadline_unix_seconds = 900;
+        upgrade.provenance = "sealed-state-backfill".to_owned();
+        upgrade.coverage_revision = 12;
+        assert!(registration_archive_backfill_compatible(
+            &existing, &upgrade
+        ));
+
+        upgrade.scope_tenant_id = Some("foreign-tenant".to_owned());
+        assert!(!registration_archive_backfill_compatible(
+            &existing, &upgrade
+        ));
+    }
+
+    #[test]
+    fn history_backfill_ignores_source_metadata_but_rejects_identity_drift() {
+        let expected = history_event();
+        let mut observed = expected.clone();
+        observed.recorded_at_unix_seconds = 999;
+        observed.provenance = "sealed-state-backfill".to_owned();
+        observed.coverage_revision = 12;
+        observed.service_revision = 42;
+        observed.event_position = 43;
+        assert!(backfilled_history_event_compatible(&observed, &expected));
+
+        observed.target.resource_id = "other-claim".to_owned();
+        assert!(!backfilled_history_event_compatible(&observed, &expected));
+    }
+
+    #[test]
+    fn filing_history_scope_targets_the_future_approved_workload() {
+        assert_eq!(
+            crate::consumer::registration_history_scope("application-history", "tenant-history"),
+            ratahq_store::HistoryScope::Workload {
+                client_id: "client-application-history".to_owned(),
+                application_id: "application-history".to_owned(),
+                tenant_id: "tenant-history".to_owned(),
+            }
         );
     }
 }

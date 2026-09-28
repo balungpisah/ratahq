@@ -16,12 +16,15 @@ const elements = {
   captureGrant: document.getElementById("capture-grant"),
   captureKey: document.getElementById("capture-key"),
   captureSubmit: document.getElementById("capture-submit"),
+  captureLocalResult: document.getElementById("capture-local-result"),
   lifecycleForm: document.getElementById("lifecycle-form"),
   lifecycleBody: document.getElementById("lifecycle-body"),
   lifecycleKind: document.getElementById("lifecycle-kind"),
   lifecycleEpoch: document.getElementById("lifecycle-epoch"),
   lifecycleKey: document.getElementById("lifecycle-key"),
   lifecycleSubmit: document.getElementById("lifecycle-submit"),
+  lifecycleLocalResult: document.getElementById("lifecycle-local-result"),
+  lifecycleKindNote: document.getElementById("lifecycle-kind-note"),
   disputeForm: document.getElementById("dispute-form"),
   disputeClaimId: document.getElementById("dispute-claim-id"),
   disputeSubmit: document.getElementById("dispute-submit"),
@@ -31,6 +34,8 @@ const elements = {
   passportGrant: document.getElementById("passport-grant"),
   passportPurpose: document.getElementById("passport-purpose"),
   passportRecipient: document.getElementById("passport-recipient"),
+  passportStartDate: document.getElementById("passport-start-date"),
+  passportEndDate: document.getElementById("passport-end-date"),
   passportStart: document.getElementById("passport-start"),
   passportEnd: document.getElementById("passport-end"),
   passportCursor: document.getElementById("passport-cursor"),
@@ -48,6 +53,23 @@ const elements = {
   responseIdempotency: document.getElementById("response-idempotency"),
   requestOutput: document.getElementById("request-output"),
   responseOutput: document.getElementById("response-output"),
+  copyRequest: document.getElementById("copy-request"),
+  downloadRequest: document.getElementById("download-request"),
+  copyResponse: document.getElementById("copy-response"),
+  downloadResponse: document.getElementById("download-response"),
+};
+
+const editorState = {
+  captureDirty: false,
+  lifecycleDirty: false,
+  lastCaptureTemplate: null,
+  lastLifecycleTemplate: null,
+};
+
+const IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9_-]{22,128}$/;
+const mutationState = {
+  capture: null,
+  lifecycle: null,
 };
 
 const exampleNotes = {
@@ -64,6 +86,13 @@ function freshSuffix() {
   crypto.getRandomValues(bytes);
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
+
+function freshIdempotencyKey() {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
 function commonClaim(suffix, statementTime, period) {
   return {
     intended_use: "living_record",
@@ -250,7 +279,10 @@ function lifecycleRequest(targetClaimId, kind = "Dispute") {
       actor: DEMO.subject,
       reason: reasons[kind] || "lifecycle state changed",
       occurred_at_unix_seconds: Math.floor((Date.now() - 60_000) / 1000),
-      replacement_claim_id: null,
+      // Correction describes a corrected version without replacing the target.
+      // Supersession points at a later claim and therefore gets an explicit,
+      // editable demo value instead of silently sending null.
+      replacement_claim_id: kind === "Supersession" ? "claim-replacement-demo" : null,
     },
   };
 }
@@ -259,15 +291,152 @@ function formatJson(value) {
   return JSON.stringify(value, null, 2);
 }
 
-function syncPassportPeriod(claim) {
+function cloneJson(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
+function freezeJson(value) {
+  if (!value || typeof value !== "object" || Object.isFrozen(value)) return value;
+  for (const child of Object.values(value)) freezeJson(child);
+  return Object.freeze(value);
+}
+
+function prepareMutation(kind, logicalPayload, keyInput, label) {
+  const fingerprint = JSON.stringify(logicalPayload);
+  const existing = mutationState[kind];
+  let key = keyInput.value;
+
+  // A blank field after an unknown response still means "retry that exact
+  // logical write". The stored record is the authority for both the key and
+  // the bytes sent; a later edit deliberately starts a new write identity.
+  if (existing && existing.fingerprint === fingerprint && (key === "" || key === existing.key)) {
+    keyInput.value = existing.key;
+    return existing;
+  }
+
+  if (key === "") {
+    key = freshIdempotencyKey();
+    keyInput.value = key;
+  } else if (key !== key.trim() || !IDEMPOTENCY_KEY_PATTERN.test(key)) {
+    showLocalError(label, "Idempotency key must be 22–128 characters of A–Z, a–z, 0–9, - or _.");
+    keyInput.focus();
+    return null;
+  }
+
+  // The previous key belongs to a different payload. Do not let an unchanged
+  // visible key accidentally bind a new body to an old idempotency record.
+  if (existing && existing.key === key && existing.fingerprint !== fingerprint) {
+    key = freshIdempotencyKey();
+    keyInput.value = key;
+  }
+
+  const payload = freezeJson({ ...cloneJson(logicalPayload), idempotency_key: key });
+  const pending = { fingerprint, key, payload, status: "pending" };
+  mutationState[kind] = pending;
+  return pending;
+}
+
+function mutationOutcomeUnknown(exchange) {
+  return exchange.kind === "network"
+    || exchange.kind === "protocol"
+    || exchange.status === 408
+    || exchange.status === 429
+    || (Number.isInteger(exchange.status) && exchange.status >= 500);
+}
+
+function settleMutation(kind, pending, status) {
+  if (mutationState[kind] === pending) pending.status = status;
+}
+
+function syncPassportPeriod(claim, { force = false } = {}) {
   if (!claim || typeof claim.period !== "object" || claim.period === null) {
     return;
   }
   const start = Date.parse(claim.period.from);
   const end = Date.parse(claim.period.to);
   if (Number.isFinite(start) && Number.isFinite(end)) {
-    elements.passportStart.value = String(Math.floor(start / 1000));
-    elements.passportEnd.value = String(Math.floor(end / 1000));
+    if (force || elements.passportStart.value.trim() === "") {
+      elements.passportStart.value = String(Math.floor(start / 1000));
+      if (elements.passportStartDate) {
+        elements.passportStartDate.value = unixSecondsToUTCDate(elements.passportStart.value) || "";
+      }
+    }
+    if (force || elements.passportEnd.value.trim() === "") {
+      elements.passportEnd.value = String(Math.floor(end / 1000));
+      if (elements.passportEndDate) {
+        elements.passportEndDate.value = unixSecondsToUTCDate(elements.passportEnd.value) || "";
+      }
+    }
+    if (elements.passportStartDate && elements.passportStartDate.value === "") {
+      elements.passportStartDate.value = unixSecondsToUTCDate(elements.passportStart.value) || "";
+    }
+    if (elements.passportEndDate && elements.passportEndDate.value === "") {
+      elements.passportEndDate.value = unixSecondsToUTCDate(elements.passportEnd.value) || "";
+    }
+  }
+}
+
+function dateToUnixSeconds(value, endOfDay = false) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    return null;
+  }
+  const [year, month, day] = value.split("-").map(Number);
+  const millis = Date.UTC(
+    year,
+    month - 1,
+    day,
+    endOfDay ? 23 : 0,
+    endOfDay ? 59 : 0,
+    endOfDay ? 59 : 0,
+  );
+  const date = new Date(millis);
+  if (
+    date.getUTCFullYear() !== year
+    || date.getUTCMonth() !== month - 1
+    || date.getUTCDate() !== day
+    || !Number.isSafeInteger(millis / 1000)
+  ) {
+    return null;
+  }
+  return millis / 1000;
+}
+
+function todayUTC(offsetDays = 0) {
+  const now = new Date(Date.now());
+  const start = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) + offsetDays * 86_400_000;
+  return new Date(start).toISOString().slice(0, 10);
+}
+
+function unixSecondsToUTCDate(raw) {
+  const value = typeof raw === "number" ? raw : Number(String(raw).trim());
+  if (!Number.isSafeInteger(value) || value < 0) {
+    return null;
+  }
+  const date = new Date(value * 1000);
+  return Number.isFinite(date.getTime()) ? date.toISOString().slice(0, 10) : null;
+}
+
+function syncPassportDateToUnix(dateInput, unixInput, endOfDay) {
+  if (!dateInput || !unixInput) return;
+  const value = dateInput.value.trim();
+  const seconds = value === "" ? null : dateToUnixSeconds(value, endOfDay);
+  unixInput.value = seconds === null ? "" : String(seconds);
+}
+
+function syncPassportDateFromUnix(unixInput, dateInput) {
+  if (!dateInput || !unixInput) return;
+  const value = unixInput.value.trim();
+  dateInput.value = value === "" ? "" : (unixSecondsToUTCDate(value) || "");
+}
+
+function initializePassportDateRange() {
+  if (!elements.passportStart.value.trim() && elements.passportStartDate && !elements.passportStartDate.value) {
+    elements.passportStartDate.value = todayUTC(-30);
+    syncPassportDateToUnix(elements.passportStartDate, elements.passportStart, false);
+  }
+  if (!elements.passportEnd.value.trim() && elements.passportEndDate && !elements.passportEndDate.value) {
+    elements.passportEndDate.value = todayUTC();
+    syncPassportDateToUnix(elements.passportEndDate, elements.passportEnd, true);
   }
 }
 
@@ -276,7 +445,16 @@ function loadCaptureExample() {
   const claim = exampleClaim(name);
   elements.captureBody.value = formatJson(claim);
   elements.captureExampleNote.textContent = exampleNotes[name];
+  editorState.captureDirty = false;
+  editorState.lastCaptureTemplate = name;
+  showInlineResult(elements.captureLocalResult, "", "Template loaded. Review the editable JSON before sending.");
   syncPassportPeriod(claim);
+}
+
+function showInlineResult(target, kind, message) {
+  if (!target) return;
+  target.className = `inline-result${kind ? ` is-${kind}` : " empty-state"}`;
+  target.textContent = message;
 }
 
 function parseEditor(editor, label) {
@@ -294,7 +472,13 @@ function parseEditor(editor, label) {
 }
 
 function parseInteger(input, label, minimum, maximum = Number.MAX_SAFE_INTEGER) {
-  const value = Number(input.value);
+  const raw = input.value.trim();
+  if (raw === "") {
+    showLocalError(label, "Enter a value; blank dates are not treated as Unix zero.");
+    input.focus();
+    return null;
+  }
+  const value = Number(raw);
   if (!Number.isSafeInteger(value) || value < minimum || value > maximum) {
     showLocalError(label, `Enter an integer from ${minimum} through ${maximum}.`);
     input.focus();
@@ -313,6 +497,49 @@ function resetResponseMeta() {
   elements.responseStatus.textContent = "Not received";
   elements.responseRequestId.textContent = "Not available";
   elements.responseIdempotency.textContent = "Not available";
+  setOutputControls(false, false);
+}
+
+function setOutputControls(requestReady, responseReady) {
+  for (const button of [elements.copyRequest, elements.downloadRequest]) {
+    if (button) button.disabled = !requestReady;
+  }
+  for (const button of [elements.copyResponse, elements.downloadResponse]) {
+    if (button) button.disabled = !responseReady;
+  }
+}
+
+function downloadText(filename, text) {
+  const blob = new Blob([text], { type: "application/json;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 0);
+}
+
+async function copyText(text, button) {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.setAttribute("readonly", "");
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.appendChild(area);
+      area.select();
+      document.execCommand("copy");
+      area.remove();
+    }
+    const old = button.textContent;
+    button.textContent = "Copied";
+    setTimeout(() => { button.textContent = old; }, 1200);
+  } catch {
+    showInlineResult(elements.captureLocalResult, "error", "Clipboard access was unavailable. Use the focused raw output below.");
+  }
 }
 
 function showLocalError(label, detail) {
@@ -320,6 +547,7 @@ function showLocalError(label, detail) {
   resetResponseMeta();
   elements.requestOutput.textContent = "No request sent.";
   elements.responseOutput.textContent = detail;
+  setOutputControls(false, true);
 }
 
 function requestText(method, path, payload) {
@@ -335,6 +563,7 @@ async function performExchange(label, path, method, payload) {
   resetResponseMeta();
   elements.requestOutput.textContent = requestText(method, path, payload);
   elements.responseOutput.textContent = "Waiting for the BFF response.";
+  setOutputControls(true, false);
 
   let response;
   try {
@@ -348,6 +577,7 @@ async function performExchange(label, path, method, payload) {
     const detail = error instanceof Error ? error.message : "request failed";
     setExchangeState("error", "Network error", label);
     elements.responseOutput.textContent = `No HTTP response received.\n${detail}`;
+    setOutputControls(true, true);
     return { ok: false, kind: "network" };
   }
 
@@ -363,6 +593,7 @@ async function performExchange(label, path, method, payload) {
     elements.responseIdempotency.textContent = idempotencyKey || "Not provided";
     elements.responseOutput.textContent = `HTTP response body was unavailable.\n${detail}`;
     setExchangeState("error", "Network error", label);
+    setOutputControls(true, true);
     return {
       ok: false,
       kind: "network",
@@ -385,6 +616,7 @@ async function performExchange(label, path, method, payload) {
   elements.responseRequestId.textContent = requestId || "Not provided";
   elements.responseIdempotency.textContent = idempotencyKey || "Not provided";
   elements.responseOutput.textContent = data === null ? (text || "(empty response body)") : formatJson(data);
+  setOutputControls(true, true);
 
   if (jsonError !== null || data === null) {
     setExchangeState("error", "Protocol error", label);
@@ -437,17 +669,86 @@ function extractResult(data) {
     : null;
 }
 
-function setLifecycleTarget(claimId) {
+function setLifecycleTarget(claimId, { force = false } = {}) {
+  if (editorState.lifecycleDirty && !force) {
+    showInlineResult(elements.lifecycleLocalResult, "degraded", "Lifecycle draft kept. Review the new claim ID and update your draft manually.");
+    return false;
+  }
   elements.lifecycleBody.value = formatJson(
     lifecycleRequest(claimId, elements.lifecycleKind.value),
   );
+  editorState.lifecycleDirty = false;
+  editorState.lastLifecycleTemplate = elements.lifecycleKind.value;
+  return true;
 }
 
-elements.captureExample.addEventListener("change", loadCaptureExample);
+function updateLifecycleGuidance() {
+  if (!elements.lifecycleKindNote) return;
+  const kind = elements.lifecycleKind.value;
+  const guidance = {
+    Correction: "Correction records a corrected version with replacement_claim_id set to null.",
+    Supersession: "Supersession requires replacement_claim_id to name the later claim.",
+    Dispute: "Dispute records a review request and leaves replacement_claim_id empty.",
+    Finality: "Finality records completed review and leaves replacement_claim_id empty.",
+    Withdrawal: "Withdrawal records a source withdrawal and leaves replacement_claim_id empty.",
+    Revocation: "Revocation records issuer withdrawal and leaves replacement_claim_id empty.",
+    Expiry: "Expiry records the end of a declared period and leaves replacement_claim_id empty.",
+  };
+  elements.lifecycleKindNote.textContent = guidance[kind] || "Choose a lifecycle transition.";
+}
+
+function validateLifecycleRequest(request) {
+  const event = request && typeof request.event === "object" && request.event !== null
+    ? request.event
+    : null;
+  if (!event) return "The editor must contain an event object.";
+  if (typeof event.target_claim_id !== "string" || event.target_claim_id.trim() === "") {
+    return "Enter the target claim ID before sending a lifecycle event.";
+  }
+  if (typeof event.event_id !== "string" || event.event_id.trim() === "") {
+    return "Every lifecycle event needs an event_id.";
+  }
+  const allowedKinds = new Set(["Withdrawal", "Correction", "Supersession", "Dispute", "Revocation", "Expiry", "Finality"]);
+  if (!allowedKinds.has(event.kind)) {
+    return "Choose one of the seven supported lifecycle transitions.";
+  }
+  if (!Number.isSafeInteger(event.occurred_at_unix_seconds) || event.occurred_at_unix_seconds < 0) {
+    return "occurred_at_unix_seconds must be a non-negative safe integer.";
+  }
+  const kind = event.kind;
+  const replacement = event.replacement_claim_id;
+  const replacementText = typeof replacement === "string" ? replacement.trim() : "";
+  if (kind === "Correction" && replacement !== null && replacementText !== "") {
+    return "Correction does not take a replacement claim ID; set replacement_claim_id to null.";
+  }
+  if (kind === "Supersession" && replacementText === "") {
+    return "Supersession requires the replacement claim ID of the later record.";
+  }
+  if (kind !== "Correction" && kind !== "Supersession" && replacement !== null && replacementText !== "") {
+    return `${kind || "This transition"} does not take a replacement claim ID; leave it empty.`;
+  }
+  return null;
+}
+
+elements.captureExample.addEventListener("change", () => {
+  if (editorState.captureDirty && !window.confirm("Replace your edited claim with the selected template? Your current draft will be discarded.")) {
+    elements.captureExample.value = editorState.lastCaptureTemplate || "community";
+    return;
+  }
+  loadCaptureExample();
+});
 
 elements.lifecycleKind.addEventListener("change", () => {
+  if (editorState.lifecycleDirty && !window.confirm("Replace your edited lifecycle draft with the selected transition template? Your current draft will be discarded.")) {
+    elements.lifecycleKind.value = editorState.lastLifecycleTemplate || "Dispute";
+    updateLifecycleGuidance();
+    return;
+  }
+  updateLifecycleGuidance();
   setLifecycleTarget(elements.disputeClaimId.value.trim());
 });
+elements.captureBody.addEventListener("input", () => { editorState.captureDirty = true; });
+elements.lifecycleBody.addEventListener("input", () => { editorState.lifecycleDirty = true; });
 elements.captureForm.addEventListener("submit", (event) => {
   event.preventDefault();
   const claim = parseEditor(elements.captureBody, "Claim JSON");
@@ -455,35 +756,48 @@ elements.captureForm.addEventListener("submit", (event) => {
   if (claim === null || epoch === null) {
     return;
   }
-  const payload = {
+  const logicalPayload = {
     claim,
     expected_participation_epoch: epoch,
     owner_presentation_grant_id: elements.captureGrant.value.trim(),
   };
-  const key = elements.captureKey.value.trim();
-  if (key !== "") {
-    payload.idempotency_key = key;
-  }
+  const pending = prepareMutation("capture", logicalPayload, elements.captureKey, "Capture idempotency key");
+  if (!pending) return;
 
   void withBusy(elements.captureSubmit, async () => {
     const exchange = await performExchange(
       "Submit typed contribution signal",
       "/demo/contribution/typed-claims",
       "POST",
-      payload,
+      pending.payload,
     );
     if (!exchange.ok) {
+      const unknown = mutationOutcomeUnknown(exchange);
+      settleMutation("capture", pending, unknown ? "unknown" : "refused");
+      showInlineResult(
+        elements.captureLocalResult,
+        unknown ? "degraded" : "error",
+        unknown
+          ? (exchange.kind === "network"
+            ? "No response received. The outcome is unknown; the idempotency key is retained for reconciliation or a safe retry."
+            : "The response was not definitive. The outcome may be unknown; the idempotency key is retained for reconciliation or a safe retry.")
+          : `Signal was not admitted${exchange.status ? ` (HTTP ${exchange.status})` : ""}. Review the Exchange response; your draft is preserved.`,
+      );
       return;
     }
-    if (typeof claim.context_ref === "string") {
-      elements.passportRecipient.value = claim.context_ref;
-    }
-    syncPassportPeriod(claim);
     const result = extractResult(exchange.data);
     if (!result) {
+      settleMutation("capture", pending, "unknown");
       setExchangeState("error", "Protocol error", "Typed-claim response has no result object");
+      showInlineResult(elements.captureLocalResult, "error", "The server response had no typed result. The request may have committed; reconcile it before retrying.");
       return;
     }
+    settleMutation("capture", pending, "committed");
+    showInlineResult(
+      elements.captureLocalResult,
+      "ok",
+      `Signal admitted${result.claim_id ? ` · claim ${result.claim_id}` : ""}${result.state ? ` · ${result.state}` : ""}${result.participation_epoch ? ` · epoch ${result.participation_epoch}` : ""}${result.operation_id ? ` · operation ${result.operation_id}` : ""}.`,
+    );
     if (typeof result.claim_id === "string") {
       elements.disputeClaimId.value = result.claim_id;
       setLifecycleTarget(result.claim_id);
@@ -492,10 +806,15 @@ elements.captureForm.addEventListener("submit", (event) => {
       elements.captureEpoch.value = String(result.participation_epoch);
       elements.lifecycleEpoch.value = String(result.participation_epoch);
     }
-    if (typeof claim.subject === "string") {
+    if (typeof claim.subject === "string" && elements.passportSubject.value.trim() === "") {
       elements.passportSubject.value = claim.subject;
     }
-    elements.passportGrant.value = elements.captureGrant.value.trim();
+    if (elements.passportGrant.value.trim() === "") {
+      elements.passportGrant.value = elements.captureGrant.value.trim();
+    }
+    if (typeof claim.context_ref === "string" && elements.passportRecipient.value.trim() === "") {
+      elements.passportRecipient.value = claim.context_ref;
+    }
   });
 });
 
@@ -506,34 +825,48 @@ elements.lifecycleForm.addEventListener("submit", (event) => {
   if (upstreamRequest === null || epoch === null) {
     return;
   }
-  const payload = {
+  const lifecycleError = validateLifecycleRequest(upstreamRequest);
+  if (lifecycleError !== null) {
+    showInlineResult(elements.lifecycleLocalResult, "error", lifecycleError);
+    elements.lifecycleBody.focus();
+    return;
+  }
+  const logicalPayload = {
     event: upstreamRequest,
     expected_participation_epoch: epoch,
   };
-  const key = elements.lifecycleKey.value.trim();
-  if (key !== "") {
-    payload.idempotency_key = key;
-  }
+  const pending = prepareMutation("lifecycle", logicalPayload, elements.lifecycleKey, "Lifecycle idempotency key");
+  if (!pending) return;
 
   void withBusy(elements.lifecycleSubmit, async () => {
     const exchange = await performExchange(
       "Submit contribution lifecycle event",
       "/demo/contribution/lifecycle-events",
       "POST",
-      payload,
+      pending.payload,
     );
     if (!exchange.ok) {
-      elements.disputeSummary.className = "inline-result is-error";
-      elements.disputeSummary.textContent = `Lifecycle submission failed${exchange.status ? ` with HTTP ${exchange.status}` : ""}. See the exchange response.`;
+      const unknown = mutationOutcomeUnknown(exchange);
+      settleMutation("lifecycle", pending, unknown ? "unknown" : "refused");
+      showInlineResult(
+        elements.lifecycleLocalResult,
+        unknown ? "degraded" : "error",
+        unknown
+          ? (exchange.kind === "network"
+            ? "No response received. The lifecycle outcome is unknown; the idempotency key is retained for reconciliation or a safe retry."
+            : "The lifecycle response was not definitive. The outcome may be unknown; the idempotency key is retained for reconciliation or a safe retry.")
+          : `Lifecycle event was refused${exchange.status ? ` (HTTP ${exchange.status})` : ""}. Your draft is preserved.`,
+      );
       return;
     }
     const result = extractResult(exchange.data);
     if (!result) {
-      elements.disputeSummary.className = "inline-result is-error";
-      elements.disputeSummary.textContent = "The successful response did not match the lifecycle result contract.";
+      settleMutation("lifecycle", pending, "unknown");
+      showInlineResult(elements.lifecycleLocalResult, "error", "The successful response did not match the lifecycle result contract. Reconcile before retrying.");
       setExchangeState("error", "Protocol error", "Lifecycle response has no result object");
       return;
     }
+    settleMutation("lifecycle", pending, "committed");
     if (typeof result.claim_id === "string") {
       elements.disputeClaimId.value = result.claim_id;
     }
@@ -541,8 +874,10 @@ elements.lifecycleForm.addEventListener("submit", (event) => {
       elements.captureEpoch.value = String(result.participation_epoch);
       elements.lifecycleEpoch.value = String(result.participation_epoch);
     }
+    showInlineResult(elements.lifecycleLocalResult, "ok", `Lifecycle event admitted${result.event_id ? ` · event ${result.event_id}` : ""}. Claim ${String(result.claim_id || "unknown")} is ${String(result.state || "state unavailable")}${result.operation_id ? ` · operation ${result.operation_id}` : ""}.`);
     elements.disputeSummary.className = "inline-result";
     elements.disputeSummary.textContent = `Lifecycle event admitted. Claim ${String(result.claim_id || "unknown")} is ${String(result.state || "state unavailable")}.`;
+    editorState.lifecycleDirty = false;
   });
 });
 
@@ -576,9 +911,20 @@ elements.disputeForm.addEventListener("submit", (event) => {
 let passportHistory = [];
 let passportNextCursor = null;
 let passportCurrentCursor = "";
+let passportRangeLastEdited = null;
 
 function passportPath() {
   const subject = elements.passportSubject.value.trim();
+  const editedDate = passportRangeLastEdited === elements.passportStartDate
+    ? { input: elements.passportStartDate, label: "Passport period start", endOfDay: false }
+    : passportRangeLastEdited === elements.passportEndDate
+      ? { input: elements.passportEndDate, label: "Passport period end", endOfDay: true }
+      : null;
+  if (editedDate && dateToUnixSeconds(editedDate.input?.value || "", editedDate.endOfDay) === null) {
+    showLocalError(editedDate.label, `Choose a valid UTC ${editedDate.endOfDay ? "end" : "start"} date.`);
+    editedDate.input?.focus();
+    return null;
+  }
   const start = parseInteger(elements.passportStart, "Passport period start", 0);
   const end = parseInteger(elements.passportEnd, "Passport period end", 0);
   const limit = elements.passportLimit.value.trim() === ""
@@ -587,9 +933,26 @@ function passportPath() {
   if (start === null || end === null || (elements.passportLimit.value.trim() !== "" && limit === null)) {
     return null;
   }
+  const startDate = dateToUnixSeconds(elements.passportStartDate?.value || "");
+  const endDate = dateToUnixSeconds(elements.passportEndDate?.value || "", true);
+  if (startDate === null) {
+    showLocalError("Passport period start", "Choose a valid UTC start date.");
+    elements.passportStartDate?.focus();
+    return null;
+  }
+  if (endDate === null) {
+    showLocalError("Passport period end", "Choose a valid UTC end date.");
+    elements.passportEndDate?.focus();
+    return null;
+  }
+  if (startDate > endDate) {
+    showLocalError("Passport period", "The start date must not be after the end date.");
+    elements.passportEndDate?.focus();
+    return null;
+  }
   if (start > end) {
     showLocalError("Passport period", "The start must not be after the end.");
-    elements.passportStart.focus();
+    elements.passportEnd.focus();
     return null;
   }
   const query = new URLSearchParams({
@@ -638,6 +1001,7 @@ function renderPassport(data) {
     elements.passportResults.className = "passport-results empty-state is-error";
     elements.passportResults.textContent = "The successful response did not match the Passport page contract. Inspect the raw response in Exchange.";
     setExchangeState("error", "Protocol error", "Passport response shape is invalid");
+    resetPassportPagination("No Passport page loaded. Cursor state was reset after the invalid response.");
     return false;
   }
 
@@ -754,16 +1118,29 @@ function renderPassport(data) {
   return true;
 }
 
+function resetPassportPagination(message = "No Passport page loaded.") {
+  passportHistory = [];
+  passportCurrentCursor = "";
+  passportNextCursor = null;
+  elements.passportCursor.value = "";
+  elements.passportPrevious.disabled = true;
+  elements.passportNext.disabled = true;
+  elements.passportPageStatus.textContent = message;
+}
+
 async function fetchPassportPage() {
   const path = passportPath();
   if (path === null) {
+    resetPassportPagination("No Passport page loaded. Cursor state was reset after invalid filters.");
     return false;
   }
   const exchange = await performExchange("Fetch owner-presented Passport page", path, "GET");
   if (!exchange.ok) {
     elements.passportResults.className = "passport-results empty-state is-error";
     elements.passportResults.textContent = `Passport request failed${exchange.status ? ` with HTTP ${exchange.status}` : ""}. Inspect the Exchange response; no result page was rendered.`;
-    elements.passportNext.disabled = true;
+    // A failed page is not the page represented by the old cursor. Clear every
+    // cursor datum together so status text and buttons cannot describe stale data.
+    resetPassportPagination("No Passport page loaded. Cursor state was reset after the failed request.");
     return false;
   }
   return renderPassport(exchange.data);
@@ -774,6 +1151,31 @@ elements.passportForm.addEventListener("submit", (event) => {
   passportHistory = [];
   passportCurrentCursor = elements.passportCursor.value.trim();
   void withBusy(elements.passportSubmit, fetchPassportPage);
+});
+
+elements.passportStartDate?.addEventListener("input", () => {
+  passportRangeLastEdited = elements.passportStartDate;
+  syncPassportDateToUnix(elements.passportStartDate, elements.passportStart, false);
+});
+elements.passportStartDate?.addEventListener("change", () => {
+  passportRangeLastEdited = elements.passportStartDate;
+  syncPassportDateToUnix(elements.passportStartDate, elements.passportStart, false);
+});
+elements.passportEndDate?.addEventListener("input", () => {
+  passportRangeLastEdited = elements.passportEndDate;
+  syncPassportDateToUnix(elements.passportEndDate, elements.passportEnd, true);
+});
+elements.passportEndDate?.addEventListener("change", () => {
+  passportRangeLastEdited = elements.passportEndDate;
+  syncPassportDateToUnix(elements.passportEndDate, elements.passportEnd, true);
+});
+elements.passportStart?.addEventListener("input", () => {
+  passportRangeLastEdited = elements.passportStart;
+  syncPassportDateFromUnix(elements.passportStart, elements.passportStartDate);
+});
+elements.passportEnd?.addEventListener("input", () => {
+  passportRangeLastEdited = elements.passportEnd;
+  syncPassportDateFromUnix(elements.passportEnd, elements.passportEndDate);
 });
 
 elements.passportNext.addEventListener("click", () => {
@@ -788,11 +1190,10 @@ elements.passportNext.addEventListener("click", () => {
     elements.passportCursor.value = nextCursor;
     const ok = await fetchPassportPage();
     if (!ok) {
-      passportHistory.pop();
-      passportCurrentCursor = previousCursor;
-      elements.passportCursor.value = previousCursor;
-      elements.passportPrevious.disabled = passportHistory.length === 0;
-      elements.passportNext.disabled = passportNextCursor === null;
+      // fetchPassportPage resets every cursor datum on failure. Do not restore
+      // the page-2 cursor here or the UI will claim it reset while retaining a
+      // stale cursor that can silently skip records on the next request.
+      resetPassportPagination("No Passport page loaded. Cursor state was reset after the failed request.");
     }
   }, false);
 });
@@ -801,22 +1202,24 @@ elements.passportPrevious.addEventListener("click", () => {
   if (passportHistory.length === 0) {
     return;
   }
-  const currentCursor = passportCurrentCursor;
   const previousCursor = passportHistory.pop();
   passportCurrentCursor = previousCursor;
   elements.passportCursor.value = previousCursor;
   void withBusy(elements.passportPrevious, async () => {
     const ok = await fetchPassportPage();
     if (!ok) {
-      passportHistory.push(previousCursor);
-      passportCurrentCursor = currentCursor;
-      elements.passportCursor.value = currentCursor;
-      elements.passportNext.disabled = passportNextCursor === null;
+      resetPassportPagination("No Passport page loaded. Cursor state was reset after the failed request.");
     }
     elements.passportPrevious.disabled = passportHistory.length === 0;
   }, false);
 });
 
+elements.copyRequest?.addEventListener("click", () => copyText(elements.requestOutput.textContent, elements.copyRequest));
+elements.copyResponse?.addEventListener("click", () => copyText(elements.responseOutput.textContent, elements.copyResponse));
+elements.downloadRequest?.addEventListener("click", () => downloadText("ratahq-request.json", elements.requestOutput.textContent));
+elements.downloadResponse?.addEventListener("click", () => downloadText("ratahq-response.json", elements.responseOutput.textContent));
+
+initializePassportDateRange();
 loadCaptureExample();
 elements.captureEpoch.value = String(DEMO.epoch);
 elements.lifecycleEpoch.value = String(DEMO.epoch);
@@ -825,3 +1228,4 @@ elements.passportGrant.value = DEMO.grant;
 elements.passportSubject.value = DEMO.subject;
 elements.passportRecipient.value = DEMO.recipient;
 setLifecycleTarget("");
+updateLifecycleGuidance();

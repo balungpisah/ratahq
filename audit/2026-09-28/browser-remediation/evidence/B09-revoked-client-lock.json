@@ -1,0 +1,16 @@
+{
+  "consumer-session-state": {
+    "text": "LOCKED"
+  },
+  "consumer-unlock-result": {
+    "text": "This credential is no longer valid. Unlock with the current downloaded file."
+  },
+  "consumer-history-result": {
+    "text": "Credential verification failed.\n\nCode\ninvalid-client\nDetail\nclient authentication refused\nRequest\nrqh-ea038409d4e3856c"
+  },
+  "consumer-claim-submit": {
+    "text": "Sign and submit claim",
+    "value": "",
+    "disabled": true
+  }
+}

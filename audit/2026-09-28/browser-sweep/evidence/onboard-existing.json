@@ -1,0 +1,10 @@
+{
+  "onboard-result": {
+    "text": "Onboarding refused \u00b7 same key kept for a safe retry\n\nHTTP\n422\nCode\napplication-onboarding-closed\nDetail\nrequest refused by current client authority\nRequest\nrqh-1ef28a1662f8faf1"
+  },
+  "lookup-id": {
+    "text": "",
+    "value": "",
+    "disabled": false
+  }
+}

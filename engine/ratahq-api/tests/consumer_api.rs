@@ -486,6 +486,54 @@ async fn retired_pair_count_routes_are_not_supported() {
 }
 
 #[tokio::test]
+async fn applicant_status_routes_use_the_public_proof_domain() {
+    let app = app().await;
+    let verifying_key = signing_key(21).verifying_key().to_bytes();
+    let challenge_body = json!({
+        "application_id": "application-not-filed",
+        "key_id": "key-not-filed",
+        "verifying_key": base64url(&verifying_key),
+    });
+    let (status, _, challenge) = send(
+        &app,
+        request(
+            "POST",
+            "/api/v1/registration-status/challenge",
+            challenge_body.to_string(),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{challenge}");
+    assert!(
+        challenge["challenge_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("ch_")
+    );
+    assert_eq!(challenge["proof_type"], "ratahq-registration-status+jwt");
+    assert_eq!(challenge["proof_audience"], "ratahq-registration-status");
+    assert_eq!(challenge["nonce"].as_str().unwrap().len(), 43);
+
+    let (status, _, problem) = send(
+        &app,
+        request(
+            "POST",
+            "/api/v1/registration-status",
+            json!({
+                "challenge_id": challenge["challenge_id"].clone(),
+                "proof": "a.b.c",
+            })
+            .to_string(),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+    assert_eq!(problem["code"], "registration-status-invalid");
+}
+
+#[tokio::test]
 async fn malformed_and_oversized_requests_refuse_before_domain_work() {
     let app = app().await;
     let missing_media = Request::builder()
@@ -744,6 +792,11 @@ fn public_contract_golden_fixtures_match_wire_adapters() {
         paths.keys().cloned().collect::<BTreeSet<_>>(),
         BTreeSet::from([
             "/management/applications".to_owned(),
+            "/history".to_owned(),
+            "/history/detail".to_owned(),
+            "/management/history".to_owned(),
+            "/management/history/{event_id}".to_owned(),
+            "/management/clients".to_owned(),
             "/contribution/claims/{claim_id}/dispute-state".to_owned(),
             "/contribution/lifecycle-events".to_owned(),
             "/contribution/typed-claims".to_owned(),
@@ -756,6 +809,8 @@ fn public_contract_golden_fixtures_match_wire_adapters() {
             "/management/registration-requests/{request_id}/approve".to_owned(),
             "/management/registration-requests/{request_id}/refuse".to_owned(),
             "/token".to_owned(),
+            "/registration-status/challenge".to_owned(),
+            "/registration-status".to_owned(),
             "/passport/subjects/{subject}/projection".to_owned(),
         ])
     );

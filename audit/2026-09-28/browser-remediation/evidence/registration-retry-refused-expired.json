@@ -1,0 +1,24 @@
+[
+  {
+    "probe": "timestamp-only-replay",
+    "status": 200,
+    "same_result": true
+  },
+  {
+    "probe": "refused",
+    "request_id": "55fac345e23f471c21650308a380a9a9c9e8d3dd4544cc25c5f99be54016d937",
+    "status": "refused",
+    "expiry_fixture": false
+  },
+  {
+    "probe": "timestamp-only-replay",
+    "status": 200,
+    "same_result": true
+  },
+  {
+    "probe": "expired",
+    "request_id": "59cee6ddf36f82ce2541b55da3739b7ca7f21326b95e33194be7d08d49db1d06",
+    "status": "expired",
+    "expiry_fixture": true
+  }
+]

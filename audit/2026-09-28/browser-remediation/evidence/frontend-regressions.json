@@ -1,0 +1,92 @@
+{
+  "transport": "mocked; static document only",
+  "workbench": {
+    "capture": {
+      "calls": [
+        {
+          "path": "/demo/contribution/typed-claims",
+          "body": "{\"claim\":{\"intended_use\":\"living_record\",\"subject\":\"subject-demo-alex\",\"recorded_at\":\"2026-09-28T15:25:56.965Z\",\"receipt\":\"receipt-demo-aa4e4cbb1f631bfe\",\"context_ref\":\"context-local-demo\",\"contest_path\":\"demo://subjects/subject-demo-alex/cases/aa4e4cbb1f631bfe\",\"sensitivity\":\"member-visible\",\"period\":{\"from\":\"2026-09-28T00:00:00.000Z\",\"to\":\"2026-09-28T23:59:59.000Z\"},\"signal_type\":\"community:appreciation/v1\",\"category\":\"reaction\",\"authority\":\"human\",\"actor\":\"subject-demo-morgan\",\"claim\":\"Alex's context note helped me make a safer decision.\",\"value\":{\"sentiment\":\"positive\",\"response\":\"appreciation\"},\"incentive_context\":{\"mechanisms\":[\"relatedness\",\"meaning\"],\"description\":\"The community invites acknowledgements after a decision note is used.\"},\"evidence\":[\"demo://community/decision-notes/42\"],\"entitlement\":\"member who used the cited note\",\"vantage\":\"direct\",\"known_gaps\":\"the response describes one member's experience\",\"claimed_at\":\"2026-09-28T15:25:56.965Z\"},\"expected_participation_epoch\":1,\"owner_presentation_grant_id\":\"owner-grant-local-demo\",\"idempotency_key\":\"c7f9b7c46d3146c80cc607dcb57b6302\"}"
+        },
+        {
+          "path": "/demo/contribution/typed-claims",
+          "body": "{\"claim\":{\"intended_use\":\"living_record\",\"subject\":\"subject-demo-alex\",\"recorded_at\":\"2026-09-28T15:25:56.965Z\",\"receipt\":\"receipt-demo-aa4e4cbb1f631bfe\",\"context_ref\":\"context-local-demo\",\"contest_path\":\"demo://subjects/subject-demo-alex/cases/aa4e4cbb1f631bfe\",\"sensitivity\":\"member-visible\",\"period\":{\"from\":\"2026-09-28T00:00:00.000Z\",\"to\":\"2026-09-28T23:59:59.000Z\"},\"signal_type\":\"community:appreciation/v1\",\"category\":\"reaction\",\"authority\":\"human\",\"actor\":\"subject-demo-morgan\",\"claim\":\"Alex's context note helped me make a safer decision.\",\"value\":{\"sentiment\":\"positive\",\"response\":\"appreciation\"},\"incentive_context\":{\"mechanisms\":[\"relatedness\",\"meaning\"],\"description\":\"The community invites acknowledgements after a decision note is used.\"},\"evidence\":[\"demo://community/decision-notes/42\"],\"entitlement\":\"member who used the cited note\",\"vantage\":\"direct\",\"known_gaps\":\"the response describes one member's experience\",\"claimed_at\":\"2026-09-28T15:25:56.965Z\"},\"expected_participation_epoch\":1,\"owner_presentation_grant_id\":\"owner-grant-local-demo\",\"idempotency_key\":\"c7f9b7c46d3146c80cc607dcb57b6302\"}"
+        },
+        {
+          "path": "/demo/contribution/typed-claims",
+          "body": "{\"claim\":{\"intended_use\":\"living_record\",\"subject\":\"subject-demo-alex\",\"recorded_at\":\"2026-09-28T15:25:56.965Z\",\"receipt\":\"receipt-demo-aa4e4cbb1f631bfe\",\"context_ref\":\"context-local-demo\",\"contest_path\":\"demo://subjects/subject-demo-alex/cases/aa4e4cbb1f631bfe\",\"sensitivity\":\"member-visible\",\"period\":{\"from\":\"2026-09-28T00:00:00.000Z\",\"to\":\"2026-09-28T23:59:59.000Z\"},\"signal_type\":\"community:appreciation/v1\",\"category\":\"reaction\",\"authority\":\"human\",\"actor\":\"subject-demo-morgan\",\"claim\":\"Alex's context note helped me make a safer decision. (edited)\",\"value\":{\"sentiment\":\"positive\",\"response\":\"appreciation\"},\"incentive_context\":{\"mechanisms\":[\"relatedness\",\"meaning\"],\"description\":\"The community invites acknowledgements after a decision note is used.\"},\"evidence\":[\"demo://community/decision-notes/42\"],\"entitlement\":\"member who used the cited note\",\"vantage\":\"direct\",\"known_gaps\":\"the response describes one member's experience\",\"claimed_at\":\"2026-09-28T15:25:56.965Z\"},\"expected_participation_epoch\":1,\"owner_presentation_grant_id\":\"owner-grant-local-demo\",\"idempotency_key\":\"421a6bcf4eed440d8dc44fea03c1e52e\"}"
+        }
+      ],
+      "retrySameBody": true,
+      "generatedKey": true,
+      "editedKeyChanged": true,
+      "editedPayloadChanged": true,
+      "userKeyExact": true
+    },
+    "lifecycle": {
+      "calls": [
+        {
+          "path": "/demo/contribution/lifecycle-events",
+          "body": "{\"event\":{\"event\":{\"event_id\":\"event-demo-dispute-e30357676af01469\",\"target_claim_id\":\"claim-regression\",\"kind\":\"Dispute\",\"actor\":\"subject-demo-alex\",\"reason\":\"subject requested review of the claim\",\"occurred_at_unix_seconds\":1790609157,\"replacement_claim_id\":null}},\"expected_participation_epoch\":1,\"idempotency_key\":\"8b028d15aa181bba32ae5c862c65bac9\"}"
+        },
+        {
+          "path": "/demo/contribution/lifecycle-events",
+          "body": "{\"event\":{\"event\":{\"event_id\":\"event-demo-dispute-e30357676af01469\",\"target_claim_id\":\"claim-regression\",\"kind\":\"Dispute\",\"actor\":\"subject-demo-alex\",\"reason\":\"subject requested review of the claim\",\"occurred_at_unix_seconds\":1790609157,\"replacement_claim_id\":null}},\"expected_participation_epoch\":1,\"idempotency_key\":\"8b028d15aa181bba32ae5c862c65bac9\"}"
+        }
+      ],
+      "retrySameBody": true,
+      "generatedKey": true
+    }
+  },
+  "operator": {
+    "decision": {
+      "decisionCalls": [
+        {
+          "idempotency_key": "1a187bf479b622dc03e8b3c3f60de9be",
+          "reason": null
+        },
+        {
+          "idempotency_key": "1a187bf479b622dc03e8b3c3f60de9be",
+          "reason": null
+        }
+      ],
+      "recordChecks": 1,
+      "unknownText": "Decision outcome unknown\n\nApplication\napp-regression\nDecision\napprove\nIdempotency key\n1a187bf479b622dc03e8b3c3f60de9be\nDetail\nNo response was received. The decision may have committed. Check the registration record before retrying.\nCheck registration record\nRetry same decision",
+      "retryEnabledAfterCheck": true,
+      "finalText": "Decision recorded\n\nApplication\napp-regression\nDecision\napproved\nClient\nclient-regression\nOperation\nop-regression\nRequest\n\u2014\nRaw response",
+      "sameRetryKey": true
+    },
+    "epochs": {
+      "invalid": {
+        "client": {
+          "active": "lifecycle-epoch-client",
+          "result": "Not sent\n\nReason\nClient epoch must be a safe non-negative integer."
+        },
+        "key": {
+          "active": "lifecycle-epoch-key",
+          "result": "Not sent\n\nReason\nKey epoch must be a safe non-negative integer."
+        },
+        "grant": {
+          "active": "lifecycle-epoch-grant",
+          "result": "Not sent\n\nReason\nGrant epoch must be a safe non-negative integer."
+        }
+      },
+      "calls": []
+    },
+    "queue_refresh": {
+      "success": {
+        "value": "Draft reason survives refresh",
+        "focus": "decision-reason-req-regression",
+        "selection": [
+          6,
+          12
+        ]
+      },
+      "failed": {
+        "sameNode": true,
+        "value": "Draft reason survives refresh",
+        "focus": "decision-reason-req-regression",
+        "meta": "Refresh failed \u00b7 showing previous queue"
+      }
+    }
+  }
+}

@@ -15,6 +15,7 @@ use axum::{
 };
 use ratahq_consumer_client::PassportQuery;
 use serde::Deserialize;
+use serde_json::json;
 
 use crate::{
     app::ShellState,
@@ -73,6 +74,98 @@ struct DisputeBody {
     client_id: String,
     client_assertion: String,
     claim_id: String,
+}
+
+/// Browser history queries are intentionally a closed, bounded shape. The BFF
+/// forwards this typed filter to the service after exchanging the caller assertion
+/// once; it never accepts a raw upstream URL or an arbitrary query string.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryBody {
+    client_id: String,
+    client_assertion: String,
+    cursor: Option<String>,
+    limit: Option<u16>,
+    from_unix_seconds: Option<u64>,
+    to_unix_seconds: Option<u64>,
+    kind: Option<String>,
+    state: Option<String>,
+    query: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryDetailBody {
+    client_id: String,
+    client_assertion: String,
+    event_id: String,
+}
+
+fn bounded_history_text(value: Option<&str>, max: usize) -> bool {
+    value.is_none_or(|value| {
+        !value.is_empty()
+            && value.len() <= max
+            && value.chars().all(|character| !character.is_control())
+    })
+}
+
+fn valid_history_cursor(value: Option<&str>) -> bool {
+    value.is_none_or(|value| {
+        !value.is_empty()
+            && value.len() <= 4096
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    })
+}
+
+fn valid_history_kind(value: Option<&str>) -> bool {
+    value.is_none_or(|value| {
+        matches!(
+            value,
+            "claim-submitted"
+                | "lifecycle-changed"
+                | "client-onboarded"
+                | "client-rotated"
+                | "client-disabled"
+                | "registration-filed"
+                | "registration-approved"
+                | "registration-refused"
+        )
+    })
+}
+
+fn history_query(parsed: &HistoryBody) -> Result<serde_json::Value, &'static str> {
+    if parsed
+        .limit
+        .is_some_and(|limit| !(1..=200).contains(&limit))
+    {
+        return Err("history limit must be from 1 through 200");
+    }
+    if parsed
+        .from_unix_seconds
+        .zip(parsed.to_unix_seconds)
+        .is_some_and(|(from, to)| from > to)
+    {
+        return Err("history start must not be after history end");
+    }
+    if !valid_history_cursor(parsed.cursor.as_deref())
+        || !bounded_history_text(parsed.kind.as_deref(), 128)
+        || !bounded_history_text(parsed.state.as_deref(), 128)
+        || !bounded_history_text(parsed.query.as_deref(), 512)
+        || !valid_history_kind(parsed.kind.as_deref())
+    {
+        return Err("history filter is invalid or exceeds its limit");
+    }
+    Ok(json!({
+        "cursor": parsed.cursor,
+        "limit": parsed.limit,
+        "from_unix_seconds": parsed.from_unix_seconds,
+        "to_unix_seconds": parsed.to_unix_seconds,
+        "kind": parsed.kind,
+        "state": parsed.state,
+        "query": parsed.query,
+    }))
 }
 
 /// Mirror the service boundary: alphanumeric ends, `[A-Za-z0-9._-]` inside,
@@ -323,6 +416,95 @@ pub async fn dispute_state(
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         client.get_dispute_state(&client_id, &assertion, &parsed.claim_id)
+    })
+    .await;
+    upstream_response(result, None, &request_id)
+}
+
+/// Read durable business history for the authenticated browser client. History
+/// is a service read with the same assertion boundary as Passport; the caller's
+/// assertion is never retried or put into the response.
+pub async fn history(
+    State(state): State<ShellState>,
+    request_id: RequestId,
+    headers: HeaderMap,
+    ShellBody(body): ShellBody,
+) -> Response {
+    if let Some(refused) = demo_gated(&state, &request_id) {
+        return refused;
+    }
+    let parsed = match parse_json::<HistoryBody>(&headers, &body, &request_id) {
+        Ok(parsed) => parsed,
+        Err(response) => return *response,
+    };
+    let query = match history_query(&parsed) {
+        Ok(query) => query,
+        Err(detail) => {
+            return problem_response(
+                StatusCode::BAD_REQUEST,
+                "malformed-request",
+                detail.to_owned(),
+                request_id.as_str(),
+            );
+        }
+    };
+    let (client_id, assertion) =
+        match auth(&parsed.client_id, &parsed.client_assertion, &request_id) {
+            Ok(pair) => pair,
+            Err(response) => return *response,
+        };
+    let Ok(permit) = state.try_upstream_permit() else {
+        return capacity_problem(&request_id);
+    };
+    let client = state.assertion_client();
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        client.get_consumer_history(&client_id, &assertion, &query)
+    })
+    .await;
+    upstream_response(result, None, &request_id)
+}
+
+/// Read one durable history event after the backend re-authorizes it against
+/// the caller's workload scope.
+pub async fn history_detail(
+    State(state): State<ShellState>,
+    request_id: RequestId,
+    headers: HeaderMap,
+    ShellBody(body): ShellBody,
+) -> Response {
+    if let Some(refused) = demo_gated(&state, &request_id) {
+        return refused;
+    }
+    let parsed = match parse_json::<HistoryDetailBody>(&headers, &body, &request_id) {
+        Ok(parsed) => parsed,
+        Err(response) => return *response,
+    };
+    if parsed.event_id.is_empty()
+        || parsed.event_id.len() > 256
+        || parsed.event_id.chars().any(char::is_control)
+        || matches!(parsed.event_id.as_str(), "." | "..")
+    {
+        return problem_response(
+            StatusCode::BAD_REQUEST,
+            "malformed-request",
+            "event_id is invalid".to_owned(),
+            request_id.as_str(),
+        );
+    }
+    let (client_id, assertion) =
+        match auth(&parsed.client_id, &parsed.client_assertion, &request_id) {
+            Ok(pair) => pair,
+            Err(response) => return *response,
+        };
+    let Ok(permit) = state.try_upstream_permit() else {
+        return capacity_problem(&request_id);
+    };
+    let client = state.assertion_client();
+    let event_id = parsed.event_id;
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        client.get_consumer_history_detail(&client_id, &assertion, &event_id)
     })
     .await;
     upstream_response(result, None, &request_id)

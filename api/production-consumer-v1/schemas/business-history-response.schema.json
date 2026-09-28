@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:business-history-response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["events", "next_cursor", "upper_revision", "has_more"],
+  "properties": {
+    "events": {"type": "array", "maxItems": 200, "items": {"$ref": "business-history-event.schema.json"}},
+    "next_cursor": {"type": ["string", "null"], "maxLength": 4096, "pattern": "^[A-Za-z0-9_-]+$"},
+    "upper_revision": {"type": "integer", "minimum": 0},
+    "has_more": {"type": "boolean"}
+  }
+}

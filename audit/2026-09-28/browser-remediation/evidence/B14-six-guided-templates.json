@@ -1,0 +1,68 @@
+[
+  {
+    "template": "community",
+    "response": {
+      "result": {
+        "claim_id": "receipt-consumer-ea3f467410",
+        "operation_id": "e3d6df3a233aaaeb183392e79765542caa739ea00989ab310e2ca1a3f3e484f0",
+        "participation_epoch": 1,
+        "state": "active"
+      }
+    }
+  },
+  {
+    "template": "collaboration",
+    "response": {
+      "result": {
+        "claim_id": "receipt-consumer-3ffa05a5f8",
+        "operation_id": "24110e85b221ba8e9572881491eed0ed322f5cece25d7662005f5e58e6f5c628",
+        "participation_epoch": 1,
+        "state": "active"
+      }
+    }
+  },
+  {
+    "template": "marketplace",
+    "response": {
+      "result": {
+        "claim_id": "receipt-consumer-5ce94264a4",
+        "operation_id": "1376f7b608792f0caef044c25e8e1201881fd89d3d89f38198ce98ceda0a3311",
+        "participation_epoch": 1,
+        "state": "active"
+      }
+    }
+  },
+  {
+    "template": "learning",
+    "response": {
+      "result": {
+        "claim_id": "receipt-consumer-2499cb4977",
+        "operation_id": "26fabbe3dd7ac84fb938fe58757b17140c043c59753208d294937285851284c9",
+        "participation_epoch": 1,
+        "state": "active"
+      }
+    }
+  },
+  {
+    "template": "credential",
+    "response": {
+      "result": {
+        "claim_id": "receipt-consumer-f9d9883152",
+        "operation_id": "5d84998b980f6fd0a5f9e3ef9288b667f3c1c9c1f5d9c85c07c8512b6a88449d",
+        "participation_epoch": 1,
+        "state": "active"
+      }
+    }
+  },
+  {
+    "template": "inference",
+    "response": {
+      "result": {
+        "claim_id": "receipt-consumer-122cc158a6",
+        "operation_id": "dd29f59cb6f876fed7f527274adc7168e3d2095adce01b74fe0ec9835fb18185",
+        "participation_epoch": 1,
+        "state": "active"
+      }
+    }
+  }
+]

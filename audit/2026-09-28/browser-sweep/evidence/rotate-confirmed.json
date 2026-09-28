@@ -1,0 +1,10 @@
+{
+  "lifecycle-result": {
+    "text": "Lifecycle change accepted\n\nClient\nclient-browser-sweep-app\nAction\nrotate-key\nOperation\na3728b7fa292f99fdafebb7736615fb93be96ae9660cd02631299d3336ba3619\nState\nnot reported\nEpochs now\nclient 1 \u00b7 key 2 \u00b7 grant 1\nRequest\nrqh-7d3779f467c60bba\nRaw response"
+  },
+  "lifecycle-lookup-id": {
+    "text": "",
+    "value": "a3728b7fa292f99fdafebb7736615fb93be96ae9660cd02631299d3336ba3619",
+    "disabled": false
+  }
+}

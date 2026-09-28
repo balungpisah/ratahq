@@ -135,13 +135,18 @@ def main(root: pathlib.Path) -> None:
         for method, operation in path_item.items():
             if method not in {"get", "post", "put", "patch", "delete"}:
                 continue
-            expected_security = None if route == "/token" else [{"workloadBearer": []}]
+            public_routes = {
+                "/token",
+                "/registration-status/challenge",
+                "/registration-status",
+            }
+            expected_security = None if route in public_routes else [{"workloadBearer": []}]
             if operation.get("security") != expected_security:
                 raise SystemExit(
                     "PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: "
                     f"authorization requirement drift at {method.upper()} {route}"
                 )
-            if route != "/token" and "401" not in operation.get("responses", {}):
+            if route not in public_routes and "401" not in operation.get("responses", {}):
                 raise SystemExit(
                     "PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: "
                     f"authenticated operation lacks 401 response at {method.upper()} {route}"

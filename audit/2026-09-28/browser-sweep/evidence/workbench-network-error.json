@@ -1,0 +1,11 @@
+{
+  "response-output": {
+    "text": "No HTTP response received.\nNetwork failure injected for audit"
+  },
+  "response-status": {
+    "text": "Not received"
+  },
+  "exchange-state": {
+    "text": "Network error\nSubmit typed contribution signal"
+  }
+}

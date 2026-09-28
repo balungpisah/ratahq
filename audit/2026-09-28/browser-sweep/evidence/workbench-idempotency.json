@@ -1,0 +1,26 @@
+{
+  "first": {
+    "response-output": {
+      "text": "{\n  \"result\": {\n    \"claim_id\": \"receipt-demo-0b977faca250feae\",\n    \"operation_id\": \"342cb7792db9a92929c4070c49142ee885e1cd14f9fead823d38cfa5c397a784\",\n    \"participation_epoch\": 1,\n    \"state\": \"active\"\n  }\n}"
+    },
+    "response-status": {
+      "text": "200 OK"
+    }
+  },
+  "replay": {
+    "response-output": {
+      "text": "{\n  \"result\": {\n    \"claim_id\": \"receipt-demo-0b977faca250feae\",\n    \"operation_id\": \"342cb7792db9a92929c4070c49142ee885e1cd14f9fead823d38cfa5c397a784\",\n    \"participation_epoch\": 1,\n    \"state\": \"active\"\n  }\n}"
+    },
+    "response-status": {
+      "text": "200 OK"
+    }
+  },
+  "changed": {
+    "response-output": {
+      "text": "{\n  \"type\": \"about:blank\",\n  \"title\": \"Conflict\",\n  \"status\": 409,\n  \"code\": \"idempotency-conflict\",\n  \"detail\": \"the operation key already names different meaning\",\n  \"request_id\": \"rqh-6498aa883422cb3b\"\n}"
+    },
+    "response-status": {
+      "text": "409 Conflict"
+    }
+  }
+}

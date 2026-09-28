@@ -1,0 +1,3 @@
+axe-consumer-authenticated {"violations": [], "incomplete": [], "passes": 30}
+keyboard-console {"file_selection": "automation supplies local fixture file", "actions": "Tab and Enter only for unlock, authenticated history, and Lock", "passed": true, "native_screen_reader": "not exercised"}
+KEYBOARD_CONSOLE_OK

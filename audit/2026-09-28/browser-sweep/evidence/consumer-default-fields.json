@@ -1,0 +1,72 @@
+[
+  {
+    "id": "consumer-client-id",
+    "value": "client-browser-sweep-app",
+    "placeholder": "Unlock first"
+  },
+  {
+    "id": "consumer-key-id",
+    "value": "key-browser-sweep",
+    "placeholder": "Unlock first"
+  },
+  {
+    "id": "consumer-claim",
+    "value": "",
+    "placeholder": "{\"signal_type\": \"...\", \"category\": \"...\", ...}"
+  },
+  {
+    "id": "consumer-claim-epoch",
+    "value": "1",
+    "placeholder": ""
+  },
+  {
+    "id": "consumer-claim-grant",
+    "value": "",
+    "placeholder": "owner-grant-001"
+  },
+  {
+    "id": "consumer-event",
+    "value": "",
+    "placeholder": "{\"event\": {...}, ...}"
+  },
+  {
+    "id": "consumer-event-epoch",
+    "value": "1",
+    "placeholder": ""
+  },
+  {
+    "id": "consumer-subject",
+    "value": "",
+    "placeholder": "carol"
+  },
+  {
+    "id": "consumer-projection-grant",
+    "value": "",
+    "placeholder": "owner-grant-001"
+  },
+  {
+    "id": "consumer-purpose",
+    "value": "",
+    "placeholder": "living_record"
+  },
+  {
+    "id": "consumer-recipient",
+    "value": "",
+    "placeholder": "kegiatan-one"
+  },
+  {
+    "id": "consumer-period-start",
+    "value": "1",
+    "placeholder": ""
+  },
+  {
+    "id": "consumer-period-end",
+    "value": "2",
+    "placeholder": ""
+  },
+  {
+    "id": "consumer-claim-id",
+    "value": "",
+    "placeholder": "claim-001"
+  }
+]

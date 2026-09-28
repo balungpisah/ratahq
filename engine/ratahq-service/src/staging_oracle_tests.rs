@@ -273,10 +273,18 @@ fn decision(key: &str, request_id: &str, approve: bool) -> RegistrationDecisionC
 }
 
 fn request_id(outcome: &str) -> String {
-    let marker = "request_id: \"";
-    let start = outcome.find(marker).unwrap() + marker.len();
-    let end = outcome[start..].find('"').unwrap();
-    outcome[start..start + end].to_owned()
+    let marker = "request_id:";
+    let start = outcome
+        .find(marker)
+        .unwrap_or_else(|| panic!("registration outcome missing request id: {outcome}"))
+        + marker.len();
+    let value = outcome[start..].trim_start();
+    let value = value
+        .strip_prefix("\\\"")
+        .or_else(|| value.strip_prefix('"'))
+        .unwrap();
+    let end = value.find('"').unwrap();
+    value[..end].to_owned()
 }
 
 fn decision_request(action: &str) -> DecisionRequest {
@@ -315,7 +323,14 @@ fn maintenance() -> MaintenanceToken {
 
 #[tokio::test]
 async fn checkpoint_staging_is_byte_identical_to_the_reference_path() {
-    let mut pair = Pair::start(InMemoryStore::new(), InMemoryStore::new()).await;
+    // The scripted service clock is intentionally historical. Use the same deterministic clock
+    // for both reference stores so retention cleanup observes the service's logical time instead
+    // of deleting an archive merely because the test is running today.
+    let mut pair = Pair::start(
+        InMemoryStore::new_with_clock(NOW),
+        InMemoryStore::new_with_clock(NOW),
+    )
+    .await;
     let token = maintenance();
 
     step!(pair, "genesis", |service| service

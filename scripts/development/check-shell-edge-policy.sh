@@ -110,6 +110,19 @@ expect_problem_code malformed-request demo_submit
 expect_status 400 "$(request demo_lifecycle POST /demo/contribution/lifecycle-events '{}')" demo_lifecycle
 expect_problem_code malformed-request demo_lifecycle
 
+# The new browser history and applicant-proof routes reach the typed BFF, while
+# malformed bodies are refused locally and cannot become business mutations.
+expect_status 400 "$(request consumer_history POST /consumer/history '{}')" consumer_history
+expect_problem_code malformed-request consumer_history
+expect_status 400 "$(request consumer_history_detail POST /consumer/history/detail '{}')" consumer_history_detail
+expect_problem_code malformed-request consumer_history_detail
+expect_status 400 "$(request status_challenge POST /join/status/challenge '{}')" status_challenge
+expect_problem_code malformed-request status_challenge
+expect_status 400 "$(request applicant_status POST /join/status '{}')" applicant_status
+expect_problem_code malformed-request applicant_status
+expect_status 404 "$(request history_wrong_method GET /consumer/history)" history_wrong_method
+expect_status 404 "$(request status_wrong_method GET /join/status)" status_wrong_method
+
 # Encoded claim ids must match the allowlist. A problem+json response proves the
 # shell handler ran; an edge-owned 404 would not carry that content type.
 encoded_claim='example:%2F%2Fmember%2Falex%2Fevent%2F3'
@@ -127,12 +140,14 @@ expect_problem_code malformed-request demo_passport_query
 expect_status 404 "$(request retired_demo_submit POST /demo/trust/operations '{}')" retired_demo_submit
 expect_status 404 "$(request retired_demo_read GET /demo/trust/operations/$(printf '0%.0s' {1..64}))" retired_demo_read
 expect_status 404 "$(request operator GET /operator/status)" operator
+expect_status 404 "$(request operator_history GET /operator/history)" operator_history
+expect_status 404 "$(request operator_clients GET /operator/clients)" operator_clients
 expect_status 404 "$(request metrics GET /metrics)" metrics
 expect_status 404 "$(request api_token GET /api/v1/token)" api_token
 expect_status 404 "$(request api_token_post POST /api/v1/token '{}')" api_token_post
 expect_status 404 "$(request operator_root GET /operator)" operator_root
 expect_status 404 "$(request retired_demo_root GET /demo/trust)" retired_demo_root
-for page in retired_demo_submit retired_demo_read retired_demo_root operator operator_root metrics api_token api_token_post; do
+for page in retired_demo_submit retired_demo_read retired_demo_root operator operator_root operator_history operator_clients history_wrong_method status_wrong_method metrics api_token api_token_post; do
     if grep -qi '^content-type: application/problem+json' "$tmp_dir/$page.headers"; then
         printf 'SHELL_EDGE_POLICY_REFUSED: %s was forwarded instead of denied at the edge\n' "$page" >&2
         exit 1

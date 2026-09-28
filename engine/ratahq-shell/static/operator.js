@@ -49,6 +49,10 @@ const el = {
   trafficMeta: $("traffic-meta"),
   operationsBody: $("operations-body"),
   operationsMeta: $("operations-meta"),
+  clientsRefresh: $("clients-refresh"),
+  clientsMeta: $("clients-meta"),
+  clientsState: $("clients-state"),
+  clientsBody: $("clients-body"),
   onboardForm: $("onboard-form"),
   onboardApp: $("onboard-app"),
   onboardKey: $("onboard-key"),
@@ -65,6 +69,21 @@ const el = {
   approvalsMeta: $("approvals-meta"),
   approvalsList: $("approvals-list"),
   approvalsResult: $("approvals-result"),
+  historyFilterForm: $("history-filter-form"),
+  historyKind: $("history-kind"),
+  historyState: $("history-result-state"),
+  historyIdentifier: $("history-identifier"),
+  historyFrom: $("history-from"),
+  historyTo: $("history-to"),
+  historyLimit: $("history-limit"),
+  historySubmit: $("history-submit"),
+  historyClear: $("history-clear"),
+  historyStateMessage: $("history-state"),
+  historyMeta: $("history-meta"),
+  historyBody: $("history-body"),
+  historyPage: $("history-page"),
+  historyNext: $("history-next"),
+  historyDetail: $("history-detail"),
   lifecycleForm: $("lifecycle-form"),
   lifecycleClient: $("lifecycle-client"),
   lifecycleEpochClient: $("lifecycle-epoch-client"),
@@ -116,9 +135,21 @@ const state = {
   pendingOnboard: null,
   pendingLifecycle: null,
   pendingDecision: null,
+  approvals: [],
+  approvalDrafts: new Map(),
+  registrationByApplication: new Map(),
   attentionSignature: null,
   feedRestarted: false,
   csrf: null,
+  clients: null,
+  approvalsLoaded: false,
+  history: {
+    cursor: null,
+    nextCursor: null,
+    upperRevision: null,
+    filters: null,
+    loading: false,
+  },
 };
 
 // ---------------------------------------------------------------- Transport
@@ -142,6 +173,7 @@ async function api(path, { method = "GET", body } = {}) {
   } catch {
     return { ok: false, kind: "network", status: 0, requestId: null };
   }
+  const retryAfter = response.headers.get("retry-after");
   const requestId = response.headers.get("x-request-id");
   const contentType = response.headers.get("content-type") || "";
   let data = null;
@@ -149,13 +181,13 @@ async function api(path, { method = "GET", body } = {}) {
     const text = await response.text();
     data = text === "" ? null : JSON.parse(text);
   } catch {
-    return { ok: false, kind: "protocol", status: response.status, requestId };
+    return { ok: false, kind: "protocol", status: response.status, requestId, retryAfter };
   }
   if (response.ok) {
     if (data === null || typeof data !== "object") {
       return { ok: false, kind: "protocol", status: response.status, requestId };
     }
-    return { ok: true, status: response.status, data, requestId };
+    return { ok: true, status: response.status, data, requestId, retryAfter };
   }
   const problem = contentType.startsWith("application/problem+json") && data && typeof data === "object"
     ? {
@@ -164,7 +196,7 @@ async function api(path, { method = "GET", body } = {}) {
       requestId: typeof data.request_id === "string" ? data.request_id : requestId,
     }
     : { code: "non-problem-response", detail: `HTTP ${response.status} without problem+json`, requestId };
-  return { ok: false, kind: "http", status: response.status, problem, requestId, data };
+  return { ok: false, kind: "http", status: response.status, problem, requestId, data, retryAfter };
 }
 
 // Route-independent reactions to the typed problem contract.
@@ -347,6 +379,16 @@ function resetData() {
   state.alerts = null;
   state.traffic = null;
   state.operations = null;
+  state.clients = null;
+  state.approvals = [];
+  state.approvalsLoaded = false;
+  state.registrationByApplication.clear();
+  state.approvalDrafts.clear();
+  state.history.cursor = null;
+  state.history.nextCursor = null;
+  state.history.upperRevision = null;
+  state.history.filters = null;
+  state.history.loading = false;
   state.events.clear();
   state.latestSeq = 0;
   state.activitySince = null;
@@ -361,6 +403,17 @@ function resetData() {
   el.lifecycleResult.replaceChildren();
   el.lifecycleLookupResult.replaceChildren();
   el.disputeResult.replaceChildren();
+  el.clientsBody.replaceChildren();
+  el.clientsMeta.textContent = "Not loaded";
+  setPanelMessage(el.clientsState, "", "Client inventory has not been loaded.");
+  el.approvalsList.replaceChildren();
+  el.approvalsMeta.textContent = "Not loaded";
+  el.historyBody.replaceChildren();
+  el.historyDetail.replaceChildren();
+  el.historyMeta.textContent = "Not loaded";
+  el.historyPage.textContent = "No page loaded.";
+  el.historyNext.disabled = true;
+  setPanelMessage(el.historyStateMessage, "", "Choose filters, then load the first page.");
 }
 
 // ---------------------------------------------------------------- Overview
@@ -761,6 +814,284 @@ function operationTone(op) {
   return "degraded";
 }
 
+function payloadArray(payload, names) {
+  for (const name of names) {
+    if (payload && Array.isArray(payload[name])) return payload[name];
+    if (payload && payload.result && Array.isArray(payload.result[name])) return payload.result[name];
+  }
+  return [];
+}
+
+function setPanelMessage(target, tone, message) {
+  if (!target) return;
+  target.classList.add("inline-result");
+  target.classList.toggle("empty-state", !tone);
+  for (const candidate of ["ok", "warning", "error", "degraded", "refused"]) {
+    target.classList.toggle(`is-${candidate}`, tone === candidate);
+  }
+  target.textContent = message;
+}
+
+function clientField(client, ...keys) {
+  for (const key of keys) {
+    const value = client && client[key];
+    if (value !== undefined && value !== null && value !== "") return value;
+    if (client && client.authority && client.authority[key] !== undefined && client.authority[key] !== null && client.authority[key] !== "") {
+      return client.authority[key];
+    }
+  }
+  return null;
+}
+
+function renderClients(payload) {
+  state.clients = payload;
+  const clients = payloadArray(payload, ["clients", "applications"]);
+  const observedRaw = payload && (payload.observed_at_unix_ms ?? payload.observed_at_unix_seconds);
+  const observedMs = Number.isFinite(observedRaw) ? (observedRaw < 10_000_000_000 ? observedRaw * 1000 : observedRaw) : NaN;
+  const observed = Number.isFinite(observedMs)
+    ? ` · sampled ${utcTime(observedMs)}`
+    : "";
+  el.clientsMeta.textContent = `${clients.length} live entr${clients.length === 1 ? "y" : "ies"}${observed}`;
+  if (clients.length === 0) {
+    el.clientsBody.replaceChildren(node("p", { className: "panel-empty", text: "No active applications or clients are visible to this operator." }));
+    setPanelMessage(el.clientsState, "", "Inventory loaded. No active records matched this authority.");
+    return;
+  }
+  setPanelMessage(el.clientsState, "ok", "Live authority inventory loaded from the management origin.");
+  el.clientsBody.replaceChildren(table([
+    { label: "Application", mono: true, render: (client) => clientField(client, "application_id", "app_id", "id") || "—" },
+    { label: "Client", mono: true, render: (client) => clientField(client, "client_id", "approved_client_id") || "—" },
+    { label: "Key", mono: true, render: (client) => clientField(client, "key_id", "active_key_id") || "—" },
+    {
+      label: "Authority",
+      render: (client) => {
+        const enabled = clientField(client, "enabled", "authority_enabled", "active");
+        const text = enabled === null ? clientField(client, "status", "state") || "unknown" : enabled ? "enabled" : "disabled";
+        const tone = enabled === false || text === "disabled" ? "refused" : enabled === true || text === "enabled" ? "ok" : "degraded";
+        return node("span", { className: "state-cell" }, [dot(tone), node("span", { text })]);
+      },
+    },
+    { label: "Source", render: (client) => clientField(client, "source", "registration_status") || "authoritative inventory" },
+    {
+      label: "Epochs",
+      render: (client) => {
+        const epochs = client.epochs || client.authority || client;
+        const values = ["client_epoch", "key_epoch", "grant_epoch"].map((key) => Number.isSafeInteger(epochs[key]) ? `${key.replace("_epoch", "")} ${epochs[key]}` : null).filter(Boolean);
+        return values.length ? values.join(" · ") : "not reported";
+      },
+    },
+    { label: "Updated", render: (client) => {
+      const raw = clientField(client, "updated_at_unix_ms", "updated_at_unix_seconds", "last_changed_at_unix_ms");
+      const ms = Number.isFinite(raw) ? (raw < 10_000_000_000 ? raw * 1000 : raw) : NaN;
+      return Number.isFinite(ms) ? node("time", { text: utcStamp(ms), attrs: { datetime: new Date(ms).toISOString() } }) : "—";
+    } },
+  ], clients, { rowClass: (client) => clientField(client, "enabled", "authority_enabled") === false ? "is-refused" : undefined }));
+}
+
+async function refreshClients() {
+  if (!el.clientsBody) return { ok: true, skipped: true };
+  el.clientsRefresh.disabled = true;
+  el.clientsRefresh.setAttribute("aria-busy", "true");
+  setPanelMessage(el.clientsState, "degraded", "Loading live applications and clients…");
+  try {
+    const result = await api("/operator/clients");
+    const reaction = await gateReaction(result);
+    if (reaction === "unauthorized") {
+      lock("The session ended. Log in again.");
+      return result;
+    }
+    if (reaction === "absent") {
+      showView("absent", "The operator role disappeared while you were working.");
+      return result;
+    }
+    if (!result.ok) {
+    setPanelMessage(el.clientsState, result.kind === "network" ? "degraded" : "error", result.kind === "network" ? "Client inventory could not be reached. The previous view is not refreshed." : `Client inventory refused (HTTP ${result.status}).`);
+      return result;
+    }
+    renderClients(result.data);
+    return result;
+  } finally {
+    el.clientsRefresh.disabled = false;
+    el.clientsRefresh.removeAttribute("aria-busy");
+  }
+}
+
+function historyFiltersFromForm() {
+  const from = el.historyFrom.value.trim();
+  const to = el.historyTo.value.trim();
+  if (from !== "" && !/^\d{4}-\d{2}-\d{2}$/.test(from)) {
+    return { error: "From date must use YYYY-MM-DD." };
+  }
+  if (to !== "" && !/^\d{4}-\d{2}-\d{2}$/.test(to)) {
+    return { error: "Through date must use YYYY-MM-DD." };
+  }
+  if (from !== "" && to !== "" && from > to) {
+    return { error: "The from date must be on or before the through date." };
+  }
+  const filters = {
+    kind: el.historyKind.value.trim(),
+    state: el.historyState.value.trim(),
+    identifier: el.historyIdentifier.value.trim(),
+    from,
+    to,
+    limit: Math.min(200, Math.max(1, Number.parseInt(el.historyLimit.value, 10) || 50)),
+  };
+  for (const [label, date] of [["from", from], ["through", to]]) {
+    if (date !== "" && !Number.isFinite(Date.parse(`${date}T00:00:00Z`))) {
+      return { error: `The ${label} date is not a real UTC calendar date.` };
+    }
+  }
+  return { filters };
+}
+
+function historyQuery(filters, cursor) {
+  const query = new URLSearchParams({ limit: String(filters.limit) });
+  if (filters.kind) query.set("kind", filters.kind);
+  if (filters.state) query.set("state", filters.state);
+  if (filters.identifier) query.set("query", filters.identifier);
+  if (filters.from) query.set("from", `${Math.floor(Date.parse(`${filters.from}T00:00:00Z`) / 1000)}`);
+  if (filters.to) query.set("to", `${Math.floor(Date.parse(`${filters.to}T23:59:59Z`) / 1000)}`);
+  if (cursor) query.set("cursor", cursor);
+  return `?${query}`;
+}
+
+function historyEventValue(event, ...keys) {
+  for (const key of keys) {
+    const value = event && event[key];
+    if (value !== undefined && value !== null && value !== "") return value;
+    if (event && event.summary && event.summary[key] !== undefined && event.summary[key] !== null && event.summary[key] !== "") return event.summary[key];
+  }
+  return null;
+}
+
+function historyEventTime(event) {
+  const raw = historyEventValue(event, "recorded_at_unix_ms", "server_recorded_at_unix_ms", "recorded_at_unix_seconds", "server_recorded_at_unix_seconds");
+  if (!Number.isFinite(raw)) return null;
+  return raw < 10_000_000_000 ? raw * 1000 : raw;
+}
+
+function renderHistory(payload, append = false) {
+  const events = payloadArray(payload, ["events", "history"]);
+  const next = payload && (payload.next_cursor ?? payload.nextCursor ?? payload.cursor?.next);
+  state.history.nextCursor = typeof next === "string" && next !== "" ? next : null;
+  state.history.upperRevision = payload && (payload.upper_revision ?? payload.snapshot_upper_revision ?? payload.snapshot_revision ?? null);
+  if (!append) el.historyBody.replaceChildren();
+  const rows = events.map((event) => {
+    const eventId = historyEventValue(event, "event_id", "id");
+    const at = historyEventTime(event);
+    return {
+      event,
+      eventId,
+      at,
+      kind: historyEventValue(event, "kind", "event_kind", "action") || "—",
+      state: historyEventValue(event, "result_state", "state", "status") || "—",
+      target: (() => {
+        const target = event && event.target;
+        if (target && typeof target === "object") {
+          return [target.resource_type, target.resource_id, target.secondary_id, event.operation_id]
+            .filter((value) => typeof value === "string" && value !== "").join(" · ") || "—";
+        }
+        return historyEventValue(event, "target_id", "client_id", "application_id", "operation_id") || "—";
+      })(),
+      actor: historyEventValue(event, "actor_client_id", "actor", "client_id") || "—",
+    };
+  });
+  if (!append && rows.length === 0) {
+    el.historyBody.replaceChildren(node("p", { className: "panel-empty", text: "No committed business actions match these filters." }));
+  } else if (rows.length > 0) {
+    const rendered = table([
+      { label: "Recorded", render: (row) => row.at === null ? "—" : node("time", { text: utcStamp(row.at), attrs: { datetime: new Date(row.at).toISOString() } }) },
+      { label: "Action", render: (row) => row.kind },
+      { label: "State", render: (row) => row.state },
+      { label: "Target", mono: true, render: (row) => row.target },
+      { label: "Actor", mono: true, render: (row) => row.actor },
+      { label: "Event", mono: true, render: (row) => row.eventId || "—" },
+      { label: "Details", render: (row) => {
+        const button = node("button", { className: "secondary-action small-action", text: "View", attrs: { type: "button", "aria-label": `View history event ${row.eventId || "record"}` } });
+        button.disabled = !row.eventId;
+        button.addEventListener("click", () => void loadHistoryDetail(row.eventId, button));
+        return button;
+      } },
+    ], rows);
+    if (append && el.historyBody.firstElementChild && el.historyBody.firstElementChild.tagName === "TABLE") {
+      el.historyBody.firstElementChild.querySelector("tbody").append(...rendered.querySelectorAll("tbody > tr"));
+    } else {
+      el.historyBody.replaceChildren(rendered);
+    }
+  }
+  const shown = el.historyBody.querySelectorAll("tbody > tr").length;
+  el.historyMeta.textContent = `${shown} shown${state.history.upperRevision !== null ? ` · snapshot ${state.history.upperRevision}` : ""}`;
+  el.historyPage.textContent = state.history.nextCursor ? `${shown} shown · more records available` : `${shown} shown · end of history`;
+  el.historyNext.disabled = !state.history.nextCursor || state.history.loading;
+}
+
+async function loadHistory({ reset = true, cursor = null } = {}) {
+  if (!el.historyBody) return { ok: true, skipped: true };
+  const parsed = reset ? historyFiltersFromForm() : { filters: state.history.filters };
+  if (parsed.error) {
+    setPanelMessage(el.historyStateMessage, "error", parsed.error);
+    return { ok: false, kind: "validation" };
+  }
+  const filters = parsed.filters;
+  state.history.filters = filters;
+  state.history.loading = true;
+  el.historySubmit.disabled = true;
+  el.historyNext.disabled = true;
+  setPanelMessage(el.historyStateMessage, "degraded", reset ? "Loading committed business history…" : "Loading the next history page…");
+  try {
+    const result = await api(`/operator/history${historyQuery(filters, cursor)}`);
+    const reaction = await gateReaction(result);
+    if (reaction === "unauthorized") {
+      lock("The session ended. Log in again.");
+      return result;
+    }
+    if (reaction === "absent") {
+      showView("absent", "The operator role disappeared while you were working.");
+      return result;
+    }
+    if (!result.ok) {
+      state.history.nextCursor = null;
+      el.historyNext.disabled = true;
+      setPanelMessage(el.historyStateMessage, result.kind === "network" ? "degraded" : "error", result.kind === "network" ? "History could not be reached. No retry was sent; the prior page remains visible." : `History refused (HTTP ${result.status}).`);
+      return result;
+    }
+    if (reset) state.history.cursor = null;
+    else state.history.cursor = cursor;
+    renderHistory(result.data, !reset && Boolean(cursor));
+    setPanelMessage(el.historyStateMessage, "ok", "History is scoped to this operator authority and the selected filters.");
+    return result;
+  } finally {
+    state.history.loading = false;
+    el.historySubmit.disabled = false;
+    el.historyNext.disabled = !state.history.nextCursor;
+  }
+}
+
+async function loadHistoryDetail(eventId, trigger) {
+  if (!eventId) return;
+  trigger.disabled = true;
+  setPanelMessage(el.historyDetail, "degraded", "Loading event detail…");
+  try {
+    const result = await api(`/operator/history/${encodeURIComponent(eventId)}`);
+    const reaction = await gateReaction(result);
+    if (reaction === "unauthorized") {
+      lock("The session ended. Log in again.");
+      return;
+    }
+    if (!result.ok) {
+      setPanelMessage(el.historyDetail, result.kind === "network" ? "warning" : "error", `Event detail unavailable${result.status ? ` (HTTP ${result.status})` : ""}.`);
+      return;
+    }
+    el.historyDetail.className = "result-panel is-ok";
+    el.historyDetail.replaceChildren(
+      node("h3", { text: `Business event ${eventId}` }),
+      node("pre", { text: JSON.stringify(result.data, null, 2), attrs: { tabindex: "0" } }),
+    );
+  } finally {
+    trigger.disabled = false;
+  }
+}
+
 function renderOperations() {
   const payload = state.operations;
   if (!payload) return;
@@ -791,7 +1122,7 @@ function renderOperations() {
           : "—"),
       },
       {
-        label: "",
+        label: "Actions",
         render: (op) => {
           if (!op.operation_id) return "";
           const button = node("button", { className: "secondary-action small-action", text: "Check", attrs: { type: "button", "aria-label": `Check operation ${op.operation_id}` } });
@@ -799,6 +1130,13 @@ function renderOperations() {
             if (op.action === "client-lifecycle") {
               el.lifecycleLookupId.value = op.operation_id;
               void lookupLifecycleOperation(button);
+            } else if (op.action === "registration-approve" || op.action === "registration-refuse") {
+              const registrationId = registrationIdForOperation(op);
+              if (registrationId) {
+                void lookupRegistration(registrationId, button);
+              } else {
+                setPanelMessage(el.approvalsResult, "warning", "This decision has no linked registration record in the current queue. Refresh Registrations before checking it.");
+              }
             } else {
               el.lookupId.value = op.operation_id;
               void lookupOperation(button);
@@ -810,6 +1148,49 @@ function renderOperations() {
     ], operations, { rowClass: (op) => (op.outcome === "refused" ? "is-refused" : undefined) }));
   }
   renderRosterApps();
+}
+
+function registrationIdForOperation(operation) {
+  const explicit = [operation.registration_request_id, operation.request_id_param, operation.target_id]
+    .find((value) => typeof value === "string" && value !== "");
+  if (explicit) return explicit;
+  const app = operation.application_id;
+  const remembered = state.registrationByApplication.get(app);
+  if (remembered) return remembered;
+  const request = (state.approvals || []).find((candidate) => candidate.application_id === app);
+  return request && typeof request.request_id === "string" ? request.request_id : null;
+}
+
+async function lookupRegistration(requestId, trigger = el.approvalsRefresh) {
+  trigger.disabled = true;
+  try {
+    const result = await api(`/operator/registration-requests/${encodeURIComponent(requestId)}`);
+    const reaction = await gateReaction(result);
+    if (reaction === "unauthorized") {
+      lock("The session ended. Log in again.");
+      return result;
+    }
+    if (reaction === "absent") {
+      showView("absent", "The operator role disappeared while you were working.");
+      return result;
+    }
+    if (!result.ok) {
+      renderProblemResult(el.approvalsResult, "Registration record unavailable", result);
+      return result;
+    }
+    const record = result.data && result.data.result ? result.data.result : result.data;
+    renderResult(el.approvalsResult, "ok", "Registration record", [
+      ["Request", record.request_id || requestId],
+      ["Application", record.application_id],
+      ["Status", record.status || record.decision],
+      ["Client", record.approved_client_id || record.client_id || "none"],
+      ["Decision", record.decision_operation_id || record.operation_id || "not reported"],
+      ["Reason", record.reason || "none recorded"],
+    ], result.data);
+    return result;
+  } finally {
+    trigger.disabled = false;
+  }
 }
 
 function renderRoster() {
@@ -832,7 +1213,7 @@ function renderRosterApps() {
   const operations = state.operations && Array.isArray(state.operations.operations) ? state.operations.operations : [];
   const byApp = new Map();
   for (const op of operations) {
-    if (op.action !== undefined && op.action !== "onboard") continue;
+    if (op.action !== undefined && !["onboard", "registration-approve"].includes(op.action)) continue;
     const entry = byApp.get(op.application_id);
     if (!entry || op.submitted_at_unix_ms > entry.submitted_at_unix_ms) byApp.set(op.application_id, op);
   }
@@ -842,7 +1223,7 @@ function renderRosterApps() {
   }
   el.rosterApps.replaceChildren(table([
     { label: "Application", mono: true, render: (op) => op.application_id },
-    { label: "Latest outcome", render: (op) => node("span", { className: "state-cell" }, [dot(operationTone(op)), node("span", { text: op.last_state || op.outcome })]) },
+    { label: "Latest outcome", render: (op) => node("span", { className: "state-cell" }, [dot(operationTone(op)), node("span", { text: op.action === "registration-approve" ? "approved registration" : (op.last_state || op.outcome) })]) },
     { label: "Seen", num: true, render: (op) => utcTime(op.submitted_at_unix_ms) },
   ], [...byApp.values()]));
 }
@@ -867,6 +1248,10 @@ function renderProblemResult(target, heading, result) {
     ["Detail", problem.detail || null],
     ["Request", problem.requestId || result.requestId],
   ];
+  if (result.status === 429) {
+    const retry = result.retryAfter || problem.retry_after || "a short while";
+    facts.push(["Retry", `This shell is rate limited. Try again after ${retry}${/^\d+$/.test(String(retry)) ? " seconds" : ""}; keep the form and idempotency key.`]);
+  }
   if (result.status === 401 || result.status === 404) {
     facts.push(["Source", "management upstream; the session is still valid"]);
   }
@@ -1091,7 +1476,20 @@ async function lookupDispute(trigger = el.disputeSubmit) {
 
 async function refreshApprovals() {
   const status = el.approvalsFilter.value;
+  const focusedId = document.activeElement && document.activeElement.id;
+  const focusedSelection = document.activeElement && typeof document.activeElement.selectionStart === "number"
+    ? [document.activeElement.selectionStart, document.activeElement.selectionEnd]
+    : null;
   el.approvalsRefresh.disabled = true;
+  el.approvalsRefresh.setAttribute("aria-busy", "true");
+  // Queue refreshes must not discard a refusal reason someone is composing.
+  for (const input of el.approvalsList.querySelectorAll("input[id^='decision-reason-']")) {
+    const requestId = input.id.slice("decision-reason-".length);
+    if (requestId && input.value !== "") state.approvalDrafts.set(requestId, input.value);
+  }
+  if (!state.approvalsLoaded) {
+    setPanelMessage(el.approvalsList, "degraded", "Loading registration queue…");
+  }
   try {
     const result = await api(`/operator/registration-requests?status=${encodeURIComponent(status)}`);
     const reaction = await gateReaction(result);
@@ -1104,22 +1502,56 @@ async function refreshApprovals() {
       return;
     }
     if (!result.ok) {
-      renderProblemResult(el.approvalsResult, "Queue refused", result);
+      if (!state.approvalsLoaded) {
+        setPanelMessage(el.approvalsList, result.kind === "network" ? "degraded" : "error", result.kind === "network" ? "Registration queue could not be reached." : `Registration queue refused (HTTP ${result.status}).`);
+      } else {
+        el.approvalsMeta.textContent = "Refresh failed · showing previous queue";
+      }
+      renderProblemResult(el.approvalsResult, "Queue refresh failed", result);
       return;
     }
     const requests = Array.isArray(result.data.requests) ? result.data.requests : [];
+    state.approvals = requests;
+    for (const request of requests) {
+      if (typeof request.application_id === "string" && typeof request.request_id === "string") {
+        state.registrationByApplication.set(request.application_id, request.request_id);
+      }
+    }
+    state.approvalsLoaded = true;
     el.approvalsMeta.textContent = `${requests.length} ${status}`;
     renderApprovals(requests);
+    if (focusedId) {
+      const focused = $(focusedId);
+      if (focused) {
+        focused.focus({ preventScroll: true });
+        if (focusedSelection && typeof focused.setSelectionRange === "function") {
+          focused.setSelectionRange(focusedSelection[0], focusedSelection[1]);
+        }
+      }
+    }
   } finally {
     el.approvalsRefresh.disabled = false;
+    el.approvalsRefresh.removeAttribute("aria-busy");
   }
+}
+
+async function warmRegistrationIndex() {
+  const result = await api("/operator/registration-requests?status=all");
+  if (!result.ok) return result;
+  const requests = Array.isArray(result.data.requests) ? result.data.requests : [];
+  for (const request of requests) {
+    if (typeof request.application_id === "string" && typeof request.request_id === "string") {
+      state.registrationByApplication.set(request.application_id, request.request_id);
+    }
+  }
+  return result;
 }
 
 function renderApprovals(requests) {
   if (requests.length === 0) {
     el.approvalsList.replaceChildren(node("p", {
       className: "panel-empty",
-      text: "No requests in this view.",
+      text: "No registration requests match this filter. The queue is loaded and current.",
     }));
     return;
   }
@@ -1155,6 +1587,11 @@ function renderApprovals(requests) {
       const reason = node("input", {
         attrs: { id: reasonId, type: "text", autocomplete: "off", spellcheck: "false", maxlength: "512", placeholder: "Reason (required to refuse)" },
       });
+      reason.value = state.approvalDrafts.get(requestId) || "";
+      reason.addEventListener("input", () => {
+        if (reason.value === "") state.approvalDrafts.delete(requestId);
+        else state.approvalDrafts.set(requestId, reason.value);
+      });
       const approve = node("button", { className: "secondary-action", text: "Approve", attrs: { type: "button" } });
       const refuse = node("button", { className: "danger-action", text: "Refuse", attrs: { type: "button" } });
       approve.addEventListener("click", () => reviewDecision(request, true, reason.value.trim()));
@@ -1168,8 +1605,101 @@ function renderApprovals(requests) {
         refuse,
       ]));
     }
+    if (requestId !== "") {
+      const check = node("button", { className: "secondary-action small-action", text: "Check record", attrs: { type: "button", "aria-label": `Check registration record ${requestId}` } });
+      check.addEventListener("click", () => void lookupRegistration(requestId, check));
+      card.appendChild(node("div", { className: "approval-record-actions" }, [check]));
+    }
     return card;
   }));
+}
+
+function decisionOutcomeUnknown(result) {
+  return result.kind === "network"
+    || result.kind === "protocol"
+    || result.status === 408
+    || result.status === 429
+    || (Number.isInteger(result.status) && result.status >= 500);
+}
+
+function registrationRecord(result) {
+  return result && result.data && result.data.result ? result.data.result : (result ? result.data : null);
+}
+
+function appendDecisionRecovery(pending, checked = false) {
+  const actions = node("div", { className: "result-action" });
+  const check = node("button", {
+    className: "secondary-action small-action",
+    text: "Check registration record",
+    attrs: { type: "button", "aria-label": `Check registration record ${pending.requestId}` },
+  });
+  const retry = node("button", {
+    className: "primary-action small-action",
+    text: "Retry same decision",
+    attrs: { type: "button" },
+  });
+  retry.disabled = !checked;
+  check.addEventListener("click", async () => {
+    check.disabled = true;
+    const lookup = await lookupRegistration(pending.requestId, check);
+    if (!lookup || !lookup.ok) {
+      // lookupRegistration has rendered the typed lookup failure. Keep the
+      // original key and require a successful record check before retrying.
+      appendDecisionRecovery(pending, false);
+      return;
+    }
+    const record = registrationRecord(lookup);
+    const status = pickString(record, "status", "decision");
+    const normalizedStatus = status ? status.toLowerCase() : null;
+    const resolvedStatus = new Set(["approved", "refused", "approve", "refuse", "rejected", "denied"]);
+    if (normalizedStatus && resolvedStatus.has(normalizedStatus)) {
+      state.pendingDecision = null;
+      renderResult(el.approvalsResult, "ok", "Decision already recorded", [
+        ["Request", pending.requestId],
+        ["Status", status],
+        ["Decision", pickString(record, "decision_operation_id", "operation_id") || "not reported"],
+        ["Retry", "No retry was sent after the record check."],
+      ], lookup.data);
+      return;
+    }
+    if (status !== "pending") {
+      renderResult(el.approvalsResult, "degraded", "Record needs review", [
+        ["Request", pending.requestId],
+        ["Status", status || "not reported"],
+        ["Retry", "The same decision remains retained; retry is disabled until the record is explicitly pending."],
+      ], lookup.data);
+      appendDecisionRecovery(pending, false);
+      return;
+    }
+    pending.recordChecked = true;
+    renderResult(el.approvalsResult, "degraded", "Decision outcome still pending", [
+      ["Request", pending.requestId],
+      ["Decision", pending.approve ? "approve" : "refuse"],
+      ["Idempotency key", pending.key],
+      ["Record", "pending; the exact key is safe to retry"],
+    ], lookup.data);
+    appendDecisionRecovery(pending, true);
+  });
+  retry.addEventListener("click", () => {
+    if (state.pendingDecision !== pending || !pending.recordChecked) return;
+    pending.recordChecked = false;
+    void submitDecision(pending);
+  });
+  actions.append(check, retry);
+  el.approvalsResult.appendChild(actions);
+}
+
+function renderUnknownDecision(pending, result) {
+  const detail = result.kind === "network"
+    ? "No response was received. The decision may have committed. Check the registration record before retrying."
+    : "The decision response was unreadable or retryable. Check the registration record before retrying the exact same key.";
+  renderResult(el.approvalsResult, "degraded", "Decision outcome unknown", [
+    ["Application", pending.applicationId],
+    ["Decision", pending.approve ? "approve" : "refuse"],
+    ["Idempotency key", pending.key],
+    ["Detail", detail],
+  ]);
+  appendDecisionRecovery(pending, false);
 }
 
 function reviewDecision(request, approve, reason) {
@@ -1178,7 +1708,16 @@ function reviewDecision(request, approve, reason) {
     renderResult(el.approvalsResult, "refused", "Not sent", [["Reason", "A refusal must record a reason."]]);
     return;
   }
-  state.pendingDecision = { requestId, applicationId: request.application_id, approve, reason: reason === "" ? null : reason, key: randomKey() };
+  const normalizedReason = reason === "" ? null : reason;
+  const existing = state.pendingDecision;
+  const sameDecision = existing
+    && existing.requestId === requestId
+    && existing.approve === approve
+    && existing.reason === normalizedReason;
+  state.pendingDecision = sameDecision
+    ? existing
+    : { requestId, applicationId: request.application_id, approve, reason: normalizedReason, key: randomKey(), recordChecked: false };
+  state.pendingDecision.recordChecked = false;
   el.confirmHeading.textContent = approve ? "Confirm registration approval" : "Confirm registration refusal";
   el.confirmAccept.textContent = approve ? "Approve request" : "Refuse request";
   factList(el.confirmFacts, [
@@ -1200,37 +1739,42 @@ async function submitDecision(pending) {
     ["Decision", pending.approve ? "approve" : "refuse"],
     ["Key", pending.key],
   ]);
-  try {
-    const result = await api(`/operator/registration-requests/${pending.requestId}/${pending.approve ? "approve" : "refuse"}`, {
-      method: "POST",
-      body: { idempotency_key: pending.key, reason: pending.reason },
-    });
-    const reaction = await gateReaction(result);
-    if (reaction === "unauthorized") {
-      lock("The session ended. Log in again.");
-      return;
-    }
-    if (reaction === "absent") {
-      showView("absent", "The operator role disappeared while you were working.");
-      return;
-    }
-    if (result.ok) {
-      const inner = (result.data && result.data.result) || {};
-      renderResult(el.approvalsResult, "ok", "Decision recorded", [
-        ["Application", pending.applicationId],
-        ["Decision", pickString(inner, "decision") || (pending.approve ? "approved" : "refused")],
-        ["Client", pickString(inner, "client_id") || "none (refused)"],
-        ["Operation", pickString(inner, "operation_id") || "not reported"],
-        ["Request", result.requestId],
-      ], result.data);
-    } else {
-      renderProblemResult(el.approvalsResult, "Decision refused", result);
-    }
+  const result = await api(`/operator/registration-requests/${pending.requestId}/${pending.approve ? "approve" : "refuse"}`, {
+    method: "POST",
+    body: { idempotency_key: pending.key, reason: pending.reason },
+  });
+  const reaction = await gateReaction(result);
+  if (reaction === "unauthorized") {
+    lock("The session ended. Log in again.");
+    return;
+  }
+  if (reaction === "absent") {
+    showView("absent", "The operator role disappeared while you were working.");
+    return;
+  }
+  if (result.ok) {
+    const inner = (result.data && result.data.result) || {};
+    renderResult(el.approvalsResult, "ok", "Decision recorded", [
+      ["Application", pending.applicationId],
+      ["Decision", pickString(inner, "decision") || (pending.approve ? "approved" : "refused")],
+      ["Client", pickString(inner, "client_id") || "none (refused)"],
+      ["Operation", pickString(inner, "operation_id") || "not reported"],
+      ["Request", result.requestId],
+    ], result.data);
+    state.pendingDecision = null;
+  } else if (decisionOutcomeUnknown(result)) {
+    // Keep this object and its key alive. A missing, malformed, throttled,
+    // or 5xx response cannot prove that the management write did not commit.
+    pending.recordChecked = false;
+    renderUnknownDecision(pending, result);
+  } else {
+    state.pendingDecision = null;
+    renderProblemResult(el.approvalsResult, "Decision refused", result);
+  }
+  if (result.ok || !decisionOutcomeUnknown(result)) {
     await refreshApprovals();
     await refreshOperations();
     await refreshActivity();
-  } finally {
-    state.pendingDecision = null;
   }
 }
 
@@ -1394,6 +1938,9 @@ async function enterLive(status) {
   el.lifecycleKey.value = el.lifecycleKey.value || randomKey();
   syncLifecycleKeyFields();
   await pollOnce();
+  // Load operator-owned data on entry and on every successful session resume.
+  // These calls only replace their result regions, so form drafts and focus stay intact.
+  await Promise.allSettled([refreshApprovals(), warmRegistrationIndex(), refreshClients(), loadHistory()]);
   schedule(state.backoffMs || POLL_MS);
 }
 
@@ -1553,7 +2100,13 @@ function readEpoch(input, label) {
     input.focus();
     return null;
   }
-  return Number(raw);
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 0) {
+    renderResult(el.lifecycleResult, "refused", "Not sent", [["Reason", `${label} epoch must be a safe non-negative integer.`]]);
+    input.focus();
+    return null;
+  }
+  return value;
 }
 
 el.lifecycleForm.addEventListener("submit", (event) => {
@@ -1636,10 +2189,45 @@ el.approvalsFilterForm.addEventListener("submit", (event) => {
   void refreshApprovals();
 });
 
+el.clientsRefresh?.addEventListener("click", () => void refreshClients());
+
+el.historyFilterForm?.addEventListener("submit", (event) => {
+  event.preventDefault();
+  void loadHistory({ reset: true });
+});
+
+el.historyClear?.addEventListener("click", () => {
+  el.historyKind.value = "";
+  el.historyState.value = "";
+  el.historyIdentifier.value = "";
+  el.historyFrom.value = "";
+  el.historyTo.value = "";
+  el.historyLimit.value = "50";
+  state.history.cursor = null;
+  state.history.nextCursor = null;
+  state.history.filters = null;
+  el.historyBody.replaceChildren();
+  el.historyDetail.replaceChildren();
+  el.historyMeta.textContent = "Not loaded";
+  el.historyPage.textContent = "No page loaded.";
+  el.historyNext.disabled = true;
+  setPanelMessage(el.historyStateMessage, "", "Choose filters, then load the first page.");
+});
+
+el.historyNext?.addEventListener("click", () => {
+  if (state.history.nextCursor && !state.history.loading) {
+    void loadHistory({ reset: false, cursor: state.history.nextCursor });
+  }
+});
+
 document.addEventListener("visibilitychange", () => {
   if (state.view !== "live") return;
   if (document.hidden) stopPolling();
-  else schedule(0);
+  else {
+    void refreshApprovals();
+    void refreshClients();
+    schedule(0);
+  }
 });
 
 // Relative times age in place without refetching.

@@ -1,0 +1,10 @@
+{
+  "application": "remedy-564af21f7b",
+  "subject": "subject-remedy-564af21f7b",
+  "credential_file": "/var/folders/jl/0ytjkq411f96wd9_txdvchs40000gn/T/ratahq-browser-remediation-6rooe_bm/remedy-564af21f7b.json",
+  "sessions": {
+    "join": "ratahq-remediation-join",
+    "operator": "ratahq-remediation-operator",
+    "consumer": "ratahq-remediation-consumer"
+  }
+}

@@ -1,0 +1,7 @@
+[
+  {
+    "path": "/join/requests",
+    "status": 200,
+    "body": "{\"result\":{\"application_id\":\"browser-sweep-app\",\"operation_id\":\"fb0d82b05e05a350c12ecd898899edb994da723e9d07e149ff2f22b19dea1234\",\"request_id\":\"fb0d82b05e05a350c12ecd898899edb994da723e9d07e149ff2f22b19dea1234\",\"status\":\"pending\"}}"
+  }
+]

@@ -15,7 +15,7 @@
         <svg class="icon brand-mark" viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="2.5" width="15" height="15" rx="3"/><circle cx="10" cy="10" r="2.6" fill="currentColor" stroke="none"/></svg>
         <span>RataHQ</span>
       </a>
-      <div class="surface-switch" aria-label="Surface">
+      <div role="group" class="surface-switch" aria-label="Surface">
         <a href="/">Home</a>
         <span aria-current="page">Workbench</span>
         <a href="/join">Join</a>
@@ -104,10 +104,11 @@
           </div>
           <div class="field">
             <label for="capture-key">Idempotency key <span>(optional)</span></label>
-            <input id="capture-key" type="text" autocomplete="off" spellcheck="false" placeholder="Shell generates one when empty">
+            <input id="capture-key" type="text" autocomplete="off" spellcheck="false" placeholder="Generated for this action when empty">
           </div>
           <button id="capture-submit" class="primary-action" type="submit">Submit signal</button>
-          <p class="field-note">A successful response is the upstream JSON unchanged. The shell returns its generated idempotency key in a response header.</p>
+          <div id="capture-local-result" class="inline-result empty-state" role="status" aria-live="polite">Ready for a signal. The result will appear beside this action.</div>
+          <p class="field-note">A key is assigned before sending and kept for a retry. A successful response includes the complete upstream JSON.</p>
         </aside>
       </form>
     </section>
@@ -130,6 +131,7 @@
             <p id="lifecycle-wrap-note" class="field-note">The editor must contain <code>{ "event": { … } }</code>. The browser wraps that complete upstream object as <code>{ "event": &lt;editor JSON&gt;, "expected_participation_epoch": … }</code>.</p>
           </div>
           <button id="lifecycle-submit" class="primary-action aligned-action" type="submit">Submit lifecycle event</button>
+          <div id="lifecycle-local-result" class="inline-result empty-state" role="status" aria-live="polite">No lifecycle event sent yet.</div>
         </form>
 
         <div class="binding-column lifecycle-bindings">
@@ -145,7 +147,7 @@
               <option value="Revocation">Revocation</option>
               <option value="Expiry">Expiry</option>
             </select>
-            <p class="field-note">Correction and Supersession require a real replacement claim ID in the JSON editor.</p>
+            <p id="lifecycle-kind-note" class="field-note">Correction records a corrected version with no replacement claim ID. Supersession must name the later replacement claim; the other transitions leave it empty.</p>
           </div>
           <div class="field">
             <label for="lifecycle-epoch">Expected participation epoch</label>
@@ -153,7 +155,7 @@
           </div>
           <div class="field">
             <label for="lifecycle-key">Idempotency key <span>(optional)</span></label>
-            <input id="lifecycle-key" type="text" autocomplete="off" spellcheck="false" placeholder="Shell generates one when empty" form="lifecycle-form">
+            <input id="lifecycle-key" type="text" autocomplete="off" spellcheck="false" placeholder="Generated for this action when empty" form="lifecycle-form">
           </div>
 
           <form id="dispute-form" class="sub-workflow">
@@ -177,7 +179,7 @@
         <p>The projection is scoped to this platform workload, owner grant, purpose, recipient, and period. Missing records do not prove inactivity or nondisclosure.</p>
       </header>
 
-      <form id="passport-form" class="passport-bindings">
+      <form id="passport-form" class="passport-bindings" novalidate>
         <div class="field field-wide">
           <label for="passport-subject">Subject</label>
           <input id="passport-subject" type="text" value="subject-demo-alex" autocomplete="off" spellcheck="false" required>
@@ -199,13 +201,22 @@
           <input id="passport-recipient" type="text" value="context-local-demo" autocomplete="off" spellcheck="false" required>
         </div>
         <div class="field">
-          <label for="passport-start">Period starts <span>(Unix seconds)</span></label>
-          <input id="passport-start" type="number" min="0" step="1" inputmode="numeric" required>
+          <label for="passport-start-date">Period starts <span>(UTC date)</span></label>
+          <input id="passport-start-date" type="date" autocomplete="off" required aria-describedby="passport-period-note">
         </div>
         <div class="field">
-          <label for="passport-end">Period ends <span>(Unix seconds)</span></label>
-          <input id="passport-end" type="number" min="0" step="1" inputmode="numeric" required>
+          <label for="passport-end-date">Period ends <span>(UTC date)</span></label>
+          <input id="passport-end-date" type="date" autocomplete="off" required aria-describedby="passport-period-note">
         </div>
+        <div class="field">
+          <label for="passport-start">Advanced start <span>(Unix seconds, UTC)</span></label>
+          <input id="passport-start" type="number" min="0" step="1" inputmode="numeric" required aria-describedby="passport-period-note">
+        </div>
+        <div class="field">
+          <label for="passport-end">Advanced end <span>(Unix seconds, UTC)</span></label>
+          <input id="passport-end" type="number" min="0" step="1" inputmode="numeric" required aria-describedby="passport-period-note">
+        </div>
+        <p id="passport-period-note" class="field-note field-wide">Choose UTC dates for a whole-day range. The advanced Unix-second fields stay available for exact boundaries; editing either representation updates the other.</p>
         <div class="field">
           <label for="passport-cursor">After claim ID <span>(optional)</span></label>
           <input id="passport-cursor" type="text" autocomplete="off" spellcheck="false">
@@ -217,7 +228,7 @@
         <button id="passport-submit" class="primary-action" type="submit">Fetch Passport page</button>
       </form>
 
-      <div class="passport-toolbar" aria-label="Passport pagination">
+      <div role="group" class="passport-toolbar" aria-label="Passport pagination">
         <p id="passport-page-status" aria-live="polite">No page fetched.</p>
         <div>
           <button id="passport-previous" class="secondary-action" type="button" disabled>Previous page</button>
@@ -257,10 +268,18 @@
       <div class="exchange-grid">
         <div>
           <h3>Request</h3>
+          <div class="output-actions">
+            <button id="copy-request" class="secondary-action small-action" type="button" disabled>Copy request</button>
+            <button id="download-request" class="secondary-action small-action" type="button" disabled>Download request</button>
+          </div>
           <pre id="request-output" tabindex="0">No request sent.</pre>
         </div>
         <div>
           <h3>Response</h3>
+          <div class="output-actions">
+            <button id="copy-response" class="secondary-action small-action" type="button" disabled>Copy response</button>
+            <button id="download-response" class="secondary-action small-action" type="button" disabled>Download response</button>
+          </div>
           <pre id="response-output" tabindex="0">No response received.</pre>
         </div>
       </div>

@@ -1,0 +1,8 @@
+{
+  "consumer-claim-result": {
+    "text": "Committed action found in History.\n\nEvent\nhistory-4ec3e0eef3d0ffc1bee0ee674a75525f856b854a7cfb043189f4d7efb54ffbc5\nIdempotency key\n1b558f3719834fa78d19f872307bc8ca\nFull JSON response"
+  },
+  "consumer-history-result": {
+    "text": "History loaded.\n\nRecords\n9\nScope\nclient-remedy-564af21f7b\nRetention\nConfigured by the operator\nFull JSON response"
+  }
+}

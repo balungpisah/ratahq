@@ -1,0 +1,74 @@
+#0 building with "desktop-linux" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 5.23kB 0.0s done
+#1 DONE 0.1s
+
+#2 resolve image config for docker-image://docker.io/docker/dockerfile:1.7
+#2 DONE 1.1s
+
+#3 docker-image://docker.io/docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
+#3 resolve docker.io/docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
+#3 resolve docker.io/docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e 0.2s done
+#3 DONE 0.2s
+
+#3 docker-image://docker.io/docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
+#3 CACHED
+
+#4 [internal] load metadata for docker.io/library/debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171
+#4 DONE 0.1s
+
+#5 [internal] load metadata for docker.io/library/rust:1.97.1-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97
+#5 DONE 0.1s
+
+#6 [internal] load .dockerignore
+#6 transferring context: 482B 0.0s done
+#6 DONE 0.1s
+
+#7 [internal] load build context
+#7 DONE 0.0s
+
+#8 [runtime-base 1/3] FROM docker.io/library/debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171
+#8 resolve docker.io/library/debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171 0.1s done
+#8 DONE 0.1s
+
+#9 [builder 1/4] FROM docker.io/library/rust:1.97.1-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97
+#9 resolve docker.io/library/rust:1.97.1-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97 0.1s done
+#9 DONE 0.1s
+
+#7 [internal] load build context
+#7 transferring context: 12.82kB 0.0s done
+#7 DONE 0.1s
+
+#10 [builder 2/4] WORKDIR /build
+#10 CACHED
+
+#11 [builder 3/4] COPY engine/ ./engine/
+#11 CACHED
+
+#12 [builder 4/4] RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked     --mount=type=cache,target=/build/engine/target,sharing=locked     find engine -path engine/target -prune -o -type f -exec touch {} + &&     cargo build --manifest-path engine/Cargo.toml --locked --release --bin ratahq-api --bin ratahq-shell --bin ratahq-consumer &&     install -D -m 0555 engine/target/release/ratahq-api /out/ratahq-api &&     install -D -m 0555 engine/target/release/ratahq-shell /out/ratahq-shell &&     install -D -m 0555 engine/target/release/ratahq-consumer /out/ratahq-consumer
+#12 CACHED
+
+#13 [runtime-base 2/3] RUN apt-get update &&     DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends &&     apt-get install --no-install-recommends -y ca-certificates curl &&     rm -rf /var/lib/apt/lists/* &&     groupadd --system --gid 65532 ratahq &&     useradd --system --uid 65532 --gid ratahq --no-create-home --home-dir /nonexistent ratahq
+#13 CACHED
+
+#14 [runtime-base 3/3] WORKDIR /nonexistent
+#14 CACHED
+
+#15 [shell 1/1] COPY --from=builder --chown=65532:65532 /out/ratahq-shell /usr/local/bin/ratahq-shell
+#15 DONE 0.2s
+
+#16 exporting to image
+#16 exporting layers
+#16 exporting layers 0.8s done
+#16 exporting manifest sha256:8a33dd90e51a8cb4cfee6ce075ad5cb088af63065ddcb07c40f7e482d673069e
+#16 exporting manifest sha256:8a33dd90e51a8cb4cfee6ce075ad5cb088af63065ddcb07c40f7e482d673069e 0.1s done
+#16 exporting config sha256:f7cdb0a124ef6f58b5cfdfc5eb622d06525cc54fb94cfc776284fe986337cdc4 0.1s done
+#16 exporting attestation manifest sha256:10bfcdfd17aed1c8cfebe95aa465a52476d334b0314cec2920bf78253251b9e7
+#16 exporting attestation manifest sha256:10bfcdfd17aed1c8cfebe95aa465a52476d334b0314cec2920bf78253251b9e7 0.1s done
+#16 exporting manifest list sha256:f7a92a5d6339efa8837bd4843d2fef32eff2f6d86dc05df195dc09265f5db556
+#16 exporting manifest list sha256:f7a92a5d6339efa8837bd4843d2fef32eff2f6d86dc05df195dc09265f5db556 0.1s done
+#16 naming to docker.io/library/ratahq-shell:browser-remediation-20260928-shell 0.0s done
+#16 unpacking to docker.io/library/ratahq-shell:browser-remediation-20260928-shell
+#16 unpacking to docker.io/library/ratahq-shell:browser-remediation-20260928-shell 0.7s done
+#16 DONE 2.2s

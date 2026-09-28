@@ -1,0 +1,32 @@
+[
+  {
+    "text": "Skip to content",
+    "href": "#main",
+    "targetExists": true
+  },
+  {
+    "text": "Start",
+    "href": "#start",
+    "targetExists": true
+  },
+  {
+    "text": "Path",
+    "href": "#path",
+    "targetExists": true
+  },
+  {
+    "text": "Record",
+    "href": "#record",
+    "targetExists": true
+  },
+  {
+    "text": "Integrate",
+    "href": "#integrate",
+    "targetExists": true
+  },
+  {
+    "text": "\n            Integration path\n            Use the documented client from your service once the operator has approved your request.\n          ",
+    "href": "#integrate",
+    "targetExists": true
+  }
+]

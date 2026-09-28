@@ -24,6 +24,78 @@ use ratahq_service::{
     TestimonyVantage, TypedContributionClaim,
 };
 
+/// History filters are deliberately separate from operation commands. A cursor is an opaque
+/// adapter token; the API handler decodes and binds it to these filters after authenticating the
+/// workload or management tenant.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BusinessHistoryRequest {
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub limit: Option<u16>,
+    #[serde(default)]
+    pub from_unix_seconds: Option<u64>,
+    #[serde(default)]
+    pub to_unix_seconds: Option<u64>,
+    #[serde(default)]
+    pub kind: Option<ratahq_store::BusinessEventKind>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default, rename = "query")]
+    pub identifier: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BusinessHistoryDetailRequest {
+    pub event_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistrationStatusChallengeRequest {
+    #[serde(deserialize_with = "consumer_identifier::deserialize")]
+    pub application_id: String,
+    #[serde(deserialize_with = "consumer_identifier::deserialize")]
+    pub key_id: String,
+    #[serde(with = "ed25519_public_key")]
+    pub verifying_key: [u8; 32],
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistrationStatusRequest {
+    pub challenge_id: String,
+    pub proof: String,
+}
+
+pub type RegistrationStatusChallengeResponse = ratahq_service::RegistrationStatusChallengeView;
+pub type RegistrationStatusResponse = ratahq_service::RegistrationStatusView;
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BusinessHistoryResponse {
+    pub events: Vec<ratahq_store::BusinessHistoryEvent>,
+    pub next_cursor: Option<String>,
+    pub upper_revision: u64,
+    pub has_more: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BusinessHistoryDetailResponse {
+    pub event: ratahq_store::BusinessHistoryEvent,
+    pub detail: ratahq_store::BusinessEventSummary,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientInventoryResponse {
+    pub clients: Vec<ratahq_service::ClientInventoryRow>,
+    pub observed_at_unix_seconds: u64,
+}
+
 #[derive(Clone, Deserialize, Eq, PartialEq)]
 #[serde(try_from = "TokenRequestWire")]
 pub struct TokenRequest {

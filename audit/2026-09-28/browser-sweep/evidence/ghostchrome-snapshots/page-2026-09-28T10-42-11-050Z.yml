@@ -1,0 +1,50 @@
+- link "Skip to console" [ref=e1]
+- banner:
+  - link "RataHQ home" [ref=e2]
+  - link "Home" [ref=e3]
+  - link "Workbench" [ref=e4]
+  - link "Join" [ref=e5]
+- main:
+  - heading "Act as your client." [level=1]
+  - heading "Unlock with your credential file" [level=2]
+  - form:
+    - button "Credential file" [ref=e6]
+    - button "Unlock and verify" [ref=e7]
+    - complementary "Unlocked client"
+      - heading "Client" [level=3]
+      - textbox "Client ID" [ref=e8]
+      - textbox "Key ID" [ref=e9]
+      - button "Lock and forget seed" [ref=e10 disabled]
+  - heading "Submit a typed claim" [level=2]
+  - form:
+    - textbox "Claim JSON" [ref=e11]
+    - spinbutton "Expected participation epoch" [ref=e12]
+    - textbox "Owner presentation grant ID" [ref=e13]
+    - button "Sign and submit claim" [ref=e14 disabled]
+    - complementary "Claim result"
+      - heading "Result" [level=3]
+  - heading "Submit a lifecycle event" [level=2]
+  - form:
+    - textbox "Event JSON" [ref=e15]
+    - spinbutton "Expected participation epoch" [ref=e16]
+    - button "Sign and submit event" [ref=e17 disabled]
+    - complementary "Event result"
+      - heading "Result" [level=3]
+  - heading "Read a passport projection" [level=2]
+  - form:
+    - textbox "Subject" [ref=e18]
+    - textbox "Owner presentation grant ID" [ref=e19]
+    - textbox "Purpose" [ref=e20]
+    - textbox "Recipient" [ref=e21]
+    - spinbutton "Period starts at (unix seconds)" [ref=e22]
+    - spinbutton "Period ends at (unix seconds)" [ref=e23]
+    - button "Sign and read projection" [ref=e24 disabled]
+    - complementary "Projection result"
+      - heading "Result" [level=3]
+  - heading "Read a dispute state" [level=2]
+  - form:
+    - textbox "Claim ID" [ref=e25]
+    - button "Sign and read dispute state" [ref=e26 disabled]
+    - complementary "Dispute result"
+      - heading "Result" [level=3]
+- contentinfo

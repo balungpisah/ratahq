@@ -1,0 +1,52 @@
+[
+  {
+    "text": "Skip to console",
+    "href": "#main",
+    "targetExists": true
+  },
+  {
+    "text": "RataHQ",
+    "href": "/",
+    "targetExists": true
+  },
+  {
+    "text": "Home",
+    "href": "/",
+    "targetExists": true
+  },
+  {
+    "text": "Workbench",
+    "href": "/workbench",
+    "targetExists": true
+  },
+  {
+    "text": "Join",
+    "href": "/join",
+    "targetExists": true
+  },
+  {
+    "text": "Unlock",
+    "href": "#unlock",
+    "targetExists": true
+  },
+  {
+    "text": "Claim",
+    "href": "#claim",
+    "targetExists": true
+  },
+  {
+    "text": "Lifecycle",
+    "href": "#lifecycle",
+    "targetExists": true
+  },
+  {
+    "text": "Projection",
+    "href": "#projection",
+    "targetExists": true
+  },
+  {
+    "text": "Dispute",
+    "href": "#dispute",
+    "targetExists": true
+  }
+]

@@ -21,6 +21,8 @@ use ratahq_authz::snapshot::SnapshotSigner as AuthzSnapshotSigner;
 use ratahq_identity::snapshot::SnapshotSigner as IdentitySnapshotSigner;
 use ratahq_tenancy::snapshot::{RegistrySnapshotSigner, RegistrySnapshotVerifyingKey};
 
+use sha2::{Digest, Sha256};
+
 use crate::{
     directory_snapshot::{DirectorySnapshotSigner, DirectorySnapshotVerifyingKey},
     error::ServiceError,
@@ -61,11 +63,56 @@ pub struct ServiceCustody {
     session_signer: SessionSigner,
     session_verification: SessionVerificationKey,
     session_signing_key_id: SigningKeyId,
+    /// A deployment-stable MAC key derived from the custody-held session secret for the
+    /// consumer history cursor domain. It is never serialized or returned directly by custody;
+    /// the owning service exposes only the narrow API seam that needs to verify its cursors.
+    history_cursor_key: [u8; 32],
     /// The maintenance-token binding for THIS running instance: a digest over the key
     /// authority and the operator-supplied instance id. Held here — not recomputed from the
     /// token — so the administration check compares against the instance this custody was
     /// established for, never against whatever identity the token claims.
     instance_binding: String,
+}
+
+/// A capability for authenticating opaque consumer-history cursor material.
+///
+/// The key never leaves this type, is never serialized, and has no `Clone` implementation. The
+/// HTTP adapter receives this narrow MAC operation rather than an accessor for custody bytes.
+pub struct ConsumerHistoryCursorMac {
+    key: [u8; 32],
+}
+
+impl ConsumerHistoryCursorMac {
+    fn from_key(key: [u8; 32]) -> Self {
+        Self { key }
+    }
+
+    /// Compute the domain-specific HMAC-SHA256 tag for opaque cursor material.
+    pub fn tag(&self, message: &[u8]) -> [u8; 32] {
+        let mut ipad = [0x36_u8; 64];
+        let mut opad = [0x5c_u8; 64];
+        for (index, byte) in self.key.iter().enumerate() {
+            ipad[index] ^= byte;
+            opad[index] ^= byte;
+        }
+        let mut inner = Sha256::new();
+        inner.update(ipad);
+        inner.update(message);
+        let inner_digest = inner.finalize();
+        let mut outer = Sha256::new();
+        outer.update(opad);
+        outer.update(inner_digest);
+        outer.finalize().into()
+    }
+}
+
+impl std::fmt::Debug for ConsumerHistoryCursorMac {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ConsumerHistoryCursorMac")
+            .field("key", &"<redacted>")
+            .finish()
+    }
 }
 
 impl ServiceCustody {
@@ -138,6 +185,7 @@ impl ServiceCustody {
         .map_err(|error| ServiceError::CustodyRefused {
             detail: format!("the session verification key did not round-trip: {error}"),
         })?;
+        let history_cursor_key = derive_history_cursor_key(material.session_signing);
 
         // The maintenance-token binding: the key authority AND this instance's configured id,
         // digested together. Identical custody secrets alone would give two running instances
@@ -163,6 +211,7 @@ impl ServiceCustody {
             session_signer,
             session_verification,
             session_signing_key_id,
+            history_cursor_key,
             instance_binding,
         })
     }
@@ -257,6 +306,14 @@ impl ServiceCustody {
         authority_digest(&self.published_verification_keys())
     }
 
+    /// The MAC key for consumer history cursors. This key is derived from operator-supplied
+    /// custody material, so every replica configured with the same custody can verify a cursor
+    /// emitted by another replica. Rotation of that custody material intentionally invalidates
+    /// outstanding cursors, just like rotation of the other service-held secrets.
+    pub(crate) fn history_cursor_mac(&self) -> ConsumerHistoryCursorMac {
+        ConsumerHistoryCursorMac::from_key(self.history_cursor_key)
+    }
+
     /// The public verification keys, for an operator to record out of band.
     ///
     /// Public halves only. There is no accessor for any secret, and none may be added: a
@@ -272,6 +329,15 @@ impl ServiceCustody {
             session_key_id: self.session_signing_key_id.to_string(),
         }
     }
+}
+
+const HISTORY_CURSOR_MAC_DOMAIN: &[u8] = b"ratahq:consumer-history-cursor-mac:v1";
+
+fn derive_history_cursor_key(session_secret: [u8; 32]) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(HISTORY_CURSOR_MAC_DOMAIN);
+    digest.update(session_secret);
+    digest.finalize().into()
 }
 
 /// The digest over the six published verification keys: the identity of the key authority.

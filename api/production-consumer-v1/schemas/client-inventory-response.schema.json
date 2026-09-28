@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:client-inventory-response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["clients", "observed_at_unix_seconds"],
+  "properties": {
+    "observed_at_unix_seconds": {"type": "integer", "minimum": 1},
+    "clients": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["client_id", "application_id", "tenant_id", "workload_id", "key_id", "client_epoch", "key_epoch", "grant_epoch", "enabled", "registration_status"], "properties": {
+      "client_id": {"$ref": "common.schema.json#/$defs/identifier"},
+      "application_id": {"$ref": "common.schema.json#/$defs/identifier"},
+      "tenant_id": {"$ref": "common.schema.json#/$defs/identifier"},
+      "workload_id": {"$ref": "common.schema.json#/$defs/identifier"},
+      "key_id": {"$ref": "common.schema.json#/$defs/identifier"},
+      "client_epoch": {"$ref": "common.schema.json#/$defs/epoch"},
+      "key_epoch": {"$ref": "common.schema.json#/$defs/epoch"},
+      "grant_epoch": {"$ref": "common.schema.json#/$defs/epoch"},
+      "enabled": {"type": "boolean"},
+      "registration_status": {"type": "string", "enum": ["approved", "configured"]}
+    }}
+    }
+  }
+}

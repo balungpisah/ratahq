@@ -1,0 +1,2 @@
+legacy-receipt-replay {"status": 200, "same_original_result": true, "same_original_operation_id": true, "no_additional_history": true, "operation_id": "0635b7f1ab94341690469e122665dfb669a428824c7bc1b18f80c2411ec04d9c", "fixture": "Workbench lifecycle receipt was written before the generation-v2 upgrade; exact request replayed afterward."}
+LEGACY_RECEIPT_REPLAY_OK

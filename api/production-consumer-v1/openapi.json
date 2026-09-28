@@ -23,6 +23,59 @@
         }
       }
     },
+    "/registration-status/challenge": {
+      "post": {
+        "operationId": "issueRegistrationStatusChallenge",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "schemas/registration-status-challenge-request.schema.json"}}}},
+        "responses": {"200": {"description": "Fresh applicant status proof challenge", "content": {"application/json": {"schema": {"$ref": "schemas/registration-status-challenge-response.schema.json"}}}}, "400": {"$ref": "#/components/responses/Problem"}, "413": {"$ref": "#/components/responses/Problem"}, "415": {"$ref": "#/components/responses/Problem"}, "422": {"$ref": "#/components/responses/Problem"}, "429": {"$ref": "#/components/responses/Problem"}, "503": {"$ref": "#/components/responses/Problem"}}
+      }
+    },
+    "/registration-status": {
+      "post": {
+        "operationId": "checkRegistrationStatus",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "schemas/registration-status-request.schema.json"}}}},
+        "responses": {"200": {"description": "Applicant registration status authorized by the dedicated proof", "content": {"application/json": {"schema": {"$ref": "schemas/registration-status-response.schema.json"}}}}, "400": {"$ref": "#/components/responses/Problem"}, "404": {"$ref": "#/components/responses/Problem"}, "422": {"$ref": "#/components/responses/Problem"}, "503": {"$ref": "#/components/responses/Problem"}}
+      }
+    },
+    "/history": {
+      "post": {
+        "operationId": "getConsumerBusinessHistory",
+        "security": [{"workloadBearer": []}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "schemas/business-history-request.schema.json"}}}},
+        "responses": {"200": {"description": "Committed business history for the authenticated workload", "content": {"application/json": {"schema": {"$ref": "schemas/business-history-response.schema.json"}}}}, "400": {"$ref": "#/components/responses/Problem"}, "401": {"$ref": "#/components/responses/Problem"}, "403": {"$ref": "#/components/responses/Problem"}, "404": {"$ref": "#/components/responses/Problem"}, "422": {"$ref": "#/components/responses/Problem"}, "503": {"$ref": "#/components/responses/Problem"}}
+      }
+    },
+    "/history/detail": {
+      "post": {
+        "operationId": "getConsumerBusinessHistoryDetail",
+        "security": [{"workloadBearer": []}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "schemas/business-history-detail-request.schema.json"}}}},
+        "responses": {"200": {"description": "One committed business history event", "content": {"application/json": {"schema": {"$ref": "schemas/business-history-detail-response.schema.json"}}}}, "400": {"$ref": "#/components/responses/Problem"}, "401": {"$ref": "#/components/responses/Problem"}, "403": {"$ref": "#/components/responses/Problem"}, "404": {"$ref": "#/components/responses/Problem"}, "503": {"$ref": "#/components/responses/Problem"}}
+      }
+    },
+    "/management/history": {
+      "get": {
+        "operationId": "getManagementBusinessHistory",
+        "security": [{"workloadBearer": []}],
+        "parameters": [{"name": "cursor", "in": "query", "required": false, "schema": {"type": "string", "maxLength": 4096}}, {"name": "limit", "in": "query", "required": false, "schema": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}}, {"name": "from", "in": "query", "required": false, "schema": {"type": "integer", "minimum": 0}}, {"name": "to", "in": "query", "required": false, "schema": {"type": "integer", "minimum": 0}}, {"name": "kind", "in": "query", "required": false, "schema": {"type": "string"}}, {"name": "state", "in": "query", "required": false, "schema": {"type": "string", "maxLength": 512}}, {"name": "query", "in": "query", "required": false, "schema": {"type": "string", "maxLength": 512}}],
+        "responses": {"200": {"description": "Committed business history for the operator tenant", "content": {"application/json": {"schema": {"$ref": "schemas/business-history-response.schema.json"}}}}, "400": {"$ref": "#/components/responses/Problem"}, "401": {"$ref": "#/components/responses/Problem"}, "403": {"$ref": "#/components/responses/Problem"}, "404": {"$ref": "#/components/responses/Problem"}, "422": {"$ref": "#/components/responses/Problem"}, "503": {"$ref": "#/components/responses/Problem"}}
+      }
+    },
+    "/management/history/{event_id}": {
+      "get": {
+        "operationId": "getManagementBusinessHistoryDetail",
+        "security": [{"workloadBearer": []}],
+        "parameters": [{"name": "event_id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 256}}],
+        "responses": {"200": {"description": "One authorized tenant history event", "content": {"application/json": {"schema": {"$ref": "schemas/business-history-detail-response.schema.json"}}}}, "400": {"$ref": "#/components/responses/Problem"}, "401": {"$ref": "#/components/responses/Problem"}, "403": {"$ref": "#/components/responses/Problem"}, "404": {"$ref": "#/components/responses/Problem"}, "503": {"$ref": "#/components/responses/Problem"}}
+      }
+    },
+    "/management/clients": {
+      "get": {
+        "operationId": "getManagementClientInventory",
+        "security": [{"workloadBearer": []}],
+        "responses": {"200": {"description": "Authoritative live client inventory", "content": {"application/json": {"schema": {"$ref": "schemas/client-inventory-response.schema.json"}}}}, "401": {"$ref": "#/components/responses/Problem"}, "403": {"$ref": "#/components/responses/Problem"}, "503": {"$ref": "#/components/responses/Problem"}}
+      }
+    },
     "/management/applications": {
       "post": {
         "operationId": "onboardApplicationWorkload",

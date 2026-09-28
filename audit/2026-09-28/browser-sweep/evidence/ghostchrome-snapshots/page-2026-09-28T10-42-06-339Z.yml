@@ -1,0 +1,20 @@
+- link "Skip to content" [ref=e1]
+- banner:
+  - link "RataHQ home" [ref=e2]
+  - link "Workbench" [ref=e3]
+  - link "Join" [ref=e4]
+  - link "Console" [ref=e5]
+- main:
+  - heading "Trust earned somewhere travels somewhere new." [level=1]
+  - link "Request access" [ref=e6]
+  - link "Explore the workbench" [ref=e7]
+  - heading "Start where you are." [level=2]
+  - link "Workbench Inspect the live record through a shared demo workload. Nothing to install, nothing to log into. →" [ref=e8]
+  - link "Join Generate a keypair in your browser and file the public half. An operator reviews every request. →" [ref=e9]
+  - link "Console Approved clients unlock with their credential file and act, one signed proof per action. →" [ref=e10]
+  - heading "From first visit to first record." [level=2]
+  - heading "A ledger, not a score." [level=2]
+  - heading "The record holds" [level=3]
+  - heading "The record never holds" [level=3]
+  - heading "Built for service-to-service." [level=2]
+- contentinfo

@@ -1,0 +1,10 @@
+{
+  "consumer-claim-result": {
+    "text": "Outcome unknown; reconcile before retrying.\n\nIdempotency key\n1b558f3719834fa78d19f872307bc8ca\nNext\nOpen History to find the committed action. Retry keeps the same key.\n\nRetry the same action\nAbandon unresolved outcome"
+  },
+  "consumer-claim-submit": {
+    "text": "Sign and submit claim",
+    "value": "",
+    "disabled": true
+  }
+}

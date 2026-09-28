@@ -1,0 +1,10 @@
+{
+  "violations": [],
+  "incomplete": [
+    {
+      "id": "color-contrast",
+      "nodes": 34
+    }
+  ],
+  "passes": 34
+}

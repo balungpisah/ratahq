@@ -1,0 +1,5 @@
+{
+  "confirm-dialog": {
+    "text": "Confirm onboarding\n\nThis sends one management write to RataHQ. The same idempotency key makes a retry safe.\n\nAction\nPOST /operator/applications\nApplication\napplication-local-demo\nIdempotency key\nf253870d8d1628db82cebb337edd32a4\nTarget\nmanagement origin (server-side)\nCancel\nOnboard application"
+  }
+}

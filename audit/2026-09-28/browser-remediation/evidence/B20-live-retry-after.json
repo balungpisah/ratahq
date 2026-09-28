@@ -1,0 +1,28 @@
+{
+  "response_status": 429,
+  "retry_header": "600",
+  "result": {
+    "join-request-result": {
+      "text": "Filing temporarily rate limited.\n\nRetry\nRetry in about 10 minutes.\nCode\noperation-capacity-exhausted\nDetail\nregistration filing capacity is exhausted; retry after 600 seconds\nRequest\nrqh-f0353bd630e8c2ae"
+    },
+    "join-submit": {
+      "text": "Waiting for filing capacity\u2026",
+      "value": "",
+      "disabled": true
+    }
+  },
+  "bucket_requests": [
+    {
+      "status": 400,
+      "retry": null
+    },
+    {
+      "status": 400,
+      "retry": null
+    },
+    {
+      "status": 429,
+      "retry": "600"
+    }
+  ]
+}

@@ -1,0 +1,4 @@
+{
+  "application": "remedy-564af21f7b",
+  "clients": "APPLICATION\tCLIENT\tKEY\tAUTHORITY\tSOURCE\tEPOCHS\tUPDATED\napplication-local-demo\tclient-local-demo\tkey-local-demo\t\nenabled\n\tconfigured\tclient 1 \u00b7 key 1 \u00b7 grant 1\t\u2014\napplication-local-management\tclient-local-management\tkey-local-management\t\nenabled\n\tconfigured\tclient 1 \u00b7 key 1 \u00b7 grant 1\t\u2014\nremedy-564af21f7b\tclient-remedy-564af21f7b\tkey-v1\t\nenabled\n\tapproved\tclient 1 \u00b7 key 1 \u00b7 grant 1\t\u2014"
+}

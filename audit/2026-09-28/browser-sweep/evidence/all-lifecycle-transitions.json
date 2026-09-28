@@ -1,0 +1,135 @@
+[
+  {
+    "transition": "Dispute",
+    "response": {
+      "response-status": {
+        "text": "200 OK"
+      },
+      "response-output": {
+        "text": "{\n  \"result\": {\n    \"claim_id\": \"receipt-demo-1a767a01c6e8af97\",\n    \"event_id\": \"event-demo-dispute-0c25820c5522a977\",\n    \"operation_id\": \"76a48f66daa917f474222df75144b1f5ffc690f4c2302b74873d819e93cb4640\",\n    \"participation_epoch\": 1,\n    \"state\": \"disputed\"\n  }\n}"
+      }
+    },
+    "readback": {
+      "response-status": {
+        "text": "200 OK"
+      },
+      "response-output": {
+        "text": "{\n  \"claim_id\": \"receipt-demo-1a767a01c6e8af97\",\n  \"lifecycle_event_ids\": [\n    \"event-demo-dispute-0c25820c5522a977\"\n  ],\n  \"participation_epoch\": 1,\n  \"state\": \"disputed\"\n}"
+      }
+    }
+  },
+  {
+    "transition": "Finality",
+    "response": {
+      "response-status": {
+        "text": "200 OK"
+      },
+      "response-output": {
+        "text": "{\n  \"result\": {\n    \"claim_id\": \"receipt-demo-f42e3933e8616f6e\",\n    \"event_id\": \"event-demo-finality-81e6d1ae79466eab\",\n    \"operation_id\": \"be662c19ffe4e4ae05c0d820e278bc74920fcb7284df3f96997e0d0418238af4\",\n    \"participation_epoch\": 1,\n    \"state\": \"final\"\n  }\n}"
+      }
+    },
+    "readback": {
+      "response-status": {
+        "text": "200 OK"
+      },
+      "response-output": {
+        "text": "{\n  \"claim_id\": \"receipt-demo-f42e3933e8616f6e\",\n  \"lifecycle_event_ids\": [\n    \"event-demo-finality-81e6d1ae79466eab\"\n  ],\n  \"participation_epoch\": 1,\n  \"state\": \"final\"\n}"
+      }
+    }
+  },
+  {
+    "transition": "Withdrawal",
+    "response": {
+      "response-status": {
+        "text": "200 OK"
+      },
+      "response-output": {
+        "text": "{\n  \"result\": {\n    \"claim_id\": \"receipt-demo-c43bf5f2e6cdb2e3\",\n    \"event_id\": \"event-demo-withdrawal-869033ac7a9428ee\",\n    \"operation_id\": \"afcb831e0b7d809741fe080ad5e2e580cb5c15ae3ea00f4d74d87bdbabd4355a\",\n    \"participation_epoch\": 1,\n    \"state\": \"withdrawn\"\n  }\n}"
+      }
+    },
+    "readback": {
+      "response-status": {
+        "text": "200 OK"
+      },
+      "response-output": {
+        "text": "{\n  \"claim_id\": \"receipt-demo-c43bf5f2e6cdb2e3\",\n  \"lifecycle_event_ids\": [\n    \"event-demo-withdrawal-869033ac7a9428ee\"\n  ],\n  \"participation_epoch\": 1,\n  \"state\": \"withdrawn\"\n}"
+      }
+    }
+  },
+  {
+    "transition": "Correction",
+    "response": {
+      "response-status": {
+        "text": "422 Unprocessable Entity"
+      },
+      "response-output": {
+        "text": "{\n  \"type\": \"about:blank\",\n  \"title\": \"Unprocessable Entity\",\n  \"status\": 422,\n  \"code\": \"lifecycle-transition-invalid\",\n  \"detail\": \"only Supersession requires replacement_claim_id\",\n  \"request_id\": \"rqh-27beaaa5553b7baa\"\n}"
+      }
+    },
+    "readback": {
+      "response-status": {
+        "text": "200 OK"
+      },
+      "response-output": {
+        "text": "{\n  \"claim_id\": \"receipt-demo-af805fa1f3a3b9f6\",\n  \"lifecycle_event_ids\": [],\n  \"participation_epoch\": 1,\n  \"state\": \"active\"\n}"
+      }
+    }
+  },
+  {
+    "transition": "Supersession",
+    "response": {
+      "response-status": {
+        "text": "200 OK"
+      },
+      "response-output": {
+        "text": "{\n  \"result\": {\n    \"claim_id\": \"receipt-demo-ce69295f1c0b41ce\",\n    \"event_id\": \"event-demo-supersession-13a7006798197a82\",\n    \"operation_id\": \"b694c0ce897d53d4da614112ae55391b8fe6b6acdda836372e03a97aee17e4e2\",\n    \"participation_epoch\": 1,\n    \"state\": \"superseded\"\n  }\n}"
+      }
+    },
+    "readback": {
+      "response-status": {
+        "text": "200 OK"
+      },
+      "response-output": {
+        "text": "{\n  \"claim_id\": \"receipt-demo-ce69295f1c0b41ce\",\n  \"lifecycle_event_ids\": [\n    \"event-demo-supersession-13a7006798197a82\"\n  ],\n  \"participation_epoch\": 1,\n  \"state\": \"superseded\"\n}"
+      }
+    }
+  },
+  {
+    "transition": "Revocation",
+    "response": {
+      "response-status": {
+        "text": "200 OK"
+      },
+      "response-output": {
+        "text": "{\n  \"result\": {\n    \"claim_id\": \"receipt-demo-e602d7f3804cbdaa\",\n    \"event_id\": \"event-demo-revocation-a21d9f3b0176c218\",\n    \"operation_id\": \"3ae2eddfda0ad1c915b9963959cfa210b1c8125532872f8c2bf420f9cfb8f335\",\n    \"participation_epoch\": 1,\n    \"state\": \"revoked\"\n  }\n}"
+      }
+    },
+    "readback": {
+      "response-status": {
+        "text": "200 OK"
+      },
+      "response-output": {
+        "text": "{\n  \"claim_id\": \"receipt-demo-e602d7f3804cbdaa\",\n  \"lifecycle_event_ids\": [\n    \"event-demo-revocation-a21d9f3b0176c218\"\n  ],\n  \"participation_epoch\": 1,\n  \"state\": \"revoked\"\n}"
+      }
+    }
+  },
+  {
+    "transition": "Expiry",
+    "response": {
+      "response-status": {
+        "text": "200 OK"
+      },
+      "response-output": {
+        "text": "{\n  \"result\": {\n    \"claim_id\": \"receipt-demo-bd851cd8e126d2ce\",\n    \"event_id\": \"event-demo-expiry-32b9116d2caccdab\",\n    \"operation_id\": \"7f627d155dc1cda194205b3a9cfb380dbfabff6e96c77b59e5ced1f1b409e14c\",\n    \"participation_epoch\": 1,\n    \"state\": \"expired\"\n  }\n}"
+      }
+    },
+    "readback": {
+      "response-status": {
+        "text": "200 OK"
+      },
+      "response-output": {
+        "text": "{\n  \"claim_id\": \"receipt-demo-bd851cd8e126d2ce\",\n  \"lifecycle_event_ids\": [\n    \"event-demo-expiry-32b9116d2caccdab\"\n  ],\n  \"participation_epoch\": 1,\n  \"state\": \"expired\"\n}"
+      }
+    }
+  }
+]

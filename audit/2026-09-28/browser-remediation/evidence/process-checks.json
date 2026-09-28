@@ -1,0 +1,28 @@
+[
+  {
+    "command": [
+      "bash",
+      "scripts/production-consumer/run-scoped-gates.sh",
+      "postgres",
+      "process"
+    ],
+    "exit_code": 0,
+    "seconds": null,
+    "log": "evidence/process-1.log",
+    "note": "Final rerun after generation-v2 fix: 54 PostgreSQL tests and all selected process journeys passed."
+  },
+  {
+    "command": [
+      "bash",
+      "scripts/development/check-real-edge-journey.sh"
+    ],
+    "exit_code": 0,
+    "seconds": null,
+    "log": "evidence/process-2.log",
+    "environment": {
+      "REAL_EDGE_RUNTIME_IMAGE": "ratahq:browser-remediation-20260928-api",
+      "REAL_EDGE_SHELL_IMAGE": "ratahq-shell:browser-remediation-20260928-shell"
+    },
+    "note": "Final rerun after generation-v2 fix with explicitly rebuilt images."
+  }
+]

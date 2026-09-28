@@ -1,0 +1,7 @@
+[
+  {
+    "path": "/operator/client-lifecycle-operations/a3728b7fa292f99fdafebb7736615fb93be96ae9660cd02631299d3336ba3619",
+    "status": 200,
+    "body": "{\"result\":{\"client_epoch\":1,\"client_id\":\"client-browser-sweep-app\",\"enabled\":true,\"grant_epoch\":1,\"key_epoch\":2,\"operation_id\":\"a3728b7fa292f99fdafebb7736615fb93be96ae9660cd02631299d3336ba3619\",\"tenant_id\":\"tenant-local-demo\"}}"
+  }
+]

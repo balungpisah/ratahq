@@ -1,0 +1,25 @@
+{
+  "surface": "landing",
+  "browser": "GhostChrome 0.7.1 Chromium",
+  "css": "engine/ratahq-shell/static/app.css",
+  "html": "engine/ratahq-shell/static/landing.html",
+  "checks": [
+    { "viewport_css_px": [320, 900], "document_scroll_width": 320, "body_width": 320, "horizontal_overflow": false, "screenshot": "landing-320.png" },
+    { "viewport_css_px": [390, 900], "document_scroll_width": 390, "body_width": 390, "horizontal_overflow": false, "screenshot": "landing-390.png" },
+    { "viewport_css_px": [768, 900], "document_scroll_width": 768, "body_width": 768, "horizontal_overflow": false, "screenshot": "landing-768.png" },
+    { "viewport_css_px": [1366, 900], "document_scroll_width": 1366, "body_width": 1366, "horizontal_overflow": false, "screenshot": "landing-1366.png" },
+    { "viewport_css_px": [1920, 900], "document_scroll_width": 1920, "body_width": 1920, "horizontal_overflow": false, "screenshot": "landing-1920.png" },
+    {
+      "viewport_css_px": [683, 900],
+      "representative_of_browser_zoom": "200% of a 1366 CSS-pixel viewport",
+      "document_scroll_width": 683,
+      "body_width": 683,
+      "horizontal_overflow": false,
+      "screenshot": "landing-200pct.png"
+    }
+  ],
+  "notes": [
+    "The 200% check uses the equivalent 683 CSS-pixel viewport; GhostChrome does not expose a browser zoom command.",
+    "All screenshots are viewport captures; full-page captures are intentionally excluded because the audit found padded full-page output unreliable."
+  ]
+}

@@ -157,6 +157,7 @@ services:
       - /tmp:rw,nosuid,nodev,size=16m
     environment:
       RATAHQ_CONFIG_PATH: /run/config/ratahq/runtime.json
+      RATAHQ_HISTORY_RETENTION_SECONDS: ${RATAHQ_HISTORY_RETENTION_SECONDS:-31536000}
       RATAHQ_DATABASE_URL: postgresql://ratahq_runtime:${RATAHQ_RUNTIME_PASSWORD:?set RATAHQ_RUNTIME_PASSWORD}@postgres:5432/ratahq
     volumes:
       - ./runtime/runtime.json:/run/config/ratahq/runtime.json:ro

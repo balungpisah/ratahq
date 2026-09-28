@@ -1,0 +1,21 @@
+== Production Consumer Path v1 gate: contract ==
+PRODUCTION_CONSUMER_CONTRACT_OK
+== Production Consumer Path v1 gate: public-contract ==
+PRODUCTION_CONSUMER_PUBLIC_CONTRACT_OK
+== Production Consumer Path v1 gate: surface ==
+PRODUCTION_CONSUMER_SURFACE_OK
+== Production Consumer Path v1 gate: config ==
+PRODUCTION_CONSUMER_CONFIG_OK
+== Production Consumer Path v1 gate: runbook ==
+PRODUCTION_CONSUMER_RUNBOOK_OK
+== Production Consumer Path v1 gate: readiness ==
+PRODUCTION_CONSUMER_READINESS_OK
+== Production Consumer Path v1 gate: reviews ==
+PRODUCTION_CONSUMER_REVIEWS_OK
+== Production Consumer Path v1 gate: diff-hygiene ==
+PRODUCTION_CONSUMER_DIFF_HYGIENE_OK
+== Production Consumer Path v1 gate: contract-audit ==
+PRODUCTION_CONSUMER_CONTRACT_AUDIT_OK
+== Production Consumer Path v1 gate: observability ==
+PRODUCTION_CONSUMER_OBSERVABILITY_OK
+PRODUCTION_CONSUMER_SCOPED_GATES_OK (10 selected gates)

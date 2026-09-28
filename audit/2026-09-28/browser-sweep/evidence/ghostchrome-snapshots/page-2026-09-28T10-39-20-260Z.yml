@@ -1,0 +1,10 @@
+- link "Skip to console" [ref=e1]
+- banner:
+  - link "RataHQ operator console home" [ref=e2]
+  - navigation "Surface"
+- main:
+  - form:
+    - heading "Operator token required" [level=1]
+    - textbox "Operator token" [ref=e3]
+    - button "Unlock console" [ref=e4]
+- contentinfo

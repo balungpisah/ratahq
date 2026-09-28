@@ -58,7 +58,7 @@ use ratahq_identity::{
 
 use crate::{
     client_auth::{ClientAuthAuthority, ClientAuthState},
-    custody::{CustodyMaterial, ServiceCustody},
+    custody::{ConsumerHistoryCursorMac, CustodyMaterial, ServiceCustody},
     directory::{EnrolledPrincipal, PrincipalDirectory},
     directory_snapshot::SealedDirectorySnapshot,
     error::ServiceError,
@@ -164,6 +164,31 @@ pub struct ServiceConfig {
     pub assurance_catalog: AssuranceCatalog,
     pub max_authentication_fact_age_seconds: u64,
     pub provider_routes: ProviderRouteRegistry,
+}
+
+/// Runtime retention for committed business history and registration archives.  Keeping this
+/// deployment knob outside the sealed authority avoids rewriting old snapshots while still
+/// validating it before a service can accept writes.  A missing value uses the reviewed one-year
+/// default; invalid or overlong values fail closed at startup.
+pub(crate) fn configured_business_history_retention_seconds() -> Result<u64, ServiceError> {
+    let Some(raw) = std::env::var_os("RATAHQ_HISTORY_RETENTION_SECONDS") else {
+        return Ok(ratahq_store::DEFAULT_BUSINESS_HISTORY_RETENTION_SECONDS);
+    };
+    let raw = raw.to_str().ok_or_else(|| ServiceError::StartRefused {
+        detail: "RATAHQ_HISTORY_RETENTION_SECONDS must be ASCII decimal seconds".to_owned(),
+    })?;
+    let seconds = raw.parse::<u64>().map_err(|_| ServiceError::StartRefused {
+        detail: "RATAHQ_HISTORY_RETENTION_SECONDS must be decimal seconds".to_owned(),
+    })?;
+    if seconds == 0 || seconds > ratahq_store::MAX_BUSINESS_HISTORY_RETENTION_SECONDS {
+        return Err(ServiceError::StartRefused {
+            detail: format!(
+                "RATAHQ_HISTORY_RETENTION_SECONDS must be between 1 and {}",
+                ratahq_store::MAX_BUSINESS_HISTORY_RETENTION_SECONDS
+            ),
+        });
+    }
+    Ok(seconds)
 }
 
 impl std::fmt::Debug for ServiceConfig {
@@ -319,6 +344,7 @@ pub struct RataHqService {
     client_auth: ClientAuthAuthority,
     pending_operation: Option<PendingOperation>,
     custody: ServiceCustody,
+    history_retention_seconds: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -327,6 +353,7 @@ pub(crate) struct PendingOperation {
     pub prune_before_unix_seconds: u64,
     pub records: Vec<ratahq_store::ContributionRecordWrite>,
     pub expected_record_count: u64,
+    pub history: ratahq_store::BusinessHistoryWrite,
 }
 
 impl std::fmt::Debug for RataHqService {
@@ -353,6 +380,7 @@ impl RataHqService {
     /// path, not the scarcity of the token.
     pub fn start(config: ServiceConfig) -> Result<(Self, MaintenanceToken), ServiceError> {
         let control_scope = config.control_scope.clone();
+        let history_retention_seconds = configured_business_history_retention_seconds()?;
         let custody = ServiceCustody::establish(config.custody, &config.instance_id)?;
         // The token binds to THIS instance, not merely to the key authority: two services
         // started from identical custody secrets are the same authority but distinct running
@@ -379,6 +407,7 @@ impl RataHqService {
                 client_auth: ClientAuthAuthority::new(),
                 pending_operation: None,
                 custody,
+                history_retention_seconds,
             },
             MaintenanceToken { binding },
         ))
@@ -389,12 +418,23 @@ impl RataHqService {
         self.custody.published_verification_keys()
     }
 
+    /// Return the service-held MAC key for the consumer history cursor domain. The API adapter
+    /// uses this narrow seam to authenticate opaque cursors across router rebuilds and replicas;
+    /// the key is derived from stable operator custody and is never part of a wire response.
+    pub fn consumer_history_cursor_mac(&self) -> ConsumerHistoryCursorMac {
+        self.custody.history_cursor_mac()
+    }
+
     pub(crate) fn client_authority(&self) -> &ClientAuthAuthority {
         &self.client_auth
     }
 
     pub(crate) fn client_authority_mut(&mut self) -> &mut ClientAuthAuthority {
         &mut self.client_auth
+    }
+
+    pub(crate) fn history_retention_seconds(&self) -> u64 {
+        self.history_retention_seconds
     }
 
     pub(crate) fn verify_contribution_chain_head(
@@ -420,6 +460,25 @@ impl RataHqService {
                     .to_owned(),
             });
         }
+        Ok(())
+    }
+
+    pub(crate) fn stage_registration_archive(
+        &mut self,
+        archive: ratahq_store::RegistrationArchiveRecord,
+    ) -> Result<(), ServiceError> {
+        let Some(pending) = self.pending_operation.as_mut() else {
+            return Err(ServiceError::PersistenceFailed {
+                detail: "registration archive has no staged operation".to_owned(),
+            });
+        };
+        if pending.history.registration_archive.is_some() {
+            return Err(ServiceError::StartRefused {
+                detail: "one service command attempted to publish multiple registration archives"
+                    .to_owned(),
+            });
+        }
+        pending.history.registration_archive = Some(archive);
         Ok(())
     }
 
@@ -1225,6 +1284,7 @@ impl RataHqService {
         sealed: &SealedServiceState,
         current_revision: ratahq_store::SnapshotRevision,
     ) -> Result<Self, ServiceError> {
+        let history_retention_seconds = configured_business_history_retention_seconds()?;
         let custody = ServiceCustody::establish(config.custody, &config.instance_id)?;
 
         // The freshness anchor: the sealed state names the store revision it was sealed at,
@@ -1263,6 +1323,7 @@ impl RataHqService {
             client_auth: verified.client_auth,
             pending_operation: None,
             custody,
+            history_retention_seconds,
         })
     }
 }
