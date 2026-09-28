@@ -39,3 +39,17 @@ Live checks:
 Script note: `scripts/development/check-deployed-contract.sh` fails on macOS bash 3.2
 (`args[@]: unbound variable` when `DEVELOPMENT_EDGE_CA`/`DEVELOPMENT_RESOLVE` are unset);
 it must be run on the host or under a newer bash. Left unfixed — out of scope.
+
+## Follow-up — dd55ddd
+
+Post-deploy review of 28a3ad9 found one edge case: a claim without an explicit `period`
+could not widen the passport dates, so a backdated `recorded_at` would refuse right after
+commit. `dd55ddd61465f0ab8f05954d3f3d4bf98b03fcda` keeps the claim's `recorded_at` day and
+widens toward it when no `period` was submitted. Verified on a fresh disposable stack:
+a period-less claim backdated to 2026-08-15 widened the passport start from the 2026-08-29
+default to 2026-08-15 and the committed claim appeared in the projection.
+
+Redeployed with the same shell-only sequence: `ratahq-shell:dd55ddd6146` built on-host,
+`.env` updated, `shell` + `shell-operator` recreated healthy, `DEPLOYMENT_RECORDED` then
+`DEPLOYMENT_RECORD_MATCHES: dd55ddd61465f0ab8f05954d3f3d4bf98b03fcda`. Live `consumer.js`
+serves the fix; landing/consumer return 200.
