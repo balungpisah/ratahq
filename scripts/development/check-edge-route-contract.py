@@ -206,6 +206,36 @@ def parse_site_blocks(text: str) -> list[tuple[str, str]]:
             fail("Caddyfile site block is unclosed")
         if not started:
             fail("Caddyfile has content outside a site block")
+    # Expand `(name) { ... }` snippets into the sites that `import name`.
+    snippets = {
+        addr[1:-1]: inner for addr, inner in blocks if addr.startswith("(") and addr.endswith(")")
+    }
+    expanded: list[tuple[str, str]] = []
+    for addr, inner in blocks:
+        if addr.startswith("("):
+            continue
+        for name, body in snippets.items():
+            inner = re.sub(rf"(?m)^\s*import\s+{re.escape(name)}\s*$", lambda _m, b=body: b, inner)
+        if re.search(r"(?m)^\s*import\s", inner):
+            fail(f"Caddy site {addr!r} imports an unknown snippet")
+        expanded.append((addr, inner))
+    # The public operator alias must be the operator site on a public certificate:
+    # the same directives, never `tls internal` (browsers and the OAuth redirect
+    # refuse the local CA). Checked here, then left out so the five-site checks
+    # below cover the operator routes once.
+    aliases = [(a, i) for a, i in expanded if a == "{$OPERATOR_PUBLIC_HOST}"]
+    if len(aliases) != 1:
+        fail("expected one {$OPERATOR_PUBLIC_HOST} site block")
+    alias_inner = aliases[0][1]
+    if re.search(r"(?m)^\s*tls\s+internal\s*$", alias_inner):
+        fail("the public operator alias must not use tls internal")
+    operators = [i for a, i in expanded if a.startswith("operator.")]
+    if len(operators) != 1:
+        fail("expected one operator.{$DEVELOPMENT_DOMAIN} site block")
+    without_tls = re.sub(r"(?m)^\s*tls\s+internal\s*$", "", operators[0])
+    if without_tls.split() != alias_inner.split():
+        fail("the public operator alias drifted from the operator site")
+    blocks = [(a, i) for a, i in expanded if a != "{$OPERATOR_PUBLIC_HOST}"]
     if len(blocks) != 5:
         fail(f"expected five Caddy site blocks, found {len(blocks)}")
     return blocks
