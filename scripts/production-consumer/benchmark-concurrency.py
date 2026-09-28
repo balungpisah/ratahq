@@ -259,7 +259,9 @@ def postgres():
         require(endpoint.startswith("127.0.0.1:") and "\n" not in endpoint, "non-loopback PostgreSQL mapping")
         for _ in range(90):
             try:
-                run(["docker", "exec", name, "pg_isready", "-U", "postgres"], timeout=3)
+                # The image's temporary init server accepts Unix sockets but not TCP.
+                # Wait for the final server, or the first SQL command can race its restart.
+                run(["docker", "exec", name, "pg_isready", "-h", "127.0.0.1", "-U", "postgres"], timeout=3)
                 break
             except RuntimeError:
                 time.sleep(.5)
