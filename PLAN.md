@@ -1,7 +1,9 @@
 # Plan: RataHQ OKF 0.2 trust-ledger foundation
 
-> Reading pointer: this plan covers the OKF 0.2 conceptual-foundation phase. For current
-> open work, see [`audit/2026-09-05/REMEDIATION-GATES.md`](audit/2026-09-05/REMEDIATION-GATES.md).
+> Reading pointer: this plan covers the OKF 0.2 conceptual-foundation phase, which is closed;
+> the file stays at the repository root because checkers resolve it by path. For current open
+> work, see the [audit index](audit/README.md) — the newest dated record is
+> [`audit/2026-09-29/browser-resweep/REPORT.md`](audit/2026-09-29/browser-resweep/REPORT.md).
 
 Depth: conceptual repair tree 4   Mode: orchestrated
 

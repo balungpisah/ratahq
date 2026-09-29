@@ -5,11 +5,19 @@ layers, oldest to newest:
 
 ## Records (append-only, dated)
 
-- [`gates/`](../gates/) — historical readiness ledgers, machine-marked.
-  Frozen; excluded from current readiness.
-- [`audit/`](../audit/) — dated audits ([`2026-09-05`](../audit/2026-09-05/)
-  independent audit, [`2026-09-07`](../audit/2026-09-07/) remaining-work)
-  with their own PLAN/GATES/evidence files.
+- [`gates/`](../gates/) — dated readiness ledgers: the root `gates/*.md`
+  files are machine-marked `historical: true` and excluded from current
+  readiness, while subdirectory phase ledgers record evidence and may keep
+  deferred release-boundary boxes open.
+- [`audit/`](../audit/README.md) — dated audits and operational records with
+  their own PLAN/GATES/evidence files: [`2026-09-05`](../audit/2026-09-05/)
+  independent audit and remediation (closed 2026-09-08),
+  [`2026-09-07`](../audit/2026-09-07/) remaining-work dispatch and the
+  deployment-drift incident, [`2026-09-08`](../audit/2026-09-08/) CLOSE-04
+  independent review, [`2026-09-24`](../audit/2026-09-24/) concurrency
+  measurements, [`2026-09-28`](../audit/2026-09-28/) browser and system
+  sweeps, [`2026-09-29`](../audit/2026-09-29/) deployment and resweep —
+  current open findings live in the newest records.
 - [`readiness-evidence/`](../readiness-evidence/) — recorded check outputs
   backing readiness claims.
 - [`docs/records/`](records/index.md) — frozen project decision records: the

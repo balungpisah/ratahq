@@ -40,17 +40,19 @@ directory is, so you can skip what you do not need.
 | [`scripts/`](scripts/) | Every executable gate and check. The aggregates named above live here | You are running verification |
 | [`deploy/`](deploy/) | Compose, Caddy, Kubernetes and OpenTofu for the development host | You are deploying or changing infrastructure |
 | [`operations/`](operations/) | Runbooks and operating contracts: deployment, CI isolation, custody, admission | You are operating a live instance |
-| [`audit/`](audit/) | Dated independent audits and their remediation ledgers | You are checking what was reviewed and what remains open |
-| [`gates/`](gates/) | Historical readiness ledgers, machine-marked and excluded from current readiness | You are tracing how a past decision was reached |
+| [`audit/`](audit/README.md) | Dated independent audits, remediation ledgers and deployment records, indexed by status | You are checking what was reviewed and what remains open |
+| [`gates/`](gates/) | Dated readiness ledgers. Root files are machine-marked `historical: true`; subdirectory phase ledgers record evidence and may keep intentionally deferred release-boundary boxes open | You are tracing how a decision was reached |
 | [`experiments/`](experiments/) | Research oracles and falsification pilots. Not shipped | You are working on trust propagation research |
 | [`readiness-evidence/`](readiness-evidence/) | Recorded outputs backing readiness claims | You are verifying an evidence citation |
 
 Start with [`engine/`](engine/) and [`api/`](api/) for the software, [`knowledge/`](knowledge/)
-for the ideas, and [`audit/2026-09-05/REMEDIATION-GATES.md`](audit/2026-09-05/REMEDIATION-GATES.md)
-for the current open-work ledger. [`docs/`](docs/) is the navigation layer; dated phase
-records live under [`docs/records/`](docs/records/). The loose root files (`GATES.md`,
-`PLAN.md`) are wired checklists and the master plan — check each file's header for its
-status, and treat the audit ledger above as authoritative for open work.
+for the ideas, and [`audit/README.md`](audit/README.md) for the dated audit index — the newest
+open-work record is
+[`audit/2026-09-29/browser-resweep/REPORT.md`](audit/2026-09-29/browser-resweep/REPORT.md).
+[`docs/`](docs/) is the navigation layer; dated phase records live under
+[`docs/records/`](docs/records/). The loose root files (`GATES.md`, `PLAN.md`) belong to the
+closed OKF 0.2 conceptual-foundation phase and stay at the root because checkers resolve them
+by path — check each file's header for its status, and trust the audit index for open work.
 
 ## Deploying
 
@@ -65,9 +67,13 @@ the ledger does. Run both after every deployment:
 
 ```sh
 scripts/development/check-deployed-contract.sh https://<origin>
-python3 scripts/development/check-firewall-posture.py --firewall <firewall>   # Hetzner cloud firewall
-sudo python3 scripts/development/check-firewall-posture.py --host             # on a host with the edge allowlist
+sudo python3 scripts/development/check-firewall-posture.py --host   # on the deployed host
 ```
+
+`--host` proves the live posture: by owner decision (2026-09-24) the development edge is
+`open` to the internet, so the check confirms no `RATAHQ-EDGE` allowlist chain shadows it.
+The legacy `--firewall <firewall-id>` mode (Hetzner cloud firewall) applies only while the
+`allowlist` policy is selected; see the [stack runbook](deploy/development/README.md).
 
 `scripts/development/record-deployment.sh` then writes the host's `DEPLOYED-REVISION` and
 `verify-deployment-record.sh` compares it with the repository.
@@ -80,8 +86,10 @@ records it.
 
 ## Status and license
 
-This is a local release candidate, not a production-readiness claim. The open work is tracked
-in [`audit/2026-09-05/REMEDIATION-GATES.md`](audit/2026-09-05/REMEDIATION-GATES.md).
+This is a local release candidate, not a production-readiness claim. Open work is tracked in
+the dated audit records indexed at [`audit/README.md`](audit/README.md); the newest is
+[`audit/2026-09-29/browser-resweep/REPORT.md`](audit/2026-09-29/browser-resweep/REPORT.md).
+The 2026-09-05 remediation ledger closed on 2026-09-08.
 
 Licensed under the Apache License 2.0 — see [`LICENSE`](LICENSE). Apache-2.0 permits use,
 modification and redistribution, including commercially, provided the license and any notices
@@ -110,8 +118,9 @@ process-boundary tests in `ratahq-api` require `RATAHQ_PROCESS_DATABASE_URL` and
 closed when it is absent. The aggregate gates below provision disposable PostgreSQL
 containers and run the complete suite.
 
-One command runs the static checks plus the two documentation aggregates above
-(same steps as CI's `static-and-documentation` job):
+One command runs the static checks plus the knowledge/documentation aggregates (the local
+subset of CI's `static-and-documentation` job — CI additionally runs the CI-runner contract
+checks and `cargo audit` on both Cargo roots):
 
 ```sh
 bash scripts/verify.sh
@@ -128,7 +137,7 @@ bash scripts/production-consumer/run-scoped-gates.sh all
 bash scripts/production-admission/check-all.sh
 ```
 
-The readiness and production-consumer aggregates create disposable PostgreSQL containers and fail if Docker is unavailable or a database test does not execute. Filtered release-ledger tests use `scripts/production-consumer/run-named-test.sh`, which refuses Cargo's otherwise-successful zero-test result. These same aggregates run in GitHub Actions.
+The readiness and production-consumer aggregates create disposable PostgreSQL containers and fail if Docker is unavailable or a database test does not execute. Filtered release-ledger tests use `scripts/production-consumer/run-named-test.sh`, which refuses Cargo's otherwise-successful zero-test result. `test_production_docs.sh` (which runs `test_all_gates.sh`), `test_readiness_gates.sh`, `check_contextual_passport_v2_phase5.py --all` and `run-scoped-gates.sh all` also run in GitHub Actions ([`verification.yml`](.github/workflows/verification.yml)); `scripts/production-admission/check-all.sh` is the operator's local admission procedure and is not wired into CI.
 
 The current knowledge-gate runner is deliberately non-circular: it verifies immutable independent-review artifacts, substantive root-gate state, current leaf ledgers, mutation alarms, and structural checks separately. Automated checks establish inventory and declared anchors, not semantic consistency; immutable human review owns that judgment. Historical `gates/*.md` files are machine-marked and excluded from current readiness. Draft cards record real open questions, not implementation authorization.
 

@@ -5,6 +5,8 @@ Relocated 2026-09-24 from `target/` (untracked) into `readiness-evidence/`. The
 [`docs/records/consumer-boundary-findings.md`](../../docs/records/consumer-boundary-findings.md);
 the `consumer_boundary_*.rs` tests live under `engine/ratahq-api/tests/` and
 `engine/ratahq-service/tests/`.
+CHECK lines below that name a bare `CONSUMER-BOUNDARY-FINDINGS.md` (G5) were written when
+the report sat at the repository root; substitute the `docs/records/` path when re-running.
 
 Scope: Exhaustively probe the HTTP Production Consumer Path v1 and public Phase 4/5 Rust exports, preserve every defect as a new failing regression test, and report exact evidence.
 

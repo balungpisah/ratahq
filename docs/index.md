@@ -41,3 +41,13 @@ the authoritative file rather than duplicating it.
   the current summary and keep the earlier reasoning in place.
 - New top-level directories need a row in the root `README.md` path table and
   a mention here.
+- Three pin classes exist and are *not* interchangeable. **Artifact pins**
+  (SHA + path, e.g. `knowledge/references/` reviews) freeze evidence bytes —
+  never edit them; add a dated redirect instead. **Wiring pins** (glob +
+  marker checks, e.g. `historical: true` on root `gates/*.md`) guard ledger
+  structure. **Field pins** (e.g. `phase:`, `status:` frontmatter) carry
+  current claims so prose stays free to evolve. What prose pins remain are
+  review-mandated literals sealed by their reconciliations — do not treat
+  their sentences as product-state prose. `scripts/check_markdown_links.py`
+  (run by `scripts/test_all_gates.sh`) refuses broken relative links and any
+  new absolute local-path links outside hash-pinned `knowledge/references/`.

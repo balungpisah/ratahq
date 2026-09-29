@@ -671,6 +671,12 @@ def check_participation_claims(bundle: Path, errors: list[str]) -> None:
         "specifically, the 37b8017 review requires authoritative participation-epoch",
     ), "stale readiness phase", errors)
 
+    if "phase: conceptual_foundation" not in status:
+        errors.append(
+            f"{STATUS_READINESS} lost the phase: conceptual_foundation field pin "
+            "(the machine-checkable form of the prose phase-boundary sentence)"
+        )
+
 
 def check_operation_oauth(bundle: Path, errors: list[str]) -> None:
     operations = inventory_texts(bundle, "operation-state", errors)
