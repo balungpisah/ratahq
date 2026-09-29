@@ -93,6 +93,9 @@ if rg -n 'TODO|TBD|FIXME|placeholder|coming soon|fill this' "$BUNDLE" --glob '!*
     cat "$TEST_ROOT/placeholders.out" >&2
     exit 1
 fi
+python3 scripts/check_markdown_links.py >"$TEST_ROOT/links.out"
+grep -Fq 'MARKDOWN LINKS: all relative targets resolve' "$TEST_ROOT/links.out"
+
 
 git diff --check
 printf '%s\n' 'ALL_CURRENT_GATES_OK'

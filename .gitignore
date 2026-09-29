@@ -23,4 +23,6 @@ deploy/development/credentials/
 deploy/development/alertmanager.yaml
 .reticle/
 .empryo
+.pytest_cache/
+.playwright-cli/
 engine/coverage.lcov

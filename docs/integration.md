@@ -28,8 +28,9 @@ shortest correct path: credential file (`client_id`, `key_id`, Ed25519
   only an `http://` loopback origin (SSH tunnel or local proxy) may sign for
   the public edge it reaches. On unix it refuses a credential file whose mode
   grants any group or other permission (keep it `0600`).
-- **Elixir** — [`sdk/elixir`](../sdk/elixir/): zero-dependency
-  (`:crypto`/`:json`/`:httpc`), built for the Wala integration.
+- **Elixir** — [`sdk/elixir`](../sdk/elixir/): OTP `:crypto`/`:json` plus
+  Mint as the only hex dependency for HTTP transport, built for the Wala
+  integration.
   [`live_smoke.exs`](../sdk/elixir/live_smoke.exs) proves the ceremony against
   a live deployment.
 - **Anything else** — generate transport from `openapi.json`; the only

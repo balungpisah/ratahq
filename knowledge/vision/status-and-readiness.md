@@ -10,6 +10,7 @@ status: stable
 normative_stability: agreed
 mechanism_maturity: conceptually_selected
 evidence_level: reasoned
+phase: conceptual_foundation
 ---
 
 # Status and readiness
@@ -47,6 +48,6 @@ The weakest material claim controls the card-level label unless the body labels 
 
 ## Phase boundary
 
-This repository currently contains the **knowledge foundation, conceptual model, conceptual architecture, reference-architecture principles, and technology-selection decisions**. All remain pre-implementation and subject to their named review and validation gates. The identity/integration architecture is not ready while an exact-commit review has an unresolved Blocker or Major. The independent review of exact commit `e79bd4da65a3dfb950bf1e779e2a253b11296cae` reports **Ready with bounded nonblocking corrections**, zero Blockers, and zero Majors; its two wording/chronology Minors are repaired in the current bundle and preserved in the review reconciliation. This satisfies only the conceptual semantic-review criterion and does not authorize implementation or production use.
+The conceptual layer of this repository contains the **knowledge foundation, conceptual model, conceptual architecture, reference-architecture principles, and technology-selection decisions**. All remain pre-implementation and subject to their named review and validation gates: the Rust engine that joined this repository after that phase implements this conceptual layer rather than a successor phase, and the `phase` frontmatter field stays `conceptual_foundation` until a reviewed bundle supersedes it. The identity/integration architecture is not ready while an exact-commit review has an unresolved Blocker or Major. The independent review of exact commit `e79bd4da65a3dfb950bf1e779e2a253b11296cae` reports **Ready with bounded nonblocking corrections**, zero Blockers, and zero Majors; its two wording/chronology Minors are repaired in the current bundle and preserved in the review reconciliation. This satisfies only the conceptual semantic-review criterion and does not authorize implementation or production use.
 
 Implementation, dependency admission, deployment topology, production operation, formula/propagation selection, numeric policy, field validation, attack-resistance evidence, accessibility/comprehension evidence, privacy measurement, incident/restore drills, and independent replication remain later work. A selected language or interface contract is a conceptual constraint, not proof of working or production-ready software.

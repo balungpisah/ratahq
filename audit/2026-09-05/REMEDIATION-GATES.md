@@ -1,6 +1,14 @@
 # Gates: critical-codebase remediation handoff
 
-Scope: Repair the audited working tree; this file is the implementing agent's entry point. **Every remediation below is OPEN.** Audit completion does not close these gates. Read [AUDIT.md](AUDIT.md) for snapshot, exposure, verification and limits, then the linked finding before editing. No application fix was made during this audit.
+> **CLOSED 2026-09-08** — historical remediation ledger. Every ticket below is checked
+> (`- [x]`); the last ones closed through the
+> [2026-09-07 remaining-work dispatch](../2026-09-07/remaining-work/PLAN.md) and the
+> [2026-09-08 CLOSE-04 review](../2026-09-08/close-04-independent-review-muse-code.md).
+> Dated prose below quotes interim states (e.g. CLOSE-07 evidence still calls CLOSE-04 and
+> PERSIST-07 open); read boxes, not sentences, for final status. Current open work is in
+> [audit/README.md](../README.md).
+
+Scope: Repair the audited working tree; this file was the implementing agent's entry point. **At dispatch every remediation below was OPEN** — all closed by 2026-09-08. Audit completion did not close these gates. Read [AUDIT.md](AUDIT.md) for snapshot, exposure, verification and limits, then the linked finding before editing. No application fix was made during this audit.
 
 ## Execution contract
 

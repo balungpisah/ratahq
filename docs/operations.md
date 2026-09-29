@@ -14,9 +14,18 @@
 
 ## Live surfaces on the development host
 
-- Consumer edge: `https://ratahq.internal` (private CA, Caddy)
-- Demo workbench: `https://shell.ratahq.internal`
-- Operator console: **not** on the edge — SSH tunnel only:
+- Public tenant site: `https://ratahq.org` — landing, join and the
+  approved-consumer console (`PUBLIC_HOST`; workbench, demo and `/api/*`
+  refuse on that name). Live record:
+  [`audit/2026-09-29/deployment/REPORT.md`](../audit/2026-09-29/deployment/REPORT.md).
+- Consumer edge: open to the internet by owner decision (2026-09-24);
+  authentication is the boundary and Caddy 404s every non-allowlisted route.
+  Private workloads keep `*.ratahq.internal` names on the Caddy local CA.
+- Demo workbench: `https://shell.<domain>` — internet-reachable, no browser
+  auth, demo rate limit only.
+- Operator console: `https://op.ratahq.org/operator` on the public edge
+  (`OPERATOR_PUBLIC_HOST` / `operator.<domain>`). When the edge is closed the
+  SSH tunnel is the fallback:
   `scripts/development/open-management-tunnel.sh <user@host> 18890 8890`,
   then `http://127.0.0.1:18890/operator`. The bearer lives in
   `runtime/operator-token` (0600, uid 65532) on the host.
