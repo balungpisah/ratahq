@@ -2,7 +2,7 @@
 
 ## 2026-09-05 independent code audit
 
-This audit has its own evidence ledger at `audit/2026-09-05/GATES.md` and work contract at `audit/2026-09-05/PLAN.md`. Historical readiness checkboxes below are not evidence of this audit. Remediation remains a separate, unchecked handoff.
+This audit has its own evidence ledger at `audit/2026-09-05/GATES.md` and work contract at `audit/2026-09-05/PLAN.md`. Historical readiness checkboxes below are not evidence of this audit. Its remediation handoff closed 2026-09-08 (see [audit/README.md](audit/README.md)); this file is the OKF 0.2 conceptual-foundation gate ledger and stays at the root because checkers resolve it by path.
 
 Scope: A complete, navigable, conformant knowledge foundation for a global typed trust substrate with contextual outputs, person control, semantic containment, attack resistance, edge applications, and prior-art lineage without prematurely choosing production architecture.
 
@@ -741,10 +741,10 @@ ABANDON: G118 Deferred release-integration gate, not a blanket coding prerequisi
   EXPECT: /OK/
   EVIDENCE: The pinned policy validates and all eight verifier tests pass, including positive AI eligibility and adversarial evidence/authority mutations. `bash scripts/test_all_gates.sh` executes both commands and the full oracle suite, and returns `ALL_CURRENT_GATES_OK`. Existing v6 trust-anchor, capability-containment, and execution-boundary checks pass; actual review acceptance remains separately open in G132.
 
-- [ ] G132: An actual exact-target review under the amended policy approves and its committed report/evidence pass the AI technical-review gate.
+- [x] G132: An actual exact-target review under the amended policy approves and its committed report/evidence pass the AI technical-review gate.
   CHECK: python3 scripts/check_standing_successor_ai_review.py standing-successor-v7-review-evidence.json
   EXPECT: /STANDING_SUCCESSOR_AI_TECHNICAL_REVIEW_APPROVED/
-  EVIDENCE: No v7 review has been performed. Changing reviewer eligibility and passing verifier tests do not constitute campaign approval.
+  EVIDENCE: REPORT SHA-256: 723e4a34319d24d3d2f8739ded9b1939477888438cb578d8ea189820cb87bd74 | CAMPAIGN EXECUTION: requires separate custody and execution authority
 
 ## Production AI admission
 
