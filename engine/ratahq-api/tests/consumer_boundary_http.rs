@@ -535,6 +535,97 @@ async fn retired_pair_count_routes_are_not_supported() {
 }
 
 #[tokio::test]
+async fn foreign_registration_management_returns_uniform_not_found_over_http() {
+    let app = app().await;
+    let manager = token(&app, MANAGEMENT_CLIENT, "management-http-key", 11).await;
+    onboard(
+        &app,
+        &manager,
+        "application-http-second",
+        "client-http-second",
+        14,
+    )
+    .await;
+    let foreign = token(&app, "client-http-second", "consumer-http-second-key", 14).await;
+    let (status, _, filed) = send(
+        &app,
+        command_request(
+            "/api/v1/registration-requests",
+            json!({
+                "idempotency_key": "http-foreign-file",
+                "created_at_unix_seconds": now(),
+                "application_id": "application-http-foreign-applicant",
+                "key_id": "foreign-applicant-key",
+                "verifying_key": base64url(&signing_key(51).verifying_key().to_bytes()),
+                "contact": "foreign@example.test", "subjects": ["foreign-carol"],
+            }),
+            &foreign,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{filed}");
+    let request_id = filed["result"]["request_id"].as_str().unwrap();
+    let mut missing_body: Option<Value> = None;
+    for id in ["request-unknown", request_id] {
+        let (status, headers, body) = send(
+            &app,
+            request(
+                "GET",
+                &format!("/api/v1/management/registration-requests/{id}"),
+                Body::empty(),
+                Some(&manager),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["code"], "registration-request-not-found");
+        assert!(
+            headers[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("application/problem+json")
+        );
+        if let Some(missing) = &missing_body {
+            for field in ["code", "title", "detail", "status"] {
+                assert_eq!(body[field], missing[field]);
+            }
+        } else {
+            missing_body = Some(body);
+        }
+        for action in ["approve", "refuse"] {
+            let (status, _, body) = send(
+                &app,
+                command_request(
+                    &format!("/api/v1/management/registration-requests/{id}/{action}"),
+                    json!({
+                        "idempotency_key": format!("http-denied-{action}-{id}"),
+                        "created_at_unix_seconds": now(), "reason": "foreign attempt",
+                    }),
+                    &manager,
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+            assert_eq!(body["code"], "registration-request-not-found");
+        }
+    }
+    for status_filter in ["pending", "approved", "refused", "all"] {
+        let (status, _, body) = send(
+            &app,
+            request(
+                "GET",
+                &format!("/api/v1/management/registration-requests?status={status_filter}"),
+                Body::empty(),
+                Some(&manager),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["requests"].as_array().unwrap().is_empty(), "{body}");
+    }
+}
+
+#[tokio::test]
 async fn malformed_and_oversized_requests_refuse_before_domain_work() {
     let app = app().await;
     let missing_media = Request::builder()

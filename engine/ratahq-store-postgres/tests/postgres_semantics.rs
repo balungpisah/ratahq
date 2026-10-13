@@ -1577,6 +1577,268 @@ async fn registration_archive_pending_row_transitions_to_decision() {
     );
     assert_eq!(archives[0], decided_archive);
 
+    assert_eq!(
+        store
+            .get_registration_archive(&operator, "request.archive")
+            .await
+            .unwrap(),
+        Some(decided_archive.clone())
+    );
+    assert!(
+        store
+            .get_registration_archive(&operator, "request.missing")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let other = OperatorPrincipal::new("operator-archive-other").unwrap();
+    assert!(
+        store
+            .get_registration_archive(&other, "request.archive")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        store.get_registration_archive(&operator, "").await,
+        Err(StoreError::RecordRefused { .. })
+    ));
+    // JSON metadata must agree with both lookup identity and the indexed tenant scope.
+    for (field, value) in [
+        ("operator_principal", "operator-other"),
+        ("request_id", "request-other"),
+        ("scope_tenant_id", "tenant-other"),
+    ] {
+        let mut corrupt = serde_json::to_value(&decided_archive).unwrap();
+        corrupt[field] = serde_json::json!(value);
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE \"{}\".registration_archives SET archive = $1 WHERE operator_principal = $2 AND request_id = $3",
+            harness.schema,
+        )))
+        .bind(corrupt).bind(operator.as_str()).bind("request.archive")
+        .execute(&harness.admin).await.unwrap();
+        assert!(
+            matches!(
+                store
+                    .get_registration_archive(&operator, "request.archive")
+                    .await,
+                Err(StoreError::Backend { .. })
+            ),
+            "{field}"
+        );
+    }
+
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn business_history_identifier_search_is_literal_across_adapters_and_pages() {
+    let harness = required_harness().await;
+    let postgres = &harness.store;
+    let memory = ratahq_store::InMemoryStore::new();
+    let operator = OperatorPrincipal::new("operator-history-literal").unwrap();
+    let other = OperatorPrincipal::new("operator-history-other").unwrap();
+    let samples = [
+        ("under_1", "underX1"),
+        ("percent%2", "percentX2"),
+        (r"slash\_3", "slash_3"),
+        ("名前_猫4", "名前X猫4"),
+    ];
+    let mut events = Vec::new();
+    for (field, _) in ["event", "primary", "secondary", "idempotency"]
+        .iter()
+        .enumerate()
+    {
+        for (case, (needle, decoy)) in samples.iter().enumerate() {
+            for (label, value) in [("match", needle), ("decoy", decoy)] {
+                let mut event = history_event(
+                    &format!("history-{field}-{case}-{label}"),
+                    "tenant.one",
+                    200,
+                    "operation.literal",
+                    BusinessEventKind::RegistrationFiled,
+                );
+                event.scope = HistoryScope::Workload {
+                    client_id: "client.one".to_owned(),
+                    application_id: "application.one".to_owned(),
+                    tenant_id: "tenant.one".to_owned(),
+                };
+                event.target.resource_id = "resource-unrelated".to_owned();
+                event.summary.idempotency_key = None;
+                match field {
+                    0 => event.event_id.push_str(&format!("-{value}")),
+                    1 => event.target.resource_id = (*value).to_owned(),
+                    2 => event.target.secondary_id = Some((*value).to_owned()),
+                    _ => event.summary.idempotency_key = Some((*value).to_owned()),
+                }
+                events.push(event);
+            }
+        }
+    }
+    let mut foreign = events[0].clone();
+    foreign.event_id = "foreign-history-under_1".to_owned();
+    foreign.scope = HistoryScope::Tenant {
+        tenant_id: "tenant.other".to_owned(),
+    };
+    events.push(foreign);
+    let mut expired = events[0].clone();
+    expired.event_id = "expired-history-under_1".to_owned();
+    expired.recorded_at_unix_seconds = 100;
+    events.push(expired);
+    let mut other_workload = events[0].clone();
+    other_workload.event_id = "other-workload-under_1".to_owned();
+    other_workload.scope = HistoryScope::Workload {
+        client_id: "client.other".to_owned(),
+        application_id: "application.other".to_owned(),
+        tenant_id: "tenant.one".to_owned(),
+    };
+    events.push(other_workload);
+    for principal in [&operator, &other] {
+        let snapshot = service_snapshot(b"literal-history-snapshot");
+        postgres
+            .put_service_snapshot(principal, &snapshot, None)
+            .await
+            .unwrap();
+        memory
+            .put_service_snapshot(principal, &snapshot, None)
+            .await
+            .unwrap();
+    }
+    postgres
+        .append_business_history(&operator, &events, 0)
+        .await
+        .unwrap();
+    memory
+        .append_business_history(&operator, &events, 0)
+        .await
+        .unwrap();
+    postgres
+        .append_business_history(&other, &events[..1], 0)
+        .await
+        .unwrap();
+    memory
+        .append_business_history(&other, &events[..1], 0)
+        .await
+        .unwrap();
+    let base = BusinessHistoryQuery {
+        scope: HistoryScope::Workload {
+            client_id: "client.one".to_owned(),
+            application_id: "application.one".to_owned(),
+            tenant_id: "tenant.one".to_owned(),
+        },
+        cursor_position: None,
+        upper_revision: None,
+        limit: 1,
+        kind: Some(BusinessEventKind::RegistrationFiled),
+        state: Some("committed".to_owned()),
+        from_unix_seconds: Some(150),
+        to_unix_seconds: Some(250),
+        identifier: None,
+        retention_before_unix_seconds: 150,
+    };
+    for needle in [
+        "",
+        "under_1",
+        "percent%2",
+        r"slash\_3",
+        "名前_猫4",
+        "%",
+        "\\",
+        "UNDER_1",
+        "no-such-identifier",
+    ] {
+        let mut query = BusinessHistoryQuery {
+            identifier: Some(needle.to_owned()),
+            ..base.clone()
+        };
+        let expected = events
+            .iter()
+            .filter(|event| {
+                event.event_id.starts_with("history-")
+                    && (event.event_id.contains(needle)
+                        || event.target.resource_id.contains(needle)
+                        || event
+                            .target
+                            .secondary_id
+                            .as_ref()
+                            .is_some_and(|value| value.contains(needle))
+                        || event
+                            .summary
+                            .idempotency_key
+                            .as_ref()
+                            .is_some_and(|value| value.contains(needle)))
+            })
+            .map(|event| event.event_id.clone())
+            .collect::<Vec<_>>();
+        let mut actual = Vec::new();
+        loop {
+            let reference = memory.business_history(&operator, &query).await.unwrap();
+            let page = postgres.business_history(&operator, &query).await.unwrap();
+            assert_eq!(
+                page, reference,
+                "needle {needle:?}, cursor {:?}",
+                query.cursor_position
+            );
+            actual.extend(page.events.iter().map(|event| event.event_id.clone()));
+            let Some(cursor) = page.next_cursor_position else {
+                break;
+            };
+            assert!(cursor > query.cursor_position.unwrap_or(0));
+            query.cursor_position = Some(cursor);
+            query.upper_revision = Some(page.upper_revision);
+        }
+        assert_eq!(actual, expected, "{needle:?}");
+        assert_eq!(
+            actual.len(),
+            match needle {
+                "" => 32,
+                "UNDER_1" | "no-such-identifier" => 0,
+                _ => 4,
+            }
+        );
+    }
+    // Null identifier includes rows with null secondary/idempotency fields. Tenant lists
+    // include the other local workload, while revision/kind/state/retention filters persist.
+    let tenant_query = BusinessHistoryQuery {
+        scope: HistoryScope::Tenant {
+            tenant_id: "tenant.one".to_owned(),
+        },
+        limit: 100,
+        ..base.clone()
+    };
+    let page = postgres
+        .business_history(&operator, &tenant_query)
+        .await
+        .unwrap();
+    assert_eq!(
+        page,
+        memory
+            .business_history(&operator, &tenant_query)
+            .await
+            .unwrap()
+    );
+    assert_eq!(page.events.len(), 33);
+    for query in [
+        BusinessHistoryQuery {
+            upper_revision: Some(0),
+            ..base.clone()
+        },
+        BusinessHistoryQuery {
+            kind: Some(BusinessEventKind::RegistrationApproved),
+            ..base.clone()
+        },
+        BusinessHistoryQuery {
+            state: Some("refused".to_owned()),
+            ..base
+        },
+    ] {
+        let page = postgres.business_history(&operator, &query).await.unwrap();
+        assert_eq!(
+            page,
+            memory.business_history(&operator, &query).await.unwrap()
+        );
+        assert!(page.events.is_empty());
+    }
     harness.teardown().await;
 }
 

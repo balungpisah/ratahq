@@ -1016,6 +1016,31 @@ impl Store for InMemoryStore {
         })?
     }
 
+    async fn get_registration_archive(
+        &self,
+        operator: &OperatorPrincipal,
+        request_id: &str,
+    ) -> Result<Option<RegistrationArchiveRecord>, StoreError> {
+        check_store_key(request_id, "registration archive request id")?;
+        self.with_state(|state| {
+            let archive = state
+                .registration_archives
+                .get(&(operator.to_string(), request_id.to_owned()));
+            if let Some(archive) = archive {
+                check_registration_archive(archive)?;
+                if archive.operator_principal != operator.as_str()
+                    || archive.request_id != request_id
+                {
+                    return Err(StoreError::Backend {
+                        reason: "stored registration archive identity disagrees with its key"
+                            .to_owned(),
+                    });
+                }
+            }
+            Ok(archive.cloned())
+        })?
+    }
+
     async fn registration_archives(
         &self,
         operator: &OperatorPrincipal,
@@ -2887,7 +2912,54 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(archives, vec![decided]);
+        assert_eq!(archives, vec![decided.clone()]);
+        assert_eq!(
+            store
+                .get_registration_archive(&principal, &filing.request_id)
+                .await
+                .unwrap(),
+            Some(decided.clone())
+        );
+        assert!(
+            store
+                .get_registration_archive(&principal, "request-missing")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_registration_archive(&operator("operator-other"), &filing.request_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            store.get_registration_archive(&principal, "").await,
+            Err(StoreError::RecordRefused { .. })
+        ));
+        for field in ["operator", "request", "metadata"] {
+            let mut corrupt = decided.clone();
+            match field {
+                "operator" => corrupt.operator_principal = "operator-other".to_owned(),
+                "request" => corrupt.request_id = "request-other".to_owned(),
+                _ => corrupt.verifying_key = [0; 32],
+            }
+            store
+                .with_state(|state| {
+                    state
+                        .registration_archives
+                        .insert((principal.to_string(), filing.request_id.clone()), corrupt)
+                })
+                .unwrap();
+            assert!(
+                store
+                    .get_registration_archive(&principal, &filing.request_id)
+                    .await
+                    .is_err(),
+                "{field}"
+            );
+        }
     }
 
     #[tokio::test]

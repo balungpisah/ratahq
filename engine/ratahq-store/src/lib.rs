@@ -1491,6 +1491,22 @@ pub trait Store: Send + Sync {
         }
     }
 
+    /// Read one archive by its operator-scoped request identity, including ownership for
+    /// authorization of receipts whose requests have left the live queue.
+    fn get_registration_archive(
+        &self,
+        operator: &OperatorPrincipal,
+        request_id: &str,
+    ) -> impl Future<Output = Result<Option<RegistrationArchiveRecord>, StoreError>> + Send {
+        async move {
+            let _ = (self, operator, request_id);
+            Err(StoreError::Backend {
+                reason: "registration archive lookup is not supported by this store implementation"
+                    .to_owned(),
+            })
+        }
+    }
+
     /// Read durable registration archives by the original public identity. The result is
     /// intentionally a bounded metadata record and never includes a private seed or token.
     fn registration_archives(

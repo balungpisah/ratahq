@@ -65,6 +65,15 @@ const OPERATOR: &str = "operator-complete-state";
 const ATTEMPT: &str = "attempt-complete-state";
 const NOW: u64 = 2_000;
 
+#[derive(Clone, Default)]
+enum ArchiveRead {
+    #[default]
+    Stored,
+    Missing,
+    Override(Box<ratahq_store::RegistrationArchiveRecord>),
+    Unavailable,
+}
+
 #[derive(Clone)]
 struct SharedStore {
     inner: Arc<InMemoryStore>,
@@ -76,6 +85,7 @@ struct SharedStore {
     fail_reads_after_service_put: Arc<AtomicBool>,
     fail_service_reads: Arc<AtomicBool>,
     get_operation_calls: Arc<AtomicUsize>,
+    registration_archive_override: Arc<Mutex<ArchiveRead>>,
     contribution_read_calls: Arc<AtomicUsize>,
     fail_contribution_reads: Arc<AtomicBool>,
     contribution_records_override: Arc<Mutex<Option<Vec<StoredContributionRecord>>>>,
@@ -94,6 +104,7 @@ impl Default for SharedStore {
             fail_reads_after_service_put: Arc::new(AtomicBool::new(false)),
             fail_service_reads: Arc::new(AtomicBool::new(false)),
             get_operation_calls: Arc::new(AtomicUsize::new(0)),
+            registration_archive_override: Arc::new(Mutex::new(ArchiveRead::Stored)),
             contribution_read_calls: Arc::new(AtomicUsize::new(0)),
             fail_contribution_reads: Arc::new(AtomicBool::new(false)),
             contribution_records_override: Arc::new(Mutex::new(None)),
@@ -456,6 +467,25 @@ impl Store for SharedStore {
             });
         }
         self.inner.get_operation_by_id(operator, operation_id).await
+    }
+    async fn get_registration_archive(
+        &self,
+        operator: &OperatorPrincipal,
+        request_id: &str,
+    ) -> Result<Option<ratahq_store::RegistrationArchiveRecord>, StoreError> {
+        let outcome = self.registration_archive_override.lock().clone();
+        match outcome {
+            ArchiveRead::Stored => {
+                self.inner
+                    .get_registration_archive(operator, request_id)
+                    .await
+            }
+            ArchiveRead::Missing => Ok(None),
+            ArchiveRead::Override(archive) => Ok(Some(*archive)),
+            ArchiveRead::Unavailable => Err(StoreError::Backend {
+                reason: "registration archive lookup is unavailable".to_owned(),
+            }),
+        }
     }
     async fn registration_archives(
         &self,
@@ -2902,6 +2932,175 @@ async fn registration_queue_survives_restart() {
         .unwrap();
     assert_eq!(decided_view.status, "approved");
     assert_eq!(decided_view.application_id, "application-restart-applicant");
+}
+
+#[tokio::test]
+async fn pruned_registration_receipt_replay_requires_valid_archive_ownership() {
+    let store = SharedStore::default();
+    let fixture = poisoned_consumer_fixture(store.clone()).await;
+    let mut service = fixture.service;
+    let mut oldest = None;
+    // The queue retains only 200 decisions. Give the first a strictly earlier decision
+    // time so pruning is independent of opaque request-id ordering.
+    for index in 0..=200 {
+        let now = NOW + u64::from(index > 0);
+        let filed = service
+            .file_registration_request(
+                &fixture.consumer,
+                RegistrationFilingCommand {
+                    idempotency_key: format!("pruned-registration-file-{index:03}"),
+                    created_at_unix_seconds: now,
+                    application_id: format!("application-pruned-{index:03}"),
+                    key_id: "pruned-key".to_owned(),
+                    verifying_key: signing_key(78).verifying_key().to_bytes(),
+                    contact: "pruned@example.test".to_owned(),
+                    subjects: vec!["pruned-subject".to_owned()],
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        let command = RegistrationDecisionCommand {
+            idempotency_key: format!("pruned-registration-decide-{index:03}"),
+            created_at_unix_seconds: now,
+            request_id: filed.result.request_id,
+            decision: RegistrationDecision::Refuse,
+            reason: Some("owner refusal".to_owned()),
+            operator_principal: String::new(),
+        };
+        let decided = service
+            .decide_registration_request(&fixture.manager, command.clone(), now)
+            .await
+            .unwrap();
+        if index == 0 {
+            oldest = Some((command, decided));
+        }
+    }
+    let (mut command, decided) = oldest.unwrap();
+    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
+    assert!(matches!(
+        service
+            .registration_request(&fixture.manager, &command.request_id, NOW + 2)
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "registration-request-not-found",
+            ..
+        })
+    ));
+    let revision = service.revision();
+    command.created_at_unix_seconds = NOW + 2;
+    assert_eq!(
+        service
+            .decide_registration_request(&fixture.manager, command.clone(), NOW + 2)
+            .await
+            .unwrap()
+            .result_bytes,
+        decided.result_bytes
+    );
+    assert_eq!(service.revision(), revision);
+    drop(service);
+    let mut service = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    let before = store.inner.get_service_snapshot(&operator).await.unwrap();
+    assert_eq!(
+        service
+            .decide_registration_request(&fixture.manager, command.clone(), NOW + 2)
+            .await
+            .unwrap()
+            .result_bytes,
+        decided.result_bytes
+    );
+    assert_eq!(
+        store.inner.get_service_snapshot(&operator).await.unwrap(),
+        before
+    );
+    let archive = store
+        .inner
+        .get_registration_archive(&operator, &command.request_id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // An archive authorizes retained receipt replay, never a fresh ruling of a pruned target.
+    let mut fresh = command.clone();
+    fresh.idempotency_key = "pruned-registration-new-ruling-01".to_owned();
+    assert!(matches!(
+        service
+            .decide_registration_request(&fixture.manager, fresh, NOW + 2)
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "registration-request-not-found",
+            ..
+        })
+    ));
+    let calls = store.get_operation_calls.load(Ordering::SeqCst);
+    for fault in [
+        "missing",
+        "unscoped",
+        "foreign",
+        "wrong-request",
+        "wrong-operator",
+        "malformed",
+        "unavailable",
+    ] {
+        let mut altered = archive.clone();
+        let outcome = match fault {
+            "missing" => ArchiveRead::Missing,
+            "unavailable" => ArchiveRead::Unavailable,
+            _ => {
+                match fault {
+                    "unscoped" => altered.scope_tenant_id = None,
+                    "foreign" => altered.scope_tenant_id = Some("tenant-other".to_owned()),
+                    "wrong-request" => altered.request_id = "request-other".to_owned(),
+                    "wrong-operator" => altered.operator_principal = "operator-other".to_owned(),
+                    "malformed" => altered.verifying_key = [0; 32],
+                    _ => unreachable!(),
+                }
+                ArchiveRead::Override(Box::new(altered))
+            }
+        };
+        *store.registration_archive_override.lock() = outcome;
+        let result = service
+            .decide_registration_request(&fixture.manager, command.clone(), NOW + 2)
+            .await;
+        if matches!(fault, "missing" | "unscoped" | "foreign") {
+            assert!(
+                matches!(
+                    result,
+                    Err(ServiceError::ConsumerRefused {
+                        code: "registration-request-not-found",
+                        ..
+                    })
+                ),
+                "{fault}: {result:?}"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(ServiceError::DurableStateUnreadable { .. })),
+                "{fault}: {result:?}"
+            );
+        }
+        assert_eq!(
+            store.get_operation_calls.load(Ordering::SeqCst),
+            calls,
+            "{fault}"
+        );
+        assert_eq!(
+            store.inner.get_service_snapshot(&operator).await.unwrap(),
+            before,
+            "{fault}"
+        );
+    }
+    *store.registration_archive_override.lock() = ArchiveRead::Stored;
+    assert_eq!(
+        service
+            .decide_registration_request(&fixture.manager, command, NOW + 2)
+            .await
+            .unwrap()
+            .result_bytes,
+        decided.result_bytes
+    );
 }
 
 #[tokio::test]
