@@ -486,7 +486,7 @@ Two roll gotchas, both bitten on 2026-09-25:
   `docker compose up -d --no-build --force-recreate caddy`.
 
 A released, signed image is selected without editing `compose.yaml`: set
-`RATAHQ_IMAGE=ghcr.io/sabrang-mdp/ratahq@sha256:<digest>` (and, if one is published,
+`RATAHQ_IMAGE=ghcr.io/balungpisah/ratahq@sha256:<digest>` (and, if one is published,
 `RATAHQ_SHELL_IMAGE`) in the host `.env`, pull it, and `up -d --no-build`. Never run
 `docker compose build` while a digest reference is set. The deployed `compose.yaml` then stays
 byte-identical to the repository file, which is what makes the deployment traceable.

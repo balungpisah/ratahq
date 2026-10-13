@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Refuse a CI runner that can see the application private network (T08).
 
-Hetzner Cloud public firewalls do not filter private-network traffic. A runner
-attached to 10.42.1.0/24 can reach sabrang-dev-01 at 10.42.1.20. Verification
-must fail closed if that route exists.
+Cloud public firewalls do not filter private-network traffic. A runner attached
+to 10.42.1.0/24 could reach the application host at 10.42.1.20. Verification
+must fail closed if that route exists, whichever provider runs the job.
 """
 
 from __future__ import annotations
