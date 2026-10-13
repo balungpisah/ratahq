@@ -8,18 +8,14 @@
 # and exits nonzero, and alert rules that reference only exported metric names.
 set -Eeuo pipefail
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
+# shellcheck source=scripts/production-consumer/lib.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
+GATE_REFUSAL_PREFIX=PRODUCTION_CONSUMER_OBSERVABILITY_REFUSED
 API_SRC="$REPO_ROOT/engine/ratahq-api/src"
 ALERTS="$REPO_ROOT/deploy/observability/alerts.yaml"
 SCRAPE="$REPO_ROOT/deploy/observability/prometheus.yaml.example"
 RUNBOOK="$REPO_ROOT/operations/production-consumer-v1.md"
 CADDYFILE="$REPO_ROOT/deploy/development/Caddyfile"
-
-fail() {
-    printf 'PRODUCTION_CONSUMER_OBSERVABILITY_REFUSED: %s\n' "$*" >&2
-    exit 1
-}
 
 require_text() {
     local file=$1 pattern=$2 label=$3

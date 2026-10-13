@@ -1,14 +1,11 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+# shellcheck source=scripts/production-consumer/lib.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
+GATE_REFUSAL_PREFIX=PRODUCTION_CONSUMER_CONTRACT_REFUSED
 API_SRC="$REPO_ROOT/engine/ratahq-api/src"
 RUNBOOK="$REPO_ROOT/operations/production-consumer-v1.md"
-
-fail() {
-    printf 'PRODUCTION_CONSUMER_CONTRACT_REFUSED: %s\n' "$*" >&2
-    exit 1
-}
 
 for pattern in '/api/v1' '/healthz' '/readyz' 'propagation-not-authorized'; do
     rg -q -- "$pattern" "$API_SRC" "$RUNBOOK" || fail "public contract missing $pattern"

@@ -1,13 +1,10 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+# shellcheck source=scripts/production-consumer/lib.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
+GATE_REFUSAL_PREFIX=PRODUCTION_CONSUMER_CONTRACT_AUDIT_REFUSED
 GATES="$REPO_ROOT/gates/production-consumer-v1"
-
-fail() {
-    printf 'PRODUCTION_CONSUMER_CONTRACT_AUDIT_REFUSED: %s\n' "$*" >&2
-    exit 1
-}
 
 "$REPO_ROOT/scripts/production-consumer/check-surface.sh" >/dev/null || \
     fail 'supported API surface check failed'

@@ -1,13 +1,10 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+# shellcheck source=scripts/production-consumer/lib.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
+GATE_REFUSAL_PREFIX=PRODUCTION_CONSUMER_DIFF_HYGIENE_REFUSED
 cd "$REPO_ROOT"
-
-fail() {
-    printf 'PRODUCTION_CONSUMER_DIFF_HYGIENE_REFUSED: %s\n' "$*" >&2
-    exit 1
-}
 
 git diff --check -- \
     ':(exclude).qoder/**' \

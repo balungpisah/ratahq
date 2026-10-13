@@ -2,7 +2,9 @@
 # Run exactly one named Rust test and refuse Cargo's successful zero-test outcome.
 set -Eeuo pipefail
 
-REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+# shellcheck source=scripts/production-consumer/lib.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
+GATE_REFUSAL_PREFIX=PRODUCTION_CONSUMER_NAMED_TEST_REFUSED
 
 usage() {
     echo 'usage: scripts/production-consumer/run-named-test.sh PACKAGE (lib | test TARGET | bin TARGET) TEST_NAME' >&2
@@ -50,13 +52,9 @@ if [ "$status" -ne 0 ]; then
     exit "$status"
 fi
 
-grep -Fqx "test $test_name ... ok" "$output" || {
-    echo "PRODUCTION_CONSUMER_NAMED_TEST_REFUSED: $test_name did not execute successfully" >&2
-    exit 1
-}
-grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$output" || {
-    echo "PRODUCTION_CONSUMER_NAMED_TEST_REFUSED: $test_name did not produce an exact one-test summary" >&2
-    exit 1
-}
+grep -Fqx "test $test_name ... ok" "$output" || \
+    fail "$test_name did not execute successfully"
+grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$output" || \
+    fail "$test_name did not produce an exact one-test summary"
 
 echo "PRODUCTION_CONSUMER_NAMED_TEST_OK: $test_name"

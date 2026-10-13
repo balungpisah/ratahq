@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-REPOSITORY_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
+# shellcheck source=scripts/production-consumer/lib.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
+GATE_REFUSAL_PREFIX=PRODUCTION_CONTRIBUTION_PROCESS_REFUSED
 
 legacy_targets=(
-    "$REPOSITORY_ROOT/engine/ratahq-api/tests/consumer_boundary_process.rs"
-    "$REPOSITORY_ROOT/engine/ratahq-api/tests/production_consumer_process.rs"
-    "$REPOSITORY_ROOT/engine/ratahq-consumer-client"
-    "$REPOSITORY_ROOT/engine/ratahq-shell"
+    "$REPO_ROOT/engine/ratahq-api/tests/consumer_boundary_process.rs"
+    "$REPO_ROOT/engine/ratahq-api/tests/production_consumer_process.rs"
+    "$REPO_ROOT/engine/ratahq-consumer-client"
+    "$REPO_ROOT/engine/ratahq-shell"
 )
 
 if rg -n '/api/v1/trust/operations|/demo/trust/operations|trust-submission-request' \
     "${legacy_targets[@]}"; then
-    printf 'PRODUCTION_CONTRIBUTION_PROCESS_REFUSED: retired route remains in a process/client surface\n' >&2
-    exit 1
+    fail 'retired route remains in a process/client surface'
 fi
 
 for required in \
@@ -23,11 +23,9 @@ for required in \
     '/api/v1/contribution/claims/' \
     '/api/v1/passport/subjects/'; do
     rg -Fq "$required" \
-        "$REPOSITORY_ROOT/engine/ratahq-api/tests/consumer_boundary_process.rs" \
-        "$REPOSITORY_ROOT/engine/ratahq-api/tests/production_consumer_process.rs" || {
-        printf 'PRODUCTION_CONTRIBUTION_PROCESS_REFUSED: process coverage lacks %s\n' "$required" >&2
-        exit 1
-    }
+        "$REPO_ROOT/engine/ratahq-api/tests/consumer_boundary_process.rs" \
+        "$REPO_ROOT/engine/ratahq-api/tests/production_consumer_process.rs" || \
+        fail "process coverage lacks $required"
 done
 
 RATAHQ_PROCESS_GATE_MODE=contribution "$SCRIPT_DIR/process-journey.sh"
