@@ -119,8 +119,8 @@ closed when it is absent. The aggregate gates below provision disposable Postgre
 containers and run the complete suite.
 
 One command runs the static checks plus the knowledge/documentation aggregates (the local
-subset of CI's `static-and-documentation` job — CI additionally runs the CI-runner contract
-checks and `cargo audit` on both Cargo roots):
+subset of CI's `static-and-documentation` job — CI additionally runs `cargo audit` on both
+Cargo roots):
 
 ```sh
 bash scripts/verify.sh
