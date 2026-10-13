@@ -15,15 +15,14 @@ concurrency:
   group: verification-${{ github.ref }}
   cancel-in-progress: true
 
-# Verification runs on one-job disposable Contabo CI VMs from the approved pool
-# (`sabrang-ci-ephemeral`) with no application-private-network attachment. Release
-# signing stays on GitHub-hosted ubuntu-24.04 and never targets the verification pool.
-env:
-  RATAHQ_CI_RUNS_ON: sabrang-ci-ephemeral
+# Verification runs on Ubicloud `ubicloud-standard-2-ubuntu-2404` runners: one fresh VM per job,
+# destroyed afterwards, with no attachment to the application private network. Nothing a job
+# writes (files, Docker layers, processes, root changes) survives into another job, so per-job
+# `sudo apt-get` installs are safe. Release signing runs in its own environment-gated job.
 
 jobs:
   app-network-isolation:
-    runs-on: [self-hosted, Linux, X64, sabrang-ci-ephemeral]
+    runs-on: ubicloud-standard-2-ubuntu-2404
     timeout-minutes: 5
     steps:
       - name: Check out admitted isolation script
@@ -38,33 +37,18 @@ jobs:
 
   static-and-documentation:
     needs: app-network-isolation
-    runs-on: [self-hosted, Linux, X64, sabrang-ci-ephemeral]
+    runs-on: ubicloud-standard-2-ubuntu-2404
     timeout-minutes: 45
     steps:
-      # No sudo. These are provisioned on the runner host, not installed per job: a step
-      # that runs `sudo apt-get` from a pull request is a scripted path to root on a
-      # self-hosted runner. This step only proves they are present and fails closed.
-      - name: Verify gate runtime dependencies are provisioned
+      - name: Install gate runtime dependencies
         run: |
-          missing=""
-          for tool in jq perl rg python3; do
-            command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
-          done
-          python3 -c 'import venv' 2>/dev/null || missing="$missing python3-venv"
-          if [ -n "$missing" ]; then
-            echo "RUNNER_PROVISIONING_REFUSED: missing on this runner:$missing" >&2
-            exit 1
-          fi
-          echo RUNNER_PROVISIONING_OK
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends jq perl ripgrep python3-venv
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
           persist-credentials: false
           clean: true
-      - name: Hot tool cache contract
-        run: sh scripts/test_ci_hot_cache_contract.sh
-      - name: Ephemeral runner contract
-        run: sh scripts/test_ci_ephemeral_runner_contract.sh
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
         with:
@@ -109,7 +93,7 @@ jobs:
 
   sdk-elixir:
     needs: app-network-isolation
-    runs-on: [self-hosted, Linux, X64, sabrang-ci-ephemeral]
+    runs-on: ubicloud-standard-2-ubuntu-2404
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -129,24 +113,13 @@ jobs:
 
   contextual-passport:
     needs: app-network-isolation
-    runs-on: [self-hosted, Linux, X64, sabrang-ci-ephemeral]
+    runs-on: ubicloud-standard-2-ubuntu-2404
     timeout-minutes: 45
     steps:
-      # No sudo. These are provisioned on the runner host, not installed per job: a step
-      # that runs `sudo apt-get` from a pull request is a scripted path to root on a
-      # self-hosted runner. This step only proves they are present and fails closed.
-      - name: Verify gate runtime dependencies are provisioned
+      - name: Install gate runtime dependencies
         run: |
-          missing=""
-          for tool in jq perl rg python3; do
-            command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
-          done
-          python3 -c 'import venv' 2>/dev/null || missing="$missing python3-venv"
-          if [ -n "$missing" ]; then
-            echo "RUNNER_PROVISIONING_REFUSED: missing on this runner:$missing" >&2
-            exit 1
-          fi
-          echo RUNNER_PROVISIONING_OK
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends jq perl ripgrep python3-venv
           docker info >/dev/null
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -163,24 +136,13 @@ jobs:
 
   production-consumer:
     needs: app-network-isolation
-    runs-on: [self-hosted, Linux, X64, sabrang-ci-ephemeral]
+    runs-on: ubicloud-standard-2-ubuntu-2404
     timeout-minutes: 45
     steps:
-      # No sudo. These are provisioned on the runner host, not installed per job: a step
-      # that runs `sudo apt-get` from a pull request is a scripted path to root on a
-      # self-hosted runner. This step only proves they are present and fails closed.
-      - name: Verify gate runtime dependencies are provisioned
+      - name: Install gate runtime dependencies
         run: |
-          missing=""
-          for tool in jq perl rg python3; do
-            command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
-          done
-          python3 -c 'import venv' 2>/dev/null || missing="$missing python3-venv"
-          if [ -n "$missing" ]; then
-            echo "RUNNER_PROVISIONING_REFUSED: missing on this runner:$missing" >&2
-            exit 1
-          fi
-          echo RUNNER_PROVISIONING_OK
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends jq perl ripgrep python3-venv
           docker info >/dev/null
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -208,24 +170,13 @@ jobs:
 
   readiness:
     needs: app-network-isolation
-    runs-on: [self-hosted, Linux, X64, sabrang-ci-ephemeral]
+    runs-on: ubicloud-standard-2-ubuntu-2404
     timeout-minutes: 45
     steps:
-      # No sudo. These are provisioned on the runner host, not installed per job: a step
-      # that runs `sudo apt-get` from a pull request is a scripted path to root on a
-      # self-hosted runner. This step only proves they are present and fails closed.
-      - name: Verify gate runtime dependencies are provisioned
+      - name: Install gate runtime dependencies
         run: |
-          missing=""
-          for tool in jq perl rg python3; do
-            command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
-          done
-          python3 -c 'import venv' 2>/dev/null || missing="$missing python3-venv"
-          if [ -n "$missing" ]; then
-            echo "RUNNER_PROVISIONING_REFUSED: missing on this runner:$missing" >&2
-            exit 1
-          fi
-          echo RUNNER_PROVISIONING_OK
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends jq perl ripgrep python3-venv
           docker info >/dev/null
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -247,20 +198,13 @@ jobs:
 
   coverage:
     needs: app-network-isolation
-    runs-on: [self-hosted, Linux, X64, sabrang-ci-ephemeral]
+    runs-on: ubicloud-standard-2-ubuntu-2404
     timeout-minutes: 45
     steps:
-      - name: Verify gate runtime dependencies are provisioned
+      - name: Install gate runtime dependencies
         run: |
-          missing=""
-          for tool in jq perl rg python3; do
-            command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
-          done
-          if [ -n "$missing" ]; then
-            echo "RUNNER_PROVISIONING_REFUSED: missing on this runner:$missing" >&2
-            exit 1
-          fi
-          echo RUNNER_PROVISIONING_OK
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends jq perl ripgrep
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
