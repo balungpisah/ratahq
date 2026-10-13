@@ -295,16 +295,14 @@ fn execute_cell(
                         .comparator_input(comparator, focal, target, parameters)
                         .map_err(invalid)?,
                 )?;
-                scores.insert(
-                    target.clone(),
-                    if comparator == ComparatorMethod::ZeroStart {
-                        Rational::zero()
-                    } else {
-                        output
-                            .orientation
-                            .ok_or_else(|| invalid("comparator omitted score"))?
-                    },
-                );
+                let score = if comparator == ComparatorMethod::ZeroStart {
+                    Rational::zero()
+                } else {
+                    output
+                        .orientation
+                        .ok_or_else(|| invalid("comparator omitted score"))?
+                };
+                scores.insert(target.clone(), score);
             }
         }
         method_scores.push((method, scores.clone(), scores));

@@ -10,8 +10,8 @@ use crate::{
     OracleError,
     successor_runner::{ExecutedCellBundle, RunnerBinding, SuccessorReport},
     successor_v6_custody::{
-        ApprovalReceipt, CheckpointEvidence, CustodyReceipt, TrustedCustodyPolicy,
-        VerifiedAuditAuthority, verify_committed_history,
+        ApprovalReceipt, CheckpointEvidence, CustodyReceipt, CustodyTransition,
+        TrustedCustodyPolicy, VerifiedAuditAuthority, verify_committed_history,
     },
     successor_v6_interpretation::{
         FROZEN_INTERPRETATION_MANIFEST_SHA256, INTERPRETATION_MANIFEST_MAX_BYTES,
@@ -319,10 +319,14 @@ impl V6AuditEnvelope {
         let authority = verify_committed_history(
             &approval,
             &genesis,
-            &claim,
-            &claim_checkpoint,
-            &commit,
-            &commit_checkpoint,
+            CustodyTransition {
+                receipt: &claim,
+                checkpoint: &claim_checkpoint,
+            },
+            CustodyTransition {
+                receipt: &commit,
+                checkpoint: &commit_checkpoint,
+            },
             policy,
         )
         .map_err(custody_refused)?;
