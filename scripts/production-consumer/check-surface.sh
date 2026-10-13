@@ -1,14 +1,11 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+# shellcheck source=scripts/production-consumer/lib.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
+GATE_REFUSAL_PREFIX=PRODUCTION_CONSUMER_SURFACE_REFUSED
 CONSUMER="$REPO_ROOT/engine/ratahq-api/src/consumer.rs"
 OPENAPI="$REPO_ROOT/api/production-consumer-v1/openapi.json"
-
-fail() {
-    printf 'PRODUCTION_CONSUMER_SURFACE_REFUSED: %s\n' "$*" >&2
-    exit 1
-}
 
 python3 - "$CONSUMER" "$OPENAPI" <<'PY' || exit 1
 import json

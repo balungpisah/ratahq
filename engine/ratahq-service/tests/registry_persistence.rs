@@ -32,8 +32,8 @@ use ratahq_service::{
 };
 use ratahq_store::{
     AtomicServiceOperationOutcome, JournalRecord, OperationKey, OperationRecord,
-    SealedServiceSnapshot, SnapshotRevision, Store, StoreError, StoredServiceSnapshot,
-    memory::InMemoryStore,
+    SealedServiceSnapshot, ServiceOperationWrite, SnapshotRevision, Store, StoreError,
+    StoredServiceSnapshot, memory::InMemoryStore,
 };
 use ratahq_tenancy::{
     GenesisDeploymentId, GenesisIdentity, GenesisRegistryPlan,
@@ -343,23 +343,10 @@ impl Store for TestStore {
     async fn put_service_snapshot_and_operation(
         &self,
         operator: &OperatorPrincipal,
-        snapshot: &SealedServiceSnapshot,
-        expected: SnapshotRevision,
-        operation: &OperationRecord,
-        prune_before_unix_seconds: u64,
-        records: &[ratahq_store::ContributionRecordWrite],
-        expected_record_count: u64,
+        write: ServiceOperationWrite<'_>,
     ) -> Result<AtomicServiceOperationOutcome, StoreError> {
         self.inner
-            .put_service_snapshot_and_operation(
-                operator,
-                snapshot,
-                expected,
-                operation,
-                prune_before_unix_seconds,
-                records,
-                expected_record_count,
-            )
+            .put_service_snapshot_and_operation(operator, write)
             .await
     }
     async fn list_contribution_records(

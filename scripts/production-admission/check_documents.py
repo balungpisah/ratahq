@@ -2,11 +2,15 @@
 import argparse
 import hashlib
 import json
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _gate_common import repo_root
 
 import check_evidence_packet as admission
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = repo_root()
 
 
 def require_text(path: Path, needles: list[str]) -> None:

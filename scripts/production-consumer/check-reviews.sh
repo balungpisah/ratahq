@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+# shellcheck source=scripts/production-consumer/lib.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
 REVIEW_ROOT="$REPO_ROOT/readiness-evidence/production-consumer-path/reviews"
 
 python3 - "$REPO_ROOT" "$REVIEW_ROOT" <<'PY' || exit 1

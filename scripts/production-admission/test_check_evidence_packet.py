@@ -18,8 +18,12 @@ import unittest
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import Mock, patch
 
-ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _gate_common import repo_root
+
+ROOT = repo_root()
 CHECKER_PATH = Path(__file__).with_name("check_evidence_packet.py")
 PROBE = ROOT / "audit/2026-09-05/probe_admission.py"
 REPO_PACKET = ROOT / "operations/production-admission/evidence.json"
@@ -404,7 +408,23 @@ class AdmissionTests(unittest.TestCase):
         combined = result.stdout + result.stderr
         self.assertIn("PRODUCTION_ADMISSION_EVIDENCE_CHECKER_OK", combined)
         self.assertNotIn("COUNTEREXAMPLE ACCEPTED", combined)
-        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.returncode, 1, combined)
+        self.assertIn("PROBE_COUNTEREXAMPLES refused=2 accepted=0", combined)
+
+    def test_preserved_probe_checker_errors_surface(self) -> None:
+        probe = compile(PROBE.read_text(encoding="utf-8"), str(PROBE), "exec")
+        for error in (TypeError("checker signature changed"), RuntimeError("checker crashed")):
+            with self.subTest(error=type(error).__name__):
+                module = {
+                    "InvalidPacket": CHECKER.InvalidPacket,
+                    "validate": Mock(side_effect=error),
+                }
+                with patch("runpy.run_path", return_value=module), patch.object(sys, "argv", []):
+                    with self.assertRaises(type(error)):
+                        exec(probe, {"__file__": str(PROBE)})
+        with patch("runpy.run_path", return_value={"InvalidPacket": CHECKER.InvalidPacket}):
+            with patch.object(sys, "argv", []), self.assertRaises(KeyError):
+                exec(probe, {"__file__": str(PROBE)})
 
 
 if __name__ == "__main__":

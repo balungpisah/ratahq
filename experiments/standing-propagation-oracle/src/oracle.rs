@@ -893,77 +893,16 @@ fn iterate(
         let previous_values = values(&current);
         work.charge(anchor_entries.len())?;
         let mut y = restart_atoms(anchor_entries, rho);
-        let mut distance_atoms = AtomMap::new();
-        let mut row_atoms = AtomMap::new();
-
-        for (source, atoms) in &current {
-            let source_routes = routes_by_source
-                .get(source)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            for (trace, mass) in atoms {
-                work.charge(1)?;
-                add_atom(&mut distance_atoms, trace.clone(), mass * &distance_factor);
-                let row_sum = row_sums.get(source).cloned().unwrap_or_else(Rational::zero);
-                let missing_row = &Rational::one() - &row_sum;
-                work.charge(1)?;
-                add_atom(
-                    &mut row_atoms,
-                    trace.clone(),
-                    &(mass * &transition_factor) * &missing_row,
-                );
-                for route in source_routes {
-                    if route.principal_budgeted_weight.is_zero() {
-                        continue;
-                    }
-                    let predecessor = trace
-                        .hops
-                        .last()
-                        .map(|hop| hop.semantic_path_id.as_str())
-                        .unwrap_or("__anchor__");
-                    if !route
-                        .route
-                        .allowed_predecessor_path_ids
-                        .contains(predecessor)
-                    {
-                        return Err(OracleError::Refused(format!(
-                            "path authority {} forbids continuation {} -> {}",
-                            route.route.path_authority_digest,
-                            predecessor,
-                            route.route.semantic_path_id
-                        )));
-                    }
-                    work.charge(1)?;
-                    let mut next_trace = trace.clone();
-                    next_trace.hops.push(source_hop(route));
-                    let propagated =
-                        &(mass * &transition_factor) * &route.principal_budgeted_weight;
-                    add_node_atom(&mut y, &route.route.target, next_trace, propagated);
-                }
-            }
-        }
-
-        let mut clip_atoms = AtomMap::new();
-        let mut next = NodeAtoms::new();
-        for coordinate in nodes.keys() {
-            let atoms = y.remove(coordinate).unwrap_or_default();
-            let pre_clip = Rational::sum(atoms.values());
-            let cap = &nodes[coordinate].clip_cap;
-            let kept = pre_clip.min_ref(cap);
-            let scale = if pre_clip.is_zero() {
-                Rational::zero()
-            } else {
-                &kept / &pre_clip
-            };
-            let lost_scale = &Rational::one() - &scale;
-            let mut kept_atoms = AtomMap::new();
-            for (trace, mass) in atoms {
-                work.charge(2)?;
-                add_atom(&mut kept_atoms, trace.clone(), &mass * &scale);
-                add_atom(&mut clip_atoms, trace, &mass * &lost_scale);
-            }
-            next.insert(coordinate.clone(), kept_atoms);
-        }
+        let (distance_atoms, row_atoms) = propagate_depth(
+            &current,
+            row_sums,
+            routes_by_source,
+            &transition_factor,
+            &distance_factor,
+            &mut y,
+            &mut work,
+        )?;
+        let (next, clip_atoms) = clip_node_atoms(nodes, y, &mut work)?;
 
         let sinks = vec![
             sink_ledger("direct-experience-transition", AtomMap::new()),
@@ -1026,6 +965,96 @@ fn iterate(
         }
     }
     Ok((artifacts, stop_reason, actual_depth))
+}
+
+/// Propagate one depth in source, trace, and route order, charging work before expansion.
+fn propagate_depth(
+    current: &NodeAtoms,
+    row_sums: &BTreeMap<String, Rational>,
+    routes_by_source: &BTreeMap<String, Vec<WeightedRoute>>,
+    transition_factor: &Rational,
+    distance_factor: &Rational,
+    y: &mut NodeAtoms,
+    work: &mut TraceWorkBudget,
+) -> Result<(AtomMap, AtomMap), OracleError> {
+    let mut distance_atoms = AtomMap::new();
+    let mut row_atoms = AtomMap::new();
+    for (source, atoms) in current {
+        let source_routes = routes_by_source
+            .get(source)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        for (trace, mass) in atoms {
+            work.charge(1)?;
+            add_atom(&mut distance_atoms, trace.clone(), mass * distance_factor);
+            let row_sum = row_sums.get(source).cloned().unwrap_or_else(Rational::zero);
+            let missing_row = &Rational::one() - &row_sum;
+            work.charge(1)?;
+            add_atom(
+                &mut row_atoms,
+                trace.clone(),
+                &(mass * transition_factor) * &missing_row,
+            );
+            for route in source_routes {
+                if route.principal_budgeted_weight.is_zero() {
+                    continue;
+                }
+                let predecessor = trace
+                    .hops
+                    .last()
+                    .map(|hop| hop.semantic_path_id.as_str())
+                    .unwrap_or("__anchor__");
+                if !route
+                    .route
+                    .allowed_predecessor_path_ids
+                    .contains(predecessor)
+                {
+                    return Err(OracleError::Refused(format!(
+                        "path authority {} forbids continuation {} -> {}",
+                        route.route.path_authority_digest,
+                        predecessor,
+                        route.route.semantic_path_id
+                    )));
+                }
+                work.charge(1)?;
+                let mut next_trace = trace.clone();
+                next_trace.hops.push(source_hop(route));
+                let propagated = &(mass * transition_factor) * &route.principal_budgeted_weight;
+                add_node_atom(y, &route.route.target, next_trace, propagated);
+            }
+        }
+    }
+    Ok((distance_atoms, row_atoms))
+}
+
+/// Clip each coordinate proportionally, retaining trace order in both node and sink ledgers.
+fn clip_node_atoms(
+    nodes: &BTreeMap<String, Node>,
+    mut y: NodeAtoms,
+    work: &mut TraceWorkBudget,
+) -> Result<(NodeAtoms, AtomMap), OracleError> {
+    let mut clip_atoms = AtomMap::new();
+    let mut next = NodeAtoms::new();
+    for coordinate in nodes.keys() {
+        let atoms = y.remove(coordinate).unwrap_or_default();
+        let pre_clip = Rational::sum(atoms.values());
+        let cap = &nodes[coordinate].clip_cap;
+        let kept = pre_clip.min_ref(cap);
+        let scale = if pre_clip.is_zero() {
+            Rational::zero()
+        } else {
+            &kept / &pre_clip
+        };
+        let lost_scale = &Rational::one() - &scale;
+        let mut kept_atoms = AtomMap::new();
+        for (trace, mass) in atoms {
+            work.charge(2)?;
+            add_atom(&mut kept_atoms, trace.clone(), &mass * &scale);
+            add_atom(&mut clip_atoms, trace, &mass * &lost_scale);
+        }
+        next.insert(coordinate.clone(), kept_atoms);
+    }
+    Ok((next, clip_atoms))
 }
 
 fn restart_atoms(anchor_entries: &[(Anchor, Rational)], rho: &Rational) -> NodeAtoms {

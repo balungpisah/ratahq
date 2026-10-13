@@ -6,9 +6,10 @@
 # from a developer database and so teardown removes no persistent database resource.
 set -Eeuo pipefail
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-REPOSITORY_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
-ENGINE_ROOT="$REPOSITORY_ROOT/engine"
+# shellcheck source=scripts/production-consumer/lib.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
+GATE_REFUSAL_PREFIX=PRODUCTION_CONSUMER_POSTGRES_REFUSED
+ENGINE_ROOT="$REPO_ROOT/engine"
 POSTGRES_IMAGE=${RATAHQ_GATE_POSTGRES_IMAGE:-postgres:18.6-alpine}
 RUN_STAMP=$(date -u +%Y%m%d%H%M%S)
 CONTAINER_NAME="ratahq-pcv1-postgres-${RUN_STAMP}-$$"
@@ -18,11 +19,6 @@ DATABASE_NAME=ratahq_gate
 DATABASE_PASSWORD=ratahq_gate_only_password
 WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/ratahq-pcv1-postgres.XXXXXX")
 TEST_OUTPUT="$WORK_DIR/postgres-tests.out"
-
-refuse() {
-    printf 'PRODUCTION_CONSUMER_POSTGRES_REFUSED: %s\n' "$1" >&2
-    exit 1
-}
 
 run_bounded() {
     local seconds=$1
@@ -58,12 +54,12 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-command -v docker >/dev/null 2>&1 || refuse 'docker is not installed'
-command -v perl >/dev/null 2>&1 || refuse 'perl is required for bounded commands'
-run_bounded 30 docker info >/dev/null 2>&1 || refuse 'docker daemon is unavailable'
+command -v docker >/dev/null 2>&1 || fail 'docker is not installed'
+command -v perl >/dev/null 2>&1 || fail 'perl is required for bounded commands'
+run_bounded 30 docker info >/dev/null 2>&1 || fail 'docker daemon is unavailable'
 
 if run_bounded 15 docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
-    refuse "generated container name already exists: $CONTAINER_NAME"
+    fail "generated container name already exists: $CONTAINER_NAME"
 fi
 
 printf '%s\n' "starting disposable PostgreSQL container from $POSTGRES_IMAGE"
@@ -76,7 +72,7 @@ run_bounded 300 docker run --detach --rm \
     --env "POSTGRES_PASSWORD=$DATABASE_PASSWORD" \
     --env "POSTGRES_DB=$DATABASE_NAME" \
     "$POSTGRES_IMAGE" -c max_pred_locks_per_transaction=256 >/dev/null \
-    || refuse 'disposable PostgreSQL container did not start'
+    || fail 'disposable PostgreSQL container did not start'
 
 ready=0
 server_version=
@@ -92,12 +88,12 @@ for _attempt in $(seq 1 90); do
 done
 if [ "$ready" -ne 1 ]; then
     run_bounded 15 docker logs "$CONTAINER_NAME" >&2 || true
-    refuse 'PostgreSQL did not become ready within 90 seconds'
+    fail 'PostgreSQL did not become ready within 90 seconds'
 fi
 
 published_port=$(run_bounded 15 docker port "$CONTAINER_NAME" 5432/tcp | sed -n '1s/.*://p')
 case "$published_port" in
-    '' | *[!0-9]*) refuse 'Docker did not report a numeric PostgreSQL host port' ;;
+    '' | *[!0-9]*) fail 'Docker did not report a numeric PostgreSQL host port' ;;
 esac
 
 printf '%s\n' "PostgreSQL $server_version is ready on an ephemeral loopback port"
@@ -113,23 +109,23 @@ set +e
 ) 2>&1 | tee "$TEST_OUTPUT"
 test_status=${PIPESTATUS[0]}
 set -e
-[ "$test_status" -eq 0 ] || refuse "PostgreSQL adapter suite failed with status $test_status"
+[ "$test_status" -eq 0 ] || fail "PostgreSQL adapter suite failed with status $test_status"
 
 if grep -Fq 'skipped: RATAHQ_TEST_DATABASE_URL unset' "$TEST_OUTPUT"; then
-    refuse 'PostgreSQL adapter suite reported its environment skip path'
+    fail 'PostgreSQL adapter suite reported its environment skip path'
 fi
 if grep -Eq 'test result: ok\. 0 passed|[1-9][0-9]* ignored|[1-9][0-9]* filtered out' "$TEST_OUTPUT"; then
-    refuse 'PostgreSQL adapter suite had no executed tests or skipped/filtered coverage'
+    fail 'PostgreSQL adapter suite had no executed tests or skipped/filtered coverage'
 fi
 grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' \
-    "$TEST_OUTPUT" || refuse 'PostgreSQL adapter suite emitted no complete nonzero test summary'
+    "$TEST_OUTPUT" || fail 'PostgreSQL adapter suite emitted no complete nonzero test summary'
 
 for required_test in \
     service_snapshot_is_the_only_revision_authority \
     atomic_service_operation_is_concurrent_partitioned_and_restart_durable \
     concurrent_service_snapshot_writers_leave_exactly_one_winner; do
     grep -Eq "test ${required_test}( \.\.\.|\.\.\.) ok" "$TEST_OUTPUT" || \
-        refuse "required PostgreSQL test did not execute successfully: $required_test"
+        fail "required PostgreSQL test did not execute successfully: $required_test"
 done
 
 printf '%s\n' 'PRODUCTION_CONSUMER_POSTGRES_OK'

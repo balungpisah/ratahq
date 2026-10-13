@@ -7,7 +7,7 @@ use ratahq_engine::OperatorPrincipal;
 use ratahq_store::{
     AtomicServiceOperationOutcome, ContributionProjectionFields, ContributionProjectionState,
     ContributionRecordKind, ContributionRecordWrite, OperationKey, OperationRecord,
-    SealedServiceSnapshot, SnapshotRevision, Store, bytes_sha256,
+    SealedServiceSnapshot, ServiceOperationWrite, SnapshotRevision, Store, bytes_sha256,
 };
 use ratahq_store_postgres::PostgresStore;
 use sqlx::{
@@ -135,12 +135,14 @@ async fn run(store: &PostgresStore, admin: &PgPool, writes: u64, size: usize) ->
         let outcome = store
             .put_service_snapshot_and_operation(
                 &operator,
-                &snapshot(index, size),
-                revision,
-                &operation,
-                1_000,
-                std::slice::from_ref(&record),
-                records,
+                ServiceOperationWrite {
+                    snapshot: &snapshot(index, size),
+                    expected: revision,
+                    operation: &operation,
+                    prune_before_unix_seconds: 1_000,
+                    records: std::slice::from_ref(&record),
+                    expected_record_count: records,
+                },
             )
             .await?;
         writes_timed.push(started.elapsed());

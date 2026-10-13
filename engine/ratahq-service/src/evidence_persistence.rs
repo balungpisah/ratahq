@@ -2989,8 +2989,8 @@ mod tests {
     };
     use ratahq_store::{
         AtomicServiceOperationOutcome, InMemoryStore, JournalRecord, OperationKey, OperationRecord,
-        SealedServiceSnapshot, SnapshotRevision, StoredEvidenceRecord, StoredEvidenceTransition,
-        StoredServiceSnapshot,
+        SealedServiceSnapshot, ServiceOperationWrite, SnapshotRevision, StoredEvidenceRecord,
+        StoredEvidenceTransition, StoredServiceSnapshot,
     };
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -3473,23 +3473,10 @@ mod tests {
         async fn put_service_snapshot_and_operation(
             &self,
             operator: &OperatorPrincipal,
-            snapshot: &SealedServiceSnapshot,
-            expected: SnapshotRevision,
-            operation: &OperationRecord,
-            prune_before_unix_seconds: u64,
-            records: &[ratahq_store::ContributionRecordWrite],
-            expected_record_count: u64,
+            write: ServiceOperationWrite<'_>,
         ) -> Result<AtomicServiceOperationOutcome, StoreError> {
             self.inner
-                .put_service_snapshot_and_operation(
-                    operator,
-                    snapshot,
-                    expected,
-                    operation,
-                    prune_before_unix_seconds,
-                    records,
-                    expected_record_count,
-                )
+                .put_service_snapshot_and_operation(operator, write)
                 .await
         }
 
