@@ -146,10 +146,7 @@ fn verifying() -> RegistrySnapshotVerifyingKey {
 fn sign_document(document: Value) -> SealedRegistrySnapshot {
     let snapshot = serde_json::to_vec(&document).unwrap();
     let digest = format!("sha256:{:x}", Sha256::digest(&snapshot));
-    let snapshot_hex = snapshot
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+    let snapshot_hex = hex::encode(&snapshot);
     let mut message = Vec::new();
     for field in [
         REGISTRY_SNAPSHOT_SIGNING_DOMAIN,
@@ -160,11 +157,7 @@ fn sign_document(document: Value) -> SealedRegistrySnapshot {
         message.extend_from_slice(field.as_bytes());
     }
     let signature = SigningKey::from_bytes(&SIGNING_SECRET).sign(&message);
-    let signature_hex = signature
-        .to_bytes()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let signature_hex = hex::encode(signature.to_bytes());
     SealedRegistrySnapshot {
         snapshot,
         signature_hex,

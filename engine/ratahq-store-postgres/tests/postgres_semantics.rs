@@ -44,8 +44,8 @@ use ratahq_store::{
     EvidencePayload, EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceTransitionEnvelope,
     HistoryScope, HistoryTarget, MAX_OPERATION_PURGE_PER_COMMIT, OperationKey, OperationRecord,
     RegistrationArchiveDecision, RegistrationArchiveRecord, SealedContinuityRoster,
-    SealedServiceSnapshot, SnapshotRevision, Store, StoreError, StoreEvent, StoredContinuityRoster,
-    bytes_sha256,
+    SealedServiceSnapshot, ServiceOperationWrite, SnapshotRevision, Store, StoreError, StoreEvent,
+    StoredContinuityRoster, bytes_sha256,
 };
 use ratahq_store_postgres::PostgresStore;
 use sqlx::{
@@ -333,12 +333,14 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
     store
         .put_service_snapshot_and_operation(
             &readiness_operator,
-            &service_snapshot(b"readiness-service-two"),
-            service_revision,
-            &operation(),
-            0,
-            &readiness_records,
-            0,
+            ServiceOperationWrite {
+                snapshot: &service_snapshot(b"readiness-service-two"),
+                expected: service_revision,
+                operation: &operation(),
+                prune_before_unix_seconds: 0,
+                records: &readiness_records,
+                expected_record_count: 0,
+            },
         )
         .await
         .unwrap();
@@ -1432,12 +1434,14 @@ async fn registration_archive_pending_row_transitions_to_decision() {
         store
             .put_service_snapshot_and_operation_with_history(
                 &operator,
-                &service_snapshot(b"filed"),
-                SnapshotRevision(1),
-                &filing_operation,
-                0,
-                &[],
-                0,
+                ServiceOperationWrite {
+                    snapshot: &service_snapshot(b"filed"),
+                    expected: SnapshotRevision(1),
+                    operation: &filing_operation,
+                    prune_before_unix_seconds: 0,
+                    records: &[],
+                    expected_record_count: 0,
+                },
                 &history_for(filing_archive.clone(), vec![filing_event.clone()]),
             )
             .await
@@ -1485,12 +1489,14 @@ async fn registration_archive_pending_row_transitions_to_decision() {
         store
             .put_service_snapshot_and_operation_with_history(
                 &operator,
-                &service_snapshot(b"approval-rollback"),
-                SnapshotRevision(2),
-                &rollback_operation,
-                0,
-                &[],
-                0,
+                ServiceOperationWrite {
+                    snapshot: &service_snapshot(b"approval-rollback"),
+                    expected: SnapshotRevision(2),
+                    operation: &rollback_operation,
+                    prune_before_unix_seconds: 0,
+                    records: &[],
+                    expected_record_count: 0,
+                },
                 &history_for(decided_archive.clone(), vec![filing_event.clone()],),
             )
             .await,
@@ -1539,12 +1545,14 @@ async fn registration_archive_pending_row_transitions_to_decision() {
         store
             .put_service_snapshot_and_operation_with_history(
                 &operator,
-                &service_snapshot(b"approved"),
-                SnapshotRevision(2),
-                &approval_operation,
-                0,
-                &[],
-                0,
+                ServiceOperationWrite {
+                    snapshot: &service_snapshot(b"approved"),
+                    expected: SnapshotRevision(2),
+                    operation: &approval_operation,
+                    prune_before_unix_seconds: 0,
+                    records: &[],
+                    expected_record_count: 0,
+                },
                 &history_for(
                     decided_archive.clone(),
                     vec![history_event(
@@ -1577,6 +1585,268 @@ async fn registration_archive_pending_row_transitions_to_decision() {
     );
     assert_eq!(archives[0], decided_archive);
 
+    assert_eq!(
+        store
+            .get_registration_archive(&operator, "request.archive")
+            .await
+            .unwrap(),
+        Some(decided_archive.clone())
+    );
+    assert!(
+        store
+            .get_registration_archive(&operator, "request.missing")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let other = OperatorPrincipal::new("operator-archive-other").unwrap();
+    assert!(
+        store
+            .get_registration_archive(&other, "request.archive")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        store.get_registration_archive(&operator, "").await,
+        Err(StoreError::RecordRefused { .. })
+    ));
+    // JSON metadata must agree with both lookup identity and the indexed tenant scope.
+    for (field, value) in [
+        ("operator_principal", "operator-other"),
+        ("request_id", "request-other"),
+        ("scope_tenant_id", "tenant-other"),
+    ] {
+        let mut corrupt = serde_json::to_value(&decided_archive).unwrap();
+        corrupt[field] = serde_json::json!(value);
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE \"{}\".registration_archives SET archive = $1 WHERE operator_principal = $2 AND request_id = $3",
+            harness.schema,
+        )))
+        .bind(corrupt).bind(operator.as_str()).bind("request.archive")
+        .execute(&harness.admin).await.unwrap();
+        assert!(
+            matches!(
+                store
+                    .get_registration_archive(&operator, "request.archive")
+                    .await,
+                Err(StoreError::Backend { .. })
+            ),
+            "{field}"
+        );
+    }
+
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn business_history_identifier_search_is_literal_across_adapters_and_pages() {
+    let harness = required_harness().await;
+    let postgres = &harness.store;
+    let memory = ratahq_store::InMemoryStore::new();
+    let operator = OperatorPrincipal::new("operator-history-literal").unwrap();
+    let other = OperatorPrincipal::new("operator-history-other").unwrap();
+    let samples = [
+        ("under_1", "underX1"),
+        ("percent%2", "percentX2"),
+        (r"slash\_3", "slash_3"),
+        ("名前_猫4", "名前X猫4"),
+    ];
+    let mut events = Vec::new();
+    for (field, _) in ["event", "primary", "secondary", "idempotency"]
+        .iter()
+        .enumerate()
+    {
+        for (case, (needle, decoy)) in samples.iter().enumerate() {
+            for (label, value) in [("match", needle), ("decoy", decoy)] {
+                let mut event = history_event(
+                    &format!("history-{field}-{case}-{label}"),
+                    "tenant.one",
+                    200,
+                    "operation.literal",
+                    BusinessEventKind::RegistrationFiled,
+                );
+                event.scope = HistoryScope::Workload {
+                    client_id: "client.one".to_owned(),
+                    application_id: "application.one".to_owned(),
+                    tenant_id: "tenant.one".to_owned(),
+                };
+                event.target.resource_id = "resource-unrelated".to_owned();
+                event.summary.idempotency_key = None;
+                match field {
+                    0 => event.event_id.push_str(&format!("-{value}")),
+                    1 => event.target.resource_id = (*value).to_owned(),
+                    2 => event.target.secondary_id = Some((*value).to_owned()),
+                    _ => event.summary.idempotency_key = Some((*value).to_owned()),
+                }
+                events.push(event);
+            }
+        }
+    }
+    let mut foreign = events[0].clone();
+    foreign.event_id = "foreign-history-under_1".to_owned();
+    foreign.scope = HistoryScope::Tenant {
+        tenant_id: "tenant.other".to_owned(),
+    };
+    events.push(foreign);
+    let mut expired = events[0].clone();
+    expired.event_id = "expired-history-under_1".to_owned();
+    expired.recorded_at_unix_seconds = 100;
+    events.push(expired);
+    let mut other_workload = events[0].clone();
+    other_workload.event_id = "other-workload-under_1".to_owned();
+    other_workload.scope = HistoryScope::Workload {
+        client_id: "client.other".to_owned(),
+        application_id: "application.other".to_owned(),
+        tenant_id: "tenant.one".to_owned(),
+    };
+    events.push(other_workload);
+    for principal in [&operator, &other] {
+        let snapshot = service_snapshot(b"literal-history-snapshot");
+        postgres
+            .put_service_snapshot(principal, &snapshot, None)
+            .await
+            .unwrap();
+        memory
+            .put_service_snapshot(principal, &snapshot, None)
+            .await
+            .unwrap();
+    }
+    postgres
+        .append_business_history(&operator, &events, 0)
+        .await
+        .unwrap();
+    memory
+        .append_business_history(&operator, &events, 0)
+        .await
+        .unwrap();
+    postgres
+        .append_business_history(&other, &events[..1], 0)
+        .await
+        .unwrap();
+    memory
+        .append_business_history(&other, &events[..1], 0)
+        .await
+        .unwrap();
+    let base = BusinessHistoryQuery {
+        scope: HistoryScope::Workload {
+            client_id: "client.one".to_owned(),
+            application_id: "application.one".to_owned(),
+            tenant_id: "tenant.one".to_owned(),
+        },
+        cursor_position: None,
+        upper_revision: None,
+        limit: 1,
+        kind: Some(BusinessEventKind::RegistrationFiled),
+        state: Some("committed".to_owned()),
+        from_unix_seconds: Some(150),
+        to_unix_seconds: Some(250),
+        identifier: None,
+        retention_before_unix_seconds: 150,
+    };
+    for needle in [
+        "",
+        "under_1",
+        "percent%2",
+        r"slash\_3",
+        "名前_猫4",
+        "%",
+        "\\",
+        "UNDER_1",
+        "no-such-identifier",
+    ] {
+        let mut query = BusinessHistoryQuery {
+            identifier: Some(needle.to_owned()),
+            ..base.clone()
+        };
+        let expected = events
+            .iter()
+            .filter(|event| {
+                event.event_id.starts_with("history-")
+                    && (event.event_id.contains(needle)
+                        || event.target.resource_id.contains(needle)
+                        || event
+                            .target
+                            .secondary_id
+                            .as_ref()
+                            .is_some_and(|value| value.contains(needle))
+                        || event
+                            .summary
+                            .idempotency_key
+                            .as_ref()
+                            .is_some_and(|value| value.contains(needle)))
+            })
+            .map(|event| event.event_id.clone())
+            .collect::<Vec<_>>();
+        let mut actual = Vec::new();
+        loop {
+            let reference = memory.business_history(&operator, &query).await.unwrap();
+            let page = postgres.business_history(&operator, &query).await.unwrap();
+            assert_eq!(
+                page, reference,
+                "needle {needle:?}, cursor {:?}",
+                query.cursor_position
+            );
+            actual.extend(page.events.iter().map(|event| event.event_id.clone()));
+            let Some(cursor) = page.next_cursor_position else {
+                break;
+            };
+            assert!(cursor > query.cursor_position.unwrap_or(0));
+            query.cursor_position = Some(cursor);
+            query.upper_revision = Some(page.upper_revision);
+        }
+        assert_eq!(actual, expected, "{needle:?}");
+        assert_eq!(
+            actual.len(),
+            match needle {
+                "" => 32,
+                "UNDER_1" | "no-such-identifier" => 0,
+                _ => 4,
+            }
+        );
+    }
+    // Null identifier includes rows with null secondary/idempotency fields. Tenant lists
+    // include the other local workload, while revision/kind/state/retention filters persist.
+    let tenant_query = BusinessHistoryQuery {
+        scope: HistoryScope::Tenant {
+            tenant_id: "tenant.one".to_owned(),
+        },
+        limit: 100,
+        ..base.clone()
+    };
+    let page = postgres
+        .business_history(&operator, &tenant_query)
+        .await
+        .unwrap();
+    assert_eq!(
+        page,
+        memory
+            .business_history(&operator, &tenant_query)
+            .await
+            .unwrap()
+    );
+    assert_eq!(page.events.len(), 33);
+    for query in [
+        BusinessHistoryQuery {
+            upper_revision: Some(0),
+            ..base.clone()
+        },
+        BusinessHistoryQuery {
+            kind: Some(BusinessEventKind::RegistrationApproved),
+            ..base.clone()
+        },
+        BusinessHistoryQuery {
+            state: Some("refused".to_owned()),
+            ..base
+        },
+    ] {
+        let page = postgres.business_history(&operator, &query).await.unwrap();
+        assert_eq!(
+            page,
+            memory.business_history(&operator, &query).await.unwrap()
+        );
+        assert!(page.events.is_empty());
+    }
     harness.teardown().await;
 }
 
@@ -1610,12 +1880,14 @@ async fn operation_history_backfill_pages_by_stable_cursor_against_postgres() {
         store
             .put_service_snapshot_and_operation(
                 &operator,
-                &service_snapshot(format!("backfill-state-{}", index + 2).as_bytes()),
-                SnapshotRevision(index as u64 + 1),
-                value,
-                0,
-                &[],
-                0,
+                ServiceOperationWrite {
+                    snapshot: &service_snapshot(format!("backfill-state-{}", index + 2).as_bytes()),
+                    expected: SnapshotRevision(index as u64 + 1),
+                    operation: value,
+                    prune_before_unix_seconds: 0,
+                    records: &[],
+                    expected_record_count: 0,
+                },
             )
             .await
             .unwrap();
@@ -1806,12 +2078,14 @@ async fn service_snapshot_row_lock_wait_is_bounded_and_fails_closed() {
         std::time::Duration::from_secs(20),
         harness.store.put_service_snapshot_and_operation(
             &operator,
-            &service_snapshot(b"blocked-write"),
-            SnapshotRevision(1),
-            &operation(),
-            0,
-            &[],
-            0,
+            ServiceOperationWrite {
+                snapshot: &service_snapshot(b"blocked-write"),
+                expected: SnapshotRevision(1),
+                operation: &operation(),
+                prune_before_unix_seconds: 0,
+                records: &[],
+                expected_record_count: 0,
+            },
         ),
     )
     .await
@@ -1838,12 +2112,14 @@ async fn service_snapshot_row_lock_wait_is_bounded_and_fails_closed() {
             .store
             .put_service_snapshot_and_operation(
                 &operator,
-                &service_snapshot(b"released-write"),
-                SnapshotRevision(1),
-                &operation(),
-                0,
-                &[],
-                0,
+                ServiceOperationWrite {
+                    snapshot: &service_snapshot(b"released-write"),
+                    expected: SnapshotRevision(1),
+                    operation: &operation(),
+                    prune_before_unix_seconds: 0,
+                    records: &[],
+                    expected_record_count: 0,
+                },
             )
             .await
             .unwrap(),
@@ -2081,12 +2357,14 @@ async fn append_projection_batch<S: Store>(
         store
             .put_service_snapshot_and_operation(
                 operator,
-                &service_snapshot(b"projection-state"),
-                SnapshotRevision(revision),
-                &next,
-                0,
-                records,
-                previous_records,
+                ServiceOperationWrite {
+                    snapshot: &service_snapshot(b"projection-state"),
+                    expected: SnapshotRevision(revision),
+                    operation: &next,
+                    prune_before_unix_seconds: 0,
+                    records,
+                    expected_record_count: previous_records,
+                },
             )
             .await
             .unwrap(),
@@ -2263,12 +2541,14 @@ async fn temporal_projection_batches_cancel_deltas_and_remove_old_partitions() {
                 .store
                 .put_service_snapshot_and_operation(
                     &operator,
-                    &service_snapshot(b"projection-state"),
-                    SnapshotRevision(revision),
-                    &replay,
-                    0,
-                    batch,
-                    previous,
+                    ServiceOperationWrite {
+                        snapshot: &service_snapshot(b"projection-state"),
+                        expected: SnapshotRevision(revision),
+                        operation: &replay,
+                        prune_before_unix_seconds: 0,
+                        records: batch,
+                        expected_record_count: previous,
+                    },
                 )
                 .await
                 .unwrap(),
@@ -2316,12 +2596,14 @@ async fn temporal_projection_batches_cancel_deltas_and_remove_old_partitions() {
             .store
             .put_service_snapshot_and_operation(
                 &operator,
-                &service_snapshot(b"refused"),
-                SnapshotRevision(4),
-                &failed,
-                0,
-                &initial,
-                previous,
+                ServiceOperationWrite {
+                    snapshot: &service_snapshot(b"refused"),
+                    expected: SnapshotRevision(4),
+                    operation: &failed,
+                    prune_before_unix_seconds: 0,
+                    records: &initial,
+                    expected_record_count: previous,
+                },
             )
             .await
             .is_err()
@@ -2650,12 +2932,14 @@ async fn partition_numbers_are_unique_exhausted_and_restored() {
         .store
         .put_service_snapshot_and_operation(
             &operator,
-            &service_snapshot(b"projection-state"),
-            SnapshotRevision(4),
-            &overflow_op,
-            0,
-            &[exhausted],
-            4,
+            ServiceOperationWrite {
+                snapshot: &service_snapshot(b"projection-state"),
+                expected: SnapshotRevision(4),
+                operation: &overflow_op,
+                prune_before_unix_seconds: 0,
+                records: &[exhausted],
+                expected_record_count: 4,
+            },
         )
         .await
         .unwrap_err();
@@ -2995,12 +3279,14 @@ async fn contribution_records_are_atomic_fenced_replay_safe_and_digest_checked()
         store
             .put_service_snapshot_and_operation(
                 &operator,
-                &candidate,
-                SnapshotRevision(1),
-                &operation,
-                0,
-                &records,
-                0,
+                ServiceOperationWrite {
+                    snapshot: &candidate,
+                    expected: SnapshotRevision(1),
+                    operation: &operation,
+                    prune_before_unix_seconds: 0,
+                    records: &records,
+                    expected_record_count: 0,
+                },
             )
             .await
             .unwrap(),
@@ -3028,12 +3314,14 @@ async fn contribution_records_are_atomic_fenced_replay_safe_and_digest_checked()
         store
             .put_service_snapshot_and_operation(
                 &operator,
-                &initial,
-                SnapshotRevision(2),
-                &stale,
-                100,
-                &records,
-                0,
+                ServiceOperationWrite {
+                    snapshot: &initial,
+                    expected: SnapshotRevision(2),
+                    operation: &stale,
+                    prune_before_unix_seconds: 100,
+                    records: &records,
+                    expected_record_count: 0,
+                },
             )
             .await,
         Err(StoreError::RevisionConflict {
@@ -3065,12 +3353,14 @@ async fn contribution_records_are_atomic_fenced_replay_safe_and_digest_checked()
         store
             .put_service_snapshot_and_operation(
                 &operator,
-                &initial,
-                SnapshotRevision(1),
-                &operation,
-                100,
-                &records,
-                0,
+                ServiceOperationWrite {
+                    snapshot: &initial,
+                    expected: SnapshotRevision(1),
+                    operation: &operation,
+                    prune_before_unix_seconds: 100,
+                    records: &records,
+                    expected_record_count: 0,
+                },
             )
             .await
             .unwrap(),
@@ -3100,12 +3390,14 @@ async fn contribution_records_are_atomic_fenced_replay_safe_and_digest_checked()
     store
         .put_service_snapshot_and_operation(
             &operator,
-            &candidate,
-            SnapshotRevision(2),
-            &stale,
-            0,
-            &updated,
-            2,
+            ServiceOperationWrite {
+                snapshot: &candidate,
+                expected: SnapshotRevision(2),
+                operation: &stale,
+                prune_before_unix_seconds: 0,
+                records: &updated,
+                expected_record_count: 2,
+            },
         )
         .await
         .unwrap();
@@ -3144,12 +3436,14 @@ async fn contribution_records_are_atomic_fenced_replay_safe_and_digest_checked()
         store
             .put_service_snapshot_and_operation(
                 &operator,
-                &candidate,
-                SnapshotRevision(3),
-                &rejected_operation,
-                0,
-                &rollback_rows,
-                3,
+                ServiceOperationWrite {
+                    snapshot: &candidate,
+                    expected: SnapshotRevision(3),
+                    operation: &rejected_operation,
+                    prune_before_unix_seconds: 0,
+                    records: &rollback_rows,
+                    expected_record_count: 3,
+                },
             )
             .await,
         // The constraint rejects a statement inside the transaction, before COMMIT is sent.
@@ -3234,12 +3528,14 @@ async fn contribution_indexed_reads_select_scope_versions_and_refuse_corruption(
     store
         .put_service_snapshot_and_operation(
             &principal,
-            &snapshot,
-            SnapshotRevision(1),
-            &operation,
-            0,
-            &records,
-            0,
+            ServiceOperationWrite {
+                snapshot: &snapshot,
+                expected: SnapshotRevision(1),
+                operation: &operation,
+                prune_before_unix_seconds: 0,
+                records: &records,
+                expected_record_count: 0,
+            },
         )
         .await
         .unwrap();
@@ -3254,12 +3550,14 @@ async fn contribution_indexed_reads_select_scope_versions_and_refuse_corruption(
     store
         .put_service_snapshot_and_operation(
             &principal,
-            &snapshot,
-            SnapshotRevision(2),
-            &operation,
-            0,
-            &update,
-            4,
+            ServiceOperationWrite {
+                snapshot: &snapshot,
+                expected: SnapshotRevision(2),
+                operation: &operation,
+                prune_before_unix_seconds: 0,
+                records: &update,
+                expected_record_count: 4,
+            },
         )
         .await
         .unwrap();
@@ -3353,12 +3651,14 @@ async fn contribution_indexed_reads_select_scope_versions_and_refuse_corruption(
     store
         .put_service_snapshot_and_operation(
             &damaged,
-            &snapshot,
-            SnapshotRevision(1),
-            &operation,
-            0,
-            &update,
-            0,
+            ServiceOperationWrite {
+                snapshot: &snapshot,
+                expected: SnapshotRevision(1),
+                operation: &operation,
+                prune_before_unix_seconds: 0,
+                records: &update,
+                expected_record_count: 0,
+            },
         )
         .await
         .unwrap();
@@ -3416,12 +3716,14 @@ async fn contribution_indexed_reads_select_scope_versions_and_refuse_corruption(
         store
             .put_service_snapshot_and_operation(
                 &principal,
-                &snapshot,
-                SnapshotRevision(3),
-                &operation,
-                0,
-                &invalid_scope,
-                5,
+                ServiceOperationWrite {
+                    snapshot: &snapshot,
+                    expected: SnapshotRevision(3),
+                    operation: &operation,
+                    prune_before_unix_seconds: 0,
+                    records: &invalid_scope,
+                    expected_record_count: 5,
+                },
             )
             .await,
         Err(StoreError::RecordRefused { .. })
@@ -3452,12 +3754,14 @@ async fn contribution_projection_fetches_and_checks_only_bounded_payloads() {
     store
         .put_service_snapshot_and_operation(
             &principal,
-            &snapshot,
-            revision,
-            &operation(),
-            0,
-            &records,
-            0,
+            ServiceOperationWrite {
+                snapshot: &snapshot,
+                expected: revision,
+                operation: &operation(),
+                prune_before_unix_seconds: 0,
+                records: &records,
+                expected_record_count: 0,
+            },
         )
         .await
         .unwrap();
@@ -3523,12 +3827,14 @@ async fn contribution_projection_count_and_page_share_snapshot_during_lifecycle_
         .store
         .put_service_snapshot_and_operation(
             &principal,
-            &snapshot,
-            revision,
-            &operation,
-            0,
-            &[record.clone()],
-            0,
+            ServiceOperationWrite {
+                snapshot: &snapshot,
+                expected: revision,
+                operation: &operation,
+                prune_before_unix_seconds: 0,
+                records: &[record.clone()],
+                expected_record_count: 0,
+            },
         )
         .await
         .unwrap();
@@ -3637,12 +3943,14 @@ async fn contribution_projection_count_and_page_share_snapshot_during_lifecycle_
         .store
         .put_service_snapshot_and_operation(
             &principal,
-            &snapshot,
-            SnapshotRevision(2),
-            &operation,
-            0,
-            &[record],
-            1,
+            ServiceOperationWrite {
+                snapshot: &snapshot,
+                expected: SnapshotRevision(2),
+                operation: &operation,
+                prune_before_unix_seconds: 0,
+                records: &[record],
+                expected_record_count: 1,
+            },
         )
         .await
         .unwrap();
@@ -3711,12 +4019,14 @@ async fn operation_id_lookup_is_exact_partitioned_pruned_and_unique() {
         store
             .put_service_snapshot_and_operation(
                 operator,
-                &initial,
-                SnapshotRevision(1),
-                record,
-                0,
-                &[],
-                0,
+                ServiceOperationWrite {
+                    snapshot: &initial,
+                    expected: SnapshotRevision(1),
+                    operation: record,
+                    prune_before_unix_seconds: 0,
+                    records: &[],
+                    expected_record_count: 0,
+                },
             )
             .await
             .unwrap();
@@ -3758,12 +4068,14 @@ async fn operation_id_lookup_is_exact_partitioned_pruned_and_unique() {
         store
             .put_service_snapshot_and_operation(
                 &operator_a,
-                &service_snapshot(b"must-not-commit"),
-                SnapshotRevision(2),
-                &duplicate,
-                0,
-                &[],
-                0,
+                ServiceOperationWrite {
+                    snapshot: &service_snapshot(b"must-not-commit"),
+                    expected: SnapshotRevision(2),
+                    operation: &duplicate,
+                    prune_before_unix_seconds: 0,
+                    records: &[],
+                    expected_record_count: 0,
+                },
             )
             .await,
         Err(StoreError::RecordRefused { .. }),
@@ -3795,12 +4107,14 @@ async fn operation_id_lookup_is_exact_partitioned_pruned_and_unique() {
     store
         .put_service_snapshot_and_operation(
             &operator_a,
-            &initial,
-            SnapshotRevision(2),
-            &newer,
-            newer.created_at_unix_seconds,
-            &[],
-            0,
+            ServiceOperationWrite {
+                snapshot: &initial,
+                expected: SnapshotRevision(2),
+                operation: &newer,
+                prune_before_unix_seconds: newer.created_at_unix_seconds,
+                records: &[],
+                expected_record_count: 0,
+            },
         )
         .await
         .unwrap();
@@ -3871,12 +4185,14 @@ async fn operation_purge_is_capped_oldest_first_and_releases_ids_eagerly() {
         let committed = store
             .put_service_snapshot_and_operation(
                 &operator,
-                &initial,
-                revision,
-                &operation_at(index, 100 + index as u64),
-                0,
-                &[],
-                0,
+                ServiceOperationWrite {
+                    snapshot: &initial,
+                    expected: revision,
+                    operation: &operation_at(index, 100 + index as u64),
+                    prune_before_unix_seconds: 0,
+                    records: &[],
+                    expected_record_count: 0,
+                },
             )
             .await
             .unwrap();
@@ -3889,7 +4205,17 @@ async fn operation_purge_is_capped_oldest_first_and_releases_ids_eagerly() {
     }
     let drain = operation_at(backlog, 10_000);
     store
-        .put_service_snapshot_and_operation(&operator, &initial, revision, &drain, 5_000, &[], 0)
+        .put_service_snapshot_and_operation(
+            &operator,
+            ServiceOperationWrite {
+                snapshot: &initial,
+                expected: revision,
+                operation: &drain,
+                prune_before_unix_seconds: 5_000,
+                records: &[],
+                expected_record_count: 0,
+            },
+        )
         .await
         .unwrap();
     revision = SnapshotRevision(revision.0 + 1);
@@ -3920,7 +4246,17 @@ async fn operation_purge_is_capped_oldest_first_and_releases_ids_eagerly() {
     rebound.key.idempotency_key = "key-rebound".to_owned();
     rebound.result_bytes = b"rebound".to_vec();
     store
-        .put_service_snapshot_and_operation(&operator, &initial, revision, &rebound, 5_000, &[], 0)
+        .put_service_snapshot_and_operation(
+            &operator,
+            ServiceOperationWrite {
+                snapshot: &initial,
+                expected: revision,
+                operation: &rebound,
+                prune_before_unix_seconds: 5_000,
+                records: &[],
+                expected_record_count: 0,
+            },
+        )
         .await
         .unwrap();
     revision = SnapshotRevision(revision.0 + 1);
@@ -3942,7 +4278,17 @@ async fn operation_purge_is_capped_oldest_first_and_releases_ids_eagerly() {
     // The next commit drains the four rows the capped purge left behind.
     let last = operation_at(backlog + 1, 10_000);
     store
-        .put_service_snapshot_and_operation(&operator, &initial, revision, &last, 5_000, &[], 0)
+        .put_service_snapshot_and_operation(
+            &operator,
+            ServiceOperationWrite {
+                snapshot: &initial,
+                expected: revision,
+                operation: &last,
+                prune_before_unix_seconds: 5_000,
+                records: &[],
+                expected_record_count: 0,
+            },
+        )
         .await
         .unwrap();
     for index in MAX_OPERATION_PURGE_PER_COMMIT..lingering {
@@ -3988,21 +4334,25 @@ async fn atomic_service_operation_is_concurrent_partitioned_and_restart_durable(
     let (first, second) = tokio::join!(
         store.put_service_snapshot_and_operation(
             &operator_a,
-            &candidate_a,
-            SnapshotRevision(1),
-            &operation_a,
-            0,
-            &[],
-            0,
+            ServiceOperationWrite {
+                snapshot: &candidate_a,
+                expected: SnapshotRevision(1),
+                operation: &operation_a,
+                prune_before_unix_seconds: 0,
+                records: &[],
+                expected_record_count: 0,
+            },
         ),
         store.put_service_snapshot_and_operation(
             &operator_a,
-            &candidate_a,
-            SnapshotRevision(1),
-            &operation_a,
-            0,
-            &[],
-            0,
+            ServiceOperationWrite {
+                snapshot: &candidate_a,
+                expected: SnapshotRevision(1),
+                operation: &operation_a,
+                prune_before_unix_seconds: 0,
+                records: &[],
+                expected_record_count: 0,
+            },
         ),
     );
     let outcomes = [first.unwrap(), second.unwrap()];
@@ -4033,12 +4383,14 @@ async fn atomic_service_operation_is_concurrent_partitioned_and_restart_durable(
         store
             .put_service_snapshot_and_operation(
                 &operator_a,
-                &candidate_a,
-                SnapshotRevision(1),
-                &changed_replay,
-                0,
-                &[],
-                0,
+                ServiceOperationWrite {
+                    snapshot: &candidate_a,
+                    expected: SnapshotRevision(1),
+                    operation: &changed_replay,
+                    prune_before_unix_seconds: 0,
+                    records: &[],
+                    expected_record_count: 0,
+                },
             )
             .await,
         Err(StoreError::IdempotencyConflict { .. })
@@ -4055,12 +4407,14 @@ async fn atomic_service_operation_is_concurrent_partitioned_and_restart_durable(
         store
             .put_service_snapshot_and_operation(
                 &operator_b,
-                &service_snapshot(b"operator-b-candidate"),
-                SnapshotRevision(1),
-                &operation_b,
-                1_000,
-                &[],
-                0,
+                ServiceOperationWrite {
+                    snapshot: &service_snapshot(b"operator-b-candidate"),
+                    expected: SnapshotRevision(1),
+                    operation: &operation_b,
+                    prune_before_unix_seconds: 1_000,
+                    records: &[],
+                    expected_record_count: 0,
+                },
             )
             .await
             .unwrap(),
@@ -4096,12 +4450,14 @@ async fn atomic_service_operation_is_concurrent_partitioned_and_restart_durable(
             store
                 .put_service_snapshot_and_operation(
                     &operator_a,
-                    &service_snapshot(b"must-not-commit"),
-                    SnapshotRevision(2),
-                    &invalid_operation,
-                    0,
-                    &[],
-                    0,
+                    ServiceOperationWrite {
+                        snapshot: &service_snapshot(b"must-not-commit"),
+                        expected: SnapshotRevision(2),
+                        operation: &invalid_operation,
+                        prune_before_unix_seconds: 0,
+                        records: &[],
+                        expected_record_count: 0,
+                    },
                 )
                 .await,
             Err(StoreError::RecordRefused { .. })
@@ -4119,12 +4475,14 @@ async fn atomic_service_operation_is_concurrent_partitioned_and_restart_durable(
         store
             .put_service_snapshot_and_operation(
                 &operator_a,
-                &service_snapshot(b"must-not-commit"),
-                SnapshotRevision(2),
-                &uppercase_digest,
-                0,
-                &[],
-                0,
+                ServiceOperationWrite {
+                    snapshot: &service_snapshot(b"must-not-commit"),
+                    expected: SnapshotRevision(2),
+                    operation: &uppercase_digest,
+                    prune_before_unix_seconds: 0,
+                    records: &[],
+                    expected_record_count: 0,
+                },
             )
             .await,
         Err(StoreError::RecordRefused { .. })
@@ -4798,12 +5156,14 @@ async fn expired_operation_key_neither_replays_nor_conflicts() {
     store
         .put_service_snapshot_and_operation(
             &operator,
-            &snapshot,
-            SnapshotRevision(1),
-            &original,
-            0,
-            &[],
-            0,
+            ServiceOperationWrite {
+                snapshot: &snapshot,
+                expected: SnapshotRevision(1),
+                operation: &original,
+                prune_before_unix_seconds: 0,
+                records: &[],
+                expected_record_count: 0,
+            },
         )
         .await
         .unwrap();
@@ -4819,12 +5179,14 @@ async fn expired_operation_key_neither_replays_nor_conflicts() {
         store
             .put_service_snapshot_and_operation(
                 &operator,
-                &snapshot,
-                SnapshotRevision(2),
-                &reused,
-                5_000,
-                &[],
-                0,
+                ServiceOperationWrite {
+                    snapshot: &snapshot,
+                    expected: SnapshotRevision(2),
+                    operation: &reused,
+                    prune_before_unix_seconds: 5_000,
+                    records: &[],
+                    expected_record_count: 0,
+                },
             )
             .await
             .unwrap(),
@@ -4849,12 +5211,14 @@ async fn expired_operation_key_neither_replays_nor_conflicts() {
         store
             .put_service_snapshot_and_operation(
                 &operator,
-                &snapshot,
-                SnapshotRevision(1),
-                &reused,
-                20_000,
-                &[],
-                0,
+                ServiceOperationWrite {
+                    snapshot: &snapshot,
+                    expected: SnapshotRevision(1),
+                    operation: &reused,
+                    prune_before_unix_seconds: 20_000,
+                    records: &[],
+                    expected_record_count: 0,
+                },
             )
             .await,
         Err(StoreError::RevisionConflict { .. })

@@ -1032,20 +1032,32 @@ pub fn verify_terminal(
     })
 }
 
+/// A signed custody receipt together with the witnessed checkpoint for that transition.
+#[derive(Clone, Copy)]
+pub struct CustodyTransition<'a> {
+    pub receipt: &'a CustodyReceipt,
+    pub checkpoint: &'a CheckpointEvidence,
+}
+
 /// Verify a complete committed history for post-session audit without creating a live claim.
 ///
 /// Current wall time is deliberately irrelevant: the signed commit must have occurred inside the
 /// signed claim interval, but a durable scientific artifact must remain auditable after expiry.
-#[allow(clippy::too_many_arguments)]
 pub fn verify_committed_history(
     approval_receipt: &ApprovalReceipt,
     genesis_checkpoint: &CheckpointEvidence,
-    claim_receipt: &CustodyReceipt,
-    claim_checkpoint: &CheckpointEvidence,
-    commit_receipt: &CustodyReceipt,
-    commit_checkpoint: &CheckpointEvidence,
+    claim: CustodyTransition<'_>,
+    commit: CustodyTransition<'_>,
     policy: &TrustedCustodyPolicy,
 ) -> Result<VerifiedAuditAuthority, CustodyError> {
+    let CustodyTransition {
+        receipt: claim_receipt,
+        checkpoint: claim_checkpoint,
+    } = claim;
+    let CustodyTransition {
+        receipt: commit_receipt,
+        checkpoint: commit_checkpoint,
+    } = commit;
     let approval = policy.verify_approval(approval_receipt)?;
     let mut tracker = CheckpointTracker::bootstrap(
         genesis_checkpoint,
@@ -1110,28 +1122,18 @@ pub fn verify_committed_history(
 
 /// Recover a terminal commit after transport ambiguity while advancing a tracker that already
 /// verified the claim transition. The complete history is independently reverified first.
-#[allow(clippy::too_many_arguments)]
 #[allow(dead_code)]
 pub fn verify_recovered_committed_history(
     approval_receipt: &ApprovalReceipt,
     genesis_checkpoint: &CheckpointEvidence,
-    claim_receipt: &CustodyReceipt,
-    claim_checkpoint: &CheckpointEvidence,
-    commit_receipt: &CustodyReceipt,
-    commit_checkpoint: &CheckpointEvidence,
+    claim: CustodyTransition<'_>,
+    commit: CustodyTransition<'_>,
     tracker: &mut CheckpointTracker,
     policy: &TrustedCustodyPolicy,
 ) -> Result<VerifiedAuditAuthority, CustodyError> {
-    let authority = verify_committed_history(
-        approval_receipt,
-        genesis_checkpoint,
-        claim_receipt,
-        claim_checkpoint,
-        commit_receipt,
-        commit_checkpoint,
-        policy,
-    )?;
-    tracker.advance(commit_receipt, commit_checkpoint, policy)?;
+    let authority =
+        verify_committed_history(approval_receipt, genesis_checkpoint, claim, commit, policy)?;
+    tracker.advance(commit.receipt, commit.checkpoint, policy)?;
     Ok(authority)
 }
 
@@ -1878,10 +1880,14 @@ mod conformance_vectors {
         let authority = verify_committed_history(
             &approval_receipt,
             &genesis,
-            &claim_receipt,
-            &claim_checkpoint,
-            &commit_receipt,
-            &commit_checkpoint,
+            CustodyTransition {
+                receipt: &claim_receipt,
+                checkpoint: &claim_checkpoint,
+            },
+            CustodyTransition {
+                receipt: &commit_receipt,
+                checkpoint: &commit_checkpoint,
+            },
             &policy,
         )
         .expect("conformance history verifies");
@@ -2051,12 +2057,18 @@ mod conformance_vectors {
         let authority = verify_committed_history(
             &ApprovalReceipt::from_json(&approval_json).expect("approval parses"),
             &CheckpointEvidence::from_json(&genesis_json).expect("genesis parses"),
-            &CustodyReceipt::from_json(&claim_receipt_json).expect("claim receipt parses"),
-            &CheckpointEvidence::from_json(&claim_checkpoint_json)
-                .expect("claim checkpoint parses"),
-            &CustodyReceipt::from_json(&commit_receipt_json).expect("commit receipt parses"),
-            &CheckpointEvidence::from_json(&commit_checkpoint_json)
-                .expect("commit checkpoint parses"),
+            CustodyTransition {
+                receipt: &CustodyReceipt::from_json(&claim_receipt_json)
+                    .expect("claim receipt parses"),
+                checkpoint: &CheckpointEvidence::from_json(&claim_checkpoint_json)
+                    .expect("claim checkpoint parses"),
+            },
+            CustodyTransition {
+                receipt: &CustodyReceipt::from_json(&commit_receipt_json)
+                    .expect("commit receipt parses"),
+                checkpoint: &CheckpointEvidence::from_json(&commit_checkpoint_json)
+                    .expect("commit checkpoint parses"),
+            },
             &policy,
         )
         .expect("checked-in vectors verify offline");

@@ -1,18 +1,15 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+# shellcheck source=scripts/production-consumer/lib.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
+GATE_REFUSAL_PREFIX=PRODUCTION_CONSUMER_PACKAGING_REFUSED
 DOCKERFILE="$REPO_ROOT/Dockerfile"
 COMPOSE="$REPO_ROOT/deploy/development/compose.yaml"
 SHELL_CREDENTIAL_FIXTURE="$REPO_ROOT/deploy/development/fixtures/shell-credential.compose-config.json"
 ALERTMANAGER_FIXTURE="$REPO_ROOT/deploy/observability/alertmanager.yaml"
 RUNTIME_BASE_REF='debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171'
 OWNER_LABEL_KEY='io.ratahq.packaging-run'
-
-fail() {
-    printf 'PRODUCTION_CONSUMER_PACKAGING_REFUSED: %s\n' "$*" >&2
-    exit 1
-}
 
 command -v docker >/dev/null 2>&1 || fail 'docker is required'
 command -v python3 >/dev/null 2>&1 || fail 'python3 is required'

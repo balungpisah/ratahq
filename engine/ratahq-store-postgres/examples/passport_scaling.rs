@@ -7,7 +7,7 @@ use ratahq_store::{
     AtomicServiceOperationOutcome, ContributionProjectionCounts, ContributionProjectionFields,
     ContributionProjectionPage, ContributionProjectionQuery, ContributionProjectionState,
     ContributionRecordKind, ContributionRecordWrite, OperationKey, OperationRecord,
-    SealedServiceSnapshot, SnapshotRevision, Store, bytes_sha256,
+    SealedServiceSnapshot, ServiceOperationWrite, SnapshotRevision, Store, bytes_sha256,
 };
 use ratahq_store_postgres::PostgresStore;
 use serde_json::{Value, json};
@@ -248,14 +248,16 @@ impl Writer {
             .store
             .put_service_snapshot_and_operation(
                 &self.operator,
-                &SealedServiceSnapshot {
-                    snapshot_bytes: b"opaque-store-benchmark-snapshot".to_vec(),
+                ServiceOperationWrite {
+                    snapshot: &SealedServiceSnapshot {
+                        snapshot_bytes: b"opaque-store-benchmark-snapshot".to_vec(),
+                    },
+                    expected: self.revision,
+                    operation: &operation,
+                    prune_before_unix_seconds: 0,
+                    records,
+                    expected_record_count: self.records,
                 },
-                self.revision,
-                &operation,
-                0,
-                records,
-                self.records,
             )
             .await?;
         let AtomicServiceOperationOutcome::Committed { revision } = result else {

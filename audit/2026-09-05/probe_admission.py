@@ -43,10 +43,7 @@ for case in ("expired fabricated evidence", "caller removes required controls"):
         with contextlib.redirect_stdout(captured):
             module["validate"](packet)
         accepted = True
-    except SystemExit as error:
-        if error.code in (0, None):
-            accepted = True
-    except Exception:  # noqa: BLE001 - any typed refusal is the expected outcome
+    except module["InvalidPacket"]:
         accepted = False
     if "ADMITTED" in captured.getvalue().replace("NOT_ADMITTED", ""):
         print(f"COUNTEREXAMPLE ACCEPTED: {case} (ADMITTED literal printed)")

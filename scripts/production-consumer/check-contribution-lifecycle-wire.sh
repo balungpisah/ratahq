@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+# shellcheck source=scripts/production-consumer/lib.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
 CONTRACT="$REPO_ROOT/api/production-consumer-v1"
 
 python3 - "$CONTRACT" "$REPO_ROOT/engine/ratahq-api/src/dto.rs" \
@@ -36,10 +37,8 @@ if "lifecycle_fingerprint(&command)" not in service:
     raise SystemExit("PRODUCTION_CONTRIBUTION_LIFECYCLE_WIRE_REFUSED: semantic fingerprint helper is not wired")
 PY
 
-cargo test --quiet --locked --manifest-path "$REPO_ROOT/engine/Cargo.toml" \
-    -p ratahq-service --lib \
-    consumer::lifecycle_wire_tests::lifecycle_fingerprint_excludes_service_receipt_time -- --exact
-cargo test --quiet --locked --manifest-path "$REPO_ROOT/engine/Cargo.toml" \
-    -p ratahq-api --test raya_contribution_seam wire_ceremony -- --exact
+"$SCRIPT_DIR/run-named-test.sh" ratahq-service lib \
+    consumer::lifecycle_wire_tests::lifecycle_fingerprint_excludes_service_receipt_time
+"$SCRIPT_DIR/run-named-test.sh" ratahq-api test raya_contribution_seam wire_ceremony
 
 printf 'PRODUCTION_CONTRIBUTION_LIFECYCLE_WIRE_OK\n'

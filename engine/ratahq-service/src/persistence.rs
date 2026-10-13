@@ -106,7 +106,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use ratahq_store::{
     AtomicServiceOperationOutcome, ContributionChainHead, ContributionRecordKind, OperationRecord,
-    SealedServiceSnapshot, SnapshotRevision, Store, StoreError,
+    SealedServiceSnapshot, ServiceOperationWrite, SnapshotRevision, Store, StoreError,
 };
 use ratahq_tenancy::{
     GenesisOwnerReceipt, GenesisPlanDigest, GenesisPublicationRevision, GenesisRegistryPlan,
@@ -941,6 +941,43 @@ impl<S: Store> PersistedService<S> {
             command.with_operator_principal(self.operator.to_string()),
             now,
         )?;
+        if self
+            .service
+            .registration_request_for_tenant(
+                &prepared.command().request_id,
+                &prepared.workload().tenant_id,
+                now,
+            )?
+            .is_none()
+        {
+            // Decided requests leave the bounded live queue before their receipts expire.
+            // The archive supplies ownership for replay only; applying a new decision still
+            // requires a live request in the synchronous service.
+            let archive = self
+                .store
+                .get_registration_archive(&self.operator, &prepared.command().request_id)
+                .await
+                .map_err(|error| ServiceError::DurableStateUnreadable {
+                    detail: error.to_string(),
+                })?
+                .ok_or_else(RataHqService::registration_request_not_found)?;
+            ratahq_store::check_registration_archive(&archive).map_err(|error| {
+                ServiceError::DurableStateUnreadable {
+                    detail: error.to_string(),
+                }
+            })?;
+            if archive.operator_principal != self.operator.as_str()
+                || archive.request_id != prepared.command().request_id
+            {
+                return Err(ServiceError::DurableStateUnreadable {
+                    detail: "registration archive identity disagrees with its lookup key"
+                        .to_owned(),
+                });
+            }
+            if archive.scope_tenant_id.as_deref() != Some(&prepared.workload().tenant_id) {
+                return Err(RataHqService::registration_request_not_found());
+            }
+        }
         self.run_consumer_operation(prepared, now, RataHqService::decide_registration_request)
             .await
     }
@@ -1552,12 +1589,14 @@ impl<S: Store> PersistedService<S> {
                 .store
                 .put_service_snapshot_and_operation_with_history(
                     &self.operator,
-                    stored,
-                    current_revision,
-                    operation,
-                    pending.prune_before_unix_seconds,
-                    &pending.records,
-                    pending.expected_record_count,
+                    ServiceOperationWrite {
+                        snapshot: stored,
+                        expected: current_revision,
+                        operation,
+                        prune_before_unix_seconds: pending.prune_before_unix_seconds,
+                        records: &pending.records,
+                        expected_record_count: pending.expected_record_count,
+                    },
                     &history,
                 )
                 .await

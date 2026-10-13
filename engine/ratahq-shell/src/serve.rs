@@ -285,7 +285,21 @@ mod tests {
         release.add_permits(1);
         assert!(first.await.unwrap().starts_with("HTTP/1.1 200 OK"));
         release.add_permits(1);
-        assert!(exchange(address, GET).await.starts_with("HTTP/1.1 200 OK"));
+        // The slot is freed when the accept loop reaps the finished connection task, which can
+        // happen just after the client sees the first connection close. Until then a new
+        // connection is still over capacity, so retry until the freed slot serves it.
+        let freed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let response = exchange(address, GET).await;
+                if !response.is_empty() {
+                    return response;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the released connection slot was never reused");
+        assert!(freed.starts_with("HTTP/1.1 200 OK"), "{freed}");
         shutdown.send(()).unwrap();
         server.await.unwrap().unwrap();
     }

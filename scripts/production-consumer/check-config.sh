@@ -1,15 +1,12 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+# shellcheck source=scripts/production-consumer/lib.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
+GATE_REFUSAL_PREFIX=PRODUCTION_CONSUMER_CONFIG_REFUSED
 EXAMPLE="$REPO_ROOT/deploy/config/production-consumer-v1.json.example"
 API_SRC="$REPO_ROOT/engine/ratahq-api/src"
 SERVICE_AUTH="$REPO_ROOT/engine/ratahq-service/src/client_auth.rs"
-
-fail() {
-    printf 'PRODUCTION_CONSUMER_CONFIG_REFUSED: %s\n' "$*" >&2
-    exit 1
-}
 
 command -v jq >/dev/null 2>&1 || fail 'jq is required'
 
