@@ -19,7 +19,7 @@
     "deployment_window_end": null
   },
   "candidate_binding": {
-    "repository": "https://github.com/sabrang-mdp/ratahq",
+    "repository": "https://github.com/balungpisah/ratahq",
     "source_commit": "UNASSIGNED",
     "candidate_version": "UNASSIGNED",
     "workflow_run_id": "UNASSIGNED",
