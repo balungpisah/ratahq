@@ -22,9 +22,9 @@ use ratahq_service::{
 };
 use ratahq_store::{
     AtomicServiceOperationOutcome, ContributionChainHead, ContributionProjectionPage,
-    ContributionProjectionQuery, ContributionRecordKind, ContributionRecordWrite, InMemoryStore,
-    JournalRecord, OperationKey, OperationRecord, SealedServiceSnapshot, SnapshotRevision, Store,
-    StoreError, StoredContributionRecord, StoredServiceSnapshot,
+    ContributionProjectionQuery, ContributionRecordKind, InMemoryStore, JournalRecord,
+    OperationKey, OperationRecord, SealedServiceSnapshot, ServiceOperationWrite, SnapshotRevision,
+    Store, StoreError, StoredContributionRecord, StoredServiceSnapshot,
 };
 use serde_json::json;
 use tokio::sync::Semaphore;
@@ -155,50 +155,22 @@ impl Store for GatedStore {
     async fn put_service_snapshot_and_operation(
         &self,
         operator: &OperatorPrincipal,
-        snapshot: &SealedServiceSnapshot,
-        expected: SnapshotRevision,
-        operation: &OperationRecord,
-        prune_before_unix_seconds: u64,
-        records: &[ContributionRecordWrite],
-        expected_record_count: u64,
+        write: ServiceOperationWrite<'_>,
     ) -> Result<AtomicServiceOperationOutcome, StoreError> {
         self.gate.hold_write().await;
         self.inner
-            .put_service_snapshot_and_operation(
-                operator,
-                snapshot,
-                expected,
-                operation,
-                prune_before_unix_seconds,
-                records,
-                expected_record_count,
-            )
+            .put_service_snapshot_and_operation(operator, write)
             .await
     }
-    #[allow(clippy::too_many_arguments)]
     async fn put_service_snapshot_and_operation_with_history(
         &self,
         operator: &OperatorPrincipal,
-        snapshot: &SealedServiceSnapshot,
-        expected: SnapshotRevision,
-        operation: &OperationRecord,
-        prune_before_unix_seconds: u64,
-        records: &[ContributionRecordWrite],
-        expected_record_count: u64,
+        write: ServiceOperationWrite<'_>,
         history: &ratahq_store::BusinessHistoryWrite,
     ) -> Result<AtomicServiceOperationOutcome, StoreError> {
         self.gate.hold_write().await;
         self.inner
-            .put_service_snapshot_and_operation_with_history(
-                operator,
-                snapshot,
-                expected,
-                operation,
-                prune_before_unix_seconds,
-                records,
-                expected_record_count,
-                history,
-            )
+            .put_service_snapshot_and_operation_with_history(operator, write, history)
             .await
     }
     async fn list_contribution_records(

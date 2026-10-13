@@ -43,8 +43,8 @@ use ratahq_service::{
 };
 use ratahq_store::{
     AtomicServiceOperationOutcome, ContributionChainHead, ContributionRecordKind, InMemoryStore,
-    JournalRecord, OperationKey, OperationRecord, SealedServiceSnapshot, SnapshotRevision, Store,
-    StoreError, StoredContributionRecord, StoredServiceSnapshot,
+    JournalRecord, OperationKey, OperationRecord, SealedServiceSnapshot, ServiceOperationWrite,
+    SnapshotRevision, Store, StoreError, StoredContributionRecord, StoredServiceSnapshot,
 };
 use ratahq_tenancy::{
     GenesisDeploymentId, GenesisIdentity, GenesisRegistryPlan,
@@ -246,12 +246,7 @@ impl Store for SharedStore {
     async fn put_service_snapshot_and_operation(
         &self,
         operator: &OperatorPrincipal,
-        snapshot: &SealedServiceSnapshot,
-        expected: SnapshotRevision,
-        operation: &OperationRecord,
-        prune_before_unix_seconds: u64,
-        records: &[ratahq_store::ContributionRecordWrite],
-        expected_record_count: u64,
+        write: ServiceOperationWrite<'_>,
     ) -> Result<AtomicServiceOperationOutcome, StoreError> {
         if self.block_service_put.load(Ordering::SeqCst) {
             pending::<()>().await;
@@ -263,15 +258,7 @@ impl Store for SharedStore {
         }
         let outcome = self
             .inner
-            .put_service_snapshot_and_operation(
-                operator,
-                snapshot,
-                expected,
-                operation,
-                prune_before_unix_seconds,
-                records,
-                expected_record_count,
-            )
+            .put_service_snapshot_and_operation(operator, write)
             .await?;
         if self.fail_after_service_put.swap(false, Ordering::SeqCst) {
             if self
@@ -287,16 +274,10 @@ impl Store for SharedStore {
         Ok(outcome)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn put_service_snapshot_and_operation_with_history(
         &self,
         operator: &OperatorPrincipal,
-        snapshot: &SealedServiceSnapshot,
-        expected: SnapshotRevision,
-        operation: &OperationRecord,
-        prune_before_unix_seconds: u64,
-        records: &[ratahq_store::ContributionRecordWrite],
-        expected_record_count: u64,
+        write: ServiceOperationWrite<'_>,
         history: &ratahq_store::BusinessHistoryWrite,
     ) -> Result<AtomicServiceOperationOutcome, StoreError> {
         if self.block_service_put.load(Ordering::SeqCst) {
@@ -309,16 +290,7 @@ impl Store for SharedStore {
         }
         let outcome = self
             .inner
-            .put_service_snapshot_and_operation_with_history(
-                operator,
-                snapshot,
-                expected,
-                operation,
-                prune_before_unix_seconds,
-                records,
-                expected_record_count,
-                history,
-            )
+            .put_service_snapshot_and_operation_with_history(operator, write, history)
             .await?;
         if self.fail_after_service_put.swap(false, Ordering::SeqCst) {
             if self

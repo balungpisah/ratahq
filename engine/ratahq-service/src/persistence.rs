@@ -106,7 +106,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use ratahq_store::{
     AtomicServiceOperationOutcome, ContributionChainHead, ContributionRecordKind, OperationRecord,
-    SealedServiceSnapshot, SnapshotRevision, Store, StoreError,
+    SealedServiceSnapshot, ServiceOperationWrite, SnapshotRevision, Store, StoreError,
 };
 use ratahq_tenancy::{
     GenesisOwnerReceipt, GenesisPlanDigest, GenesisPublicationRevision, GenesisRegistryPlan,
@@ -1589,12 +1589,14 @@ impl<S: Store> PersistedService<S> {
                 .store
                 .put_service_snapshot_and_operation_with_history(
                     &self.operator,
-                    stored,
-                    current_revision,
-                    operation,
-                    pending.prune_before_unix_seconds,
-                    &pending.records,
-                    pending.expected_record_count,
+                    ServiceOperationWrite {
+                        snapshot: stored,
+                        expected: current_revision,
+                        operation,
+                        prune_before_unix_seconds: pending.prune_before_unix_seconds,
+                        records: &pending.records,
+                        expected_record_count: pending.expected_record_count,
+                    },
                     &history,
                 )
                 .await
