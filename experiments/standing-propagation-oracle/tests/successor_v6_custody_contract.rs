@@ -4,7 +4,7 @@ mod successor_v6_custody;
 use successor_v6_custody::conformance::ConformanceCustodian;
 use successor_v6_custody::{
     ApprovalReceipt, CheckpointEvidence, CheckpointTracker, CustodyError, CustodyReceipt,
-    CustodyState, verify_claim, verify_committed_history, verify_terminal,
+    CustodyState, CustodyTransition, verify_claim, verify_committed_history, verify_terminal,
 };
 
 fn setup() -> (
@@ -308,10 +308,14 @@ fn committed_history_remains_audit_verifiable_after_claim_expiry() {
     let authority = verify_committed_history(
         &approval_receipt,
         &genesis,
-        &claim_receipt,
-        &claim_checkpoint,
-        &commit_receipt,
-        &commit_checkpoint,
+        CustodyTransition {
+            receipt: &claim_receipt,
+            checkpoint: &claim_checkpoint,
+        },
+        CustodyTransition {
+            receipt: &commit_receipt,
+            checkpoint: &commit_checkpoint,
+        },
         &policy,
     )
     .unwrap();
@@ -335,10 +339,14 @@ fn committed_history_remains_audit_verifiable_after_claim_expiry() {
         verify_committed_history(
             &approval_receipt,
             &genesis,
-            &claim_receipt,
-            &claim_checkpoint,
-            &mutated_commit,
-            &commit_checkpoint,
+            CustodyTransition {
+                receipt: &claim_receipt,
+                checkpoint: &claim_checkpoint,
+            },
+            CustodyTransition {
+                receipt: &mutated_commit,
+                checkpoint: &commit_checkpoint,
+            },
             &policy,
         )
         .err(),

@@ -25,7 +25,7 @@ use crate::OracleError;
 use crate::successor_v6_audit::{PreparedV6AuditPayload, V6AuditEnvelope};
 use crate::successor_v6_custody::{
     ApprovalReceipt, CheckpointEvidence, CheckpointTracker, CustodyError, CustodyReceipt,
-    CustodyState, TrustedCustodyPolicy, VerifiedAuditAuthority, VerifiedClaim,
+    CustodyState, CustodyTransition, TrustedCustodyPolicy, VerifiedAuditAuthority, VerifiedClaim,
     verify_recovered_committed_history, verify_terminal,
 };
 
@@ -320,10 +320,14 @@ fn verify_delayed_history(
     Ok(verify_recovered_committed_history(
         &approval,
         &genesis,
-        &claim_receipt,
-        &claim_checkpoint,
-        &evidence.receipt,
-        &evidence.checkpoint,
+        CustodyTransition {
+            receipt: &claim_receipt,
+            checkpoint: &claim_checkpoint,
+        },
+        CustodyTransition {
+            receipt: &evidence.receipt,
+            checkpoint: &evidence.checkpoint,
+        },
         tracker,
         policy,
     )?)
