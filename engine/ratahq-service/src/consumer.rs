@@ -1648,6 +1648,7 @@ impl RataHqService {
             });
         }
         let manager = self.authorize(presented_token, MANAGEMENT_SCOPE, now)?;
+        self.registration_request_for_tenant(&command.request_id, &manager.tenant_id, now)?;
         let intent = ConsumerOperationIntent::new(
             manager,
             RegistrationDecisionResult::OPERATION_KIND,
@@ -1674,13 +1675,9 @@ impl RataHqService {
         self.client_authority_mut()
             .prune_lapsed_registration_requests(now);
         let stored = self
-            .client_authority()
-            .registration_request(&command.request_id)
+            .registration_request_for_tenant(&command.request_id, &intent.workload.tenant_id, now)?
             .cloned()
-            .ok_or_else(|| ServiceError::ConsumerRefused {
-                code: "registration-request-not-found",
-                detail: "registration request is unknown".to_owned(),
-            })?;
+            .ok_or_else(Self::registration_request_not_found)?;
         if let Some(previous) = stored.decision.as_ref() {
             let same = (previous.approved && command.decision == RegistrationDecision::Approve)
                 || (!previous.approved && command.decision == RegistrationDecision::Refuse);
@@ -1820,18 +1817,6 @@ impl RataHqService {
             .ok_or_else(|| ServiceError::StartRefused {
                 detail: "approving manager registration is missing".to_owned(),
             })?;
-        if manager_registration.tenant_id
-            != self
-                .client_authority()
-                .registration(&stored.filed_by_client_id)
-                .map(|registration| registration.tenant_id.as_str())
-                .unwrap_or_default()
-        {
-            return consumer_refusal(
-                "registration-tenant-mismatch",
-                "a registration must be approved by a manager in its filing tenant",
-            );
-        }
         let manager_grant = self
             .client_authority()
             .grant(&manager.client_id)
@@ -2059,21 +2044,51 @@ impl RataHqService {
         Ok(view)
     }
 
+    fn registration_request_belongs_to_tenant(
+        &self,
+        request: &StoredRegistrationRequest,
+        tenant_id: &str,
+    ) -> bool {
+        self.client_authority()
+            .registration(&request.filed_by_client_id)
+            .is_some_and(|registration| registration.tenant_id == tenant_id)
+    }
+
+    pub(crate) fn registration_request_not_found() -> ServiceError {
+        ServiceError::ConsumerRefused {
+            code: "registration-request-not-found",
+            detail: "registration request is unknown".to_owned(),
+        }
+    }
+
+    /// A missing live request may still have a durable receipt. Known foreign or lapsed
+    /// requests must be refused before persistence can replay any receipt.
+    pub(crate) fn registration_request_for_tenant(
+        &self,
+        request_id: &str,
+        tenant_id: &str,
+        now: u64,
+    ) -> Result<Option<&StoredRegistrationRequest>, ServiceError> {
+        let request = self.client_authority().registration_request(request_id);
+        if request.is_some_and(|request| {
+            request.lapsed_at(now)
+                || !self.registration_request_belongs_to_tenant(request, tenant_id)
+        }) {
+            return Err(Self::registration_request_not_found());
+        }
+        Ok(request)
+    }
+
     pub(crate) fn registration_request_view(
         &self,
         presented_token: &str,
         request_id: &str,
         now: u64,
     ) -> Result<RegistrationRequestView, ServiceError> {
-        self.authorize(presented_token, MANAGEMENT_SCOPE, now)?;
-        self.client_authority()
-            .registration_request(request_id)
-            .filter(|request| !request.lapsed_at(now))
+        let manager = self.authorize(presented_token, MANAGEMENT_SCOPE, now)?;
+        self.registration_request_for_tenant(request_id, &manager.tenant_id, now)?
             .map(registration_request_view)
-            .ok_or_else(|| ServiceError::ConsumerRefused {
-                code: "registration-request-not-found",
-                detail: "registration request is unknown".to_owned(),
-            })
+            .ok_or_else(Self::registration_request_not_found)
     }
 
     pub(crate) fn registration_request_views(
@@ -2082,12 +2097,15 @@ impl RataHqService {
         status: &str,
         now: u64,
     ) -> Result<RegistrationRequestListView, ServiceError> {
-        self.authorize(presented_token, MANAGEMENT_SCOPE, now)?;
+        let manager = self.authorize(presented_token, MANAGEMENT_SCOPE, now)?;
         let mut requests: Vec<RegistrationRequestView> = self
             .client_authority()
             .registration_requests()
             // Reads hide what the next staged write at this `now` would prune.
             .filter(|request| !request.lapsed_at(now))
+            .filter(|request| {
+                self.registration_request_belongs_to_tenant(request, &manager.tenant_id)
+            })
             .filter(|request| match status {
                 "pending" => request.decision.is_none(),
                 "approved" => request

@@ -2625,10 +2625,7 @@ impl Store for PostgresStore {
         let after = query.cursor_position.unwrap_or(0);
         let kind = query.kind.map(|value| value.as_str());
         let state = query.state.as_deref();
-        let identifier = query
-            .identifier
-            .as_deref()
-            .map(|value| format!("%{value}%"));
+        let identifier = query.identifier.as_deref();
         let from = query
             .from_unix_seconds
             .map(|value| {
@@ -2664,8 +2661,8 @@ impl Store for PostgresStore {
                AND ($9::bigint IS NULL OR recorded_at_unix_seconds >= $9)
                AND ($10::bigint IS NULL OR recorded_at_unix_seconds <= $10)
                AND recorded_at_unix_seconds >= $11
-               AND ($12::text IS NULL OR event_id LIKE $12 OR target_id LIKE $12 OR target_secondary_id LIKE $12
-                    OR summary->>'idempotency_key' LIKE $12)
+               AND ($12::text IS NULL OR strpos(event_id, $12) > 0 OR strpos(target_id, $12) > 0
+                    OR strpos(target_secondary_id, $12) > 0 OR strpos(summary->>'idempotency_key', $12) > 0)
              ORDER BY event_position LIMIT $13",
         )
             .bind(&operator_name)
@@ -2687,7 +2684,7 @@ impl Store for PostgresStore {
             .bind(from)
             .bind(to)
             .bind(retention_before)
-            .bind(identifier.as_deref())
+            .bind(identifier)
             .bind(i64::from(query.limit) + 1);
         let rows = statement.fetch_all(&self.pool).await.map_err(read_failed)?;
         let mut events = Vec::with_capacity(query.limit as usize);
@@ -2824,6 +2821,43 @@ impl Store for PostgresStore {
         }
         check_business_history_event(&event)?;
         Ok(Some(event))
+    }
+
+    async fn get_registration_archive(
+        &self,
+        operator: &OperatorPrincipal,
+        request_id: &str,
+    ) -> Result<Option<RegistrationArchiveRecord>, StoreError> {
+        check_store_key(request_id, "registration archive request id")?;
+        let row = sqlx::query(
+            "SELECT archive, scope_tenant_id FROM registration_archives
+             WHERE operator_principal = $1 AND request_id = $2",
+        )
+        .bind(operator.as_str())
+        .bind(request_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(read_failed)?;
+        row.map(|row| {
+            let archive: RegistrationArchiveRecord = from_json(
+                row.try_get("archive").map_err(read_failed)?,
+                "registration archive",
+            )?;
+            check_registration_archive(&archive)?;
+            let scope_tenant_id: Option<String> =
+                row.try_get("scope_tenant_id").map_err(read_failed)?;
+            if archive.operator_principal != operator.as_str()
+                || archive.request_id != request_id
+                || archive.scope_tenant_id != scope_tenant_id
+            {
+                return Err(StoreError::Backend {
+                    reason: "stored registration archive identity or scope disagrees with its key"
+                        .to_owned(),
+                });
+            }
+            Ok(archive)
+        })
+        .transpose()
     }
 
     async fn registration_archives(

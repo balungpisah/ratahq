@@ -3343,6 +3343,298 @@ async fn registration_file_approve_first_call() {
 }
 
 #[tokio::test]
+async fn registration_management_is_scoped_before_decisions_and_receipt_replay() {
+    let store = InMemoryStore::new_with_clock(NOW);
+    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
+    let mut authority = initial_authority();
+    let mut secondary = second_tenant_package();
+    secondary.grant.scopes.push("management-onboard".to_owned());
+    authority.approved_packages.push(secondary);
+    let mut service = initialized_with(store.clone(), authority).await;
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "scoped-manager",
+        201,
+    )
+    .await;
+    service
+        .onboard_workload(&manager, onboarding("scoped-onboard"), NOW)
+        .await
+        .unwrap();
+    service
+        .onboard_workload(
+            &manager,
+            ManagementOnboardingCommand {
+                idempotency_key: "scoped-secondary-onboard-01".to_owned(),
+                created_at_unix_seconds: NOW,
+                application_id: "application-secondary".to_owned(),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let consumer = token(
+        &mut service,
+        CONSUMER_CLIENT,
+        "consumer-key",
+        12,
+        "scoped-consumer",
+        202,
+    )
+    .await;
+    let secondary = token(
+        &mut service,
+        "client-secondary",
+        "secondary-key",
+        16,
+        "scoped-secondary",
+        203,
+    )
+    .await;
+    let own = service
+        .file_registration_request(&consumer, filing("scoped-own"), NOW)
+        .await
+        .unwrap();
+    let own_command = applicant_decision(
+        "scoped-own-refuse",
+        &own.result.request_id,
+        RegistrationDecision::Refuse,
+        Some("own tenant ruling"),
+    );
+    service
+        .decide_registration_request(&manager, own_command.clone(), NOW)
+        .await
+        .unwrap();
+
+    for (label, ruling) in [
+        ("approve", RegistrationDecision::Approve),
+        ("refuse", RegistrationDecision::Refuse),
+    ] {
+        let mut command = filing(&format!("scoped-{label}"));
+        command.application_id = format!("application-secondary-{label}");
+        let filed = service
+            .file_registration_request(&secondary, command, NOW)
+            .await
+            .unwrap();
+        let request_id = &filed.result.request_id;
+        let before = store.get_service_snapshot(&operator).await.unwrap();
+        let receipts = store
+            .list_operations_for_history_backfill(&operator, None, None, 100)
+            .await
+            .unwrap();
+        let archive = store
+            .get_registration_archive(&operator, request_id)
+            .await
+            .unwrap();
+        let history_query = |tenant: &str| ratahq_store::BusinessHistoryQuery {
+            scope: ratahq_store::HistoryScope::Tenant {
+                tenant_id: tenant.to_owned(),
+            },
+            cursor_position: None,
+            upper_revision: None,
+            limit: 100,
+            kind: None,
+            state: None,
+            from_unix_seconds: None,
+            to_unix_seconds: None,
+            identifier: None,
+            retention_before_unix_seconds: 0,
+        };
+        let histories = [
+            store
+                .business_history(&operator, &history_query(TENANT))
+                .await
+                .unwrap(),
+            store
+                .business_history(&operator, &history_query("tenant-secondary"))
+                .await
+                .unwrap(),
+        ];
+        assert!(matches!(
+            service
+                .registration_request(&manager, request_id, NOW)
+                .await,
+            Err(ServiceError::ConsumerRefused {
+                code: "registration-request-not-found",
+                ..
+            })
+        ));
+        for status in ["pending", "approved", "refused", "all"] {
+            let list = service
+                .registration_requests(&manager, status, NOW)
+                .await
+                .unwrap();
+            assert!(
+                list.requests
+                    .iter()
+                    .all(|request| request.request_id == own.result.request_id)
+            );
+        }
+        for decision in [RegistrationDecision::Approve, RegistrationDecision::Refuse] {
+            // A key with an existing own-tenant receipt must not bypass target authorization,
+            // even to produce an idempotency conflict instead of the uniform not-found.
+            for key in ["scoped-foreign-denied", "scoped-own-refuse"] {
+                assert!(matches!(
+                    service
+                        .decide_registration_request(
+                            &manager,
+                            applicant_decision(key, request_id, decision, Some("foreign ruling")),
+                            NOW
+                        )
+                        .await,
+                    Err(ServiceError::ConsumerRefused {
+                        code: "registration-request-not-found",
+                        ..
+                    })
+                ));
+            }
+        }
+        assert_eq!(store.get_service_snapshot(&operator).await.unwrap(), before);
+        assert_eq!(
+            store
+                .list_operations_for_history_backfill(&operator, None, None, 100)
+                .await
+                .unwrap(),
+            receipts
+        );
+        assert_eq!(
+            store
+                .get_registration_archive(&operator, request_id)
+                .await
+                .unwrap(),
+            archive
+        );
+        assert_eq!(
+            store
+                .business_history(&operator, &history_query(TENANT))
+                .await
+                .unwrap(),
+            histories[0]
+        );
+        assert_eq!(
+            store
+                .business_history(&operator, &history_query("tenant-secondary"))
+                .await
+                .unwrap(),
+            histories[1]
+        );
+
+        let owner_command = applicant_decision(
+            &format!("scoped-owner-{label}"),
+            request_id,
+            ruling,
+            Some("owner ruling"),
+        );
+        let decided = service
+            .decide_registration_request(&secondary, owner_command.clone(), NOW)
+            .await
+            .unwrap();
+        let mut retry = owner_command.clone();
+        retry.created_at_unix_seconds += 1;
+        let revision = service.revision();
+        assert_eq!(
+            service
+                .decide_registration_request(&secondary, retry, NOW)
+                .await
+                .unwrap()
+                .result_bytes,
+            decided.result_bytes
+        );
+        assert_eq!(service.revision(), revision);
+        assert_eq!(
+            service
+                .registration_request(&secondary, request_id, NOW)
+                .await
+                .unwrap()
+                .status,
+            if ruling == RegistrationDecision::Approve {
+                "approved"
+            } else {
+                "refused"
+            }
+        );
+        let mut convergent = owner_command.clone();
+        convergent.idempotency_key = format!("scoped-convergent-{label}-01");
+        let revision = service.revision();
+        assert!(matches!(
+            service
+                .decide_registration_request(&manager, convergent, NOW)
+                .await,
+            Err(ServiceError::ConsumerRefused {
+                code: "registration-request-not-found",
+                ..
+            })
+        ));
+        assert_eq!(service.revision(), revision);
+
+        // Simulate a matching receipt retained from the former cross-tenant refusal or
+        // convergent-decision bug. It must be inaccessible after a clean restart.
+        let mut legacy = store
+            .get_operation_by_id(&operator, &decided.result.operation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        legacy.key.client_id = MANAGEMENT_CLIENT.to_owned();
+        legacy.key.application_id = MANAGEMENT_APPLICATION.to_owned();
+        legacy.key.tenant_id = TENANT.to_owned();
+        legacy.operation_id = format!("legacy-cross-tenant-{label}");
+        let mut fingerprint_command = owner_command.clone();
+        fingerprint_command.operator_principal = OPERATOR.to_owned();
+        legacy.semantic_fingerprint_sha256 = format!(
+            "sha256:{:x}",
+            Sha256::digest(serde_json::to_vec(&fingerprint_command).unwrap())
+        );
+        let snapshot = store
+            .get_service_snapshot(&operator)
+            .await
+            .unwrap()
+            .unwrap();
+        let legacy_snapshot = ratahq_store::SealedServiceSnapshot {
+            snapshot_bytes: service
+                .service()
+                .seal(ratahq_store::SnapshotRevision(snapshot.revision.0 + 1))
+                .unwrap()
+                .to_bytes()
+                .unwrap(),
+        };
+        store
+            .put_service_snapshot_and_operation(
+                &operator,
+                &legacy_snapshot,
+                snapshot.revision,
+                &legacy,
+                0,
+                &[],
+                0,
+            )
+            .await
+            .unwrap();
+        drop(service);
+        service = PersistedService::start(config(), store.clone())
+            .await
+            .unwrap();
+        let before = store.get_service_snapshot(&operator).await.unwrap();
+        assert!(matches!(
+            service
+                .decide_registration_request(&manager, owner_command, NOW)
+                .await,
+            Err(ServiceError::ConsumerRefused {
+                code: "registration-request-not-found",
+                ..
+            })
+        ));
+        assert_eq!(store.get_service_snapshot(&operator).await.unwrap(), before);
+        assert_eq!(
+            store.get_operation(&operator, &legacy.key).await.unwrap(),
+            Some(legacy)
+        );
+    }
+}
+
+#[tokio::test]
 async fn registration_refuse_records_reason_and_conflicts() {
     let (mut service, consumer) = onboarded().await;
     let manager = token(
