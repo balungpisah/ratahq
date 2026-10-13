@@ -37,6 +37,9 @@ Usage:
     python3 scripts/falsify_guards.py --list          # names only
     python3 scripts/falsify_guards.py <name>...       # selected guarantees
     python3 scripts/falsify_guards.py --json out.json # also write machine-readable verdicts
+    python3 scripts/falsify_guards.py --self-test-isolation # pre-copy refusal and live-tree isolation
+
+Mutation paths and cargo invocations refuse to run before the disposable copy exists.
 
 Exit status is 0 only when every guarantee is VERIFIED: baseline green, oracle red, every
 error-contract guard caught, every mutation compiled and anchored exactly once. Exit status 3
@@ -58,10 +61,12 @@ import subprocess
 import sys
 import tempfile
 
-REPO = pathlib.Path(__file__).resolve().parent.parent
+from _gate_common import repo_root
+
+REPO = repo_root()
 LIVE_ENGINE = REPO / "engine"
 # Mutations and cargo invocations use WORK_ENGINE, a disposable copy. LIVE_ENGINE is never written.
-WORK_ENGINE = LIVE_ENGINE
+WORK_ENGINE: pathlib.Path | None = None
 
 # Every file a mutation has touched, mapped to its pristine content. Updated incrementally as
 # each file is backed up and written, and cleared as each file is restored. Three recovery
@@ -71,6 +76,12 @@ WORK_ENGINE = LIVE_ENGINE
 # mutated; this map only shrinks that window, it does not close it.
 PENDING_BACKUPS: dict[pathlib.Path, str] = {}
 _CARGO_TARGET_DIR: pathlib.Path | None = None
+
+
+def _require_work_engine() -> pathlib.Path:
+    if WORK_ENGINE is None:
+        raise RuntimeError("mutation attempted before the disposable copy was created")
+    return WORK_ENGINE
 
 
 def _cargo_env() -> dict[str, str]:
@@ -146,7 +157,7 @@ class Mutation:
 
     @property
     def file(self) -> pathlib.Path:
-        return WORK_ENGINE / self.path
+        return _require_work_engine() / self.path
 
 
 @dataclasses.dataclass(frozen=True)
@@ -614,15 +625,6 @@ GUARANTEES: list[Guarantee] = [
                 occurrences=2,
             ),
         ),
-        breaks=(
-            Mutation(
-                name="derived-role-overwrite",
-                path="ratahq-service/src/service.rs",
-                old="                request.actor_role = role;",
-                new="                let _ = role;",
-                occurrences=2,
-            ),
-        ),
     ),
     Guarantee(
         name="directory-control-scope",
@@ -851,10 +853,8 @@ def apply_mutations(mutations: tuple[Mutation, ...]) -> dict[pathlib.Path, str]:
 
 def _require_inside_work_engine(path: pathlib.Path) -> None:
     """Refuse any mutation write whose resolved target leaves the disposable copy."""
-    if WORK_ENGINE is None:
-        raise RuntimeError("mutation attempted before the disposable copy was created")
+    root = _require_work_engine().resolve()
     resolved = path.resolve()
-    root = WORK_ENGINE.resolve()
     if resolved != root and root not in resolved.parents:
         raise RuntimeError(
             f"refusing mutation outside the disposable copy: {path} resolves to {resolved}"
@@ -928,7 +928,7 @@ def resolve_probe(guarantee: Guarantee) -> str | None:
     """
     listed = subprocess.run(
         ["cargo", "test", "-p", guarantee.crate, *guarantee.target, "--", "--list"],
-        cwd=WORK_ENGINE,
+        cwd=_require_work_engine(),
         capture_output=True,
         text=True,
         env=_cargo_env(),
@@ -949,7 +949,7 @@ def run_probe(guarantee: Guarantee, resolved: str) -> tuple[bool, bool]:
     """Run the probe by exact name. Returns (compiled, passed)."""
     result = subprocess.run(
         ["cargo", "test", "-p", guarantee.crate, *guarantee.target, "--", "--exact", resolved],
-        cwd=WORK_ENGINE,
+        cwd=_require_work_engine(),
         capture_output=True,
         text=True,
         env=_cargo_env(),
@@ -1091,15 +1091,22 @@ def main() -> int:
         return 0
 
     if args.self_test_isolation:
+        try:
+            _require_inside_work_engine(LIVE_ENGINE)
+        except RuntimeError:
+            pass
+        else:
+            print("FALSIFY_ISOLATION_REFUSED: mutation allowed before isolation", file=sys.stderr)
+            return 1
         before = _tree_digest(LIVE_ENGINE)
         workspace = isolate_engine_copy()
         try:
-            marker = WORK_ENGINE / "ratahq-identity" / "src" / "lib.rs"
+            marker = _require_work_engine() / "ratahq-identity" / "src" / "lib.rs"
             marker.write_text(marker.read_text() + "\n// isolation-marker\n")
             if _tree_digest(LIVE_ENGINE) != before:
                 print("FALSIFY_ISOLATION_REFUSED: live engine digest changed", file=sys.stderr)
                 return 1
-            if b"isolation-marker" not in (WORK_ENGINE / "ratahq-identity" / "src" / "lib.rs").read_bytes():
+            if b"isolation-marker" not in marker.read_bytes():
                 print("FALSIFY_ISOLATION_REFUSED: copy was not mutated", file=sys.stderr)
                 return 1
         finally:

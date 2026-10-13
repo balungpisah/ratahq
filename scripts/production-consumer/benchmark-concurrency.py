@@ -35,7 +35,10 @@ from contextlib import contextmanager
 from http.client import HTTPConnection
 from urllib.parse import urlunsplit
 
-ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _gate_common import repo_root
+
+ROOT = repo_root()
 SPEC = importlib.util.spec_from_file_location("stress_helper", ROOT / "scripts/development/stress-local-stack.py")
 STRESS = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(STRESS)
