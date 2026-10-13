@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+# shellcheck source=scripts/production-consumer/lib.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
+GATE_REFUSAL_PREFIX=PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED
 CONTRACT="$REPO_ROOT/api/production-consumer-v1"
-
-fail() { printf 'PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: %s\n' "$*" >&2; exit 1; }
 
 python3 "$REPO_ROOT/scripts/check_public_contract.py" "$CONTRACT" || exit 1
 

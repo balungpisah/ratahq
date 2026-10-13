@@ -1,13 +1,10 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+# shellcheck source=scripts/production-consumer/lib.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
+GATE_REFUSAL_PREFIX=PRODUCTION_CONTRIBUTION_AUTHORITY_REFUSED
 CONTRACT="$REPO_ROOT/api/production-consumer-v1"
-
-fail() {
-    printf 'PRODUCTION_CONTRIBUTION_AUTHORITY_REFUSED: %s\n' "$*" >&2
-    exit 1
-}
 
 python3 "$REPO_ROOT/scripts/check_public_contract.py" "$CONTRACT" || exit 1
 
@@ -124,27 +121,10 @@ for route, path_item in paths.items():
             )
 PY
 
-run_exact_test() {
-    local package=$1
-    local target=$2
-    local test_name=$3
-    local output
-    if ! output=$(cargo test --quiet --locked --manifest-path "$REPO_ROOT/engine/Cargo.toml" \
-        -p "$package" --test "$target" "$test_name" -- --exact 2>&1); then
-        printf '%s\n' "$output" >&2
-        fail "behavioral test failed: $package/$target::$test_name"
-    fi
-    printf '%s\n' "$output"
-    case "$output" in
-        *"test result: ok. 1 passed; 0 failed; 0 ignored;"*) ;;
-        *) fail "behavioral test did not execute exactly one non-ignored case: $package/$target::$test_name" ;;
-    esac
-}
-
-run_exact_test ratahq-service consumer_service_journey \
+"$SCRIPT_DIR/run-named-test.sh" ratahq-service test consumer_service_journey \
     management_onboards_and_consumers_cannot_widen_authority
-run_exact_test ratahq-api raya_contribution_seam wire_ceremony
-run_exact_test ratahq-api raya_contribution_seam \
+"$SCRIPT_DIR/run-named-test.sh" ratahq-api test raya_contribution_seam wire_ceremony
+"$SCRIPT_DIR/run-named-test.sh" ratahq-api test raya_contribution_seam \
     platform_signals_are_lossless_and_paginate_by_stable_claim_id
 
 printf 'PRODUCTION_CONTRIBUTION_AUTHORITY_OK\n'
