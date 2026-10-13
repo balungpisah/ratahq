@@ -835,6 +835,21 @@ pub struct BusinessHistoryPage {
     pub retention_before_unix_seconds: u64,
 }
 
+/// The complete candidate for an atomic service-state, operation, and contribution write.
+///
+/// Grouping the inputs borrows the caller's staged bytes without allocating or copying them.
+/// `expected` fences the service revision, while `expected_record_count` fences the ledger.
+/// History is supplied separately to [`Store::put_service_snapshot_and_operation_with_history`].
+#[derive(Clone, Copy, Debug)]
+pub struct ServiceOperationWrite<'a> {
+    pub snapshot: &'a SealedServiceSnapshot,
+    pub expected: SnapshotRevision,
+    pub operation: &'a OperationRecord,
+    pub prune_before_unix_seconds: u64,
+    pub records: &'a [ContributionRecordWrite],
+    pub expected_record_count: u64,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AtomicServiceOperationOutcome {
     Committed {
@@ -1085,16 +1100,10 @@ pub trait Store: Send + Sync {
     /// whose stored row is expired neither replays nor conflicts but commits fresh. Point reads
     /// ([`Store::get_operation`], [`Store::get_operation_by_id`]) do not know the horizon,
     /// so the service filters expired rows out of what it serves.
-    #[allow(clippy::too_many_arguments)]
     fn put_service_snapshot_and_operation(
         &self,
         operator: &OperatorPrincipal,
-        snapshot: &SealedServiceSnapshot,
-        expected: SnapshotRevision,
-        operation: &OperationRecord,
-        prune_before_unix_seconds: u64,
-        records: &[ContributionRecordWrite],
-        expected_record_count: u64,
+        write: ServiceOperationWrite<'_>,
     ) -> impl Future<Output = Result<AtomicServiceOperationOutcome, StoreError>> + Send;
 
     /// Read the operator's complete append-only contribution ledger in sequence order,
@@ -1379,19 +1388,13 @@ pub trait Store: Send + Sync {
     }
 
     /// Publish the complete service candidate, immutable operation result, contribution rows,
-    /// and secret-free business events as one durable effect. Existing adapters retain source
-    /// compatibility through the default implementation; production adapters override this
-    /// method so a failed event insert cannot leave a committed operation without its history.
-    #[allow(clippy::too_many_arguments)]
+    /// and secret-free business events as one durable effect. The default implementation delegates
+    /// writes without history; adapters publishing history override this method so a failed event
+    /// insert cannot leave a committed operation without its history.
     fn put_service_snapshot_and_operation_with_history(
         &self,
         operator: &OperatorPrincipal,
-        snapshot: &SealedServiceSnapshot,
-        expected: SnapshotRevision,
-        operation: &OperationRecord,
-        prune_before_unix_seconds: u64,
-        records: &[ContributionRecordWrite],
-        expected_record_count: u64,
+        write: ServiceOperationWrite<'_>,
         history: &BusinessHistoryWrite,
     ) -> impl Future<Output = Result<AtomicServiceOperationOutcome, StoreError>> + Send {
         async move {
@@ -1402,15 +1405,7 @@ pub trait Store: Send + Sync {
                 });
             }
             let outcome = self
-                .put_service_snapshot_and_operation(
-                    operator,
-                    snapshot,
-                    expected,
-                    operation,
-                    prune_before_unix_seconds,
-                    records,
-                    expected_record_count,
-                )
+                .put_service_snapshot_and_operation(operator, write)
                 .await?;
             Ok(outcome)
         }
@@ -2282,7 +2277,15 @@ pub async fn check_contribution_projection_store_conformance<S: Store>(
         };
         match store
             .put_service_snapshot_and_operation(
-                operator, &snapshot, revision, &operation, 0, records, count,
+                operator,
+                ServiceOperationWrite {
+                    snapshot: &snapshot,
+                    expected: revision,
+                    operation: &operation,
+                    prune_before_unix_seconds: 0,
+                    records,
+                    expected_record_count: count,
+                },
             )
             .await
             .map_err(|error| error.to_string())?
@@ -2718,7 +2721,15 @@ pub async fn check_contribution_projection_byte_budget_conformance<S: Store>(
     };
     match store
         .put_service_snapshot_and_operation(
-            &operator, &snapshot, revision, &operation, 0, &records, 0,
+            &operator,
+            ServiceOperationWrite {
+                snapshot: &snapshot,
+                expected: revision,
+                operation: &operation,
+                prune_before_unix_seconds: 0,
+                records: &records,
+                expected_record_count: 0,
+            },
         )
         .await
         .map_err(|error| error.to_string())?

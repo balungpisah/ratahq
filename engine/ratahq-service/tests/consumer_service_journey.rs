@@ -36,7 +36,9 @@ use ratahq_service::{
     custody::CustodyMaterial,
     service::InstanceId,
 };
-use ratahq_store::{BusinessEventKind, ContributionRecordKind, InMemoryStore, Store};
+use ratahq_store::{
+    BusinessEventKind, ContributionRecordKind, InMemoryStore, ServiceOperationWrite, Store,
+};
 use ratahq_tenancy::{
     GenesisDeploymentId, GenesisIdentity, GenesisRegistryPlan,
     domain::{
@@ -3603,12 +3605,14 @@ async fn registration_management_is_scoped_before_decisions_and_receipt_replay()
         store
             .put_service_snapshot_and_operation(
                 &operator,
-                &legacy_snapshot,
-                snapshot.revision,
-                &legacy,
-                0,
-                &[],
-                0,
+                ServiceOperationWrite {
+                    snapshot: &legacy_snapshot,
+                    expected: snapshot.revision,
+                    operation: &legacy,
+                    prune_before_unix_seconds: 0,
+                    records: &[],
+                    expected_record_count: 0,
+                },
             )
             .await
             .unwrap();

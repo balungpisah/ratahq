@@ -1,0 +1,628 @@
+//! Immutable evidence records, lifecycle transitions, delivery bindings, and erasure.
+
+use crate::PostgresStore;
+use crate::journal::append_journal;
+use crate::rows::{now_unix_seconds, read_failed, verify_bytes_digest};
+use crate::transaction::AttemptError;
+use ratahq_store::{
+    EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload, EvidencePutOutcome,
+    EvidenceRecordEnvelope, EvidenceTransitionEnvelope, MAX_EVIDENCE_LIFECYCLE_REVISION,
+    StoreError, StoreEvent, StoredEvidenceRecord, StoredEvidenceTransition, bytes_sha256,
+    check_evidence_delivery_key, check_evidence_erasure_request, check_evidence_record_envelope,
+    check_evidence_transition_envelope, check_store_key,
+};
+use sqlx::Row;
+
+/// Widen a stored v2 evidence key epoch to the contract's `u64`. The schema constrains
+/// the column to `>= 0`, so this only fails on a row written around the CHECK —
+/// corruption, which is reported rather than returned.
+fn evidence_epoch_from_row(stored: i64) -> Result<u64, StoreError> {
+    u64::try_from(stored).map_err(|_| StoreError::Backend {
+        reason: format!("stored evidence key epoch is negative: {stored}"),
+    })
+}
+
+/// Narrow a v2 evidence key epoch for storage. The contract gate already refuses epochs
+/// beyond `i64::MAX`, but an unrepresentable value is a refusal to write, never a
+/// silently wrapped one.
+fn evidence_epoch_for_row(epoch: u64) -> Result<i64, AttemptError> {
+    i64::try_from(epoch).map_err(|_| {
+        AttemptError::Refused(StoreError::RecordRefused {
+            reason: "evidence key epoch is not PostgreSQL-representable".to_owned(),
+        })
+    })
+}
+
+/// Widen a stored per-record lifecycle revision. The schema constrains this native BIGINT
+/// to the range shared by both adapters.
+fn evidence_lifecycle_revision_from_row(stored: i64) -> Result<u64, StoreError> {
+    u64::try_from(stored).map_err(|_| StoreError::Backend {
+        reason: format!("stored evidence lifecycle revision is negative: {stored}"),
+    })
+}
+
+/// Narrow the next per-record lifecycle revision for the PostgreSQL row. The caller checks the
+/// shared adapter ceiling before reaching this conversion.
+fn evidence_lifecycle_revision_for_row(revision: u64) -> Result<i64, AttemptError> {
+    i64::try_from(revision).map_err(|_| {
+        AttemptError::Refused(StoreError::Backend {
+            reason: format!(
+                "evidence lifecycle revision {revision} is beyond the representable column range"
+            ),
+        })
+    })
+}
+
+/// Rebuild the contract's stored-record view from one row, fail-closed: an available
+/// payload whose digest no longer re-derives is corruption and is reported, never
+/// returned; a tombstoned payload carries no re-derivable content by design.
+fn evidence_record_row(row: &sqlx::postgres::PgRow) -> Result<StoredEvidenceRecord, StoreError> {
+    let record_kind: String = row.try_get("record_kind").map_err(read_failed)?;
+    let record_id: String = row.try_get("record_id").map_err(read_failed)?;
+    let tenant_id: String = row.try_get("tenant_id").map_err(read_failed)?;
+    let key_epoch: i64 = row.try_get("key_epoch").map_err(read_failed)?;
+    let idempotency_key: String = row.try_get("idempotency_key").map_err(read_failed)?;
+    let record_sha256: String = row.try_get("record_sha256").map_err(read_failed)?;
+    let record_bytes: Option<Vec<u8>> = row.try_get("record_bytes").map_err(read_failed)?;
+    let tombstone_bytes: Option<Vec<u8>> = row.try_get("tombstone_bytes").map_err(read_failed)?;
+    let tombstone_sha256: Option<String> = row.try_get("tombstone_sha256").map_err(read_failed)?;
+    let lifecycle_revision: i64 = row.try_get("lifecycle_revision").map_err(read_failed)?;
+    let payload = match (record_bytes, tombstone_bytes, tombstone_sha256) {
+        // Available content carries no tombstone witness: its presence would mean the row
+        // was erased and then resurrected without going through `erase_evidence_record`.
+        (Some(bytes), None, None) => {
+            verify_bytes_digest(&bytes, &record_sha256, "evidence record")?;
+            EvidencePayload::Available {
+                record_bytes: bytes,
+            }
+        }
+        // An erased payload is non-reconstructing by design, but its tombstone bytes still
+        // carry a detached digest witness so storage corruption is caught on read, exactly
+        // like the available content witness above.
+        (None, Some(bytes), Some(witness)) => {
+            verify_bytes_digest(&bytes, &witness, "evidence record tombstone")?;
+            EvidencePayload::Erased {
+                tombstone_bytes: bytes,
+            }
+        }
+        _ => {
+            return Err(StoreError::Backend {
+                reason: format!(
+                    "stored evidence record {record_kind}/{record_id} does not hold exactly \
+                     one payload form with its matching witness"
+                ),
+            });
+        }
+    };
+    let tombstone_witness = tombstone_witness(&payload);
+    Ok(StoredEvidenceRecord {
+        record_kind,
+        record_id,
+        record_sha256,
+        delivery: EvidenceDeliveryKey {
+            tenant_id,
+            key_epoch: evidence_epoch_from_row(key_epoch)?,
+            idempotency_key,
+        },
+        payload,
+        lifecycle_revision: evidence_lifecycle_revision_from_row(lifecycle_revision)?,
+        tombstone_sha256: tombstone_witness,
+    })
+}
+
+/// The stored tombstone witness, present only on an erased payload. Read paths carry it so
+/// the owning service can re-check the coupling; `evidence_record_row` has already failed
+/// closed on a mismatch.
+fn tombstone_witness(payload: &EvidencePayload) -> Option<String> {
+    match payload {
+        EvidencePayload::Available { .. } => None,
+        EvidencePayload::Erased { tombstone_bytes } => Some(bytes_sha256(tombstone_bytes)),
+    }
+}
+
+fn evidence_transition_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<StoredEvidenceTransition, StoreError> {
+    let transition_id: String = row.try_get("transition_id").map_err(read_failed)?;
+    let target_kind: String = row.try_get("target_kind").map_err(read_failed)?;
+    let target_id: String = row.try_get("target_id").map_err(read_failed)?;
+    let tenant_id: String = row.try_get("tenant_id").map_err(read_failed)?;
+    let key_epoch: i64 = row.try_get("key_epoch").map_err(read_failed)?;
+    let idempotency_key: String = row.try_get("idempotency_key").map_err(read_failed)?;
+    let transition_sha256: String = row.try_get("transition_sha256").map_err(read_failed)?;
+    let transition_bytes: Vec<u8> = row.try_get("transition_bytes").map_err(read_failed)?;
+    verify_bytes_digest(&transition_bytes, &transition_sha256, "evidence transition")?;
+    Ok(StoredEvidenceTransition {
+        transition_id,
+        target_kind,
+        target_id,
+        transition_sha256,
+        delivery: EvidenceDeliveryKey {
+            tenant_id,
+            key_epoch: evidence_epoch_from_row(key_epoch)?,
+            idempotency_key,
+        },
+        transition_bytes,
+    })
+}
+
+impl PostgresStore {
+    pub(crate) async fn put_evidence_record_impl(
+        &self,
+        envelope: &EvidenceRecordEnvelope,
+    ) -> Result<EvidencePutOutcome, StoreError> {
+        // Refused before storage: the store persists only what its own gates accept.
+        check_evidence_record_envelope(envelope)?;
+        let digest = bytes_sha256(&envelope.record_bytes);
+        let recorded_at = now_unix_seconds()?;
+        let envelope = envelope.clone();
+
+        self.in_serializable_transaction(move |connection| {
+            let (digest, envelope) = (digest.clone(), envelope.clone());
+            Box::pin(async move {
+                // Delivery identity is judged first: a bound key with this exact content is
+                // an idempotent no-op even when the record identity it names was later
+                // erased, because the binding exists for invalidation safety, not for
+                // content.
+                let bound: Option<String> = sqlx::query_scalar(
+                    "SELECT bound_sha256 FROM evidence_deliveries \
+                     WHERE tenant_id = $1 AND key_epoch = $2 AND idempotency_key = $3",
+                )
+                .bind(&envelope.delivery.tenant_id)
+                .bind(evidence_epoch_for_row(envelope.delivery.key_epoch)?)
+                .bind(&envelope.delivery.idempotency_key)
+                .fetch_optional(&mut *connection)
+                .await?;
+                if let Some(bound) = bound {
+                    return if bound == digest {
+                        Ok(EvidencePutOutcome::DuplicateDelivery)
+                    } else {
+                        Err(AttemptError::Refused(StoreError::IdempotencyConflict {
+                            key: envelope.delivery.idempotency_key.clone(),
+                        }))
+                    };
+                }
+                let existing = sqlx::query(
+                    "SELECT record_sha256, (record_bytes IS NULL) AS erased \
+                     FROM evidence_records WHERE record_kind = $1 AND record_id = $2",
+                )
+                .bind(&envelope.record_kind)
+                .bind(&envelope.record_id)
+                .fetch_optional(&mut *connection)
+                .await?;
+                if let Some(row) = existing {
+                    let stored_digest: String =
+                        row.try_get("record_sha256").map_err(read_failed)?;
+                    let erased: bool = row.try_get("erased").map_err(read_failed)?;
+                    return if erased {
+                        Err(AttemptError::Refused(StoreError::RecordRefused {
+                            reason: format!(
+                                "erased evidence record {}/{} cannot be re-admitted",
+                                envelope.record_kind, envelope.record_id
+                            ),
+                        }))
+                    } else if stored_digest == digest {
+                        Err(AttemptError::Refused(StoreError::RecordRefused {
+                            reason: format!(
+                                "evidence record {}/{} is already admitted under a different \
+                                 delivery identity",
+                                envelope.record_kind, envelope.record_id
+                            ),
+                        }))
+                    } else {
+                        Err(AttemptError::Refused(StoreError::ImmutableConflict {
+                            key: format!(
+                                "evidence record {}/{}",
+                                envelope.record_kind, envelope.record_id
+                            ),
+                        }))
+                    };
+                }
+                let key_epoch = evidence_epoch_for_row(envelope.delivery.key_epoch)?;
+                sqlx::query(
+                    "INSERT INTO evidence_records \
+                     (record_kind, record_id, tenant_id, key_epoch, idempotency_key, \
+                      record_sha256, record_bytes, tombstone_bytes, tombstone_sha256, \
+                      lifecycle_revision) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, NULL, 0)",
+                )
+                .bind(&envelope.record_kind)
+                .bind(&envelope.record_id)
+                .bind(&envelope.delivery.tenant_id)
+                .bind(key_epoch)
+                .bind(&envelope.delivery.idempotency_key)
+                .bind(&digest)
+                .bind(&envelope.record_bytes)
+                .execute(&mut *connection)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO evidence_deliveries \
+                     (tenant_id, key_epoch, idempotency_key, bound_sha256) \
+                     VALUES ($1, $2, $3, $4)",
+                )
+                .bind(&envelope.delivery.tenant_id)
+                .bind(key_epoch)
+                .bind(&envelope.delivery.idempotency_key)
+                .bind(&digest)
+                .execute(&mut *connection)
+                .await?;
+                append_journal(
+                    connection,
+                    recorded_at,
+                    StoreEvent::EvidenceRecordStored {
+                        record_kind: envelope.record_kind,
+                        record_id: envelope.record_id,
+                        record_sha256: digest.clone(),
+                    },
+                )
+                .await?;
+                Ok(EvidencePutOutcome::Stored {
+                    record_sha256: digest,
+                })
+            })
+        })
+        .await
+    }
+
+    pub(crate) async fn get_evidence_record_impl(
+        &self,
+        record_kind: &str,
+        record_id: &str,
+    ) -> Result<Option<StoredEvidenceRecord>, StoreError> {
+        check_store_key(record_kind, "evidence record kind")?;
+        check_store_key(record_id, "evidence record id")?;
+        let row = sqlx::query(
+            "SELECT record_kind, record_id, tenant_id, key_epoch, idempotency_key, \
+             record_sha256, record_bytes, tombstone_bytes, tombstone_sha256, lifecycle_revision \
+             FROM evidence_records WHERE record_kind = $1 AND record_id = $2",
+        )
+        .bind(record_kind)
+        .bind(record_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(read_failed)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        evidence_record_row(&row).map(Some)
+    }
+
+    pub(crate) async fn list_evidence_records_impl(
+        &self,
+    ) -> Result<Vec<StoredEvidenceRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT record_kind, record_id, tenant_id, key_epoch, idempotency_key, \
+             record_sha256, record_bytes, tombstone_bytes, tombstone_sha256, lifecycle_revision \
+             FROM evidence_records ORDER BY record_kind, record_id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(read_failed)?;
+        rows.iter().map(evidence_record_row).collect()
+    }
+
+    pub(crate) async fn put_evidence_transition_impl(
+        &self,
+        envelope: &EvidenceTransitionEnvelope,
+    ) -> Result<EvidencePutOutcome, StoreError> {
+        // Refused before storage, same rule as evidence records.
+        check_evidence_transition_envelope(envelope)?;
+        let digest = bytes_sha256(&envelope.transition_bytes);
+        let recorded_at = now_unix_seconds()?;
+        let envelope = envelope.clone();
+
+        self.in_serializable_transaction(move |connection| {
+            let (digest, envelope) = (digest.clone(), envelope.clone());
+            Box::pin(async move {
+                let bound: Option<String> = sqlx::query_scalar(
+                    "SELECT bound_sha256 FROM evidence_deliveries \
+                     WHERE tenant_id = $1 AND key_epoch = $2 AND idempotency_key = $3",
+                )
+                .bind(&envelope.delivery.tenant_id)
+                .bind(evidence_epoch_for_row(envelope.delivery.key_epoch)?)
+                .bind(&envelope.delivery.idempotency_key)
+                .fetch_optional(&mut *connection)
+                .await?;
+                if let Some(bound) = bound {
+                    return if bound == digest {
+                        Ok(EvidencePutOutcome::DuplicateDelivery)
+                    } else {
+                        Err(AttemptError::Refused(StoreError::IdempotencyConflict {
+                            key: envelope.delivery.idempotency_key.clone(),
+                        }))
+                    };
+                }
+                // Lock the target row before judging a novel transition. The row-local
+                // lifecycle revision is the cooperative multi-process fence; the transaction
+                // keeps this comparison atomic with transition, delivery, journal, and counter.
+                let stored_revision: Option<i64> = sqlx::query_scalar(
+                    "SELECT lifecycle_revision FROM evidence_records \
+                     WHERE record_kind = $1 AND record_id = $2 FOR UPDATE",
+                )
+                .bind(&envelope.target_kind)
+                .bind(&envelope.target_id)
+                .fetch_optional(&mut *connection)
+                .await?;
+                let Some(stored_revision) = stored_revision else {
+                    return Err(AttemptError::Refused(StoreError::RecordRefused {
+                        reason: format!(
+                            "evidence transition targets record {}/{} which is not stored",
+                            envelope.target_kind, envelope.target_id
+                        ),
+                    }));
+                };
+                let found = evidence_lifecycle_revision_from_row(stored_revision)?;
+                if found != envelope.expected_lifecycle_revision {
+                    return Err(AttemptError::Refused(StoreError::RevisionConflict {
+                        expected: Some(envelope.expected_lifecycle_revision),
+                        found: Some(found),
+                    }));
+                }
+                if found == MAX_EVIDENCE_LIFECYCLE_REVISION {
+                    return Err(AttemptError::Refused(StoreError::Backend {
+                        reason: format!(
+                            "evidence lifecycle revision numbering is exhausted for {}/{}",
+                            envelope.target_kind, envelope.target_id
+                        ),
+                    }));
+                }
+                let next_revision = evidence_lifecycle_revision_for_row(found + 1)?;
+                let existing: Option<String> = sqlx::query_scalar(
+                    "SELECT transition_sha256 FROM evidence_transitions \
+                     WHERE transition_id = $1",
+                )
+                .bind(&envelope.transition_id)
+                .fetch_optional(&mut *connection)
+                .await?;
+                if let Some(stored_digest) = existing {
+                    return if stored_digest == digest {
+                        Err(AttemptError::Refused(StoreError::RecordRefused {
+                            reason: format!(
+                                "evidence transition {} is already admitted under a different \
+                                 delivery identity",
+                                envelope.transition_id
+                            ),
+                        }))
+                    } else {
+                        Err(AttemptError::Refused(StoreError::ImmutableConflict {
+                            key: format!("evidence transition {}", envelope.transition_id),
+                        }))
+                    };
+                }
+                let key_epoch = evidence_epoch_for_row(envelope.delivery.key_epoch)?;
+                sqlx::query(
+                    "INSERT INTO evidence_transitions \
+                     (transition_id, target_kind, target_id, tenant_id, key_epoch, \
+                      idempotency_key, transition_sha256, transition_bytes) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                )
+                .bind(&envelope.transition_id)
+                .bind(&envelope.target_kind)
+                .bind(&envelope.target_id)
+                .bind(&envelope.delivery.tenant_id)
+                .bind(key_epoch)
+                .bind(&envelope.delivery.idempotency_key)
+                .bind(&digest)
+                .bind(&envelope.transition_bytes)
+                .execute(&mut *connection)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO evidence_deliveries \
+                     (tenant_id, key_epoch, idempotency_key, bound_sha256) \
+                     VALUES ($1, $2, $3, $4)",
+                )
+                .bind(&envelope.delivery.tenant_id)
+                .bind(key_epoch)
+                .bind(&envelope.delivery.idempotency_key)
+                .bind(&digest)
+                .execute(&mut *connection)
+                .await?;
+                let advanced = sqlx::query(
+                    "UPDATE evidence_records SET lifecycle_revision = $3 \
+                     WHERE record_kind = $1 AND record_id = $2",
+                )
+                .bind(&envelope.target_kind)
+                .bind(&envelope.target_id)
+                .bind(next_revision)
+                .execute(&mut *connection)
+                .await?;
+                if advanced.rows_affected() != 1 {
+                    return Err(AttemptError::Refused(StoreError::Backend {
+                        reason: format!(
+                            "locked evidence record {}/{} disappeared during transition",
+                            envelope.target_kind, envelope.target_id
+                        ),
+                    }));
+                }
+                append_journal(
+                    connection,
+                    recorded_at,
+                    StoreEvent::EvidenceTransitionStored {
+                        transition_id: envelope.transition_id,
+                        target_kind: envelope.target_kind,
+                        target_id: envelope.target_id,
+                        transition_sha256: digest.clone(),
+                    },
+                )
+                .await?;
+                Ok(EvidencePutOutcome::Stored {
+                    record_sha256: digest,
+                })
+            })
+        })
+        .await
+    }
+
+    pub(crate) async fn get_evidence_transition_impl(
+        &self,
+        transition_id: &str,
+    ) -> Result<Option<StoredEvidenceTransition>, StoreError> {
+        check_store_key(transition_id, "evidence transition id")?;
+        let row = sqlx::query(
+            "SELECT transition_id, target_kind, target_id, tenant_id, key_epoch, \
+             idempotency_key, transition_sha256, transition_bytes \
+             FROM evidence_transitions WHERE transition_id = $1",
+        )
+        .bind(transition_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(read_failed)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        evidence_transition_row(&row).map(Some)
+    }
+
+    pub(crate) async fn list_evidence_transitions_impl(
+        &self,
+    ) -> Result<Vec<StoredEvidenceTransition>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT transition_id, target_kind, target_id, tenant_id, key_epoch, \
+             idempotency_key, transition_sha256, transition_bytes \
+             FROM evidence_transitions ORDER BY transition_id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(read_failed)?;
+        rows.iter().map(evidence_transition_row).collect()
+    }
+
+    pub(crate) async fn erase_evidence_record_impl(
+        &self,
+        request: &EvidenceErasureRequest,
+    ) -> Result<(), StoreError> {
+        // Refused before storage: tombstone bounds and identities are gate judgements.
+        check_evidence_erasure_request(request)?;
+        let tombstone_sha256 = bytes_sha256(&request.tombstone_bytes);
+        let recorded_at = now_unix_seconds()?;
+        let request = request.clone();
+
+        self.in_serializable_transaction(move |connection| {
+            let (tombstone_sha256, request) = (tombstone_sha256.clone(), request.clone());
+            Box::pin(async move {
+                // Erasure authority is grounded in the stored transition: it must exist
+                // and target exactly the record the erasure names.
+                let transition = sqlx::query(
+                    "SELECT target_kind, target_id FROM evidence_transitions \
+                     WHERE transition_id = $1",
+                )
+                .bind(&request.erasure_transition_id)
+                .fetch_optional(&mut *connection)
+                .await?;
+                let Some(transition) = transition else {
+                    return Err(AttemptError::Refused(StoreError::RecordRefused {
+                        reason: format!(
+                            "erasure transition {} is not stored",
+                            request.erasure_transition_id
+                        ),
+                    }));
+                };
+                let target_kind: String = transition.try_get("target_kind").map_err(read_failed)?;
+                let target_id: String = transition.try_get("target_id").map_err(read_failed)?;
+                if target_kind != request.record_kind || target_id != request.record_id {
+                    return Err(AttemptError::Refused(StoreError::RecordRefused {
+                        reason: format!(
+                            "erasure transition {} targets record {}/{} but the erasure \
+                             names {}/{}",
+                            request.erasure_transition_id,
+                            target_kind,
+                            target_id,
+                            request.record_kind,
+                            request.record_id
+                        ),
+                    }));
+                }
+                let record = sqlx::query(
+                    "SELECT (record_bytes IS NULL) AS erased, tombstone_bytes \
+                     FROM evidence_records WHERE record_kind = $1 AND record_id = $2",
+                )
+                .bind(&request.record_kind)
+                .bind(&request.record_id)
+                .fetch_optional(&mut *connection)
+                .await?;
+                let Some(record) = record else {
+                    return Err(AttemptError::Refused(StoreError::RecordRefused {
+                        reason: format!(
+                            "evidence record {}/{} is not stored",
+                            request.record_kind, request.record_id
+                        ),
+                    }));
+                };
+                let erased: bool = record.try_get("erased").map_err(read_failed)?;
+                if erased {
+                    let stored_tombstone: Option<Vec<u8>> =
+                        record.try_get("tombstone_bytes").map_err(read_failed)?;
+                    let Some(stored_tombstone) = stored_tombstone else {
+                        return Err(AttemptError::Refused(StoreError::Backend {
+                            reason: format!(
+                                "stored evidence record {}/{} is erased without a tombstone",
+                                request.record_kind, request.record_id
+                            ),
+                        }));
+                    };
+                    return if stored_tombstone == request.tombstone_bytes {
+                        // Idempotent no-op with no journal append, exactly like the
+                        // in-memory reference.
+                        Ok(())
+                    } else {
+                        Err(AttemptError::Refused(StoreError::ImmutableConflict {
+                            key: format!(
+                                "evidence record {}/{}",
+                                request.record_kind, request.record_id
+                            ),
+                        }))
+                    };
+                }
+                // Erasure replaces the content payload with the tombstone in one
+                // statement; identity, delivery binding, and content digest survive. The
+                // tombstone carries its own detached digest witness so a corrupted
+                // tombstone is caught on read, never returned.
+                sqlx::query(
+                    "UPDATE evidence_records \
+                     SET record_bytes = NULL, tombstone_bytes = $3, tombstone_sha256 = $4 \
+                     WHERE record_kind = $1 AND record_id = $2",
+                )
+                .bind(&request.record_kind)
+                .bind(&request.record_id)
+                .bind(&request.tombstone_bytes)
+                .bind(&tombstone_sha256)
+                .execute(&mut *connection)
+                .await?;
+                append_journal(
+                    connection,
+                    recorded_at,
+                    StoreEvent::EvidenceRecordErased {
+                        record_kind: request.record_kind,
+                        record_id: request.record_id,
+                        erasure_transition_id: request.erasure_transition_id,
+                        tombstone_sha256,
+                    },
+                )
+                .await
+            })
+        })
+        .await
+    }
+
+    pub(crate) async fn get_evidence_delivery_impl(
+        &self,
+        delivery: &EvidenceDeliveryKey,
+    ) -> Result<Option<String>, StoreError> {
+        check_evidence_delivery_key(delivery)?;
+        // The gate already refuses epochs beyond i64::MAX; this is the fail-closed narrowing.
+        let key_epoch = i64::try_from(delivery.key_epoch).map_err(|_| StoreError::Backend {
+            reason: "evidence key epoch is beyond the representable column range".to_owned(),
+        })?;
+        let bound: Option<String> = sqlx::query_scalar(
+            "SELECT bound_sha256 FROM evidence_deliveries \
+             WHERE tenant_id = $1 AND key_epoch = $2 AND idempotency_key = $3",
+        )
+        .bind(&delivery.tenant_id)
+        .bind(key_epoch)
+        .bind(&delivery.idempotency_key)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(read_failed)?;
+        Ok(bound)
+    }
+}

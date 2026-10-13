@@ -19,11 +19,11 @@ use crate::{
     AtomicServiceOperationOutcome, BusinessHistoryEvent, BusinessHistoryPage, BusinessHistoryQuery,
     BusinessHistoryWrite, ContributionChainHead, ContributionProjectionCounts,
     ContributionProjectionPage, ContributionProjectionQuery, ContributionProjectionState,
-    ContributionRecordKind, ContributionRecordWrite, EvidenceDeliveryKey, EvidenceErasureRequest,
-    EvidencePayload, EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceTransitionEnvelope,
-    JournalRecord, MAX_EVIDENCE_LIFECYCLE_REVISION, MAX_JOURNAL_PAGE,
-    MAX_OPERATION_PURGE_PER_COMMIT, OperationKey, OperationRecord, RegistrationArchiveRecord,
-    SealedContinuityRoster, SealedServiceSnapshot, SnapshotRevision, StatusChallengeRecord, Store,
+    ContributionRecordKind, EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload,
+    EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceTransitionEnvelope, JournalRecord,
+    MAX_EVIDENCE_LIFECYCLE_REVISION, MAX_JOURNAL_PAGE, MAX_OPERATION_PURGE_PER_COMMIT,
+    OperationKey, OperationRecord, RegistrationArchiveRecord, SealedContinuityRoster,
+    SealedServiceSnapshot, ServiceOperationWrite, SnapshotRevision, StatusChallengeRecord, Store,
     StoreError, StoreEvent, StoredContinuityRoster, StoredContributionRecord, StoredEvidenceRecord,
     StoredEvidenceTransition, StoredServiceSnapshot, bytes_sha256, check_business_history_event,
     check_business_history_query, check_continuity_roster, check_contribution_projection_query,
@@ -528,42 +528,31 @@ impl Store for InMemoryStore {
     async fn put_service_snapshot_and_operation(
         &self,
         operator: &OperatorPrincipal,
-        snapshot: &SealedServiceSnapshot,
-        expected: SnapshotRevision,
-        operation: &OperationRecord,
-        prune_before_unix_seconds: u64,
-        records: &[ContributionRecordWrite],
-        expected_record_count: u64,
+        write: ServiceOperationWrite<'_>,
     ) -> Result<AtomicServiceOperationOutcome, StoreError> {
         let empty_history = BusinessHistoryWrite {
             events: Vec::new(),
             retention_before_unix_seconds: 0,
             registration_archive: None,
         };
-        self.put_service_snapshot_and_operation_with_history(
-            operator,
+        self.put_service_snapshot_and_operation_with_history(operator, write, &empty_history)
+            .await
+    }
+
+    async fn put_service_snapshot_and_operation_with_history(
+        &self,
+        operator: &OperatorPrincipal,
+        write: ServiceOperationWrite<'_>,
+        history: &BusinessHistoryWrite,
+    ) -> Result<AtomicServiceOperationOutcome, StoreError> {
+        let ServiceOperationWrite {
             snapshot,
             expected,
             operation,
             prune_before_unix_seconds,
             records,
             expected_record_count,
-            &empty_history,
-        )
-        .await
-    }
-
-    async fn put_service_snapshot_and_operation_with_history(
-        &self,
-        operator: &OperatorPrincipal,
-        snapshot: &SealedServiceSnapshot,
-        expected: SnapshotRevision,
-        operation: &OperationRecord,
-        prune_before_unix_seconds: u64,
-        records: &[ContributionRecordWrite],
-        expected_record_count: u64,
-        history: &BusinessHistoryWrite,
-    ) -> Result<AtomicServiceOperationOutcome, StoreError> {
+        } = write;
         check_sealed_service_snapshot(snapshot)?;
         check_operation(operation)?;
         for record in records {
@@ -1917,8 +1906,8 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use crate::{
-        BusinessEventKind, BusinessEventSummary, HistoryScope, HistoryTarget,
-        RegistrationArchiveDecision,
+        BusinessEventKind, BusinessEventSummary, ContributionRecordWrite, HistoryScope,
+        HistoryTarget, RegistrationArchiveDecision,
     };
     use ratahq_engine::{
         AnchorDesignation, ConsumerId, ControllerId, DependencyId, Observation, Rational,
@@ -2471,12 +2460,14 @@ mod tests {
             store
                 .put_service_snapshot_and_operation(
                     &principal,
-                    &sealed(format!("backfill-state-{}", index + 2).as_bytes()),
-                    SnapshotRevision(index as u64 + 1),
-                    operation,
-                    0,
-                    &[],
-                    0,
+                    ServiceOperationWrite {
+                        snapshot: &sealed(format!("backfill-state-{}", index + 2).as_bytes()),
+                        expected: SnapshotRevision(index as u64 + 1),
+                        operation,
+                        prune_before_unix_seconds: 0,
+                        records: &[],
+                        expected_record_count: 0,
+                    },
                 )
                 .await
                 .unwrap();
@@ -2615,12 +2606,14 @@ mod tests {
         store
             .put_service_snapshot_and_operation_with_history(
                 &principal,
-                &sealed(b"history-state-2"),
-                SnapshotRevision(1),
-                &operation,
-                0,
-                &[],
-                0,
+                ServiceOperationWrite {
+                    snapshot: &sealed(b"history-state-2"),
+                    expected: SnapshotRevision(1),
+                    operation: &operation,
+                    prune_before_unix_seconds: 0,
+                    records: &[],
+                    expected_record_count: 0,
+                },
                 &history,
             )
             .await
@@ -2648,12 +2641,14 @@ mod tests {
             store
                 .put_service_snapshot_and_operation_with_history(
                     &principal,
-                    &sealed(b"history-state-3"),
-                    SnapshotRevision(2),
-                    &second_operation,
-                    0,
-                    &[],
-                    0,
+                    ServiceOperationWrite {
+                        snapshot: &sealed(b"history-state-3"),
+                        expected: SnapshotRevision(2),
+                        operation: &second_operation,
+                        prune_before_unix_seconds: 0,
+                        records: &[],
+                        expected_record_count: 0,
+                    },
                     &invalid_history,
                 )
                 .await,
@@ -2732,12 +2727,14 @@ mod tests {
         store
             .put_service_snapshot_and_operation(
                 &principal,
-                &sealed(b"history-state-2"),
-                SnapshotRevision(1),
-                &old_operation,
-                0,
-                std::slice::from_ref(&record),
-                0,
+                ServiceOperationWrite {
+                    snapshot: &sealed(b"history-state-2"),
+                    expected: SnapshotRevision(1),
+                    operation: &old_operation,
+                    prune_before_unix_seconds: 0,
+                    records: std::slice::from_ref(&record),
+                    expected_record_count: 0,
+                },
             )
             .await
             .unwrap();
@@ -2767,12 +2764,14 @@ mod tests {
             store
                 .put_service_snapshot_and_operation(
                     &principal,
-                    &sealed(b"history-state-3"),
-                    SnapshotRevision(2),
-                    &new_operation,
-                    2,
-                    &[],
-                    1,
+                    ServiceOperationWrite {
+                        snapshot: &sealed(b"history-state-3"),
+                        expected: SnapshotRevision(2),
+                        operation: &new_operation,
+                        prune_before_unix_seconds: 2,
+                        records: &[],
+                        expected_record_count: 1,
+                    },
                 )
                 .await,
             Err(StoreError::Backend { .. })
@@ -2856,12 +2855,14 @@ mod tests {
         store
             .put_service_snapshot_and_operation_with_history(
                 &principal,
-                &sealed(b"archive-state-2"),
-                SnapshotRevision(1),
-                &make_operation("archive-file", "archive-file-operation", 100),
-                0,
-                &[],
-                0,
+                ServiceOperationWrite {
+                    snapshot: &sealed(b"archive-state-2"),
+                    expected: SnapshotRevision(1),
+                    operation: &make_operation("archive-file", "archive-file-operation", 100),
+                    prune_before_unix_seconds: 0,
+                    records: &[],
+                    expected_record_count: 0,
+                },
                 &BusinessHistoryWrite {
                     events: Vec::new(),
                     retention_before_unix_seconds: 0,
@@ -2889,12 +2890,18 @@ mod tests {
         store
             .put_service_snapshot_and_operation_with_history(
                 &principal,
-                &sealed(b"archive-state-3"),
-                SnapshotRevision(2),
-                &make_operation("archive-approve", "archive-approve-operation", now + 150),
-                0,
-                &[],
-                0,
+                ServiceOperationWrite {
+                    snapshot: &sealed(b"archive-state-3"),
+                    expected: SnapshotRevision(2),
+                    operation: &make_operation(
+                        "archive-approve",
+                        "archive-approve-operation",
+                        now + 150,
+                    ),
+                    prune_before_unix_seconds: 0,
+                    records: &[],
+                    expected_record_count: 0,
+                },
                 &BusinessHistoryWrite {
                     events: Vec::new(),
                     retention_before_unix_seconds: 0,
@@ -3284,21 +3291,25 @@ mod tests {
         let (first, second) = tokio::join!(
             store.put_service_snapshot_and_operation(
                 &principal,
-                &candidate,
-                SnapshotRevision(1),
-                &operation,
-                0,
-                &records,
-                0,
+                ServiceOperationWrite {
+                    snapshot: &candidate,
+                    expected: SnapshotRevision(1),
+                    operation: &operation,
+                    prune_before_unix_seconds: 0,
+                    records: &records,
+                    expected_record_count: 0,
+                },
             ),
             store.put_service_snapshot_and_operation(
                 &principal,
-                &candidate,
-                SnapshotRevision(1),
-                &operation,
-                0,
-                &records,
-                0,
+                ServiceOperationWrite {
+                    snapshot: &candidate,
+                    expected: SnapshotRevision(1),
+                    operation: &operation,
+                    prune_before_unix_seconds: 0,
+                    records: &records,
+                    expected_record_count: 0,
+                },
             ),
         );
         let outcomes = [first.unwrap(), second.unwrap()];
@@ -3336,12 +3347,14 @@ mod tests {
             store
                 .put_service_snapshot_and_operation(
                     &principal,
-                    &service,
-                    SnapshotRevision(2),
-                    &stale,
-                    100,
-                    &records,
-                    0,
+                    ServiceOperationWrite {
+                        snapshot: &service,
+                        expected: SnapshotRevision(2),
+                        operation: &stale,
+                        prune_before_unix_seconds: 100,
+                        records: &records,
+                        expected_record_count: 0,
+                    },
                 )
                 .await,
             Err(StoreError::RevisionConflict {
@@ -3366,12 +3379,14 @@ mod tests {
             store
                 .put_service_snapshot_and_operation(
                     &principal,
-                    &service,
-                    SnapshotRevision(1),
-                    &operation,
-                    100,
-                    &records,
-                    0,
+                    ServiceOperationWrite {
+                        snapshot: &service,
+                        expected: SnapshotRevision(1),
+                        operation: &operation,
+                        prune_before_unix_seconds: 100,
+                        records: &records,
+                        expected_record_count: 0,
+                    },
                 )
                 .await
                 .unwrap(),
@@ -3392,12 +3407,14 @@ mod tests {
             store
                 .put_service_snapshot_and_operation(
                     &principal,
-                    &candidate,
-                    SnapshotRevision(1),
-                    &conflict,
-                    0,
-                    &[],
-                    2,
+                    ServiceOperationWrite {
+                        snapshot: &candidate,
+                        expected: SnapshotRevision(1),
+                        operation: &conflict,
+                        prune_before_unix_seconds: 0,
+                        records: &[],
+                        expected_record_count: 2,
+                    },
                 )
                 .await,
             Err(StoreError::IdempotencyConflict { .. })
@@ -3501,12 +3518,14 @@ mod tests {
         store
             .put_service_snapshot_and_operation(
                 &principal,
-                &snapshot,
-                SnapshotRevision(1),
-                &operation,
-                0,
-                &records,
-                0,
+                ServiceOperationWrite {
+                    snapshot: &snapshot,
+                    expected: SnapshotRevision(1),
+                    operation: &operation,
+                    prune_before_unix_seconds: 0,
+                    records: &records,
+                    expected_record_count: 0,
+                },
             )
             .await
             .unwrap();
@@ -3521,12 +3540,14 @@ mod tests {
         store
             .put_service_snapshot_and_operation(
                 &principal,
-                &snapshot,
-                SnapshotRevision(2),
-                &operation,
-                0,
-                &update,
-                4,
+                ServiceOperationWrite {
+                    snapshot: &snapshot,
+                    expected: SnapshotRevision(2),
+                    operation: &operation,
+                    prune_before_unix_seconds: 0,
+                    records: &update,
+                    expected_record_count: 4,
+                },
             )
             .await
             .unwrap();
@@ -3677,12 +3698,14 @@ mod tests {
         store
             .put_service_snapshot_and_operation(
                 &damaged,
-                &snapshot,
-                SnapshotRevision(1),
-                &operation,
-                0,
-                &update,
-                0,
+                ServiceOperationWrite {
+                    snapshot: &snapshot,
+                    expected: SnapshotRevision(1),
+                    operation: &operation,
+                    prune_before_unix_seconds: 0,
+                    records: &update,
+                    expected_record_count: 0,
+                },
             )
             .await
             .unwrap();
@@ -3807,24 +3830,28 @@ mod tests {
         store
             .put_service_snapshot_and_operation(
                 &operator_a,
-                &candidate,
-                SnapshotRevision(1),
-                &operation_a,
-                0,
-                &[],
-                0,
+                ServiceOperationWrite {
+                    snapshot: &candidate,
+                    expected: SnapshotRevision(1),
+                    operation: &operation_a,
+                    prune_before_unix_seconds: 0,
+                    records: &[],
+                    expected_record_count: 0,
+                },
             )
             .await
             .unwrap();
         store
             .put_service_snapshot_and_operation(
                 &operator_b,
-                &candidate,
-                SnapshotRevision(1),
-                &operation_b,
-                1_000,
-                &[],
-                0,
+                ServiceOperationWrite {
+                    snapshot: &candidate,
+                    expected: SnapshotRevision(1),
+                    operation: &operation_b,
+                    prune_before_unix_seconds: 1_000,
+                    records: &[],
+                    expected_record_count: 0,
+                },
             )
             .await
             .unwrap();
@@ -3876,12 +3903,14 @@ mod tests {
             store
                 .put_service_snapshot_and_operation(
                     &operator_a,
-                    &initial,
-                    SnapshotRevision(2),
-                    &duplicate,
-                    0,
-                    &[],
-                    0,
+                    ServiceOperationWrite {
+                        snapshot: &initial,
+                        expected: SnapshotRevision(2),
+                        operation: &duplicate,
+                        prune_before_unix_seconds: 0,
+                        records: &[],
+                        expected_record_count: 0,
+                    },
                 )
                 .await,
             Err(StoreError::RecordRefused { .. }),
@@ -3919,14 +3948,16 @@ mod tests {
         store
             .put_service_snapshot_and_operation(
                 &operator_a,
-                &SealedServiceSnapshot {
-                    snapshot_bytes: b"candidate-2".to_vec(),
+                ServiceOperationWrite {
+                    snapshot: &SealedServiceSnapshot {
+                        snapshot_bytes: b"candidate-2".to_vec(),
+                    },
+                    expected: SnapshotRevision(2),
+                    operation: &newer,
+                    prune_before_unix_seconds: 100,
+                    records: &[],
+                    expected_record_count: 0,
                 },
-                SnapshotRevision(2),
-                &newer,
-                100,
-                &[],
-                0,
             )
             .await
             .unwrap();
@@ -3982,12 +4013,14 @@ mod tests {
             let committed = store
                 .put_service_snapshot_and_operation(
                     &operator,
-                    &candidate,
-                    revision,
-                    &operation_at(index, 100 + index as u64),
-                    0,
-                    &[],
-                    0,
+                    ServiceOperationWrite {
+                        snapshot: &candidate,
+                        expected: revision,
+                        operation: &operation_at(index, 100 + index as u64),
+                        prune_before_unix_seconds: 0,
+                        records: &[],
+                        expected_record_count: 0,
+                    },
                 )
                 .await
                 .unwrap();
@@ -4004,12 +4037,14 @@ mod tests {
         store
             .put_service_snapshot_and_operation(
                 &operator,
-                &candidate,
-                revision,
-                &drain,
-                5_000,
-                &[],
-                0,
+                ServiceOperationWrite {
+                    snapshot: &candidate,
+                    expected: revision,
+                    operation: &drain,
+                    prune_before_unix_seconds: 5_000,
+                    records: &[],
+                    expected_record_count: 0,
+                },
             )
             .await
             .unwrap();
@@ -4050,12 +4085,14 @@ mod tests {
         store
             .put_service_snapshot_and_operation(
                 &operator,
-                &candidate,
-                revision,
-                &rebound,
-                5_000,
-                &[],
-                0,
+                ServiceOperationWrite {
+                    snapshot: &candidate,
+                    expected: revision,
+                    operation: &rebound,
+                    prune_before_unix_seconds: 5_000,
+                    records: &[],
+                    expected_record_count: 0,
+                },
             )
             .await
             .unwrap();
@@ -4080,12 +4117,14 @@ mod tests {
         store
             .put_service_snapshot_and_operation(
                 &operator,
-                &candidate,
-                revision,
-                &last,
-                5_000,
-                &[],
-                0,
+                ServiceOperationWrite {
+                    snapshot: &candidate,
+                    expected: revision,
+                    operation: &last,
+                    prune_before_unix_seconds: 5_000,
+                    records: &[],
+                    expected_record_count: 0,
+                },
             )
             .await
             .unwrap();
@@ -4137,12 +4176,14 @@ mod tests {
         store
             .put_service_snapshot_and_operation(
                 &operator,
-                &snapshot,
-                SnapshotRevision(1),
-                &original,
-                0,
-                &[],
-                0,
+                ServiceOperationWrite {
+                    snapshot: &snapshot,
+                    expected: SnapshotRevision(1),
+                    operation: &original,
+                    prune_before_unix_seconds: 0,
+                    records: &[],
+                    expected_record_count: 0,
+                },
             )
             .await
             .unwrap();
@@ -4158,12 +4199,14 @@ mod tests {
             store
                 .put_service_snapshot_and_operation(
                     &operator,
-                    &snapshot,
-                    SnapshotRevision(2),
-                    &reused,
-                    5_000,
-                    &[],
-                    0,
+                    ServiceOperationWrite {
+                        snapshot: &snapshot,
+                        expected: SnapshotRevision(2),
+                        operation: &reused,
+                        prune_before_unix_seconds: 5_000,
+                        records: &[],
+                        expected_record_count: 0,
+                    },
                 )
                 .await
                 .unwrap(),
@@ -4188,12 +4231,14 @@ mod tests {
             store
                 .put_service_snapshot_and_operation(
                     &operator,
-                    &snapshot,
-                    SnapshotRevision(1),
-                    &reused,
-                    20_000,
-                    &[],
-                    0,
+                    ServiceOperationWrite {
+                        snapshot: &snapshot,
+                        expected: SnapshotRevision(1),
+                        operation: &reused,
+                        prune_before_unix_seconds: 20_000,
+                        records: &[],
+                        expected_record_count: 0,
+                    },
                 )
                 .await,
             Err(StoreError::RevisionConflict { .. })
