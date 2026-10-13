@@ -1,8 +1,10 @@
 """Shared helpers for executable gate checkers.
 
-Each ``check_*.py`` script previously re-implemented repository-root
-resolution and a thin ``git`` runner. Import from here instead so behaviour
-stays identical while the boilerplate lives in one place.
+Gate scripts share repository-root resolution and a thin ``git`` runner here
+so behaviour stays identical while the boilerplate lives in one place.
+Scripts in an immediate subdirectory first add the resolved ``scripts/``
+directory to ``sys.path`` before importing this module; only ``repo_root()``
+resolves the repository root.
 """
 
 from __future__ import annotations
