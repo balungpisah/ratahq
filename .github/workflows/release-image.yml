@@ -8,10 +8,9 @@ name: Release image
 # names; `deploy/kubernetes/ratahq.yaml` and the Compose stack must reference
 # `ghcr.io/<owner>/ratahq@sha256:...` from `image-digest-record.json`.
 #
-# Signing runs in the environment-gated job below on a bounded Symbolic job container. Its
-# nested Docker daemon owns the build and no host Docker socket is retained. Only this job holds
-# `packages: write` / `id-token: write` for the release image; the separate CI environment package
-# is owned by the preparation job.
+# Signing runs on a fresh GitHub-hosted Ubuntu 24.04 runner in the environment-gated job below.
+# The hosted runner is destroyed after the job, so no verification job's files, caches, or
+# processes can reach release signing, and only this job holds `packages: write` / `id-token: write`.
 #
 # Sigstore keyless signing writes the signing identity (this repository and workflow) and the
 # image digest to the public Rekor transparency log. That is a governance decision for a private
@@ -28,65 +27,19 @@ on:
 # registry and OIDC scopes it needs.
 permissions:
   contents: read
-  packages: read
-
-defaults:
-  run:
-    shell: bash
 
 concurrency:
-  group: ci-symbolic-release-image-${{ github.ref }}
+  group: release-image-${{ github.ref }}
   cancel-in-progress: false
 
 env:
   IMAGE: ghcr.io/${{ github.repository }}
-  POSTGRES_IMAGE: postgres:18.6-bookworm@sha256:3725f4e2499eef5134592b3b4ab79a543ed7f8e533b05b5b637af926630f6650
 
 jobs:
-  environment:
-    name: Prepare disposable CI environment
-    runs-on: [self-hosted, Linux, X64, symbolic-shared]
-    timeout-minutes: 20
-    permissions:
-      contents: read
-      packages: write
-    outputs:
-      image: ${{ steps.image.outputs.image }}
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          persist-credentials: false
-      - name: Build or reuse the content-addressed environment
-        id: image
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: ops/ci/build-environment
-
-  isolation:
-    name: Isolated Docker
-    needs: [environment]
-    runs-on: [self-hosted, Linux, X64, symbolic-shared]
-    container: &job-environment
-      image: ${{ needs.environment.outputs.image }}
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-      options: --privileged --cpus 3 --memory 12g --memory-swap 13g --pids-limit 8192
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          persist-credentials: false
-      - name: Start job-owned Docker
-        run: /usr/local/bin/start-isolated-docker
-      - name: Verify nested resource limits and PostgreSQL isolation
-        run: ops/ci/verify-isolated-docker
-
   build-sign-scan:
     if: >-
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
-    needs: [environment, isolation]
     permissions:
       contents: read
       packages: write
@@ -94,14 +47,11 @@ jobs:
     # The environment is a repository-level binding; required reviewers and deployment-branch
     # restrictions are account settings documented in operations/ci-runner-isolation.md.
     environment: release
-    runs-on: [self-hosted, Linux, X64, symbolic-shared]
-    container: *job-environment
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     outputs:
       digest: ${{ steps.build.outputs.digest }}
     steps:
-      - name: Start job-owned Docker
-        run: /usr/local/bin/start-isolated-docker
       - name: Verify release runner dependencies
         run: |
           command -v docker

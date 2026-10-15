@@ -18,7 +18,9 @@ defaults:
 
 concurrency:
   group: ci-symbolic-verification-${{ github.ref }}
-  cancel-in-progress: true
+  # A shared runner can be carrying an active database or release-adjacent check. Queue newer
+  # revisions instead of interrupting a running job and leaving its nested daemon behind.
+  cancel-in-progress: false
 
 env:
   POSTGRES_IMAGE: postgres:18.6-bookworm@sha256:3725f4e2499eef5134592b3b4ab79a543ed7f8e533b05b5b637af926630f6650
@@ -41,6 +43,16 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+      - name: Check out the admitted host-isolation script
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          path: .ci-admitted
+          clean: true
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.sha }}
+      - name: Refuse application-network reachability before CI bootstrap
+        run: python3 .ci-admitted/scripts/development/check-ci-app-network-isolation.py
       - name: Build or reuse the content-addressed environment
         id: image
         env:
