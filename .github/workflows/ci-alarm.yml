@@ -1,12 +1,10 @@
 # CI alarm: make failures and stuck queues scream instead of sitting quietly red.
 #
 # Verification was failing from 2026-09-03 to 2026-09-07 and nobody was told. This workflow is
-# the voice. It runs on Ubicloud like Verification; GitHub-hosted runners are not available to
-# this organization. If Ubicloud itself is down, Verification and this alarm fail together, so
-# a Verification run stuck in `queued` with no alarm is itself the signal to check Ubicloud.
-# It reads CI state with the built-in token and sends Telegram messages with two repository
-# secrets, and runs no repository code beyond this file: there is nothing for a pull request
-# to poison.
+# the voice. It runs independently on a GitHub-hosted Ubuntu 24.04 runner, so an unavailable
+# Symbolic pool can still produce a signal. It reads CI state with the built-in token and sends
+# Telegram messages with two repository secrets, and runs no repository code beyond this file.
+# There is nothing for a pull request to poison.
 #
 # Secrets (Settings → Secrets and variables → Actions):
 #   TELEGRAM_BOT_TOKEN  — from @BotFather
@@ -31,7 +29,7 @@ permissions:
 jobs:
   test-scream:
     if: github.event_name == 'workflow_dispatch'
-    runs-on: ubicloud-standard-2-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Send a test page to Telegram
@@ -53,7 +51,7 @@ jobs:
     if: >-
       github.event_name == 'workflow_run' &&
       contains(fromJSON('["failure","cancelled","timed_out"]'), github.event.workflow_run.conclusion)
-    runs-on: ubicloud-standard-2-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Send the failure to Telegram
@@ -80,7 +78,7 @@ jobs:
 
   alarm-on-stuck-queue:
     if: github.event_name == 'schedule'
-    runs-on: ubicloud-standard-2-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Alert on queued or long-running verification
