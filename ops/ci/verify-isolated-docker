@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $(id -u) == 1000 && -f /.dockerenv ]]
+[[ -z ${DOCKER_HOST:-} ]]
+[[ $(docker context inspect --format '{{.Endpoints.docker.Host}}') == unix:///var/run/docker.sock ]]
+if mountpoint -q /var/run/docker.sock; then
+  echo 'Host Docker socket remains mounted.' >&2
+  exit 1
+fi
+read -r quota period < /sys/fs/cgroup/cpu.max
+[[ $quota != max && $quota -eq $((3 * period)) ]]
+[[ $(cat /sys/fs/cgroup/memory.max) == 12884901888 ]]
+[[ $(cat /sys/fs/cgroup/memory.swap.max) == 1073741824 ]]
+[[ $(cat /sys/fs/cgroup/pids.max) == 8192 ]]
+[[ -z $(docker ps -aq) ]]
+# Application fixtures impose their own limits and confinement. Merely starting
+# an unconstrained child does not prove cgroup v2 domain controllers work.
+docker run --rm --network none --read-only --cap-drop ALL \
+  --security-opt no-new-privileges:true --pids-limit 32 \
+  --memory 128m --memory-swap 128m --cpus 0.5 --user 0:0 \
+  --entrypoint sh "$POSTGRES_IMAGE" -eu -c '
+    read -r quota period < /sys/fs/cgroup/cpu.max
+    [ "$quota" -eq "$((period / 2))" ]
+    [ "$(cat /sys/fs/cgroup/memory.max)" = 134217728 ]
+    [ "$(cat /sys/fs/cgroup/memory.swap.max)" = 0 ]
+    [ "$(cat /sys/fs/cgroup/pids.max)" = 32 ]
+    echo hardened_nested_limits=PASS
+  '
+docker run -d --name postgres -p 127.0.0.1:55432:5432 \
+  -e POSTGRES_HOST_AUTH_METHOD=trust "$POSTGRES_IMAGE"
+trap 'docker rm -fv postgres >/dev/null' EXIT
+for ((attempt = 0; attempt < 60; attempt++)); do
+  if docker exec postgres pg_isready -h 127.0.0.1 -U postgres >/dev/null; then
+    docker exec postgres psql -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE isolated_ci_probe;'
+    docker exec postgres psql -h 127.0.0.1 -U postgres -d isolated_ci_probe -v ON_ERROR_STOP=1 -c 'SELECT 1;'
+    pid=$(docker inspect --format '{{.State.Pid}}' postgres)
+    path=$(awk -F: '$1 == "0" {print $3}' "/proc/$pid/cgroup")
+    [[ $path == /docker/* && -d /sys/fs/cgroup$path ]]
+    printf 'isolated_docker=PASS runner=%s nested_cgroup=%s\n' "$RUNNER_NAME" "$path"
+    exit 0
+  fi
+  sleep 1
+done
+docker logs postgres
+exit 1

@@ -6,25 +6,92 @@ on:
   pull_request:
   workflow_dispatch:
 
-# Pull-request code receives no write-capable token scopes. Every unspecified scope, including
-# packages and id-token, is none.
+# The workflow token defaults to read-only package access. The environment bootstrap job
+# explicitly requests packages: write so it can publish this repository's content-addressed CI
+# image; all other verification jobs inherit the read-only package and contents scopes below.
 permissions:
   contents: read
+  packages: read
+
+defaults:
+  run:
+    shell: bash
 
 concurrency:
-  group: verification-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-symbolic-verification-${{ github.ref }}
+  # A shared runner can be carrying an active database or release-adjacent check. Queue newer
+  # revisions instead of interrupting a running job and leaving its nested daemon behind.
+  cancel-in-progress: false
 
-# Verification runs on Ubicloud `ubicloud-standard-2-ubuntu-2404` runners: one fresh VM per job,
-# destroyed afterwards, with no attachment to the application private network. Nothing a job
-# writes (files, Docker layers, processes, root changes) survives into another job, so per-job
-# `sudo apt-get` installs are safe. Release signing runs in its own environment-gated job.
+env:
+  POSTGRES_IMAGE: postgres:18.6-bookworm@sha256:3725f4e2499eef5134592b3b4ab79a543ed7f8e533b05b5b637af926630f6650
+
+# Verification runs in a bounded container on the shared Symbolic pool. Each job starts its own
+# nested Docker daemon after detaching the runner's host socket, so databases and Docker layers
+# belong to that job. The environment image is repository-owned and content-addressed in GHCR.
 
 jobs:
+  environment:
+    name: Prepare disposable CI environment
+    runs-on: [self-hosted, Linux, X64, symbolic-shared]
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.image.outputs.image }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Check out the admitted host-isolation script
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          path: .ci-admitted
+          clean: true
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.sha }}
+      - name: Refuse application-network reachability before CI bootstrap
+        run: python3 .ci-admitted/scripts/development/check-ci-app-network-isolation.py
+      - name: Build or reuse the content-addressed environment
+        id: image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ops/ci/build-environment
+
+  isolation:
+    name: Isolated Docker (${{ matrix.slot }})
+    needs: [environment]
+    runs-on: [self-hosted, Linux, X64, symbolic-shared]
+    container: &job-environment
+      image: ${{ needs.environment.outputs.image }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      options: --privileged --cpus 3 --memory 12g --memory-swap 13g --pids-limit 8192
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: [1, 2]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Start job-owned Docker
+        run: /usr/local/bin/start-isolated-docker
+      - name: Verify nested resource limits and PostgreSQL isolation
+        run: ops/ci/verify-isolated-docker
+
   app-network-isolation:
-    runs-on: ubicloud-standard-2-ubuntu-2404
+    needs: [environment, isolation]
+    runs-on: [self-hosted, Linux, X64, symbolic-shared]
+    container: *job-environment
     timeout-minutes: 5
     steps:
+      - name: Start job-owned Docker
+        run: /usr/local/bin/start-isolated-docker
       - name: Check out admitted isolation script
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -36,10 +103,13 @@ jobs:
         run: python3 scripts/development/check-ci-app-network-isolation.py
 
   static-and-documentation:
-    needs: app-network-isolation
-    runs-on: ubicloud-standard-2-ubuntu-2404
+    needs: [environment, isolation, app-network-isolation]
+    runs-on: [self-hosted, Linux, X64, symbolic-shared]
+    container: *job-environment
     timeout-minutes: 45
     steps:
+      - name: Start job-owned Docker
+        run: /usr/local/bin/start-isolated-docker
       - name: Install gate runtime dependencies
         run: |
           sudo apt-get update -qq
@@ -92,10 +162,13 @@ jobs:
         run: bash scripts/test_production_docs.sh
 
   sdk-elixir:
-    needs: app-network-isolation
-    runs-on: ubicloud-standard-2-ubuntu-2404
+    needs: [environment, isolation, app-network-isolation]
+    runs-on: [self-hosted, Linux, X64, symbolic-shared]
+    container: *job-environment
     timeout-minutes: 10
     steps:
+      - name: Start job-owned Docker
+        run: /usr/local/bin/start-isolated-docker
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 1
@@ -112,10 +185,13 @@ jobs:
             sh -c 'mkdir /tmp/app && cp -R /source/lib /source/test /source/mix.exs /source/mix.lock /source/.formatter.exs /tmp/app/ && cd /tmp/app && mix local.hex 2.5.1 --force && mix deps.get --check-locked && mix format --check-formatted && mix compile --warnings-as-errors && mix test'
 
   contextual-passport:
-    needs: app-network-isolation
-    runs-on: ubicloud-standard-2-ubuntu-2404
+    needs: [environment, isolation, app-network-isolation]
+    runs-on: [self-hosted, Linux, X64, symbolic-shared]
+    container: *job-environment
     timeout-minutes: 45
     steps:
+      - name: Start job-owned Docker
+        run: /usr/local/bin/start-isolated-docker
       - name: Install gate runtime dependencies
         run: |
           sudo apt-get update -qq
@@ -135,10 +211,13 @@ jobs:
         run: python3 scripts/check_contextual_passport_v2_phase5.py --all
 
   production-consumer:
-    needs: app-network-isolation
-    runs-on: ubicloud-standard-2-ubuntu-2404
+    needs: [environment, isolation, app-network-isolation]
+    runs-on: [self-hosted, Linux, X64, symbolic-shared]
+    container: *job-environment
     timeout-minutes: 45
     steps:
+      - name: Start job-owned Docker
+        run: /usr/local/bin/start-isolated-docker
       - name: Install gate runtime dependencies
         run: |
           sudo apt-get update -qq
@@ -169,10 +248,13 @@ jobs:
         run: bash scripts/production-consumer/run-scoped-gates.sh all
 
   readiness:
-    needs: app-network-isolation
-    runs-on: ubicloud-standard-2-ubuntu-2404
+    needs: [environment, isolation, app-network-isolation]
+    runs-on: [self-hosted, Linux, X64, symbolic-shared]
+    container: *job-environment
     timeout-minutes: 45
     steps:
+      - name: Start job-owned Docker
+        run: /usr/local/bin/start-isolated-docker
       - name: Install gate runtime dependencies
         run: |
           sudo apt-get update -qq
@@ -197,10 +279,13 @@ jobs:
         run: bash scripts/test_readiness_gates.sh
 
   coverage:
-    needs: app-network-isolation
-    runs-on: ubicloud-standard-2-ubuntu-2404
+    needs: [environment, isolation, app-network-isolation]
+    runs-on: [self-hosted, Linux, X64, symbolic-shared]
+    container: *job-environment
     timeout-minutes: 45
     steps:
+      - name: Start job-owned Docker
+        run: /usr/local/bin/start-isolated-docker
       - name: Install gate runtime dependencies
         run: |
           sudo apt-get update -qq

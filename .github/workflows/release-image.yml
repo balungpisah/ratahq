@@ -8,9 +8,9 @@ name: Release image
 # names; `deploy/kubernetes/ratahq.yaml` and the Compose stack must reference
 # `ghcr.io/<owner>/ratahq@sha256:...` from `image-digest-record.json`.
 #
-# Signing runs on a fresh Ubicloud VM in the environment-gated job below. Ubicloud runners are
-# one-job and destroyed afterwards, so no verification job's files, caches, or processes can
-# reach this job, and only this job holds `packages: write` / `id-token: write`.
+# Signing runs on a fresh GitHub-hosted Ubuntu 24.04 runner in the environment-gated job below.
+# The hosted runner is destroyed after the job, so no verification job's files, caches, or
+# processes can reach release signing, and only this job holds `packages: write` / `id-token: write`.
 #
 # Sigstore keyless signing writes the signing identity (this repository and workflow) and the
 # image digest to the public Rekor transparency log. That is a governance decision for a private
@@ -47,7 +47,7 @@ jobs:
     # The environment is a repository-level binding; required reviewers and deployment-branch
     # restrictions are account settings documented in operations/ci-runner-isolation.md.
     environment: release
-    runs-on: ubicloud-standard-2-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     outputs:
       digest: ${{ steps.build.outputs.digest }}
