@@ -1,9 +1,9 @@
 # CI runner isolation (T08)
 
-Owner decision 2026-10-16: RataHQ application verification runs on the shared Symbolic pool
-with the exact runner labels `[self-hosted, Linux, X64, symbolic-shared]`. Release image signing
-keeps its fresh GitHub-hosted `ubuntu-24.04` runner and environment gate. CI alarms also run on
-GitHub-hosted `ubuntu-24.04`, so a Symbolic outage can still produce a signal.
+Owner-requested migration 2026-10-16: RataHQ application verification runs on the shared
+Symbolic pool with the exact runner labels `[self-hosted, Linux, X64, symbolic-shared]`. Release
+image signing preserves its existing fresh-host contract on GitHub-hosted `ubuntu-24.04`. CI
+alarms also run on GitHub-hosted `ubuntu-24.04`, so a Symbolic outage can still produce a signal.
 
 Symbolic has two pool slots (`symbolic-01` and `symbolic-02`) on an 8-CPU, 30 GiB host. Every
 verification job gets a disposable Ubuntu 24.04 container bounded to 3 CPUs, 12 GiB memory and
@@ -21,8 +21,10 @@ signing remains on a fresh hosted runner and does not inherit this trust boundar
 The preparation job builds or pulls the repository-owned content-addressed image
 `ghcr.io/balungpisah/ratahq-ci` from `ops/ci/environment.Dockerfile`,
 `ops/ci/start-isolated-docker`, and `ops/ci/rustup-trust-pins.json`. Downstream verification job
-containers pull its exact digest with the workflow token. The image is independent of any package
-owned by another repository.
+containers pull its exact digest with the workflow token. The environment job intentionally has
+the repository-wide `packages: write` permission needed to publish that CI image, so this private
+repository and its allowlisted Symbolic workflows are the trusted CI publisher boundary. Release
+deployment continues to consume verified signed image digests from the hosted release workflow.
 
 ## Controls enforced by this repository
 
@@ -43,16 +45,18 @@ owned by another repository.
   `ops/ci/verify-isolated-docker` proves the 3-CPU, 12 GiB, 8192-process bounds, nested child
   limits, TCP-ready PostgreSQL, and owner-local Docker cgroup before application gates proceed.
 - The workflow keeps checkout SHA pins, `persist-credentials: false`, read-only contents, and
-  all existing matrices, checks, action pins, and timeouts. The extra `packages: write` scope is
-  limited to the content-addressed environment preparation job; application verification pulls
-  that package with `packages: read`.
-- There is no `pull_request_target` trigger. Pull-request code cannot enter the release workflow,
-  request an OIDC signing identity, or publish the release image.
+  all existing matrices, checks, action pins, and timeouts. The environment job overrides the
+  workflow-wide `packages: read` scope with repository-wide `packages: write` so it can publish
+  the CI image; downstream verification jobs pull that package with `packages: read`. This
+  private CI publisher is trusted by the Symbolic allowlist and does not receive `id-token: write`.
+- There is no `pull_request_target` trigger. Release signing remains separately triggered and
+  environment-gated on a fresh hosted runner; deployment consumes verified signed digests.
 - `.github/workflows/release-image.yml` remains limited to `v*` tags or a manual run from `main`,
   retains the `release` environment and reviewed-ref admission, and runs `build-sign-scan` on a
   fresh GitHub-hosted `ubuntu-24.04` runner. Its original release checks, action pins, scopes,
-  and 90-minute timeout remain in place. Only that environment-bound job grants `packages: write`
-  and `id-token: write` for the release.
+  and 90-minute timeout remain in place. The environment-bound release job uniquely grants
+  `id-token: write` and release-environment authority; the verification environment's
+  `packages: write` permission is reserved for CI-image publication.
 - `.github/workflows/ci-alarm.yml` uses GitHub-hosted `ubuntu-24.04`, reads only Actions state,
   and sends Telegram messages with `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`. It runs no
   repository code beyond the workflow file.
@@ -98,5 +102,6 @@ or failed verification can still produce an alert. Until both Telegram secrets e
   (`readiness-evidence/ci-per-run-disposable-runners/`). Retired 2026-10-13: controller stopped
   and disabled, host credential deleted, and the runner tooling removed from `operations/ci/`.
 - 2026-10-16: application verification moved to the shared Symbolic pool with bounded job
-  containers and job-owned nested Docker; release signing and alarms remain on GitHub-hosted
-  Ubuntu 24.04.
+  containers and job-owned nested Docker; release signing moved from Ubicloud to a fresh
+  GitHub-hosted Ubuntu 24.04 runner to preserve its fresh-host contract, and alarms moved to
+  GitHub-hosted Ubuntu 24.04.
