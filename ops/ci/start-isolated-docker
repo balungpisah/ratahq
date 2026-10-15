@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Each Actions job container owns this daemon, its network and its storage.
+set -euo pipefail
+[[ $(id -u) == 1000 && -f /.dockerenv ]] || {
+  echo 'CI Docker must start as UID 1000 inside the disposable job container.' >&2
+  exit 1
+}
+[[ -z ${DOCKER_HOST:-} ]] || {
+  echo 'CI Docker requires the default local endpoint.' >&2
+  exit 1
+}
+# Actions mounts the host socket by default. Detach that mount only in this
+# private mount namespace before binding the job's own daemon to the same path.
+if mountpoint -q /var/run/docker.sock; then
+  sudo -n umount /var/run/docker.sock
+fi
+[[ ! -S /var/run/docker.sock ]] || { echo 'Unexpected existing Docker socket.' >&2; exit 1; }
+# Delegate cgroup v2 domain controllers before dockerd creates child groups.
+# Follow Moby's DinD setup: internal processes must leave the parent first.
+# Moving PID 1 also lets later Actions docker-exec steps join the init leaf.
+sudo -n bash -euo pipefail <<'CGROUP'
+mkdir -p /sys/fs/cgroup/init
+for ((attempt = 0; attempt < 300; attempt++)); do
+  xargs -rn1 < /sys/fs/cgroup/cgroup.procs > /sys/fs/cgroup/init/cgroup.procs || :
+  if sed -e 's/ / +/g' -e 's/^/+/' < /sys/fs/cgroup/cgroup.controllers \
+      > /sys/fs/cgroup/cgroup.subtree_control; then
+    exit 0
+  fi
+  sleep 0.1
+done
+echo 'Could not delegate cgroup v2 controllers for nested Docker.' >&2
+exit 1
+CGROUP
+sudo -n install -d -m 755 /run/ratahq-ci
+printf '%s\n' '{"features":{"containerd-snapshotter":false},"storage-driver":"fuse-overlayfs"}' \
+  | sudo -n tee /run/ratahq-ci/daemon.json >/dev/null
+log=${RUNNER_TEMP:-/tmp}/ratahq-ci-dockerd.log
+nohup sudo -n dockerd --config-file=/run/ratahq-ci/daemon.json --host=unix:///var/run/docker.sock --group=ci \
+  --data-root=/var/lib/ratahq-ci-docker --exec-opt=native.cgroupdriver=cgroupfs \
+  >"$log" 2>&1 < /dev/null &
+for ((attempt = 0; attempt < 60; attempt++)); do
+  if docker info >/dev/null 2>&1; then
+    docker version
+    docker compose version
+    exit 0
+  fi
+  sleep 1
+done
+cat "$log" >&2
+exit 1
