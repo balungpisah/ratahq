@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Build or pull the repository-owned, content-addressed CI environment image.
+set -euo pipefail
+
+: "${GITHUB_OUTPUT:?GITHUB_OUTPUT must be set by GitHub Actions}"
+: "${GHCR_TOKEN:?GHCR_TOKEN must be set by the environment job}"
+: "${GITHUB_ACTOR:?GITHUB_ACTOR must be set by GitHub Actions}"
+: "${GITHUB_REPOSITORY:?GITHUB_REPOSITORY must be set by GitHub Actions}"
+
+export DOCKER_CONFIG
+DOCKER_CONFIG=$(mktemp -d)
+trap 'docker logout ghcr.io >/dev/null 2>&1 || true; rm -rf "$DOCKER_CONFIG"' EXIT
+
+repository="ghcr.io/${GITHUB_REPOSITORY,,}-ci"
+key=$(sha256sum \
+  ops/ci/environment.Dockerfile \
+  ops/ci/start-isolated-docker \
+  ops/ci/rustup-trust-pins.json | sha256sum | cut -d' ' -f1)
+tag="${repository}:env-${key}"
+
+printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+if ! docker pull "$tag"; then
+  docker build \
+    --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+    -f ops/ci/environment.Dockerfile \
+    -t "$tag" \
+    ops/ci
+  docker push "$tag"
+fi
+
+image=$(docker image inspect --format '{{index .RepoDigests 0}}' "$tag")
+[[ "$image" == "${repository}@sha256:"* ]] || {
+  echo "CI environment image has no content digest: $image" >&2
+  exit 1
+}
+printf 'image=%s\n' "$image" >> "$GITHUB_OUTPUT"
+printf 'CI_ENVIRONMENT_IMAGE=%s\n' "$image"
