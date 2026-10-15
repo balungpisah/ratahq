@@ -6,8 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
-# Pull-request code receives no write-capable token scopes. Every unspecified scope, including
-# packages and id-token, is none.
+# The workflow token defaults to read-only package access. The environment bootstrap job
+# explicitly requests packages: write so it can publish this repository's content-addressed CI
+# image; all other verification jobs inherit the read-only package and contents scopes below.
 permissions:
   contents: read
   packages: read
@@ -89,6 +90,8 @@ jobs:
     container: *job-environment
     timeout-minutes: 5
     steps:
+      - name: Start job-owned Docker
+        run: /usr/local/bin/start-isolated-docker
       - name: Check out admitted isolation script
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
