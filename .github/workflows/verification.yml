@@ -19,9 +19,9 @@ defaults:
 
 concurrency:
   group: ci-symbolic-verification-${{ github.ref }}
-  # A shared runner can be carrying an active database or release-adjacent check. Queue newer
-  # revisions instead of interrupting a running job and leaving its nested daemon behind.
-  cancel-in-progress: false
+  # Verification publishes nothing. A newer revision contains every earlier
+  # commit, so release both runner lanes instead of finishing stale heads.
+  cancel-in-progress: true
 
 env:
   POSTGRES_IMAGE: postgres:18.6-bookworm@sha256:3725f4e2499eef5134592b3b4ab79a543ed7f8e533b05b5b637af926630f6650
@@ -33,7 +33,7 @@ env:
 jobs:
   environment:
     name: Prepare disposable CI environment
-    runs-on: [self-hosted, Linux, X64, symbolic-shared]
+    runs-on: [self-hosted, Linux, X64, symbolic-shared, symbolic-vm]
     timeout-minutes: 20
     permissions:
       contents: read
@@ -63,7 +63,7 @@ jobs:
   isolation:
     name: Isolated Docker (${{ matrix.slot }})
     needs: [environment]
-    runs-on: [self-hosted, Linux, X64, symbolic-shared]
+    runs-on: [self-hosted, Linux, X64, symbolic-shared, symbolic-vm]
     container: &job-environment
       image: ${{ needs.environment.outputs.image }}
       credentials:
@@ -86,7 +86,7 @@ jobs:
 
   app-network-isolation:
     needs: [environment, isolation]
-    runs-on: [self-hosted, Linux, X64, symbolic-shared]
+    runs-on: [self-hosted, Linux, X64, symbolic-shared, symbolic-vm]
     container: *job-environment
     timeout-minutes: 5
     steps:
@@ -104,26 +104,17 @@ jobs:
 
   static-and-documentation:
     needs: [environment, isolation, app-network-isolation]
-    runs-on: [self-hosted, Linux, X64, symbolic-shared]
+    runs-on: [self-hosted, Linux, X64, symbolic-shared, symbolic-vm]
     container: *job-environment
     timeout-minutes: 45
     steps:
       - name: Start job-owned Docker
         run: /usr/local/bin/start-isolated-docker
-      - name: Install gate runtime dependencies
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends jq perl ripgrep python3-venv
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
           persist-credentials: false
           clean: true
-      - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
-        with:
-          components: rustfmt, clippy
-          toolchain: 1.97.1
       - name: Rust formatting, lint, and check
         run: |
           cargo fmt --all -- --check
@@ -143,7 +134,7 @@ jobs:
       # the build already trusts for every dependency.
       - name: Rust dependency vulnerability audit
         run: |
-          cargo install --locked cargo-audit
+          cargo audit --version
           cargo audit -f engine/Cargo.lock
           cargo audit -f experiments/standing-propagation-oracle/Cargo.lock
       # Intra-doc links rotted silently (15 warnings, none denied) until the
@@ -163,7 +154,7 @@ jobs:
 
   sdk-elixir:
     needs: [environment, isolation, app-network-isolation]
-    runs-on: [self-hosted, Linux, X64, symbolic-shared]
+    runs-on: [self-hosted, Linux, X64, symbolic-shared, symbolic-vm]
     container: *job-environment
     timeout-minutes: 10
     steps:
@@ -186,53 +177,33 @@ jobs:
 
   contextual-passport:
     needs: [environment, isolation, app-network-isolation]
-    runs-on: [self-hosted, Linux, X64, symbolic-shared]
+    runs-on: [self-hosted, Linux, X64, symbolic-shared, symbolic-vm]
     container: *job-environment
     timeout-minutes: 45
     steps:
       - name: Start job-owned Docker
         run: /usr/local/bin/start-isolated-docker
-      - name: Install gate runtime dependencies
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends jq perl ripgrep python3-venv
-          docker info >/dev/null
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
           persist-credentials: false
           clean: true
-      - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
-        with:
-          components: rustfmt, clippy
-          toolchain: 1.97.1
       - name: Contextual Passport Phase 5 aggregate
         run: python3 scripts/check_contextual_passport_v2_phase5.py --all
 
   production-consumer:
     needs: [environment, isolation, app-network-isolation]
-    runs-on: [self-hosted, Linux, X64, symbolic-shared]
+    runs-on: [self-hosted, Linux, X64, symbolic-shared, symbolic-vm]
     container: *job-environment
     timeout-minutes: 45
     steps:
       - name: Start job-owned Docker
         run: /usr/local/bin/start-isolated-docker
-      - name: Install gate runtime dependencies
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends jq perl ripgrep python3-venv
-          docker info >/dev/null
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
           persist-credentials: false
           clean: true
-      - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
-        with:
-          components: rustfmt, clippy
-          toolchain: 1.97.1
       - name: Install Python gate dependencies
         run: |
           python3 -m venv .ci-python
@@ -249,27 +220,17 @@ jobs:
 
   readiness:
     needs: [environment, isolation, app-network-isolation]
-    runs-on: [self-hosted, Linux, X64, symbolic-shared]
+    runs-on: [self-hosted, Linux, X64, symbolic-shared, symbolic-vm]
     container: *job-environment
     timeout-minutes: 45
     steps:
       - name: Start job-owned Docker
         run: /usr/local/bin/start-isolated-docker
-      - name: Install gate runtime dependencies
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends jq perl ripgrep python3-venv
-          docker info >/dev/null
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
           persist-credentials: false
           clean: true
-      - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
-        with:
-          components: rustfmt, clippy
-          toolchain: 1.97.1
       - name: Install Python gate dependencies
         run: |
           python3 -m venv .ci-python
@@ -280,25 +241,16 @@ jobs:
 
   coverage:
     needs: [environment, isolation, app-network-isolation]
-    runs-on: [self-hosted, Linux, X64, symbolic-shared]
+    runs-on: [self-hosted, Linux, X64, symbolic-shared, symbolic-vm]
     container: *job-environment
     timeout-minutes: 45
     steps:
       - name: Start job-owned Docker
         run: /usr/local/bin/start-isolated-docker
-      - name: Install gate runtime dependencies
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends jq perl ripgrep
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
           persist-credentials: false
           clean: true
-      - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
-        with:
-          components: rustfmt, clippy
-          toolchain: 1.97.1
       - name: Engine lib line-coverage gate
         run: bash scripts/check_coverage.sh
