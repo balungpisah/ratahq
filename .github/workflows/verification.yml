@@ -69,7 +69,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-      options: --privileged --cpus 3 --memory 12g --memory-swap 13g --pids-limit 8192
+      options: --privileged --cpus 4 --memory 13g --memory-swap 14g --pids-limit 8192
     timeout-minutes: 10
     strategy:
       fail-fast: false
