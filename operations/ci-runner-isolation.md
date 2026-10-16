@@ -6,7 +6,7 @@ image signing preserves its existing fresh-host contract on GitHub-hosted `ubunt
 alarms also run on GitHub-hosted `ubuntu-24.04`, so a Symbolic outage can still produce a signal.
 
 Symbolic has two pool slots (`symbolic-01` and `symbolic-02`) on an 8-CPU, 30 GiB host. Every
-verification job gets a disposable Ubuntu 24.04 container bounded to 3 CPUs, 12 GiB memory and
+verification job gets a disposable Ubuntu 24.04 container bounded to 4 CPUs, 13 GiB memory and
 8192 processes. The job starts its own nested Docker daemon after detaching the runner's default
 host socket. Docker storage, networks, and PostgreSQL fixtures therefore belong to that job and
 are removed with its container.
@@ -42,7 +42,7 @@ deployment continues to consume verified signed image digests from the hosted re
   false so a newer revision cannot interrupt an active nested daemon or database job.
 - Each application job uses `ops/ci/start-isolated-docker`, which detaches
   `/var/run/docker.sock`, delegates cgroup v2 controllers, and starts a FUSE-overlayfs daemon.
-  `ops/ci/verify-isolated-docker` proves the 3-CPU, 12 GiB, 8192-process bounds, nested child
+  `ops/ci/verify-isolated-docker` proves the 4-CPU, 13 GiB, 8192-process bounds, nested child
   limits, TCP-ready PostgreSQL, and owner-local Docker cgroup before application gates proceed.
 - The workflow keeps checkout SHA pins, `persist-credentials: false`, read-only contents, and
   all existing matrices, checks, action pins, and timeouts. The environment job overrides the

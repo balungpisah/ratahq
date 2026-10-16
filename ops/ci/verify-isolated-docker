@@ -8,8 +8,8 @@ if mountpoint -q /var/run/docker.sock; then
   exit 1
 fi
 read -r quota period < /sys/fs/cgroup/cpu.max
-[[ $quota != max && $quota -eq $((3 * period)) ]]
-[[ $(cat /sys/fs/cgroup/memory.max) == 12884901888 ]]
+[[ $quota != max && $quota -eq $((4 * period)) ]]
+[[ $(cat /sys/fs/cgroup/memory.max) == 13958643712 ]]
 [[ $(cat /sys/fs/cgroup/memory.swap.max) == 1073741824 ]]
 [[ $(cat /sys/fs/cgroup/pids.max) == 8192 ]]
 [[ -z $(docker ps -aq) ]]
