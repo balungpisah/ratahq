@@ -26,5 +26,13 @@ RUN python3 -c 'import json; p=json.load(open("/tmp/rustup-trust-pins.json"))["r
 
 COPY start-isolated-docker /usr/local/bin/start-isolated-docker
 RUN chmod 755 /usr/local/bin/start-isolated-docker
-ENV LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
+ENV LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 \
+    RUSTUP_HOME=/home/ci/.rustup CARGO_HOME=/home/ci/.cargo \
+    PATH=/home/ci/.cargo/bin:$PATH
 USER ci
+RUN rustup toolchain install 1.97.1 --profile minimal --component rustfmt,clippy \
+    && rustup default 1.97.1 \
+    && cargo install --locked --version 0.22.2 cargo-audit \
+    && rustc --version \
+    && cargo --version \
+    && cargo audit --version
