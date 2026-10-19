@@ -42,6 +42,77 @@ defmodule RatahqConsumer.Credentials do
     build(client_id, key_id, seed)
   end
 
+  @doc """
+  Generates a fresh credential for `client_id` / `key_id` with a random
+  32-byte Ed25519 seed — the pure-Elixir equivalent of
+  `ratahq-consumer key generate`.
+
+  Persist the result with `save/2`, which writes
+  `{"client_id","key_id","seed"}` at 0600 and never overwrites.
+  """
+  @spec generate(String.t(), String.t()) :: {:ok, t()} | {:error, RatahqConsumer.Error.t()}
+  def generate(client_id, key_id)
+      when is_binary(client_id) and is_binary(key_id) and client_id != "" and key_id != "" do
+    new(client_id, key_id, :crypto.strong_rand_bytes(32))
+  end
+
+  def generate(_client_id, _key_id), do: {:error, RatahqConsumer.Error.local(:invalid_credential)}
+
+  @doc "Returns the base64url (unpadded) verifying key — the half you hand to onboarding."
+  @spec verifying_key(t()) :: String.t()
+  def verifying_key(%__MODULE__{public_key: public_key}),
+    do: Base.url_encode64(public_key, padding: false)
+
+  @doc """
+  Writes the credential file (`{"client_id","key_id","seed"}`) at 0600.
+
+  Refuses to overwrite an existing path — a second seed does not replace the
+  approved credential, it produces a different, unapproved key. The seed is
+  base64url-encoded without padding to match `Credential::save_new`.
+  """
+  @spec save(t(), Path.t()) :: :ok | {:error, RatahqConsumer.Error.t()}
+  def save(%__MODULE__{} = credentials, path) do
+    body =
+      :json.encode(%{
+        "client_id" => credentials.client_id,
+        "key_id" => credentials.key_id,
+        "seed" => Base.url_encode64(extract_seed(credentials), padding: false)
+      })
+
+    case write_new(path, body) do
+      :ok ->
+        # chmod tightens a transient open-perms window; both failures surface
+        # as typed errors rather than raw :file.posix tuples.
+        case File.chmod(path, 0o600) do
+          :ok -> :ok
+          {:error, reason} -> {:error, RatahqConsumer.Error.local({:credential_file, reason})}
+        end
+
+      {:error, %RatahqConsumer.Error{}} = err ->
+        err
+    end
+  end
+
+  # OTP stores an ed25519 private key as seed || public; the first 32 bytes
+  # are the seed we must round-trip.
+  defp extract_seed(%__MODULE__{private_key: private_key})
+       when is_binary(private_key) and byte_size(private_key) == 64,
+       do: binary_part(private_key, 0, 32)
+
+  defp extract_seed(%__MODULE__{private_key: private_key})
+       when byte_size(private_key) == 32,
+       do: private_key
+
+  defp write_new(path, body) do
+    case File.open(path, [:write, :exclusive]) do
+      {:ok, io} ->
+        with :ok <- IO.binwrite(io, body), do: File.close(io)
+
+      {:error, reason} ->
+        {:error, RatahqConsumer.Error.local({:credential_file, reason})}
+    end
+  end
+
   defp build(client_id, key_id, seed)
        when is_binary(client_id) and is_binary(key_id) and byte_size(seed) == 32 do
     {public_key, private_key} = :crypto.generate_key(:eddsa, :ed25519, seed)
