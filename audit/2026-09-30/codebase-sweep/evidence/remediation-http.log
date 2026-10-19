@@ -1,0 +1,26 @@
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on build directory
+   Compiling ratahq-api v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-api)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.63s
+     Running tests/consumer_boundary_http.rs (engine/target/debug/deps/consumer_boundary_http-9fd2d7ed03a7be68)
+
+running 1 test
+{"code":null,"duration_ms":9,"event":"http-request","level":"info","method":"POST","request_id":"rqh-b79e2acf1de00f51","route":"/api/v1/token","status":200,"ts":1790722572.483929}
+{"code":null,"duration_ms":11,"event":"http-request","level":"info","method":"POST","request_id":"rqh-737af15a6b1614d1","route":"/api/v1/management/applications","status":200,"ts":1790722572.495181}
+{"code":null,"duration_ms":9,"event":"http-request","level":"info","method":"POST","request_id":"rqh-451e55b7439e3ddf","route":"/api/v1/token","status":200,"ts":1790722572.504845}
+{"code":null,"duration_ms":9,"event":"http-request","level":"info","method":"POST","request_id":"rqh-0e52895d67ad6562","route":"/api/v1/registration-requests","status":200,"ts":1790722572.513961}
+{"code":"registration-request-not-found","duration_ms":0,"event":"http-request","level":"warn","method":"GET","request_id":"rqh-5cb6d1375e1e80fb","route":"/api/v1/management/registration-requests/{request_id}","status":404,"ts":1790722572.514195}
+{"code":"registration-request-not-found","duration_ms":0,"event":"http-request","level":"warn","method":"POST","request_id":"rqh-0b6b355f94707a7a","route":"/api/v1/management/registration-requests/{request_id}/approve","status":404,"ts":1790722572.514563}
+{"code":"registration-request-not-found","duration_ms":0,"event":"http-request","level":"warn","method":"POST","request_id":"rqh-753e5e5ae7fbb55e","route":"/api/v1/management/registration-requests/{request_id}/refuse","status":404,"ts":1790722572.514977}
+{"code":"registration-request-not-found","duration_ms":0,"event":"http-request","level":"warn","method":"GET","request_id":"rqh-98880b26100c92e3","route":"/api/v1/management/registration-requests/{request_id}","status":404,"ts":1790722572.515162}
+{"code":"registration-request-not-found","duration_ms":0,"event":"http-request","level":"warn","method":"POST","request_id":"rqh-30a4af20808c6cdc","route":"/api/v1/management/registration-requests/{request_id}/approve","status":404,"ts":1790722572.515409}
+{"code":"registration-request-not-found","duration_ms":0,"event":"http-request","level":"warn","method":"POST","request_id":"rqh-00c223f62d6d4148","route":"/api/v1/management/registration-requests/{request_id}/refuse","status":404,"ts":1790722572.515628}
+{"code":null,"duration_ms":0,"event":"http-request","level":"info","method":"GET","request_id":"rqh-cb41efc426897043","route":"/api/v1/management/registration-requests","status":200,"ts":1790722572.515802}
+{"code":null,"duration_ms":0,"event":"http-request","level":"info","method":"GET","request_id":"rqh-8c42fc21d5dffe58","route":"/api/v1/management/registration-requests","status":200,"ts":1790722572.515913}
+{"code":null,"duration_ms":0,"event":"http-request","level":"info","method":"GET","request_id":"rqh-6bfad83300209694","route":"/api/v1/management/registration-requests","status":200,"ts":1790722572.516022}
+{"code":null,"duration_ms":0,"event":"http-request","level":"info","method":"GET","request_id":"rqh-e4e48a9b976fd2f5","route":"/api/v1/management/registration-requests","status":200,"ts":1790722572.516136}
+test foreign_registration_management_returns_uniform_not_found_over_http ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 0.07s
+

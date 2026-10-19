@@ -30,7 +30,7 @@
 //!   evidence records and lifecycle transitions are stored as exact canonical bytes the
 //!   store never parses, under identities and delivery keys it does judge: a record
 //!   identity is immutable, a delivery identity is idempotent, and every novel transition
-//!   compares and advances the target record's store-global lifecycle revision atomically with
+//!   compares and advances the target record's per-record lifecycle revision atomically with
 //!   its transition row, delivery binding, and journal event. A transition whose target record
 //!   is not stored refuses, and erasure replaces the content payload with a non-reconstructing
 //!   tombstone only when the authoritative erasure transition is already stored. Erasure
@@ -175,7 +175,12 @@ pub enum ContributionProjectionState {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContributionProjectionQuery {
-    pub scope_key: String,
+    /// The authorized contribution scopes this read selects, ordered: the caller's own scope
+    /// first, then each explicitly authorized source-application scope. Selection is the
+    /// union of claim rows whose `scope_key` names one of these keys; `matched_grant`,
+    /// `counts_by_type`, and `records` merge across all of them in one snapshot. Rows order
+    /// by `record_key` globally, so one `after_record_key` cursor paginates the union.
+    pub scope_keys: Vec<String>,
     pub grant_id: String,
     pub purpose: String,
     pub recipient: String,
@@ -206,6 +211,11 @@ pub struct ContributionProjectionPage {
 pub const MAX_CONTRIBUTION_RECORD_KEY_BYTES: usize = 1024;
 pub const MAX_CONTRIBUTION_RECORD_BYTES: usize = 1024 * 1024;
 pub const CONTRIBUTION_CHAIN_DOMAIN: &str = "ratahq-contribution-chain/1";
+
+/// Additional applications selected beyond the caller's own contribution scope.
+pub const MAX_PROJECTION_SOURCES: usize = 8;
+/// One caller scope plus every allowed foreign source.
+pub const MAX_PROJECTION_SCOPE_KEYS: usize = 1 + MAX_PROJECTION_SOURCES;
 
 /// Stored-payload budget for one contribution projection page. `limit` alone does not bound
 /// memory: one stored claim may be up to [`MAX_CONTRIBUTION_RECORD_BYTES`], so a 200-row page
@@ -304,7 +314,16 @@ pub fn check_contribution_projection_fields(
 pub fn check_contribution_projection_query(
     query: &ContributionProjectionQuery,
 ) -> Result<(), StoreError> {
-    check_contribution_record_key(&query.scope_key)?;
+    if query.scope_keys.is_empty() || query.scope_keys.len() > MAX_PROJECTION_SCOPE_KEYS {
+        return refused("contribution projection scope set must contain 1..=9 keys");
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for scope_key in &query.scope_keys {
+        check_contribution_record_key(scope_key)?;
+        if !seen.insert(scope_key) {
+            return refused("contribution projection scope keys must be distinct");
+        }
+    }
     check_contribution_projection_text(&query.grant_id, "grant id", MAX_STORE_KEY_BYTES)?;
     check_contribution_projection_purpose(&query.purpose)?;
     check_contribution_projection_text(&query.recipient, "recipient", MAX_STORE_KEY_BYTES)?;
@@ -474,14 +493,18 @@ pub enum StoreEvent {
         artifact_sha256: String,
         manifest_sha256: String,
     },
-    /// One Contextual Passport v2 evidence record was stored under its immutable identity.
+    /// One Contextual Passport v2 evidence record was stored under its immutable
+    /// `(tenant_id, record_kind, record_id)` identity.
     EvidenceRecordStored {
+        tenant_id: String,
         record_kind: String,
         record_id: String,
         record_sha256: String,
     },
-    /// One v2 evidence lifecycle transition was stored, targeting an already-stored record.
+    /// One v2 evidence lifecycle transition was stored, targeting an already-stored
+    /// record in the same tenant partition.
     EvidenceTransitionStored {
+        tenant_id: String,
         transition_id: String,
         target_kind: String,
         target_id: String,
@@ -491,6 +514,7 @@ pub enum StoreEvent {
     /// tombstone under an already-stored erasure transition. Identity and delivery binding
     /// survive; content does not.
     EvidenceRecordErased {
+        tenant_id: String,
         record_kind: String,
         record_id: String,
         erasure_transition_id: String,
@@ -502,6 +526,45 @@ pub enum StoreEvent {
         tenant_id: String,
         roster_sha256: String,
     },
+}
+
+impl StoreEvent {
+    /// The tenant partition the event belongs to, when it carries one. Evidence record,
+    /// transition, erasure, and continuity-roster events are tenant-scoped; every other
+    /// event is store-global and returns `None`.
+    ///
+    /// Tenant-scoped events are the ones [`EvidenceV2Store::tenant_journal`] serves: each
+    /// append assigns them a per-tenant `tenant_sequence` in commit order so one tenant's
+    /// history can be paged, verified gapless, and fenced without scanning or advancing
+    /// on every other tenant's writes or on store-global bookkeeping.
+    pub fn tenant_id(&self) -> Option<&str> {
+        match self {
+            Self::EvidenceRecordStored { tenant_id, .. }
+            | Self::EvidenceTransitionStored { tenant_id, .. }
+            | Self::EvidenceRecordErased { tenant_id, .. }
+            | Self::ContinuityRosterReplaced { tenant_id, .. } => Some(tenant_id),
+            Self::RosterReplaced { .. }
+            | Self::ServiceSnapshotReplaced { .. }
+            | Self::SnapshotStored { .. }
+            | Self::ManifestStored { .. }
+            | Self::ArtifactStored { .. } => None,
+        }
+    }
+}
+
+/// One journal record in a single tenant's evidence stream.
+///
+/// `tenant_sequence` is the gapless per-tenant coordinate assigned at commit order over
+/// tenant-scoped events only (see [`StoreEvent::tenant_id`]); `record` is the underlying
+/// journal row, whose `sequence` is the global coordinate. Tenant sequences are dense in
+/// exactly the way global sequences are, scoped: two observations of one tenant's stream
+/// with equal high waters saw the identical history, and a removed or reordered middle
+/// row produces a gap a verifier refuses rather than reads past.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TenantJournalRecord {
+    pub tenant_sequence: u64,
+    pub record: JournalRecord,
 }
 
 /// Encoded authority budget for the 512 MiB deployment. Staging, decoding and signing
@@ -544,7 +607,7 @@ pub const MAX_JOURNAL_PAGE: usize = 10_000;
 /// Greatest number of expired operation rows one committed service write deletes.
 /// Pruning is amortized: a backlog older than the service horizon drains oldest-first
 /// over later commits instead of stalling one commit, while expiry still releases
-/// operation identifiers immediately (see [`Store::put_service_snapshot_and_operation`]).
+/// operation identifiers immediately (see [`ServiceStateStore::put_service_snapshot_and_operation`]).
 pub const MAX_OPERATION_PURGE_PER_COMMIT: usize = 1_000;
 
 /// The largest v2 evidence record or lifecycle transition payload this store will hold.
@@ -701,6 +764,14 @@ pub struct BusinessEventSummary {
     pub subject_count: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_presentation_grant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient: Option<String>,
 }
 
 /// A committed, secret-free business history row. `event_position` is assigned by the store;
@@ -839,7 +910,7 @@ pub struct BusinessHistoryPage {
 ///
 /// Grouping the inputs borrows the caller's staged bytes without allocating or copying them.
 /// `expected` fences the service revision, while `expected_record_count` fences the ledger.
-/// History is supplied separately to [`Store::put_service_snapshot_and_operation_with_history`].
+/// History is supplied separately to [`ServiceStateStore::put_service_snapshot_and_operation_with_history`].
 #[derive(Clone, Copy, Debug)]
 pub struct ServiceOperationWrite<'a> {
     pub snapshot: &'a SealedServiceSnapshot,
@@ -917,6 +988,10 @@ pub enum EvidencePayload {
 /// the record is admitted and advances exactly once with each newly stored transition.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StoredEvidenceRecord {
+    /// The tenant partition this record's identity is scoped to. Equals
+    /// `delivery.tenant_id`: the partition and the delivery binding share the tenant
+    /// coordinate by construction, and a stored row where they disagree is corruption.
+    pub tenant_id: String,
     pub record_kind: String,
     pub record_id: String,
     /// `sha256:<hex>` over the record bytes as first stored. Retained after erasure as the
@@ -925,8 +1000,10 @@ pub struct StoredEvidenceRecord {
     pub record_sha256: String,
     pub delivery: EvidenceDeliveryKey,
     pub payload: EvidencePayload,
-    /// Monotonic compare-and-swap fence local to `(record_kind, record_id)`. This is not
-    /// an operator snapshot revision and the record identity remains store-global.
+    /// Monotonic compare-and-swap fence local to `(tenant_id, record_kind, record_id)`.
+    /// This is not an operator snapshot revision and the record identity is
+    /// tenant-partitioned: two tenants may each hold the same `(record_kind, record_id)`
+    /// with independent revisions.
     pub lifecycle_revision: u64,
     /// `sha256:<hex>` over the tombstone bytes, present exactly when the payload is
     /// [`EvidencePayload::Erased`] and `None` while the record bytes are held. The tombstone
@@ -955,6 +1032,10 @@ pub struct EvidenceTransitionEnvelope {
 /// erased: they are the authority under which record content is erased.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StoredEvidenceTransition {
+    /// The tenant partition this transition's identity is scoped to. Equals
+    /// `delivery.tenant_id`: the partition and the delivery binding share the tenant
+    /// coordinate by construction, and a stored row where they disagree is corruption.
+    pub tenant_id: String,
     pub transition_id: String,
     pub target_kind: String,
     pub target_id: String,
@@ -964,9 +1045,12 @@ pub struct StoredEvidenceTransition {
 }
 
 /// An erasure request: replace one stored record's content payload with a tombstone under
-/// an already-stored erasure transition targeting exactly that record.
+/// an already-stored erasure transition targeting exactly that record. The request is
+/// resolved inside `tenant_id`'s partition only — the record, the transition, and the
+/// tombstone all belong to the same tenant.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EvidenceErasureRequest {
+    pub tenant_id: String,
     pub record_kind: String,
     pub record_id: String,
     pub erasure_transition_id: String,
@@ -993,7 +1077,7 @@ pub struct SealedContinuityRoster {
 }
 
 /// A stored continuity roster together with the revision it was read at. The revision is the
-/// compare-and-set fence [`Store::put_continuity_roster`] writes against, exactly like
+/// compare-and-set fence [`EvidenceV2Store::put_continuity_roster`] writes against, exactly like
 /// [`StoredServiceSnapshot`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StoredContinuityRoster {
@@ -1050,8 +1134,23 @@ pub fn continuity_signature_shape_cases() -> [ContinuitySignatureShapeCase; 6] {
 }
 
 /// The persistence contract. Async so network-backed adapters fit; the in-memory reference
-/// resolves immediately. Implementations must be `Send + Sync`.
-pub trait Store: Send + Sync {
+/// resolves immediately. `Store` composes the four domain sub-traits: any type that
+/// implements [`EngineArtifactStore`], [`ServiceStateStore`], [`ContributionLedgerStore`]
+/// and [`EvidenceV2Store`] is a `Store` through the blanket implementation below, so
+/// consumers keep `S: Store` bounds while adapters implement each domain trait directly.
+/// Implementations must be `Send + Sync`, which every domain sub-trait already requires.
+pub trait Store:
+    EngineArtifactStore + ServiceStateStore + ContributionLedgerStore + EvidenceV2Store
+{
+}
+
+impl<T> Store for T where
+    T: EngineArtifactStore + ServiceStateStore + ContributionLedgerStore + EvidenceV2Store
+{
+}
+
+/// Domain sub-trait for Level-A engine artifacts, observation snapshots, manifests, and journals.
+pub trait EngineArtifactStore: Send + Sync {
     /// Replace the operator's current roster whole, journalling the replacement.
     fn put_roster(
         &self,
@@ -1062,107 +1161,6 @@ pub trait Store: Send + Sync {
         &self,
         operator: &OperatorPrincipal,
     ) -> impl Future<Output = Result<Option<FirstPartyControlRoster>, StoreError>> + Send;
-
-    /// Publish the complete opaque service state under the operator's sole revision authority,
-    /// replacing it whole and journalling the replacement. Empty or oversized bytes refuse.
-    ///
-    /// `expected` fences the write: `None` means "no row yet", `Some(r)` means "the row is at
-    /// revision `r`". A mismatch refuses with [`StoreError::RevisionConflict`] and writes
-    /// nothing, so a second writer cannot silently discard the first one's state. A successful
-    /// write assigns exactly revision 1 when `expected` is `None`, or exactly `r + 1` when
-    /// `expected` is `Some(r)`; revision exhaustion refuses without writing. The returned value
-    /// is that exact newly assigned revision. Callers may therefore bind a staged snapshot to its
-    /// publication revision before issuing the compare-and-set.
-    fn put_service_snapshot(
-        &self,
-        operator: &OperatorPrincipal,
-        snapshot: &SealedServiceSnapshot,
-        expected: Option<SnapshotRevision>,
-    ) -> impl Future<Output = Result<SnapshotRevision, StoreError>> + Send;
-
-    fn get_service_snapshot(
-        &self,
-        operator: &OperatorPrincipal,
-    ) -> impl Future<Output = Result<Option<StoredServiceSnapshot>, StoreError>> + Send;
-
-    /// Atomically publish one complete service candidate and its immutable operation result.
-    /// An exact existing operation returns its original bytes and leaves the service revision
-    /// unchanged. `prune_before` is a service-proven horizon, not a store clock decision.
-    /// Contribution rows append in the same transaction, fenced by `expected_record_count`.
-    /// Existing operation replay writes nothing, including no contribution rows.
-    /// An operation identifier may name only one retained operation key per operator;
-    /// attempting to bind it to another key refuses atomically with `RecordRefused`.
-    /// Pruning is amortized: each committed write deletes up to
-    /// [`MAX_OPERATION_PURGE_PER_COMMIT`] of this operator's rows older than the horizon,
-    /// oldest first, so expired rows may stay readable until a later commit drains them.
-    /// Expiry never waits for that drain to release an identifier or a key: rebinding an
-    /// id whose only binding is expired succeeds on the same commit, and an operation key
-    /// whose stored row is expired neither replays nor conflicts but commits fresh. Point reads
-    /// ([`Store::get_operation`], [`Store::get_operation_by_id`]) do not know the horizon,
-    /// so the service filters expired rows out of what it serves.
-    fn put_service_snapshot_and_operation(
-        &self,
-        operator: &OperatorPrincipal,
-        write: ServiceOperationWrite<'_>,
-    ) -> impl Future<Output = Result<AtomicServiceOperationOutcome, StoreError>> + Send;
-
-    /// Read the operator's complete append-only contribution ledger in sequence order,
-    /// refusing byte-digest, sequence-continuity or per-row chain-head mismatches.
-    fn list_contribution_records(
-        &self,
-        operator: &OperatorPrincipal,
-    ) -> impl Future<Output = Result<Vec<StoredContributionRecord>, StoreError>> + Send;
-
-    /// Read the last contribution row's head after verifying its byte digest.
-    fn contribution_chain_head(
-        &self,
-        operator: &OperatorPrincipal,
-    ) -> impl Future<Output = Result<Option<ContributionChainHead>, StoreError>> + Send;
-
-    /// Read the highest-sequence row for this identity, verifying its byte digest.
-    fn latest_contribution_record(
-        &self,
-        operator: &OperatorPrincipal,
-        kind: ContributionRecordKind,
-        record_key: &str,
-    ) -> impl Future<Output = Result<Option<StoredContributionRecord>, StoreError>> + Send;
-
-    /// Read the lowest-sequence row in this scope, verifying its byte digest.
-    fn first_contribution_record_in_scope(
-        &self,
-        operator: &OperatorPrincipal,
-        kind: ContributionRecordKind,
-        scope_key: &str,
-    ) -> impl Future<Output = Result<Option<StoredContributionRecord>, StoreError>> + Send;
-
-    /// Select latest claim versions in one coherent snapshot. Match scope, grant, purpose,
-    /// recipient and overlapping consent period before checking eligibility. Confidential
-    /// claims are eligible only for safety; activity must lie within the requested period.
-    /// Counts ignore the cursor; rows are ordered by record key using Rust byte ordering
-    /// and bounded to limit + 1 and by [`contribution_projection_row_admitted`], so the page
-    /// is a prefix of the selection whose payload bytes stay bounded. Rows past that bound
-    /// must not be fetched or decoded. Verify every returned payload's digest. Return the operator
-    /// snapshot revision from that same snapshot, including when the selection is empty.
-    fn contribution_projection(
-        &self,
-        operator: &OperatorPrincipal,
-        query: &ContributionProjectionQuery,
-    ) -> impl Future<Output = Result<ContributionProjectionPage, StoreError>> + Send;
-
-    /// Read a supported operation result in the authenticated service operator's partition.
-    fn get_operation(
-        &self,
-        operator: &OperatorPrincipal,
-        key: &OperationKey,
-    ) -> impl Future<Output = Result<Option<OperationRecord>, StoreError>> + Send;
-
-    /// Read a retained operation by its operator-scoped public identifier, verifying exact
-    /// result bytes. Unknown or pruned identifiers return `None`; invalid identifiers refuse.
-    fn get_operation_by_id(
-        &self,
-        operator: &OperatorPrincipal,
-        operation_id: &str,
-    ) -> impl Future<Output = Result<Option<OperationRecord>, StoreError>> + Send;
 
     /// Store one structurally valid snapshot immutably, keyed by (consumer, epoch).
     /// Identical content is idempotent; different content under the same key refuses.
@@ -1220,172 +1218,87 @@ pub trait Store: Send + Sync {
     /// high waters observed the identical journal: nothing can change or vanish
     /// beneath the water mark. Seal, rebuild, and derivation guards compare this
     /// instead of loading every event; hot staleness probes use the cheaper
-    /// [`Store::journal_head`].
+    /// [`EngineArtifactStore::journal_head`].
     fn journal_high_water(&self) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
     /// Greatest committed journal sequence, or 0 when the journal is empty, WITHOUT the
-    /// gapless verification [`Store::journal_high_water`] performs.
+    /// gapless verification [`EngineArtifactStore::journal_high_water`] performs.
     ///
     /// Adapters answer from the sequence key alone, so the probe stays cheap however long
     /// the journal grows. Because the journal is append-only and every append takes the
     /// next sequence, two reads with equal heads still observed the identical journal.
     /// Use it only for staleness comparisons on hot paths; anything that seals, rebuilds,
-    /// or attests to the journal must use the verified [`Store::journal_high_water`].
-    /// The default delegates to the verified probe.
+    /// or attests to the journal must use the verified
+    /// [`EngineArtifactStore::journal_high_water`]. The default delegates to the verified
+    /// probe.
     fn journal_head(&self) -> impl Future<Output = Result<u64, StoreError>> + Send {
         self.journal_high_water()
     }
+}
 
-    /// Store one v2 evidence record immutably under its `(record_kind, record_id)`
-    /// identity, binding its delivery identity to the content digest.
+/// Domain sub-trait for sealed composite service snapshots, atomic operations, history,
+/// registration archives, and status challenges.
+pub trait ServiceStateStore: Send + Sync {
+    /// Publish the complete opaque service state under the operator's sole revision
+    /// authority, replacing it whole and journalling the replacement. Empty or oversized
+    /// bytes refuse.
     ///
-    /// Semantics, in order of judgement:
-    /// - an already-bound delivery identity with this exact content is
-    ///   [`EvidencePutOutcome::DuplicateDelivery`], an idempotent no-op;
-    /// - an already-bound delivery identity with different content is
-    ///   [`StoreError::IdempotencyConflict`];
-    /// - an existing record identity under a different delivery identity refuses: a
-    ///   record is admitted once, and a second admission under a new key would be the
-    ///   duplication influence cannot multiply through;
-    /// - an existing record identity with different bytes is
-    ///   [`StoreError::ImmutableConflict`]; an erased record identity refuses any
-    ///   re-admission;
-    /// - otherwise the record is stored and journalled.
-    fn put_evidence_record(
+    /// `expected` fences the write: `None` means "no row yet", `Some(r)` means "the row
+    /// is at revision `r`". A mismatch refuses with [`StoreError::RevisionConflict`] and
+    /// writes nothing, so a second writer cannot silently discard the first one's state.
+    /// A successful write assigns exactly revision 1 when `expected` is `None`, or
+    /// exactly `r + 1` when `expected` is `Some(r)`; revision exhaustion refuses without
+    /// writing. The returned value is that exact newly assigned revision. Callers may
+    /// therefore bind a staged snapshot to its publication revision before issuing the
+    /// compare-and-set.
+    fn put_service_snapshot(
         &self,
-        envelope: &EvidenceRecordEnvelope,
-    ) -> impl Future<Output = Result<EvidencePutOutcome, StoreError>> + Send {
-        async move {
-            let _ = (self, envelope);
-            Err(v2_evidence_unsupported())
-        }
-    }
-
-    /// Read one stored v2 evidence record. Reads fail closed: an available payload whose
-    /// digest no longer re-derives is reported as [`StoreError::Backend`], never returned.
-    fn get_evidence_record(
-        &self,
-        record_kind: &str,
-        record_id: &str,
-    ) -> impl Future<Output = Result<Option<StoredEvidenceRecord>, StoreError>> + Send {
-        async move {
-            let _ = (self, record_kind, record_id);
-            Err(v2_evidence_unsupported())
-        }
-    }
-
-    /// List every stored v2 evidence record, for complete-set rebuild cross-checks.
-    fn list_evidence_records(
-        &self,
-    ) -> impl Future<Output = Result<Vec<StoredEvidenceRecord>, StoreError>> + Send {
-        async move {
-            let _ = self;
-            Err(v2_evidence_unsupported())
-        }
-    }
-
-    /// Store one v2 evidence lifecycle transition immutably under its `transition_id`,
-    /// binding its delivery identity. Exact duplicate delivery replays are no-ops even when
-    /// their expected revision is stale. Otherwise the target record must exist and its
-    /// per-record lifecycle revision must equal `expected_lifecycle_revision`; mismatch is
-    /// [`StoreError::RevisionConflict`]. A new transition, delivery binding, journal event,
-    /// and revision increment are one atomic effect. Transitions are never erased.
-    fn put_evidence_transition(
-        &self,
-        envelope: &EvidenceTransitionEnvelope,
-    ) -> impl Future<Output = Result<EvidencePutOutcome, StoreError>> + Send {
-        async move {
-            let _ = (self, envelope);
-            Err(v2_evidence_unsupported())
-        }
-    }
-
-    fn get_evidence_transition(
-        &self,
-        transition_id: &str,
-    ) -> impl Future<Output = Result<Option<StoredEvidenceTransition>, StoreError>> + Send {
-        async move {
-            let _ = (self, transition_id);
-            Err(v2_evidence_unsupported())
-        }
-    }
-
-    /// List every stored v2 evidence lifecycle transition.
-    fn list_evidence_transitions(
-        &self,
-    ) -> impl Future<Output = Result<Vec<StoredEvidenceTransition>, StoreError>> + Send {
-        async move {
-            let _ = self;
-            Err(v2_evidence_unsupported())
-        }
-    }
-
-    /// Replace one stored record's content payload with the request's tombstone bytes.
-    ///
-    /// Refuses unless the named erasure transition is stored and targets exactly the named
-    /// record, and the record itself is stored. Erasure is terminal and idempotent: the
-    /// same tombstone again is a no-op, a different tombstone is
-    /// [`StoreError::ImmutableConflict`], and the delivery binding survives so a
-    /// byte-identical redelivery after erasure still resolves as a duplicate delivery.
-    fn erase_evidence_record(
-        &self,
-        request: &EvidenceErasureRequest,
-    ) -> impl Future<Output = Result<(), StoreError>> + Send {
-        async move {
-            let _ = (self, request);
-            Err(v2_evidence_unsupported())
-        }
-    }
-
-    /// The digest one delivery identity is currently bound to, if any. Delivery bindings
-    /// survive erasure: they exist for invalidation safety, not for content.
-    fn get_evidence_delivery(
-        &self,
-        delivery: &EvidenceDeliveryKey,
-    ) -> impl Future<Output = Result<Option<String>, StoreError>> + Send {
-        async move {
-            let _ = (self, delivery);
-            Err(v2_evidence_unsupported())
-        }
-    }
-
-    /// Replace one tenant's sealed canonical-continuity roster whole, journalling the
-    /// replacement. Current state exactly like a first-party control roster: the newest
-    /// roster wins and history is in the journal. Bytes are stored verbatim and never
-    /// interpreted; empty or oversized bytes refuse, and the detached governor signature
-    /// must be exactly 128 lowercase hex characters. Shape is judged before the write
-    /// (and before the compare-and-set fence) so a malformed signature is
-    /// [`StoreError::RecordRefused`], never an incidental backend constraint failure.
-    /// Cryptographic verification stays with the owning service.
-    ///
-    /// `expected` fences the write exactly like [`Store::put_service_snapshot`]: `None`
-    /// means "no row yet", `Some(r)` means "the row is at revision `r`". A mismatch refuses
-    /// with [`StoreError::RevisionConflict`] and writes nothing, and the comparison happens
-    /// inside the same store transaction as the write, so a second publisher cannot silently
-    /// discard the first one's roster. A successful write assigns exactly revision 1 when
-    /// `expected` is `None`, or exactly `r + 1` when `expected` is `Some(r)`; that exact new
-    /// revision is returned.
-    fn put_continuity_roster(
-        &self,
-        tenant_id: &str,
-        roster: &SealedContinuityRoster,
+        operator: &OperatorPrincipal,
+        snapshot: &SealedServiceSnapshot,
         expected: Option<SnapshotRevision>,
-    ) -> impl Future<Output = Result<SnapshotRevision, StoreError>> + Send {
-        async move {
-            let _ = (self, tenant_id, roster, expected);
-            Err(v2_evidence_unsupported())
-        }
-    }
+    ) -> impl Future<Output = Result<SnapshotRevision, StoreError>> + Send;
 
-    fn get_continuity_roster(
+    fn get_service_snapshot(
         &self,
-        tenant_id: &str,
-    ) -> impl Future<Output = Result<Option<StoredContinuityRoster>, StoreError>> + Send {
-        async move {
-            let _ = (self, tenant_id);
-            Err(v2_evidence_unsupported())
-        }
-    }
+        operator: &OperatorPrincipal,
+    ) -> impl Future<Output = Result<Option<StoredServiceSnapshot>, StoreError>> + Send;
+
+    /// Atomically publish one complete service candidate and its immutable operation
+    /// result. An exact existing operation returns its original bytes and leaves the
+    /// service revision unchanged. `prune_before` is a service-proven horizon, not a
+    /// store clock decision. Contribution rows append in the same transaction, fenced by
+    /// `expected_record_count`. Existing operation replay writes nothing, including no
+    /// contribution rows. An operation identifier may name only one retained operation
+    /// key per operator; attempting to bind it to another key refuses atomically with
+    /// `RecordRefused`. Pruning is amortized: each committed write deletes up to
+    /// [`MAX_OPERATION_PURGE_PER_COMMIT`] of this operator's rows older than the horizon,
+    /// oldest first, so expired rows may stay readable until a later commit drains them.
+    /// Expiry never waits for that drain to release an identifier or a key: rebinding an
+    /// id whose only binding is expired succeeds on the same commit, and an operation key
+    /// whose stored row is expired neither replays nor conflicts but commits fresh. Point
+    /// reads ([`ServiceStateStore::get_operation`],
+    /// [`ServiceStateStore::get_operation_by_id`]) do not know the horizon, so the
+    /// service filters expired rows out of what it serves.
+    fn put_service_snapshot_and_operation(
+        &self,
+        operator: &OperatorPrincipal,
+        write: ServiceOperationWrite<'_>,
+    ) -> impl Future<Output = Result<AtomicServiceOperationOutcome, StoreError>> + Send;
+
+    /// Read a supported operation result in the authenticated service operator's partition.
+    fn get_operation(
+        &self,
+        operator: &OperatorPrincipal,
+        key: &OperationKey,
+    ) -> impl Future<Output = Result<Option<OperationRecord>, StoreError>> + Send;
+
+    /// Read a retained operation by its operator-scoped public identifier, verifying exact
+    /// result bytes. Unknown or pruned identifiers return `None`; invalid identifiers refuse.
+    fn get_operation_by_id(
+        &self,
+        operator: &OperatorPrincipal,
+        operation_id: &str,
+    ) -> impl Future<Output = Result<Option<OperationRecord>, StoreError>> + Send;
 
     /// Publish the complete service candidate, immutable operation result, contribution rows,
     /// and secret-free business events as one durable effect. The default implementation delegates
@@ -1585,6 +1498,283 @@ pub trait Store: Send + Sync {
     }
 }
 
+/// Domain sub-trait for append-only contribution records and Passport projection reads.
+pub trait ContributionLedgerStore: Send + Sync {
+    /// Read the operator's complete append-only contribution ledger in sequence order,
+    /// refusing byte-digest, sequence-continuity or per-row chain-head mismatches.
+    fn list_contribution_records(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> impl Future<Output = Result<Vec<StoredContributionRecord>, StoreError>> + Send;
+
+    /// Read the last contribution row's head after verifying its byte digest.
+    fn contribution_chain_head(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> impl Future<Output = Result<Option<ContributionChainHead>, StoreError>> + Send;
+
+    /// Read the highest-sequence row for this identity, verifying its byte digest.
+    fn latest_contribution_record(
+        &self,
+        operator: &OperatorPrincipal,
+        kind: ContributionRecordKind,
+        record_key: &str,
+    ) -> impl Future<Output = Result<Option<StoredContributionRecord>, StoreError>> + Send;
+
+    /// Read the lowest-sequence row in this scope, verifying its byte digest.
+    fn first_contribution_record_in_scope(
+        &self,
+        operator: &OperatorPrincipal,
+        kind: ContributionRecordKind,
+        scope_key: &str,
+    ) -> impl Future<Output = Result<Option<StoredContributionRecord>, StoreError>> + Send;
+
+    /// Select latest claim versions in one coherent snapshot. Match scope, grant, purpose,
+    /// recipient and overlapping consent period before checking eligibility. Confidential
+    /// claims are eligible only for safety; activity must lie within the requested period.
+    /// Counts ignore the cursor; rows are ordered by record key using Rust byte ordering
+    /// and bounded to limit + 1 and by [`contribution_projection_row_admitted`], so the page
+    /// is a prefix of the selection whose payload bytes stay bounded. Rows past that bound
+    /// must not be fetched or decoded. Verify every returned payload's digest. Return the operator
+    /// snapshot revision from that same snapshot, including when the selection is empty.
+    fn contribution_projection(
+        &self,
+        operator: &OperatorPrincipal,
+        query: &ContributionProjectionQuery,
+    ) -> impl Future<Output = Result<ContributionProjectionPage, StoreError>> + Send;
+}
+
+/// Domain sub-trait for Contextual Passport v2 evidence records, transitions, and
+/// continuity rosters. Every method is tenant-partitioned: record and transition
+/// identities carry `tenant_id`, reads and lists name the partition explicitly, and no
+/// call ever crosses a tenant boundary.
+pub trait EvidenceV2Store: Send + Sync {
+    /// Store one v2 evidence record immutably under its `(tenant_id, record_kind,
+    /// record_id)` identity, binding its delivery identity to the content digest. The
+    /// tenant partition is `envelope.delivery.tenant_id`.
+    ///
+    /// Semantics, in order of judgement:
+    /// - an already-bound delivery identity with this exact content is
+    ///   [`EvidencePutOutcome::DuplicateDelivery`], an idempotent no-op;
+    /// - an already-bound delivery identity with different content is
+    ///   [`StoreError::IdempotencyConflict`];
+    /// - an existing record identity under a different delivery identity refuses: a
+    ///   record is admitted once, and a second admission under a new key would be the
+    ///   duplication influence cannot multiply through;
+    /// - an existing record identity with different bytes is
+    ///   [`StoreError::ImmutableConflict`]; an erased record identity refuses any
+    ///   re-admission;
+    /// - otherwise the record is stored and journalled.
+    fn put_evidence_record(
+        &self,
+        envelope: &EvidenceRecordEnvelope,
+    ) -> impl Future<Output = Result<EvidencePutOutcome, StoreError>> + Send {
+        async move {
+            let _ = (self, envelope);
+            Err(v2_evidence_unsupported())
+        }
+    }
+
+    /// Read one stored v2 evidence record from `tenant_id`'s partition. Reads fail
+    /// closed: an available payload whose digest no longer re-derives is reported as
+    /// [`StoreError::Backend`], never returned.
+    fn get_evidence_record(
+        &self,
+        tenant_id: &str,
+        record_kind: &str,
+        record_id: &str,
+    ) -> impl Future<Output = Result<Option<StoredEvidenceRecord>, StoreError>> + Send {
+        async move {
+            let _ = (self, tenant_id, record_kind, record_id);
+            Err(v2_evidence_unsupported())
+        }
+    }
+
+    /// List every stored v2 evidence record in `tenant_id`'s partition, for complete-set
+    /// rebuild cross-checks.
+    fn list_evidence_records(
+        &self,
+        tenant_id: &str,
+    ) -> impl Future<Output = Result<Vec<StoredEvidenceRecord>, StoreError>> + Send {
+        async move {
+            let _ = (self, tenant_id);
+            Err(v2_evidence_unsupported())
+        }
+    }
+
+    /// Store one v2 evidence lifecycle transition immutably under its `(tenant_id,
+    /// transition_id)` identity, binding its delivery identity. The tenant partition is
+    /// `envelope.delivery.tenant_id`. Exact duplicate delivery replays are no-ops even
+    /// when their expected revision is stale. Otherwise the target record must exist in
+    /// the same partition and its per-record lifecycle revision must equal
+    /// `expected_lifecycle_revision`; mismatch is [`StoreError::RevisionConflict`]. A new
+    /// transition, delivery binding, journal event, and revision increment are one atomic
+    /// effect. Transitions are never erased.
+    fn put_evidence_transition(
+        &self,
+        envelope: &EvidenceTransitionEnvelope,
+    ) -> impl Future<Output = Result<EvidencePutOutcome, StoreError>> + Send {
+        async move {
+            let _ = (self, envelope);
+            Err(v2_evidence_unsupported())
+        }
+    }
+
+    /// Read one stored v2 evidence lifecycle transition from `tenant_id`'s partition.
+    fn get_evidence_transition(
+        &self,
+        tenant_id: &str,
+        transition_id: &str,
+    ) -> impl Future<Output = Result<Option<StoredEvidenceTransition>, StoreError>> + Send {
+        async move {
+            let _ = (self, tenant_id, transition_id);
+            Err(v2_evidence_unsupported())
+        }
+    }
+
+    /// List every stored v2 evidence lifecycle transition in `tenant_id`'s partition.
+    fn list_evidence_transitions(
+        &self,
+        tenant_id: &str,
+    ) -> impl Future<Output = Result<Vec<StoredEvidenceTransition>, StoreError>> + Send {
+        async move {
+            let _ = (self, tenant_id);
+            Err(v2_evidence_unsupported())
+        }
+    }
+
+    /// Replace one stored record's content payload with the request's tombstone bytes,
+    /// inside `request.tenant_id`'s partition.
+    ///
+    /// Refuses unless the named erasure transition is stored in the same partition and
+    /// targets exactly the named record, and the record itself is stored. Erasure is
+    /// terminal and idempotent: the same tombstone again is a no-op, a different tombstone
+    /// is [`StoreError::ImmutableConflict`], and the delivery binding survives so a
+    /// byte-identical redelivery after erasure still resolves as a duplicate delivery.
+    fn erase_evidence_record(
+        &self,
+        request: &EvidenceErasureRequest,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        async move {
+            let _ = (self, request);
+            Err(v2_evidence_unsupported())
+        }
+    }
+
+    /// The digest one delivery identity is currently bound to, if any. Delivery bindings
+    /// survive erasure: they exist for invalidation safety, not for content. The key
+    /// already carries `tenant_id`.
+    fn get_evidence_delivery(
+        &self,
+        delivery: &EvidenceDeliveryKey,
+    ) -> impl Future<Output = Result<Option<String>, StoreError>> + Send {
+        async move {
+            let _ = (self, delivery);
+            Err(v2_evidence_unsupported())
+        }
+    }
+
+    /// Replace one tenant's sealed canonical-continuity roster whole, journalling the
+    /// replacement. Current state exactly like a first-party control roster: the newest
+    /// roster wins and history is in the journal. Bytes are stored verbatim and never
+    /// interpreted; empty or oversized bytes refuse, and the detached governor signature
+    /// must be exactly 128 lowercase hex characters. Shape is judged before the write
+    /// (and before the compare-and-set fence) so a malformed signature is
+    /// [`StoreError::RecordRefused`], never an incidental backend constraint failure.
+    /// Cryptographic verification stays with the owning service.
+    ///
+    /// `expected` fences the write exactly like
+    /// [`ServiceStateStore::put_service_snapshot`]: `None` means "no row yet", `Some(r)`
+    /// means "the row is at revision `r`". A mismatch refuses with
+    /// [`StoreError::RevisionConflict`] and writes nothing, and the comparison happens
+    /// inside the same store transaction as the write, so a second publisher cannot
+    /// silently discard the first one's roster. A successful write assigns exactly
+    /// revision 1 when `expected` is `None`, or exactly `r + 1` when `expected` is
+    /// `Some(r)`; that exact new revision is returned.
+    fn put_continuity_roster(
+        &self,
+        tenant_id: &str,
+        roster: &SealedContinuityRoster,
+        expected: Option<SnapshotRevision>,
+    ) -> impl Future<Output = Result<SnapshotRevision, StoreError>> + Send {
+        async move {
+            let _ = (self, tenant_id, roster, expected);
+            Err(v2_evidence_unsupported())
+        }
+    }
+
+    /// Read one tenant's stored canonical-continuity roster.
+    fn get_continuity_roster(
+        &self,
+        tenant_id: &str,
+    ) -> impl Future<Output = Result<Option<StoredContinuityRoster>, StoreError>> + Send {
+        async move {
+            let _ = (self, tenant_id);
+            Err(v2_evidence_unsupported())
+        }
+    }
+
+    /// Read journal records from `tenant_id`'s evidence stream with
+    /// `tenant_sequence > after_tenant_sequence`, oldest first, at most `limit`, clamped
+    /// to [`MAX_JOURNAL_PAGE`]. A caller that needs more than the clamp pages on from the
+    /// last returned `tenant_sequence`.
+    ///
+    /// The stream contains exactly the tenant-scoped events — every [`StoreEvent`] whose
+    /// [`StoreEvent::tenant_id`] is `Some(tenant_id)` — in commit order. Events belonging
+    /// to other tenants and store-global bookkeeping are never returned, so a routine
+    /// commit elsewhere neither appears in nor displaces this tenant's coordinates.
+    fn tenant_journal(
+        &self,
+        tenant_id: &str,
+        after_tenant_sequence: u64,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<TenantJournalRecord>, StoreError>> + Send {
+        async move {
+            let _ = (self, tenant_id, after_tenant_sequence, limit);
+            Err(v2_evidence_unsupported())
+        }
+    }
+
+    /// Greatest committed `tenant_sequence` in `tenant_id`'s evidence stream, or 0 when
+    /// the tenant has no journal rows.
+    ///
+    /// The probe also verifies the tenant stream is gapless from 1, refusing with
+    /// [`StoreError::JournalNotGapless`] on a hole — adapters answer from row counts over
+    /// that one tenant's stream, never by loading every event and never by scanning the
+    /// store-global journal. The stream is append-only through every adapter, so two
+    /// reads with equal high waters observed the identical tenant history: nothing can
+    /// change or vanish beneath the water mark. Seal, rebuild, and derivation guards
+    /// compare this instead of the global [`EngineArtifactStore::journal_high_water`];
+    /// hot staleness probes use the cheaper [`EvidenceV2Store::tenant_journal_head`].
+    fn tenant_journal_high_water(
+        &self,
+        tenant_id: &str,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send {
+        async move {
+            let _ = (self, tenant_id);
+            Err(v2_evidence_unsupported())
+        }
+    }
+
+    /// Greatest committed `tenant_sequence` in `tenant_id`'s evidence stream, or 0,
+    /// WITHOUT the gapless verification
+    /// [`EvidenceV2Store::tenant_journal_high_water`] performs.
+    ///
+    /// Adapters answer from the tenant stream's sequence key alone, so the probe stays
+    /// cheap however long the journal grows. Because the stream is append-only and every
+    /// tenant-scoped append takes the next `tenant_sequence`, two reads with equal heads
+    /// still observed the identical tenant history. Use it only for staleness
+    /// comparisons on hot paths; anything that seals, rebuilds, or attests to tenant
+    /// evidence must use the verified [`EvidenceV2Store::tenant_journal_high_water`].
+    /// The default delegates to the verified probe.
+    fn tenant_journal_head(
+        &self,
+        tenant_id: &str,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send {
+        async move { self.tenant_journal_high_water(tenant_id).await }
+    }
+}
+
 /// The fail-closed default for stores that do not implement the Contextual Passport v2
 /// evidence contract: refusing, never pretending to persist.
 fn v2_evidence_unsupported() -> StoreError {
@@ -1718,6 +1908,18 @@ pub fn check_business_history_event(event: &BusinessHistoryEvent) -> Result<(), 
     }
     if let Some(idempotency_key) = event.summary.idempotency_key.as_deref() {
         check_key(idempotency_key, "business history idempotency key")?;
+    }
+    if let Some(subject) = event.summary.subject.as_deref() {
+        check_key(subject, "business history summary subject")?;
+    }
+    if let Some(grant_id) = event.summary.owner_presentation_grant_id.as_deref() {
+        check_key(grant_id, "business history summary grant id")?;
+    }
+    if let Some(purpose) = event.summary.purpose.as_deref() {
+        check_key(purpose, "business history summary purpose")?;
+    }
+    if let Some(recipient) = event.summary.recipient.as_deref() {
+        check_key(recipient, "business history summary recipient")?;
     }
     let bytes = canonical_bytes(event)?;
     if bytes.len() > MAX_BUSINESS_HISTORY_EVENT_BYTES {
@@ -1869,6 +2071,7 @@ pub fn check_evidence_transition_envelope(
 
 /// The gate every implementation applies before erasing a v2 evidence record.
 pub fn check_evidence_erasure_request(request: &EvidenceErasureRequest) -> Result<(), StoreError> {
+    check_key(&request.tenant_id, "evidence tenant id")?;
     check_key(&request.record_kind, "evidence record kind")?;
     check_key(&request.record_id, "evidence record id")?;
     check_key(
@@ -2351,7 +2554,7 @@ pub async fn check_contribution_projection_store_conformance<S: Store>(
     let other_operator =
         OperatorPrincipal::new("projection-other").map_err(|error| error.to_string())?;
     let mut query = ContributionProjectionQuery {
-        scope_key: SCOPE.to_owned(),
+        scope_keys: vec![SCOPE.to_owned()],
         grant_id: "grant".to_owned(),
         purpose: "living_record".to_owned(),
         recipient: "recipient".to_owned(),
@@ -2522,7 +2725,7 @@ pub async fn check_contribution_projection_store_conformance<S: Store>(
         "projection-tenant\u{1f}other-application\u{1f}subject",
         "projection-tenant\u{1f}application\u{1f}other-subject",
     ] {
-        query.scope_key = scope.to_owned();
+        query.scope_keys = vec![scope.to_owned()];
         expect(
             store,
             &operator,
@@ -2533,9 +2736,9 @@ pub async fn check_contribution_projection_store_conformance<S: Store>(
         )
         .await?;
     }
-    query.scope_key = "missing-scope".to_owned();
+    query.scope_keys = vec!["missing-scope".to_owned()];
     expect(store, &operator, &query, false, &[], &[]).await?;
-    query.scope_key = SCOPE.to_owned();
+    query.scope_keys = vec![SCOPE.to_owned()];
 
     query.purpose = "safety".to_owned();
     expect(
@@ -2644,6 +2847,70 @@ pub async fn check_contribution_projection_store_conformance<S: Store>(
         &expected,
     )
     .await?;
+    // A caller plus the maximum eight foreign sources is nine independently keyed
+    // scopes. Both adapters must preserve complete counts and cross-scope cursors.
+    let union = (0..MAX_PROJECTION_SCOPE_KEYS)
+        .map(|index| {
+            let mut record = claim("union-claim", |fields| {
+                fields.grant_id = "union-grant".to_owned();
+            });
+            record.scope_key = format!("union-tenant\u{1f}application-{index}\u{1f}subject");
+            record.record_key = format!("union-tenant\u{1f}application-{index}\u{1f}claim");
+            record
+        })
+        .collect::<Vec<_>>();
+    append(store, &operator, &union).await?;
+    query.scope_keys = union
+        .iter()
+        .map(|record| record.scope_key.clone())
+        .collect();
+    query.grant_id = "union-grant".to_owned();
+    query.after_record_key = None;
+    query.limit = 3;
+    let mut emitted = Vec::new();
+    loop {
+        let page = store
+            .contribution_projection(&operator, &query)
+            .await
+            .map_err(|error| error.to_string())?;
+        if !page.matched_grant
+            || page.counts_by_type.get("work:review")
+                != Some(&ContributionProjectionCounts {
+                    active: MAX_PROJECTION_SCOPE_KEYS as u64,
+                    disputed: 0,
+                })
+        {
+            return Err("nine-scope projection lost authorization or complete counts".to_owned());
+        }
+        let more = page.records.len() > usize::from(query.limit);
+        emitted.extend(
+            page.records
+                .into_iter()
+                .take(usize::from(query.limit))
+                .map(|row| row.record_key),
+        );
+        if !more {
+            break;
+        }
+        query.after_record_key = emitted.last().cloned();
+    }
+    if emitted
+        != union
+            .iter()
+            .map(|record| record.record_key.clone())
+            .collect::<Vec<_>>()
+    {
+        return Err("nine-scope pagination omitted or repeated a source record".to_owned());
+    }
+    query
+        .scope_keys
+        .push("union-tenant\u{1f}application-extra\u{1f}subject".to_owned());
+    if !matches!(
+        store.contribution_projection(&operator, &query).await,
+        Err(StoreError::RecordRefused { .. })
+    ) {
+        return Err("projection admitted more than the caller plus eight sources".to_owned());
+    }
     Ok(())
 }
 
@@ -2739,7 +3006,7 @@ pub async fn check_contribution_projection_byte_budget_conformance<S: Store>(
     }
 
     let mut query = ContributionProjectionQuery {
-        scope_key: SCOPE.to_owned(),
+        scope_keys: vec![SCOPE.to_owned()],
         grant_id: "grant".to_owned(),
         purpose: "living_record".to_owned(),
         recipient: "recipient".to_owned(),
@@ -3261,7 +3528,6 @@ mod persist_06_tests {
 mod persist_07_store_tests {
     #![allow(clippy::unwrap_used)]
 
-    use super::Store;
     use super::*;
 
     fn operator() -> OperatorPrincipal {
@@ -3275,8 +3541,7 @@ mod persist_07_store_tests {
         let first = SealedServiceSnapshot {
             snapshot_bytes: b"persistable-v1".to_vec(),
         };
-        let revision = store
-            .put_service_snapshot(&principal, &first, None)
+        let revision = ServiceStateStore::put_service_snapshot(&store, &principal, &first, None)
             .await
             .unwrap();
         assert!(
@@ -3287,8 +3552,7 @@ mod persist_07_store_tests {
             )
             .is_err()
         );
-        let held = store
-            .get_service_snapshot(&principal)
+        let held = ServiceStateStore::get_service_snapshot(&store, &principal)
             .await
             .unwrap()
             .unwrap();
@@ -3298,12 +3562,10 @@ mod persist_07_store_tests {
         let second = SealedServiceSnapshot {
             snapshot_bytes: b"persistable-v2".to_vec(),
         };
-        store
-            .put_service_snapshot(&principal, &second, Some(held.revision))
+        ServiceStateStore::put_service_snapshot(&store, &principal, &second, Some(held.revision))
             .await
             .unwrap();
-        let after = store
-            .get_service_snapshot(&principal)
+        let after = ServiceStateStore::get_service_snapshot(&store, &principal)
             .await
             .unwrap()
             .unwrap();

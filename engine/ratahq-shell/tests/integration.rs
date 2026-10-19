@@ -562,11 +562,6 @@ async fn fixture_named(problem_mode: bool, with_management: bool, name: &str) ->
     } else {
         (None, None)
     };
-    let contribution_credential = if with_management {
-        Some(Credential::generate("client-contribution", "key-contribution").unwrap())
-    } else {
-        None
-    };
     let config = ShellConfig {
         listen: "127.0.0.1:0".parse().unwrap(),
         base_url: mock_origin,
@@ -576,7 +571,6 @@ async fn fixture_named(problem_mode: bool, with_management: bool, name: &str) ->
         key_id: "key-one".to_owned(),
         management_base_url,
         operator_token,
-        contribution_credential,
         http_timeout: Duration::from_secs(10),
         oidc: None,
     };
@@ -1280,6 +1274,46 @@ async fn history_routes_reject_unscoped_or_malformed_requests_before_exchange() 
         .await
         .unwrap();
     assert_eq!(response.status(), 401);
+}
+
+#[tokio::test]
+async fn consumer_history_accepts_an_omitted_page_limit() {
+    let fx = fixture(false, false).await;
+    let response = client()
+        .post(format!("{}/consumer/history", fx.shell_base))
+        .json(&serde_json::json!({
+            "client_id": "client-one",
+            "client_assertion": CONSUMER_ASSERTION_ONE
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn consumer_invalid_source_is_a_local_request_error() {
+    let fx = fixture(false, false).await;
+    let response = client()
+        .post(format!("{}/consumer/projection", fx.shell_base))
+        .json(&serde_json::json!({
+            "client_id": "client-one",
+            "client_assertion": CONSUMER_ASSERTION_ONE,
+            "subject": "subject-demo-alex",
+            "owner_presentation_grant_id": "owner-grant-consumer-00001",
+            "purpose": "living_record",
+            "recipient": "example://context",
+            "period_starts_at_unix_seconds": 0,
+            "period_ends_at_unix_seconds": 10,
+            "sources": [""]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let problem: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(problem["code"], "malformed-request");
+    assert_eq!(fx.token_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

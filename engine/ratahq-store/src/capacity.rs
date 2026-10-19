@@ -107,8 +107,8 @@ impl ProducerBounds {
         retained_assertions: 10_000,
         continuity_entries: 16_384,
         authz_event_log_records: 262_144,
-        identity_events: None,
-        authn_journal_entries: None,
+        identity_events: Some(16_384),
+        authn_journal_entries: Some(16_384),
     };
 }
 
@@ -523,8 +523,8 @@ mod persist_07_tests {
             !model.partial_estimate_within_budgets,
             "declared producer estimates exceed the budgets without claiming complete fit"
         );
-        assert!(model.identity_events_unbounded);
-        assert!(model.authn_journal_unbounded);
+        assert!(!model.identity_events_unbounded);
+        assert!(!model.authn_journal_unbounded);
         assert_eq!(model.measurement_residual, CAPACITY_MEASUREMENT_RESIDUAL);
         assert!(
             model.derived_max_registry_snapshot_bytes as usize == MAX_REGISTRY_SNAPSHOT_BYTES,

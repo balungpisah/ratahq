@@ -21,7 +21,7 @@ use ratahq_engine::{
     MechanismManifest, NodeTerminal, Observation, ObservationSnapshot, OperatorPrincipal, Rational,
     SnapshotEpoch, SourceHopReceipt, SubjectId, TraceAtom,
 };
-use ratahq_store::{InMemoryStore, Store};
+use ratahq_store::{EngineArtifactStore, InMemoryStore};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 

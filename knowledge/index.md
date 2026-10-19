@@ -171,18 +171,18 @@ okf_version: "0.2"
 * [Progressive disclosure for ratings](rating/progressive-disclosure.md) - A compact result opens to explanation, graph and method lineage, and permitted proof.
 * [Trust and rating attack model](rating/attack-model.md) - Identity, evidence, graph, anchors, semantics, interpretation, and disclosure all have attack surfaces.
 * [Rating form open question](rating/rating-form-open-question.md) - Percentiles, bands, categories, profiles, evidence indicators, narratives, and refusal remain under evaluation.
-* [Raya rating-form evaluation](rating/raya-rating-form-evaluation.md) - Raya's receipt-first contribution display is adopted only as a constrained candidate for comparative evaluation, not as a selected or validated rating form.
 
 # Edge applications
 
 * [Job-market passport](applications/job-market.md) - Community contribution and contextual trust can inform outside workflows without making RataHQ a marketplace or decision-maker.
-* [raya contribution seam](applications/raya-contribution-seam.md) - Raya's fixture-backed native-act adapter into the platform-neutral signal_type/category wire, lifecycle and consent bindings, and lossless Passport; downstream UI policy stays separate.
 
 # Lineage and research
 
 * [Grid lineage](prior-art/grid-lineage.md) - Grid is consumer-tested prior art and an early iteration, not RataHQ's specification.
 * [ESCO and domain-routing lineage from Grid](prior-art/esco-grid-lineage.md) - Grid's ESCO-first packs and ISCO-08 hierarchy are retained as containment prior art.
 * [Raya lineage](prior-art/raya-lineage.md) - Raya connected community contribution to an early living-passport use while remaining distinct from integration testimony.
+* [raya contribution seam](prior-art/raya-contribution-seam.md) - Historical worked adapter: Raya's native acts mapped into the platform-neutral signal_type/category wire, lifecycle and consent bindings, and lossless Passport. Record only; not a conformance requirement.
+* [Raya rating-form evaluation](prior-art/raya-rating-form-evaluation.md) - Historical evaluation of one consumer's proposed display as a constrained candidate, not a selected or standard rating form.
 * [First-consumer lessons](prior-art/first-consumer-lessons.md) - Successful properties and integration collisions remain available without freezing proposed remedies.
 * [Inheritance register](prior-art/inheritance-register.md) - Grid and Raya ideas are inherited, reopened, deferred, or rejected explicitly.
 * [Cold-review reconciliation](prior-art/cold-review-reconciliation.md) - Earlier passport-first reviews remain historically accurate and are not misrepresented as trust-model review.

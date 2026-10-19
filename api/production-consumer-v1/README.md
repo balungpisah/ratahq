@@ -19,6 +19,11 @@ durable command at `/api/v1/management/clients/{client_id}/lifecycle`; the clien
 only in the path. Ed25519 public keys use exactly 43 characters of canonical unpadded base64url.
 This slice has no public events or webhooks, so it publishes no empty AsyncAPI contract.
 
+Management dispute reads require the application explicitly:
+`/api/v1/management/applications/{application_id}/claims/{claim_id}/dispute-state`.
+The service selects one tenant/application/claim key and reauthorizes that selection before
+release. It does not scan applications or retry under contribution credentials.
+
 Contribution claims enter through `/contribution/typed-claims` as a platform-neutral flat signal
 wire and complete fifteen-field envelope. `signal_type` is the submitting platform's bounded,
 versioned semantic identifier; `category` is one of the reusable source/evidence categories. RataHQ
@@ -30,45 +35,74 @@ The reusable categories include app-witnessed activity, human testimony, self de
 platform-issued credential, and explicit derived interpretation. Provenance says who supplied an
 assertion, not whether it is true. At admission the service stamps application and tenant
 attribution from the authenticated workload; callers cannot supply that service authority.
-`processing_basis` records platform-declared consent and jurisdiction remains explicitly
-unavailable where the wire does not state it. Raya is one platform mapping its native acts into
-these types, not the ontology.
+unavailable where the wire does not state it. Each consumer maps its own domain vocabulary
+into these types; no consumer's mapping is the ontology or the standard.
 
 Lifecycle changes enter separately through `/contribution/lifecycle-events`; both commands require
 the current participation epoch in the `Expected-Participation-Epoch` header and the same
 idempotency ceremony as every consequential v1 command. Lifecycle bodies contain only the stable
 semantic event; receipt time is assigned by the service and does not participate in the semantic
-fingerprint. The former `raya_act` and `rung` fields and public trust-snapshot pair integers are
-retired rather than accepted as aliases.
+fingerprint. Unknown top-level fields are refused as `malformed-request`; retired or
+renamed fields are never accepted as aliases.
 
 Dispute applies only to an active claim; a repeat Dispute, or a Dispute of a withdrawn,
 corrected, superseded, revoked, expired, or finalized claim, is `lifecycle-transition-invalid`.
 Supersession requires a distinct replacement that is active (or finalized while active) for the
 same subject. One claim accepts at most 64 lifecycle events; the next is `input-bound-exceeded`.
 
-Passport reads are authenticated platform-local projections bound to one tenant, application,
-owner-presented consent grant, purpose, recipient, and period. A response returns lossless
-`signals`, full-selection `counts_by_type`, and `next_cursor`. Active/final signals count as
-`active`; disputed signals remain visible and count only as `disputed`. Withdrawn, corrected,
-superseded, revoked, and expired payloads are not disclosed. Confidential safety records remain
-restricted to the safety purpose. Missing records do not manufacture declared inactivity or
-not-disclosure, and this surface does not claim a cross-platform global subject merge.
+Passport reads are authenticated projections bound to one tenant, calling application,
+owner-presented consent grant, purpose, recipient, and period. Optional `sources` is a
+comma-separated selection of at most eight applications in that tenant. Every additional
+source requires its own standalone grant registered by that source application for the
+same person's active membership handle, matching all presentation bindings. Identity linkage
+and source claim consent fields alone never authorize that selection. Membership and scope
+authorization are checked again before release.
 
-Pages use stable claim-ID ordering. `limit` defaults to 50 and must be from 1 through 200.
-It is a maximum: a page also stops once its stored claims total 1 MiB, always returning at least
-one signal, so a short page with a `next_cursor` is not the end of the selection. Continue until
-`next_cursor` is null; `after_claim_id` is the preceding page's `next_cursor`. Counts describe the complete authorized
-selection, not merely the current page, and are neither rankings nor a whole-person number.
+A response returns lossless `signals`, full-selection `counts_by_type`, and `next_cursor`.
+Active/final signals count as `active`; disputed signals remain visible and count only as
+`disputed`. Withdrawn, corrected, superseded, revoked, and expired payloads are not disclosed.
+Confidential safety records remain restricted to the safety purpose. Missing records do not
+manufacture declared inactivity or not-disclosure. This is an authorized source selection,
+not an unrestricted global subject merge.
+
+Pages use stable tenant/application/claim-key ordering, including colliding local claim IDs.
+`limit` defaults to 50 and must be from 1 through 200. A page also stops once its stored claims
+total 1 MiB, always returning at least one signal, so a short page with a `next_cursor` is not
+the end of the selection. Continue until `next_cursor` is null; pass the opaque preceding
+cursor unchanged as `after_claim_id`, not a local claim ID. Counts describe the complete
+authorized selection, not merely the current page, and are neither rankings nor a whole-person number.
 
 Typed-claim submission additionally requires `Owner-Presentation-Grant-Id`. This URL-safe opaque
 header identifies the owner's platform-declared consent grant. It is deliberately distinct from
 `entitlement`, which says why the source may make that claim and never authorizes disclosure.
 
-Contribution claim and subject identifiers are opaque bounded UTF-8 references, not workload
-identifiers. URI-shaped values are valid; HTTP clients must percent-encode each value as one path
-segment without changing the identifier returned by the response. OpenAPI examples use opaque
-`example://` identifiers so the published contract is not a preferred-consumer portrait. A named
-consumer mapping lives under `fixtures/raya/`.
+Standalone grants enter through `POST /api/v1/passport/grants` and are keyed by tenant,
+application, and grant ID. Exact tuple replays are idempotent; conflicting reuse refuses.
+Admission refuses atomically with `422 owner-presentation-capacity` rather than evicting
+retained grants. Serialized grant state has separate bounded capacity:
+
+| State budget | Limit |
+| --- | --- |
+| Ordinary authority | 4 MiB |
+| All standalone grants | 1 MiB |
+| Grants in one tenant | 512 KiB |
+| Grants in one tenant/application | 256 KiB |
+
+Grant bytes do not consume the ordinary authority budget, and the combined seal preserves
+the remaining recovery reserve.
+
+Claim identifiers remain opaque bounded UTF-8 references, including URI-shaped values.
+HTTP clients must percent-encode each claim ID as one path segment. Claim and projection
+subjects instead require an active application-scoped membership handle: 32 lowercase
+hexadecimal characters. Trusted operator provisioning uses the service-owned IdentityRegister;
+ordinary workload requests never create people or memberships. Workload authentication is not
+human consent. Example handles are illustrative, not registered identities.
+
+Reliability derivation and room moderation execute the governed computation against the
+authenticated tenant's persisted evidence and signed continuity material. Missing configured
+material refuses with `contextual-evidence-unconfigured`; requests do not select arbitrary
+parameter or policy documents. Computation does not authorize production standing propagation:
+the consumer contextual-orientation boundary retains `PropagationNotAuthorized`.
 
 The checker requires Python `jsonschema` 4.26 or newer. It checks every schema under Draft
 2020-12, recursively rejects network, escaping, or missing references, validates positive and

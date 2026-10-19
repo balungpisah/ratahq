@@ -1,0 +1,108 @@
+{
+  "date": "2026-09-30",
+  "scope": "repository remediation; synthetic local fixtures; no deployment",
+  "base_commit": "927dd36477508b2c7dc5a0082af5058f807a56aa",
+  "findings": {
+    "S01": "closed",
+    "S02": "closed"
+  },
+  "postgres_version": "18.6",
+  "source_patch": "remediation-source.patch",
+  "source_patch_sha256": "727b7514e0316f30cc3a21c4fcc1a5c825bf41e8d533c060fe5501f8d8f76e04",
+  "checks": [
+    {
+      "name": "workspace",
+      "command": "bash scripts/production-consumer/workspace-gate.sh",
+      "exit_code": 0,
+      "passed": 1500,
+      "failed": 0,
+      "ignored": 0,
+      "filtered": 0,
+      "targets": 46,
+      "postgres_required": true,
+      "strict_clippy": true,
+      "formatting": true,
+      "log": "remediation-workspace.log",
+      "marker": "PRODUCTION_CONSUMER_WORKSPACE_OK"
+    },
+    {
+      "name": "documentation",
+      "command": "bash scripts/test_production_docs.sh",
+      "exit_code": 0,
+      "log": "remediation-docs.log",
+      "marker": "ALL_PRODUCTION_DOCUMENTATION_GATES_OK"
+    },
+    {
+      "name": "python",
+      "command": "python3 -m pytest scripts -q",
+      "exit_code": 0,
+      "passed": 65,
+      "subtests_passed": 82,
+      "log": "remediation-python.log"
+    },
+    {
+      "name": "elixir",
+      "command": "mix test",
+      "cwd": "sdk/elixir",
+      "exit_code": 0,
+      "passed": 36,
+      "log": "remediation-elixir.log"
+    },
+    {
+      "name": "registration",
+      "exit_code": 0,
+      "passed": 1,
+      "log": "remediation-registration.log",
+      "focused": true
+    },
+    {
+      "name": "pruned-replay",
+      "exit_code": 0,
+      "passed": 1,
+      "log": "remediation-pruned-replay.log",
+      "focused": true
+    },
+    {
+      "name": "http",
+      "exit_code": 0,
+      "passed": 1,
+      "log": "remediation-http.log",
+      "focused": true
+    },
+    {
+      "name": "history",
+      "exit_code": 0,
+      "passed": 1,
+      "log": "remediation-history.log",
+      "focused": true
+    },
+    {
+      "name": "postgres-archive",
+      "exit_code": 0,
+      "passed": 1,
+      "log": "remediation-postgres-archive.log",
+      "focused": true
+    },
+    {
+      "name": "memory-archive",
+      "exit_code": 0,
+      "passed": 1,
+      "log": "remediation-memory-archive.log",
+      "focused": true
+    }
+  ],
+  "evidence_sha256": {
+    "remediation-docs.log": "b1c37f9bf31d17fdd6550f568976317bcf58191c515b44e80642641980d3ec9b",
+    "remediation-elixir.log": "085d66026c1a1191a6361be8786ccf36fc51890e90e7af74f50cfe98f9963ca6",
+    "remediation-history.log": "dcfe16145f9b544e5fd2e3a92a9f8c4f10d42e7133478dfb81e6c0866e327318",
+    "remediation-http.log": "baaebdd4d6569d7f98a504a6cdef8c35928dd8afebc16c987184f5ba050073fb",
+    "remediation-memory-archive.log": "807a4fc4f00438ad7f659702ab7966deeadd45387436b2d94d00288fd77d9439",
+    "remediation-postgres-archive.log": "7463e420c0298cf73d0d7ca85ecd9865dae489c11ac4065a18aac1242945accb",
+    "remediation-pruned-replay.log": "6b9a90fa3a9037df79750592c7fb5b50f65aebe74e86c55848261169eba92e8a",
+    "remediation-python.log": "592ffb3ad95b4eb6cfc3dbe309f0bd354d9591bb12d63085d6010d8c5f40f345",
+    "remediation-registration.log": "645c516ba4e95d1f19faaf2ff9b766c196a89f09841b41d169a046e138751595",
+    "remediation-source.patch": "727b7514e0316f30cc3a21c4fcc1a5c825bf41e8d533c060fe5501f8d8f76e04",
+    "remediation-workspace-results.txt": "c7fa8996dc89fa8c6660f0898e7611f9e2c7009b92ae1029bf1832a64c1c9b0c",
+    "remediation-workspace.log": "a932b12c13c4fd66984b265c4ad8b55ca2866d0aa56d6d3c943a9746a83b040c"
+  }
+}

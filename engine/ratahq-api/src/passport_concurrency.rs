@@ -18,13 +18,15 @@ use ratahq_engine::{
 use ratahq_service::{
     AffectedParties, ContributionClaimEnvelope, ContributionClaimType, ContributionEvidenceKind,
     ContributionOrigin, ContributionPeriod, ContributionPurpose, ContributionSensitivity,
-    ServiceError, SubmitTypedClaimCommand, TestimonyVantage, TypedContributionClaim,
+    IdentityMembershipProvisioning, ServiceError, SubmitTypedClaimCommand, TestimonyVantage,
+    TypedContributionClaim,
 };
 use ratahq_store::{
-    AtomicServiceOperationOutcome, ContributionChainHead, ContributionProjectionPage,
-    ContributionProjectionQuery, ContributionRecordKind, InMemoryStore, JournalRecord,
-    OperationKey, OperationRecord, SealedServiceSnapshot, ServiceOperationWrite, SnapshotRevision,
-    Store, StoreError, StoredContributionRecord, StoredServiceSnapshot,
+    AtomicServiceOperationOutcome, ContributionChainHead, ContributionLedgerStore,
+    ContributionProjectionPage, ContributionProjectionQuery, ContributionRecordKind,
+    EngineArtifactStore, EvidenceV2Store, InMemoryStore, JournalRecord, OperationKey,
+    OperationRecord, SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore,
+    SnapshotRevision, StoreError, StoredContributionRecord, StoredServiceSnapshot,
 };
 use serde_json::json;
 use tokio::sync::Semaphore;
@@ -34,13 +36,17 @@ use crate::{
         ConsumerAppState, MAX_CONCURRENT_PASSPORT_READS, SERVICE_LOCK_WAIT, consumer_router,
     },
     test_support::{
-        PUBLIC_ISSUER, assertion, command_request, exchange_token,
+        PUBLIC_ISSUER, TENANT, assertion, command_request, exchange_token,
         initialized_service_with_store_at, request, send,
     },
 };
 
 const NOW: u64 = 1_700_000_000;
-const READ_PATH: &str = "/api/v1/passport/subjects/subject/projection?owner_presentation_grant_id=grant&purpose=living_record&recipient=recipient&period_starts_at_unix_seconds=1699999900&period_ends_at_unix_seconds=1700000100";
+fn read_path(subject: &str) -> String {
+    format!(
+        "/api/v1/passport/subjects/{subject}/projection?owner_presentation_grant_id=grant&purpose=living_record&recipient=recipient&period_starts_at_unix_seconds=1699999900&period_ends_at_unix_seconds=1700000100"
+    )
+}
 const DEADLINE: Duration = Duration::from_secs(15);
 
 #[path = "consumer/mutation_http_tests.rs"]
@@ -119,13 +125,15 @@ impl ReadGate {
     }
 }
 
-// Deliberately not Clone: detached reads retain the owner's Arc, not cloned store adapters.
+// Clone is safe: `inner` shares the in-memory store's state and `gate` is already Arc-shared,
+// so a clone gates through the identical read path rather than an independent store.
+#[derive(Clone)]
 struct GatedStore {
     inner: InMemoryStore,
     gate: Arc<ReadGate>,
 }
 
-impl Store for GatedStore {
+impl EngineArtifactStore for GatedStore {
     async fn put_roster(&self, roster: &FirstPartyControlRoster) -> Result<(), StoreError> {
         self.inner.put_roster(roster).await
     }
@@ -135,6 +143,38 @@ impl Store for GatedStore {
     ) -> Result<Option<FirstPartyControlRoster>, StoreError> {
         self.inner.get_roster(operator).await
     }
+    async fn put_snapshot(&self, snapshot: &ObservationSnapshot) -> Result<(), StoreError> {
+        self.inner.put_snapshot(snapshot).await
+    }
+    async fn get_snapshot(
+        &self,
+        consumer_id: &str,
+        epoch: &str,
+    ) -> Result<Option<ObservationSnapshot>, StoreError> {
+        self.inner.get_snapshot(consumer_id, epoch).await
+    }
+    async fn put_manifest(&self, manifest: &MechanismManifest) -> Result<(), StoreError> {
+        self.inner.put_manifest(manifest).await
+    }
+    async fn get_manifest(&self, digest: &str) -> Result<Option<MechanismManifest>, StoreError> {
+        self.inner.get_manifest(digest).await
+    }
+    async fn put_artifact(&self, artifact: &ExecutionArtifact) -> Result<String, StoreError> {
+        self.inner.put_artifact(artifact).await
+    }
+    async fn get_artifact(&self, digest: &str) -> Result<Option<ExecutionArtifact>, StoreError> {
+        self.inner.get_artifact(digest).await
+    }
+    async fn journal(&self, after: u64, limit: usize) -> Result<Vec<JournalRecord>, StoreError> {
+        self.inner.journal(after, limit).await
+    }
+
+    async fn journal_high_water(&self) -> Result<u64, StoreError> {
+        self.inner.journal_high_water().await
+    }
+}
+
+impl ServiceStateStore for GatedStore {
     async fn put_service_snapshot(
         &self,
         operator: &OperatorPrincipal,
@@ -173,6 +213,25 @@ impl Store for GatedStore {
             .put_service_snapshot_and_operation_with_history(operator, write, history)
             .await
     }
+    async fn get_operation(
+        &self,
+        operator: &OperatorPrincipal,
+        key: &OperationKey,
+    ) -> Result<Option<OperationRecord>, StoreError> {
+        self.inner.get_operation(operator, key).await
+    }
+    async fn get_operation_by_id(
+        &self,
+        operator: &OperatorPrincipal,
+        operation_id: &str,
+    ) -> Result<Option<OperationRecord>, StoreError> {
+        let result = self.inner.get_operation_by_id(operator, operation_id).await;
+        self.gate.hold_row_read().await;
+        result
+    }
+}
+
+impl ContributionLedgerStore for GatedStore {
     async fn list_contribution_records(
         &self,
         operator: &OperatorPrincipal,
@@ -240,52 +299,9 @@ impl Store for GatedStore {
         }
         result
     }
-    async fn get_operation(
-        &self,
-        operator: &OperatorPrincipal,
-        key: &OperationKey,
-    ) -> Result<Option<OperationRecord>, StoreError> {
-        self.inner.get_operation(operator, key).await
-    }
-    async fn get_operation_by_id(
-        &self,
-        operator: &OperatorPrincipal,
-        operation_id: &str,
-    ) -> Result<Option<OperationRecord>, StoreError> {
-        let result = self.inner.get_operation_by_id(operator, operation_id).await;
-        self.gate.hold_row_read().await;
-        result
-    }
-    async fn put_snapshot(&self, snapshot: &ObservationSnapshot) -> Result<(), StoreError> {
-        self.inner.put_snapshot(snapshot).await
-    }
-    async fn get_snapshot(
-        &self,
-        consumer_id: &str,
-        epoch: &str,
-    ) -> Result<Option<ObservationSnapshot>, StoreError> {
-        self.inner.get_snapshot(consumer_id, epoch).await
-    }
-    async fn put_manifest(&self, manifest: &MechanismManifest) -> Result<(), StoreError> {
-        self.inner.put_manifest(manifest).await
-    }
-    async fn get_manifest(&self, digest: &str) -> Result<Option<MechanismManifest>, StoreError> {
-        self.inner.get_manifest(digest).await
-    }
-    async fn put_artifact(&self, artifact: &ExecutionArtifact) -> Result<String, StoreError> {
-        self.inner.put_artifact(artifact).await
-    }
-    async fn get_artifact(&self, digest: &str) -> Result<Option<ExecutionArtifact>, StoreError> {
-        self.inner.get_artifact(digest).await
-    }
-    async fn journal(&self, after: u64, limit: usize) -> Result<Vec<JournalRecord>, StoreError> {
-        self.inner.journal(after, limit).await
-    }
-
-    async fn journal_high_water(&self) -> Result<u64, StoreError> {
-        self.inner.journal_high_water().await
-    }
 }
+
+impl EvidenceV2Store for GatedStore {}
 
 struct Fixture {
     app: Router,
@@ -295,6 +311,9 @@ struct Fixture {
     token: String,
     manager: String,
     onboard_operation_id: String,
+    /// Membership handle emitted by identity provisioning; the only subject the
+    /// consumer surface admits for claims and owner-presented reads.
+    subject: String,
 }
 
 async fn fixture() -> Fixture {
@@ -340,6 +359,25 @@ async fn fixture() -> Fixture {
     )).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let token = body["access_token"].as_str().unwrap().to_owned();
+    // Claims and owner-presented reads admit only an emitted membership handle; the
+    // fixture provisions one through the service-owned identity seam before any of
+    // the gated store reads are armed.
+    let subject = state
+        .shared_service()
+        .lock()
+        .await
+        .commit(|service| {
+            service.provision_identity_membership(IdentityMembershipProvisioning {
+                application: "application-http-consumer".to_owned(),
+                tenant: TENANT.to_owned(),
+                subject: "subject".to_owned(),
+                participation_epoch: "epoch-http-consumer".to_owned(),
+                account_user: "user-subject".to_owned(),
+            })
+        })
+        .await
+        .unwrap()
+        .handle;
     state
         .shared_service()
         .lock()
@@ -350,7 +388,7 @@ async fn fixture() -> Fixture {
                 idempotency_key: "passport-concurrency-claim".to_owned(),
                 created_at_unix_seconds: NOW,
                 expected_participation_epoch: 1,
-                claim: claim_with_id("claim-concurrent"),
+                claim: claim_with_id("claim-concurrent", &subject),
             },
             NOW,
         )
@@ -365,10 +403,11 @@ async fn fixture() -> Fixture {
         token,
         manager,
         onboard_operation_id,
+        subject,
     }
 }
 
-fn claim_with_id(claim_id: &str) -> TypedContributionClaim {
+fn claim_with_id(claim_id: &str, subject: &str) -> TypedContributionClaim {
     TypedContributionClaim {
         claim_id: claim_id.to_owned(),
         signal_type: "test:affirmation/v1".to_owned(),
@@ -377,7 +416,7 @@ fn claim_with_id(claim_id: &str) -> TypedContributionClaim {
         origin: ContributionOrigin::Human,
         envelope: ContributionClaimEnvelope {
             actor: "actor".to_owned(),
-            subject: "subject".to_owned(),
+            subject: subject.to_owned(),
             protected_origin_attribution: "origin".to_owned(),
             activity_context: "context".to_owned(),
             witness_source: "source".to_owned(),
@@ -424,9 +463,8 @@ fn spawn_read(
 ) -> tokio::task::JoinHandle<(StatusCode, axum::http::HeaderMap, serde_json::Value)> {
     let app = fixture.app.clone();
     let token = fixture.token.clone();
-    tokio::spawn(
-        async move { send(&app, request("GET", READ_PATH, Body::empty(), Some(&token))).await },
-    )
+    let uri = read_path(&fixture.subject);
+    tokio::spawn(async move { send(&app, request("GET", &uri, Body::empty(), Some(&token))).await })
 }
 
 #[tokio::test]
@@ -504,7 +542,12 @@ async fn passport_http_rechecks_time_after_waiting_to_finalize() {
     let fixture = fixture().await;
     let mut read = Box::pin(send(
         &fixture.app,
-        request("GET", READ_PATH, Body::empty(), Some(&fixture.token)),
+        request(
+            "GET",
+            &read_path(&fixture.subject),
+            Body::empty(),
+            Some(&fixture.token),
+        ),
     ));
     let mut context = Context::from_waker(Waker::noop());
     assert!(matches!(read.as_mut().poll(&mut context), Poll::Pending));
@@ -596,7 +639,7 @@ async fn claim_submission_overlaps_its_two_store_reads() {
                 idempotency_key: "passport-concurrency-claim-two".to_owned(),
                 created_at_unix_seconds: NOW,
                 expected_participation_epoch: 1,
-                claim: claim_with_id("claim-concurrent-two"),
+                claim: claim_with_id("claim-concurrent-two", &fixture.subject),
             },
             NOW,
         )
@@ -627,7 +670,7 @@ async fn failed_claim_reads_fail_closed_and_retry_cleanly() {
         idempotency_key: "passport-concurrency-claim-retry".to_owned(),
         created_at_unix_seconds: NOW,
         expected_participation_epoch: 1,
-        claim: claim_with_id("claim-concurrent-retry"),
+        claim: claim_with_id("claim-concurrent-retry", &fixture.subject),
     };
     let error = service
         .lock()

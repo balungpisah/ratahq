@@ -135,6 +135,9 @@ fn parameters() -> PassportDerivationParameterSetContent {
         quantile_max_iterations: 128,
     }
 }
+fn governed() -> PassportDerivationParameterSet {
+    PassportDerivationParameterSet::build(parameters()).unwrap()
+}
 fn derivation_input() -> ReliabilityDerivationInput {
     let mapping = MappingSetId::new("mapping-1").unwrap();
     ReliabilityDerivationInput {
@@ -400,9 +403,10 @@ async fn phase4_public_input_collection_and_lineage_boundaries_are_exact() {
         .unwrap();
     let params = || PassportDerivationParameterSet::build(parameters()).unwrap();
 
-    let empty = derive_reliability_snapshot(&ledger, &manifest, params(), derivation_input())
-        .await
-        .unwrap();
+    let empty =
+        derive_reliability_snapshot(&ledger, &manifest, &app(), params(), derivation_input())
+            .await
+            .unwrap();
     assert_eq!(empty.content.counts.raw_favorable, 0);
 
     let declaration = TrialEligibilityDeclaration::build(TrialEligibilityDeclarationContent {
@@ -445,7 +449,7 @@ async fn phase4_public_input_collection_and_lineage_boundaries_are_exact() {
     for (count, expected_bound) in [(1_024, false), (1_025, true)] {
         let mut input = derivation_input();
         input.declarations = vec![declaration.clone(); count];
-        let result = derive_reliability_snapshot(&ledger, &manifest, params(), input).await;
+        let result = derive_reliability_snapshot(&ledger, &manifest, &app(), params(), input).await;
         if expected_bound {
             assert!(matches!(
                 result,
@@ -461,7 +465,7 @@ async fn phase4_public_input_collection_and_lineage_boundaries_are_exact() {
     let mut duplicate = derivation_input();
     duplicate.declarations = vec![declaration.clone(), declaration];
     assert!(matches!(
-        derive_reliability_snapshot(&ledger, &manifest, params(), duplicate).await,
+        derive_reliability_snapshot(&ledger, &manifest, &app(), params(), duplicate).await,
         Err(ReliabilityDerivationError::LedgerEvidenceMismatch)
     ));
     for mutate in [0, 1] {
@@ -472,7 +476,7 @@ async fn phase4_public_input_collection_and_lineage_boundaries_are_exact() {
             input.mapping_lineage.mapping_set_id = MappingSetId::new("wrong-mapping").unwrap();
         }
         assert!(matches!(
-            derive_reliability_snapshot(&ledger, &manifest, params(), input).await,
+            derive_reliability_snapshot(&ledger, &manifest, &app(), params(), input).await,
             Err(ReliabilityDerivationError::MissingLineage)
         ));
     }
@@ -551,6 +555,7 @@ async fn malformed_declaration_is_refused_at_derivation_not_build() {
         derive_reliability_snapshot(
             &ledger,
             &manifest,
+            &app(),
             PassportDerivationParameterSet::build(parameters()).unwrap(),
             input
         )
@@ -720,6 +725,7 @@ async fn real_phase4_snapshot_drives_real_phase5_and_reopens_byte_identically() 
     let snapshot = derive_reliability_snapshot(
         &ledger,
         &manifest,
+        &app(),
         PassportDerivationParameterSet::build(parameters()).unwrap(),
         real_input.clone(),
     )
@@ -734,9 +740,27 @@ async fn real_phase4_snapshot_drives_real_phase5_and_reopens_byte_identically() 
         "{:?}",
         snapshot.content.reliability
     );
-    verify_snapshot(&ledger, &manifest, &snapshot)
+    verify_snapshot(&ledger, &manifest, &app(), &snapshot, &governed())
         .await
         .unwrap();
+    // A08: a snapshot carrying a substituted (still self-consistent) parameter set refuses at
+    // the governed-parameter gate, before any durable replay work.
+    let mut forged_params = snapshot.clone();
+    forged_params
+        .content
+        .parameter_set
+        .content
+        .reliability_bonus_ceiling = Rational::new(1_000, 1);
+    let forged_set =
+        PassportDerivationParameterSet::build(forged_params.content.parameter_set.content.clone())
+            .unwrap();
+    forged_params.content.parameter_set = forged_set.clone();
+    forged_params.content.parameter_set_digest = forged_set.content_digest.clone();
+    forged_params.content_digest = digest(&forged_params.content);
+    assert!(matches!(
+        verify_snapshot(&ledger, &manifest, &app(), &forged_params, &governed()).await,
+        Err(ReliabilityDerivationError::SnapshotReplayMismatch)
+    ));
     let snapshot_bytes = serde_json::to_vec(&snapshot).unwrap();
     assert_eq!(
         snapshot,
@@ -783,6 +807,7 @@ async fn real_phase4_snapshot_drives_real_phase5_and_reopens_byte_identically() 
                 &ledger,
                 &manifest,
                 &room,
+                &governed(),
                 policy(),
                 grouping.clone(),
                 projection_input(snapshots)
@@ -791,13 +816,47 @@ async fn real_phase4_snapshot_drives_real_phase5_and_reopens_byte_identically() 
             Err(RoomModerationProjectionError::SnapshotRefused)
         ));
     }
-    let projection =
-        project_room_moderation(&ledger, &manifest, &room, policy(), grouping.clone(), input)
-            .await
-            .unwrap();
-    verify_room_moderation_projection(&ledger, &manifest, &room, grouping.clone(), &projection)
-        .await
-        .unwrap();
+    // D07: duplicated/non-participant snapshots refuse at the cheap admissibility gate before
+    // any durable read — even with manifest bytes that cannot verify.
+    for snapshots in [
+        vec![snapshot.clone(), snapshot.clone()],
+        vec![forged_params.clone()],
+    ] {
+        assert!(matches!(
+            project_room_moderation(
+                &ledger,
+                b"garbage-manifest",
+                &room,
+                &governed(),
+                policy(),
+                grouping.clone(),
+                projection_input(snapshots)
+            )
+            .await,
+            Err(RoomModerationProjectionError::SnapshotRefused)
+        ));
+    }
+    let projection = project_room_moderation(
+        &ledger,
+        &manifest,
+        &room,
+        &governed(),
+        policy(),
+        grouping.clone(),
+        input,
+    )
+    .await
+    .unwrap();
+    verify_room_moderation_projection(
+        &ledger,
+        &manifest,
+        &room,
+        &governed(),
+        grouping.clone(),
+        &projection,
+    )
+    .await
+    .unwrap();
     let bytes = serde_json::to_vec(&projection).unwrap();
     assert_eq!(
         bytes,
@@ -816,6 +875,7 @@ async fn real_phase4_snapshot_drives_real_phase5_and_reopens_byte_identically() 
     let snapshot2 = derive_reliability_snapshot(
         &reopened,
         &manifest2,
+        &app(),
         PassportDerivationParameterSet::build(parameters()).unwrap(),
         real_input,
     )
@@ -826,6 +886,7 @@ async fn real_phase4_snapshot_drives_real_phase5_and_reopens_byte_identically() 
         &reopened,
         &manifest2,
         &room,
+        &governed(),
         policy(),
         grouping,
         RoomModerationProjectionInput {
@@ -931,6 +992,7 @@ async fn phase5_grouping_empty_duplicate_unsorted_and_identifier_boundaries_are_
                 &ledger,
                 &manifest,
                 &room,
+                &governed(),
                 policy(),
                 grouping(&governor, entries),
                 input()
@@ -948,6 +1010,7 @@ async fn phase5_grouping_empty_duplicate_unsorted_and_identifier_boundaries_are_
                 &ledger,
                 &manifest,
                 &room,
+                &governed(),
                 policy(),
                 grouping(
                     &governor,
@@ -972,6 +1035,7 @@ async fn phase5_grouping_empty_duplicate_unsorted_and_identifier_boundaries_are_
             &ledger,
             &manifest,
             &room,
+            &governed(),
             policy(),
             grouping(
                 &governor,
@@ -1003,7 +1067,16 @@ async fn phase5_grouping_empty_duplicate_unsorted_and_identifier_boundaries_are_
         }],
     );
     assert!(matches!(
-        project_room_moderation(&ledger, &manifest, &room, policy(), incomplete, input()).await,
+        project_room_moderation(
+            &ledger,
+            &manifest,
+            &room,
+            &governed(),
+            policy(),
+            incomplete,
+            input()
+        )
+        .await,
         Err(RoomModerationProjectionError::GroupingRefused)
     ));
     for kind in 0..3 {
@@ -1016,8 +1089,16 @@ async fn phase5_grouping_empty_duplicate_unsorted_and_identifier_boundaries_are_
         }
         resign_grouping(&governor, &mut bad_grouping);
         assert!(matches!(
-            project_room_moderation(&ledger, &manifest, &room, policy(), bad_grouping, bad_input)
-                .await,
+            project_room_moderation(
+                &ledger,
+                &manifest,
+                &room,
+                &governed(),
+                policy(),
+                bad_grouping,
+                bad_input
+            )
+            .await,
             Err(RoomModerationProjectionError::ProjectionInputRefused)
         ));
     }
@@ -1028,6 +1109,7 @@ async fn phase5_grouping_empty_duplicate_unsorted_and_identifier_boundaries_are_
             &ledger,
             &manifest,
             &room,
+            &governed(),
             policy(),
             unauthenticated,
             input()
@@ -1041,6 +1123,7 @@ async fn phase5_grouping_empty_duplicate_unsorted_and_identifier_boundaries_are_
             &ledger,
             &manifest,
             &room,
+            &governed(),
             policy(),
             grouping(
                 &governor,
@@ -1060,6 +1143,7 @@ async fn phase5_grouping_empty_duplicate_unsorted_and_identifier_boundaries_are_
         &ledger,
         &manifest,
         &room,
+        &governed(),
         policy(),
         grouping(
             &governor,

@@ -141,11 +141,11 @@
             <div class="consumer-form-grid">
               <div class="field">
                 <label for="consumer-guided-subject">Subject</label>
-                <input id="consumer-guided-subject" type="text" autocomplete="off" spellcheck="false" maxlength="512" placeholder="subject-001">
+                <input id="consumer-guided-subject" type="text" autocomplete="off" spellcheck="false" maxlength="512" placeholder="Provisioned membership handle">
               </div>
               <div class="field">
                 <label for="consumer-guided-actor">Actor</label>
-                <input id="consumer-guided-actor" type="text" autocomplete="off" spellcheck="false" maxlength="128" placeholder="subject-001">
+                <input id="consumer-guided-actor" type="text" autocomplete="off" spellcheck="false" maxlength="512" placeholder="Actor (same handle for self-declarations)">
               </div>
             </div>
             <div class="consumer-form-grid">
@@ -167,7 +167,7 @@
               <input id="consumer-guided-context" type="text" autocomplete="off" spellcheck="false" maxlength="512" placeholder="integration-001">
             </div>
             <button id="consumer-guided-apply" class="secondary-action aligned-action" type="button">Apply guided fields to JSON</button>
-            <p class="field-note">Unknown JSON properties remain in place. Clear a guided field only when the service contract allows the property to be absent.</p>
+            <p class="field-note">Enter the membership handle from trusted provisioning, not a workload client ID. Self-declarations use that same handle as actor. Text limits count UTF-8 bytes; context references allow at most 512 bytes. Extra JSON properties remain in place.</p>
           </fieldset>
           <div class="field">
             <label for="consumer-claim">Claim JSON <span>(complete object)</span></label>
@@ -298,7 +298,7 @@
           <div class="consumer-form-grid">
             <div class="field">
               <label for="consumer-subject">Subject</label>
-              <input id="consumer-subject" type="text" autocomplete="off" spellcheck="false" required maxlength="512" placeholder="subject-001">
+              <input id="consumer-subject" type="text" autocomplete="off" spellcheck="false" required maxlength="512" placeholder="Provisioned membership handle">
             </div>
             <div class="field">
               <label for="consumer-projection-grant">Owner presentation grant ID</label>
@@ -313,7 +313,7 @@
             </div>
             <div class="field">
               <label for="consumer-recipient">Recipient</label>
-              <input id="consumer-recipient" type="text" autocomplete="off" spellcheck="false" required maxlength="128" placeholder="integration-001">
+              <input id="consumer-recipient" type="text" autocomplete="off" spellcheck="false" required maxlength="512" placeholder="Context reference or URI (at most 512 UTF-8 bytes)">
             </div>
           </div>
           <div class="consumer-form-grid">

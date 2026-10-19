@@ -30,8 +30,8 @@ impl IdempotencyKey {
     }
 }
 
-/// Current contribution participation epoch, carried as transport ceremony so Raya's native
-/// record body remains byte-for-byte its own vocabulary.
+/// Current contribution participation epoch, carried as transport metadata separately
+/// from the consumer's claim payload.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ExpectedParticipationEpoch(u64);
 
@@ -42,7 +42,7 @@ impl ExpectedParticipationEpoch {
 }
 
 /// Opaque grant chosen in an owner-controlled disclosure ceremony. It is transport metadata,
-/// distinct from Raya's `entitlement` claim field (why a speaker may make the claim).
+/// distinct from the claim's `entitlement` field (why a speaker may make the claim).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OwnerPresentationGrantId(String);
 
@@ -80,6 +80,25 @@ where
             });
         }
         Ok(Self(value.to_owned()))
+    }
+}
+
+impl<S> axum::extract::OptionalFromRequestParts<S> for OwnerPresentationGrantId
+where
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &S,
+    ) -> Result<Option<Self>, Self::Rejection> {
+        if !parts.headers.contains_key("owner-presentation-grant-id") {
+            return Ok(None);
+        }
+        <Self as FromRequestParts<S>>::from_request_parts(parts, state)
+            .await
+            .map(Some)
     }
 }
 
@@ -461,5 +480,51 @@ mod bounded_detail_tests {
             format!("{}...", "a".repeat(MAX_REJECTION_DETAIL_BYTES - 1))
         );
         assert!(bounded_detail("x".repeat(100_000)).len() <= MAX_REJECTION_DETAIL_BYTES + 3);
+    }
+}
+
+#[cfg(test)]
+mod optional_grant_tests {
+    use super::{ApiError, OwnerPresentationGrantId};
+    use axum::{
+        extract::OptionalFromRequestParts,
+        http::{HeaderValue, Request},
+    };
+
+    async fn extract(
+        values: &[&'static str],
+    ) -> Result<Option<OwnerPresentationGrantId>, ApiError> {
+        let (mut parts, ()) = Request::new(()).into_parts();
+        for value in values {
+            parts.headers.append(
+                "owner-presentation-grant-id",
+                HeaderValue::from_static(value),
+            );
+        }
+        <OwnerPresentationGrantId as OptionalFromRequestParts<()>>::from_request_parts(
+            &mut parts,
+            &(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn optional_grant_distinguishes_absence_from_invalid_or_duplicate_headers() {
+        const GRANT: &str = "owner-grant-extractor-0001";
+        assert!(matches!(extract(&[]).await, Ok(None)));
+        assert!(matches!(
+            extract(&[GRANT]).await,
+            Ok(Some(grant)) if grant.0 == GRANT
+        ));
+        for values in [
+            &["short"][..],
+            &["owner.grant.extractor.0001"][..],
+            &[GRANT, GRANT][..],
+        ] {
+            assert!(matches!(
+                extract(values).await,
+                Err(ApiError::MalformedRequest { .. })
+            ));
+        }
     }
 }

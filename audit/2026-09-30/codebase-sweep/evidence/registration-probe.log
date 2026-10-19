@@ -1,0 +1,35 @@
+    Blocking waiting for file lock on build directory
+   Compiling serde_core v1.0.229
+   Compiling digest v0.11.3
+   Compiling syn v3.0.4
+   Compiling zeroize v1.9.0
+   Compiling serde_json v1.0.151
+   Compiling serde v1.0.229
+   Compiling memchr v2.8.3
+   Compiling smallvec v1.15.2
+   Compiling curve25519-dalek v5.0.0
+   Compiling sha2 v0.11.0
+   Compiling parking_lot_core v0.9.12
+   Compiling parking_lot v0.12.5
+   Compiling ed25519-dalek v3.0.0
+   Compiling thiserror-impl v2.0.20
+   Compiling serde_derive v1.0.229
+   Compiling tokio-macros v2.7.2
+   Compiling tokio v1.53.1
+   Compiling thiserror v2.0.20
+   Compiling ratahq-engine v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-engine)
+   Compiling ratahq-authz v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-authz)
+   Compiling ratahq-tenancy v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-tenancy)
+   Compiling ratahq-identity v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-identity)
+   Compiling ratahq-authn v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-authn)
+   Compiling ratahq-store v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-store)
+   Compiling ratahq-service v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-service)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 31.06s
+     Running tests/sweep_registration_probe.rs (engine/target/debug/deps/sweep_registration_probe-a2f5e10750a4ab36)
+
+running 1 test
+CONFIRMED: tenant-management can list/read tenant-secondary applicant contact, subjects and key, and durably refuse its request; approval correctly denies the same target.
+test sweep_probe_foreign_registration_read_and_refusal ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 35 filtered out; finished in 0.07s
+

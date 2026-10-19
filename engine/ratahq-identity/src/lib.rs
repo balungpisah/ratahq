@@ -197,11 +197,11 @@ pub mod snapshot;
 
 pub use capability::{ConstitutionalBootstrap, RoleCapability};
 pub use domain::{
-    ApplicationAccountRef, ApplicationId, ApplicationRole, AuthenticatedPrincipal, BindingId,
-    BindingKey, ExternalPrincipalRef, HandleDerivationKey, MembershipHandle, MembershipId,
-    NamespaceScopeKind, NamespaceVersion, ParticipationEpochId, PresentationAlias, ProofClass,
-    ProviderAdapter, ProviderAdapterConfig, ProviderIssuer, ProviderKind, ProviderSubject,
-    ResolutionCaseId, TenantId,
+    AccountNamespace, ActorRef, ApplicationAccountRef, ApplicationId, ApplicationRole,
+    ApplicationUserId, AuthenticatedPrincipal, BindingId, BindingKey, ExternalPrincipalRef,
+    HandleDerivationKey, MembershipHandle, MembershipId, NamespaceScopeKind, NamespaceVersion,
+    ParticipationEpochId, PresentationAlias, ProofClass, ProviderAdapter, ProviderAdapterConfig,
+    ProviderIssuer, ProviderKind, ProviderSubject, ResolutionCaseId, TenantId,
 };
 pub use error::IdentityError;
 pub use event::{
@@ -220,6 +220,7 @@ pub use register::{
     CeremonyBranch, CeremonyRecord, CreateOrBindRequest, DuplicateRiskDecision, IdentityRegister,
     MergeAuthorization, MergeBindingOutcome, MergeMembershipOutcome, MergeRecord, MergedBinding,
     MergedMembership, ResolutionOutcome, SplitAssignment, SplitAuthorization,
+    required_membership_roles,
 };
 pub use snapshot::{
     REGISTER_SNAPSHOT_SIGNING_DOMAIN, SealedRegisterSnapshot, SnapshotSigner, SnapshotVerifyingKey,

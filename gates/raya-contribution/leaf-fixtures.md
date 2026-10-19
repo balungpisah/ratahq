@@ -1,5 +1,8 @@
 # Gates: Raya handshake fixtures
 
+Historical gate record: the F1–F8 named-consumer fixture corpus and `scripts/check_raya_fixtures.py` were removed 2026-10-19; platform-neutral validation now lives in `gates/contribution-contract/root.md` via `scripts/check_public_contract.py`. Dated evidence, not current readiness proof.
+historical: true
+
 Scope: The local RataHQ F1–F8 corpus against the platform-neutral public contract. Evidence below
 was observed by Main on 2026-09-05; it is not a rerun or proof of a separate Raya deployment.
 

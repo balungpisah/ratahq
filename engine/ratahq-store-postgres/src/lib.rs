@@ -116,7 +116,8 @@
 //!
 //! # Internal layout
 //!
-//! The single [`Store`] implementation delegates to private, concern-local implementations:
+//! The composed [`Store`](ratahq_store::Store) contract is implemented through its four
+//! domain traits, each delegating to private, concern-local implementations:
 //! `service_operations` owns the atomic commit stages; `contribution`, `evidence`, `registry`,
 //! `business_history`, `registration`, and `journal` own their entity SQL and row mapping.
 //! `connection` owns pools, migrations, and readiness; `transaction` owns complete-attempt retry
@@ -146,13 +147,14 @@ use ratahq_engine::{
 };
 use ratahq_store::{
     AtomicServiceOperationOutcome, BusinessHistoryEvent, BusinessHistoryPage, BusinessHistoryQuery,
-    BusinessHistoryWrite, ContributionChainHead, ContributionProjectionPage,
-    ContributionProjectionQuery, ContributionRecordKind, EvidenceDeliveryKey,
-    EvidenceErasureRequest, EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceTransitionEnvelope,
-    JournalRecord, OperationKey, OperationRecord, RegistrationArchiveRecord,
-    SealedContinuityRoster, SealedServiceSnapshot, ServiceOperationWrite, SnapshotRevision,
-    StatusChallengeRecord, Store, StoreError, StoredContinuityRoster, StoredContributionRecord,
-    StoredEvidenceRecord, StoredEvidenceTransition, StoredServiceSnapshot,
+    BusinessHistoryWrite, ContributionChainHead, ContributionLedgerStore,
+    ContributionProjectionPage, ContributionProjectionQuery, ContributionRecordKind,
+    EngineArtifactStore, EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePutOutcome,
+    EvidenceRecordEnvelope, EvidenceTransitionEnvelope, EvidenceV2Store, JournalRecord,
+    OperationKey, OperationRecord, RegistrationArchiveRecord, SealedContinuityRoster,
+    SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore, SnapshotRevision,
+    StatusChallengeRecord, StoreError, StoredContinuityRoster, StoredContributionRecord,
+    StoredEvidenceRecord, StoredEvidenceTransition, StoredServiceSnapshot, TenantJournalRecord,
 };
 use sqlx::postgres::PgConnectOptions;
 use sqlx::postgres::PgPool;
@@ -162,7 +164,7 @@ use std::str::FromStr;
 /// this is one attempt plus four retries.
 pub const MAX_TRANSACTION_ATTEMPTS: u32 = 5;
 
-/// PostgreSQL-backed implementation of [`Store`].
+/// PostgreSQL-backed implementation of [`Store`](ratahq_store::Store).
 ///
 /// Two pools share one set of connect options (same server, role, TLS and session bounds):
 /// `pool` serves concurrent lock-free reads, and `writer` is reserved for mutating
@@ -277,7 +279,7 @@ impl PostgresStore {
     }
 }
 
-impl Store for PostgresStore {
+impl EngineArtifactStore for PostgresStore {
     async fn put_roster(&self, roster: &FirstPartyControlRoster) -> Result<(), StoreError> {
         self.put_roster_impl(roster).await
     }
@@ -289,6 +291,58 @@ impl Store for PostgresStore {
         self.get_roster_impl(operator).await
     }
 
+    async fn put_snapshot(&self, snapshot: &ObservationSnapshot) -> Result<(), StoreError> {
+        self.put_snapshot_impl(snapshot).await
+    }
+
+    async fn get_snapshot(
+        &self,
+        consumer_id: &str,
+        snapshot_epoch: &str,
+    ) -> Result<Option<ObservationSnapshot>, StoreError> {
+        self.get_snapshot_impl(consumer_id, snapshot_epoch).await
+    }
+
+    async fn put_manifest(&self, manifest: &MechanismManifest) -> Result<(), StoreError> {
+        self.put_manifest_impl(manifest).await
+    }
+
+    async fn get_manifest(
+        &self,
+        mechanism_sha256: &str,
+    ) -> Result<Option<MechanismManifest>, StoreError> {
+        self.get_manifest_impl(mechanism_sha256).await
+    }
+
+    async fn put_artifact(&self, artifact: &ExecutionArtifact) -> Result<String, StoreError> {
+        self.put_artifact_impl(artifact).await
+    }
+
+    async fn get_artifact(
+        &self,
+        artifact_sha256: &str,
+    ) -> Result<Option<ExecutionArtifact>, StoreError> {
+        self.get_artifact_impl(artifact_sha256).await
+    }
+
+    async fn journal(
+        &self,
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<JournalRecord>, StoreError> {
+        self.journal_impl(after_sequence, limit).await
+    }
+
+    async fn journal_high_water(&self) -> Result<u64, StoreError> {
+        self.journal_high_water_impl().await
+    }
+
+    async fn journal_head(&self) -> Result<u64, StoreError> {
+        self.journal_head_impl().await
+    }
+}
+
+impl ServiceStateStore for PostgresStore {
     async fn put_service_snapshot(
         &self,
         operator: &OperatorPrincipal,
@@ -424,6 +478,24 @@ impl Store for PostgresStore {
         self.get_status_challenge_impl(operator, challenge_id).await
     }
 
+    async fn get_operation(
+        &self,
+        operator: &OperatorPrincipal,
+        key: &OperationKey,
+    ) -> Result<Option<OperationRecord>, StoreError> {
+        self.get_operation_impl(operator, key).await
+    }
+
+    async fn get_operation_by_id(
+        &self,
+        operator: &OperatorPrincipal,
+        operation_id: &str,
+    ) -> Result<Option<OperationRecord>, StoreError> {
+        self.get_operation_by_id_impl(operator, operation_id).await
+    }
+}
+
+impl ContributionLedgerStore for PostgresStore {
     async fn list_contribution_records(
         &self,
         operator: &OperatorPrincipal,
@@ -465,73 +537,9 @@ impl Store for PostgresStore {
     ) -> Result<ContributionProjectionPage, StoreError> {
         self.contribution_projection_impl(operator, query).await
     }
+}
 
-    async fn get_operation(
-        &self,
-        operator: &OperatorPrincipal,
-        key: &OperationKey,
-    ) -> Result<Option<OperationRecord>, StoreError> {
-        self.get_operation_impl(operator, key).await
-    }
-
-    async fn get_operation_by_id(
-        &self,
-        operator: &OperatorPrincipal,
-        operation_id: &str,
-    ) -> Result<Option<OperationRecord>, StoreError> {
-        self.get_operation_by_id_impl(operator, operation_id).await
-    }
-
-    async fn put_snapshot(&self, snapshot: &ObservationSnapshot) -> Result<(), StoreError> {
-        self.put_snapshot_impl(snapshot).await
-    }
-
-    async fn get_snapshot(
-        &self,
-        consumer_id: &str,
-        snapshot_epoch: &str,
-    ) -> Result<Option<ObservationSnapshot>, StoreError> {
-        self.get_snapshot_impl(consumer_id, snapshot_epoch).await
-    }
-
-    async fn put_manifest(&self, manifest: &MechanismManifest) -> Result<(), StoreError> {
-        self.put_manifest_impl(manifest).await
-    }
-
-    async fn get_manifest(
-        &self,
-        mechanism_sha256: &str,
-    ) -> Result<Option<MechanismManifest>, StoreError> {
-        self.get_manifest_impl(mechanism_sha256).await
-    }
-
-    async fn put_artifact(&self, artifact: &ExecutionArtifact) -> Result<String, StoreError> {
-        self.put_artifact_impl(artifact).await
-    }
-
-    async fn get_artifact(
-        &self,
-        artifact_sha256: &str,
-    ) -> Result<Option<ExecutionArtifact>, StoreError> {
-        self.get_artifact_impl(artifact_sha256).await
-    }
-
-    async fn journal(
-        &self,
-        after_sequence: u64,
-        limit: usize,
-    ) -> Result<Vec<JournalRecord>, StoreError> {
-        self.journal_impl(after_sequence, limit).await
-    }
-
-    async fn journal_high_water(&self) -> Result<u64, StoreError> {
-        self.journal_high_water_impl().await
-    }
-
-    async fn journal_head(&self) -> Result<u64, StoreError> {
-        self.journal_head_impl().await
-    }
-
+impl EvidenceV2Store for PostgresStore {
     async fn put_evidence_record(
         &self,
         envelope: &EvidenceRecordEnvelope,
@@ -541,14 +549,19 @@ impl Store for PostgresStore {
 
     async fn get_evidence_record(
         &self,
+        tenant_id: &str,
         record_kind: &str,
         record_id: &str,
     ) -> Result<Option<StoredEvidenceRecord>, StoreError> {
-        self.get_evidence_record_impl(record_kind, record_id).await
+        self.get_evidence_record_impl(tenant_id, record_kind, record_id)
+            .await
     }
 
-    async fn list_evidence_records(&self) -> Result<Vec<StoredEvidenceRecord>, StoreError> {
-        self.list_evidence_records_impl().await
+    async fn list_evidence_records(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<StoredEvidenceRecord>, StoreError> {
+        self.list_evidence_records_impl(tenant_id).await
     }
 
     async fn put_evidence_transition(
@@ -560,13 +573,18 @@ impl Store for PostgresStore {
 
     async fn get_evidence_transition(
         &self,
+        tenant_id: &str,
         transition_id: &str,
     ) -> Result<Option<StoredEvidenceTransition>, StoreError> {
-        self.get_evidence_transition_impl(transition_id).await
+        self.get_evidence_transition_impl(tenant_id, transition_id)
+            .await
     }
 
-    async fn list_evidence_transitions(&self) -> Result<Vec<StoredEvidenceTransition>, StoreError> {
-        self.list_evidence_transitions_impl().await
+    async fn list_evidence_transitions(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<StoredEvidenceTransition>, StoreError> {
+        self.list_evidence_transitions_impl(tenant_id).await
     }
 
     async fn erase_evidence_record(
@@ -598,5 +616,23 @@ impl Store for PostgresStore {
         tenant_id: &str,
     ) -> Result<Option<StoredContinuityRoster>, StoreError> {
         self.get_continuity_roster_impl(tenant_id).await
+    }
+
+    async fn tenant_journal(
+        &self,
+        tenant_id: &str,
+        after_tenant_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<TenantJournalRecord>, StoreError> {
+        self.tenant_journal_impl(tenant_id, after_tenant_sequence, limit)
+            .await
+    }
+
+    async fn tenant_journal_high_water(&self, tenant_id: &str) -> Result<u64, StoreError> {
+        self.tenant_journal_high_water_impl(tenant_id).await
+    }
+
+    async fn tenant_journal_head(&self, tenant_id: &str) -> Result<u64, StoreError> {
+        self.tenant_journal_head_impl(tenant_id).await
     }
 }

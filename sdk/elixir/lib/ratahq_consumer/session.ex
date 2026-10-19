@@ -62,6 +62,15 @@ defmodule RatahqConsumer.Session do
   end
 
   @impl true
+  def handle_call({:invalidate_sync, token}, _from, %{token: token} = state) do
+    {:reply, :ok, %{state | token: nil, token_expires_at: nil}}
+  end
+
+  def handle_call({:invalidate_sync, _stale}, _from, state) do
+    {:reply, :ok, state}
+  end
+
+  @impl true
   def handle_cast({:invalidate, token}, %{token: token} = state) do
     {:noreply, %{state | token: nil, token_expires_at: nil}}
   end
@@ -119,7 +128,7 @@ defmodule RatahqConsumer.Session do
         "client_assertion" => assertion
       })
 
-    with {:ok, status, _headers, resp_body} <-
+    with {:ok, status, resp_headers, resp_body} <-
            dispatch(
              client,
              :post,
@@ -127,14 +136,21 @@ defmodule RatahqConsumer.Session do
              [{"content-type", "application/json"}],
              IO.iodata_to_binary(body)
            ),
-         {:ok, decoded} <- decode_response(status, resp_body) do
+         {:ok, decoded} <- decode_response(status, resp_body, resp_headers) do
       fetch_token_fields(decoded)
     end
   end
 
-  defp fetch_token_fields(%{"access_token" => token, "expires_at" => expires_at})
-       when is_binary(token) and is_integer(expires_at) do
-    {:ok, token, expires_at}
+  defp fetch_token_fields(%{"access_token" => token, "expires_at" => expires_at} = decoded)
+       when is_binary(token) and byte_size(token) in 1..256 and is_integer(expires_at) do
+    token_type = Map.get(decoded, "token_type", "Bearer")
+    scope = Map.get(decoded, "scope", ["consumer"])
+
+    if token_type == "Bearer" and is_list(scope) and scope != [] do
+      {:ok, token, expires_at}
+    else
+      {:error, Error.local(:invalid_token_response)}
+    end
   end
 
   defp fetch_token_fields(_decoded) do
@@ -158,7 +174,7 @@ defmodule RatahqConsumer.Session do
   defp wrap_transport({:error, %Error{} = error}), do: {:error, error}
   defp wrap_transport({:error, reason}), do: {:error, Error.local({:transport, reason})}
 
-  defp decode_response(status, body) when status in 200..299 do
+  defp decode_response(status, body, _headers) when status in 200..299 do
     case IO.iodata_to_binary(body) do
       "" ->
         {:ok, %{}}
@@ -173,8 +189,7 @@ defmodule RatahqConsumer.Session do
     _ -> {:error, Error.local(:invalid_response_body)}
   end
 
-  defp decode_response(status, body), do: {:error, Error.problem(status, body)}
-
+  defp decode_response(status, body, headers), do: {:error, Error.problem(status, body, headers)}
   defp now(%Client{now: fun}) when is_function(fun, 0), do: fun.()
   defp now(_client), do: System.os_time(:second)
 
@@ -195,7 +210,7 @@ defmodule RatahqConsumer.Session do
     with :ok <- check_path(path),
          :ok <- check_headers(headers),
          {:ok, token, client} <- checkout(session),
-         {:ok, status, _resp_headers, resp_body} <-
+         {:ok, status, resp_headers, resp_body} <-
            dispatch(
              client,
              method,
@@ -203,8 +218,24 @@ defmodule RatahqConsumer.Session do
              [{"authorization", "Bearer " <> token} | headers],
              encoded
            ) do
-      if status == 401, do: GenServer.cast(session, {:invalidate, token})
-      decode_response(status, resp_body)
+      if status == 401 do
+        GenServer.call(session, {:invalidate_sync, token}, @token_call_timeout)
+
+        with {:ok, retry_token, retry_client} <- checkout(session),
+             {:ok, retry_status, retry_headers, retry_body} <-
+               dispatch(
+                 retry_client,
+                 method,
+                 path,
+                 [{"authorization", "Bearer " <> retry_token} | headers],
+                 encoded
+               ) do
+          if retry_status == 401, do: GenServer.cast(session, {:invalidate, retry_token})
+          decode_response(retry_status, retry_body, retry_headers)
+        end
+      else
+        decode_response(status, resp_body, resp_headers)
+      end
     end
   end
 
@@ -302,7 +333,8 @@ defmodule RatahqConsumer.Session do
   `"standing_evidence"`, or `"safety"`), `recipient`,
   `period_starts_at_unix_seconds`, and `period_ends_at_unix_seconds`.
   Options: `:limit` (1..200), `:after_claim_id` (a `next_cursor` from a
-  previous page). Returns the decoded page.
+  previous page), `:sources` (a list of up to 8 additional application ids whose
+  same-person scopes are unioned into the read). Returns the decoded page.
   """
   @spec projection(GenServer.server(), String.t(), map() | keyword(), keyword()) ::
           {:ok, map()} | {:error, Error.t()}
@@ -330,8 +362,14 @@ defmodule RatahqConsumer.Session do
     with :ok <- reject_unknown(bindings, @projection_fields),
          :ok <- require_fields(bindings, @projection_fields),
          :ok <- check_purpose(bindings["purpose"]),
+         :ok <-
+           check_period(
+             bindings["period_starts_at_unix_seconds"],
+             bindings["period_ends_at_unix_seconds"]
+           ),
          :ok <- check_limit(Keyword.get(opts, :limit)),
-         :ok <- check_after_claim_id(Keyword.get(opts, :after_claim_id)) do
+         :ok <- check_after_claim_id(Keyword.get(opts, :after_claim_id)),
+         :ok <- check_sources(Keyword.get(opts, :sources)) do
       params =
         for field <- @projection_fields do
           {field, to_string(Map.fetch!(bindings, field))}
@@ -341,7 +379,11 @@ defmodule RatahqConsumer.Session do
         Enum.reject(
           [
             {"limit", opts |> Keyword.get(:limit) |> then(&if(&1, do: to_string(&1)))},
-            {"after_claim_id", Keyword.get(opts, :after_claim_id)}
+            {"after_claim_id", Keyword.get(opts, :after_claim_id)},
+            {"sources",
+             opts
+             |> Keyword.get(:sources)
+             |> then(&if(&1 in [nil, []], do: nil, else: Enum.join(&1, ",")))}
           ],
           fn {_k, v} -> is_nil(v) end
         )
@@ -365,9 +407,26 @@ defmodule RatahqConsumer.Session do
 
   defp check_after_claim_id(nil), do: :ok
 
-  defp check_after_claim_id(id) when is_binary(id) and byte_size(id) in 1..128, do: :ok
+  # `after_claim_id` is the opaque `next_cursor` emitted by the previous page: it encodes a
+  # complete record key, not a bare claim id, so it is bounded well past a claim id.
+  defp check_after_claim_id(id) when is_binary(id) and byte_size(id) in 1..768, do: :ok
 
   defp check_after_claim_id(id), do: {:error, Error.local({:invalid_after_claim_id, id})}
+
+  # `:sources` names additional applications whose scopes are unioned into the read. On the
+  # wire they are one comma-separated parameter, so each entry must be a non-empty binary
+  # without a comma.
+  defp check_sources(nil), do: :ok
+
+  defp check_sources(sources) when is_list(sources) and length(sources) <= 8 do
+    if Enum.all?(sources, &(is_binary(&1) and &1 != "" and not String.contains?(&1, ","))) do
+      :ok
+    else
+      {:error, Error.local({:invalid_sources, sources})}
+    end
+  end
+
+  defp check_sources(sources), do: {:error, Error.local({:invalid_sources, sources})}
 
   defp require_fields(bindings, fields) do
     case Enum.find(fields, fn f -> is_nil(bindings[f]) or bindings[f] == "" end) do
@@ -384,10 +443,123 @@ defmodule RatahqConsumer.Session do
     end
   end
 
+  defp check_period(start_sec, end_sec)
+       when is_integer(start_sec) and is_integer(end_sec) and start_sec >= 0 and
+              start_sec <= end_sec,
+       do: :ok
+
+  defp check_period(start_sec, end_sec),
+    do: {:error, Error.local({:invalid_period, {start_sec, end_sec}})}
+
   @doc "Fetches a management operation's current state."
   @spec operation(GenServer.server(), String.t()) :: {:ok, map()} | {:error, Error.t()}
   def operation(session, operation_id) do
     request(session, :get, "/api/v1/management/operations/#{encode_segment(operation_id)}")
+  end
+
+  @doc "Queries the workload's committed business history."
+  @spec history(GenServer.server(), map()) :: {:ok, map()} | {:error, Error.t()}
+  def history(session, query \\ %{}) when is_map(query) do
+    request(session, :post, "/api/v1/history", [], query)
+  end
+
+  @doc "Reads one committed business history event by event_id."
+  @spec history_detail(GenServer.server(), String.t()) :: {:ok, map()} | {:error, Error.t()}
+  def history_detail(session, event_id) when is_binary(event_id) do
+    request(session, :post, "/api/v1/history/detail", [], %{"event_id" => event_id})
+  end
+
+  @doc "Files a self-service application registration request."
+  @spec file_registration_request(GenServer.server(), map(), keyword()) ::
+          {:ok, map()} | {:error, Error.t()}
+  def file_registration_request(session, payload, opts \\ []) when is_map(payload) do
+    request(
+      session,
+      :post,
+      "/api/v1/registration-requests",
+      [{"idempotency-key", Keyword.get(opts, :idempotency_key, idempotency_key())}],
+      payload
+    )
+  end
+
+  @doc """
+  Registers a standalone owner presentation grant for passport projection reads.
+  `body` carries `{subject, purpose, recipient, period_starts_at_unix_seconds,
+  period_ends_at_unix_seconds, expected_consent_revision}`; the grant id is echoed in
+  the owner-presentation-grant-id header for binding.
+  """
+  @spec register_grant(GenServer.server(), String.t(), map(), keyword()) ::
+          {:ok, map()} | {:error, Error.t()}
+  def register_grant(session, grant_id, body, opts \\ []) do
+    request(
+      session,
+      :post,
+      "/api/v1/passport/grants",
+      [
+        {"idempotency-key", Keyword.get(opts, :idempotency_key, idempotency_key())},
+        {"owner-presentation-grant-id", grant_id}
+      ],
+      body
+    )
+  end
+
+  @doc """
+  Reads one grant id for a membership: the stored terms when the grant exists and
+  always the membership's current consent revision for compare-and-swap mutation.
+  """
+  @spec inspect_grant(GenServer.server(), String.t(), String.t()) ::
+          {:ok, map()} | {:error, Error.t()}
+  def inspect_grant(session, grant_id, subject) do
+    request(
+      session,
+      :get,
+      "/api/v1/passport/grants/#{encode_segment(grant_id)}?subject=#{URI.encode_www_form(subject)}"
+    )
+  end
+
+  @doc """
+  Withdraws one owner presentation grant. `body` carries `{subject,
+  expected_consent_revision}`.
+  """
+  @spec withdraw_grant(GenServer.server(), String.t(), map(), keyword()) ::
+          {:ok, map()} | {:error, Error.t()}
+  def withdraw_grant(session, grant_id, body, opts \\ []) do
+    grant_lifecycle(session, "withdraw", grant_id, body, opts)
+  end
+
+  @doc """
+  Supersedes one owner presentation grant with replacement terms. `body` carries
+  `{subject, purpose, recipient, period_starts_at_unix_seconds,
+  period_ends_at_unix_seconds, expected_consent_revision}`.
+  """
+  @spec supersede_grant(GenServer.server(), String.t(), map(), keyword()) ::
+          {:ok, map()} | {:error, Error.t()}
+  def supersede_grant(session, grant_id, body, opts \\ []) do
+    grant_lifecycle(session, "supersede", grant_id, body, opts)
+  end
+
+  @doc """
+  Narrows one owner presentation grant to a strictly contained period. `body`
+  carries `{subject, period_starts_at_unix_seconds, period_ends_at_unix_seconds,
+  expected_consent_revision}`.
+  """
+  @spec narrow_grant(GenServer.server(), String.t(), map(), keyword()) ::
+          {:ok, map()} | {:error, Error.t()}
+  def narrow_grant(session, grant_id, body, opts \\ []) do
+    grant_lifecycle(session, "narrow", grant_id, body, opts)
+  end
+
+  defp grant_lifecycle(session, action, grant_id, body, opts) do
+    request(
+      session,
+      :post,
+      "/api/v1/passport/grants/#{encode_segment(grant_id)}/#{action}",
+      [
+        {"idempotency-key", Keyword.get(opts, :idempotency_key, idempotency_key())},
+        {"owner-presentation-grant-id", grant_id}
+      ],
+      body
+    )
   end
 
   # --- helpers ----------------------------------------------------------------

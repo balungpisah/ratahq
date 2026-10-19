@@ -46,6 +46,38 @@ def main():
             assert result["largest_authority_bytes"] == size
             print(f"authority boundary {size}: passed")
 
+        # A full grant partition must not consume the ordinary authority budget.
+        compact = lambda value: json.dumps(value, separators=(",", ":"))
+        client_view = compact({"version": 10})
+        grant_map = {"grant": {"recipient": ""}}
+        framing = len(',"owner_presentation_grants":') + len(compact(grant_map))
+        client_template = compact({
+            "version": 10,
+            "owner_presentation_grants": {"grant": {"recipient": "PAD"}},
+        })
+        for ordinary_bytes, grant_bytes, expected in (
+            (4194304, 1048576, {}),
+            (4194305, 1048576, {"ordinary_write_capacity_refusals": 1}),
+            (4194304, 1048577, {"owner_grant_partition_refusals": 1}),
+        ):
+            execute(f"""TRUNCATE service_snapshots;
+                WITH payload AS (
+                    SELECT replace('{client_template}', 'PAD',
+                        repeat('r', {grant_bytes - framing})) AS client
+                )
+                INSERT INTO service_snapshots
+                SELECT convert_to(jsonb_set(jsonb_set('{wire}'::jsonb,
+                    '{{identity,snapshot}}', to_jsonb(replace(encode(
+                        decode(repeat('00', {ordinary_bytes - len(client_view)}), 'hex'),
+                        'base64'), E'\\n', ''))),
+                    '{{client_authority}}', to_jsonb(replace(encode(
+                        convert_to(client, 'UTF8'), 'base64'), E'\\n', '')))::text, 'UTF8')
+                FROM payload;""")
+            result = assert_refusals(expected)
+            assert result["largest_ordinary_authority_bytes"] == ordinary_bytes
+            assert result["largest_grant_partition_bytes"] == grant_bytes
+            print(f"separate budgets ordinary={ordinary_bytes}, grants={grant_bytes}: passed")
+
         # Invalid JSON above the encoded cap must never be parsed.
         execute("TRUNCATE service_snapshots; INSERT INTO service_snapshots SELECT decode(repeat('00', 8388609), 'hex');")
         assert_refusals({"encoded_limit_refusals": 1})

@@ -9,6 +9,7 @@ description = "The owning service: single authoritative state, actors authentica
 hex.workspace = true
 base64.workspace = true
 ed25519-dalek.workspace = true
+getrandom.workspace = true
 ratahq-authn.workspace = true
 ratahq-authz.workspace = true
 ratahq-engine.workspace = true
@@ -16,10 +17,10 @@ ratahq-identity.workspace = true
 ratahq-store.workspace = true
 ratahq-tenancy.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
-
 [dev-dependencies]
 parking_lot = "0.12"
 pretty_assertions.workspace = true

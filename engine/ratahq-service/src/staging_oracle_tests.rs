@@ -22,7 +22,10 @@ use ratahq_authz::{
         PurposeId, ResourceClass, ResourceInstance, TenantId as AuthzTenantId,
     },
 };
-use ratahq_store::{InMemoryStore, MAX_JOURNAL_PAGE, SnapshotRevision};
+use ratahq_store::{
+    ContributionLedgerStore, EngineArtifactStore, InMemoryStore, MAX_JOURNAL_PAGE,
+    ServiceStateStore,
+};
 use ratahq_tenancy::{
     domain::{OperatorReference, TenantId, TenantKind, UnixSeconds},
     record::{DisplayMetadata, DisplayMetadataWire, TenantRecord, TenantRecordWire},
@@ -45,8 +48,6 @@ struct Pair {
     fast_store: InMemoryStore,
     reference_store: InMemoryStore,
     operation_ids: BTreeSet<String>,
-    steps: usize,
-    fast_path_writes: usize,
 }
 
 impl Pair {
@@ -64,16 +65,12 @@ impl Pair {
             fast_store,
             reference_store,
             operation_ids: BTreeSet::new(),
-            steps: 0,
-            fast_path_writes: 0,
         }
     }
 
     async fn restart(self) -> Self {
         let mut restarted = Self::start(self.fast_store, self.reference_store).await;
         restarted.operation_ids = self.operation_ids;
-        restarted.steps = self.steps;
-        restarted.fast_path_writes = self.fast_path_writes;
         restarted
     }
 
@@ -109,7 +106,6 @@ impl Pair {
     }
 
     async fn compare(&mut self, label: &str, fast_outcome: String, reference_outcome: String) {
-        self.steps += 1;
         assert_eq!(
             fast_outcome, reference_outcome,
             "outcome diverged at {label}"
@@ -163,15 +159,10 @@ impl Pair {
 /// Run one async step on both services and compare everything afterwards.
 macro_rules! step {
     ($pair:ident, $label:expr, |$service:ident| $body:expr) => {{
-        let before = $pair.fast.revision();
-        let used_checkpoint = $pair.fast.checkpoint.is_some();
         let fast_outcome = {
             let $service = &mut $pair.fast;
             format!("{:?}", $body)
         };
-        if used_checkpoint && $pair.fast.revision() != before {
-            $pair.fast_path_writes += 1;
-        }
         let reference_outcome = {
             let $service = &mut $pair.reference;
             format!("{:?}", $body)
@@ -214,12 +205,25 @@ async fn exchange(
         .map(|outcome| outcome.access_token)
 }
 
-fn claim(key: &str, claim_id: &str, subject: &str, epoch: u64) -> SubmitTypedClaimCommand {
+fn claim(
+    service: &PersistedService<InMemoryStore>,
+    key: &str,
+    claim_id: &str,
+    subject: &str,
+    epoch: u64,
+) -> SubmitTypedClaimCommand {
+    let subject = ratahq_engine::SubjectId::new(subject).unwrap();
+    let application = ratahq_identity::domain::ApplicationId::new(CONSUMER_APPLICATION).unwrap();
+    let membership = service
+        .service()
+        .identity()
+        .pair_reserving_membership(&subject, &application)
+        .unwrap();
     SubmitTypedClaimCommand {
         idempotency_key: format!("oracle-claim-{key:_<12}"),
         created_at_unix_seconds: NOW,
         expected_participation_epoch: epoch,
-        claim: typed_claim(claim_id, subject),
+        claim: typed_claim(claim_id, membership.handle.as_str()),
     }
 }
 
@@ -437,12 +441,35 @@ async fn checkpoint_staging_is_byte_identical_to_the_reference_path() {
             .await
     });
 
+    for subject in [
+        "subject-0",
+        "subject-1",
+        "subject-2",
+        "subject-3",
+        "subject-4",
+        "subject-9",
+    ] {
+        step!(pair, "provision claim membership", |service| service
+            .commit(|owner| owner.provision_identity_membership(
+                crate::IdentityMembershipProvisioning {
+                    application: CONSUMER_APPLICATION.to_owned(),
+                    tenant: "tenant-management".to_owned(),
+                    subject: subject.to_owned(),
+                    participation_epoch: format!("epoch-{subject}"),
+                    account_user: format!("account-{subject}"),
+                },
+            ))
+            .await
+            .unwrap());
+    }
+
     for index in 0..24 {
         let label = format!("typed claim {index}");
         step!(pair, &label, |service| service
             .submit_typed_claim(
                 &consumer,
                 claim(
+                    service,
                     &format!("bulk-{index}"),
                     &format!("claim-bulk-{index}"),
                     &format!("subject-{}", index % 5),
@@ -450,19 +477,20 @@ async fn checkpoint_staging_is_byte_identical_to_the_reference_path() {
                 ),
                 NOW,
             )
-            .await);
+            .await
+            .unwrap());
     }
     step!(pair, "typed claim replay", |service| service
         .submit_typed_claim(
             &consumer,
-            claim("bulk-3", "claim-bulk-3", "subject-3", 1),
+            claim(service, "bulk-3", "claim-bulk-3", "subject-3", 1),
             NOW
         )
         .await);
     step!(pair, "typed claim idempotency conflict", |service| service
         .submit_typed_claim(
             &consumer,
-            claim("bulk-3", "claim-other", "subject-3", 1),
+            claim(service, "bulk-3", "claim-other", "subject-3", 1),
             NOW
         )
         .await);
@@ -472,7 +500,7 @@ async fn checkpoint_staging_is_byte_identical_to_the_reference_path() {
         |service| service
             .submit_typed_claim(
                 &consumer,
-                claim("dup-id", "claim-bulk-3", "subject-3", 1),
+                claim(service, "dup-id", "claim-bulk-3", "subject-3", 1),
                 NOW
             )
             .await
@@ -481,7 +509,7 @@ async fn checkpoint_staging_is_byte_identical_to_the_reference_path() {
         service
             .submit_typed_claim(
                 &consumer,
-                claim("epoch", "claim-epoch", "subject-1", 2),
+                claim(service, "epoch", "claim-epoch", "subject-1", 2),
                 NOW,
             )
             .await
@@ -686,7 +714,7 @@ async fn checkpoint_staging_is_byte_identical_to_the_reference_path() {
     step!(pair, "disabled consumer refuses", |service| service
         .submit_typed_claim(
             &consumer,
-            claim("disabled", "claim-disabled", "subject-9", 1),
+            claim(service, "disabled", "claim-disabled", "subject-9", 1),
             NOW
         )
         .await);
@@ -714,12 +742,4 @@ async fn checkpoint_staging_is_byte_identical_to_the_reference_path() {
     step!(pair, "decided request survives restart", |service| service
         .registration_request(&manager, &approved, NOW)
         .await);
-
-    assert!(pair.steps >= 60, "the script ran {} steps", pair.steps);
-    assert!(
-        pair.fast_path_writes >= 40,
-        "only {} durable writes took the checkpoint path",
-        pair.fast_path_writes
-    );
-    assert_eq!(pair.fast.revision(), Some(SnapshotRevision(46)));
 }

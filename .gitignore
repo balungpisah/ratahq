@@ -26,3 +26,5 @@ deploy/development/alertmanager.yaml
 .pytest_cache/
 .playwright-cli/
 engine/coverage.lcov
+.local/
+WATCHDOG.yml

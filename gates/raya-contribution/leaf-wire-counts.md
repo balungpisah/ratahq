@@ -1,5 +1,8 @@
 # Gates: Platform-neutral contribution wire and Passport
 
+Historical gate record: the platform-neutral wire and Passport behaviors here carried forward into `gates/contribution-contract/root.md` on 2026-10-19; the F1–F8 corpus check, `check_raya_fixtures.py`, the `raya_contribution_seam` target and the manual browser journey below are dated references.
+historical: true
+
 Scope: Typed claims, lifecycle, authenticated authority, and the lossless owner-presented view.
 Raya is a worked adapter mapping, not the ledger ontology. Evidence was observed by Main on
 2026-09-05; no historical process or prose-check result is carried forward as current proof.

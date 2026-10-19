@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib.metadata
 import json
 import pathlib
+import re
 import sys
 from collections.abc import Iterator
 from typing import Any
@@ -91,8 +92,22 @@ def main(root: pathlib.Path) -> None:
         "registration-filing-operation-response": "registration-filing-operation-response.schema.json",
         "registration-decision-operation-response": "registration-decision-operation-response.schema.json",
     }
+
+    def max_utf8_bytes(validator: Any, maximum: int, instance: Any, schema: Any) -> Iterator[Any]:
+        if isinstance(instance, str):
+            try:
+                size = len(instance.encode("utf-8"))
+            except UnicodeEncodeError:
+                yield jsonschema.ValidationError("text is not valid UTF-8")
+                return
+            if size > maximum:
+                yield jsonschema.ValidationError(f"text exceeds {maximum} UTF-8 bytes")
+
+    contract_validator = jsonschema.validators.extend(
+        jsonschema.Draft202012Validator, {"x-maxUtf8Bytes": max_utf8_bytes}
+    )
     validators = {
-        name: jsonschema.Draft202012Validator(
+        name: contract_validator(
             documents[(schemas / schema_name).resolve()], registry=registry
         )
         for name, schema_name in fixture_schemas.items()
@@ -187,6 +202,27 @@ def main(root: pathlib.Path) -> None:
         raise SystemExit(
             "PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: invalid problem code registry"
         )
+    problem_rs = root.parents[1] / "engine" / "ratahq-consumer-client" / "src" / "problem.rs"
+    if problem_rs.is_file():
+        source = problem_rs.read_text(encoding="utf-8")
+        match = re.search(
+            r"pub const CONSUMER_PROBLEM_CODES:\s*&\[\(&str,\s*u16\)\]\s*=\s*&\[(.*?)\];",
+            source,
+            re.DOTALL,
+        )
+        if not match:
+            raise SystemExit(
+                "PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: CONSUMER_PROBLEM_CODES missing in shared problem.rs"
+            )
+        runtime_codes = set(re.findall(r'\("([^"]+)",\s*\d+\)', match.group(1)))
+        contract_codes = set(codes)
+        if runtime_codes != contract_codes:
+            missing = sorted(runtime_codes - contract_codes)
+            extra = sorted(contract_codes - runtime_codes)
+            raise SystemExit(
+                "PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: "
+                f"problem-types.json drift vs CONSUMER_PROBLEM_CODES (missing={missing}, extra={extra})"
+            )
     if problem_registry.get("type_template") != "{public_issuer}/problems/v1/{code}":
         raise SystemExit(
             "PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: governed problem template drift"

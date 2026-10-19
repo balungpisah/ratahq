@@ -8,7 +8,9 @@
 
 mod bootstrap;
 mod hex;
+mod operator;
 mod runtime_config;
+mod seed;
 
 use std::{
     process::ExitCode,
@@ -48,13 +50,15 @@ const STARTUP_AUDIT_TIMEOUT: Duration = Duration::from_secs(10);
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Includes sockets still receiving headers, before request admission.
 const MAX_CONNECTIONS: usize = 1024;
-const USAGE: &str = "usage:\n  ratahq-api [serve]\n  ratahq-api migrate-only\n  ratahq-api --migrate-only\n  ratahq-api init --directory <path> --public-origin <https-origin> [--listen <address>]\n";
+const USAGE: &str = "usage:\n  ratahq-api [serve]\n  ratahq-api migrate-only\n  ratahq-api --migrate-only\n  ratahq-api seed --file <seed.json>\n  ratahq-api init --directory <path> --public-origin <https-origin> [--listen <address>] [--container-paths]\n  ratahq-api evidence admit --file <bundle.json>\n  ratahq-api evidence transition --file <transitions.json>\n  ratahq-api evidence retention --file <query.json>\n  ratahq-api grouping sign --file <content.json>\n  ratahq-api roster publish --file <roster.json>\n  ratahq-api membership transition --file <transition.json>\n";
 
 #[derive(Debug, Eq, PartialEq)]
 enum Mode {
     Serve,
     MigrateOnly,
+    Seed(std::path::PathBuf),
     Init(bootstrap::InitOptions),
+    Operator(operator::OperatorCommand),
     Help,
 }
 
@@ -119,6 +123,27 @@ async fn run() -> Result<(), &'static str> {
             })?;
             serve(runtime).await
         }
+        Mode::Seed(path) => {
+            let runtime = load_from_environment().map_err(|error| {
+                eprintln!("ratahq-api configuration refused: {error}");
+                "configuration is invalid"
+            })?;
+            seed::seed(runtime, &path).await
+        }
+        Mode::Operator(command) => {
+            if command == operator::OperatorCommand::Help {
+                println!("{}", operator::OPERATOR_USAGE);
+                return Ok(());
+            }
+            let runtime = load_from_environment().map_err(|error| {
+                eprintln!("ratahq-api configuration refused: {error}");
+                "configuration is invalid"
+            })?;
+            operator::run(runtime, command).await.map_err(|detail| {
+                eprintln!("ratahq-api operator command refused: {detail}");
+                "operator command refused"
+            })
+        }
         Mode::Init(options) => {
             let summary = bootstrap::initialize(options).map_err(|error| {
                 eprintln!("ratahq-api initialization refused: {error}");
@@ -151,6 +176,18 @@ fn parse_mode(arguments: &[String]) -> Result<Mode, &'static str> {
             Ok(Mode::Help)
         }
         [command, rest @ ..] if command == "init" => parse_init_mode(rest),
+        [command, flag, file] if command == "seed" && flag == "--file" => {
+            Ok(Mode::Seed(std::path::PathBuf::from(file)))
+        }
+        [command] if command == "seed" => Err(USAGE),
+        [command, ..]
+            if matches!(
+                command.as_str(),
+                "evidence" | "grouping" | "roster" | "membership"
+            ) =>
+        {
+            operator::parse(arguments).map(Mode::Operator)
+        }
         _ => Err(USAGE),
     }
 }
@@ -159,9 +196,18 @@ fn parse_init_mode(arguments: &[String]) -> Result<Mode, &'static str> {
     let mut directory = None;
     let mut public_origin = None;
     let mut listen_address = None;
+    let mut container_paths = false;
     let mut index = 0;
     while index < arguments.len() {
         let flag = arguments[index].as_str();
+        if flag == "--container-paths" {
+            if container_paths {
+                return Err(USAGE);
+            }
+            container_paths = true;
+            index += 1;
+            continue;
+        }
         let value = arguments
             .get(index + 1)
             .filter(|value| !value.starts_with("--"))
@@ -173,7 +219,7 @@ fn parse_init_mode(arguments: &[String]) -> Result<Mode, &'static str> {
             "--public-origin" if public_origin.is_none() => {
                 public_origin = Some(value.clone());
             }
-            "--listen" if listen_address.is_none() => {
+            "--listen" | "--listen-address" if listen_address.is_none() => {
                 listen_address = Some(value.clone());
             }
             _ => return Err(USAGE),
@@ -184,6 +230,7 @@ fn parse_init_mode(arguments: &[String]) -> Result<Mode, &'static str> {
         directory: directory.ok_or(USAGE)?,
         public_origin: public_origin.ok_or(USAGE)?,
         listen_address,
+        container_paths,
     }))
 }
 

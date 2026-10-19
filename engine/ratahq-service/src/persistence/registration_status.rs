@@ -10,8 +10,6 @@
 //! same digest as unpadded base64url because that is the natural JSON/JWT representation.  The
 //! conversion is performed here at the boundary; no raw nonce is written to durable state.
 
-use std::{fs::File, io::Read};
-
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signature, VerifyingKey};
 use ratahq_store::{RegistrationArchiveRecord, StatusChallengeRecord, Store};
@@ -109,18 +107,13 @@ fn durable_write_error(error: ratahq_store::StoreError) -> ServiceError {
 }
 
 fn random_bytes<const N: usize>() -> Result<[u8; N], ServiceError> {
-    // The service is deployed on Unix hosts and must use the operating system CSPRNG.  Keeping
-    // the read here explicit avoids accidentally turning a timestamp or process counter into a
-    // challenge nonce.  No byte from this function is ever included in a log or error string.
+    // Use the operating-system CSPRNG via `getrandom::fill` rather than blocking file I/O on
+    // `/dev/urandom` inside async tasks. No byte from this function is ever included in a log or
+    // error string.
     let mut bytes = [0_u8; N];
-    let mut source = File::open("/dev/urandom").map_err(|error| ServiceError::StartRefused {
+    getrandom::fill(&mut bytes).map_err(|error| ServiceError::StartRefused {
         detail: format!("operating-system randomness is unavailable: {error}"),
     })?;
-    source
-        .read_exact(&mut bytes)
-        .map_err(|error| ServiceError::StartRefused {
-            detail: format!("operating-system randomness is unavailable: {error}"),
-        })?;
     if bytes.iter().all(|byte| *byte == 0) {
         return Err(ServiceError::StartRefused {
             detail: "operating-system randomness returned an all-zero challenge".to_owned(),

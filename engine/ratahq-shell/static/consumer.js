@@ -8,6 +8,8 @@
 
 const ed = window.nobleEd25519;
 const IDENT = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
+const GRANT_ID = /^[A-Za-z0-9_-]{22,128}$/;
+const UTF8 = new TextEncoder();
 const MAX_JSON_BYTES = 1024 * 1024;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const LIFECYCLE_KINDS = new Set([
@@ -231,8 +233,14 @@ function validIdentifier(value, max = 128) {
   return typeof value === "string" && value.length >= 1 && value.length <= max && IDENT.test(value);
 }
 
+function validText(value, maxBytes) {
+  return typeof value === "string" && value.length > 0
+    && !/[\u0000-\u001f\u007f-\u009f\uD800-\uDFFF]/u.test(value)
+    && UTF8.encode(value).length <= maxBytes;
+}
+
 function validGrant(value) {
-  return validIdentifier(value, 128) && value.length >= 22;
+  return typeof value === "string" && GRANT_ID.test(value);
 }
 
 function base64urlEncode(bytes) {
@@ -558,11 +566,17 @@ function setLocked(locked, note, clearFile = true) {
 // service. Suggesting the client-derived convention gives the first
 // claim-to-passport loop a coherent default; the field stays editable.
 function suggestGrant(clientId) {
-  const suffix = typeof clientId === "string" && clientId.startsWith("client-") ? clientId.slice(7) : clientId;
+  const suffix = (typeof clientId === "string" ? clientId.replace(/^client-/, "") : "")
+    .replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 116).padEnd(10, "_");
   const suggestion = `owner-grant-${suffix}`;
-  if (!validGrant(suggestion)) return;
-  fillIfBlank(el.claimGrant, suggestion);
-  fillIfBlank(el.projectionGrant, suggestion);
+  for (const node of [el.claimGrant, el.projectionGrant]) {
+    if (!has(node)) continue;
+    if (node.value.trim() === "" || node.value === node.dataset.suggestedGrant) {
+      node.value = suggestion;
+      node.dataset.suggestedGrant = suggestion;
+      setInvalid(node, false);
+    }
+  }
 }
 
 function setUnlocked(clientId, keyId) {
@@ -753,23 +767,28 @@ function templateClaim(name) {
   const statement = new Date(Date.now() - 60000).toISOString();
   const dayStart = dateToUnixSeconds(statement.slice(0, 10));
   const period = { from: new Date(dayStart * 1000).toISOString(), to: new Date((dayStart + 86399) * 1000).toISOString() };
+  // A workload client id is not a membership handle. Reuse an explicitly entered
+  // handle, or leave it empty for the operator to supply from trusted provisioning.
+  const defaultSubject = el.guidedSubject?.value?.trim() || el.subject?.value?.trim() || "";
+  const defaultActor = el.guidedActor?.value?.trim() || defaultSubject;
+  const defaultContext = el.guidedContext?.value?.trim() || "";
   const common = {
     intended_use: "living_record",
-    subject: "subject-001",
+    subject: defaultSubject,
     recorded_at: statement,
     receipt: `receipt-consumer-${suffix}`,
-    context_ref: "integration-001",
-    contest_path: `consumer://subjects/subject-001/cases/${suffix}`,
+    context_ref: defaultContext,
+    contest_path: `consumer://subjects/${defaultSubject}/cases/${suffix}`,
     sensitivity: "member-visible",
     period,
   };
   const examples = {
-    community: { ...common, signal_type: "community:appreciation/v1", category: "reaction", authority: "human", actor: "subject-002", claim: "The context note helped me make a safer decision.", value: { sentiment: "positive", response: "appreciation" }, vantage: "direct", known_gaps: "The response describes one member experience.", evidence: ["consumer://community/decision-notes/42"], entitlement: "member who used the cited note", claimed_at: statement },
-    collaboration: { ...common, signal_type: "collaboration:task-completed/v1", category: "observation", authority: "app", actor: "subject-001", claim: "The accessibility review checklist was completed.", value: { checklist_revision: "1", completed_items: 1 }, vantage: "witnessed", known_gaps: "Offline review is not observed.", evidence: ["consumer://collaboration/release-1/checklist"], entitlement: "workspace activity recorded by the collaboration platform", observed_at: statement },
-    marketplace: { ...common, signal_type: "marketplace:delivery-review/v1", category: "reaction", authority: "human", actor: "subject-002", claim: "The delivery arrived and matched the listing.", value: { sentiment: "positive", delivery_received: true }, vantage: "direct", known_gaps: "The reviewer did not observe packing or transit.", evidence: ["consumer://marketplace/orders/1/review"], entitlement: "recipient of the cited delivery", claimed_at: statement },
-    learning: { ...common, signal_type: "learning:self-declared-skill/v1", category: "self_declaration", authority: "human", actor: "subject-001", claim: "I can facilitate a structured incident retrospective.", value: { skill: "incident retrospective facilitation", confidence: "practised-with-support" }, vantage: "direct", known_gaps: "No independent assessor verified this declaration.", evidence: ["consumer://learning/reflections/retrospective-1"], entitlement: "subject describing their own learning", claimed_at: statement },
-    credential: { ...common, signal_type: "learning:course-credential/v1", category: "credential", authority: "app", actor: "issuer-001", claim: "The issuer recorded course completion.", value: { course_revision: "1", assessment: "completed" }, vantage: "witnessed", known_gaps: "RataHQ has not independently verified the issuer.", evidence: ["consumer://learning/credentials/course-1"], entitlement: "platform that issued the cited course credential", observed_at: statement },
-    inference: { ...common, signal_type: "inference:follow-through-pattern/v1", category: "interpretation", authority: "app", actor: "method-001", claim: "Cited records match the disclosed follow-through rule.", value: { matched_records: 3, rule_revision: "follow-through/v1" }, basis: "Three cited task observations.", criteria: "Count closed records not later revoked.", vantage: "inferred", known_gaps: "The sample excludes off-platform work.", evidence: ["consumer://collaboration/releases/1", "consumer://collaboration/releases/2", "consumer://collaboration/releases/3"], entitlement: "application of a disclosed method to records in this workspace", claimed_at: statement },
+    community: { ...common, signal_type: "community:appreciation/v1", category: "reaction", authority: "human", actor: defaultActor, claim: "The context note helped me make a safer decision.", value: { sentiment: "positive", response: "appreciation" }, vantage: "direct", known_gaps: "The response describes one member experience.", evidence: ["consumer://community/decision-notes/42"], entitlement: "member who used the cited note", claimed_at: statement },
+    collaboration: { ...common, signal_type: "collaboration:task-completed/v1", category: "observation", authority: "app", actor: defaultActor, claim: "The accessibility review checklist was completed.", value: { checklist_revision: "1", completed_items: 1 }, vantage: "witnessed", known_gaps: "Offline review is not observed.", evidence: ["consumer://collaboration/release-1/checklist"], entitlement: "workspace activity recorded by the collaboration platform", observed_at: statement },
+    marketplace: { ...common, signal_type: "marketplace:delivery-review/v1", category: "reaction", authority: "human", actor: defaultActor, claim: "The delivery arrived and matched the listing.", value: { sentiment: "positive", delivery_received: true }, vantage: "direct", known_gaps: "The reviewer did not observe packing or transit.", evidence: ["consumer://marketplace/orders/1/review"], entitlement: "recipient of the cited delivery", claimed_at: statement },
+    learning: { ...common, signal_type: "learning:self-declared-skill/v1", category: "self_declaration", authority: "human", actor: defaultSubject, claim: "I can facilitate a structured incident retrospective.", value: { skill: "incident retrospective facilitation", confidence: "practised-with-support" }, vantage: "direct", known_gaps: "No independent assessor verified this declaration.", evidence: ["consumer://learning/reflections/retrospective-1"], entitlement: "subject describing their own learning", claimed_at: statement },
+    credential: { ...common, signal_type: "learning:course-credential/v1", category: "credential", authority: "app", actor: defaultActor, claim: "The issuer recorded course completion.", value: { course_revision: "1", assessment: "completed" }, vantage: "witnessed", known_gaps: "RataHQ has not independently verified the issuer.", evidence: ["consumer://learning/credentials/course-1"], entitlement: "platform that issued the cited course credential", observed_at: statement },
+    inference: { ...common, signal_type: "inference:follow-through-pattern/v1", category: "interpretation", authority: "app", actor: defaultActor, claim: "Cited records match the disclosed follow-through rule.", value: { matched_records: 3, rule_revision: "follow-through/v1" }, basis: "Three cited task observations.", criteria: "Count closed records not later revoked.", vantage: "inferred", known_gaps: "The sample excludes off-platform work.", evidence: ["consumer://collaboration/releases/1", "consumer://collaboration/releases/2", "consumer://collaboration/releases/3"], entitlement: "application of a disclosed method to records in this workspace", claimed_at: statement },
   };
   return examples[name] || examples.community;
 }
@@ -808,6 +827,10 @@ function applyGuidedFields() {
     const text = node?.value?.trim?.() || "";
     if (text !== "") value[key] = text;
   }
+  if (value.category === "self_declaration") {
+    value.actor = value.subject;
+    if (has(el.guidedActor)) el.guidedActor.value = value.subject;
+  }
   el.claim.value = formatJson(value);
   setText(el.claimTemplateNote, "Guided fields applied. Extra JSON properties were preserved.");
 }
@@ -822,7 +845,7 @@ function chooseTemplate() {
   el.claim.value = formatJson(templateClaim(name));
   populateGuidedFields(JSON.parse(el.claim.value));
   setInvalid(el.claim, false);
-  setText(el.claimTemplateNote, "Template loaded. Edit the complete JSON before submitting if needed.");
+  setText(el.claimTemplateNote, "Template loaded. Supply the provisioned membership handle and context, then review the claim before submitting.");
 }
 
 function setResponseTools(copyNode, downloadNode, kind, value) {
@@ -1150,9 +1173,13 @@ function useClaimInPassport() {
     [el.purpose, last.purpose],
     [el.recipient, last.recipient],
   ];
-  let touched = 0;
+  if (fields.some(([node, value]) => !has(node) || typeof value !== "string" || value === "")) {
+    renderResult(el.projectionResult, "refused", "This claim does not contain complete passport bindings.", []);
+    return;
+  }
   for (const [node, value] of fields) {
-    if (typeof value === "string" && value !== "" && fillIfBlank(node, value)) touched += 1;
+    node.value = value;
+    setInvalid(node, false);
   }
   // Date fields carry defaults; widen them to cover the claim's period but
   // never narrow a range the caller set. YYYY-MM-DD compares as text, and a
@@ -1163,16 +1190,10 @@ function useClaimInPassport() {
   if (validDay(coverStart ?? "") && has(el.periodStart) && (el.periodStart.value.trim() === "" || el.periodStart.value > coverStart)) {
     el.periodStart.value = coverStart;
     setInvalid(el.periodStart, false);
-    touched += 1;
   }
   if (validDay(coverEnd ?? "") && has(el.periodEnd) && (el.periodEnd.value.trim() === "" || el.periodEnd.value < coverEnd)) {
     el.periodEnd.value = coverEnd;
     setInvalid(el.periodEnd, false);
-    touched += 1;
-  }
-  if (touched === 0) {
-    renderResult(el.projectionResult, "degraded", "Passport draft kept intact.", [["Next", "Clear the fields you want to replace with this claim's bindings."]]);
-    return;
   }
   // New bindings select a different projection; a stale page cursor or the
   // previous result list do not belong to it.
@@ -1202,7 +1223,7 @@ async function submitClaim(event) {
     renderResult(el.claimResult, "refused", "The claim form needs attention.", [
       ["Claim", claim.error === null ? "valid JSON object" : claim.error],
       ["Epoch", epoch === null ? "must be a safe integer of at least 1" : String(epoch)],
-      ["Grant", validGrant(grant) ? grant : "must be an identifier from 22 through 128 characters"],
+      ["Grant", validGrant(grant) ? grant : "must contain 22–128 ASCII letters, digits, hyphens or underscores"],
     ]);
     setPill(el.claimState, "Needs input", "refused");
     return;
@@ -1280,10 +1301,10 @@ function validateProjectionFields() {
   const limit = Number(el.passportLimit.value);
   clearInvalid([el.subject, el.projectionGrant, el.purpose, el.recipient, el.periodStart, el.periodEnd, el.passportLimit]);
   const errors = [];
-  if (subject === "" || subject.length > 512) errors.push([el.subject, "subject is required and must be at most 512 characters"]);
-  if (!validGrant(grant)) errors.push([el.projectionGrant, "grant must be an identifier from 22 through 128 characters"]);
+  if (!validText(subject, 512)) errors.push([el.subject, "subject is required and must be non-control UTF-8 of at most 512 bytes"]);
+  if (!validGrant(grant)) errors.push([el.projectionGrant, "grant must contain 22–128 ASCII letters, digits, hyphens or underscores"]);
   if (!validIdentifier(purpose)) errors.push([el.purpose, "purpose must be a valid identifier"]);
-  if (!validIdentifier(recipient)) errors.push([el.recipient, "recipient must be a valid identifier"]);
+  if (!validText(recipient, 512)) errors.push([el.recipient, "recipient must be non-control UTF-8 of at most 512 bytes"]);
   if (start === null) errors.push([el.periodStart, "choose a valid start date"]);
   if (end === null) errors.push([el.periodEnd, "choose a valid end date"]);
   if (start !== null && end !== null && start > end) errors.push([el.periodEnd, "end date must be on or after start date"]);
@@ -1404,9 +1425,9 @@ async function readDispute(event) {
   if (!requireUnlocked(el.disputeResult)) return;
   const claimId = el.disputeClaimId.value.trim();
   setInvalid(el.disputeClaimId, false);
-  if (!validIdentifier(claimId)) {
+  if (!validText(claimId, 128)) {
     firstInvalid([el.disputeClaimId]);
-    renderResult(el.disputeResult, "refused", "Claim ID is not valid.", [["Rule", "Use an identifier of at most 128 characters."]]);
+    renderResult(el.disputeResult, "refused", "Claim ID is not valid.", [["Rule", "Use non-control UTF-8 of at most 128 bytes; URI identifiers are allowed."]]);
     return;
   }
   const generation = credential.generation;
@@ -1530,6 +1551,30 @@ function renderHistoryList(events) {
       button.textContent = "View authorized detail";
       button.addEventListener("click", () => viewHistoryDetail(id, item));
       item.appendChild(button);
+    }
+    const eventBindings = event?.summary && typeof event.summary === "object" ? event.summary : {};
+    if (event?.kind === "claim-submitted" && eventBindings.subject && eventBindings.owner_presentation_grant_id && eventBindings.recipient) {
+      const passportButton = document.createElement("button");
+      passportButton.type = "button";
+      passportButton.className = "ghost-action small-action";
+      passportButton.textContent = "Read passport";
+      passportButton.addEventListener("click", () => {
+        const day = typeof event.recorded_at_unix_seconds === "number"
+          ? new Date(event.recorded_at_unix_seconds * 1000).toISOString().slice(0, 10)
+          : null;
+        state.lastClaim = {
+          id: String(summary.target || id || "claim"),
+          subject: eventBindings.subject,
+          grant: eventBindings.owner_presentation_grant_id,
+          purpose: eventBindings.purpose || "living_record",
+          recipient: eventBindings.recipient,
+          periodStart: day,
+          periodEnd: day,
+          recordedAt: day,
+        };
+        useClaimInPassport();
+      });
+      item.appendChild(passportButton);
     }
     list.appendChild(item);
   }

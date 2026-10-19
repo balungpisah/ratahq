@@ -76,8 +76,8 @@ path is not forwarded.
 
 All management paths, `/metrics`, unknown paths, and unsupported methods return an edge-owned `404`.
 The edge accepts at most 1 MiB per request, emits no CORS headers, and does not enable request
-logging. A web browser must call a backend-for-frontend such as Raya, Rakan, or `ratahq-shell`; it
-must never hold a workload's private key or RataHQ bearer token. The local
+logging. A web browser must call a backend-for-frontend such as a consumer application's own
+backend or `ratahq-shell`; it must never hold a workload's private key or RataHQ bearer token.
 `../../scripts/development/check-edge-route-contract.sh` derives the API allowlist from
 `api/production-consumer-v1/openapi.json` and traverses disposable Caddy handlers with mock
 upstreams (Docker required). That mock sentinel is not T02 acceptance. Live policy checks and
@@ -113,7 +113,7 @@ token URL even though the management request travels through the tunnel.
 5. The consumer uses its own credential with `submit` and `get` against the public HTTPS origin.
 
 This is deliberately not self-service registration: generating a key proves key custody but does
-not grant authority. Raya and Rakan should call these commands through their backends; no frontend
+not grant authority. Consumer services call these commands through their backends; no frontend
 is required for service-to-service integration, and browser code must not receive these credentials.
 
 ## Demo shell
@@ -224,14 +224,14 @@ the fallback when the edge is closed:
 openssl rand -hex 32 > /secure/path/operator-token && chmod 600 /secure/path/operator-token
 RATAHQ_SHELL_OPERATOR_CREDENTIAL=/secure/path/manager.json \
 RATAHQ_SHELL_OPERATOR_TOKEN_FILE=/secure/path/operator-token \
-RATAHQ_SHELL_CONTRIBUTION_CREDENTIAL=/secure/path/workload.json \
   docker compose -f compose.yaml -f compose.operator.yaml up -d shell-operator
 ```
 
-The contribution credential is a workload credential (the demo workload's file works) used only
-to mint tokens for contribution reads: management tokens carry no contribution scope, so dispute
-reads with the manager credential fail `403 access_token_scope_insufficient`. All three files
-are mode 0600.
+Dispute reads use the manager credential and require the claim's application ID. The operator
+shell does not hold or fall back to a workload credential. Both credential and operator-token
+files are mode 0600.
+
+```sh
 # From the operator workstation, with the Caddy root trusted (same pinned root as workloads):
 # browse https://operator.<development-host>/operator and log in once with the token.
 # Tunnel fallback:
@@ -349,10 +349,15 @@ The T02 real-process contract is a separate disposable chain that reuses the alr
 scripts/development/check-real-edge-journey.sh
 ```
 
-It prints `REAL_EDGE_JOURNEY_OK` after token exchange, authenticated claim/lifecycle submission,
-grant-bound projection, dispute query, shell submit and shell dispute query, encoded opaque
-identifiers on both edges, and handler typed refusals. It then prints `EDGE_DENIALS_OK` after the
-live `check-edge-policy.sh` / `check-shell-edge-policy.sh` probes. The mock
+The harness migrates and grants PostgreSQL, provisions the demo membership through
+`ratahq-api seed` before starting the API writer, and uses the returned canonical
+handle for every accepted claim and projection. An authenticated opaque subject
+alias is refused; opaque claim identifiers still traverse both edges unchanged.
+It prints `REAL_EDGE_JOURNEY_OK` after token exchange, authenticated claim/lifecycle
+submission, grant-bound projection, dispute query, shell submit and shell dispute
+query, and handler typed refusals. It then prints `EDGE_DENIALS_OK` after the live
+`check-edge-policy.sh` / `check-shell-edge-policy.sh` probes. Cleanup checks that
+every container running before the harness started remains running. The mock
 `DEVELOPMENT_EDGE_ROUTE_CONTRACT_OK` check is not that acceptance.
 
 Only Caddy and the shell publish loopback ports; neither the API nor PostgreSQL is host-published.
@@ -576,10 +581,11 @@ ssh sabrang@<host> 'cd /opt/sabrang/ratahq/deploy/development \
 The final backup is the record of the retired ledger; keep it off-host with its manifest. The
 `caddy-data` volume is untouched, so the edge root and `runtime/edge-root.crt` stay valid. A fresh
 PostgreSQL volume re-runs genesis and the initial management authority on first start, after
-which every preapproved consumer package (Raya's, and the shell's `client-second-development`) is
-activated again through the SSH tunnel with `ratahq-consumer onboard`; workloads keep their
-existing credentials and audience. Consumers then resubmit under the current wire; a request that
-still carries retired field names is refused as `malformed-request`.
+which every preapproved consumer package (the consumer workloads', and the shell's
+`client-second-development`) is activated again through the SSH tunnel with `ratahq-consumer
+onboard`; workloads keep their existing credentials and audience. Consumers then resubmit
+under the current wire; a request that still carries retired field names is refused as
+`malformed-request`.
 
 `runtime/` is reused unchanged only while the bootstrap digest did not move. The 2026-09-06
 release also changed `management-bootstrap.json` (the retention policy no longer carries
@@ -589,7 +595,7 @@ Before starting the new image, move the old `runtime/` aside, regenerate it with
 `ratahq-api init --directory runtime --public-origin https://<domain> --listen 0.0.0.0:8791` (run
 as the runtime uid, as `scripts/development/local-stack.sh` does), copy `edge-root.crt` back, and
 redistribute the new manager and demo credentials: the shell's `RATAHQ_SHELL_CREDENTIAL` and the operator's
-`onboard` tunnel use the freshly minted files, and each consumer's approved package (Raya's) is
+`onboard` tunnel use the freshly minted files, and each consumer's approved package is
 added back to the new `management-bootstrap.json` with the matching digest in `runtime.json`
 before its `onboard`, exactly as in "Workload onboarding".
 
@@ -699,7 +705,7 @@ regenerate `runtime/` with the new issuer and matching bootstrap digest, set
 `DEVELOPMENT_DOMAIN=<name>` in `.env`, and start fresh. Every consumer package is consumed
 again through the tunnel. Do this only on a trial host whose ledger may be discarded.
 
-Each workload host (Raya, Rakan) then needs three things and nothing else:
+Each consumer workload host then needs three things and nothing else:
 
 1. `<name>` resolving to the Contabo host (`154.26.135.242`), via `/etc/hosts` or a private DNS zone;
 2. `runtime/edge-root.crt` installed as the only trusted issuer for that origin — pin the file in

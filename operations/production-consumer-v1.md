@@ -25,9 +25,10 @@ The version 1 JSON requires `listen_address`, HTTPS `public_issuer`, non-empty
 `max_authentication_fact_age_seconds`, and at most 128 validated `provider_routes`; an empty
 route list is explicit and valid for workload-only v1. Each file reference is an absolute path plus a lowercase SHA-256
 digest. `genesis_plan` also carries the canonical, bounded `AttemptId` string. The custody bundle contains
-the six domain signing keys, session key identifier, and separate handle-derivation key defined by the owning service; the
-management bootstrap file contains the initial management-client authority, between one and
-256 exact approved consumer onboarding packages, and its explicit retention policy. Each
+the domain signing keys, session key identifier, and separate handle-derivation key defined by
+the owning service. Configured contextual evidence also requires its attestation secret and
+tenant governor signing seeds. The management bootstrap file contains the initial
+management-client authority and between one and 256 exact approved consumer onboarding packages. Each
 package seals its tenant/application templates, client registration and grant, roster and
 admission policy, activation references, and credential timing; the HTTP caller selects only
 the approved application identifier. Contribution records are namespaced by
@@ -50,15 +51,184 @@ Operational bounds are part of the admission contract. `max_request_bytes` is po
 at most 1 MiB; `shutdown_grace_seconds` is 1 through 120. The API applies the repository's
 smaller per-field and per-collection bounds after the transport limit.
 
+## Trusted identity provisioning
+
+Workload registration and authentication do not create people, establish identity continuity,
+or supply human disclosure consent. Before submitting a claim or registering a presentation
+grant, an operator provisions the application's membership through the service-owned identity
+register. Consumers use the returned application-scoped, 32-character lowercase hexadecimal
+handle as `subject`; they do not supply a canonical person identifier.
+
+After database preparation and least-privilege grants, with the serving process stopped,
+use the same runtime configuration and custody that will serve the database:
+
+```sh
+ratahq-api seed --file /protected/path/memberships.json
+```
+
+The bounded JSON document accepts `memberships` and an optional `continuity_roster`:
+
+```json
+{
+  "memberships": [{
+    "application": "application-example",
+    "tenant": "tenant-example",
+    "subject": "person-example",
+    "participation_epoch": "participation-example-v1",
+    "account_user": "account-example"
+  }]
+}
+```
+
+`seed` checks runtime database privileges, establishes or restores the configured service,
+and prints a receipt containing the application, subject, tenant, membership and handle for
+each declaration. It does not install workload authority; normal `serve` startup installs
+the configured management bootstrap. Repeating a membership declaration returns the same
+handle.
+
+An optional continuity roster declares `tenant_id`, an advancing `roster_version`, and
+`entries` containing `application`, `subject`, `control_group_id`, and `disposition`.
+Every entry must refer to a membership declaration in the same file **under the roster's
+`tenant_id`** — a same-application, same-subject membership belonging to another tenant is
+refused — and the CLI resolves each entry's handle from this run's receipts.
+The operation is **not atomic**: membership commits can precede a roster refusal. Inspect
+the result before retrying; an already-published roster version cannot be reused.
+
+This is a trusted operator CLI, not an identity-provisioning or evidence-ingestion HTTP API.
+Seed documents are bounded to 1 MiB and reject unknown fields. Do not generate new custody
+for an existing database. Configure governed evidence catalogs with the provisioned signer
+handles before serving derivation requests; absent catalogs refuse rather than echo policy
+configuration. Reliability computation does not authorize production standing propagation.
+
+Identity linkage alone never expands a projection. Cross-application source selection also
+requires a current standalone presentation grant registered by each source application for
+its active membership handle, with matching grant, purpose, recipient, and period.
+
+## Trusted offline commands
+
+Beyond `seed`, the `ratahq-api` binary carries offline subcommands for custody-gated
+operations that must never enter HTTP. Each uses the same runtime configuration and custody
+files as `serve`, reads one bounded (≤ 1 MiB) JSON file that rejects unknown fields, prints
+a JSON receipt to stdout, and exits nonzero with detail on stderr for any refusal. None is
+an ingestion API, and none runs while the serving process is live on the same database —
+the durable snapshot fence refuses concurrent commits.
+
+```sh
+ratahq-api evidence admit --file bundle.json        # admit a signed evidence bundle
+ratahq-api evidence transition --file x.json        # signed lifecycle/erasure transitions
+ratahq-api evidence retention --file query.json     # one record's retention disposition
+ratahq-api grouping sign --file content.json        # governor-sign a grouping content
+ratahq-api roster publish --file roster.json        # publish a continuity roster
+ratahq-api membership transition --file x.json      # apply one membership transition
+```
+
+`evidence admit` takes `{"tenant_id", "records": [...]}` where each record carries
+`signature_hex`, `provenance`, `authority`, `protected_references`, `retention`, and a
+typed `record` (`{"kind": "event", "wire": {...}}`); it admits through the durable ledger
+with the configured attestation secret, so signature, provenance, tenant, and field-class
+checks all apply. `evidence transition` takes `{"tenant_id", "transitions": [...]}` with
+`signature_hex`, `provenance`, and a signed lifecycle `wire` — the path used for erasure and
+every other transition kind. `evidence retention` takes `{"tenant_id", "record"}` where
+`record` is a record reference (`{"kind": "event", "id": "..."}`) and prints its
+disposition.
+
+`grouping sign` takes a bare `RoomInfluenceGroupingContent` (tenant, application, room,
+projection epoch, freeze time, entries) whose shape matches served admission. It signs under
+the tenant's custody governor seed and prints the complete grouping wire object — submit
+that output verbatim as the **`grouping`** field of the
+`POST /api/v1/passport/room-moderation-projection` request body. Signing is
+governed-room-only: a grouping for any (application, room) not declared in the governed
+catalog refuses — including every grouping under a catalog with no rooms.
+
+`roster publish` takes the same `continuity_roster` document `seed` accepts
+(`tenant_id`, `roster_version`, `entries`), resolves each `(application, subject)` entry
+through the live identity register, refuses any entry whose membership belongs to another
+tenant, signs under the tenant's governor seed, and publishes. A non-advancing version is
+refused.
+
+`membership transition` takes `{"transition", "reason_class"}` plus exactly one addressing
+shape — `{"membership": "..."}` directly, or `{"application": "...", "subject": "..."}`
+resolved through the pair reservation — and applies the transition through the sealed
+commit path. Address the membership directly once it is terminal.
+
+## Governed computations
+
+The reliability route derives from the tenant's durable, admitted evidence ledger;
+the room-moderation route computes bounded participant influence from admitted prior
+snapshots and a governor-signed grouping. Neither returns a policy configuration
+as a substitute for a computation.
+
+Declarations must cover the durable assessment commitments and bind every qualifying
+resolution: active in the same application, occurred strictly before the calculation
+cutoff, and ingested at or before that cutoff. Clearing later-binding digests cannot
+make a durably resolved assessment unresolved. More than one qualifying resolution
+for an assessment refuses derivation; resolve the ambiguity through the trusted
+evidence lifecycle rather than selecting the favorable resolution.
+
+Admitted arithmetic that cannot produce encodable capped weights or a certified
+posterior returns a valid snapshot with `arithmetic-unavailable` abstention. When
+weights are unavailable, effective counts are zero while authenticated raw counts
+remain visible. An unavailable Wilson diagnostic uses the conservative lower bound
+zero without weakening the separately certified posterior.
+
+Produce the governor-signed grouping with the offline
+`ratahq-api grouping sign --file content.json` command above; its stdout is the request
+body's `grouping` field value.
+
+Catalog digests bind canonical serialized content. In particular, integral rational
+values serialize as `"1"` and `"0"`, not `"1/1"` and `"0/1"`. Mapping admission still
+requires distinct proposer and approver identities and refuses reliability transfer.
+Missing or inadmissible requested vocabulary packs or mapping sets return
+`context-catalog-refused`; a runtime without both evidence custody and a catalog
+returns `contextual-evidence-unconfigured`.
+
+Pass the exact reliability snapshot into the room request. Its calculation epoch
+must precede the projection epoch, and its calculation cutoff must not exceed the
+weights-freeze time. Weights must freeze before voting opens. Fresh snapshots cannot
+be retroactively used for an earlier freeze.
+All supplied snapshots replay against one authenticated tenant evidence/roster cut,
+bounded by opening and closing manifest checks. A concurrent evidence change refuses
+the projection rather than mixing cuts.
+
+The executable smoke uses real HTTP processes, trusted membership/roster provisioning,
+and separate migration-owner and least-privilege runtime roles:
+
+```sh
+python3 scripts/derivation_smoke.py \
+  --binary engine/target/debug/ratahq-api \
+  --consumer-binary engine/target/debug/ratahq-consumer \
+  --database-url "$DISPOSABLE_RUNTIME_DATABASE_URL" \
+  --migration-url "$DISPOSABLE_MIGRATION_DATABASE_URL" \
+  --foreign-sources 8
+```
+
+Both binaries must already be built (`cargo build --locked -p ratahq-api -p
+ratahq-consumer-client`); without `--binary` the script attempts that build
+itself. `--migration-url` defaults to `--database-url` when omitted, and
+`--foreign-sources` selects 1–8 additional source applications to exercise
+cross-application consent. Use an **empty disposable PostgreSQL database**,
+never a deployed database. The smoke migrates and seeds it, verifies
+unconfigured and empty-ledger refusals, computes room influence, and checks
+forged declarations, foreign tenants, unauthorized signers, and
+unprovisioned memberships. Its generated credentials and processes are
+temporary; run it and record the result — this document does not claim it
+has already passed.
+
 ## Authority capacity and upgrades
 
 The 512 MiB Kubernetes process has an **8 MiB encoded snapshot** limit. Ordinary
 commands may publish **4 MiB of canonical authority payloads**, counted across
-identity, sessions, policies, directory, registry and client authority. The hard
-payload ceiling is 6,288,381 bytes (the encoded budget minus its base64/envelope
-reserve). Management token issuance and client revocation/key rotation can use the
-space above 4 MiB; normal registration and consumer issuance cannot. The trusted
-in-process `commit_recovery` seam uses the same hard limit. This reserve is finite.
+identity, sessions, policies, directory, registry and client authority **excluding
+standalone owner-presentation grants**. Grants have a separate **1 MiB global
+partition**, bounded further to **512 KiB per tenant** and **256 KiB per
+tenant/application pair**. Capacity exhaustion returns `owner-presentation-capacity`
+before mutation; it never evicts a live grant. Exact grant replay remains admissible.
+
+The combined hard payload ceiling is 6,288,381 bytes (the encoded budget minus its
+base64/envelope reserve). Full ordinary and grant partitions leave recovery space.
+Management token issuance and client revocation/key rotation can use that remaining
+space; normal registration and consumer issuance cannot. The trusted in-process
+`commit_recovery` seam uses the same combined hard limit. This reserve is finite.
 
 Capacity is checked before staging copies and before allocating candidate JSON or
 signing buffers. Refused growth keeps the prior revision and remains readable;
@@ -70,19 +240,34 @@ Before upgrading an existing database, run
 `psql -X -v ON_ERROR_STOP=1 -f scripts/production-consumer/snapshot-capacity-preflight.sql`
 through the environment's approved database access path. It uses a read-only transaction
 with bounded statement/lock waits and emits aggregate sizes and refusal counts, without
-authority bytes or identifiers. Any SQL error, format refusal, encoded/payload refusal,
-or ordinary-write refusal needs investigation before rollout. An empty database is not
-evidence about an existing installation. This is a size/format prerequisite; startup
-must still verify signatures, bindings, schema and configuration.
+authority bytes or identifiers. It measures grant bytes separately from ordinary authority.
+Any SQL error, format refusal, encoded/payload refusal, ordinary-write refusal, or global
+grant-partition refusal needs investigation before rollout. An empty database is not evidence
+about an existing installation. This is a size/format prerequisite; startup must still verify
+signatures, bindings, schema, configuration, and tenant/application grant quotas.
 Rows above 8 MiB are refused **before transfer to the process**.
-The snapshot wire format remains version 8; no bytes are truncated or discarded.
-An existing state above the 4 MiB ordinary budget can restart within the hard
-limit, but only recovery operations can mutate it. Do not upgrade an oversized
-installation without a governed capacity/migration plan; merely raising a storage
-constant does not establish a safe memory envelope. Review token/replay retention
-and approved package sizes before admitting growth. Irreversible identity history
-cannot safely be trimmed to regain space; sustained growth needs a separately
-reviewed persistence change.
+The composite snapshot wire format remains version 8; no bytes are truncated or discarded.
+Client authority uses version 11. Version 9 grants are rekeyed by
+tenant/application/grant on restore and checked against current quotas; version 8
+client authority containing grants is refused rather than silently importing
+unscoped authority. Version 10 grants restore without an identity binding: an
+unbound grant authorizes no read — restore never invents epoch authority for it —
+but keeps its bytes and stays withdrawable and supersedable, so an owner can still
+revoke or revise it. Legacy memberships start at consent revision 0 under the new
+per-membership ledger.
+Do not upgrade an oversized installation without a governed capacity/migration plan;
+merely raising a storage constant does not establish a safe memory envelope.
+Review token/replay retention and approved package sizes before admitting growth.
+Irreversible identity history cannot safely be trimmed to regain space; sustained
+growth needs a separately reviewed persistence change.
+
+The sealed evidence-state manifest is `ratahq-evidence-state-manifest/3`: its
+coordinates are tenant-scoped (`tenant_evidence_revision`, record/transition/
+delivery counts, and the tenant state digest), replacing version /2's
+store-global `journal_high_water`. Manifests sealed under /2 are refused as
+malformed rather than re-interpreted, so an upgrade across this cutover cannot
+reuse old sealed manifests — operators must re-derive them from current durable
+evidence after the new version seals its first state.
 
 Local fixture measurements and reproduction commands live in
 [`snapshot-capacity.md`](../audit/2026-09-28/system-sweep/snapshot-capacity.md).
@@ -411,6 +596,10 @@ and the container's mounted volume name byte-for-byte before and after restart, 
 independent graceful API restart. It does not claim abrupt
 PostgreSQL crash recovery or storage-corruption recovery; those require deployment-specific
 failure injection, infrastructure evidence, and governed restore rehearsal.
+
+Its HTTP probes require complete `Content-Length`-framed API responses. Header-level refusals
+are evaluated from that response, not subsequent socket EOF; truncation and errors before the
+declared body is complete still fail the gate.
 
 The same gate rehearses this section's restore procedure end to end
 (`process_proves_backup_restore_into_isolated_database`): it takes one custom-format `pg_dump`

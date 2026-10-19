@@ -38,14 +38,15 @@ use ratahq_engine::{
 };
 use ratahq_store::{
     AtomicServiceOperationOutcome, BusinessEventKind, BusinessEventSummary, BusinessHistoryEvent,
-    BusinessHistoryQuery, BusinessHistoryWrite, ContributionProjectionCounts,
-    ContributionProjectionFields, ContributionProjectionQuery, ContributionProjectionState,
-    ContributionRecordKind, ContributionRecordWrite, EvidenceDeliveryKey, EvidenceErasureRequest,
-    EvidencePayload, EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceTransitionEnvelope,
+    BusinessHistoryQuery, BusinessHistoryWrite, ContributionLedgerStore,
+    ContributionProjectionCounts, ContributionProjectionFields, ContributionProjectionQuery,
+    ContributionProjectionState, ContributionRecordKind, ContributionRecordWrite,
+    EngineArtifactStore, EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload,
+    EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceTransitionEnvelope, EvidenceV2Store,
     HistoryScope, HistoryTarget, MAX_OPERATION_PURGE_PER_COMMIT, OperationKey, OperationRecord,
     RegistrationArchiveDecision, RegistrationArchiveRecord, SealedContinuityRoster,
-    SealedServiceSnapshot, ServiceOperationWrite, SnapshotRevision, Store, StoreError, StoreEvent,
-    StoredContinuityRoster, bytes_sha256,
+    SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore, SnapshotRevision, StoreError,
+    StoreEvent, StoredContinuityRoster, bytes_sha256,
 };
 use ratahq_store_postgres::PostgresStore;
 use sqlx::{
@@ -446,6 +447,7 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
     ));
     store
         .erase_evidence_record(&EvidenceErasureRequest {
+            tenant_id: "tenant-1".to_owned(),
             record_kind: "typed-interaction-event".to_owned(),
             record_id: "readiness-event".to_owned(),
             erasure_transition_id: "readiness-erase".to_owned(),
@@ -453,8 +455,18 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
         })
         .await
         .unwrap();
-    assert_eq!(store.list_evidence_records().await.unwrap().len(), 1);
-    assert_eq!(store.list_evidence_transitions().await.unwrap().len(), 1);
+    assert_eq!(
+        store.list_evidence_records("tenant-1").await.unwrap().len(),
+        1
+    );
+    assert_eq!(
+        store
+            .list_evidence_transitions("tenant-1")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
     assert!(
         store
             .get_evidence_delivery(&evidence_delivery_key("readiness-idem"))
@@ -2332,7 +2344,7 @@ fn projection_fields() -> ContributionProjectionFields {
 
 fn projection_query(scope_key: &str) -> ContributionProjectionQuery {
     ContributionProjectionQuery {
-        scope_key: scope_key.to_owned(),
+        scope_keys: vec![scope_key.to_owned()],
         grant_id: "grant".to_owned(),
         purpose: "living_record".to_owned(),
         recipient: "recipient".to_owned(),
@@ -2343,7 +2355,7 @@ fn projection_query(scope_key: &str) -> ContributionProjectionQuery {
     }
 }
 
-async fn append_projection_batch<S: Store>(
+async fn append_projection_batch<S: ServiceStateStore>(
     store: &S,
     operator: &OperatorPrincipal,
     revision: u64,
@@ -5329,24 +5341,33 @@ async fn concurrent_appends_keep_the_sequence_gapless() {
 // PostgreSQL: delivery identity first, digest-keyed immutability, grounded transitions
 // and erasure, tombstone-survives-identity, and whole-replacement rosters.
 
-fn evidence_delivery_key(key: &str) -> EvidenceDeliveryKey {
+fn evidence_delivery_key_for(tenant: &str, key: &str) -> EvidenceDeliveryKey {
     EvidenceDeliveryKey {
-        tenant_id: "tenant-1".to_owned(),
+        tenant_id: tenant.to_owned(),
         key_epoch: 1,
         idempotency_key: key.to_owned(),
     }
 }
 
-fn evidence_envelope(id: &str, key: &str, bytes: &[u8]) -> EvidenceRecordEnvelope {
+fn evidence_delivery_key(key: &str) -> EvidenceDeliveryKey {
+    evidence_delivery_key_for("tenant-1", key)
+}
+
+fn evidence_envelope_in(tenant: &str, id: &str, key: &str, bytes: &[u8]) -> EvidenceRecordEnvelope {
     EvidenceRecordEnvelope {
         record_kind: "typed-interaction-event".to_owned(),
         record_id: id.to_owned(),
-        delivery: evidence_delivery_key(key),
+        delivery: evidence_delivery_key_for(tenant, key),
         record_bytes: bytes.to_vec(),
     }
 }
 
-fn evidence_transition_envelope(
+fn evidence_envelope(id: &str, key: &str, bytes: &[u8]) -> EvidenceRecordEnvelope {
+    evidence_envelope_in("tenant-1", id, key, bytes)
+}
+
+fn evidence_transition_envelope_in(
+    tenant: &str,
     id: &str,
     key: &str,
     target_id: &str,
@@ -5357,10 +5378,27 @@ fn evidence_transition_envelope(
         transition_id: id.to_owned(),
         target_kind: "typed-interaction-event".to_owned(),
         target_id: target_id.to_owned(),
-        delivery: evidence_delivery_key(key),
+        delivery: evidence_delivery_key_for(tenant, key),
         expected_lifecycle_revision,
         transition_bytes: bytes.to_vec(),
     }
+}
+
+fn evidence_transition_envelope(
+    id: &str,
+    key: &str,
+    target_id: &str,
+    expected_lifecycle_revision: u64,
+    bytes: &[u8],
+) -> EvidenceTransitionEnvelope {
+    evidence_transition_envelope_in(
+        "tenant-1",
+        id,
+        key,
+        target_id,
+        expected_lifecycle_revision,
+        bytes,
+    )
 }
 
 #[tokio::test]
@@ -5404,11 +5442,14 @@ async fn evidence_records_are_immutable_and_deliveries_are_idempotent_against_po
         Err(StoreError::RecordRefused { .. })
     ));
     // Every refusal wrote nothing and journalled nothing.
-    assert_eq!(store.list_evidence_records().await.unwrap().len(), 1);
+    assert_eq!(
+        store.list_evidence_records("tenant-1").await.unwrap().len(),
+        1
+    );
     assert_eq!(store.journal(0, 100).await.unwrap().len(), 1);
 
     let read = store
-        .get_evidence_record("typed-interaction-event", "event-1")
+        .get_evidence_record("tenant-1", "typed-interaction-event", "event-1")
         .await
         .unwrap()
         .unwrap();
@@ -5448,7 +5489,13 @@ async fn evidence_gates_refuse_invalid_input_before_storage_against_postgres() {
         store.put_evidence_record(&no_id).await,
         Err(StoreError::RecordRefused { .. })
     ));
-    assert!(store.list_evidence_records().await.unwrap().is_empty());
+    assert!(
+        store
+            .list_evidence_records("tenant-1")
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(store.journal(0, 100).await.unwrap().is_empty());
 
     harness.teardown().await;
@@ -5528,16 +5575,23 @@ async fn transitions_require_their_stored_target_and_are_immutable_against_postg
         Err(StoreError::RecordRefused { .. })
     ));
     let read = store
-        .get_evidence_transition("transition-1")
+        .get_evidence_transition("tenant-1", "transition-1")
         .await
         .unwrap()
         .unwrap();
     assert_eq!(read.transition_sha256, bytes_sha256(b"transition-bytes"));
     assert_eq!(read.target_id, "event-1");
-    assert_eq!(store.list_evidence_transitions().await.unwrap().len(), 1);
     assert_eq!(
         store
-            .get_evidence_record("typed-interaction-event", "event-1")
+            .list_evidence_transitions("tenant-1")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .get_evidence_record("tenant-1", "typed-interaction-event", "event-1")
             .await
             .unwrap()
             .unwrap()
@@ -5587,7 +5641,7 @@ async fn remediation_persist_03_transition_cas_is_atomic_against_postgres() {
     assert_eq!(
         harness
             .store
-            .get_evidence_record("typed-interaction-event", "event-cas")
+            .get_evidence_record("tenant-1", "typed-interaction-event", "event-cas")
             .await
             .unwrap()
             .unwrap()
@@ -5597,7 +5651,7 @@ async fn remediation_persist_03_transition_cas_is_atomic_against_postgres() {
     assert_eq!(
         harness
             .store
-            .list_evidence_transitions()
+            .list_evidence_transitions("tenant-1")
             .await
             .unwrap()
             .len(),
@@ -5645,7 +5699,7 @@ async fn remediation_persist_03_transition_cas_is_atomic_against_postgres() {
     assert_eq!(
         harness
             .store
-            .list_evidence_transitions()
+            .list_evidence_transitions("tenant-1")
             .await
             .unwrap()
             .len(),
@@ -5655,9 +5709,10 @@ async fn remediation_persist_03_transition_cas_is_atomic_against_postgres() {
 
     sqlx::query(AssertSqlSafe(format!(
         "UPDATE \"{}\".evidence_records SET lifecycle_revision = 9223372036854775807 \
-         WHERE record_kind = $1 AND record_id = $2",
+         WHERE tenant_id = $1 AND record_kind = $2 AND record_id = $3",
         harness.schema
     )))
+    .bind("tenant-1")
     .bind("typed-interaction-event")
     .bind("event-cas")
     .execute(&harness.admin)
@@ -5685,7 +5740,7 @@ async fn remediation_persist_03_transition_cas_is_atomic_against_postgres() {
     assert_eq!(
         harness
             .store
-            .list_evidence_transitions()
+            .list_evidence_transitions("tenant-1")
             .await
             .unwrap()
             .len(),
@@ -5706,6 +5761,7 @@ async fn erasure_requires_its_stored_transition_and_tombstones_against_postgres(
         .await
         .unwrap();
     let erasure = EvidenceErasureRequest {
+        tenant_id: "tenant-1".to_owned(),
         record_kind: "typed-interaction-event".to_owned(),
         record_id: "event-1".to_owned(),
         erasure_transition_id: "transition-erase".to_owned(),
@@ -5762,7 +5818,7 @@ async fn erasure_requires_its_stored_transition_and_tombstones_against_postgres(
     ));
 
     let erased = store
-        .get_evidence_record("typed-interaction-event", "event-1")
+        .get_evidence_record("tenant-1", "typed-interaction-event", "event-1")
         .await
         .unwrap()
         .unwrap();
@@ -5802,6 +5858,181 @@ async fn erasure_requires_its_stored_transition_and_tombstones_against_postgres(
         1
     );
 
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn evidence_identities_are_tenant_partitioned_against_postgres() {
+    // The same evidence identities under two tenants are independent rows on real
+    // PostgreSQL too: reads, lists, transitions and erasure all resolve inside the
+    // caller's partition and never cross it.
+    let harness = required_harness().await;
+    let store = &harness.store;
+
+    store
+        .put_evidence_record(&evidence_envelope("event-1", "idem-1", b"wire-bytes"))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .put_evidence_record(&evidence_envelope_in(
+                "tenant-2",
+                "event-1",
+                "idem-1",
+                b"other-wire"
+            ))
+            .await
+            .unwrap(),
+        EvidencePutOutcome::Stored {
+            record_sha256: bytes_sha256(b"other-wire")
+        }
+    );
+    let one = store
+        .get_evidence_record("tenant-1", "typed-interaction-event", "event-1")
+        .await
+        .unwrap()
+        .unwrap();
+    let two = store
+        .get_evidence_record("tenant-2", "typed-interaction-event", "event-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(one.tenant_id, "tenant-1");
+    assert_eq!(two.tenant_id, "tenant-2");
+    assert_eq!(one.record_sha256, bytes_sha256(b"wire-bytes"));
+    assert_eq!(two.record_sha256, bytes_sha256(b"other-wire"));
+    assert_eq!(
+        store.list_evidence_records("tenant-1").await.unwrap().len(),
+        1
+    );
+    assert!(
+        store
+            .list_evidence_records("tenant-3")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .get_evidence_record("tenant-3", "typed-interaction-event", "event-1")
+            .await
+            .unwrap(),
+        None
+    );
+
+    store
+        .put_evidence_transition(&evidence_transition_envelope(
+            "transition-1",
+            "idem-t1",
+            "event-1",
+            0,
+            b"transition-bytes",
+        ))
+        .await
+        .unwrap();
+    // The same transition id under a different tenant is a different transition, and the
+    // lifecycle revision fence is partition-local.
+    assert_eq!(
+        store
+            .put_evidence_transition(&evidence_transition_envelope_in(
+                "tenant-2",
+                "transition-1",
+                "idem-t1",
+                "event-1",
+                0,
+                b"other-transition"
+            ))
+            .await
+            .unwrap(),
+        EvidencePutOutcome::Stored {
+            record_sha256: bytes_sha256(b"other-transition")
+        }
+    );
+    assert_eq!(
+        store
+            .get_evidence_transition("tenant-1", "transition-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .transition_bytes,
+        b"transition-bytes".to_vec()
+    );
+    assert_eq!(
+        store
+            .get_evidence_transition("tenant-2", "transition-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .transition_bytes,
+        b"other-transition".to_vec()
+    );
+    // A transition can only resolve a record inside its own partition.
+    assert!(matches!(
+        store
+            .put_evidence_transition(&evidence_transition_envelope_in(
+                "tenant-2",
+                "transition-foreign",
+                "idem-tf",
+                "event-foreign",
+                0,
+                b"x"
+            ))
+            .await,
+        Err(StoreError::RecordRefused { .. })
+    ));
+
+    // Erasure resolves inside the named partition only: a transition id that exists in
+    // another tenant refuses rather than tombstoning foreign content.
+    store
+        .put_evidence_transition(&evidence_transition_envelope(
+            "transition-erase",
+            "idem-erase",
+            "event-1",
+            1,
+            b"erasure-wire",
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .erase_evidence_record(&EvidenceErasureRequest {
+                tenant_id: "tenant-2".to_owned(),
+                record_kind: "typed-interaction-event".to_owned(),
+                record_id: "event-1".to_owned(),
+                erasure_transition_id: "transition-erase".to_owned(),
+                tombstone_bytes: b"cross-tenant-tombstone".to_vec(),
+            })
+            .await,
+        Err(StoreError::RecordRefused { .. })
+    ));
+    store
+        .erase_evidence_record(&EvidenceErasureRequest {
+            tenant_id: "tenant-1".to_owned(),
+            record_kind: "typed-interaction-event".to_owned(),
+            record_id: "event-1".to_owned(),
+            erasure_transition_id: "transition-erase".to_owned(),
+            tombstone_bytes: b"tombstone-coordinates".to_vec(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .get_evidence_record("tenant-1", "typed-interaction-event", "event-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .payload,
+        EvidencePayload::Erased { .. }
+    ));
+    assert!(matches!(
+        store
+            .get_evidence_record("tenant-2", "typed-interaction-event", "event-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .payload,
+        EvidencePayload::Available { .. }
+    ));
     harness.teardown().await;
 }
 
@@ -5930,6 +6161,166 @@ async fn continuity_rosters_replace_whole_and_journal_against_postgres() {
         } if tenant_id == "tenant-1"
             && roster_sha256 == &bytes_sha256(b"continuity-v2")
     ));
+
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn tenant_journal_streams_partition_fence_and_refuse_holes_against_postgres() {
+    // The tenant evidence coordinate against real PostgreSQL: a per-tenant stream inside
+    // the shared journal that advances only on that tenant's evidence commits, pages in
+    // commit order, and refuses to attest a stream with a hole. Store-global commits
+    // (ServiceSnapshotReplaced, written by every service command including token
+    // exchange) and foreign tenants' evidence events share the journal but never enter
+    // this tenant's stream.
+    let harness = required_harness().await;
+    let store = &harness.store;
+
+    assert_eq!(
+        store.tenant_journal_high_water("tenant-1").await.unwrap(),
+        0
+    );
+    assert!(
+        store
+            .tenant_journal("tenant-1", 0, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // One same-tenant evidence commit takes tenant_sequence 1.
+    store
+        .put_evidence_record(&evidence_envelope_in(
+            "tenant-1",
+            "event-1",
+            "idem-1",
+            b"wire-bytes",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.tenant_journal_high_water("tenant-1").await.unwrap(),
+        1
+    );
+
+    // A store-global service commit journals a row with no tenant coordinate: the global
+    // head advances, tenant-1's revision does not.
+    let operator = OperatorPrincipal::new("operator-tenant-stream").unwrap();
+    store
+        .put_service_snapshot(&operator, &service_snapshot(b"sealed-service-v1"), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.tenant_journal_high_water("tenant-1").await.unwrap(),
+        1
+    );
+
+    // A foreign tenant's evidence commits advance their own stream only.
+    store
+        .put_evidence_record(&evidence_envelope_in(
+            "tenant-2",
+            "event-1",
+            "idem-foreign",
+            b"foreign-wire",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.tenant_journal_high_water("tenant-2").await.unwrap(),
+        1
+    );
+    assert_eq!(
+        store.tenant_journal_high_water("tenant-1").await.unwrap(),
+        1
+    );
+
+    // Same-tenant transition and roster commits take the next tenant sequences in commit
+    // order — the roster replace is a tenant-scoped event.
+    store
+        .put_evidence_transition(&evidence_transition_envelope_in(
+            "tenant-1",
+            "transition-1",
+            "idem-transition-1",
+            "event-1",
+            0,
+            b"transition-wire",
+        ))
+        .await
+        .unwrap();
+    store
+        .put_continuity_roster(
+            "tenant-1",
+            &SealedContinuityRoster {
+                roster_bytes: b"continuity-v1".to_vec(),
+                signature_hex: "1".repeat(128),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.tenant_journal_high_water("tenant-1").await.unwrap(),
+        3
+    );
+    assert_eq!(store.tenant_journal_head("tenant-1").await.unwrap(), 3);
+
+    // The stream pages exactly tenant-1's events, in tenant-sequence order: the global
+    // service commit and the tenant-2 record never appear, and each event's own tenant
+    // kind round-trips with both coordinates intact.
+    let stream = store.tenant_journal("tenant-1", 0, 10).await.unwrap();
+    assert_eq!(stream.len(), 3);
+    assert_eq!(
+        stream
+            .iter()
+            .map(|row| row.tenant_sequence)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+    assert!(matches!(
+        stream[0].record.event,
+        StoreEvent::EvidenceRecordStored { ref tenant_id, .. } if tenant_id == "tenant-1"
+    ));
+    assert!(matches!(
+        stream[1].record.event,
+        StoreEvent::EvidenceTransitionStored { ref tenant_id, .. } if tenant_id == "tenant-1"
+    ));
+    assert!(matches!(
+        stream[2].record.event,
+        StoreEvent::ContinuityRosterReplaced { ref tenant_id, .. } if tenant_id == "tenant-1"
+    ));
+    // The shared journal interleaved unrelated commits between this tenant's events: the
+    // global sequence is not dense inside one tenant's stream and the stream must not
+    // pretend it is.
+    assert!(stream[1].record.sequence > stream[0].record.sequence + 1);
+
+    // Cursor paging resumes strictly after the last returned tenant_sequence.
+    let remainder = store.tenant_journal("tenant-1", 1, 10).await.unwrap();
+    assert_eq!(remainder.len(), 2);
+    assert_eq!(remainder[0].tenant_sequence, 2);
+
+    // A hole in the tenant stream is corruption the high-water probe refuses rather than
+    // reads past: excising the middle row leaves count 2 behind max 3. The cheap head
+    // probe still reports 3 — that is exactly why only the verified probe may attest.
+    sqlx::query(AssertSqlSafe(format!(
+        "DELETE FROM \"{}\".journal WHERE tenant_id = 'tenant-1' AND tenant_sequence = 2",
+        harness.schema
+    )))
+    .execute(&harness.admin)
+    .await
+    .unwrap();
+    assert!(matches!(
+        store.tenant_journal_high_water("tenant-1").await,
+        Err(StoreError::JournalNotGapless {
+            rows: 2,
+            high_water: 3
+        })
+    ));
+    assert_eq!(store.tenant_journal_head("tenant-1").await.unwrap(), 3);
+    // The foreign tenant's stream is untouched by this tenant's hole.
+    assert_eq!(
+        store.tenant_journal_high_water("tenant-2").await.unwrap(),
+        1
+    );
 
     harness.teardown().await;
 }
@@ -6116,4 +6507,341 @@ async fn oversized_historical_service_snapshot_is_refused_before_transfer() {
         Err(StoreError::RecordRefused { .. })
     ));
     harness.teardown().await;
+}
+
+/// Migration 0004 on a populated store: global evidence identities become tenant partitions
+/// and journal events gain their tenant.
+///
+/// A store written under the pre-0004 schema holds one tenant-1 record row whose available
+/// content was erased, one still-available tenant-1 record, the transition and delivery rows
+/// behind them, and a journal whose evidence events carry no `tenant_id`. Applying the
+/// production migrator must (a) rekey `evidence_records` / `evidence_transitions` on
+/// `(tenant_id, ...)` without touching row payloads, (b) backfill `tenant_id` into every
+/// evidence journal event — including the erasure event resolved through its transition —
+/// under the new journal CHECK, and (c) leave the same local identifiers free for another
+/// tenant. A store seeded by the raw 0001-0003 SQL is indistinguishable from the real one:
+/// `connect_runtime` re-verifies embedded checksums, so a mismatched legacy migrator fails
+/// here, not in production.
+#[tokio::test]
+async fn migration_0004_backfills_and_partitions_populated_legacy_evidence() {
+    let Ok(url) = env::var("RATAHQ_TEST_DATABASE_URL") else {
+        panic!("RATAHQ_TEST_DATABASE_URL is required for production-consumer PostgreSQL evidence");
+    };
+    let admin = PgPool::connect(&url).await.unwrap();
+    let schema = unique_schema_name();
+    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let options = PgConnectOptions::from_str(&url)
+        .unwrap()
+        .options([("search_path", schema.as_str())]);
+    let pool = PgPool::connect_with(options.clone()).await.unwrap();
+
+    // Apply exactly migrations 0001-0003 through sqlx's own machinery: the embedded files'
+    // bytes and their computed checksums are identical to the production `migrate!` source,
+    // so `migrate_with_options` later treats them as already applied and runs only 0004.
+    fn legacy_migration(
+        version: i64,
+        description: &'static str,
+        sql: &'static str,
+    ) -> sqlx::migrate::Migration {
+        sqlx::migrate::Migration::new(
+            version,
+            std::borrow::Cow::Borrowed(description),
+            sqlx::migrate::MigrationType::Simple,
+            sqlx::SqlStr::from_static(sql),
+            false,
+        )
+    }
+    let legacy = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(vec![
+            legacy_migration(1, "schema", include_str!("../migrations/0001_schema.sql")),
+            legacy_migration(
+                2,
+                "browser remediation",
+                include_str!("../migrations/0002_browser_remediation.sql"),
+            ),
+            legacy_migration(
+                3,
+                "business history high water",
+                include_str!("../migrations/0003_business_history_high_water.sql"),
+            ),
+        ]),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    legacy.run(&pool).await.unwrap();
+
+    // Populate evidence exactly as the pre-0004 adapter wrote it: tenant columns exist on the
+    // state rows, but the record and transition identities are globally keyed and journal
+    // events have no `tenant_id` member.
+    let record_sha = bytes_sha256(b"legacy-wire");
+    let transition_sha = bytes_sha256(b"legacy-transition");
+    let tombstone_sha = bytes_sha256(b"legacy-tombstone");
+    sqlx::query(
+        "INSERT INTO evidence_records \
+         (record_kind, record_id, tenant_id, key_epoch, idempotency_key, record_sha256, \
+          record_bytes, tombstone_bytes, tombstone_sha256, lifecycle_revision) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, NULL, 0)",
+    )
+    .bind("typed-interaction-event")
+    .bind("event-live")
+    .bind("tenant-1")
+    .bind(1_i64)
+    .bind("idem-live")
+    .bind(&record_sha)
+    .bind(b"legacy-wire".as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO evidence_records \
+         (record_kind, record_id, tenant_id, key_epoch, idempotency_key, record_sha256, \
+          record_bytes, tombstone_bytes, tombstone_sha256, lifecycle_revision) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, NULL, 0)",
+    )
+    .bind("typed-interaction-event")
+    .bind("event-erased")
+    .bind("tenant-1")
+    .bind(1_i64)
+    .bind("idem-erased")
+    .bind(bytes_sha256(b"legacy-erased-wire"))
+    .bind(b"legacy-erased-wire".as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO evidence_transitions \
+         (transition_id, target_kind, target_id, tenant_id, key_epoch, idempotency_key, \
+          transition_sha256, transition_bytes) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind("transition-erased")
+    .bind("typed-interaction-event")
+    .bind("event-erased")
+    .bind("tenant-1")
+    .bind(1_i64)
+    .bind("idem-transition")
+    .bind(&transition_sha)
+    .bind(b"legacy-transition".as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
+    // A completed erasure: content nulled to its tombstone and the lifecycle advanced.
+    sqlx::query(
+        "UPDATE evidence_records SET record_bytes = NULL, tombstone_bytes = $1, \
+         tombstone_sha256 = $2, lifecycle_revision = 1 \
+         WHERE record_kind = $3 AND record_id = $4",
+    )
+    .bind(b"legacy-tombstone".as_slice())
+    .bind(&tombstone_sha)
+    .bind("typed-interaction-event")
+    .bind("event-erased")
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (tenant, key_epoch, key, bound) in [
+        ("tenant-1", 1_i64, "idem-live", record_sha.clone()),
+        (
+            "tenant-1",
+            1_i64,
+            "idem-erased",
+            bytes_sha256(b"legacy-erased-wire"),
+        ),
+        ("tenant-1", 1_i64, "idem-transition", transition_sha.clone()),
+    ] {
+        sqlx::query(
+            "INSERT INTO evidence_deliveries \
+             (tenant_id, key_epoch, idempotency_key, bound_sha256) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(tenant)
+        .bind(key_epoch)
+        .bind(key)
+        .bind(bound)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    // Journal as the pre-0004 adapter serialized it: kebab-case kinds, no `tenant_id`.
+    for event in [
+        serde_json::json!({
+            "kind": "evidence-record-stored",
+            "record_kind": "typed-interaction-event",
+            "record_id": "event-live",
+            "record_sha256": record_sha,
+        }),
+        serde_json::json!({
+            "kind": "manifest-stored",
+            "mechanism_sha256": bytes_sha256(b"legacy-manifest"),
+        }),
+        serde_json::json!({
+            "kind": "evidence-record-stored",
+            "record_kind": "typed-interaction-event",
+            "record_id": "event-erased",
+            "record_sha256": bytes_sha256(b"legacy-erased-wire"),
+        }),
+        serde_json::json!({
+            "kind": "evidence-transition-stored",
+            "transition_id": "transition-erased",
+            "target_kind": "typed-interaction-event",
+            "target_id": "event-erased",
+            "transition_sha256": transition_sha,
+        }),
+        serde_json::json!({
+            "kind": "evidence-record-erased",
+            "record_kind": "typed-interaction-event",
+            "record_id": "event-erased",
+            "erasure_transition_id": "transition-erased",
+            "tombstone_sha256": tombstone_sha,
+        }),
+    ] {
+        sqlx::query(
+            "INSERT INTO journal (\"sequence\", recorded_at_unix_seconds, event) \
+             SELECT COALESCE(MAX(\"sequence\"), 0) + 1, $1, $2 FROM journal",
+        )
+        .bind(1700000000_i64)
+        .bind(event)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // The real deployment path: apply the outstanding migration, then open under runtime
+    // verification, which refuses on any checksum mismatch against the embedded source.
+    pool.close().await;
+    PostgresStore::migrate_with_options(options.clone())
+        .await
+        .unwrap();
+    let store = PostgresStore::connect_runtime_with_options(options)
+        .await
+        .unwrap();
+
+    // Legacy rows kept their tenant and their bytes; reads resolve inside the partition.
+    let live = store
+        .get_evidence_record("tenant-1", "typed-interaction-event", "event-live")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        live.payload,
+        EvidencePayload::Available {
+            record_bytes: b"legacy-wire".to_vec()
+        }
+    );
+    assert_eq!(live.record_sha256, bytes_sha256(b"legacy-wire"));
+    let erased = store
+        .get_evidence_record("tenant-1", "typed-interaction-event", "event-erased")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        erased.payload,
+        EvidencePayload::Erased {
+            tombstone_bytes: b"legacy-tombstone".to_vec()
+        }
+    );
+    let transition = store
+        .get_evidence_transition("tenant-1", "transition-erased")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        transition.transition_sha256,
+        bytes_sha256(b"legacy-transition")
+    );
+    assert_eq!(
+        store
+            .get_evidence_delivery(&evidence_delivery_key("idem-transition"))
+            .await
+            .unwrap(),
+        Some(bytes_sha256(b"legacy-transition")),
+        "delivery bindings survive the migration"
+    );
+
+    // The backfilled journal is legible end to end: gapless, tenant-attributed, and the
+    // non-evidence event untouched.
+    let journal = store.journal(0, 100).await.unwrap();
+    assert_eq!(journal.len(), 5);
+    assert_eq!(
+        journal
+            .iter()
+            .map(|record| record.sequence)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3, 4, 5]
+    );
+    assert_eq!(
+        journal[0].event,
+        StoreEvent::EvidenceRecordStored {
+            tenant_id: "tenant-1".to_owned(),
+            record_kind: "typed-interaction-event".to_owned(),
+            record_id: "event-live".to_owned(),
+            record_sha256: bytes_sha256(b"legacy-wire"),
+        }
+    );
+    assert_eq!(
+        journal[3].event,
+        StoreEvent::EvidenceTransitionStored {
+            tenant_id: "tenant-1".to_owned(),
+            transition_id: "transition-erased".to_owned(),
+            target_kind: "typed-interaction-event".to_owned(),
+            target_id: "event-erased".to_owned(),
+            transition_sha256: bytes_sha256(b"legacy-transition"),
+        }
+    );
+    assert_eq!(
+        journal[4].event,
+        StoreEvent::EvidenceRecordErased {
+            tenant_id: "tenant-1".to_owned(),
+            record_kind: "typed-interaction-event".to_owned(),
+            record_id: "event-erased".to_owned(),
+            erasure_transition_id: "transition-erased".to_owned(),
+            tombstone_sha256: bytes_sha256(b"legacy-tombstone"),
+        },
+        "the erasure event resolves its tenant through the named transition"
+    );
+
+    // Partitioning is real, not relabeled: the same local identity under tenant-2 is a new
+    // row, and the legacy partition is untouched by it.
+    assert!(
+        store
+            .list_evidence_records("tenant-2")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        store
+            .put_evidence_record(&evidence_envelope_in(
+                "tenant-2",
+                "event-live",
+                "idem-other",
+                b"other-wire"
+            ))
+            .await
+            .unwrap(),
+        EvidencePutOutcome::Stored { .. }
+    ));
+    assert_eq!(
+        store.list_evidence_records("tenant-1").await.unwrap().len(),
+        2
+    );
+    let still = store
+        .get_evidence_record("tenant-1", "typed-interaction-event", "event-live")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        still.payload,
+        EvidencePayload::Available {
+            record_bytes: b"legacy-wire".to_vec()
+        },
+        "a tenant-2 row at the same local identity must not touch the legacy payload"
+    );
+
+    store.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA \"{schema}\" CASCADE")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
 }

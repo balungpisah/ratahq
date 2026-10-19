@@ -1,7 +1,7 @@
 # ratahq_consumer
 
-Thin first-party Elixir client for the RataHQ `production-consumer-v1`
-API — the client the Wala integration uses. Ed25519 signing is OTP `:crypto`, JSON is `:json`, and Mint provides streaming
+Thin first-party Elixir client for the RataHQ `production-consumer-v1` API.
+Ed25519 signing is OTP `:crypto`, JSON is `:json`, and Mint provides streaming
 HTTP transport. Each request owns a connection; slow API reads cannot queue token
 mints. Redirects are returned to the caller without following them.
 
@@ -51,13 +51,25 @@ closed error registry, `GETTING-STARTED.md` for the onboarding ceremony.
   )
 ```
 
+`subject` is the active, application-scoped membership handle supplied by trusted operator
+provisioning: 32 lowercase hexadecimal characters, not a canonical person ID. Workload
+credentials do not create identities or establish human consent.
+
+For explicitly authorized cross-application selection, pass `sources: ["source-application"]`
+alongside `limit` in the projection options. Every source application must first register its
+own standalone presentation grant for its membership handle and the same grant ID, purpose,
+recipient, and period. Identity linkage and source claim fields alone do not authorize access.
+An absent or empty `sources` option is omitted from the request.
+
+Continue with `after_claim_id: page["next_cursor"]` until `next_cursor` is `nil`. The cursor is
+opaque and orders complete application/claim keys; do not replace it with a local claim ID.
+
 `Session.request/5` is the authenticated escape hatch for contract
 routes not yet wrapped. Tests inject `:transport` and `:now`, so the
 unit tests need no external service. Transport regressions use loopback TCP/TLS servers.
 
 ## Status
 
-Supports the endpoints Wala's first integration needs: typed claims,
-lifecycle events, dispute state, passport projection, operation status.
-Add routes through `Session.request/5` or extend the module as new
-consumers need them.
+Supports the contribution, lifecycle, dispute-state, passport projection, and
+operation-status endpoints of the v1 contract. Add routes through
+`Session.request/5` or extend the module as new consumers need them.

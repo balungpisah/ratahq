@@ -1,0 +1,1287 @@
+diff --git a/engine/ratahq-api/tests/consumer_boundary_http.rs b/engine/ratahq-api/tests/consumer_boundary_http.rs
+index 2c85d64..c5325e3 100644
+--- a/engine/ratahq-api/tests/consumer_boundary_http.rs
++++ b/engine/ratahq-api/tests/consumer_boundary_http.rs
+@@ -534,6 +534,97 @@ async fn retired_pair_count_routes_are_not_supported() {
+     }
+ }
+ 
++#[tokio::test]
++async fn foreign_registration_management_returns_uniform_not_found_over_http() {
++    let app = app().await;
++    let manager = token(&app, MANAGEMENT_CLIENT, "management-http-key", 11).await;
++    onboard(
++        &app,
++        &manager,
++        "application-http-second",
++        "client-http-second",
++        14,
++    )
++    .await;
++    let foreign = token(&app, "client-http-second", "consumer-http-second-key", 14).await;
++    let (status, _, filed) = send(
++        &app,
++        command_request(
++            "/api/v1/registration-requests",
++            json!({
++                "idempotency_key": "http-foreign-file",
++                "created_at_unix_seconds": now(),
++                "application_id": "application-http-foreign-applicant",
++                "key_id": "foreign-applicant-key",
++                "verifying_key": base64url(&signing_key(51).verifying_key().to_bytes()),
++                "contact": "foreign@example.test", "subjects": ["foreign-carol"],
++            }),
++            &foreign,
++        ),
++    )
++    .await;
++    assert_eq!(status, StatusCode::OK, "{filed}");
++    let request_id = filed["result"]["request_id"].as_str().unwrap();
++    let mut missing_body: Option<Value> = None;
++    for id in ["request-unknown", request_id] {
++        let (status, headers, body) = send(
++            &app,
++            request(
++                "GET",
++                &format!("/api/v1/management/registration-requests/{id}"),
++                Body::empty(),
++                Some(&manager),
++            ),
++        )
++        .await;
++        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
++        assert_eq!(body["code"], "registration-request-not-found");
++        assert!(
++            headers[header::CONTENT_TYPE]
++                .to_str()
++                .unwrap()
++                .starts_with("application/problem+json")
++        );
++        if let Some(missing) = &missing_body {
++            for field in ["code", "title", "detail", "status"] {
++                assert_eq!(body[field], missing[field]);
++            }
++        } else {
++            missing_body = Some(body);
++        }
++        for action in ["approve", "refuse"] {
++            let (status, _, body) = send(
++                &app,
++                command_request(
++                    &format!("/api/v1/management/registration-requests/{id}/{action}"),
++                    json!({
++                        "idempotency_key": format!("http-denied-{action}-{id}"),
++                        "created_at_unix_seconds": now(), "reason": "foreign attempt",
++                    }),
++                    &manager,
++                ),
++            )
++            .await;
++            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
++            assert_eq!(body["code"], "registration-request-not-found");
++        }
++    }
++    for status_filter in ["pending", "approved", "refused", "all"] {
++        let (status, _, body) = send(
++            &app,
++            request(
++                "GET",
++                &format!("/api/v1/management/registration-requests?status={status_filter}"),
++                Body::empty(),
++                Some(&manager),
++            ),
++        )
++        .await;
++        assert_eq!(status, StatusCode::OK, "{body}");
++        assert!(body["requests"].as_array().unwrap().is_empty(), "{body}");
++    }
++}
++
+ #[tokio::test]
+ async fn malformed_and_oversized_requests_refuse_before_domain_work() {
+     let app = app().await;
+diff --git a/engine/ratahq-service/src/consumer.rs b/engine/ratahq-service/src/consumer.rs
+index eafae77..3e4e238 100644
+--- a/engine/ratahq-service/src/consumer.rs
++++ b/engine/ratahq-service/src/consumer.rs
+@@ -1648,6 +1648,7 @@ impl RataHqService {
+             });
+         }
+         let manager = self.authorize(presented_token, MANAGEMENT_SCOPE, now)?;
++        self.registration_request_for_tenant(&command.request_id, &manager.tenant_id, now)?;
+         let intent = ConsumerOperationIntent::new(
+             manager,
+             RegistrationDecisionResult::OPERATION_KIND,
+@@ -1674,13 +1675,9 @@ impl RataHqService {
+         self.client_authority_mut()
+             .prune_lapsed_registration_requests(now);
+         let stored = self
+-            .client_authority()
+-            .registration_request(&command.request_id)
++            .registration_request_for_tenant(&command.request_id, &intent.workload.tenant_id, now)?
+             .cloned()
+-            .ok_or_else(|| ServiceError::ConsumerRefused {
+-                code: "registration-request-not-found",
+-                detail: "registration request is unknown".to_owned(),
+-            })?;
++            .ok_or_else(Self::registration_request_not_found)?;
+         if let Some(previous) = stored.decision.as_ref() {
+             let same = (previous.approved && command.decision == RegistrationDecision::Approve)
+                 || (!previous.approved && command.decision == RegistrationDecision::Refuse);
+@@ -1820,18 +1817,6 @@ impl RataHqService {
+             .ok_or_else(|| ServiceError::StartRefused {
+                 detail: "approving manager registration is missing".to_owned(),
+             })?;
+-        if manager_registration.tenant_id
+-            != self
+-                .client_authority()
+-                .registration(&stored.filed_by_client_id)
+-                .map(|registration| registration.tenant_id.as_str())
+-                .unwrap_or_default()
+-        {
+-            return consumer_refusal(
+-                "registration-tenant-mismatch",
+-                "a registration must be approved by a manager in its filing tenant",
+-            );
+-        }
+         let manager_grant = self
+             .client_authority()
+             .grant(&manager.client_id)
+@@ -2059,21 +2044,51 @@ impl RataHqService {
+         Ok(view)
+     }
+ 
++    fn registration_request_belongs_to_tenant(
++        &self,
++        request: &StoredRegistrationRequest,
++        tenant_id: &str,
++    ) -> bool {
++        self.client_authority()
++            .registration(&request.filed_by_client_id)
++            .is_some_and(|registration| registration.tenant_id == tenant_id)
++    }
++
++    pub(crate) fn registration_request_not_found() -> ServiceError {
++        ServiceError::ConsumerRefused {
++            code: "registration-request-not-found",
++            detail: "registration request is unknown".to_owned(),
++        }
++    }
++
++    /// A missing live request may still have a durable receipt. Known foreign or lapsed
++    /// requests must be refused before persistence can replay any receipt.
++    pub(crate) fn registration_request_for_tenant(
++        &self,
++        request_id: &str,
++        tenant_id: &str,
++        now: u64,
++    ) -> Result<Option<&StoredRegistrationRequest>, ServiceError> {
++        let request = self.client_authority().registration_request(request_id);
++        if request.is_some_and(|request| {
++            request.lapsed_at(now)
++                || !self.registration_request_belongs_to_tenant(request, tenant_id)
++        }) {
++            return Err(Self::registration_request_not_found());
++        }
++        Ok(request)
++    }
++
+     pub(crate) fn registration_request_view(
+         &self,
+         presented_token: &str,
+         request_id: &str,
+         now: u64,
+     ) -> Result<RegistrationRequestView, ServiceError> {
+-        self.authorize(presented_token, MANAGEMENT_SCOPE, now)?;
+-        self.client_authority()
+-            .registration_request(request_id)
+-            .filter(|request| !request.lapsed_at(now))
++        let manager = self.authorize(presented_token, MANAGEMENT_SCOPE, now)?;
++        self.registration_request_for_tenant(request_id, &manager.tenant_id, now)?
+             .map(registration_request_view)
+-            .ok_or_else(|| ServiceError::ConsumerRefused {
+-                code: "registration-request-not-found",
+-                detail: "registration request is unknown".to_owned(),
+-            })
++            .ok_or_else(Self::registration_request_not_found)
+     }
+ 
+     pub(crate) fn registration_request_views(
+@@ -2082,12 +2097,15 @@ impl RataHqService {
+         status: &str,
+         now: u64,
+     ) -> Result<RegistrationRequestListView, ServiceError> {
+-        self.authorize(presented_token, MANAGEMENT_SCOPE, now)?;
++        let manager = self.authorize(presented_token, MANAGEMENT_SCOPE, now)?;
+         let mut requests: Vec<RegistrationRequestView> = self
+             .client_authority()
+             .registration_requests()
+             // Reads hide what the next staged write at this `now` would prune.
+             .filter(|request| !request.lapsed_at(now))
++            .filter(|request| {
++                self.registration_request_belongs_to_tenant(request, &manager.tenant_id)
++            })
+             .filter(|request| match status {
+                 "pending" => request.decision.is_none(),
+                 "approved" => request
+diff --git a/engine/ratahq-service/src/persistence.rs b/engine/ratahq-service/src/persistence.rs
+index 3233c8f..20b8002 100644
+--- a/engine/ratahq-service/src/persistence.rs
++++ b/engine/ratahq-service/src/persistence.rs
+@@ -941,6 +941,43 @@ impl<S: Store> PersistedService<S> {
+             command.with_operator_principal(self.operator.to_string()),
+             now,
+         )?;
++        if self
++            .service
++            .registration_request_for_tenant(
++                &prepared.command().request_id,
++                &prepared.workload().tenant_id,
++                now,
++            )?
++            .is_none()
++        {
++            // Decided requests leave the bounded live queue before their receipts expire.
++            // The archive supplies ownership for replay only; applying a new decision still
++            // requires a live request in the synchronous service.
++            let archive = self
++                .store
++                .get_registration_archive(&self.operator, &prepared.command().request_id)
++                .await
++                .map_err(|error| ServiceError::DurableStateUnreadable {
++                    detail: error.to_string(),
++                })?
++                .ok_or_else(RataHqService::registration_request_not_found)?;
++            ratahq_store::check_registration_archive(&archive).map_err(|error| {
++                ServiceError::DurableStateUnreadable {
++                    detail: error.to_string(),
++                }
++            })?;
++            if archive.operator_principal != self.operator.as_str()
++                || archive.request_id != prepared.command().request_id
++            {
++                return Err(ServiceError::DurableStateUnreadable {
++                    detail: "registration archive identity disagrees with its lookup key"
++                        .to_owned(),
++                });
++            }
++            if archive.scope_tenant_id.as_deref() != Some(&prepared.workload().tenant_id) {
++                return Err(RataHqService::registration_request_not_found());
++            }
++        }
+         self.run_consumer_operation(prepared, now, RataHqService::decide_registration_request)
+             .await
+     }
+diff --git a/engine/ratahq-service/tests/consumer_restart_replay.rs b/engine/ratahq-service/tests/consumer_restart_replay.rs
+index 9ae6115..f2eb3fd 100644
+--- a/engine/ratahq-service/tests/consumer_restart_replay.rs
++++ b/engine/ratahq-service/tests/consumer_restart_replay.rs
+@@ -65,6 +65,15 @@ const OPERATOR: &str = "operator-complete-state";
+ const ATTEMPT: &str = "attempt-complete-state";
+ const NOW: u64 = 2_000;
+ 
++#[derive(Clone, Default)]
++enum ArchiveRead {
++    #[default]
++    Stored,
++    Missing,
++    Override(Box<ratahq_store::RegistrationArchiveRecord>),
++    Unavailable,
++}
++
+ #[derive(Clone)]
+ struct SharedStore {
+     inner: Arc<InMemoryStore>,
+@@ -76,6 +85,7 @@ struct SharedStore {
+     fail_reads_after_service_put: Arc<AtomicBool>,
+     fail_service_reads: Arc<AtomicBool>,
+     get_operation_calls: Arc<AtomicUsize>,
++    registration_archive_override: Arc<Mutex<ArchiveRead>>,
+     contribution_read_calls: Arc<AtomicUsize>,
+     fail_contribution_reads: Arc<AtomicBool>,
+     contribution_records_override: Arc<Mutex<Option<Vec<StoredContributionRecord>>>>,
+@@ -94,6 +104,7 @@ impl Default for SharedStore {
+             fail_reads_after_service_put: Arc::new(AtomicBool::new(false)),
+             fail_service_reads: Arc::new(AtomicBool::new(false)),
+             get_operation_calls: Arc::new(AtomicUsize::new(0)),
++            registration_archive_override: Arc::new(Mutex::new(ArchiveRead::Stored)),
+             contribution_read_calls: Arc::new(AtomicUsize::new(0)),
+             fail_contribution_reads: Arc::new(AtomicBool::new(false)),
+             contribution_records_override: Arc::new(Mutex::new(None)),
+@@ -457,6 +468,25 @@ impl Store for SharedStore {
+         }
+         self.inner.get_operation_by_id(operator, operation_id).await
+     }
++    async fn get_registration_archive(
++        &self,
++        operator: &OperatorPrincipal,
++        request_id: &str,
++    ) -> Result<Option<ratahq_store::RegistrationArchiveRecord>, StoreError> {
++        let outcome = self.registration_archive_override.lock().clone();
++        match outcome {
++            ArchiveRead::Stored => {
++                self.inner
++                    .get_registration_archive(operator, request_id)
++                    .await
++            }
++            ArchiveRead::Missing => Ok(None),
++            ArchiveRead::Override(archive) => Ok(Some(*archive)),
++            ArchiveRead::Unavailable => Err(StoreError::Backend {
++                reason: "registration archive lookup is unavailable".to_owned(),
++            }),
++        }
++    }
+     async fn registration_archives(
+         &self,
+         operator: &OperatorPrincipal,
+@@ -2904,6 +2934,175 @@ async fn registration_queue_survives_restart() {
+     assert_eq!(decided_view.application_id, "application-restart-applicant");
+ }
+ 
++#[tokio::test]
++async fn pruned_registration_receipt_replay_requires_valid_archive_ownership() {
++    let store = SharedStore::default();
++    let fixture = poisoned_consumer_fixture(store.clone()).await;
++    let mut service = fixture.service;
++    let mut oldest = None;
++    // The queue retains only 200 decisions. Give the first a strictly earlier decision
++    // time so pruning is independent of opaque request-id ordering.
++    for index in 0..=200 {
++        let now = NOW + u64::from(index > 0);
++        let filed = service
++            .file_registration_request(
++                &fixture.consumer,
++                RegistrationFilingCommand {
++                    idempotency_key: format!("pruned-registration-file-{index:03}"),
++                    created_at_unix_seconds: now,
++                    application_id: format!("application-pruned-{index:03}"),
++                    key_id: "pruned-key".to_owned(),
++                    verifying_key: signing_key(78).verifying_key().to_bytes(),
++                    contact: "pruned@example.test".to_owned(),
++                    subjects: vec!["pruned-subject".to_owned()],
++                },
++                now,
++            )
++            .await
++            .unwrap();
++        let command = RegistrationDecisionCommand {
++            idempotency_key: format!("pruned-registration-decide-{index:03}"),
++            created_at_unix_seconds: now,
++            request_id: filed.result.request_id,
++            decision: RegistrationDecision::Refuse,
++            reason: Some("owner refusal".to_owned()),
++            operator_principal: String::new(),
++        };
++        let decided = service
++            .decide_registration_request(&fixture.manager, command.clone(), now)
++            .await
++            .unwrap();
++        if index == 0 {
++            oldest = Some((command, decided));
++        }
++    }
++    let (mut command, decided) = oldest.unwrap();
++    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
++    assert!(matches!(
++        service
++            .registration_request(&fixture.manager, &command.request_id, NOW + 2)
++            .await,
++        Err(ServiceError::ConsumerRefused {
++            code: "registration-request-not-found",
++            ..
++        })
++    ));
++    let revision = service.revision();
++    command.created_at_unix_seconds = NOW + 2;
++    assert_eq!(
++        service
++            .decide_registration_request(&fixture.manager, command.clone(), NOW + 2)
++            .await
++            .unwrap()
++            .result_bytes,
++        decided.result_bytes
++    );
++    assert_eq!(service.revision(), revision);
++    drop(service);
++    let mut service = PersistedService::start(config(), store.clone())
++        .await
++        .unwrap();
++    let before = store.inner.get_service_snapshot(&operator).await.unwrap();
++    assert_eq!(
++        service
++            .decide_registration_request(&fixture.manager, command.clone(), NOW + 2)
++            .await
++            .unwrap()
++            .result_bytes,
++        decided.result_bytes
++    );
++    assert_eq!(
++        store.inner.get_service_snapshot(&operator).await.unwrap(),
++        before
++    );
++    let archive = store
++        .inner
++        .get_registration_archive(&operator, &command.request_id)
++        .await
++        .unwrap()
++        .unwrap();
++
++    // An archive authorizes retained receipt replay, never a fresh ruling of a pruned target.
++    let mut fresh = command.clone();
++    fresh.idempotency_key = "pruned-registration-new-ruling-01".to_owned();
++    assert!(matches!(
++        service
++            .decide_registration_request(&fixture.manager, fresh, NOW + 2)
++            .await,
++        Err(ServiceError::ConsumerRefused {
++            code: "registration-request-not-found",
++            ..
++        })
++    ));
++    let calls = store.get_operation_calls.load(Ordering::SeqCst);
++    for fault in [
++        "missing",
++        "unscoped",
++        "foreign",
++        "wrong-request",
++        "wrong-operator",
++        "malformed",
++        "unavailable",
++    ] {
++        let mut altered = archive.clone();
++        let outcome = match fault {
++            "missing" => ArchiveRead::Missing,
++            "unavailable" => ArchiveRead::Unavailable,
++            _ => {
++                match fault {
++                    "unscoped" => altered.scope_tenant_id = None,
++                    "foreign" => altered.scope_tenant_id = Some("tenant-other".to_owned()),
++                    "wrong-request" => altered.request_id = "request-other".to_owned(),
++                    "wrong-operator" => altered.operator_principal = "operator-other".to_owned(),
++                    "malformed" => altered.verifying_key = [0; 32],
++                    _ => unreachable!(),
++                }
++                ArchiveRead::Override(Box::new(altered))
++            }
++        };
++        *store.registration_archive_override.lock() = outcome;
++        let result = service
++            .decide_registration_request(&fixture.manager, command.clone(), NOW + 2)
++            .await;
++        if matches!(fault, "missing" | "unscoped" | "foreign") {
++            assert!(
++                matches!(
++                    result,
++                    Err(ServiceError::ConsumerRefused {
++                        code: "registration-request-not-found",
++                        ..
++                    })
++                ),
++                "{fault}: {result:?}"
++            );
++        } else {
++            assert!(
++                matches!(result, Err(ServiceError::DurableStateUnreadable { .. })),
++                "{fault}: {result:?}"
++            );
++        }
++        assert_eq!(
++            store.get_operation_calls.load(Ordering::SeqCst),
++            calls,
++            "{fault}"
++        );
++        assert_eq!(
++            store.inner.get_service_snapshot(&operator).await.unwrap(),
++            before,
++            "{fault}"
++        );
++    }
++    *store.registration_archive_override.lock() = ArchiveRead::Stored;
++    assert_eq!(
++        service
++            .decide_registration_request(&fixture.manager, command, NOW + 2)
++            .await
++            .unwrap()
++            .result_bytes,
++        decided.result_bytes
++    );
++}
++
+ #[tokio::test]
+ async fn bootstrap_reinstall_accepts_registration_approved_clients_after_restart() {
+     let store = SharedStore::default();
+diff --git a/engine/ratahq-service/tests/consumer_service_journey.rs b/engine/ratahq-service/tests/consumer_service_journey.rs
+index 82f525d..6534833 100644
+--- a/engine/ratahq-service/tests/consumer_service_journey.rs
++++ b/engine/ratahq-service/tests/consumer_service_journey.rs
+@@ -3342,6 +3342,298 @@ async fn registration_file_approve_first_call() {
+     ));
+ }
+ 
++#[tokio::test]
++async fn registration_management_is_scoped_before_decisions_and_receipt_replay() {
++    let store = InMemoryStore::new_with_clock(NOW);
++    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
++    let mut authority = initial_authority();
++    let mut secondary = second_tenant_package();
++    secondary.grant.scopes.push("management-onboard".to_owned());
++    authority.approved_packages.push(secondary);
++    let mut service = initialized_with(store.clone(), authority).await;
++    let manager = token(
++        &mut service,
++        MANAGEMENT_CLIENT,
++        "management-key",
++        11,
++        "scoped-manager",
++        201,
++    )
++    .await;
++    service
++        .onboard_workload(&manager, onboarding("scoped-onboard"), NOW)
++        .await
++        .unwrap();
++    service
++        .onboard_workload(
++            &manager,
++            ManagementOnboardingCommand {
++                idempotency_key: "scoped-secondary-onboard-01".to_owned(),
++                created_at_unix_seconds: NOW,
++                application_id: "application-secondary".to_owned(),
++            },
++            NOW,
++        )
++        .await
++        .unwrap();
++    let consumer = token(
++        &mut service,
++        CONSUMER_CLIENT,
++        "consumer-key",
++        12,
++        "scoped-consumer",
++        202,
++    )
++    .await;
++    let secondary = token(
++        &mut service,
++        "client-secondary",
++        "secondary-key",
++        16,
++        "scoped-secondary",
++        203,
++    )
++    .await;
++    let own = service
++        .file_registration_request(&consumer, filing("scoped-own"), NOW)
++        .await
++        .unwrap();
++    let own_command = applicant_decision(
++        "scoped-own-refuse",
++        &own.result.request_id,
++        RegistrationDecision::Refuse,
++        Some("own tenant ruling"),
++    );
++    service
++        .decide_registration_request(&manager, own_command.clone(), NOW)
++        .await
++        .unwrap();
++
++    for (label, ruling) in [
++        ("approve", RegistrationDecision::Approve),
++        ("refuse", RegistrationDecision::Refuse),
++    ] {
++        let mut command = filing(&format!("scoped-{label}"));
++        command.application_id = format!("application-secondary-{label}");
++        let filed = service
++            .file_registration_request(&secondary, command, NOW)
++            .await
++            .unwrap();
++        let request_id = &filed.result.request_id;
++        let before = store.get_service_snapshot(&operator).await.unwrap();
++        let receipts = store
++            .list_operations_for_history_backfill(&operator, None, None, 100)
++            .await
++            .unwrap();
++        let archive = store
++            .get_registration_archive(&operator, request_id)
++            .await
++            .unwrap();
++        let history_query = |tenant: &str| ratahq_store::BusinessHistoryQuery {
++            scope: ratahq_store::HistoryScope::Tenant {
++                tenant_id: tenant.to_owned(),
++            },
++            cursor_position: None,
++            upper_revision: None,
++            limit: 100,
++            kind: None,
++            state: None,
++            from_unix_seconds: None,
++            to_unix_seconds: None,
++            identifier: None,
++            retention_before_unix_seconds: 0,
++        };
++        let histories = [
++            store
++                .business_history(&operator, &history_query(TENANT))
++                .await
++                .unwrap(),
++            store
++                .business_history(&operator, &history_query("tenant-secondary"))
++                .await
++                .unwrap(),
++        ];
++        assert!(matches!(
++            service
++                .registration_request(&manager, request_id, NOW)
++                .await,
++            Err(ServiceError::ConsumerRefused {
++                code: "registration-request-not-found",
++                ..
++            })
++        ));
++        for status in ["pending", "approved", "refused", "all"] {
++            let list = service
++                .registration_requests(&manager, status, NOW)
++                .await
++                .unwrap();
++            assert!(
++                list.requests
++                    .iter()
++                    .all(|request| request.request_id == own.result.request_id)
++            );
++        }
++        for decision in [RegistrationDecision::Approve, RegistrationDecision::Refuse] {
++            // A key with an existing own-tenant receipt must not bypass target authorization,
++            // even to produce an idempotency conflict instead of the uniform not-found.
++            for key in ["scoped-foreign-denied", "scoped-own-refuse"] {
++                assert!(matches!(
++                    service
++                        .decide_registration_request(
++                            &manager,
++                            applicant_decision(key, request_id, decision, Some("foreign ruling")),
++                            NOW
++                        )
++                        .await,
++                    Err(ServiceError::ConsumerRefused {
++                        code: "registration-request-not-found",
++                        ..
++                    })
++                ));
++            }
++        }
++        assert_eq!(store.get_service_snapshot(&operator).await.unwrap(), before);
++        assert_eq!(
++            store
++                .list_operations_for_history_backfill(&operator, None, None, 100)
++                .await
++                .unwrap(),
++            receipts
++        );
++        assert_eq!(
++            store
++                .get_registration_archive(&operator, request_id)
++                .await
++                .unwrap(),
++            archive
++        );
++        assert_eq!(
++            store
++                .business_history(&operator, &history_query(TENANT))
++                .await
++                .unwrap(),
++            histories[0]
++        );
++        assert_eq!(
++            store
++                .business_history(&operator, &history_query("tenant-secondary"))
++                .await
++                .unwrap(),
++            histories[1]
++        );
++
++        let owner_command = applicant_decision(
++            &format!("scoped-owner-{label}"),
++            request_id,
++            ruling,
++            Some("owner ruling"),
++        );
++        let decided = service
++            .decide_registration_request(&secondary, owner_command.clone(), NOW)
++            .await
++            .unwrap();
++        let mut retry = owner_command.clone();
++        retry.created_at_unix_seconds += 1;
++        let revision = service.revision();
++        assert_eq!(
++            service
++                .decide_registration_request(&secondary, retry, NOW)
++                .await
++                .unwrap()
++                .result_bytes,
++            decided.result_bytes
++        );
++        assert_eq!(service.revision(), revision);
++        assert_eq!(
++            service
++                .registration_request(&secondary, request_id, NOW)
++                .await
++                .unwrap()
++                .status,
++            if ruling == RegistrationDecision::Approve {
++                "approved"
++            } else {
++                "refused"
++            }
++        );
++        let mut convergent = owner_command.clone();
++        convergent.idempotency_key = format!("scoped-convergent-{label}-01");
++        let revision = service.revision();
++        assert!(matches!(
++            service
++                .decide_registration_request(&manager, convergent, NOW)
++                .await,
++            Err(ServiceError::ConsumerRefused {
++                code: "registration-request-not-found",
++                ..
++            })
++        ));
++        assert_eq!(service.revision(), revision);
++
++        // Simulate a matching receipt retained from the former cross-tenant refusal or
++        // convergent-decision bug. It must be inaccessible after a clean restart.
++        let mut legacy = store
++            .get_operation_by_id(&operator, &decided.result.operation_id)
++            .await
++            .unwrap()
++            .unwrap();
++        legacy.key.client_id = MANAGEMENT_CLIENT.to_owned();
++        legacy.key.application_id = MANAGEMENT_APPLICATION.to_owned();
++        legacy.key.tenant_id = TENANT.to_owned();
++        legacy.operation_id = format!("legacy-cross-tenant-{label}");
++        let mut fingerprint_command = owner_command.clone();
++        fingerprint_command.operator_principal = OPERATOR.to_owned();
++        legacy.semantic_fingerprint_sha256 = format!(
++            "sha256:{:x}",
++            Sha256::digest(serde_json::to_vec(&fingerprint_command).unwrap())
++        );
++        let snapshot = store
++            .get_service_snapshot(&operator)
++            .await
++            .unwrap()
++            .unwrap();
++        let legacy_snapshot = ratahq_store::SealedServiceSnapshot {
++            snapshot_bytes: service
++                .service()
++                .seal(ratahq_store::SnapshotRevision(snapshot.revision.0 + 1))
++                .unwrap()
++                .to_bytes()
++                .unwrap(),
++        };
++        store
++            .put_service_snapshot_and_operation(
++                &operator,
++                &legacy_snapshot,
++                snapshot.revision,
++                &legacy,
++                0,
++                &[],
++                0,
++            )
++            .await
++            .unwrap();
++        drop(service);
++        service = PersistedService::start(config(), store.clone())
++            .await
++            .unwrap();
++        let before = store.get_service_snapshot(&operator).await.unwrap();
++        assert!(matches!(
++            service
++                .decide_registration_request(&manager, owner_command, NOW)
++                .await,
++            Err(ServiceError::ConsumerRefused {
++                code: "registration-request-not-found",
++                ..
++            })
++        ));
++        assert_eq!(store.get_service_snapshot(&operator).await.unwrap(), before);
++        assert_eq!(
++            store.get_operation(&operator, &legacy.key).await.unwrap(),
++            Some(legacy)
++        );
++    }
++}
++
+ #[tokio::test]
+ async fn registration_refuse_records_reason_and_conflicts() {
+     let (mut service, consumer) = onboarded().await;
+diff --git a/engine/ratahq-store-postgres/src/lib.rs b/engine/ratahq-store-postgres/src/lib.rs
+index 96e77e6..4e2129b 100644
+--- a/engine/ratahq-store-postgres/src/lib.rs
++++ b/engine/ratahq-store-postgres/src/lib.rs
+@@ -2505,10 +2505,7 @@ impl Store for PostgresStore {
+         let after = query.cursor_position.unwrap_or(0);
+         let kind = query.kind.map(|value| value.as_str());
+         let state = query.state.as_deref();
+-        let identifier = query
+-            .identifier
+-            .as_deref()
+-            .map(|value| format!("%{value}%"));
++        let identifier = query.identifier.as_deref();
+         let from = query
+             .from_unix_seconds
+             .map(|value| {
+@@ -2544,8 +2541,8 @@ impl Store for PostgresStore {
+                AND ($9::bigint IS NULL OR recorded_at_unix_seconds >= $9)
+                AND ($10::bigint IS NULL OR recorded_at_unix_seconds <= $10)
+                AND recorded_at_unix_seconds >= $11
+-               AND ($12::text IS NULL OR event_id LIKE $12 OR target_id LIKE $12 OR target_secondary_id LIKE $12
+-                    OR summary->>'idempotency_key' LIKE $12)
++               AND ($12::text IS NULL OR strpos(event_id, $12) > 0 OR strpos(target_id, $12) > 0
++                    OR strpos(target_secondary_id, $12) > 0 OR strpos(summary->>'idempotency_key', $12) > 0)
+              ORDER BY event_position LIMIT $13",
+         )
+             .bind(&operator_name)
+@@ -2567,7 +2564,7 @@ impl Store for PostgresStore {
+             .bind(from)
+             .bind(to)
+             .bind(retention_before)
+-            .bind(identifier.as_deref())
++            .bind(identifier)
+             .bind(i64::from(query.limit) + 1);
+         let rows = statement.fetch_all(&self.pool).await.map_err(read_failed)?;
+         let mut events = Vec::with_capacity(query.limit as usize);
+@@ -2706,6 +2703,43 @@ impl Store for PostgresStore {
+         Ok(Some(event))
+     }
+ 
++    async fn get_registration_archive(
++        &self,
++        operator: &OperatorPrincipal,
++        request_id: &str,
++    ) -> Result<Option<RegistrationArchiveRecord>, StoreError> {
++        check_store_key(request_id, "registration archive request id")?;
++        let row = sqlx::query(
++            "SELECT archive, scope_tenant_id FROM registration_archives
++             WHERE operator_principal = $1 AND request_id = $2",
++        )
++        .bind(operator.as_str())
++        .bind(request_id)
++        .fetch_optional(&self.pool)
++        .await
++        .map_err(read_failed)?;
++        row.map(|row| {
++            let archive: RegistrationArchiveRecord = from_json(
++                row.try_get("archive").map_err(read_failed)?,
++                "registration archive",
++            )?;
++            check_registration_archive(&archive)?;
++            let scope_tenant_id: Option<String> =
++                row.try_get("scope_tenant_id").map_err(read_failed)?;
++            if archive.operator_principal != operator.as_str()
++                || archive.request_id != request_id
++                || archive.scope_tenant_id != scope_tenant_id
++            {
++                return Err(StoreError::Backend {
++                    reason: "stored registration archive identity or scope disagrees with its key"
++                        .to_owned(),
++                });
++            }
++            Ok(archive)
++        })
++        .transpose()
++    }
++
+     async fn registration_archives(
+         &self,
+         operator: &OperatorPrincipal,
+diff --git a/engine/ratahq-store-postgres/tests/postgres_semantics.rs b/engine/ratahq-store-postgres/tests/postgres_semantics.rs
+index 38951c7..7755511 100644
+--- a/engine/ratahq-store-postgres/tests/postgres_semantics.rs
++++ b/engine/ratahq-store-postgres/tests/postgres_semantics.rs
+@@ -1577,6 +1577,268 @@ async fn registration_archive_pending_row_transitions_to_decision() {
+     );
+     assert_eq!(archives[0], decided_archive);
+ 
++    assert_eq!(
++        store
++            .get_registration_archive(&operator, "request.archive")
++            .await
++            .unwrap(),
++        Some(decided_archive.clone())
++    );
++    assert!(
++        store
++            .get_registration_archive(&operator, "request.missing")
++            .await
++            .unwrap()
++            .is_none()
++    );
++    let other = OperatorPrincipal::new("operator-archive-other").unwrap();
++    assert!(
++        store
++            .get_registration_archive(&other, "request.archive")
++            .await
++            .unwrap()
++            .is_none()
++    );
++    assert!(matches!(
++        store.get_registration_archive(&operator, "").await,
++        Err(StoreError::RecordRefused { .. })
++    ));
++    // JSON metadata must agree with both lookup identity and the indexed tenant scope.
++    for (field, value) in [
++        ("operator_principal", "operator-other"),
++        ("request_id", "request-other"),
++        ("scope_tenant_id", "tenant-other"),
++    ] {
++        let mut corrupt = serde_json::to_value(&decided_archive).unwrap();
++        corrupt[field] = serde_json::json!(value);
++        sqlx::query(AssertSqlSafe(format!(
++            "UPDATE \"{}\".registration_archives SET archive = $1 WHERE operator_principal = $2 AND request_id = $3",
++            harness.schema,
++        )))
++        .bind(corrupt).bind(operator.as_str()).bind("request.archive")
++        .execute(&harness.admin).await.unwrap();
++        assert!(
++            matches!(
++                store
++                    .get_registration_archive(&operator, "request.archive")
++                    .await,
++                Err(StoreError::Backend { .. })
++            ),
++            "{field}"
++        );
++    }
++
++    harness.teardown().await;
++}
++
++#[tokio::test]
++async fn business_history_identifier_search_is_literal_across_adapters_and_pages() {
++    let harness = required_harness().await;
++    let postgres = &harness.store;
++    let memory = ratahq_store::InMemoryStore::new();
++    let operator = OperatorPrincipal::new("operator-history-literal").unwrap();
++    let other = OperatorPrincipal::new("operator-history-other").unwrap();
++    let samples = [
++        ("under_1", "underX1"),
++        ("percent%2", "percentX2"),
++        (r"slash\_3", "slash_3"),
++        ("名前_猫4", "名前X猫4"),
++    ];
++    let mut events = Vec::new();
++    for (field, _) in ["event", "primary", "secondary", "idempotency"]
++        .iter()
++        .enumerate()
++    {
++        for (case, (needle, decoy)) in samples.iter().enumerate() {
++            for (label, value) in [("match", needle), ("decoy", decoy)] {
++                let mut event = history_event(
++                    &format!("history-{field}-{case}-{label}"),
++                    "tenant.one",
++                    200,
++                    "operation.literal",
++                    BusinessEventKind::RegistrationFiled,
++                );
++                event.scope = HistoryScope::Workload {
++                    client_id: "client.one".to_owned(),
++                    application_id: "application.one".to_owned(),
++                    tenant_id: "tenant.one".to_owned(),
++                };
++                event.target.resource_id = "resource-unrelated".to_owned();
++                event.summary.idempotency_key = None;
++                match field {
++                    0 => event.event_id.push_str(&format!("-{value}")),
++                    1 => event.target.resource_id = (*value).to_owned(),
++                    2 => event.target.secondary_id = Some((*value).to_owned()),
++                    _ => event.summary.idempotency_key = Some((*value).to_owned()),
++                }
++                events.push(event);
++            }
++        }
++    }
++    let mut foreign = events[0].clone();
++    foreign.event_id = "foreign-history-under_1".to_owned();
++    foreign.scope = HistoryScope::Tenant {
++        tenant_id: "tenant.other".to_owned(),
++    };
++    events.push(foreign);
++    let mut expired = events[0].clone();
++    expired.event_id = "expired-history-under_1".to_owned();
++    expired.recorded_at_unix_seconds = 100;
++    events.push(expired);
++    let mut other_workload = events[0].clone();
++    other_workload.event_id = "other-workload-under_1".to_owned();
++    other_workload.scope = HistoryScope::Workload {
++        client_id: "client.other".to_owned(),
++        application_id: "application.other".to_owned(),
++        tenant_id: "tenant.one".to_owned(),
++    };
++    events.push(other_workload);
++    for principal in [&operator, &other] {
++        let snapshot = service_snapshot(b"literal-history-snapshot");
++        postgres
++            .put_service_snapshot(principal, &snapshot, None)
++            .await
++            .unwrap();
++        memory
++            .put_service_snapshot(principal, &snapshot, None)
++            .await
++            .unwrap();
++    }
++    postgres
++        .append_business_history(&operator, &events, 0)
++        .await
++        .unwrap();
++    memory
++        .append_business_history(&operator, &events, 0)
++        .await
++        .unwrap();
++    postgres
++        .append_business_history(&other, &events[..1], 0)
++        .await
++        .unwrap();
++    memory
++        .append_business_history(&other, &events[..1], 0)
++        .await
++        .unwrap();
++    let base = BusinessHistoryQuery {
++        scope: HistoryScope::Workload {
++            client_id: "client.one".to_owned(),
++            application_id: "application.one".to_owned(),
++            tenant_id: "tenant.one".to_owned(),
++        },
++        cursor_position: None,
++        upper_revision: None,
++        limit: 1,
++        kind: Some(BusinessEventKind::RegistrationFiled),
++        state: Some("committed".to_owned()),
++        from_unix_seconds: Some(150),
++        to_unix_seconds: Some(250),
++        identifier: None,
++        retention_before_unix_seconds: 150,
++    };
++    for needle in [
++        "",
++        "under_1",
++        "percent%2",
++        r"slash\_3",
++        "名前_猫4",
++        "%",
++        "\\",
++        "UNDER_1",
++        "no-such-identifier",
++    ] {
++        let mut query = BusinessHistoryQuery {
++            identifier: Some(needle.to_owned()),
++            ..base.clone()
++        };
++        let expected = events
++            .iter()
++            .filter(|event| {
++                event.event_id.starts_with("history-")
++                    && (event.event_id.contains(needle)
++                        || event.target.resource_id.contains(needle)
++                        || event
++                            .target
++                            .secondary_id
++                            .as_ref()
++                            .is_some_and(|value| value.contains(needle))
++                        || event
++                            .summary
++                            .idempotency_key
++                            .as_ref()
++                            .is_some_and(|value| value.contains(needle)))
++            })
++            .map(|event| event.event_id.clone())
++            .collect::<Vec<_>>();
++        let mut actual = Vec::new();
++        loop {
++            let reference = memory.business_history(&operator, &query).await.unwrap();
++            let page = postgres.business_history(&operator, &query).await.unwrap();
++            assert_eq!(
++                page, reference,
++                "needle {needle:?}, cursor {:?}",
++                query.cursor_position
++            );
++            actual.extend(page.events.iter().map(|event| event.event_id.clone()));
++            let Some(cursor) = page.next_cursor_position else {
++                break;
++            };
++            assert!(cursor > query.cursor_position.unwrap_or(0));
++            query.cursor_position = Some(cursor);
++            query.upper_revision = Some(page.upper_revision);
++        }
++        assert_eq!(actual, expected, "{needle:?}");
++        assert_eq!(
++            actual.len(),
++            match needle {
++                "" => 32,
++                "UNDER_1" | "no-such-identifier" => 0,
++                _ => 4,
++            }
++        );
++    }
++    // Null identifier includes rows with null secondary/idempotency fields. Tenant lists
++    // include the other local workload, while revision/kind/state/retention filters persist.
++    let tenant_query = BusinessHistoryQuery {
++        scope: HistoryScope::Tenant {
++            tenant_id: "tenant.one".to_owned(),
++        },
++        limit: 100,
++        ..base.clone()
++    };
++    let page = postgres
++        .business_history(&operator, &tenant_query)
++        .await
++        .unwrap();
++    assert_eq!(
++        page,
++        memory
++            .business_history(&operator, &tenant_query)
++            .await
++            .unwrap()
++    );
++    assert_eq!(page.events.len(), 33);
++    for query in [
++        BusinessHistoryQuery {
++            upper_revision: Some(0),
++            ..base.clone()
++        },
++        BusinessHistoryQuery {
++            kind: Some(BusinessEventKind::RegistrationApproved),
++            ..base.clone()
++        },
++        BusinessHistoryQuery {
++            state: Some("refused".to_owned()),
++            ..base
++        },
++    ] {
++        let page = postgres.business_history(&operator, &query).await.unwrap();
++        assert_eq!(
++            page,
++            memory.business_history(&operator, &query).await.unwrap()
++        );
++        assert!(page.events.is_empty());
++    }
+     harness.teardown().await;
+ }
+ 
+diff --git a/engine/ratahq-store/src/lib.rs b/engine/ratahq-store/src/lib.rs
+index 3b73e4b..59faf92 100644
+--- a/engine/ratahq-store/src/lib.rs
++++ b/engine/ratahq-store/src/lib.rs
+@@ -1491,6 +1491,22 @@ pub trait Store: Send + Sync {
+         }
+     }
+ 
++    /// Read one archive by its operator-scoped request identity, including ownership for
++    /// authorization of receipts whose requests have left the live queue.
++    fn get_registration_archive(
++        &self,
++        operator: &OperatorPrincipal,
++        request_id: &str,
++    ) -> impl Future<Output = Result<Option<RegistrationArchiveRecord>, StoreError>> + Send {
++        async move {
++            let _ = (self, operator, request_id);
++            Err(StoreError::Backend {
++                reason: "registration archive lookup is not supported by this store implementation"
++                    .to_owned(),
++            })
++        }
++    }
++
+     /// Read durable registration archives by the original public identity. The result is
+     /// intentionally a bounded metadata record and never includes a private seed or token.
+     fn registration_archives(
+diff --git a/engine/ratahq-store/src/memory.rs b/engine/ratahq-store/src/memory.rs
+index 10cb12e..74d956d 100644
+--- a/engine/ratahq-store/src/memory.rs
++++ b/engine/ratahq-store/src/memory.rs
+@@ -1016,6 +1016,31 @@ impl Store for InMemoryStore {
+         })?
+     }
+ 
++    async fn get_registration_archive(
++        &self,
++        operator: &OperatorPrincipal,
++        request_id: &str,
++    ) -> Result<Option<RegistrationArchiveRecord>, StoreError> {
++        check_store_key(request_id, "registration archive request id")?;
++        self.with_state(|state| {
++            let archive = state
++                .registration_archives
++                .get(&(operator.to_string(), request_id.to_owned()));
++            if let Some(archive) = archive {
++                check_registration_archive(archive)?;
++                if archive.operator_principal != operator.as_str()
++                    || archive.request_id != request_id
++                {
++                    return Err(StoreError::Backend {
++                        reason: "stored registration archive identity disagrees with its key"
++                            .to_owned(),
++                    });
++                }
++            }
++            Ok(archive.cloned())
++        })?
++    }
++
+     async fn registration_archives(
+         &self,
+         operator: &OperatorPrincipal,
+@@ -2887,7 +2912,54 @@ mod tests {
+             )
+             .await
+             .unwrap();
+-        assert_eq!(archives, vec![decided]);
++        assert_eq!(archives, vec![decided.clone()]);
++        assert_eq!(
++            store
++                .get_registration_archive(&principal, &filing.request_id)
++                .await
++                .unwrap(),
++            Some(decided.clone())
++        );
++        assert!(
++            store
++                .get_registration_archive(&principal, "request-missing")
++                .await
++                .unwrap()
++                .is_none()
++        );
++        assert!(
++            store
++                .get_registration_archive(&operator("operator-other"), &filing.request_id)
++                .await
++                .unwrap()
++                .is_none()
++        );
++        assert!(matches!(
++            store.get_registration_archive(&principal, "").await,
++            Err(StoreError::RecordRefused { .. })
++        ));
++        for field in ["operator", "request", "metadata"] {
++            let mut corrupt = decided.clone();
++            match field {
++                "operator" => corrupt.operator_principal = "operator-other".to_owned(),
++                "request" => corrupt.request_id = "request-other".to_owned(),
++                _ => corrupt.verifying_key = [0; 32],
++            }
++            store
++                .with_state(|state| {
++                    state
++                        .registration_archives
++                        .insert((principal.to_string(), filing.request_id.clone()), corrupt)
++                })
++                .unwrap();
++            assert!(
++                store
++                    .get_registration_archive(&principal, &filing.request_id)
++                    .await
++                    .is_err(),
++                "{field}"
++            );
++        }
+     }
+ 
+     #[tokio::test]

@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ratahq_engine::Rational;
 use ratahq_store::Store;
+use ratahq_tenancy::domain::ApplicationId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -16,7 +17,7 @@ use crate::{
     evidence_contracts::{
         AssessmentDirection, AssessmentId, AssessmentMeaning, EvidenceContextRef,
         EvidenceRecordRef, LifecycleStatus, MembershipHandle, OutcomeId, OutcomeTypeId,
-        ResolutionBearing, ResolutionId, UpstreamFactId,
+        ResolutionBearing, ResolutionId, ResolutionWire, UpstreamFactId,
     },
     evidence_persistence::{
         CanonicalContinuityRosterWire, DerivationLedgerRecord, DurableEvidenceLedger,
@@ -392,6 +393,7 @@ pub enum ReliabilityDerivationError {
 pub async fn derive_reliability_snapshot<S: Store>(
     ledger: &DurableEvidenceLedger<S>,
     manifest_bytes: &[u8],
+    application: &ApplicationId,
     parameters: PassportDerivationParameterSet,
     input: ReliabilityDerivationInput,
 ) -> Result<ReliabilitySnapshot, ReliabilityDerivationError> {
@@ -406,6 +408,7 @@ pub async fn derive_reliability_snapshot<S: Store>(
         &records,
         &roster,
         digest_bytes(manifest_bytes),
+        application,
         parameters,
         input,
     )?;
@@ -416,38 +419,78 @@ pub async fn derive_reliability_snapshot<S: Store>(
 }
 
 /// Verify byte-for-byte replay from the snapshot's declared inputs under current durable truth.
+/// `parameters` is the governed set for the workload; the snapshot's embedded set is
+/// authenticated against it before any durable read.
 pub async fn verify_snapshot<S: Store>(
     ledger: &DurableEvidenceLedger<S>,
     manifest_bytes: &[u8],
+    application: &ApplicationId,
     snapshot: &ReliabilitySnapshot,
+    parameters: &PassportDerivationParameterSet,
 ) -> Result<(), ReliabilityDerivationError> {
+    if !snapshot_shape_ok(snapshot, parameters) {
+        return Err(ReliabilityDerivationError::SnapshotReplayMismatch);
+    }
     ledger.verify_state_manifest(manifest_bytes).await?;
     let records = ledger.derivation_records().await?;
     let roster = ledger
         .derivation_continuity_roster()
         .await?
         .ok_or(ReliabilityDerivationError::MissingLineage)?;
-    verify_snapshot_from_cut(&records, &roster, digest_bytes(manifest_bytes), snapshot)?;
+    verify_snapshot_from_cut(
+        &records,
+        &roster,
+        digest_bytes(manifest_bytes),
+        application,
+        snapshot,
+        parameters,
+    )?;
     ledger.verify_state_manifest(manifest_bytes).await?;
     Ok(())
 }
 
-fn verify_snapshot_from_cut(
+/// Cheap, durable-independent shape check: schema, outer digest, and the embedded parameter
+/// set must re-admit and equal the governed set exactly. A snapshot whose carried parameters
+/// were substituted (forged ceiling, relaxed bounds) fails here before any ledger read.
+fn snapshot_shape_ok(
+    snapshot: &ReliabilitySnapshot,
+    parameters: &PassportDerivationParameterSet,
+) -> bool {
+    if snapshot.schema_version != RELIABILITY_SNAPSHOT_SCHEMA
+        || snapshot.content.parameter_set_digest != parameters.content_digest
+    {
+        return false;
+    }
+    let Ok(content_digest) = digest_value(&snapshot.content) else {
+        return false;
+    };
+    if snapshot.content_digest != content_digest {
+        return false;
+    }
+    PassportDerivationParameterSet::admit(snapshot.content.parameter_set.clone())
+        .map(|admitted| admitted == *parameters)
+        .unwrap_or(false)
+}
+
+pub(crate) fn verify_snapshot_from_cut(
     records: &[DerivationLedgerRecord],
     roster: &CanonicalContinuityRosterWire,
     manifest_digest: String,
+    application: &ApplicationId,
     snapshot: &ReliabilitySnapshot,
+    parameters: &PassportDerivationParameterSet,
 ) -> Result<(), ReliabilityDerivationError> {
-    if snapshot.schema_version != RELIABILITY_SNAPSHOT_SCHEMA
-        || snapshot.content_digest != digest_value(&snapshot.content)?
-    {
+    if !snapshot_shape_ok(snapshot, parameters) {
         return Err(ReliabilityDerivationError::SnapshotReplayMismatch);
     }
+    // Replay under the governed parameters, not the set the snapshot carries: only a
+    // byte-identical reproduction under governed authority verifies.
     let replayed = derive_from_cut(
         records,
         roster,
         manifest_digest,
-        snapshot.content.parameter_set.clone(),
+        application,
+        parameters.clone(),
         snapshot.content.replay_input.clone(),
     )?;
     if replayed != *snapshot {
@@ -482,14 +525,34 @@ fn derive_from_cut(
     records: &[DerivationLedgerRecord],
     roster: &CanonicalContinuityRosterWire,
     manifest_digest: String,
+    application: &ApplicationId,
     parameters: PassportDerivationParameterSet,
     input: ReliabilityDerivationInput,
 ) -> Result<ReliabilitySnapshot, ReliabilityDerivationError> {
     validate_input(&input, &parameters.content)?;
+    // Cross-application isolation is a read bound, not a row check: records whose envelope
+    // names another application are inadmissible as evidence for this derivation even when
+    // they authenticate under the same tenant's keys.
     let record_index: BTreeMap<EvidenceRecordRef, &DerivationLedgerRecord> = records
         .iter()
+        .filter(|record| record.record.envelope().application_id == *application)
         .map(|record| (record.record.record_ref(), record))
         .collect();
+    // Missing means unresolved; None marks multiple qualifying resolutions. A caller cannot
+    // erase a durable binding or choose one favorable resolution from an ambiguous set.
+    let mut active_resolutions: BTreeMap<&AssessmentId, Option<&ResolutionWire>> = BTreeMap::new();
+    for record in record_index.values() {
+        if let PersistedRecord::Resolution { wire } = &record.record
+            && record.status == LifecycleStatus::Active
+            && wire.content.envelope.occurred_at < input.calculation_cutoff_unix_seconds
+            && record.ingested_at_unix_seconds <= input.calculation_cutoff_unix_seconds
+        {
+            active_resolutions
+                .entry(&wire.content.assessment_id)
+                .and_modify(|resolution| *resolution = None)
+                .or_insert(Some(wire));
+        }
+    }
     let source_control_group =
         match derivation_control_group_id(roster, &input.key.source_continuity) {
             Ok(group) => Some(group.as_str().to_owned()),
@@ -509,6 +572,14 @@ fn derive_from_cut(
             continue;
         }
         declaration.validate_digest()?;
+        let content = &declaration.content;
+        if let Some(resolution) = active_resolutions.get(&content.assessment_id)
+            && !resolution.is_some_and(|wire| {
+                trial_is_bound(content) && content.resolution_id == wire.content.resolution_id
+            })
+        {
+            return Err(ReliabilityDerivationError::TrialDeclarationRefused);
+        }
         if let Some(trial) = collect_declared_trial(
             declaration,
             &record_index,
@@ -519,6 +590,56 @@ fn derive_from_cut(
             &mut lineages,
         )? {
             declared.push(trial);
+        }
+    }
+
+    // A10: the declaration set must provably cover the durable population, never just the
+    // caller's selection. Every assessment in this application-filtered cut whose authenticated
+    // coordinates could register a trial for `input.key` carries the declaration digests it
+    // precommitted in `protected_references`; each referenced digest must be explained by a
+    // supplied declaration whose registration digest recomputes to the referenced value AND
+    // whose content provably binds this exact assessment (identifier, content digest,
+    // dependency, and key coordinates). A bare digest cannot recover the withheld
+    // declaration's protocol, horizon, or bearing — fabricating that content is forbidden —
+    // and a digest naming an unrelated declaration explains nothing. Any unexplained durable
+    // commitment refuses the derivation outright: omitting an admitted mature-unresolved or
+    // adverse trial, or any required commitment, can never produce a result.
+    let key_context = EvidenceContextRef {
+        context_id: input.key.context_id.clone(),
+        vocabulary_pack_id: input.key.vocabulary_pack_id.clone(),
+        vocabulary_pack_version: input.key.vocabulary_pack_version,
+    };
+    for record in record_index.values() {
+        let PersistedRecord::Assessment { wire: assessment } = &record.record else {
+            continue;
+        };
+        let content = &assessment.content;
+        let in_scope = content.envelope.actor_handle == input.key.source_continuity
+            && content.meaning == input.key.assessment_meaning
+            && content.direction == input.key.direction
+            && content.envelope.contexts.len() == 1
+            && content.envelope.contexts.contains(&key_context);
+        if !in_scope {
+            continue;
+        }
+        for reference in &record.protected_references {
+            let explained = input.declarations.iter().any(|declaration| {
+                declaration.schema_version == TRIAL_ELIGIBILITY_DECLARATION_SCHEMA
+                    && declaration.content_digest == reference.content_sha256
+                    && registration_digest(&declaration.content)
+                        .map(|digest| digest == declaration.content_digest)
+                        .unwrap_or(false)
+                    && declaration.content.assessment_id == content.assessment_id
+                    && declaration.content.assessment_digest == record.record.content_digest()
+                    && declaration.content.canonical_dependency == content.upstream_fact
+                    && declaration.content.source_continuity == content.envelope.actor_handle
+                    && declaration.content.assessment_meaning == content.meaning
+                    && declaration.content.direction == content.direction
+                    && declaration.content.context == key_context
+            });
+            if !explained {
+                return Err(ReliabilityDerivationError::TrialDeclarationRefused);
+            }
         }
     }
 
@@ -554,8 +675,19 @@ fn derive_from_cut(
         resolved_units.push(unit);
     }
 
+    // N04: the capped-weight partition is also an abstention surface. An admitted cap whose
+    // capped share cannot be certified (for example a 64-digit principal cap whose halved
+    // share needs a 65-digit denominator) abstains with zero effective counts rather than
+    // refusing the request; non-arithmetic failures still refuse.
     let (effective_favorable, effective_unfavorable) =
-        partition_capped_weights(&resolved_units, &parameters.content.caps)?;
+        match partition_capped_weights(&resolved_units, &parameters.content.caps) {
+            Ok(weights) => weights,
+            Err(ReliabilityDerivationError::ArithmeticUnavailable) => {
+                applicable_reasons.insert(ReliabilityAbstentionReason::ArithmeticUnavailable);
+                (Rational::zero(), Rational::zero())
+            }
+            Err(error) => return Err(error),
+        };
     let independent_clusters = independent_support_count(&resolved_units);
     let resolved = raw_favorable + raw_unfavorable;
     let (mature_resolution_rate, mature_unresolved_count) =
@@ -578,20 +710,24 @@ fn derive_from_cut(
         applicable_reasons.insert(ReliabilityAbstentionReason::TooFewEligibleTrials);
     }
 
-    let prior_success = &parameters.content.prior_strength * &parameters.content.context_baseline;
-    let prior_failure = &parameters.content.prior_strength
-        * &(&Rational::one() - &parameters.content.context_baseline);
-    // Wire closure is a prerequisite to any interval evaluation. In particular, a 64-digit
-    // admitted cap that widens a posterior shape to 65 digits refuses here rather than being
-    // accidentally masked by a later certified-power exhaustion.
-    let (alpha, beta_shape, posterior_mean) = checked_posterior_shapes(
-        &prior_success,
-        &prior_failure,
-        &effective_favorable,
-        &effective_unfavorable,
-    )?;
-
-    let reliability = if applicable_reasons.is_empty() {
+    // A11: publish-path arithmetic is the designed abstention surface. Any part of it that
+    // reports ArithmeticUnavailable (an admitted parameter set the certified closed-form
+    // quantile cannot evaluate, or an unencodable intermediate) produces a valid `Abstained`
+    // snapshot instead of a request-level error; non-arithmetic failures still refuse.
+    let publish = || -> Result<DerivedReliability, ReliabilityDerivationError> {
+        let prior_success =
+            &parameters.content.prior_strength * &parameters.content.context_baseline;
+        let prior_failure = &parameters.content.prior_strength
+            * &(&Rational::one() - &parameters.content.context_baseline);
+        // Wire closure is a prerequisite to any interval evaluation. In particular, a
+        // 64-digit admitted cap that widens a posterior shape to 65 digits abstains here
+        // rather than being accidentally masked by later certified-power exhaustion.
+        let (alpha, beta_shape, posterior_mean) = checked_posterior_shapes(
+            &prior_success,
+            &prior_failure,
+            &effective_favorable,
+            &effective_unfavorable,
+        )?;
         let lower = beta_quantile_rounded(
             &alpha,
             &beta_shape,
@@ -620,23 +756,36 @@ fn derive_from_cut(
         )?;
         let interval_width = require_encodable(&central_upper - &central_lower)?;
         if interval_width > parameters.content.maximum_interval_width {
-            DerivedReliability::Abstained {
+            return Ok(DerivedReliability::Abstained {
                 reasons: [ReliabilityAbstentionReason::CredibleIntervalTooWide]
                     .into_iter()
                     .collect(),
+            });
+        }
+        Ok(DerivedReliability::Published {
+            estimate: Box::new(PublishedReliability {
+                posterior_mean: posterior_mean.clone(),
+                baseline_distance_from_prior: require_encodable(
+                    (&posterior_mean - &parameters.content.context_baseline).abs(),
+                )?,
+                conservative_lower_quantile: lower,
+                central_interval_lower: central_lower,
+                central_interval_upper: central_upper,
+            }),
+        })
+    };
+
+    let reliability = if applicable_reasons.is_empty() {
+        match publish() {
+            Ok(reliability) => reliability,
+            Err(ReliabilityDerivationError::ArithmeticUnavailable) => {
+                DerivedReliability::Abstained {
+                    reasons: [ReliabilityAbstentionReason::ArithmeticUnavailable]
+                        .into_iter()
+                        .collect(),
+                }
             }
-        } else {
-            DerivedReliability::Published {
-                estimate: Box::new(PublishedReliability {
-                    posterior_mean: posterior_mean.clone(),
-                    baseline_distance_from_prior: require_encodable(
-                        (&posterior_mean - &parameters.content.context_baseline).abs(),
-                    )?,
-                    conservative_lower_quantile: lower,
-                    central_interval_lower: central_lower,
-                    central_interval_upper: central_upper,
-                }),
-            }
+            Err(error) => return Err(error),
         }
     } else {
         DerivedReliability::Abstained {
@@ -651,12 +800,21 @@ fn derive_from_cut(
         eligible_records: Vec::new(),
         bonus: Rational::zero(),
     };
-    let wilson = wilson_lower_bound(
+    // N04: the Wilson comparator is diagnostic-only. When certified square-root bracketing
+    // cannot evaluate an admitted z² (for example ~8.5e11 at 9 places overflowing the i64
+    // grid), the snapshot carries the always-valid conservative lower bound of exactly zero
+    // — a certified bound, never an invented estimate or a relaxed certification. The main
+    // reliability abstention is unaffected by this diagnostic.
+    let wilson = match wilson_lower_bound(
         raw_favorable,
         raw_unfavorable,
         &parameters.content.wilson_z_squared,
         parameters.content.quantile_decimal_places,
-    )?;
+    ) {
+        Ok(bound) => bound,
+        Err(ReliabilityDerivationError::ArithmeticUnavailable) => Rational::zero(),
+        Err(error) => return Err(error),
+    };
     let local_mean = require_encodable(Rational::new(
         (raw_favorable + 1) as i64,
         (resolved + 2) as i64,
@@ -2135,6 +2293,10 @@ mod tests {
         }
     }
 
+    fn application() -> ApplicationId {
+        ApplicationId::new("application-1").unwrap()
+    }
+
     fn digest64(character: char) -> String {
         format!("sha256:{}", character.to_string().repeat(64))
     }
@@ -2487,6 +2649,7 @@ mod tests {
             &records,
             &roster,
             digest64('7'),
+            &application(),
             parameters(),
             input.clone(),
         )
@@ -2495,6 +2658,7 @@ mod tests {
             &records,
             &roster,
             digest64('7'),
+            &application(),
             snapshot.content.parameter_set.clone(),
             input,
         )
@@ -2646,8 +2810,15 @@ mod tests {
         wire.content.envelope.occurred_at = input.calculation_cutoff_unix_seconds;
         wire.content_digest = digest_value(&wire.content).unwrap();
         refresh_trial_commitment(&mut records, &mut input, 0, 0);
-        let snapshot =
-            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        let snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input,
+        )
+        .unwrap();
         assert!(
             abstention_reasons(&snapshot).contains(&ReliabilityAbstentionReason::MissingLifecycle)
         );
@@ -2658,8 +2829,15 @@ mod tests {
         let (mut records, roster, mut input) = exact_cut();
         input.declarations[0].content.current_event_independent = false;
         refresh_trial_commitment(&mut records, &mut input, 0, 0);
-        let snapshot =
-            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        let snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input,
+        )
+        .unwrap();
         assert!(
             abstention_reasons(&snapshot)
                 .contains(&ReliabilityAbstentionReason::SelfValidatingOutput)
@@ -2671,8 +2849,15 @@ mod tests {
         let (mut records, roster, mut input) = exact_cut();
         input.declarations[0].content.passport_output_independent = false;
         refresh_trial_commitment(&mut records, &mut input, 0, 0);
-        let snapshot =
-            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        let snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input,
+        )
+        .unwrap();
         assert!(
             abstention_reasons(&snapshot)
                 .contains(&ReliabilityAbstentionReason::SelfValidatingOutput)
@@ -2683,8 +2868,15 @@ mod tests {
     fn invariant_4_propagated_values_refuse_reentry_as_truth() {
         let (mut records, roster, input) = exact_cut();
         records[0].provenance.channel = ProvenanceChannel::PropagatedOrInferred;
-        let snapshot =
-            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        let snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input,
+        )
+        .unwrap();
         assert!(
             abstention_reasons(&snapshot).contains(&ReliabilityAbstentionReason::MissingProvenance)
         );
@@ -2695,8 +2887,15 @@ mod tests {
         let (mut records, roster, mut input) = exact_cut();
         input.declarations[0].content.adequate_authority = false;
         refresh_trial_commitment(&mut records, &mut input, 0, 0);
-        let snapshot =
-            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        let snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input,
+        )
+        .unwrap();
         assert!(abstention_reasons(&snapshot).contains(
             &ReliabilityAbstentionReason::MaterialContextProtocolOutcomeContinuityOrAuthorityChange
         ));
@@ -2707,8 +2906,15 @@ mod tests {
         let (mut records, roster, mut input) = exact_cut();
         input.declarations[0].content.confounding_bounded = false;
         refresh_trial_commitment(&mut records, &mut input, 0, 0);
-        let snapshot =
-            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        let snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input,
+        )
+        .unwrap();
         assert!(
             abstention_reasons(&snapshot).contains(&ReliabilityAbstentionReason::MissingProvenance)
         );
@@ -2728,8 +2934,15 @@ mod tests {
         );
         ensure_roster(&mut roster, "observer-2", "control-2");
         ensure_roster(&mut roster, "resolver-2", "control-3");
-        let snapshot =
-            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        let snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input,
+        )
+        .unwrap();
         assert_eq!(snapshot.content.counts.effective_independent_clusters, 1);
         assert_eq!(snapshot.content.counts.raw_favorable, 1);
     }
@@ -2746,8 +2959,15 @@ mod tests {
             "dependency-2",
             ResolutionBearing::Corroborates,
         );
-        let snapshot =
-            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        let snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input,
+        )
+        .unwrap();
         assert_eq!(snapshot.content.counts.raw_favorable, 1);
         assert!(matches!(
             snapshot.content.reliability,
@@ -2758,12 +2978,26 @@ mod tests {
     #[test]
     fn invariant_12_nonreproducing_snapshot_refuses() {
         let (records, roster, input) = exact_cut();
-        let mut snapshot =
-            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        let mut snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input,
+        )
+        .unwrap();
         snapshot.content.counts.raw_favorable = 99;
         snapshot.content_digest = digest_value(&snapshot.content).unwrap();
         assert!(matches!(
-            verify_snapshot_from_cut(&records, &roster, digest64('7'), &snapshot),
+            verify_snapshot_from_cut(
+                &records,
+                &roster,
+                digest64('7'),
+                &application(),
+                &snapshot,
+                &parameters()
+            ),
             Err(ReliabilityDerivationError::SnapshotReplayMismatch)
         ));
     }
@@ -2772,8 +3006,15 @@ mod tests {
     fn post_outcome_trial_declaration_without_durable_precommit_refuses() {
         let (mut records, roster, input) = exact_cut();
         records[0].protected_references.clear();
-        let snapshot =
-            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        let snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input,
+        )
+        .unwrap();
         assert_eq!(snapshot.content.counts.raw_favorable, 0);
         assert!(
             abstention_reasons(&snapshot)
@@ -2781,12 +3022,261 @@ mod tests {
         );
     }
 
+    /// A10: a durable assessment whose prospective trial declaration the caller withholds
+    /// leaves an unexplained commitment digest. Because a bare digest cannot recover the
+    /// withheld declaration's protocol, maturity horizon, or bearing — and fabricating that
+    /// content is forbidden — the derivation refuses instead of computing coverage from the
+    /// caller-selected remainder. The omission can therefore never improve a result.
+    #[test]
+    fn withheld_trial_declaration_refuses_derivation() {
+        let (mut records, roster, input) = exact_cut();
+        let withheld_content = TrialEligibilityDeclarationContent {
+            assessment_id: AssessmentId::new("assessment-withheld").unwrap(),
+            assessment_digest: digest64('w'),
+            outcome_id: OutcomeId::new("outcome-withheld").unwrap(),
+            outcome_digest: digest64('x'),
+            resolution_id: ResolutionId::new("resolution-withheld").unwrap(),
+            resolution_digest: digest64('y'),
+            canonical_dependency: UpstreamFactId::new("dependency-2").unwrap(),
+            ..eligible_content()
+        };
+        let withheld = TrialEligibilityDeclaration::build(withheld_content).unwrap();
+        let assessment_content = AssessmentContent {
+            assessment_id: AssessmentId::new("assessment-withheld").unwrap(),
+            envelope: envelope("source-1", "withheld-delivery", 150),
+            subject_handle: MembershipHandle::new("subject-1").unwrap(),
+            meaning: AssessmentMeaning::Observation,
+            direction: AssessmentDirection::Favorable,
+            upstream_fact: UpstreamFactId::new("dependency-2").unwrap(),
+        };
+        let assessment = AssessmentWire {
+            schema_version: crate::ASSESSMENT_SCHEMA.into(),
+            content_digest: digest_value(&assessment_content).unwrap(),
+            content: assessment_content,
+            signature_sha256: digest64('9'),
+        };
+        let mut record = ledger_record(PersistedRecord::Assessment { wire: assessment }, 160);
+        record.protected_references = vec![ProtectedContentReference {
+            content_sha256: withheld.content_digest.clone(),
+            custodian_application_id: ApplicationId::new("application-1").unwrap(),
+        }];
+        records.push(record);
+        assert!(matches!(
+            derive_from_cut(
+                &records,
+                &roster,
+                digest64('7'),
+                &application(),
+                parameters(),
+                input
+            ),
+            Err(ReliabilityDerivationError::TrialDeclarationRefused)
+        ));
+    }
+
+    /// A10: every durable commitment must be explained — omitting the entire declaration set
+    /// leaves the bound trial's commitment unexplained and refuses.
+    #[test]
+    fn missing_all_declarations_refuses_derivation() {
+        let (records, roster, mut input) = exact_cut();
+        input.declarations.clear();
+        assert!(matches!(
+            derive_from_cut(
+                &records,
+                &roster,
+                digest64('7'),
+                &application(),
+                parameters(),
+                input
+            ),
+            Err(ReliabilityDerivationError::TrialDeclarationRefused)
+        ));
+    }
+
+    /// A10: withholding the adverse trial's declaration removes the only contradicting unit,
+    /// which would otherwise raise the published score — the refusal makes that impossible.
+    #[test]
+    fn withheld_adverse_trial_declaration_refuses_derivation() {
+        let (mut records, mut roster, mut input) = exact_cut();
+        append_trial(
+            &mut records,
+            &mut roster,
+            &mut input,
+            2,
+            "source-1",
+            "dependency-2",
+            ResolutionBearing::Contradicts,
+        );
+        input.declarations.pop();
+        assert!(matches!(
+            derive_from_cut(
+                &records,
+                &roster,
+                digest64('7'),
+                &application(),
+                parameters(),
+                input
+            ),
+            Err(ReliabilityDerivationError::TrialDeclarationRefused)
+        ));
+    }
+
+    #[test]
+    fn review_resolution_unbinding_cannot_hide_an_adverse_trial() {
+        let (mut records, mut roster, mut input) = exact_cut();
+        append_trial(
+            &mut records,
+            &mut roster,
+            &mut input,
+            2,
+            "source-1",
+            "dependency-2",
+            ResolutionBearing::Contradicts,
+        );
+        let honest = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input.clone(),
+        )
+        .unwrap();
+        assert!(
+            abstention_reasons(&honest)
+                .contains(&ReliabilityAbstentionReason::ArithmeticUnavailable)
+        );
+        input.declarations[1].content.outcome_digest.clear();
+        input.declarations[1].content.resolution_digest.clear();
+        input.declarations[1].validate_digest().unwrap();
+        let result = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input,
+        );
+        assert!(matches!(
+            result,
+            Err(ReliabilityDerivationError::TrialDeclarationRefused)
+        ));
+    }
+
+    #[test]
+    fn review_resolution_selection_cannot_hide_a_conflicting_resolution() {
+        let (mut records, roster, input) = exact_cut();
+        let PersistedRecord::Resolution { wire } = &records[2].record else {
+            unreachable!();
+        };
+        let mut conflicting = wire.clone();
+        conflicting.content.resolution_id = ResolutionId::new("resolution-conflicting").unwrap();
+        conflicting.content.envelope =
+            envelope("resolver-1", "conflicting-resolution-delivery", 300);
+        conflicting.content.bearing = ResolutionBearing::Contradicts;
+        conflicting.content_digest = digest_value(&conflicting.content).unwrap();
+        records.push(ledger_record(
+            PersistedRecord::Resolution { wire: conflicting },
+            310,
+        ));
+        assert!(matches!(
+            derive_from_cut(
+                &records,
+                &roster,
+                digest64('7'),
+                &application(),
+                parameters(),
+                input
+            ),
+            Err(ReliabilityDerivationError::TrialDeclarationRefused)
+        ));
+    }
+
+    #[test]
+    fn review_resolution_binding_respects_lifecycle_and_both_cutoff_clocks() {
+        let (records, roster, mut input) = exact_cut();
+        input.declarations[0].content.outcome_digest.clear();
+        input.declarations[0].content.resolution_digest.clear();
+        let cutoff = input.calculation_cutoff_unix_seconds;
+        for (occurred, ingested, status, requires_binding) in [
+            (cutoff - 1, cutoff, LifecycleStatus::Active, true),
+            (cutoff, cutoff, LifecycleStatus::Active, false),
+            (cutoff - 1, cutoff + 1, LifecycleStatus::Active, false),
+            (300, 310, LifecycleStatus::Disputed, false),
+        ] {
+            let mut cut = records.clone();
+            cut[2].status = status;
+            cut[2].ingested_at_unix_seconds = ingested;
+            let PersistedRecord::Resolution { wire } = &mut cut[2].record else {
+                unreachable!();
+            };
+            wire.content.envelope.occurred_at = occurred;
+            wire.content_digest = digest_value(&wire.content).unwrap();
+            let result = derive_from_cut(
+                &cut,
+                &roster,
+                digest64('7'),
+                &application(),
+                parameters(),
+                input.clone(),
+            );
+            if requires_binding {
+                assert!(matches!(
+                    result,
+                    Err(ReliabilityDerivationError::TrialDeclarationRefused)
+                ));
+            } else {
+                let snapshot = result.unwrap();
+                assert_eq!(snapshot.content.counts.raw_favorable, 0);
+                assert_eq!(snapshot.content.counts.raw_unfavorable, 0);
+                assert_eq!(snapshot.content.counts.mature_unresolved_count, 1);
+            }
+        }
+    }
+
+    /// A11: an admitted parameter set whose posterior shape the certified closed-form quantile
+    /// cannot evaluate (Beta(2,2) here) abstains inside a valid snapshot rather than failing
+    /// the request — the designed abstention surface.
+    #[test]
+    fn uncomputable_posterior_shape_abstains_inside_valid_snapshot() {
+        let (mut records, mut roster, mut input) = exact_cut();
+        append_trial(
+            &mut records,
+            &mut roster,
+            &mut input,
+            2,
+            "source-1",
+            "dependency-2",
+            ResolutionBearing::Contradicts,
+        );
+        let snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input,
+        )
+        .unwrap();
+        assert!(
+            abstention_reasons(&snapshot)
+                .contains(&ReliabilityAbstentionReason::ArithmeticUnavailable)
+        );
+    }
+
     #[test]
     fn caller_named_source_continuity_must_match_authenticated_assessment() {
         let (records, roster, mut input) = exact_cut();
         input.key.source_continuity = MembershipHandle::new("other-source").unwrap();
-        let snapshot =
-            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        let snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input,
+        )
+        .unwrap();
         assert_eq!(snapshot.content.counts.raw_favorable, 0);
         assert!(
             abstention_reasons(&snapshot)
@@ -2803,8 +3293,15 @@ mod tests {
             disposition: ContinuityDisposition::Established,
         });
         roster.content_digest = digest_value(&roster.content).unwrap();
-        let snapshot =
-            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        let snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input,
+        )
+        .unwrap();
         assert!(matches!(
             snapshot.content.reliability,
             DerivedReliability::Published { .. }
@@ -2817,8 +3314,15 @@ mod tests {
         let (records, mut roster, input) = exact_cut();
         roster.content.entries[0].disposition = ContinuityDisposition::Contested;
         roster.content_digest = digest_value(&roster.content).unwrap();
-        let snapshot =
-            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        let snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input,
+        )
+        .unwrap();
         let DerivedReliability::Abstained { reasons } = snapshot.content.reliability else {
             panic!("unknown control must abstain");
         };
@@ -2859,8 +3363,15 @@ mod tests {
                 ResolutionBearing::Corroborates,
             );
         }
-        let snapshot =
-            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        let snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input,
+        )
+        .unwrap();
         assert_eq!(snapshot.content.counts.raw_favorable, 1);
         assert_eq!(snapshot.content.counts.effective_favorable, Rational::one());
         assert!(matches!(
@@ -2887,8 +3398,15 @@ mod tests {
             ensure_roster(&mut roster, &format!("observer-{index}"), "control-2");
             ensure_roster(&mut roster, &format!("resolver-{index}"), "control-3");
         }
-        let snapshot =
-            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        let snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input,
+        )
+        .unwrap();
         assert_eq!(snapshot.content.counts.raw_favorable, 1);
         assert_eq!(snapshot.content.counts.effective_independent_clusters, 1);
     }
@@ -2920,6 +3438,7 @@ mod tests {
             &records,
             &roster,
             digest64('7'),
+            &application(),
             PassportDerivationParameterSet::build(capped).unwrap(),
             input,
         )
@@ -2949,8 +3468,15 @@ mod tests {
                 record.provenance.channel = ProvenanceChannel::PropagatedOrInferred;
             }
         }
-        let snapshot =
-            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        let snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input,
+        )
+        .unwrap();
         assert_eq!(snapshot.content.counts.raw_favorable, 1);
         assert!(
             abstention_reasons(&snapshot).contains(&ReliabilityAbstentionReason::MissingProvenance)
@@ -3013,6 +3539,7 @@ mod tests {
             &records[..1],
             &roster,
             digest64('7'),
+            &application(),
             parameters(),
             input.clone(),
         )
@@ -3022,8 +3549,15 @@ mod tests {
         rebind_declaration(&mut input, &records);
         assert_eq!(input.declarations[0].content_digest, registered);
         assert_eq!(records[0].protected_references, protected);
-        let snapshot =
-            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        let snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input,
+        )
+        .unwrap();
         assert!(matches!(
             snapshot.content.reliability,
             DerivedReliability::Published { .. }
@@ -3111,6 +3645,7 @@ mod tests {
             &records,
             &roster,
             digest64('7'),
+            &application(),
             parameters(),
             input.clone(),
         )
@@ -3122,34 +3657,58 @@ mod tests {
 
         let (mut records, roster, input) = exact_cut();
         records[0].ingested_at_unix_seconds = 250;
-        let durably_late =
-            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        let durably_late = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input,
+        )
+        .unwrap();
         assert!(
             abstention_reasons(&durably_late)
                 .contains(&ReliabilityAbstentionReason::MissingDerivationLineage)
         );
+
         let (records, roster, mut input) = exact_cut();
         input.declarations[0]
             .content
             .predeclared_binary_interpretation = false;
         input.declarations[0] =
             TrialEligibilityDeclaration::build(input.declarations[0].content.clone()).unwrap();
-        let swapped_interpretation =
-            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
-        assert!(
-            abstention_reasons(&swapped_interpretation)
-                .contains(&ReliabilityAbstentionReason::MissingDerivationLineage)
-        );
+        // The rebuilt declaration no longer matches the digest the durable commitment
+        // precommitted: the ledger ref is unexplained, so the derivation refuses outright
+        // rather than dropping the trial and abstaining.
+        assert!(matches!(
+            derive_from_cut(
+                &records,
+                &roster,
+                digest64('7'),
+                &application(),
+                parameters(),
+                input
+            ),
+            Err(ReliabilityDerivationError::TrialDeclarationRefused)
+        ));
 
         let (records, roster, mut input) = exact_cut();
         input.declarations[0].content.resolution_id =
             ResolutionId::new("other-resolution").unwrap();
         input.declarations[0] =
             TrialEligibilityDeclaration::build(input.declarations[0].content.clone()).unwrap();
-        assert!(matches!(
-            derive_from_cut(&records, &roster, digest64('7'), parameters(), input),
-            Err(ReliabilityDerivationError::LedgerEvidenceMismatch)
-        ));
+        // Refusal is the contract; resolution completeness may reject before ledger lookup.
+        assert!(
+            derive_from_cut(
+                &records,
+                &roster,
+                digest64('7'),
+                &application(),
+                parameters(),
+                input
+            )
+            .is_err()
+        );
     }
 
     /// MATH-02: a prospective declaration must commit to the *kind* of outcome it will be
@@ -3173,6 +3732,7 @@ mod tests {
             &records,
             &roster,
             digest64('7'),
+            &application(),
             parameters(),
             input.clone(),
         )
@@ -3199,8 +3759,15 @@ mod tests {
             custodian_application_id: ApplicationId::new("application-1").unwrap(),
         }];
 
-        let mismatched =
-            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        let mismatched = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input,
+        )
+        .unwrap();
         assert!(
             matches!(
                 mismatched.content.reliability,
@@ -3250,8 +3817,15 @@ mod tests {
         wire.content_digest = digest_value(&wire.content).unwrap();
         rebind_declaration(&mut input, &records);
         assert_eq!(input.declarations[0].content_digest, registered);
-        let snapshot =
-            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        let snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input,
+        )
+        .unwrap();
         assert_eq!(snapshot.content.counts.raw_unfavorable, 1);
         assert_eq!(snapshot.content.counts.raw_favorable, 0);
         assert!(matches!(
@@ -3293,13 +3867,21 @@ mod tests {
             &records,
             &roster,
             digest64('7'),
+            &application(),
             parameters(),
             input.clone(),
         )
         .unwrap();
         input.declarations.reverse();
-        let permuted =
-            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        let permuted = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input,
+        )
+        .unwrap();
         assert_eq!(first.content.counts.raw_favorable, 1);
         assert_eq!(first.content.counts.effective_independent_clusters, 0);
         assert!(
@@ -3318,8 +3900,15 @@ mod tests {
     fn remediation_math_03_same_controller_adjudication_abstains_even_for_singleton() {
         let (records, mut roster, input) = exact_cut();
         ensure_roster(&mut roster, "resolver-1", "control-1");
-        let snapshot =
-            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        let snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input,
+        )
+        .unwrap();
         assert_eq!(snapshot.content.counts.raw_favorable, 1);
         assert_eq!(snapshot.content.counts.effective_independent_clusters, 0);
         assert!(
@@ -3350,6 +3939,7 @@ mod tests {
             &records,
             &roster,
             digest64('7'),
+            &application(),
             parameters(),
             input.clone(),
         )
@@ -3362,6 +3952,7 @@ mod tests {
             &records,
             &roster,
             digest64('7'),
+            &application(),
             PassportDerivationParameterSet::build(reciprocal).unwrap(),
             input.clone(),
         )
@@ -3376,6 +3967,7 @@ mod tests {
             &records,
             &roster,
             digest64('7'),
+            &application(),
             PassportDerivationParameterSet::build(principal).unwrap(),
             input.clone(),
         )
@@ -3398,6 +3990,7 @@ mod tests {
             &records,
             &control_roster,
             digest64('7'),
+            &application(),
             PassportDerivationParameterSet::build(control).unwrap(),
             input,
         )
@@ -3432,8 +4025,15 @@ mod tests {
                 .unwrap();
             entry.disposition = ContinuityDisposition::Contested;
             roster.content_digest = digest_value(&roster.content).unwrap();
-            let snapshot =
-                derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+            let snapshot = derive_from_cut(
+                &records,
+                &roster,
+                digest64('7'),
+                &application(),
+                parameters(),
+                input,
+            )
+            .unwrap();
             assert_eq!(snapshot.content.counts.raw_favorable, 1);
             assert_eq!(snapshot.content.counts.effective_independent_clusters, 0);
             assert!(
@@ -3450,6 +4050,7 @@ mod tests {
             &records,
             &roster,
             digest64('7'),
+            &application(),
             parameters(),
             input.clone(),
         )
@@ -3459,6 +4060,7 @@ mod tests {
             &records,
             &roster,
             digest64('7'),
+            &application(),
             parameters(),
             input.clone(),
         )
@@ -3484,6 +4086,7 @@ mod tests {
             &records,
             &roster,
             digest64('7'),
+            &application(),
             parameters(),
             input.clone(),
         )
@@ -3496,6 +4099,7 @@ mod tests {
             &records,
             &roster,
             digest64('7'),
+            &application(),
             parameters(),
             input.clone(),
         )
@@ -3512,6 +4116,10 @@ mod tests {
             wire.content.assessment_id = AssessmentId::new("assessment-unrelated").unwrap();
             wire.content.envelope.idempotency_key =
                 IdempotencyKey::new("assessment-unrelated").unwrap();
+            // Unrelated means out of this key's authenticated scope: an Adverse assessment
+            // can never register a Favorable trial, so its commitments are never required
+            // to be explained by this derivation's declaration set.
+            wire.content.direction = AssessmentDirection::Adverse;
             wire.content_digest = digest_value(&wire.content).unwrap();
         }
         records.push(extra);
@@ -3519,6 +4127,7 @@ mod tests {
             &records,
             &roster,
             digest64('7'),
+            &application(),
             parameters(),
             input.clone(),
         )
@@ -3551,8 +4160,15 @@ mod tests {
         input
             .declarations
             .push(TrialEligibilityDeclaration::build(other_outcome).unwrap());
-        let with_unrelated_declaration =
-            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        let with_unrelated_declaration = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input,
+        )
+        .unwrap();
         assert_eq!(
             with_unrelated_declaration.content.counts,
             reversed.content.counts
@@ -3581,6 +4197,7 @@ mod tests {
             &records,
             &roster,
             digest64('7'),
+            &application(),
             parameters(),
             input.clone(),
         )
@@ -3592,8 +4209,15 @@ mod tests {
         );
 
         input.declarations.push(input.declarations[0].clone());
-        let duplicated_unresolved =
-            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        let duplicated_unresolved = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input,
+        )
+        .unwrap();
         assert_eq!(
             unresolved.content.counts,
             duplicated_unresolved.content.counts
@@ -3617,17 +4241,28 @@ mod tests {
             content_sha256: input.declarations[0].content_digest.clone(),
             custodian_application_id: ApplicationId::new("application-1").unwrap(),
         }];
+        // The first trial is genuinely unresolved in this cut, not a cleared binding to
+        // its still-active durable outcome and resolution.
+        records.drain(1..3);
         let mixed_a = derive_from_cut(
             &records,
             &roster,
             digest64('7'),
+            &application(),
             parameters(),
             input.clone(),
         )
         .unwrap();
         input.declarations.reverse();
-        let mixed_b =
-            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        let mixed_b = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input,
+        )
+        .unwrap();
         assert_eq!(mixed_a.content.counts.raw_favorable, 1);
         assert_eq!(
             mixed_a.content.counts.mature_resolution_rate,
@@ -3800,7 +4435,7 @@ mod tests {
     }
 
     #[test]
-    fn remediation_math_06_wire_guard_refuses_exact_65_digit_posterior_before_intervals() {
+    fn remediation_math_06_wire_guard_abstains_on_exact_65_digit_posterior_before_intervals() {
         let cap: Rational = "1/9999999999999999999999999999999999999999999999999999999999999999"
             .parse()
             .unwrap();
@@ -3818,16 +4453,19 @@ mod tests {
         let (records, roster, input) = exact_cut();
         let mut content = parameters().content;
         content.caps.individual = cap;
-        assert!(matches!(
-            derive_from_cut(
-                &records,
-                &roster,
-                digest64('7'),
-                PassportDerivationParameterSet::build(content).unwrap(),
-                input,
-            ),
-            Err(ReliabilityDerivationError::ArithmeticUnavailable)
-        ));
+        let snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            PassportDerivationParameterSet::build(content).unwrap(),
+            input,
+        )
+        .unwrap();
+        assert!(
+            abstention_reasons(&snapshot)
+                .contains(&ReliabilityAbstentionReason::ArithmeticUnavailable)
+        );
     }
 
     #[test]
@@ -3851,6 +4489,7 @@ mod tests {
             &records,
             &roster,
             digest64('7'),
+            &application(),
             PassportDerivationParameterSet::build(content).unwrap(),
             input,
         )
@@ -3865,8 +4504,15 @@ mod tests {
     #[test]
     fn remediation_math_06_published_rationals_round_trip_fromstr() {
         let (records, roster, input) = exact_cut();
-        let snapshot =
-            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        let snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input,
+        )
+        .unwrap();
         let DerivedReliability::Published { estimate } = &snapshot.content.reliability else {
             panic!("expected publication");
         };
@@ -3928,8 +4574,15 @@ mod tests {
 
         // And a real derivation emits no affirmative stewardship of any kind.
         let (records, roster, input) = exact_cut();
-        let snapshot =
-            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        let snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input,
+        )
+        .unwrap();
         assert!(
             snapshot.content.stewardship.eligible_records.is_empty(),
             "no record may be claimed as stewardship-eligible while the contract is absent"
@@ -3947,6 +4600,7 @@ mod tests {
             &records,
             &roster,
             digest64('7'),
+            &application(),
             parameters(),
             input.clone(),
         )
@@ -4006,7 +4660,8 @@ mod tests {
             &records,
             &roster,
             digest64('7'),
-            parameter_set,
+            &application(),
+            parameter_set.clone(),
             input.clone(),
         )
         .unwrap();
@@ -4026,7 +4681,14 @@ mod tests {
         let mut legacy_snapshot = snapshot;
         legacy_snapshot.schema_version = "ratahq-reliability-snapshot/2".into();
         assert!(matches!(
-            verify_snapshot_from_cut(&records, &roster, digest64('7'), &legacy_snapshot),
+            verify_snapshot_from_cut(
+                &records,
+                &roster,
+                digest64('7'),
+                &application(),
+                &legacy_snapshot,
+                &parameter_set
+            ),
             Err(ReliabilityDerivationError::SnapshotReplayMismatch)
         ));
         let mut legacy_declaration = input.declarations[0].clone();
@@ -4040,15 +4702,145 @@ mod tests {
         documented.baseline_mode = BaselineMode::DocumentedContext;
         documented.context_baseline = Rational::new(1, 10);
         let documented = PassportDerivationParameterSet::build(documented).unwrap();
-        assert!(matches!(
-            derive_from_cut(&records, &roster, digest64('7'), documented, input),
-            Err(ReliabilityDerivationError::ArithmeticUnavailable)
-        ));
+        // A11: an admitted set the certified closed-form quantile cannot evaluate abstains
+        // inside a valid snapshot rather than failing the request.
+        let snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            documented,
+            input,
+        )
+        .unwrap();
+        assert!(
+            abstention_reasons(&snapshot)
+                .contains(&ReliabilityAbstentionReason::ArithmeticUnavailable)
+        );
         let mut local_wrong = parameters().content;
         local_wrong.context_baseline = Rational::new(1, 10);
         assert!(PassportDerivationParameterSet::build(local_wrong).is_err());
         let mut leave_one_out = parameters().content;
         leave_one_out.baseline_mode = BaselineMode::LeaveOneSourceOut;
         assert!(PassportDerivationParameterSet::build(leave_one_out).is_err());
+    }
+
+    /// N04: an admitted principal cap (`1/(10^64 - 1)`, exactly 64 digits) whose capped share
+    /// needs a 65-digit denominator must produce a valid `ArithmeticUnavailable`-abstained
+    /// snapshot with zero effective counts — never a request-level refusal and never a
+    /// silently rounded or truncated weight.
+    #[test]
+    fn review_arithmetic_capped_principal_weight_unavailable_abstains() {
+        let cap: Rational = "1/9999999999999999999999999999999999999999999999999999999999999999"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            cap.checked_div(&Rational::new(2, 1)).unwrap().to_string(),
+            "1/19999999999999999999999999999999999999999999999999999999999999998",
+            "the two-principal share must need the unencodable 65-digit denominator"
+        );
+
+        let (mut records, mut roster, mut input) = exact_cut();
+        append_trial(
+            &mut records,
+            &mut roster,
+            &mut input,
+            2,
+            "source-1",
+            "dependency-2",
+            ResolutionBearing::Contradicts,
+        );
+        let mut content = parameters().content;
+        content.caps.principal = cap;
+        let parameters = PassportDerivationParameterSet::build(content).unwrap();
+        let snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters.clone(),
+            input,
+        )
+        .unwrap();
+        assert_eq!(
+            abstention_reasons(&snapshot),
+            &[ReliabilityAbstentionReason::ArithmeticUnavailable]
+                .into_iter()
+                .collect()
+        );
+        // Effective counts are honestly zero — no invented or silently rounded weights — while
+        // the raw tallies still report the authenticated evidence.
+        assert_eq!(
+            snapshot.content.counts.effective_favorable,
+            Rational::zero()
+        );
+        assert_eq!(
+            snapshot.content.counts.effective_unfavorable,
+            Rational::zero()
+        );
+        assert!(!snapshot.content.comparators.wilson_only_available);
+        assert_eq!(snapshot.content.counts.raw_favorable, 1);
+        assert_eq!(snapshot.content.counts.raw_unfavorable, 1);
+        let bytes = serde_json::to_vec(&snapshot).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<ReliabilitySnapshot>(&bytes).unwrap(),
+            snapshot
+        );
+        verify_snapshot_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            &snapshot,
+            &parameters,
+        )
+        .unwrap();
+    }
+
+    /// N04: an admitted `wilson_z_squared` (~8.5e11) whose exact certified square-root bracket
+    /// overflows the i64 grid at 9 published places must not refuse the request. The snapshot
+    /// publishes with the always-valid conservative Wilson lower bound of exactly zero — a
+    /// certified bound, not an invented estimate or a relaxed certification.
+    #[test]
+    fn review_arithmetic_huge_wilson_z_squared_publishes_conservative_zero() {
+        let (records, roster, input) = exact_cut();
+        let mut content = parameters().content;
+        content.wilson_z_squared = Rational::new(850_000_000_000, 1);
+        content.quantile_decimal_places = 9;
+        let parameters = PassportDerivationParameterSet::build(content).unwrap();
+        let snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters.clone(),
+            input,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                snapshot.content.reliability,
+                DerivedReliability::Published { .. }
+            ),
+            "the main reliability estimate must still publish; only the Wilson diagnostic
+             is unavailable"
+        );
+        let wilson = &snapshot.content.comparators.wilson_lower_bound;
+        assert_eq!(*wilson, Rational::zero());
+        assert!(wilson.is_encodable());
+        let bytes = serde_json::to_vec(&snapshot).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<ReliabilitySnapshot>(&bytes).unwrap(),
+            snapshot
+        );
+        verify_snapshot_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            &snapshot,
+            &parameters,
+        )
+        .unwrap();
     }
 }

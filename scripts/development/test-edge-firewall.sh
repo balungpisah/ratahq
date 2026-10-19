@@ -74,7 +74,7 @@ probe_all() {
 }
 echo "== baseline, no rules"; probe_all open open
 
-mkdir -p /etc/ratahq; printf '10.99.0.2\nfd99::2  # rakan\n' >/etc/ratahq/edge-allowlist; chmod 0644 /etc/ratahq/edge-allowlist
+mkdir -p /etc/ratahq; printf '10.99.0.2\nfd99::2  # site-a\n' >/etc/ratahq/edge-allowlist; chmod 0644 /etc/ratahq/edge-allowlist
 cat >/usr/local/bin/docker <<'EOF'
 #!/bin/sh
 echo "0.0.0.0:80->80/tcp, [::]:80->80/tcp, 0.0.0.0:443->443/tcp, [::]:443->443/tcp, 0.0.0.0:443->443/udp, [::]:443->443/udp"

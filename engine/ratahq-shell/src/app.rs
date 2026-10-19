@@ -64,7 +64,6 @@ struct StateInner {
     public_client: Arc<ConsumerClient>,
     assertion_bearer: Arc<AssertionBearer>,
     management_client: Option<Arc<ConsumerClient>>,
-    contribution_client: Option<Arc<ConsumerClient>>,
     operator_token: Option<Vec<u8>>,
     readiness_client: reqwest::blocking::Client,
     readiness_url: Arc<str>,
@@ -109,16 +108,8 @@ impl ShellState {
             .transpose()
             .map_err(client_refusal)?
             .map(Arc::new);
-        let contribution_client = config
-            .contribution_client()
-            .transpose()
-            .map_err(client_refusal)?
-            .map(Arc::new);
         if management_client.is_some() != config.operator_token.is_some() {
             return Err("management and operator token must agree");
-        }
-        if management_client.is_some() != contribution_client.is_some() {
-            return Err("management and contribution credential must agree");
         }
         if management_client.is_some() && demo_routes.is_enabled() {
             return Err("demo routes must be disabled when management is configured");
@@ -151,7 +142,6 @@ impl ShellState {
                 public_client,
                 assertion_bearer,
                 management_client,
-                contribution_client,
                 operator_token: config.operator_token.clone(),
                 readiness_client,
                 readiness_url,
@@ -200,9 +190,6 @@ impl ShellState {
     }
     pub fn management_client(&self) -> Option<Arc<ConsumerClient>> {
         self.inner.management_client.as_ref().map(Arc::clone)
-    }
-    pub fn contribution_client(&self) -> Option<Arc<ConsumerClient>> {
-        self.inner.contribution_client.as_ref().map(Arc::clone)
     }
     pub fn operator_token(&self) -> Option<&[u8]> {
         self.inner.operator_token.as_deref()
@@ -256,16 +243,6 @@ impl ShellState {
         (
             self.inner.readiness_client.clone(),
             Arc::clone(&self.inner.readiness_url),
-        )
-    }
-
-    /// Return the pinned, unauthenticated HTTP client for the two public
-    /// registration-status calls. This client has no configured credential or
-    /// token cache; applicant proof is the only authorization input.
-    pub(crate) fn status_probe(&self) -> (reqwest::blocking::Client, String) {
-        (
-            self.inner.readiness_client.clone(),
-            self.inner.base_url.clone(),
         )
     }
 }
@@ -351,7 +328,10 @@ pub fn build_router(state: ShellState) -> axum::Router {
             "/client-lifecycle-operations/{operation_id}",
             get(operator::lifecycle_operation),
         )
-        .route("/disputes/{claim_id}", get(operator::dispute))
+        .route(
+            "/applications/{application_id}/claims/{claim_id}/dispute-state",
+            get(operator::dispute),
+        )
         .route(
             "/registration-requests",
             get(operator::registration_requests),
@@ -865,8 +845,6 @@ mod tests {
             key_id: public.key_id,
             management_base_url: with_management.then(|| "http://127.0.0.1:1".to_owned()),
             operator_token: with_management.then(|| OPERATOR_TOKEN.as_bytes().to_vec()),
-            contribution_credential: with_management
-                .then(|| Credential::generate("client-contribution", "key-contribution").unwrap()),
             http_timeout: Duration::from_millis(250),
             oidc: None,
         };
@@ -911,37 +889,11 @@ mod tests {
             key_id: public.key_id,
             management_base_url: Some("http://127.0.0.1:1".to_owned()),
             operator_token: Some(OPERATOR_TOKEN.as_bytes().to_vec()),
-            contribution_credential: Some(
-                Credential::generate("client-contribution", "key-contribution").unwrap(),
-            ),
             http_timeout: Duration::from_millis(250),
             oidc: None,
         };
         assert!(ShellState::from_config_with(&config, DemoRoutes::Enabled).is_err());
         assert!(ShellState::from_config_with(&config, DemoRoutes::Disabled).is_ok());
-    }
-
-    #[test]
-    fn management_without_contribution_credential_is_refused() {
-        let credential = Credential::generate("client-one", "key-one").unwrap();
-        let public = credential.public().unwrap();
-        let config = ShellConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            base_url: "http://127.0.0.1:1".to_owned(),
-            token_audience: "https://ratahq.internal/api/v1/token".to_owned(),
-            credential,
-            client_id: public.client_id,
-            key_id: public.key_id,
-            management_base_url: Some("http://127.0.0.1:1".to_owned()),
-            operator_token: Some(OPERATOR_TOKEN.as_bytes().to_vec()),
-            contribution_credential: None,
-            http_timeout: Duration::from_millis(250),
-            oidc: None,
-        };
-        assert!(matches!(
-            ShellState::from_config_with(&config, DemoRoutes::Disabled),
-            Err("management and contribution credential must agree")
-        ));
     }
 
     fn http_client() -> reqwest::Client {
@@ -1288,7 +1240,6 @@ mod tests {
             key_id: public.key_id,
             management_base_url: None,
             operator_token: None,
-            contribution_credential: None,
             http_timeout: Duration::from_millis(250),
             oidc: None,
         };
@@ -1550,7 +1501,6 @@ mod tests {
             key_id: public.key_id,
             management_base_url: None,
             operator_token: None,
-            contribution_credential: None,
             http_timeout: Duration::from_millis(250),
             oidc: None,
         };

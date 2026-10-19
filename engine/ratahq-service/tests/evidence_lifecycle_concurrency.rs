@@ -1,8 +1,9 @@
 #![allow(clippy::unwrap_used)]
 
 use ratahq_store::{
-    EvidenceDeliveryKey, EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceTransitionEnvelope,
-    InMemoryStore, MAX_EVIDENCE_LIFECYCLE_REVISION, Store, StoreError,
+    EngineArtifactStore, EvidenceDeliveryKey, EvidencePutOutcome, EvidenceRecordEnvelope,
+    EvidenceTransitionEnvelope, EvidenceV2Store, InMemoryStore, MAX_EVIDENCE_LIFECYCLE_REVISION,
+    StoreError,
 };
 
 fn delivery(idempotency_key: &str) -> EvidenceDeliveryKey {
@@ -69,16 +70,27 @@ async fn concurrent_store_handles_commit_one_lifecycle_transition_and_no_loser_e
     };
 
     let record = store
-        .get_evidence_record("typed-interaction-event", "event-concurrent")
+        .get_evidence_record(
+            "tenant-concurrency",
+            "typed-interaction-event",
+            "event-concurrent",
+        )
         .await
         .unwrap()
         .unwrap();
     assert_eq!(record.lifecycle_revision, 1);
-    assert_eq!(store.list_evidence_transitions().await.unwrap().len(), 1);
+    assert_eq!(
+        store
+            .list_evidence_transitions("tenant-concurrency")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
     assert_eq!(store.journal(0, 100).await.unwrap().len(), 2);
     assert!(
         store
-            .get_evidence_transition(&loser.transition_id)
+            .get_evidence_transition("tenant-concurrency", &loser.transition_id)
             .await
             .unwrap()
             .is_none()
@@ -96,6 +108,13 @@ async fn concurrent_store_handles_commit_one_lifecycle_transition_and_no_loser_e
         store.put_evidence_transition(&duplicate).await.unwrap(),
         EvidencePutOutcome::DuplicateDelivery
     );
-    assert_eq!(store.list_evidence_transitions().await.unwrap().len(), 1);
+    assert_eq!(
+        store
+            .list_evidence_transitions("tenant-concurrency")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
     assert_eq!(store.journal(0, 100).await.unwrap().len(), 2);
 }

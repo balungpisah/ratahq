@@ -28,9 +28,8 @@ shortest correct path: credential file (`client_id`, `key_id`, Ed25519
   only an `http://` loopback origin (SSH tunnel or local proxy) may sign for
   the public edge it reaches. On unix it refuses a credential file whose mode
   grants any group or other permission (keep it `0600`).
-- **Elixir** — [`sdk/elixir`](../sdk/elixir/): OTP `:crypto`/`:json` plus
-  Mint as the only hex dependency for HTTP transport, built for the Wala
-  integration.
+- **Elixir** — [`sdk/elixir`](../sdk/elixir/): the first-party Elixir client, OTP
+  `:crypto`/`:json` plus Mint as the only hex dependency for HTTP transport.
   [`live_smoke.exs`](../sdk/elixir/live_smoke.exs) proves the ceremony against
   a live deployment.
 - **Anything else** — generate transport from `openapi.json`; the only
@@ -38,10 +37,12 @@ shortest correct path: credential file (`client_id`, `key_id`, Ed25519
 
 ## Working example
 
-[`fixtures/raya/`](../api/production-consumer-v1/fixtures/raya/) is a
-complete persona walkthrough — request fixtures, expected refusals, response
-fields — and the shell's demo workbench (`https://shell.<domain>`) exercises
-the same flow interactively.
+`fixtures/` holds generic positive, negative, and boundary request/response examples
+checked against the schemas, and the shell's demo workbench
+(`https://shell.<domain>`) exercises the same onboarding-to-projection flow
+interactively. Consumers map their own domain vocabulary into the contract's
+platform-neutral `signal_type`/`category` wire; RataHQ owns the versioned protocol
+and its invariants, not any consumer's domain mapping.
 
 ## Error handling
 

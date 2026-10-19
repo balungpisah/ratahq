@@ -64,6 +64,9 @@ struct ProjectionBody {
     recipient: String,
     period_starts_at_unix_seconds: u64,
     period_ends_at_unix_seconds: u64,
+    /// Explicit cross-application source scopes as individual canonical application ids.
+    #[serde(default)]
+    sources: Vec<String>,
     after_claim_id: Option<String>,
     limit: Option<u16>,
 }
@@ -151,21 +154,24 @@ fn history_query(parsed: &HistoryBody) -> Result<serde_json::Value, &'static str
     }
     if !valid_history_cursor(parsed.cursor.as_deref())
         || !bounded_history_text(parsed.kind.as_deref(), 128)
-        || !bounded_history_text(parsed.state.as_deref(), 128)
+        || !bounded_history_text(parsed.state.as_deref(), 512)
         || !bounded_history_text(parsed.query.as_deref(), 512)
         || !valid_history_kind(parsed.kind.as_deref())
     {
         return Err("history filter is invalid or exceeds its limit");
     }
-    Ok(json!({
+    let mut query = json!({
         "cursor": parsed.cursor,
-        "limit": parsed.limit,
         "from_unix_seconds": parsed.from_unix_seconds,
         "to_unix_seconds": parsed.to_unix_seconds,
         "kind": parsed.kind,
         "state": parsed.state,
         "query": parsed.query,
-    }))
+    });
+    if let Some(limit) = parsed.limit {
+        query["limit"] = json!(limit);
+    }
+    Ok(query)
 }
 
 /// Mirror the service boundary: alphanumeric ends, `[A-Za-z0-9._-]` inside,
@@ -372,6 +378,11 @@ pub async fn projection(
     let client = state.assertion_client();
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let source_refs = parsed
+            .sources
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
         client.get_passport_projection(
             &client_id,
             &assertion,
@@ -384,6 +395,7 @@ pub async fn projection(
                 period_ends_at_unix_seconds: parsed.period_ends_at_unix_seconds,
                 after_claim_id: parsed.after_claim_id.as_deref(),
                 limit: parsed.limit,
+                sources: &source_refs,
             },
         )
     })

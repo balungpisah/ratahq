@@ -1,0 +1,13 @@
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+   Compiling ratahq-store v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-store)
+   Compiling ratahq-store-postgres v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-store-postgres)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 7.36s
+     Running tests/postgres_semantics.rs (engine/target/debug/deps/postgres_semantics-def323c72cb7465d)
+
+running 1 test
+test registration_archive_pending_row_transitions_to_decision ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 54 filtered out; finished in 0.90s
+

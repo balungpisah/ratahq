@@ -1,0 +1,100 @@
+Command: bash scripts/production-consumer/workspace-gate.sh
+Exit status: 0
+Selected result lines from the complete local log (/tmp/ratahq-sweep-workspace.log).
+
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 14s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 49s
+     Running unittests src/lib.rs (target/debug/deps/ratahq_api-0927e5473e197566)
+test result: ok. 75 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.66s
+     Running unittests src/main.rs (target/debug/deps/ratahq_api-1744a2a03831a3b4)
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s
+     Running tests/bootstrap_runtime.rs (target/debug/deps/bootstrap_runtime-ca66d7314439fc58)
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.11s
+     Running tests/consumer_api.rs (target/debug/deps/consumer_api-0bea31018b89c628)
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.32s
+     Running tests/consumer_boundary_http.rs (target/debug/deps/consumer_boundary_http-1ce2a7b142756420)
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.69s
+     Running tests/consumer_boundary_process.rs (target/debug/deps/consumer_boundary_process-7e5a2367aa9c62a0)
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.61s
+     Running tests/operator_shell.rs (target/debug/deps/operator_shell-f074a04cc6940f14)
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+     Running tests/production_consumer_process.rs (target/debug/deps/production_consumer_process-106c756aaeaf70db)
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 52.64s
+     Running tests/raya_contribution_seam.rs (target/debug/deps/raya_contribution_seam-13d39a134cf5dd85)
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.26s
+     Running unittests src/lib.rs (target/debug/deps/ratahq_authn-65d5275bb4114cd7)
+test result: ok. 100 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.32s
+     Running tests/authentication_session_journey.rs (target/debug/deps/authentication_session_journey-55dc50ff39c8a52b)
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+     Running unittests src/lib.rs (target/debug/deps/ratahq_authz-4871e8030d7f7ed3)
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+     Running tests/authorization_contract.rs (target/debug/deps/authorization_contract-8a3b2b024503850c)
+test result: ok. 88 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.33s
+     Running unittests src/lib.rs (target/debug/deps/ratahq_cli-d45c36d7ed7fe013)
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src/main.rs (target/debug/deps/ratahq_cli-46bd5ea4b724de7b)
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/commands.rs (target/debug/deps/commands-378352336055c5b8)
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+     Running unittests src/lib.rs (target/debug/deps/ratahq_consumer_client-b28e7b077c9a7d15)
+test result: ok. 41 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.00s
+     Running unittests src/main.rs (target/debug/deps/ratahq_consumer-66759691f5e37e23)
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+     Running unittests src/lib.rs (target/debug/deps/ratahq_engine-9b3dd6d1db9cadc1)
+test result: ok. 81 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+     Running unittests src/lib.rs (target/debug/deps/ratahq_identity-def0414a73d3cdce)
+test result: ok. 98 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+     Running unittests src/lib.rs (target/debug/deps/ratahq_service-c03919cfb71018fc)
+test result: ok. 212 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 21.75s
+     Running tests/client_authentication.rs (target/debug/deps/client_authentication-d3fa9ea7443931e4)
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+     Running tests/consumer_boundary_contextual_passport.rs (target/debug/deps/consumer_boundary_contextual_passport-a112f409dfb79d30)
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+     Running tests/consumer_restart_replay.rs (target/debug/deps/consumer_restart_replay-4c5e2ccd9bb13f51)
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.46s
+     Running tests/consumer_service_journey.rs (target/debug/deps/consumer_service_journey-bbe3944fc4c70e7f)
+test result: ok. 35 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.04s
+     Running tests/evidence_lifecycle_concurrency.rs (target/debug/deps/evidence_lifecycle_concurrency-5d25271b087faa0e)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/genesis_bootstrap.rs (target/debug/deps/genesis_bootstrap-6b8dbbafb0751280)
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+     Running tests/owning_service_journey.rs (target/debug/deps/owning_service_journey-2554cc8d91e50dea)
+test result: ok. 35 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.32s
+     Running tests/registry_persistence.rs (target/debug/deps/registry_persistence-d4cba856974c7462)
+test result: ok. 34 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.45s
+     Running tests/remediation_persist_07.rs (target/debug/deps/remediation_persist_07-604bcb6edd735252)
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src/lib.rs (target/debug/deps/ratahq_shell-2443aa4881b226ce)
+test result: ok. 107 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.15s
+     Running unittests src/main.rs (target/debug/deps/ratahq_shell-3610b099338d66c0)
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/consumer_signing.rs (target/debug/deps/consumer_signing-0cd6fdd3fc07f0a8)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+     Running tests/integration.rs (target/debug/deps/integration-255d3c172c0c6d66)
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+     Running tests/operator_console.rs (target/debug/deps/operator_console-a532d013feb21097)
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.35s
+     Running tests/operator_oidc.rs (target/debug/deps/operator_oidc-b241948130f0962b)
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.27s
+     Running tests/operator_session.rs (target/debug/deps/operator_session-afd0de1a73fd26fa)
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+     Running tests/problem_codes_drift.rs (target/debug/deps/problem_codes_drift-1a1dc3a3f266bc69)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src/lib.rs (target/debug/deps/ratahq_store-bedbeb5c245a291e)
+test result: ok. 53 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.22s
+     Running unittests src/lib.rs (target/debug/deps/ratahq_store_postgres-3b2fc176806938fe)
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+     Running tests/postgres_semantics.rs (target/debug/deps/postgres_semantics-6021e06c73f518cf)
+test result: ok. 54 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 200.01s
+     Running tests/remediation_persist_06.rs (target/debug/deps/remediation_persist_06-c1939cf9f12f5f29)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.55s
+     Running unittests examples/passport_scaling.rs (target/debug/examples/passport_scaling-bd2413a9825c5d8b)
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests examples/write_txn_timing.rs (target/debug/examples/write_txn_timing-b7c0c35a07e677dc)
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src/lib.rs (target/debug/deps/ratahq_tenancy-05c8886173d51dfa)
+test result: ok. 161 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+     Running tests/genesis_transition.rs (target/debug/deps/genesis_transition-f6342689a865f69d)
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 31.84s
+PRODUCTION_CONSUMER_WORKSPACE_OK

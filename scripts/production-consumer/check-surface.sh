@@ -18,29 +18,6 @@ openapi_path = pathlib.Path(sys.argv[2])
 source = source_path.read_text(encoding="utf-8")
 openapi = json.loads(openapi_path.read_text(encoding="utf-8"))
 
-expected = {
-    "/token",
-    "/history",
-    "/history/detail",
-    "/management/history",
-    "/management/history/{event_id}",
-    "/management/clients",
-    "/registration-status/challenge",
-    "/registration-status",
-    "/management/applications",
-    "/management/clients/{client_id}/lifecycle",
-    "/management/operations/{operation_id}",
-    "/management/client-lifecycle-operations/{operation_id}",
-    "/contribution/typed-claims",
-    "/contribution/lifecycle-events",
-    "/passport/subjects/{subject}/projection",
-    "/contribution/claims/{claim_id}/dispute-state",
-    "/registration-requests",
-    "/management/registration-requests",
-    "/management/registration-requests/{request_id}",
-    "/management/registration-requests/{request_id}/approve",
-    "/management/registration-requests/{request_id}/refuse",
-}
 expected_methods = {
     "/token": "post",
     "/history": "post",
@@ -51,12 +28,21 @@ expected_methods = {
     "/registration-status/challenge": "post",
     "/registration-status": "post",
     "/management/applications": "post",
+    "/management/applications/{application_id}/claims/{claim_id}/dispute-state": "get",
+    "/management/applications/{application_id}/roster": "get",
     "/management/clients/{client_id}/lifecycle": "post",
     "/management/operations/{operation_id}": "get",
     "/management/client-lifecycle-operations/{operation_id}": "get",
     "/contribution/typed-claims": "post",
     "/contribution/lifecycle-events": "post",
     "/passport/subjects/{subject}/projection": "get",
+    "/passport/grants": "post",
+    "/passport/grants/{grant_id}": "get",
+    "/passport/grants/{grant_id}/withdraw": "post",
+    "/passport/grants/{grant_id}/supersede": "post",
+    "/passport/grants/{grant_id}/narrow": "post",
+    "/passport/reliability-derivation": "post",
+    "/passport/room-moderation-projection": "post",
     "/contribution/claims/{claim_id}/dispute-state": "get",
     "/registration-requests": "post",
     "/management/registration-requests": "get",
@@ -64,6 +50,7 @@ expected_methods = {
     "/management/registration-requests/{request_id}/approve": "post",
     "/management/registration-requests/{request_id}/refuse": "post",
 }
+expected = set(expected_methods)
 documented = set(openapi.get("paths", {}))
 if documented != expected:
     raise SystemExit(
@@ -79,6 +66,11 @@ if routes != expected:
     )
 
 for path, method in expected_methods.items():
+    documented_methods = set(openapi["paths"][path]) & {"get", "post", "put", "patch", "delete", "head", "options", "trace"}
+    if documented_methods != {method}:
+        raise SystemExit(
+            f"PRODUCTION_CONSUMER_SURFACE_REFUSED: OpenAPI methods drift at {path}: {sorted(documented_methods)}"
+        )
     operation = openapi["paths"].get(path, {}).get(method)
     if operation is None:
         raise SystemExit(

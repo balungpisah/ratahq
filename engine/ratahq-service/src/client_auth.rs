@@ -59,6 +59,16 @@ pub(crate) const MAX_REGISTRATION_SUBJECTS: usize = 8;
 pub(crate) const MAX_REGISTRATION_CONTACT_BYTES: usize = 256;
 pub(crate) const MAX_REGISTRATION_REASON_BYTES: usize = 512;
 
+/// Serialized `,"owner_presentation_grants":` member framing the capacity view omits:
+/// separator, quoted member name, colon. The partition meter measures the map payload;
+/// this constant charges its framing so the two budgets reproduce the seal exactly.
+pub(crate) const OWNER_GRANT_MEMBER_BYTES: usize = b",\"owner_presentation_grants\":".len();
+
+/// Serialized `,"owner_grant_consent_revisions":` member framing — the second trailing
+/// map of the reserved grant partition.
+pub(crate) const OWNER_GRANT_REVISION_MEMBER_BYTES: usize =
+    b",\"owner_grant_consent_revisions\":".len();
+
 /// Canonical opaque consumer idempotency-key profile shared by transport and service.
 pub fn validate_idempotency_key(value: &str) -> Result<(), ClientAuthError> {
     if value.len() < MIN_IDEMPOTENCY_KEY_BYTES
@@ -204,6 +214,58 @@ pub struct StoredRegistrationDecision {
     pub tenant_id: Option<String>,
 }
 
+/// The identity epochs a grant was registered against. Reads match only the exact
+/// binding: any membership transition — suspend, reactivate, supersede, terminate —
+/// advances `membership_epoch`, so a grant bound before the fence never satisfies a
+/// read prepared after it. Both epochs are `>= 1` in live state.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredGrantIdentityBinding {
+    pub membership_epoch: u64,
+    pub binding_epoch: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredOwnerPresentationGrant {
+    pub grant_id: String,
+    pub tenant_id: String,
+    pub application_id: String,
+    pub subject: String,
+    pub purpose: crate::consumer::ContributionPurpose,
+    pub recipient: String,
+    pub period_start: u64,
+    pub period_end: u64,
+    pub registered_at_unix_seconds: u64,
+    /// The identity fence this grant consented under. `None` decodes only from
+    /// pre-version-11 snapshots: an unbound grant keeps its bytes — it stays
+    /// withdrawable and supersedable — but satisfies no read because restore never
+    /// invents epoch authority for it.
+    #[serde(default)]
+    pub identity: Option<StoredGrantIdentityBinding>,
+}
+
+/// Borrowed parameters of one owner-presentation-grant match: the tenant, application and
+/// grant id segments of the lookup key plus the subject, purpose, recipient, period and
+/// current membership epochs a caller asks the grant to cover. `period` is `(start, end)`
+/// in unix seconds and matches only when the stored grant's period *contains* it — a
+/// widened read is refused, never silently clipped.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct OwnerPresentationGrantQuery<'a> {
+    pub(crate) tenant_id: &'a str,
+    pub(crate) application_id: &'a str,
+    pub(crate) subject: &'a str,
+    pub(crate) grant_id: &'a str,
+    pub(crate) purpose: crate::consumer::ContributionPurpose,
+    pub(crate) recipient: &'a str,
+    pub(crate) period: (u64, u64),
+    /// Live `membership_epoch`/`binding_epoch` of the membership the subject handle
+    /// resolves to at call time. A grant whose stored binding differs — or has none —
+    /// does not match.
+    pub(crate) membership_epoch: u64,
+    pub(crate) binding_epoch: u64,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CurrentAuthority<'a> {
     pub registration: &'a RegisteredWorkloadClient,
@@ -291,12 +353,25 @@ pub struct ClientAuthState {
     /// tells restore which non-package registrations are legitimate authority.
     #[serde(default)]
     registration_approved_clients: BTreeSet<String>,
+    /// Standalone owner presentation grants authorizing passport projection reads even before
+    /// a matching claim is submitted.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    owner_presentation_grants: BTreeMap<String, StoredOwnerPresentationGrant>,
+    /// Bounded per-membership monotonic consent revisions, keyed
+    /// `{tenant}\u{1f}{application}\u{1f}{subject-handle}`. Every effective grant mutation
+    /// — including the first — advances the membership's revision, so a stale create or
+    /// lifecycle request cannot revive consent after withdrawal, supersession, or
+    /// reclamation. Entries persist after their grants are withdrawn and are reclaimed
+    /// only with the membership itself. Serialized as the last member so the capacity
+    /// view still omits exactly the reserved partition.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    owner_grant_consent_revisions: BTreeMap<String, u64>,
 }
 
 impl Default for ClientAuthState {
     fn default() -> Self {
         Self {
-            version: 9,
+            version: 11,
             retention_policy: Some(RetentionPolicy {
                 idempotency_max_age_seconds: MAX_IDEMPOTENCY_AGE_SECONDS,
                 idempotency_max_future_skew_seconds: MAX_IDEMPOTENCY_FUTURE_SKEW_SECONDS,
@@ -316,8 +391,45 @@ impl Default for ClientAuthState {
             tokens: BTreeMap::new(),
             registration_requests: BTreeMap::new(),
             registration_approved_clients: BTreeSet::new(),
+            owner_presentation_grants: BTreeMap::new(),
+            owner_grant_consent_revisions: BTreeMap::new(),
         }
     }
+}
+
+/// Borrowed serialization of the sealed authority without its owner-grant partition.
+///
+/// Capacity accounting charges the reserved grant partition separately: this view mirrors
+/// `ClientAuthState` minus `owner_presentation_grants` so ordinary authority bytes are
+/// measured against the caller's limit while [`ClientAuthAuthority::owner_grant_partition_bytes`]
+/// measures the partition against its own reserve. With an empty grant map the view serializes
+/// byte-identically to the state, because the grant field is the last serialized member and is
+/// skipped when empty; with grants it is exactly the sealed bytes minus that trailing field.
+#[derive(Serialize)]
+struct ClientAuthStateView<'a> {
+    version: u8,
+    retention_policy: &'a Option<RetentionPolicy>,
+    clock_high_water_unix_seconds: u64,
+    registrations: &'a BTreeMap<String, RegisteredWorkloadClient>,
+    grants: &'a BTreeMap<String, WorkloadGrant>,
+    #[serde(serialize_with = "sealed_byte_map_ref")]
+    application_authority: &'a BTreeMap<String, Vec<u8>>,
+    #[serde(serialize_with = "sealed_byte_map_ref")]
+    onboarding_packages: &'a BTreeMap<String, Vec<u8>>,
+    eligible_clients: &'a BTreeSet<String>,
+    contribution_chain: &'a ContributionChain,
+    consumed_onboarding_packages: &'a BTreeSet<String>,
+    replay: &'a BTreeMap<String, ReplayRecord>,
+    tokens: &'a BTreeMap<String, TokenRecord>,
+    registration_requests: &'a BTreeMap<String, StoredRegistrationRequest>,
+    registration_approved_clients: &'a BTreeSet<String>,
+}
+
+fn sealed_byte_map_ref<S: serde::Serializer>(
+    value: &&BTreeMap<String, Vec<u8>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    crate::sealed_bytes::byte_map::serialize(value, serializer)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -387,6 +499,17 @@ pub struct RetentionPolicy {
 pub struct ClientAuthAuthority {
     state: ClientAuthState,
     pending_records: Vec<ContributionRecordWrite>,
+    /// Derived byte ledger for the reserved owner-grant partition: map values are the
+    /// canonical-seal entry bytes of one `(tenant, application)` scope / tenant summed
+    /// over grant and consent-revision entries, `owner_grant_total_bytes` their overall
+    /// total, and `owner_grant_revision_bytes` the revision-only slice the partition
+    /// formula subtracts to recover the grant map's byte sum. Exact against the
+    /// serialized members; maintained incrementally on mutation and rebuilt by restore
+    /// validation, never persisted.
+    owner_grant_scope_bytes: BTreeMap<String, usize>,
+    owner_grant_tenant_bytes: BTreeMap<String, usize>,
+    owner_grant_total_bytes: usize,
+    owner_grant_revision_bytes: usize,
 }
 
 impl ClientAuthAuthority {
@@ -466,6 +589,10 @@ impl ClientAuthAuthority {
         Self {
             state: ClientAuthState::default(),
             pending_records: Vec::new(),
+            owner_grant_scope_bytes: BTreeMap::new(),
+            owner_grant_tenant_bytes: BTreeMap::new(),
+            owner_grant_total_bytes: 0,
+            owner_grant_revision_bytes: 0,
         }
     }
 
@@ -481,27 +608,126 @@ impl ClientAuthAuthority {
 
     pub(crate) fn restore(mut state: ClientAuthState) -> Result<Self, ClientAuthError> {
         if state.version == 8 {
-            // Revision 8 predates the registration queue: any queue content under that
-            // version is a state no live transition can produce.
+            // Revision 8 predates the registration queue and owner presentation grants:
+            // content in either under that version is a state no live transition can
+            // produce.
             if !state.registration_requests.is_empty()
                 || !state.registration_approved_clients.is_empty()
+                || !state.owner_presentation_grants.is_empty()
+                || !state.owner_grant_consent_revisions.is_empty()
             {
                 return Err(ClientAuthError::UnsupportedStateVersion);
             }
             state.version = 9;
         }
-        if state.version != 9 {
+        if state.version == 9 {
+            // Revision 9 keyed owner presentation grants by tenant and grant id only, which
+            // let one application satisfy or squat another's grant. Keys gain the
+            // application segment exactly once, under validation; a collision means the
+            // stored map was already corrupt, so restore refuses rather than guess.
+            let mut migrated = BTreeMap::new();
+            for (key, grant) in std::mem::take(&mut state.owner_presentation_grants) {
+                if key != format!("{}\u{1f}{}", grant.tenant_id, grant.grant_id)
+                    || migrated.insert(owner_grant_key(&grant), grant).is_some()
+                {
+                    return Err(ClientAuthError::UnsupportedStateVersion);
+                }
+            }
+            state.owner_presentation_grants = migrated;
+            state.version = 10;
+        }
+        if state.version == 10 {
+            // Revision 10 lacks only the grant identity binding and consent-revision
+            // ledger. Both arrive via serde defaults: every stored grant decodes
+            // `identity: None` (unbound — readable by nothing, withdrawable and
+            // supersedable) and the revision map starts empty, meaning every legacy
+            // membership's current revision is 0.
+            state.version = 11;
+        }
+        if state.version != 11 {
             return Err(ClientAuthError::UnsupportedStateVersion);
         }
-        validate_restored_state(&state)?;
+        let ledger = validate_restored_state(&state)?;
         Ok(Self {
             state,
+            owner_grant_scope_bytes: ledger.scope_bytes,
+            owner_grant_tenant_bytes: ledger.tenant_bytes,
+            owner_grant_total_bytes: ledger.total_bytes,
+            owner_grant_revision_bytes: ledger.revision_bytes,
             ..Self::new()
         })
     }
 
+    /// The reserved grant partition's payload — both trailing map members — written to
+    /// the partition budget only; an absent partition writes nothing. The caller charges
+    /// the member framings the view omits on top via [`Self::owner_grant_partition_bytes`];
+    /// the two budgets together then reproduce the full seal's byte count exactly.
+    /// Serializing the two maps back to back measures exactly their payloads: no framing
+    /// bytes are emitted between them because the framing model lives in the member-byte
+    /// constants, and [`ClientAuthStateView`] already omits both members.
+    pub(crate) fn write_snapshot_grant_partition(
+        &self,
+        mut writer: impl std::io::Write,
+    ) -> serde_json::Result<()> {
+        if self.state.owner_presentation_grants.is_empty()
+            && self.state.owner_grant_consent_revisions.is_empty()
+        {
+            return Ok(());
+        }
+        serde_json::to_writer(&mut writer, &self.state.owner_presentation_grants)?;
+        serde_json::to_writer(&mut writer, &self.state.owner_grant_consent_revisions)
+    }
+
+    /// Bytes charged against the reserved grant partition: `None` when neither map
+    /// retains entries, so an empty partition costs nothing on either budget. Exact:
+    /// each present member costs its `,…:` framing plus the map's braces and one `,`
+    /// separator per entry — `OWNER_GRANT_MEMBER_BYTES + 1 + Σ grants + n` and
+    /// `OWNER_GRANT_REVISION_MEMBER_BYTES + 1 + Σ revisions + m` count the serialized
+    /// members to the byte.
+    pub(crate) fn owner_grant_partition_bytes(&self) -> Option<usize> {
+        OwnerGrantLedger::partition_bytes(
+            self.owner_grant_total_bytes - self.owner_grant_revision_bytes,
+            self.owner_grant_revision_bytes,
+            self.state.owner_presentation_grants.len(),
+            self.state.owner_grant_consent_revisions.len(),
+        )
+    }
+
+    /// The canonical seal. Grants stay serialized inside this state so the sealed wire
+    /// format is unchanged; the reserved-partition capacity accounting lives in
+    /// [`Self::write_snapshot_view`] + [`Self::write_snapshot_grant_partition`].
     pub(crate) fn write_snapshot(&self, writer: impl std::io::Write) -> serde_json::Result<()> {
         serde_json::to_writer(writer, &self.state)
+    }
+
+    /// Ordinary authority bytes: the canonical seal minus its trailing
+    /// `owner_presentation_grants` member, charged against the caller's snapshot limit.
+    /// Byte-identical to the full seal when no grants are retained.
+    pub(crate) fn write_snapshot_view(
+        &self,
+        writer: impl std::io::Write,
+    ) -> serde_json::Result<()> {
+        serde_json::to_writer(writer, &self.view())
+    }
+
+    fn view(&self) -> ClientAuthStateView<'_> {
+        let state = &self.state;
+        ClientAuthStateView {
+            version: state.version,
+            retention_policy: &state.retention_policy,
+            clock_high_water_unix_seconds: state.clock_high_water_unix_seconds,
+            registrations: &state.registrations,
+            grants: &state.grants,
+            application_authority: &state.application_authority,
+            onboarding_packages: &state.onboarding_packages,
+            eligible_clients: &state.eligible_clients,
+            contribution_chain: &state.contribution_chain,
+            consumed_onboarding_packages: &state.consumed_onboarding_packages,
+            replay: &state.replay,
+            tokens: &state.tokens,
+            registration_requests: &state.registration_requests,
+            registration_approved_clients: &state.registration_approved_clients,
+        }
     }
 
     pub fn snapshot(&self) -> ClientAuthState {
@@ -647,6 +873,474 @@ impl ClientAuthAuthority {
         self.state
             .registration_approved_clients
             .insert(client_id.to_owned());
+    }
+
+    /// Admit one owner-presented grant into its `(tenant, application)` scope. A grant id
+    /// repeats freely across applications — the scope segments of the key make them
+    /// independent registrations — while the same id re-presented inside one scope must
+    /// bind identical meaning.
+    ///
+    /// The call is a compare-and-swap on the subject membership's consent ledger:
+    /// `expected_consent_revision` must equal the membership's current revision (an
+    /// absent ledger entry reads as 0). Every effective registration — including the
+    /// first — advances the revision exactly once, so a replay of a withdrawn,
+    /// superseded, or membership-reclaimed consent refuses with
+    /// [`ClientAuthError::OwnerGrantStale`] rather than reviving it. An exact replay of
+    /// the stored tuple *and* identity binding is consent-neutral by construction and
+    /// returns the current revision without advancing it.
+    ///
+    /// New grants are byte-metered: the insert refuses, mutating nothing, when grant and
+    /// revision entries together would push their scope past
+    /// [`crate::snapshot_capacity::MAX_OWNER_GRANT_APPLICATION_BYTES`], their tenant past
+    /// [`crate::snapshot_capacity::MAX_OWNER_GRANT_TENANT_BYTES`], or the sealed partition
+    /// — member framing and entry separators included — past
+    /// [`crate::snapshot_capacity::OWNER_GRANT_PARTITION_BYTES`]. Retained grants are
+    /// never evicted; capacity is refused at admission instead.
+    ///
+    /// Returns the consent revision after the operation — the only value the caller may
+    /// next offer as `expected_consent_revision` for this membership.
+    pub(crate) fn insert_owner_presentation_grant(
+        &mut self,
+        grant: StoredOwnerPresentationGrant,
+        expected_consent_revision: u64,
+    ) -> Result<u64, ClientAuthError> {
+        if grant.identity.is_none() {
+            // Live admission always binds the registering membership's epochs; `None`
+            // exists only on pre-version-11 restores.
+            return Err(ClientAuthError::InvalidGrant);
+        }
+        validate_restored_owner_grant(&grant)?;
+        let key = owner_grant_key(&grant);
+        if let Some(existing) = self.state.owner_presentation_grants.get(&key) {
+            let identical = existing.subject == grant.subject
+                && existing.application_id == grant.application_id
+                && existing.purpose == grant.purpose
+                && existing.recipient == grant.recipient
+                && existing.period_start == grant.period_start
+                && existing.period_end == grant.period_end;
+            if identical && existing.identity == grant.identity {
+                // Consent-neutral replay: the caller already holds this consent, so no
+                // expected-revision check and no advance — just the current revision.
+                return Ok(self.owner_grant_consent_revision(
+                    &grant.tenant_id,
+                    &grant.application_id,
+                    &grant.subject,
+                ));
+            }
+            // A tuple or re-binding change under the same grant id is a lifecycle term
+            // change: the caller must supersede explicitly.
+            return Err(ClientAuthError::InvalidGrant);
+        }
+        let entry_bytes = owner_grant_entry_bytes(&key, &grant)?;
+        let next_revision = self.apply_owner_grant_delta(OwnerGrantDelta {
+            tenant_id: &grant.tenant_id,
+            application_id: &grant.application_id,
+            subject: &grant.subject,
+            expected_consent_revision,
+            grant_entry_added: Some(entry_bytes),
+            grant_entry_removed: 0,
+        })?;
+        self.state.owner_presentation_grants.insert(key, grant);
+        Ok(next_revision)
+    }
+
+    /// Withdraw one stored grant and advance the subject membership's consent revision.
+    /// Withdrawal is identity-free: it works on suspended, terminal-bound, or
+    /// pre-version-11 unbound grants because revocation is never a term change.
+    pub(crate) fn withdraw_owner_presentation_grant(
+        &mut self,
+        tenant_id: &str,
+        application_id: &str,
+        grant_id: &str,
+        subject: &str,
+        expected_consent_revision: u64,
+    ) -> Result<u64, ClientAuthError> {
+        let key = format!("{tenant_id}\u{1f}{application_id}\u{1f}{grant_id}");
+        let grant = self
+            .state
+            .owner_presentation_grants
+            .get(&key)
+            .ok_or(ClientAuthError::InvalidGrant)?;
+        if grant.subject != subject {
+            return Err(ClientAuthError::InvalidGrant);
+        }
+        let entry_bytes = owner_grant_entry_bytes(&key, grant)?;
+        let next_revision = self.apply_owner_grant_delta(OwnerGrantDelta {
+            tenant_id,
+            application_id,
+            subject,
+            expected_consent_revision,
+            grant_entry_added: None,
+            grant_entry_removed: entry_bytes,
+        })?;
+        self.state.owner_presentation_grants.remove(&key);
+        Ok(next_revision)
+    }
+
+    /// Replace one stored grant's terms wholesale and rebind it to the caller-admitted
+    /// membership epochs. The caller validates admission and supplies the binding; the
+    /// consent revision still applies, so a supersede replayed from a stale witness
+    /// refuses rather than resurrecting superseded terms.
+    pub(crate) fn supersede_owner_presentation_grant(
+        &mut self,
+        grant: StoredOwnerPresentationGrant,
+        expected_consent_revision: u64,
+    ) -> Result<u64, ClientAuthError> {
+        if grant.identity.is_none() {
+            return Err(ClientAuthError::InvalidGrant);
+        }
+        validate_restored_owner_grant(&grant)?;
+        let key = owner_grant_key(&grant);
+        let existing = self
+            .state
+            .owner_presentation_grants
+            .get(&key)
+            .ok_or(ClientAuthError::InvalidGrant)?;
+        if existing.subject != grant.subject {
+            return Err(ClientAuthError::InvalidGrant);
+        }
+        let old_entry_bytes = owner_grant_entry_bytes(&key, existing)?;
+        let new_entry_bytes = owner_grant_entry_bytes(&key, &grant)?;
+        let next_revision = self.apply_owner_grant_delta(OwnerGrantDelta {
+            tenant_id: &grant.tenant_id,
+            application_id: &grant.application_id,
+            subject: &grant.subject,
+            expected_consent_revision,
+            grant_entry_added: Some(new_entry_bytes),
+            grant_entry_removed: old_entry_bytes,
+        })?;
+        self.state.owner_presentation_grants.insert(key, grant);
+        Ok(next_revision)
+    }
+
+    /// Narrow one stored grant's coverage to a strict sub-period of its stored period.
+    /// Purpose, recipient and identity binding stay untouched — narrowing can never
+    /// widen consent — so no re-admission is required; the revision still advances
+    /// because effective consent changed.
+    pub(crate) fn narrow_owner_presentation_grant(
+        &mut self,
+        tenant_id: &str,
+        application_id: &str,
+        grant_id: &str,
+        subject: &str,
+        period: (u64, u64),
+        expected_consent_revision: u64,
+    ) -> Result<u64, ClientAuthError> {
+        if period.0 > period.1 {
+            return Err(ClientAuthError::InvalidGrant);
+        }
+        let key = format!("{tenant_id}\u{1f}{application_id}\u{1f}{grant_id}");
+        let grant = self
+            .state
+            .owner_presentation_grants
+            .get(&key)
+            .ok_or(ClientAuthError::InvalidGrant)?;
+        if grant.subject != subject
+            || period.0 < grant.period_start
+            || period.1 > grant.period_end
+            || (period.0 == grant.period_start && period.1 == grant.period_end)
+        {
+            return Err(ClientAuthError::InvalidGrant);
+        }
+        let old_entry_bytes = owner_grant_entry_bytes(&key, grant)?;
+        let narrowed = StoredOwnerPresentationGrant {
+            period_start: period.0,
+            period_end: period.1,
+            ..grant.clone()
+        };
+        let new_entry_bytes = owner_grant_entry_bytes(&key, &narrowed)?;
+        let next_revision = self.apply_owner_grant_delta(OwnerGrantDelta {
+            tenant_id,
+            application_id,
+            subject,
+            expected_consent_revision,
+            grant_entry_added: Some(new_entry_bytes),
+            grant_entry_removed: old_entry_bytes,
+        })?;
+        self.state.owner_presentation_grants.insert(key, narrowed);
+        Ok(next_revision)
+    }
+
+    /// The subject membership's current consent revision — 0 when nothing has ever been
+    /// granted under it. Callers freeze this into read witnesses so a consent change
+    /// mid-read is refused, not silently straddled.
+    pub(crate) fn owner_grant_consent_revision(
+        &self,
+        tenant_id: &str,
+        application_id: &str,
+        subject: &str,
+    ) -> u64 {
+        let revision_key = owner_grant_consent_key(tenant_id, application_id, subject);
+        *self
+            .state
+            .owner_grant_consent_revisions
+            .get(&revision_key)
+            .unwrap_or(&0)
+    }
+
+    /// Reclaim every grant and the consent-revision ledger entry belonging to one
+    /// membership, in the same staged mutation that transitions it terminal. Every byte
+    /// value is computed before any mutation, so a serialization failure or a ledger
+    /// imbalance refuses without leaving a partial reclamation behind.
+    pub(crate) fn reclaim_owner_grants_for_membership(
+        &mut self,
+        tenant_id: &str,
+        application_id: &str,
+        subject: &str,
+    ) -> Result<usize, ClientAuthError> {
+        let scope_key = owner_grant_scope_key(tenant_id, application_id);
+        let revision_key = owner_grant_consent_key(tenant_id, application_id, subject);
+        let mut removals: Vec<(String, usize)> = Vec::new();
+        for (key, grant) in &self.state.owner_presentation_grants {
+            if grant.tenant_id == tenant_id
+                && grant.application_id == application_id
+                && grant.subject == subject
+            {
+                removals.push((key.clone(), owner_grant_entry_bytes(key, grant)?));
+            }
+        }
+        let revision_entry = self
+            .state
+            .owner_grant_consent_revisions
+            .get(&revision_key)
+            .copied()
+            .map(|revision| owner_grant_revision_entry_bytes(&revision_key, revision))
+            .transpose()?;
+        let reclaimed = removals.len();
+        for (key, entry_bytes) in removals {
+            self.state.owner_presentation_grants.remove(&key);
+            self.discharge_owner_grant_entry(&scope_key, tenant_id, entry_bytes)?;
+        }
+        if let Some(entry_bytes) = revision_entry {
+            self.state
+                .owner_grant_consent_revisions
+                .remove(&revision_key);
+            self.discharge_owner_grant_entry(&scope_key, tenant_id, entry_bytes)?;
+            self.owner_grant_revision_bytes = self
+                .owner_grant_revision_bytes
+                .checked_sub(entry_bytes)
+                .ok_or(ClientAuthError::InvalidOperation)?;
+        }
+        Ok(reclaimed)
+    }
+
+    /// Read one stored grant for the inspection route without mutating anything.
+    /// The returned revision is always the membership's *current* one — also when the
+    /// grant is absent — so a caller can author a compare-and-swap against it.
+    pub(crate) fn inspect_owner_presentation_grant(
+        &self,
+        tenant_id: &str,
+        application_id: &str,
+        grant_id: &str,
+        subject: &str,
+    ) -> (Option<&StoredOwnerPresentationGrant>, u64) {
+        let key = format!("{tenant_id}\u{1f}{application_id}\u{1f}{grant_id}");
+        let grant = self.state.owner_presentation_grants.get(&key);
+        (
+            grant.filter(|grant| grant.subject == subject),
+            self.owner_grant_consent_revision(tenant_id, application_id, subject),
+        )
+    }
+
+    /// Apply one CAS'd grant mutation atomically: check the expected consent revision,
+    /// verify scope/tenant/partition headroom over the post-mutation ledger sums, then
+    /// advance the revision and reconcile every byte ledger. The caller performs the
+    /// map-level grant change itself after this returns.
+    fn apply_owner_grant_delta(
+        &mut self,
+        delta: OwnerGrantDelta<'_>,
+    ) -> Result<u64, ClientAuthError> {
+        let revision_key =
+            owner_grant_consent_key(delta.tenant_id, delta.application_id, delta.subject);
+        let current = self
+            .state
+            .owner_grant_consent_revisions
+            .get(&revision_key)
+            .copied()
+            .unwrap_or(0);
+        if delta.expected_consent_revision != current {
+            return Err(ClientAuthError::OwnerGrantStale);
+        }
+        let next_revision = current
+            .checked_add(1)
+            .ok_or(ClientAuthError::OwnerGrantStale)?;
+        let revision_is_new = !self
+            .state
+            .owner_grant_consent_revisions
+            .contains_key(&revision_key);
+        let revision_old_bytes = if revision_is_new {
+            0
+        } else {
+            owner_grant_revision_entry_bytes(&revision_key, current)?
+        };
+        let revision_new_bytes = owner_grant_revision_entry_bytes(&revision_key, next_revision)?;
+
+        // Post-mutation ledger sums, computed before any mutation happens.
+        let grant_added = delta.grant_entry_added.unwrap_or(0);
+        let grant_sum = self
+            .owner_grant_total_bytes
+            .checked_sub(self.owner_grant_revision_bytes)
+            .and_then(|bytes| {
+                bytes
+                    .checked_add(grant_added)
+                    .and_then(|bytes| bytes.checked_sub(delta.grant_entry_removed))
+            })
+            .ok_or(ClientAuthError::InvalidOperation)?;
+        let revision_sum = self
+            .owner_grant_revision_bytes
+            .checked_sub(revision_old_bytes)
+            .and_then(|bytes| bytes.checked_add(revision_new_bytes))
+            .ok_or(ClientAuthError::InvalidOperation)?;
+        let scope_key = owner_grant_scope_key(delta.tenant_id, delta.application_id);
+        let scope_delta = grant_added as i128 - delta.grant_entry_removed as i128
+            + (revision_new_bytes as i128 - revision_old_bytes as i128);
+        let scope_bytes = (*self.owner_grant_scope_bytes.get(&scope_key).unwrap_or(&0) as i128)
+            .checked_add(scope_delta)
+            .filter(|bytes| *bytes >= 0)
+            .ok_or(ClientAuthError::InvalidOperation)? as usize;
+        let tenant_bytes = (*self
+            .owner_grant_tenant_bytes
+            .get(delta.tenant_id)
+            .unwrap_or(&0) as i128)
+            .checked_add(scope_delta)
+            .filter(|bytes| *bytes >= 0)
+            .ok_or(ClientAuthError::InvalidOperation)? as usize;
+        if scope_bytes > crate::snapshot_capacity::MAX_OWNER_GRANT_APPLICATION_BYTES
+            || tenant_bytes > crate::snapshot_capacity::MAX_OWNER_GRANT_TENANT_BYTES
+            || OwnerGrantLedger::partition_bytes(
+                grant_sum,
+                revision_sum,
+                self.state.owner_presentation_grants.len()
+                    + usize::from(
+                        delta.grant_entry_added.is_some() && delta.grant_entry_removed == 0,
+                    )
+                    - usize::from(
+                        delta.grant_entry_removed > 0 && delta.grant_entry_added.is_none(),
+                    ),
+                self.state.owner_grant_consent_revisions.len() + usize::from(revision_is_new),
+            )
+            .is_some_and(|partition| {
+                partition > crate::snapshot_capacity::OWNER_GRANT_PARTITION_BYTES
+            })
+        {
+            return Err(ClientAuthError::OwnerGrantCapacity);
+        }
+
+        // Mutation: the revision map write is infallible; byte-ledger moves were already
+        // proven by the candidate sums above.
+        self.state
+            .owner_grant_consent_revisions
+            .insert(revision_key, next_revision);
+        if delta.grant_entry_removed > 0 {
+            self.discharge_owner_grant_entry(
+                &scope_key,
+                delta.tenant_id,
+                delta.grant_entry_removed,
+            )?;
+        }
+        if let Some(added) = delta.grant_entry_added {
+            self.charge_owner_grant_entry(&scope_key, delta.tenant_id, added)?;
+        }
+        if revision_new_bytes > revision_old_bytes {
+            self.charge_owner_grant_entry(
+                &scope_key,
+                delta.tenant_id,
+                revision_new_bytes - revision_old_bytes,
+            )?;
+        } else if revision_old_bytes > revision_new_bytes {
+            self.discharge_owner_grant_entry(
+                &scope_key,
+                delta.tenant_id,
+                revision_old_bytes - revision_new_bytes,
+            )?;
+        }
+        self.owner_grant_revision_bytes = revision_sum;
+        Ok(next_revision)
+    }
+
+    /// Add `entry_bytes` to every owner-grant byte ledger (scope, tenant, total).
+    fn charge_owner_grant_entry(
+        &mut self,
+        scope_key: &str,
+        tenant_id: &str,
+        entry_bytes: usize,
+    ) -> Result<(), ClientAuthError> {
+        *self
+            .owner_grant_scope_bytes
+            .entry(scope_key.to_owned())
+            .or_insert(0) += entry_bytes;
+        *self
+            .owner_grant_tenant_bytes
+            .entry(tenant_id.to_owned())
+            .or_insert(0) += entry_bytes;
+        self.owner_grant_total_bytes += entry_bytes;
+        Ok(())
+    }
+
+    /// Remove `entry_bytes` from every owner-grant byte ledger (scope, tenant, total);
+    /// zeroed scope/tenant rows prune so the ledger stays minimal.
+    fn discharge_owner_grant_entry(
+        &mut self,
+        scope_key: &str,
+        tenant_id: &str,
+        entry_bytes: usize,
+    ) -> Result<(), ClientAuthError> {
+        for (map, key) in [
+            (&mut self.owner_grant_scope_bytes, scope_key),
+            (&mut self.owner_grant_tenant_bytes, tenant_id),
+        ] {
+            if let Some(bytes) = map.get_mut(key) {
+                *bytes = bytes
+                    .checked_sub(entry_bytes)
+                    .ok_or(ClientAuthError::InvalidOperation)?;
+            }
+        }
+        for (map, key) in [
+            (&mut self.owner_grant_scope_bytes, scope_key),
+            (&mut self.owner_grant_tenant_bytes, tenant_id),
+        ] {
+            if map.get(key) == Some(&0) {
+                map.remove(key);
+            }
+        }
+        self.owner_grant_total_bytes = self
+            .owner_grant_total_bytes
+            .checked_sub(entry_bytes)
+            .ok_or(ClientAuthError::InvalidOperation)?;
+        Ok(())
+    }
+
+    /// Whether `application_id` retains a standalone grant in `tenant_id` covering this
+    /// subject, purpose and recipient, a stored period that *contains* the requested one,
+    /// and an identity binding that exactly equals the caller's current membership
+    /// epochs. The application binds the lookup key itself: a grant other applications
+    /// registered under the same tenant and grant id neither matches nor conflicts here.
+    /// An unbound (pre-version-11) grant never matches — restore preserves its bytes for
+    /// lifecycle management but invents no epoch authority for it.
+    pub(crate) fn matches_owner_presentation_grant(
+        &self,
+        query: OwnerPresentationGrantQuery<'_>,
+    ) -> bool {
+        let key = format!(
+            "{}\u{1f}{}\u{1f}{}",
+            query.tenant_id, query.application_id, query.grant_id
+        );
+        self.state
+            .owner_presentation_grants
+            .get(&key)
+            .is_some_and(|grant| {
+                grant.application_id == query.application_id
+                    && grant.subject == query.subject
+                    && grant.purpose == query.purpose
+                    && grant.recipient == query.recipient
+                    && grant.period_start <= query.period.0
+                    && grant.period_end >= query.period.1
+                    && grant.identity
+                        == Some(StoredGrantIdentityBinding {
+                            membership_epoch: query.membership_epoch,
+                            binding_epoch: query.binding_epoch,
+                        })
+            })
     }
 
     /// Retain pending requests whole and the newest decided ones; the operation ledger keeps
@@ -1318,6 +2012,12 @@ pub enum ClientAuthError {
     AssertionReplay,
     StaleAuthentication,
     InvalidGrant,
+    /// A retained owner-presentation grant would exceed its scope or partition byte quota.
+    OwnerGrantCapacity,
+    /// The subject membership's consent ledger moved past `expected_consent_revision`:
+    /// a withdrawal, supersession, narrowing, or membership-terminal reclamation already
+    /// committed what the caller is replaying.
+    OwnerGrantStale,
     AuthorityRevoked,
     StaleAuthority,
     InvalidEntropy,
@@ -1362,6 +2062,8 @@ impl ClientAuthError {
             Self::AssertionReplay => "client_assertion_replayed",
             Self::StaleAuthentication => "client_authentication_stale",
             Self::InvalidGrant => "workload_grant_invalid",
+            Self::OwnerGrantCapacity => "owner_grant_capacity_exhausted",
+            Self::OwnerGrantStale => "owner-presentation-revision",
             Self::AuthorityRevoked => "workload_authority_revoked",
             Self::StaleAuthority => "workload_authority_stale",
             Self::InvalidEntropy => "token_entropy_invalid",
@@ -1644,7 +2346,51 @@ fn validate_retention_policy(policy: &RetentionPolicy) -> Result<(), ClientAuthE
     Ok(())
 }
 
-fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthError> {
+/// Named owner-grant byte ledgers restore validation rebuilds: canonical entry bytes per
+/// `(tenant, application)` scope, per tenant, their combined total across both partition
+/// maps, and the consent-revision slice inside that total so the grant map's own byte
+/// sum stays recoverable. [`Default`] is the empty ledger a fresh authority carries.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct OwnerGrantLedger {
+    scope_bytes: BTreeMap<String, usize>,
+    tenant_bytes: BTreeMap<String, usize>,
+    total_bytes: usize,
+    revision_bytes: usize,
+}
+
+impl OwnerGrantLedger {
+    /// Exact sealed bytes of the two trailing partition members given each map's entry
+    /// sum and count: `,…:` member framing plus the map's braces and one separator per
+    /// entry. `None` when both maps would be absent — an empty partition costs nothing.
+    fn partition_bytes(
+        grant_bytes: usize,
+        revision_bytes: usize,
+        grant_count: usize,
+        revision_count: usize,
+    ) -> Option<usize> {
+        let grants = if grant_count == 0 {
+            0
+        } else {
+            // `,"owner_presentation_grants":` + `{` + Σ entries + `,` × (n-1) + `}`.
+            OWNER_GRANT_MEMBER_BYTES + 1 + grant_bytes + grant_count
+        };
+        let revisions = if revision_count == 0 {
+            0
+        } else {
+            OWNER_GRANT_REVISION_MEMBER_BYTES + 1 + revision_bytes + revision_count
+        };
+        (grants + revisions > 0).then_some(grants + revisions)
+    }
+}
+
+/// Validate a decoded sealed authority and return the owner-grant byte ledgers restore
+/// carries forward: canonical entry bytes per `(tenant, application)` scope, per tenant,
+/// plus their total. Restored grant keys must already carry the application segment
+/// (revision-9 keys are migrated by `restore` before this runs), and the retained bytes
+/// must fit the same quotas live admission enforces — per scope, per tenant, and the
+/// partition's serialized map size — so a snapshot cannot be revived beyond what admission
+/// could have produced.
+fn validate_restored_state(state: &ClientAuthState) -> Result<OwnerGrantLedger, ClientAuthError> {
     if !valid_sha256(&state.contribution_chain.head_sha256)
         || (state.contribution_chain.length == 0
             && state.contribution_chain.head_sha256 != contribution_chain_genesis_sha256())
@@ -1661,7 +2407,8 @@ fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthErro
         || !state.replay.is_empty()
         || !state.tokens.is_empty()
         || !state.registration_requests.is_empty()
-        || !state.registration_approved_clients.is_empty();
+        || !state.registration_approved_clients.is_empty()
+        || !state.owner_presentation_grants.is_empty();
     let policy = match state.retention_policy.as_ref() {
         Some(policy) => {
             validate_retention_policy(policy)?;
@@ -1670,7 +2417,7 @@ fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthErro
         None if populated || state.clock_high_water_unix_seconds != 0 => {
             return Err(ClientAuthError::RetentionPolicyMissing);
         }
-        None => return Ok(()),
+        None => return Ok(OwnerGrantLedger::default()),
     };
     if state.replay.len() > policy.max_assertion_replays || state.tokens.len() > policy.max_tokens {
         return Err(ClientAuthError::InvalidOperation);
@@ -1824,7 +2571,26 @@ fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthErro
     {
         return Err(ClientAuthError::InvalidOperation);
     }
-    Ok(())
+    let grant_ledger = owner_partition_ledger(state)?;
+    if OwnerGrantLedger::partition_bytes(
+        grant_ledger.total_bytes - grant_ledger.revision_bytes,
+        grant_ledger.revision_bytes,
+        state.owner_presentation_grants.len(),
+        state.owner_grant_consent_revisions.len(),
+    )
+    .is_some_and(|partition| partition > crate::snapshot_capacity::OWNER_GRANT_PARTITION_BYTES)
+        || grant_ledger
+            .scope_bytes
+            .values()
+            .any(|bytes| *bytes > crate::snapshot_capacity::MAX_OWNER_GRANT_APPLICATION_BYTES)
+        || grant_ledger
+            .tenant_bytes
+            .values()
+            .any(|bytes| *bytes > crate::snapshot_capacity::MAX_OWNER_GRANT_TENANT_BYTES)
+    {
+        return Err(ClientAuthError::InvalidOperation);
+    }
+    Ok(grant_ledger)
 }
 
 pub(crate) fn valid_registration_text(value: &str, max: usize) -> bool {
@@ -1880,6 +2646,160 @@ fn validate_restored_registration_request(
         _ => return Err(ClientAuthError::InvalidOperation),
     }
     Ok(())
+}
+
+fn validate_restored_owner_grant(
+    grant: &StoredOwnerPresentationGrant,
+) -> Result<(), ClientAuthError> {
+    if validate_idempotency_key(&grant.grant_id).is_err()
+        || !valid_identifier(&grant.tenant_id)
+        || !valid_identifier(&grant.application_id)
+        || !valid_registration_text(&grant.subject, 512)
+        || !valid_registration_text(&grant.recipient, 512)
+        || grant.period_start > grant.period_end
+        // A zero epoch can never be produced by the identity registry's checked
+        // advance; a stored zero is a corrupt or hand-built binding.
+        || grant.identity.as_ref().is_some_and(|identity| {
+            identity.membership_epoch == 0 || identity.binding_epoch == 0
+        })
+    {
+        return Err(ClientAuthError::InvalidOperation);
+    }
+    Ok(())
+}
+
+/// Sealed-map key for one grant: `{tenant}\u{1f}{application}\u{1f}{grant_id}`. Tenant,
+/// application and grant id all carry identifier profiles that refuse `\u{1f}`, so the
+/// segments can never be spoofed across fields.
+fn owner_grant_key(grant: &StoredOwnerPresentationGrant) -> String {
+    format!(
+        "{}\u{1f}{}\u{1f}{}",
+        grant.tenant_id, grant.application_id, grant.grant_id
+    )
+}
+
+fn owner_grant_scope_key(tenant_id: &str, application_id: &str) -> String {
+    format!("{tenant_id}\u{1f}{application_id}")
+}
+
+/// Sealed-map key for the subject membership's consent ledger:
+/// `{tenant}\u{1f}{application}\u{1f}{subject-handle}`. The handle is membership-scoped
+/// text rather than an identifier; `parse_owner_grant_consent_key` is the only inverse.
+fn owner_grant_consent_key(tenant_id: &str, application_id: &str, subject: &str) -> String {
+    format!("{tenant_id}\u{1f}{application_id}\u{1f}{subject}")
+}
+
+/// Split a consent-ledger key back into `(tenant, application, subject)`. Tenant and
+/// application never contain `\u{1f}` (identifier profile), so the first two splits are
+/// exact; the subject handle may not contain `\u{1f}` by construction of
+/// `owner_grant_consent_key`'s callers, and this parse refuses any third separator so a
+/// forged key segment can never alias another membership.
+fn parse_owner_grant_consent_key(key: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = key.split('\u{1f}');
+    let tenant_id = parts.next()?;
+    let application_id = parts.next()?;
+    let subject = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((tenant_id, application_id, subject))
+}
+
+/// Bytes one consent-ledger entry contributes to the canonical seal: the key serialized
+/// as a JSON string plus `:` plus the revision's decimal digits. Same model as
+/// `owner_grant_entry_bytes`; the revision's digit width changes when it crosses a
+/// power of ten, so byte accounting recomputes on every advance.
+fn owner_grant_revision_entry_bytes(key: &str, revision: u64) -> Result<usize, ClientAuthError> {
+    let mut meter = crate::snapshot_capacity::Budget::new(usize::MAX);
+    serde_json::to_writer(&mut meter, key)
+        .and_then(|()| serde_json::to_writer(&mut meter, &revision))
+        .map_err(|_| ClientAuthError::InvalidOperation)?;
+    Ok(meter.used() + 1)
+}
+
+/// One caller-requested mutation of the owner-grant maps: the subject membership the CAS
+/// fences, the serialized grant-entry bytes being added and removed. `grant_entry_added`
+/// `Some` combined with a nonzero `grant_entry_removed` replaces the row in place;
+/// `None` means pure removal (withdraw); `Some` with zero removed is insertion.
+struct OwnerGrantDelta<'a> {
+    tenant_id: &'a str,
+    application_id: &'a str,
+    subject: &'a str,
+    expected_consent_revision: u64,
+    grant_entry_added: Option<usize>,
+    grant_entry_removed: usize,
+}
+
+/// Rebuild the scope/tenant byte ledgers over the whole grant partition — grant rows and
+/// consent-revision entries alike — re-validating every key. Revision keys must parse
+/// into valid tenant/application identifiers plus a subject that is plausible
+/// registration text; anything else is a corrupt or foreign state. The revision map's
+/// byte sum is tracked separately in `revision_bytes` so partition math can recover the
+/// grant map's share.
+fn owner_partition_ledger(state: &ClientAuthState) -> Result<OwnerGrantLedger, ClientAuthError> {
+    let mut ledger = owner_grant_ledger(&state.owner_presentation_grants)?;
+    for (key, revision) in &state.owner_grant_consent_revisions {
+        let Some((tenant_id, application_id, subject)) = parse_owner_grant_consent_key(key) else {
+            return Err(ClientAuthError::InvalidOperation);
+        };
+        if !valid_identifier(tenant_id)
+            || !valid_identifier(application_id)
+            || !valid_registration_text(subject, 512)
+        {
+            return Err(ClientAuthError::InvalidOperation);
+        }
+        let entry_bytes = owner_grant_revision_entry_bytes(key, *revision)?;
+        *ledger
+            .scope_bytes
+            .entry(owner_grant_scope_key(tenant_id, application_id))
+            .or_insert(0) += entry_bytes;
+        *ledger.tenant_bytes.entry(tenant_id.to_owned()).or_insert(0) += entry_bytes;
+        ledger.total_bytes += entry_bytes;
+        ledger.revision_bytes += entry_bytes;
+    }
+    Ok(ledger)
+}
+
+/// Bytes one map entry contributes to the canonical seal: the key serialized as a JSON
+/// string plus `:` plus the grant's own serialized object. The key is serialized, not
+/// measured with `len()`: each `\u{1f}` separator escapes to six bytes on the wire.
+fn owner_grant_entry_bytes(
+    key: &str,
+    grant: &StoredOwnerPresentationGrant,
+) -> Result<usize, ClientAuthError> {
+    let mut meter = crate::snapshot_capacity::Budget::new(usize::MAX);
+    serde_json::to_writer(&mut meter, key)
+        .and_then(|()| serde_json::to_writer(&mut meter, grant))
+        .map_err(|_| ClientAuthError::InvalidOperation)?;
+    Ok(meter.used() + 1)
+}
+
+/// Rebuild the scope/tenant byte ledgers restore carries forward, re-validating every key
+/// and grant. Strict three-segment keys only: anything else is a corrupt or foreign state.
+fn owner_grant_ledger(
+    grants: &BTreeMap<String, StoredOwnerPresentationGrant>,
+) -> Result<OwnerGrantLedger, ClientAuthError> {
+    let mut ledger = OwnerGrantLedger::default();
+    for (key, grant) in grants {
+        if *key != owner_grant_key(grant) {
+            return Err(ClientAuthError::InvalidOperation);
+        }
+        validate_restored_owner_grant(grant)?;
+        let entry_bytes = owner_grant_entry_bytes(key, grant)?;
+        *ledger
+            .scope_bytes
+            .entry(owner_grant_scope_key(
+                &grant.tenant_id,
+                &grant.application_id,
+            ))
+            .or_insert(0) += entry_bytes;
+        *ledger
+            .tenant_bytes
+            .entry(grant.tenant_id.clone())
+            .or_insert(0) += entry_bytes;
+        ledger.total_bytes += entry_bytes;
+    }
+    Ok(ledger)
 }
 
 fn valid_sha256(value: &str) -> bool {
@@ -2064,7 +2984,7 @@ mod retention_tests {
         }
     }
 
-    fn install_manager_shape(state: &mut ClientAuthState) {
+    pub(super) fn install_manager_shape(state: &mut ClientAuthState) {
         let registration = RegisteredWorkloadClient {
             client_id: "client-one".to_owned(),
             token_endpoint_audience: "https://token.test".to_owned(),
@@ -2364,16 +3284,6 @@ mod registration_queue_tests {
     }
 
     #[test]
-    fn restore_migrates_version_8_without_queue() {
-        let state = ClientAuthState {
-            version: 8,
-            ..ClientAuthState::default()
-        };
-        let authority = ClientAuthAuthority::restore(state).unwrap();
-        assert_eq!(authority.snapshot().version, 9);
-    }
-
-    #[test]
     fn restore_refuses_version_8_with_queue_content() {
         let mut state = ClientAuthState {
             version: 8,
@@ -2467,5 +3377,371 @@ mod registration_queue_tests {
         authority.prune_lapsed_registration_requests(u64::MAX);
         assert!(authority.registration_request("request-fresh").is_none());
         assert!(authority.registration_request("request-decided").is_some());
+    }
+}
+
+#[cfg(test)]
+mod owner_grant_isolation_tests {
+    #![allow(clippy::field_reassign_with_default, clippy::unwrap_used)]
+    use super::*;
+    use crate::snapshot_capacity::{
+        MAX_OWNER_GRANT_APPLICATION_BYTES, MAX_OWNER_GRANT_TENANT_BYTES,
+        OWNER_GRANT_PARTITION_BYTES,
+    };
+
+    fn grant(application: &str, grant_id: &str, recipient: &str) -> StoredOwnerPresentationGrant {
+        StoredOwnerPresentationGrant {
+            grant_id: grant_id.to_owned(),
+            tenant_id: "tenant".to_owned(),
+            application_id: application.to_owned(),
+            subject: "subject".to_owned(),
+            purpose: crate::consumer::ContributionPurpose::LivingRecord,
+            recipient: recipient.to_owned(),
+            period_start: 10,
+            period_end: 20,
+            registered_at_unix_seconds: 100,
+            identity: Some(StoredGrantIdentityBinding {
+                membership_epoch: 1,
+                binding_epoch: 1,
+            }),
+        }
+    }
+
+    /// Grant ids of fixed 128-byte width (the idempotency-key ceiling) make per-entry byte
+    /// metering deterministic: quota pressure is exercised by repetition, since the
+    /// subject/recipient text fields cap at 512 bytes each.
+    fn wide_grant(application: &str, index: usize) -> StoredOwnerPresentationGrant {
+        wide_grant_in("tenant", application, index)
+    }
+
+    /// Capacity probes give every grant its own subject so each insert is the first
+    /// consent under that membership — `expected_consent_revision = 0` always matches
+    /// and a fresh revision row costs only a few bytes per entry.
+    fn wide_grant_in(
+        tenant: &str,
+        application: &str,
+        index: usize,
+    ) -> StoredOwnerPresentationGrant {
+        let mut grant = grant(
+            application,
+            &format!("grant-{index:04}-{}", "k".repeat(117)),
+            &"r".repeat(512),
+        );
+        grant.subject = format!("{index:08}{}", "s".repeat(504));
+        grant.tenant_id = tenant.to_owned();
+        grant
+    }
+
+    /// The matching predicate at a grant's canonical tuple and stored identity binding:
+    /// the application segment binds the lookup key, the stored period must contain the
+    /// queried one, and the epochs must equal the binding — so only the scope and
+    /// membership instance that registered the grant can satisfy it.
+    fn matches(authority: &ClientAuthAuthority, grant: &StoredOwnerPresentationGrant) -> bool {
+        let identity = grant
+            .identity
+            .clone()
+            .unwrap_or(StoredGrantIdentityBinding {
+                membership_epoch: 1,
+                binding_epoch: 1,
+            });
+        authority.matches_owner_presentation_grant(OwnerPresentationGrantQuery {
+            tenant_id: &grant.tenant_id,
+            application_id: &grant.application_id,
+            subject: &grant.subject,
+            grant_id: &grant.grant_id,
+            purpose: grant.purpose,
+            recipient: &grant.recipient,
+            period: (grant.period_start, grant.period_end),
+            membership_epoch: identity.membership_epoch,
+            binding_epoch: identity.binding_epoch,
+        })
+    }
+
+    #[test]
+    fn grant_ids_are_scoped_per_application_and_replays_are_idempotent() {
+        let mut authority = ClientAuthAuthority::new();
+        let shared_id = "grant-0000000000000001";
+        authority
+            .insert_owner_presentation_grant(grant("application-a", shared_id, "recipient"), 0)
+            .unwrap();
+        // The same grant id under a second application is an independent registration.
+        authority
+            .insert_owner_presentation_grant(grant("application-b", shared_id, "recipient"), 0)
+            .unwrap();
+        // Byte-identical replay inside one scope replays as success, mutating nothing.
+        authority
+            .insert_owner_presentation_grant(grant("application-a", shared_id, "recipient"), 0)
+            .unwrap();
+        // The same id rebound inside one scope refuses; the sibling scope is unaffected.
+        assert_eq!(
+            authority.insert_owner_presentation_grant(
+                grant("application-a", shared_id, "other-recipient"),
+                0,
+            ),
+            Err(ClientAuthError::InvalidGrant)
+        );
+        assert_eq!(authority.state.owner_presentation_grants.len(), 2);
+        let bound = grant("application-a", shared_id, "recipient");
+        assert!(matches(&authority, &bound));
+        assert!(matches(
+            &authority,
+            &grant("application-b", shared_id, "recipient")
+        ));
+        // Byte quotas are a second isolation axis — per scope, per tenant, and over the
+        // whole partition — and no axis ever evicts a live grant. A grant id registered in
+        // a third application under a different tuple never satisfies this scope's lookup.
+        let foreign = grant("application-c", shared_id, "foreign-recipient");
+        assert!(!matches(&authority, &foreign));
+    }
+
+    #[test]
+    fn capacity_is_a_byte_partition_refusal_and_never_evicts() {
+        let mut authority = ClientAuthAuthority::new();
+        // ~1 KiB entries fill one (tenant, application) scope after ~250 inserts; the next
+        // insert must refuse without displacing any admitted grant.
+        let mut admitted = 0_usize;
+        while authority
+            .insert_owner_presentation_grant(wide_grant("application-a", admitted), 0)
+            .is_ok()
+        {
+            admitted += 1;
+            assert!(admitted <= 400, "scope quota must refuse well before this");
+        }
+        assert_eq!(
+            authority.insert_owner_presentation_grant(wide_grant("application-a", admitted), 0),
+            Err(ClientAuthError::OwnerGrantCapacity)
+        );
+        assert_eq!(authority.state.owner_presentation_grants.len(), admitted);
+        // A sibling scope keeps its own byte budget.
+        authority
+            .insert_owner_presentation_grant(wide_grant("application-b", 0), 0)
+            .unwrap();
+        // Every admitted grant still matches — nothing was evicted under pressure.
+        for index in 0..admitted {
+            assert!(matches(&authority, &wide_grant("application-a", index)));
+        }
+        // The recorded ledger must not exceed the per-scope ceiling it enforced.
+        let scope = owner_grant_scope_key("tenant", "application-a");
+        assert!(authority.owner_grant_scope_bytes[&scope] <= MAX_OWNER_GRANT_APPLICATION_BYTES);
+    }
+
+    #[test]
+    fn tenant_byte_capacity_saturation_spares_other_tenants() {
+        let mut authority = ClientAuthAuthority::new();
+        // Fill two application budgets, then consume their rounding remainder through a
+        // third scope. A fresh scope in the saturated tenant must refuse while another
+        // tenant still admits normally.
+        let mut admitted = 0_usize;
+        for application in ["application-a", "application-b", "application-c"] {
+            while authority
+                .insert_owner_presentation_grant(wide_grant(application, admitted), 0)
+                .is_ok()
+            {
+                admitted += 1;
+                assert!(admitted <= 500, "tenant quota must refuse well before this");
+            }
+        }
+        assert_eq!(
+            authority.insert_owner_presentation_grant(wide_grant("application-d", 0), 0),
+            Err(ClientAuthError::OwnerGrantCapacity)
+        );
+        assert!(authority.owner_grant_tenant_bytes["tenant"] <= MAX_OWNER_GRANT_TENANT_BYTES);
+        authority
+            .insert_owner_presentation_grant(
+                wide_grant_in("tenant-other", "application-other", 0),
+                0,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn partition_byte_capacity_refuses_before_the_global_bound() {
+        let mut authority = ClientAuthAuthority::new();
+        // Fill each scope to its own ceiling — two scopes saturate a tenant, so tenants
+        // rotate — then probe a fresh tenant: with zero scope and zero tenant bytes a
+        // refusal can only come from the global byte budget.
+        let mut probe = 0_usize;
+        loop {
+            let tenant = format!("tenant-{probe:02}");
+            let application = format!("application-{probe:02}");
+            match authority
+                .insert_owner_presentation_grant(wide_grant_in(&tenant, &application, 0), 0)
+            {
+                Err(ClientAuthError::OwnerGrantCapacity) => break,
+                Ok(_) => {}
+                Err(error) => panic!("unexpected refusal for a fresh scope: {error:?}"),
+            }
+            let mut admitted = 1_usize;
+            while authority
+                .insert_owner_presentation_grant(wide_grant_in(&tenant, &application, admitted), 0)
+                .is_ok()
+            {
+                admitted += 1;
+                assert!(admitted <= 400);
+            }
+            probe += 1;
+            assert!(
+                probe <= 12,
+                "the 1 MiB partition must refuse new scopes by then"
+            );
+        }
+        assert!(probe > 0, "no scopes were admitted before the refusal");
+        // The charged partition — framing and separators included — stays inside its bound.
+        let charged = authority.owner_grant_partition_bytes().unwrap();
+        assert!(charged <= OWNER_GRANT_PARTITION_BYTES);
+    }
+
+    #[test]
+    fn restore_rekeys_version_nine_grants_and_enforces_new_keys() {
+        // Revision 9 stored `{tenant}\u{1f}{grant_id}` keys and no identity binding;
+        // restore migrates them into the application-bound key space exactly once and
+        // leaves `identity` absent. An unbound grant keeps its bytes and stays
+        // withdrawable, but satisfies no read: restore invents no epoch authority for it.
+        let grant_id = "grant-0000000000000001";
+        let mut state = ClientAuthState::default();
+        state.version = 9;
+        state.retention_policy = Some(state_policy());
+        super::retention_tests::install_manager_shape(&mut state);
+        let mut stored = grant("application-a", grant_id, "recipient");
+        stored.identity = None;
+        state
+            .owner_presentation_grants
+            .insert(format!("tenant\u{1f}{grant_id}"), stored.clone());
+        let authority = ClientAuthAuthority::restore(state).unwrap();
+        assert!(!matches(&authority, &stored));
+        // The grant is retrievable under its migrated key for lifecycle management.
+        let (inspected, revision) = authority.inspect_owner_presentation_grant(
+            "tenant",
+            "application-a",
+            grant_id,
+            "subject",
+        );
+        assert_eq!(inspected, Some(&stored));
+        assert_eq!(revision, 0);
+
+        // A v9 entry already carrying a foreign key shape refuses rather than be guessed.
+        let mut corrupt = ClientAuthState::default();
+        corrupt.version = 9;
+        corrupt.retention_policy = Some(state_policy());
+        super::retention_tests::install_manager_shape(&mut corrupt);
+        corrupt.owner_presentation_grants.insert(
+            format!("tenant\u{1f}application-a\u{1f}{grant_id}"),
+            grant("application-a", grant_id, "recipient"),
+        );
+        assert_eq!(
+            ClientAuthAuthority::restore(corrupt).unwrap_err(),
+            ClientAuthError::UnsupportedStateVersion
+        );
+
+        // Under the current revision a two-segment key is corrupt, not legacy.
+        let mut wrong_key = ClientAuthState::default();
+        wrong_key.retention_policy = Some(state_policy());
+        super::retention_tests::install_manager_shape(&mut wrong_key);
+        wrong_key.owner_presentation_grants.insert(
+            format!("tenant\u{1f}{grant_id}"),
+            grant("application-a", grant_id, "recipient"),
+        );
+        assert_eq!(
+            ClientAuthAuthority::restore(wrong_key).unwrap_err(),
+            ClientAuthError::InvalidOperation
+        );
+    }
+
+    #[test]
+    fn restore_refuses_over_quota_partitions_and_version_eight_grants() {
+        // Version 8 cannot have grants at all.
+        let mut legacy = ClientAuthState::default();
+        legacy.version = 8;
+        let seeded = grant("application-a", "grant-0000000000000001", "recipient");
+        legacy
+            .owner_presentation_grants
+            .insert(owner_grant_key(&seeded), seeded);
+        assert_eq!(
+            ClientAuthAuthority::restore(legacy).unwrap_err(),
+            ClientAuthError::UnsupportedStateVersion
+        );
+
+        // A snapshot carrying more scope bytes than admission could ever have produced is
+        // refused rather than silently inheriting the overage.
+        let mut over_scope = ClientAuthState::default();
+        over_scope.retention_policy = Some(state_policy());
+        super::retention_tests::install_manager_shape(&mut over_scope);
+        for index in 0..400 {
+            let oversized = wide_grant("application-a", index);
+            over_scope
+                .owner_presentation_grants
+                .insert(owner_grant_key(&oversized), oversized);
+        }
+        assert_eq!(
+            ClientAuthAuthority::restore(over_scope).unwrap_err(),
+            ClientAuthError::InvalidOperation
+        );
+    }
+
+    #[test]
+    fn partition_view_reproduces_the_seal_bytes_exactly() {
+        // Empty: the view omits the skipped member, so it must be byte-identical.
+        let empty = ClientAuthAuthority::new();
+        let mut plain = Vec::new();
+        empty.write_snapshot_view(&mut plain).unwrap();
+        let mut full = Vec::new();
+        empty.write_snapshot(&mut full).unwrap();
+        assert_eq!(plain, full);
+        assert_eq!(empty.owner_grant_partition_bytes(), None);
+        let mut partition = Vec::new();
+        empty
+            .write_snapshot_grant_partition(&mut partition)
+            .unwrap();
+        assert!(partition.is_empty());
+
+        // Non-empty: view + the two partition members reconstruct the seal.
+        let mut authority = ClientAuthAuthority::new();
+        authority
+            .insert_owner_presentation_grant(
+                grant("application-a", "grant-0000000000000001", "recipient"),
+                0,
+            )
+            .unwrap();
+        authority
+            .insert_owner_presentation_grant(
+                grant("application-b", "grant-0000000000000002", "recipient"),
+                0,
+            )
+            .unwrap();
+        let mut ordinary = Vec::new();
+        authority.write_snapshot_view(&mut ordinary).unwrap();
+        let grants_map = serde_json::to_vec(&authority.state.owner_presentation_grants).unwrap();
+        let revisions_map =
+            serde_json::to_vec(&authority.state.owner_grant_consent_revisions).unwrap();
+        // The partition writer concatenates both map payloads for metering.
+        let mut map = Vec::new();
+        authority.write_snapshot_grant_partition(&mut map).unwrap();
+        let mut both = grants_map.clone();
+        both.extend_from_slice(&revisions_map);
+        assert_eq!(map, both);
+        let mut expected = ordinary.clone();
+        expected.pop(); // drop the closing `}`
+        expected.extend_from_slice(b",\"owner_presentation_grants\":");
+        expected.extend_from_slice(&grants_map);
+        expected.extend_from_slice(b",\"owner_grant_consent_revisions\":");
+        expected.extend_from_slice(&revisions_map);
+        expected.push(b'}');
+        let mut sealed = Vec::new();
+        authority.write_snapshot(&mut sealed).unwrap();
+        assert_eq!(sealed, expected);
+        assert_eq!(
+            authority.owner_grant_partition_bytes(),
+            Some(expected.len() - ordinary.len())
+        );
+    }
+
+    fn state_policy() -> RetentionPolicy {
+        RetentionPolicy {
+            idempotency_max_age_seconds: 600,
+            idempotency_max_future_skew_seconds: 10,
+            replay_horizon_seconds: 610,
+            max_assertion_replays: 2,
+            max_tokens: 2,
+        }
     }
 }

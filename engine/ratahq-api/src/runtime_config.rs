@@ -91,6 +91,11 @@ pub(crate) struct RuntimeConfigFile {
     pub(crate) assurance_catalog: AssuranceCatalog,
     pub(crate) max_authentication_fact_age_seconds: u64,
     pub(crate) provider_routes: Vec<ProviderRoute>,
+    /// The governed contextual-evidence serving catalog for the derivation routes. Absent
+    /// or empty means those routes refuse as unconfigured; populated catalogs require the
+    /// matching evidence custody below.
+    #[serde(default)]
+    pub(crate) contextual_evidence: ratahq_service::ContextualEvidenceCatalog,
 }
 pub(crate) struct BootstrapReferences {
     pub(crate) custody_bundle: FileReference,
@@ -122,6 +127,7 @@ impl RuntimeConfigFile {
             assurance_catalog,
             max_authentication_fact_age_seconds: 300,
             provider_routes: Vec::new(),
+            contextual_evidence: ratahq_service::ContextualEvidenceCatalog::default(),
         }
     }
 }
@@ -171,6 +177,31 @@ pub(crate) struct CustodyBundle {
     pub(crate) registry_snapshot: String,
     pub(crate) session_signing_key_id: String,
     pub(crate) handle_derivation_key: String,
+    /// Optional evidence custody: the ledger attestation secret and per-tenant continuity
+    /// governor seeds that seal derivation manifests. Absent disables the served boundary.
+    #[serde(default)]
+    pub(crate) evidence: Option<EvidenceCustodyBundle>,
+}
+
+/// Evidence custody: one service-held attestation secret plus per-tenant signing seeds for
+/// the continuity governors that seal manifests and authenticate influence groupings.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EvidenceCustodyBundle {
+    /// 64-hex secret that MAC-authenticates stored evidence rows.
+    #[serde(default)]
+    pub(crate) attestation_secret: Option<String>,
+    /// Per-tenant continuity-governor seeds; at most one per tenant.
+    #[serde(default)]
+    pub(crate) continuity_governor_signing_seeds: Vec<TenantSeed>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TenantSeed {
+    pub(crate) tenant_id: String,
+    /// 64-hex 32-byte signing seed.
+    pub(crate) seed: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -342,6 +373,38 @@ fn load(config_path: &Path, database_url: String) -> Result<LoadedRuntime, Runti
         provider_routes.register(route);
     }
 
+    let evidence_custody = match custody.evidence.as_ref() {
+        Some(bundle) => {
+            let attestation = bundle
+                .attestation_secret
+                .as_deref()
+                .map(|hex| decode_secret(hex, "evidence attestation"))
+                .transpose()?;
+            let mut tenants = std::collections::BTreeSet::new();
+            let mut seeds = Vec::with_capacity(bundle.continuity_governor_signing_seeds.len());
+            for entry in &bundle.continuity_governor_signing_seeds {
+                let tenant = ratahq_tenancy::domain::TenantId::new(entry.tenant_id.clone())
+                    .map_err(|_| {
+                        RuntimeConfigError::new("evidence custody tenant id is invalid")
+                    })?;
+                if !tenants.insert(tenant.clone()) {
+                    return Err(RuntimeConfigError::new(
+                        "evidence custody duplicates a tenant governor seed",
+                    ));
+                }
+                seeds.push(ratahq_service::GovernorSeedMaterial {
+                    tenant_id: tenant,
+                    seed: decode_secret(&entry.seed, "evidence governor seed")?,
+                });
+            }
+            ratahq_service::EvidenceCustodyMaterial {
+                attestation_secret: attestation,
+                governor_signing_seeds: seeds,
+            }
+        }
+        None => ratahq_service::EvidenceCustodyMaterial::default(),
+    };
+
     let management_bootstrap = InitialManagementAuthority::from(management);
     let expected_token_audience = format!(
         "{}/api/v1/token",
@@ -404,7 +467,9 @@ fn load(config_path: &Path, database_url: String) -> Result<LoadedRuntime, Runti
                 )?,
                 registry_snapshot: decode_secret(&custody.registry_snapshot, "registry snapshot")?,
                 session_signing_key_id: custody.session_signing_key_id,
+                evidence: evidence_custody,
             },
+            contextual_evidence: config.contextual_evidence,
             assurance_catalog: config.assurance_catalog,
             max_authentication_fact_age_seconds: config.max_authentication_fact_age_seconds,
             provider_routes,
@@ -580,7 +645,10 @@ fn secret_error(label: &'static str) -> RuntimeConfigError {
         "authz snapshot" => RuntimeConfigError::new("authz snapshot key is invalid"),
         "session signing" => RuntimeConfigError::new("session signing key is invalid"),
         "directory snapshot" => RuntimeConfigError::new("directory snapshot key is invalid"),
-        _ => RuntimeConfigError::new("registry snapshot key is invalid"),
+        "registry snapshot" => RuntimeConfigError::new("registry snapshot key is invalid"),
+        "evidence attestation" => RuntimeConfigError::new("evidence attestation key is invalid"),
+        "evidence governor seed" => RuntimeConfigError::new("evidence governor seed is invalid"),
+        _ => RuntimeConfigError::new("custody secret is invalid"),
     }
 }
 

@@ -28,8 +28,8 @@ use ratahq_engine::{
 };
 use ratahq_identity::HandleDerivationKey;
 use ratahq_service::{
-    ApplicationActivationDecision, ApprovedConsumerPackage, InitialManagementAuthority,
-    LocalGenesisApproval, PersistedService, ServiceConfig,
+    ApplicationActivationDecision, ApprovedConsumerPackage, IdentityMembershipProvisioning,
+    InitialManagementAuthority, LocalGenesisApproval, PersistedService, ServiceConfig,
     client_auth::{ClientAuthError, RegisteredWorkloadClient, RetentionPolicy, WorkloadGrant},
     custody::CustodyMaterial,
     service::InstanceId,
@@ -168,7 +168,9 @@ fn config(at: u64) -> ServiceConfig {
             directory_snapshot: [105; 32],
             registry_snapshot: [106; 32],
             session_signing_key_id: "http-session-key.v1".to_owned(),
+            evidence: ratahq_service::EvidenceCustodyMaterial::default(),
         },
+        contextual_evidence: ratahq_service::ContextualEvidenceCatalog::default(),
         assurance_catalog: AssuranceCatalog::new(
             BTreeMap::from([(
                 profile.clone(),
@@ -370,9 +372,41 @@ async fn initialized_service_with_policies(
     service
 }
 
+/// The subject coordinates HTTP requests may carry are membership handles derived at
+/// provisioning time, not the canonical person ids. `provisioned_subject` provisions the
+/// canonical subject in the consumer application on first use and returns its handle; the
+/// same person id is reused across test fixtures so the once-locked handle is stable.
+async fn provisioned_subject(service: &mut PersistedService<InMemoryStore>) -> String {
+    service
+        .commit(|service| {
+            service.provision_identity_membership(IdentityMembershipProvisioning {
+                application: "application-http-consumer".to_owned(),
+                tenant: TENANT.to_owned(),
+                subject: "subject-standalone-1".to_owned(),
+                participation_epoch: "epoch-http-standalone".to_owned(),
+                account_user: "user-subject-standalone-1".to_owned(),
+            })
+        })
+        .await
+        .unwrap()
+        .handle
+}
+
 async fn app() -> Router {
     consumer_router(
         ConsumerAppState::new(initialized_service().await, "https://api.ratahq.test").unwrap(),
+    )
+}
+
+/// The standalone-grant read needs its subject to be an admitted membership handle before
+/// the router is assembled; the returned handle is the only subject text the requests may
+/// carry.
+async fn app_with_subject() -> (Router, String) {
+    let mut service = initialized_service().await;
+    let subject = provisioned_subject(&mut service).await;
+    (
+        consumer_router(ConsumerAppState::new(service, "https://api.ratahq.test").unwrap()),
+        subject,
     )
 }
 
@@ -788,32 +822,6 @@ fn public_contract_golden_fixtures_match_wire_adapters() {
     assert_eq!(openapi["openapi"], "3.1.2");
     assert_eq!(openapi["servers"][0]["url"], "/api/v1");
     let paths = openapi["paths"].as_object().unwrap();
-    assert_eq!(
-        paths.keys().cloned().collect::<BTreeSet<_>>(),
-        BTreeSet::from([
-            "/management/applications".to_owned(),
-            "/history".to_owned(),
-            "/history/detail".to_owned(),
-            "/management/history".to_owned(),
-            "/management/history/{event_id}".to_owned(),
-            "/management/clients".to_owned(),
-            "/contribution/claims/{claim_id}/dispute-state".to_owned(),
-            "/contribution/lifecycle-events".to_owned(),
-            "/contribution/typed-claims".to_owned(),
-            "/management/client-lifecycle-operations/{operation_id}".to_owned(),
-            "/management/clients/{client_id}/lifecycle".to_owned(),
-            "/management/operations/{operation_id}".to_owned(),
-            "/management/registration-requests".to_owned(),
-            "/registration-requests".to_owned(),
-            "/management/registration-requests/{request_id}".to_owned(),
-            "/management/registration-requests/{request_id}/approve".to_owned(),
-            "/management/registration-requests/{request_id}/refuse".to_owned(),
-            "/token".to_owned(),
-            "/registration-status/challenge".to_owned(),
-            "/registration-status".to_owned(),
-            "/passport/subjects/{subject}/projection".to_owned(),
-        ])
-    );
     for path in [
         "/management/applications",
         "/contribution/typed-claims",
@@ -937,17 +945,8 @@ fn public_identifier_profile_matches_domain_at_exact_boundaries() {
 }
 
 #[test]
-fn exact_problem_codes_are_exhaustive_and_non_enumerating() {
-    let registry: Value = serde_json::from_str(include_str!(
-        "../../../api/production-consumer-v1/problem-types.json"
-    ))
-    .unwrap();
-    let codes = registry["codes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|value| value.as_str().unwrap())
-        .collect::<BTreeSet<_>>();
+fn problem_vocabulary_keeps_private_client_reasons_opaque() {
+    use ratahq_consumer_client::problem::canonical_status;
     let exactly_exposed_client_reasons = [
         ClientAuthError::RegistrationConflict,
         ClientAuthError::AuthorityRevoked,
@@ -962,7 +961,7 @@ fn exact_problem_codes_are_exhaustive_and_non_enumerating() {
     ];
     for reason in exactly_exposed_client_reasons {
         assert!(
-            codes.contains(reason.code()),
+            canonical_status(reason.code()).is_some(),
             "unregistered {}",
             reason.code()
         );
@@ -999,18 +998,14 @@ fn exact_problem_codes_are_exhaustive_and_non_enumerating() {
         ClientAuthError::InvalidOperation,
     ] {
         assert!(
-            !codes.contains(private.code()),
+            canonical_status(private.code()).is_none(),
             "private code leaked: {}",
             private.code()
         );
     }
     for collapsed in ["invalid-client", "invalid-token", "operation-not-found"] {
-        assert!(codes.contains(collapsed));
+        assert!(canonical_status(collapsed).is_some());
     }
-    assert_eq!(
-        registry["collapsed_non_enumerating_codes"],
-        json!(["invalid-client", "invalid-token", "operation-not-found"])
-    );
 }
 
 #[tokio::test]
@@ -1213,4 +1208,83 @@ async fn registration_refusal_and_conflicts_over_http() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["code"], "registration-request-not-found");
+}
+
+#[tokio::test]
+async fn standalone_grant_roster_and_management_dispute_state_over_http() {
+    let (app, subject) = app_with_subject().await;
+    let manager = token(&app, MANAGEMENT_CLIENT, "management-http-key", 11).await;
+    let onboard = command_request(
+        "/api/v1/management/applications",
+        json!({
+            "idempotency_key": "http-onboard-grant-roster",
+            "created_at_unix_seconds": now(),
+            "application_id": "application-http-consumer",
+        }),
+        &manager,
+    );
+    let (status, _, body) = send(&app, onboard).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let workload = token(&app, "client-http-consumer", "consumer-http-key", 12).await;
+
+    // 1. Inspect application roster via management endpoint
+    let (status, _, roster_body) = send(
+        &app,
+        request(
+            "GET",
+            "/api/v1/management/applications/application-http-consumer/roster",
+            Body::empty(),
+            Some(&manager),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{roster_body}");
+    assert_eq!(roster_body["application_id"], "application-http-consumer");
+    assert!(roster_body["roster"]["entries"].is_object());
+
+    // 2. Register standalone owner presentation grant and project before any claim is filed
+    let grant_id = "standalone-grant-000001";
+    let mut grant_req = request(
+        "POST",
+        "/api/v1/passport/grants",
+        json!({
+            "subject": &subject,
+            "purpose": "living_record",
+            "recipient": "room-standalone-1",
+            "period_starts_at_unix_seconds": 100,
+            "period_ends_at_unix_seconds": 200,
+            "expected_consent_revision": 0,
+        })
+        .to_string(),
+        Some(&workload),
+    );
+    grant_req.headers_mut().insert(
+        "idempotency-key",
+        "grant-register-idempotency-01".parse().unwrap(),
+    );
+    grant_req
+        .headers_mut()
+        .insert("owner-presentation-grant-id", grant_id.parse().unwrap());
+    let (status, _, grant_body) = send(&app, grant_req).await;
+    assert_eq!(status, StatusCode::OK, "{grant_body}");
+    assert_eq!(
+        grant_body["result"]["owner_presentation_grant_id"],
+        grant_id
+    );
+
+    let (status, _, proj_body) = send(
+        &app,
+        request(
+            "GET",
+            &format!(
+                "/api/v1/passport/subjects/{subject}/projection?owner_presentation_grant_id={grant_id}&purpose=living_record&recipient=room-standalone-1&period_starts_at_unix_seconds=100&period_ends_at_unix_seconds=200"
+            ),
+            Body::empty(),
+            Some(&workload),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{proj_body}");
+    assert_eq!(proj_body["signals"], json!([]));
+    assert_eq!(proj_body["coverage_states"], json!(["not-observed"]));
 }

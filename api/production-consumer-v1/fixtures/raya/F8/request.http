@@ -1,3 +1,0 @@
-GET /api/v1/passport/subjects/raya%3A%2F%2Forang%2Fayu/projection?owner_presentation_grant_id=raya-owner-grant-contribution-2026&purpose=living_record&recipient=raya%3A%2F%2Fruang%2Fkapur-baru&period_starts_at_unix_seconds=1788516000&period_ends_at_unix_seconds=1788523200 HTTP/1.1
-Authorization: Bearer <authenticated-consumer-token>
-Accept: application/json

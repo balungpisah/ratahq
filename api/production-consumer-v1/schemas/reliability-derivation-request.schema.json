@@ -1,0 +1,136 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:reliability-derivation-request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["key", "declarations"],
+  "properties": {
+    "key": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source_continuity",
+        "assessment_meaning",
+        "direction",
+        "context_id",
+        "vocabulary_pack_id",
+        "vocabulary_pack_version",
+        "mapping_set_id",
+        "mapping_set_version",
+        "outcome_type",
+        "protocol_id",
+        "calculation_epoch"
+      ],
+      "properties": {
+        "source_continuity": {"type": "string", "pattern": "^[0-9a-f]{32}$", "description": "Membership handle of the derivation subject; it must resolve to an Active membership in the calling workload's application."},
+        "assessment_meaning": {"enum": ["observation", "inferred-capability", "collaboration-willingness"]},
+        "direction": {"enum": ["favorable", "adverse"]},
+        "context_id": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/identifier"},
+        "vocabulary_pack_id": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/identifier"},
+        "vocabulary_pack_version": {"type": "integer", "minimum": 1},
+        "mapping_set_id": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/identifier"},
+        "mapping_set_version": {"type": "integer", "minimum": 1},
+        "outcome_type": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/identifier"},
+        "protocol_id": {"type": "string", "minLength": 1},
+        "calculation_epoch": {"type": "integer", "minimum": 1}
+      }
+    },
+    "declarations": {
+      "type": "array",
+      "maxItems": 1024,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["schema_version", "content", "content_digest"],
+        "properties": {
+          "schema_version": {"type": "string", "minLength": 1},
+          "content": {"$ref": "#/$defs/declarationContent"},
+          "content_digest": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/digest"}
+        }
+      }
+    },
+    "mapping_hops": {"type": "integer", "minimum": 0, "default": 0}
+  },
+  "$defs": {
+    "declarationContent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_id",
+        "declared_at_unix_seconds",
+        "source_continuity",
+        "assessment_meaning",
+        "direction",
+        "context",
+        "mapping_set_id",
+        "mapping_set_version",
+        "outcome_type",
+        "assessment_id",
+        "assessment_digest",
+        "outcome_id",
+        "outcome_digest",
+        "resolution_id",
+        "resolution_digest",
+        "canonical_dependency",
+        "predeclared_binary_interpretation",
+        "maturity_horizon_seconds",
+        "mature_unresolved_trials_count_toward_coverage",
+        "adequate_authority",
+        "treatment_recorded",
+        "confounding_bounded",
+        "censoring_bounded",
+        "positivity_adequate",
+        "selective_resolution_bounded",
+        "contest_stable",
+        "context_protocol_authority_stable",
+        "passport_output_independent",
+        "current_event_independent",
+        "sensitivity_stable"
+      ],
+      "properties": {
+        "protocol_id": {"type": "string", "minLength": 1},
+        "declared_at_unix_seconds": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/unixSeconds"},
+        "source_continuity": {"type": "string", "minLength": 1},
+        "assessment_meaning": {"enum": ["observation", "inferred-capability", "collaboration-willingness"]},
+        "direction": {"enum": ["favorable", "adverse"]},
+        "context": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["context_id", "vocabulary_pack_id", "vocabulary_pack_version"],
+          "properties": {
+            "context_id": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/identifier"},
+            "vocabulary_pack_id": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/identifier"},
+            "vocabulary_pack_version": {"type": "integer", "minimum": 1}
+          }
+        },
+        "mapping_set_id": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/identifier"},
+        "mapping_set_version": {"type": "integer", "minimum": 1},
+        "outcome_type": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/identifier"},
+        "assessment_id": {"type": "string", "minLength": 1},
+        "assessment_digest": {"type": "string"},
+        "outcome_id": {"type": "string", "minLength": 1},
+        "outcome_digest": {"type": "string"},
+        "resolution_id": {"type": "string", "minLength": 1},
+        "resolution_digest": {
+          "type": "string",
+          "description": "May be empty only when the authenticated calculation cut contains no qualifying active resolution for this assessment. Otherwise outcome and resolution bindings must match the sole active resolution in this application that occurred before the cutoff and was ingested at or before it; multiple qualifying resolutions refuse derivation."
+        },
+        "canonical_dependency": {"type": "string", "minLength": 1},
+        "predeclared_binary_interpretation": {"type": "boolean"},
+        "maturity_horizon_seconds": {"type": "integer", "minimum": 1},
+        "mature_unresolved_trials_count_toward_coverage": {"type": "boolean"},
+        "adequate_authority": {"type": "boolean"},
+        "treatment_recorded": {"type": "boolean"},
+        "confounding_bounded": {"type": "boolean"},
+        "censoring_bounded": {"type": "boolean"},
+        "positivity_adequate": {"type": "boolean"},
+        "selective_resolution_bounded": {"type": "boolean"},
+        "contest_stable": {"type": "boolean"},
+        "context_protocol_authority_stable": {"type": "boolean"},
+        "passport_output_independent": {"type": "boolean"},
+        "current_event_independent": {"type": "boolean"},
+        "sensitivity_stable": {"type": "boolean"}
+      }
+    }
+  }
+}

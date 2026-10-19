@@ -28,7 +28,6 @@ pub struct ShellConfig {
     pub key_id: String,
     pub management_base_url: Option<String>,
     pub operator_token: Option<Vec<u8>>,
-    pub contribution_credential: Option<Credential>,
     pub http_timeout: Duration,
     pub oidc: Option<OidcConfig>,
 }
@@ -77,7 +76,6 @@ impl std::fmt::Debug for ShellConfig {
                 "operator_token",
                 &self.operator_token.as_ref().map(|_| "[REDACTED]"),
             )
-            .field("contribution_credential", &self.contribution_credential)
             .field("http_timeout", &self.http_timeout)
             .field("oidc", &self.oidc)
             .finish()
@@ -137,7 +135,6 @@ impl ShellConfig {
         let credential_path = get("RATAHQ_SHELL_CREDENTIAL")?;
         let management_base_url = get_opt("RATAHQ_SHELL_MANAGEMENT_BASE_URL")?;
         let operator_token_file = get_opt("RATAHQ_SHELL_OPERATOR_TOKEN_FILE")?;
-        let contribution_credential_file = get_opt("RATAHQ_SHELL_CONTRIBUTION_CREDENTIAL")?;
         let timeout_raw = get_opt("RATAHQ_SHELL_HTTP_TIMEOUT_SECONDS")?;
         let oidc_issuer = get_oidc_opt("RATAHQ_SHELL_OIDC_ISSUER")?;
         let oidc_client_id = get_oidc_opt("RATAHQ_SHELL_OIDC_CLIENT_ID")?;
@@ -153,7 +150,6 @@ impl ShellConfig {
             &credential_path,
             management_base_url.as_deref(),
             operator_token_file.as_deref(),
-            contribution_credential_file.as_deref(),
             timeout_raw.as_deref(),
             oidc_issuer.as_deref(),
             oidc_client_id.as_deref(),
@@ -172,7 +168,6 @@ impl ShellConfig {
         credential_path: &str,
         management_base_url: Option<&str>,
         operator_token_file: Option<&str>,
-        contribution_credential_file: Option<&str>,
         timeout_raw: Option<&str>,
         oidc_issuer: Option<&str>,
         oidc_client_id: Option<&str>,
@@ -207,21 +202,6 @@ impl ShellConfig {
         let operator_token = match operator_token_file {
             None => None,
             Some(path) => Some(read_operator_token(path)?),
-        };
-        // Workload credential for the operator's contribution reads (dispute state).
-        // Management tokens carry no contribution scope, so dispute reads mint with
-        // this credential instead. Required exactly when management is configured.
-        if management_base_url.is_some() != contribution_credential_file.is_some() {
-            return Err(ConfigError::Invalid(
-                "RATAHQ_SHELL_MANAGEMENT_BASE_URL and RATAHQ_SHELL_CONTRIBUTION_CREDENTIAL must be set together",
-            ));
-        }
-        let contribution_credential = match contribution_credential_file {
-            None => None,
-            Some(path) => Some(
-                Credential::load(PathBuf::from(path))
-                    .map_err(|_| ConfigError::Invalid("RATAHQ_SHELL_CONTRIBUTION_CREDENTIAL"))?,
-            ),
         };
 
         let http_timeout = match timeout_raw {
@@ -262,7 +242,6 @@ impl ShellConfig {
             key_id: public.key_id,
             management_base_url: management_base_url.map(str::to_owned),
             operator_token,
-            contribution_credential,
             http_timeout,
             oidc,
         })
@@ -299,22 +278,6 @@ impl ShellConfig {
                 self.http_timeout,
             )
             .map_err(|error| client_config_error(&error, "RATAHQ_SHELL_MANAGEMENT_BASE_URL")),
-        )
-    }
-
-    /// Upstream client for the operator's contribution reads, minted with the
-    /// workload credential: management tokens carry no contribution scope.
-    pub fn contribution_client(&self) -> Option<Result<ConsumerClient, ConfigError>> {
-        let mgmt = self.management_base_url.as_deref()?;
-        let credential = self.contribution_credential.clone()?;
-        Some(
-            ConsumerClient::new(
-                mgmt,
-                Some(&self.token_audience),
-                credential,
-                self.http_timeout,
-            )
-            .map_err(|error| client_config_error(&error, "RATAHQ_SHELL_CONTRIBUTION_CREDENTIAL")),
         )
     }
 }
@@ -720,12 +683,6 @@ mod tests {
             std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
         let token = token_path.to_string_lossy().into_owned();
-        let contribution_path = directory.join("contribution-credential.json");
-        Credential::generate("client-contribution", "key-contribution")
-            .unwrap()
-            .save_new(&contribution_path)
-            .unwrap();
-        let contribution = contribution_path.to_string_lossy().into_owned();
         let outcome = ShellConfig::build(
             "127.0.0.1:8890",
             base_url,
@@ -733,7 +690,6 @@ mod tests {
             &credential_path.to_string_lossy(),
             management_base_url,
             management_base_url.map(|_| token.as_str()),
-            management_base_url.map(|_| contribution.as_str()),
             None,
             None,
             None,
@@ -938,7 +894,7 @@ mod tests {
         // Missing everything refuses.
         assert!(
             ShellConfig::build(
-                "", "", "", "", None, None, None, None, None, None, None, None, None, None,
+                "", "", "", "", None, None, None, None, None, None, None, None, None,
             )
             .is_err(),
             "empty listen must fail"
@@ -951,7 +907,6 @@ mod tests {
                 "https://ratahq.internal/api/v1/token",
                 "/nonexistent/cred.json",
                 Some("http://127.0.0.1:18791"),
-                None,
                 None,
                 None,
                 None,
@@ -982,48 +937,9 @@ mod tests {
                 None,
                 None,
                 None,
-                None,
             )
             .is_err()
         );
-        // Management URL without contribution credential refuses.
-        let contrib_dir = std::env::temp_dir().join(format!(
-            "ratahq-shell-config-contrib-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&contrib_dir).unwrap();
-        let contrib_token = contrib_dir.join("operator-token");
-        std::fs::write(&contrib_token, "operator-token-0123456789").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&contrib_token, std::fs::Permissions::from_mode(0o600))
-                .unwrap();
-        }
-        let contrib_token = contrib_token.to_string_lossy().into_owned();
-        assert_eq!(
-            ShellConfig::build(
-                "127.0.0.1:8890",
-                "https://ratahq.internal",
-                "https://ratahq.internal/api/v1/token",
-                "/nonexistent/cred.json",
-                Some("http://127.0.0.1:18791"),
-                Some(contrib_token.as_str()),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-            .unwrap_err(),
-            ConfigError::Invalid(
-                "RATAHQ_SHELL_MANAGEMENT_BASE_URL and RATAHQ_SHELL_CONTRIBUTION_CREDENTIAL must be set together"
-            )
-        );
-        std::fs::remove_dir_all(&contrib_dir).unwrap();
         // Bad timeout refuses.
         assert!(
             ShellConfig::build(
@@ -1031,7 +947,6 @@ mod tests {
                 "https://ratahq.internal",
                 "https://ratahq.internal/api/v1/token",
                 "/nonexistent/cred.json",
-                None,
                 None,
                 None,
                 Some("0"),
@@ -1052,7 +967,6 @@ mod tests {
                 "/nonexistent/cred.json",
                 None,
                 None,
-                None,
                 Some("99999"),
                 None,
                 None,
@@ -1070,7 +984,6 @@ mod tests {
                 "http://ratahq.internal",
                 "https://ratahq.internal/api/v1/token",
                 "/nonexistent/cred.json",
-                None,
                 None,
                 None,
                 None,

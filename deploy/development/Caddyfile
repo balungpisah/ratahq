@@ -107,6 +107,14 @@
 		reverse_proxy ratahq:8791
 	}
 
+	@passport_commands {
+		method POST
+		path /api/v1/passport/grants /api/v1/passport/reliability-derivation /api/v1/passport/room-moderation-projection
+	}
+	handle @passport_commands {
+		reverse_proxy ratahq:8791
+	}
+
 	@claim_dispute {
 		method GET
 		path_regexp claim_dispute ^/api/v1/contribution/claims/.+/dispute-state$
@@ -388,7 +396,7 @@ shell.{$DEVELOPMENT_DOMAIN} {
 
 	@operator_dispute {
 		method GET
-		path_regexp operator_dispute ^/operator/disputes/.+$
+		path_regexp operator_dispute ^/operator/applications/[^/]+/claims/.+/dispute-state$
 	}
 
 	handle @operator_dispute {

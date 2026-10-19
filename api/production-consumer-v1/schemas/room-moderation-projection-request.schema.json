@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:room-moderation-projection-request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["room_id", "grouping", "input"],
+  "properties": {
+    "room_id": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/identifier"},
+    "grouping": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "content", "content_digest", "signature_sha256", "signature_hex"],
+      "properties": {
+        "schema_version": {"type": "string", "minLength": 1},
+        "content": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tenant_id", "application_id", "room_id", "projection_epoch", "frozen_at_unix_seconds", "entries"],
+          "properties": {
+            "tenant_id": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/identifier"},
+            "application_id": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/identifier"},
+            "room_id": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/identifier"},
+            "projection_epoch": {"type": "integer", "minimum": 1},
+            "frozen_at_unix_seconds": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/unixSeconds"},
+            "entries": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["membership_handle", "principal_group_id", "reciprocal_group_id"],
+                "properties": {
+                  "membership_handle": {"type": "string", "minLength": 1},
+                  "principal_group_id": {"type": "string", "minLength": 1},
+                  "reciprocal_group_id": {"type": "string", "minLength": 1}
+                }
+              }
+            }
+          }
+        },
+        "content_digest": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/digest"},
+        "signature_sha256": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/digest"},
+        "signature_hex": {"type": "string", "maxLength": 1048576}
+      }
+    },
+    "input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["projection_epoch", "weights_frozen_at_unix_seconds", "voting_opens_at_unix_seconds", "participants", "snapshots"],
+      "properties": {
+        "projection_epoch": {"type": "integer", "minimum": 1},
+        "weights_frozen_at_unix_seconds": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/unixSeconds"},
+        "voting_opens_at_unix_seconds": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/unixSeconds"},
+        "participants": {"type": "array", "minItems": 1, "maxItems": 1024, "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+        "snapshots": {"type": "array", "maxItems": 1024, "items": {"$ref": "urn:ratahq:production-consumer-v1:reliability-derivation-response"}}
+      }
+    }
+  }
+}

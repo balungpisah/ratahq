@@ -7,7 +7,7 @@ defmodule RatahqConsumer.Error do
   and `request_id` for support. Local failures carry a `:reason` only.
   """
 
-  defexception [:message, :code, :status, :type, :request_id, :reason]
+  defexception [:message, :code, :status, :type, :request_id, :retry_after, :reason]
 
   @type t :: %__MODULE__{
           message: String.t(),
@@ -15,11 +15,12 @@ defmodule RatahqConsumer.Error do
           status: non_neg_integer() | nil,
           type: String.t() | nil,
           request_id: String.t() | nil,
+          retry_after: non_neg_integer() | nil,
           reason: term() | nil
         }
 
   @doc false
-  def problem(status, body) do
+  def problem(status, body, headers \\ []) do
     decoded = safe_decode(IO.iodata_to_binary(body))
 
     %__MODULE__{
@@ -27,10 +28,27 @@ defmodule RatahqConsumer.Error do
       code: decoded["code"],
       status: status,
       type: decoded["type"],
-      request_id: decoded["request_id"]
+      request_id: decoded["request_id"],
+      retry_after: parse_retry_after(headers) || decoded["retry_after"]
     }
   end
 
+  defp parse_retry_after(headers) when is_list(headers) do
+    Enum.find_value(headers, fn
+      {name, value} when is_binary(name) and is_binary(value) ->
+        if String.downcase(name) == "retry-after" do
+          case Integer.parse(String.trim(value)) do
+            {seconds, ""} when seconds >= 0 -> seconds
+            _ -> nil
+          end
+        end
+
+      _ ->
+        nil
+    end)
+  end
+
+  defp parse_retry_after(_), do: nil
   @doc false
   def local(reason) do
     %__MODULE__{message: format(reason), reason: reason}

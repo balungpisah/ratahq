@@ -18,8 +18,8 @@ use ratahq_engine::OperatorPrincipal;
 use ratahq_store::{
     AtomicServiceOperationOutcome, BusinessHistoryEvent, BusinessHistoryWrite,
     ContributionRecordWrite, MAX_OPERATION_PURGE_PER_COMMIT, OperationKey, OperationRecord,
-    RegistrationArchiveRecord, SealedServiceSnapshot, ServiceOperationWrite, SnapshotRevision,
-    Store, StoreError, StoreEvent, StoredServiceSnapshot, bytes_sha256,
+    RegistrationArchiveRecord, SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore,
+    SnapshotRevision, StoreError, StoreEvent, StoredServiceSnapshot, bytes_sha256,
     check_business_history_event, check_contribution_record, check_operation, check_operation_key,
     check_registration_archive, check_sealed_service_snapshot, check_store_key,
     contribution_chain_genesis_sha256, contribution_chain_step_sha256, contribution_record_sha256,

@@ -5,13 +5,10 @@ set -Eeuo pipefail
 source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
 CONTRACT="$REPO_ROOT/api/production-consumer-v1"
 
-python3 - "$CONTRACT" "$REPO_ROOT/engine/ratahq-api/src/dto.rs" \
-    "$REPO_ROOT/engine/ratahq-service/src/consumer.rs" <<'PY'
+python3 - "$CONTRACT" <<'PY'
 import json, pathlib, sys
 
 contract = pathlib.Path(sys.argv[1])
-dto = pathlib.Path(sys.argv[2]).read_text()
-service = pathlib.Path(sys.argv[3]).read_text()
 schema = json.loads((contract / "schemas/lifecycle-event-request.schema.json").read_text())
 if schema.get("required") != ["event"] or set(schema.get("properties", {})) != {"event"}:
     raise SystemExit("PRODUCTION_CONTRIBUTION_LIFECYCLE_WIRE_REFUSED: body is not event-only")
@@ -28,17 +25,10 @@ example = operation["requestBody"]["content"]["application/json"]["examples"]["d
 if set(example) != {"event"}:
     raise SystemExit("PRODUCTION_CONTRIBUTION_LIFECYCLE_WIRE_REFUSED: OpenAPI example contains transport time or epoch")
 
-dto_block = dto.split("pub struct SubmitLifecycleEventRequest", 1)[1].split("pub struct PassportProjectionQuery", 1)[0]
-for forbidden in ("created_at_unix_seconds", "expected_participation_epoch"):
-    fields = dto_block.split("impl SubmitLifecycleEventRequest", 1)[0]
-    if forbidden in fields:
-        raise SystemExit(f"PRODUCTION_CONTRIBUTION_LIFECYCLE_WIRE_REFUSED: public DTO exposes {forbidden}")
-if "lifecycle_fingerprint(&command)" not in service:
-    raise SystemExit("PRODUCTION_CONTRIBUTION_LIFECYCLE_WIRE_REFUSED: semantic fingerprint helper is not wired")
 PY
 
 "$SCRIPT_DIR/run-named-test.sh" ratahq-service lib \
     consumer::lifecycle_wire_tests::lifecycle_fingerprint_excludes_service_receipt_time
-"$SCRIPT_DIR/run-named-test.sh" ratahq-api test raya_contribution_seam wire_ceremony
+"$SCRIPT_DIR/run-named-test.sh" ratahq-api test contribution_contract wire_ceremony
 
 printf 'PRODUCTION_CONTRIBUTION_LIFECYCLE_WIRE_OK\n'

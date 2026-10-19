@@ -342,9 +342,6 @@ async fn spawn_shell_full(issuer: &str, oidc_enabled: bool, trusted_proxy: Trust
         key_id: public.key_id,
         management_base_url: Some(DEAD_UPSTREAM.to_owned()),
         operator_token: Some(TOKEN.as_bytes().to_vec()),
-        contribution_credential: Some(
-            Credential::generate("client-contribution", "key-contribution").unwrap(),
-        ),
         http_timeout: Duration::from_secs(10),
         oidc: oidc_enabled.then(|| OidcConfig {
             issuer: issuer.to_owned(),

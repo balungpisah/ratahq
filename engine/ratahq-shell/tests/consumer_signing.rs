@@ -46,7 +46,6 @@ async fn served_bundle() -> Vec<u8> {
         key_id: "key-harness".to_owned(),
         management_base_url: None,
         operator_token: None,
-        contribution_credential: None,
         http_timeout: Duration::from_secs(5),
         oidc: None,
     };

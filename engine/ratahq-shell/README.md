@@ -192,6 +192,12 @@ allowance.
 - `POST /consumer/history/detail`: reads one authorized event summary. History excludes failed
   attempts, reads, login telemetry, raw claims, evidence, assertions, tokens, and seeds.
 
+The consumer history page renders each committed event with its authorized-detail action.
+“Use in passport” and history’s “Read passport” apply the selected claim’s complete subject,
+grant, purpose, and recipient bindings, replacing the current draft and clearing stale pagination
+and results. Incomplete bindings leave the draft unchanged. Suggested grants follow client
+switches only while untouched; explicit caller edits are preserved.
+
 The operator BFF adds `GET /operator/history`, `GET /operator/history/{event_id}`, and
 `GET /operator/clients`. These routes require the existing operator gate and use authoritative
 management scope; query parameters cannot select another tenant or client. `GET
@@ -250,10 +256,10 @@ aborted.
   logical submission and kept across retries so a replay is byte-identical.
 - `GET /operator/client-lifecycle-operations/{operation_id}`: lifecycle operation lookup; stamps
   matching history entries like the management lookup.
-- `GET /operator/disputes/{claim_id}`: claim dispute state, minted with the contribution
-  credential (management tokens carry no contribution scope). Required exactly when the
-  operator role is configured; the shell refuses to boot with management but no
-  contribution credential.
+- `GET /operator/applications/{application_id}/claims/{claim_id}/dispute-state`: exact
+  application/claim dispute lookup using management authority. The application is required;
+  local claim IDs may collide across applications. No contribution credential or workload
+  fallback is used.
 - `GET /operator/readiness`: `observed_at_unix_ms`, `shell` (`state`, `version`,
   `started_at_unix_seconds`), `probes` (`edge` and `management` `/readyz`: `state`
   `ready`|`not-ready`|`unreachable`, `http_status`, `latency_ms`), `process` (from management

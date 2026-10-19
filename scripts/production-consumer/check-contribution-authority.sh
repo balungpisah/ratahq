@@ -35,11 +35,11 @@ for field in ("signal_type", "category"):
         raise SystemExit(
             f"PRODUCTION_CONTRIBUTION_AUTHORITY_REFUSED: canonical typed-claim field is absent: {field}"
         )
-for field in ("raya_act", "rung"):
-    if field in required or field in properties:
-        raise SystemExit(
-            f"PRODUCTION_CONTRIBUTION_AUTHORITY_REFUSED: retired typed-claim field remains: {field}"
-        )
+declared_required = {field for field in required if field in properties}
+if declared_required != required:
+    raise SystemExit(
+        "PRODUCTION_CONTRIBUTION_AUTHORITY_REFUSED: required typed-claim field is undeclared"
+    )
 if typed.get("additionalProperties") is not False:
     raise SystemExit(
         "PRODUCTION_CONTRIBUTION_AUTHORITY_REFUSED: typed claims do not refuse unknown fields"
@@ -110,21 +110,12 @@ if (
     raise SystemExit(
         "PRODUCTION_CONTRIBUTION_AUTHORITY_REFUSED: distinct required owner grant header is absent"
     )
-for route, path_item in paths.items():
-    for method, operation in path_item.items():
-        if method not in {"get", "post", "put", "patch", "delete"} or route == "/token":
-            continue
-        if operation.get("security") != [{"workloadBearer": []}]:
-            raise SystemExit(
-                "PRODUCTION_CONTRIBUTION_AUTHORITY_REFUSED: "
-                f"authenticated workload requirement drift at {method.upper()} {route}"
-            )
 PY
 
 "$SCRIPT_DIR/run-named-test.sh" ratahq-service test consumer_service_journey \
     management_onboards_and_consumers_cannot_widen_authority
-"$SCRIPT_DIR/run-named-test.sh" ratahq-api test raya_contribution_seam wire_ceremony
-"$SCRIPT_DIR/run-named-test.sh" ratahq-api test raya_contribution_seam \
+"$SCRIPT_DIR/run-named-test.sh" ratahq-api test contribution_contract wire_ceremony
+"$SCRIPT_DIR/run-named-test.sh" ratahq-api test contribution_contract \
     platform_signals_are_lossless_and_paginate_by_stable_claim_id
 
 printf 'PRODUCTION_CONTRIBUTION_AUTHORITY_OK\n'

@@ -42,7 +42,7 @@ use ratahq_authz::{
     },
     pdp::PolicyDecisionPoint,
 };
-use ratahq_engine::OperatorPrincipal;
+use ratahq_engine::{OperatorPrincipal, SubjectId};
 use ratahq_tenancy::{
     GenesisPlanDigest, GenesisRegistryPlan,
     domain::{ApplicationLifecycleState, AttemptId, RegistryRole},
@@ -161,6 +161,10 @@ pub struct ServiceConfig {
     pub local_genesis_approval: Option<LocalGenesisApproval>,
     pub handle_key: HandleDerivationKey,
     pub custody: CustodyMaterial,
+    /// The governed contextual-evidence serving catalog: parameter sets, room declarations,
+    /// moderation policies, packs, mapping sets, and trusted signers for the derivation
+    /// routes. Empty disables the boundary — its routes then refuse as unconfigured.
+    pub contextual_evidence: crate::contextual_evidence::ContextualEvidenceCatalog,
     pub assurance_catalog: AssuranceCatalog,
     pub max_authentication_fact_age_seconds: u64,
     pub provider_routes: ProviderRouteRegistry,
@@ -332,6 +336,33 @@ impl std::fmt::Debug for MaintenanceToken {
     }
 }
 
+/// One intentional operator provisioning: the application the membership binds, the tenant
+/// that owns it, the canonical person subject, and the account credential the ceremony
+/// authenticates. Every field is plain text so the command can cross the durable boundary.
+#[derive(Clone, Debug)]
+pub struct IdentityMembershipProvisioning {
+    /// Application the membership binds; registered in the same tenant first when absent.
+    pub application: String,
+    /// Owning tenant of that application.
+    pub tenant: String,
+    /// Canonical person subject. An absent subject creates the person; a present one joins.
+    pub subject: String,
+    /// Participation epoch the created person opens with.
+    pub participation_epoch: String,
+    /// Application-local user the creation ceremony authenticates as.
+    pub account_user: String,
+}
+
+/// The provisioned membership as the outside world may name it: the membership id for
+/// lifecycle commands and the derived handle for claims and projection subjects.
+#[derive(Clone, Debug)]
+pub struct ProvisionedMembership {
+    /// `MembershipId` text for `transition_identity_membership`.
+    pub membership: String,
+    /// `MembershipHandle` text — the only subject coordinate applications may carry.
+    pub handle: String,
+}
+
 /// The owning service.
 pub struct RataHqService {
     control_scope: (TenantId, ApplicationId),
@@ -344,6 +375,10 @@ pub struct RataHqService {
     client_auth: ClientAuthAuthority,
     pending_operation: Option<PendingOperation>,
     custody: ServiceCustody,
+    /// The established governed catalog for the served derivation boundary; `None` when no
+    /// evidence custody or catalog is configured. Config-derived, never sealed — a restore
+    /// rebuilds it identically from `ServiceConfig`.
+    contextual_evidence: Option<crate::contextual_evidence::ContextualEvidence>,
     history_retention_seconds: u64,
 }
 
@@ -382,6 +417,10 @@ impl RataHqService {
         let control_scope = config.control_scope.clone();
         let history_retention_seconds = configured_business_history_retention_seconds()?;
         let custody = ServiceCustody::establish(config.custody, &config.instance_id)?;
+        let contextual_evidence = crate::contextual_evidence::ContextualEvidence::establish(
+            &custody,
+            &config.contextual_evidence,
+        )?;
         // The token binds to THIS instance, not merely to the key authority: two services
         // started from identical custody secrets are the same authority but distinct running
         // instances, and their tokens must not be interchangeable. The binding folds the
@@ -407,6 +446,7 @@ impl RataHqService {
                 client_auth: ClientAuthAuthority::new(),
                 pending_operation: None,
                 custody,
+                contextual_evidence,
                 history_retention_seconds,
             },
             MaintenanceToken { binding },
@@ -435,6 +475,20 @@ impl RataHqService {
 
     pub(crate) fn history_retention_seconds(&self) -> u64 {
         self.history_retention_seconds
+    }
+
+    /// The held custody, so the derivation fetch can sign manifests under the per-tenant
+    /// governor and the catalog can build its key registry at prepare time.
+    pub(crate) fn custody(&self) -> &ServiceCustody {
+        &self.custody
+    }
+
+    /// The established governed derivation catalog, when evidence custody or catalog was
+    /// configured at start. `None` means the derivation boundary serves nothing.
+    pub(crate) fn contextual_evidence(
+        &self,
+    ) -> Option<&crate::contextual_evidence::ContextualEvidence> {
+        self.contextual_evidence.as_ref()
     }
 
     pub(crate) fn verify_contribution_chain_head(
@@ -721,6 +775,201 @@ impl RataHqService {
         )
     }
 
+    /// Provision an active identity membership through the operator channel.
+    ///
+    /// This is an intentional lifecycle command, not an authorization: it mints the ceremony
+    /// capabilities from the service-held bootstrap and drives the register's own create-or-
+    /// bind, participation-epoch activation, canonicalization, and membership activation in
+    /// order. No request, workload credential, claim, or grant can reach it — its only entry
+    /// point is the in-process durable command channel, the same trust level as genesis.
+    ///
+    /// A second call for the same (subject, application) pair returns the pair-reserving
+    /// membership unchanged. A call for a subject that already names a canonical person joins
+    /// that person to the application instead of creating a second human record.
+    pub fn provision_identity_membership(
+        &mut self,
+        provisioning: IdentityMembershipProvisioning,
+    ) -> Result<ProvisionedMembership, ServiceError> {
+        let application =
+            ratahq_identity::domain::ApplicationId::new(provisioning.application.clone())
+                .map_err(ServiceError::Identity)?;
+        let tenant = ratahq_identity::domain::TenantId::new(provisioning.tenant.clone())
+            .map_err(ServiceError::Identity)?;
+        let subject = SubjectId::new(provisioning.subject.clone()).map_err(|error| {
+            ServiceError::ConsumerRefused {
+                code: "identity-provisioning-refused",
+                detail: format!("subject is not a canonical identifier: {error}"),
+            }
+        })?;
+        let operator = ratahq_identity::domain::ActorRef::new("identity-provisioning")
+            .map_err(ServiceError::Identity)?;
+        let administrator = self
+            .bootstrap
+            .grant(IdentityActorRole::TenantAdministrator, operator.clone());
+        let controller = self
+            .bootstrap
+            .grant(IdentityActorRole::SubjectController, operator.clone());
+        let policy = self.bootstrap.grant(
+            IdentityActorRole::ConstitutionalPolicyAuthority,
+            operator.clone(),
+        );
+        let adjudicator = self
+            .bootstrap
+            .grant(IdentityActorRole::IdentityAdjudicator, operator);
+        self.identity
+            .register_application(&administrator, application.clone(), tenant)?;
+        if let Some(existing) = self
+            .identity
+            .pair_reserving_membership(&subject, &application)
+        {
+            return Ok(ProvisionedMembership {
+                membership: existing.membership_id.to_string(),
+                handle: existing.handle.as_str().to_owned(),
+            });
+        }
+        let membership_id = if self.identity.person(&subject).is_some() {
+            self.identity.join_application(
+                &controller,
+                &subject,
+                &application,
+                ratahq_identity::CreationRoute::DirectSignup,
+            )?
+        } else {
+            let account = ratahq_identity::domain::ApplicationAccountRef::new(
+                application.clone(),
+                ratahq_identity::domain::AccountNamespace::new("local")
+                    .map_err(ServiceError::Identity)?,
+                ratahq_identity::domain::ApplicationUserId::new(provisioning.account_user.clone())
+                    .map_err(ServiceError::Identity)?,
+                ratahq_identity::domain::NamespaceVersion::new("v1")
+                    .map_err(ServiceError::Identity)?,
+            );
+            let authenticated = self.identity.authenticate_account_login(
+                &controller,
+                account,
+                &application,
+                ratahq_identity::ProofClass::ApplicationCredential,
+            )?;
+            let record = self.identity.create_or_bind(
+                &controller,
+                ratahq_identity::CreateOrBindRequest {
+                    authenticated,
+                    application: application.clone(),
+                    route: ratahq_identity::CreationRoute::DirectSignup,
+                    branch: ratahq_identity::CeremonyBranch::CreateProvisionalPerson {
+                        subject: subject.clone(),
+                        participation_epoch: ratahq_identity::domain::ParticipationEpochId::new(
+                            provisioning.participation_epoch.clone(),
+                        )
+                        .map_err(ServiceError::Identity)?,
+                    },
+                },
+            )?;
+            self.identity
+                .activate_participation_epoch(&policy, &subject)?;
+            self.identity.canonicalize_person(&adjudicator, &subject)?;
+            record
+                .membership
+                .clone()
+                .ok_or_else(|| ServiceError::ConsumerRefused {
+                    code: "identity-provisioning-refused",
+                    detail: "create-or-bind returned no membership for a created person".to_owned(),
+                })?
+        };
+        // A join under a fully canonical person already opens Active; only a provisional
+        // membership needs the activation transition.
+        if self
+            .identity
+            .membership(&membership_id)
+            .is_some_and(|membership| {
+                membership.state == ratahq_identity::MembershipState::Provisional
+            })
+        {
+            self.identity.transition_membership(
+                &controller,
+                &membership_id,
+                ratahq_identity::MembershipTransition::Activate,
+                "provisioning-activated",
+            )?;
+        }
+        let membership = self.identity.membership(&membership_id).ok_or_else(|| {
+            ServiceError::ConsumerRefused {
+                code: "identity-provisioning-refused",
+                detail: "a provisioned membership is not in the register".to_owned(),
+            }
+        })?;
+        Ok(ProvisionedMembership {
+            membership: membership_id.to_string(),
+            handle: membership.handle.as_str().to_owned(),
+        })
+    }
+
+    /// Apply one typed membership lifecycle transition through the operator channel, for
+    /// suspension, departure, termination, and recovery states the provisioning command
+    /// deliberately cannot reach. The minted capability matches the transition's role class.
+    pub fn transition_identity_membership(
+        &mut self,
+        membership: &str,
+        transition: ratahq_identity::MembershipTransition,
+        reason_class: &str,
+    ) -> Result<String, ServiceError> {
+        let membership_id = ratahq_identity::domain::MembershipId::new(membership)
+            .map_err(ServiceError::Identity)?;
+        let role = ratahq_identity::required_membership_roles(transition)[0];
+        let operator = ratahq_identity::domain::ActorRef::new("identity-provisioning")
+            .map_err(ServiceError::Identity)?;
+        let capability = self.bootstrap.grant(role, operator);
+        // The grants a terminal membership leaves behind are reclaimed inside the same
+        // mutation: capture its consent scope before the transition so the ledger can be
+        // drained by its own coordinates. The membership epochs already advanced past every
+        // bound grant, so no read can ever observe the reclaimed authority again.
+        let consent_scope = self.identity.membership(&membership_id).map(|membership| {
+            (
+                membership.tenant.as_str().to_owned(),
+                membership.application.as_str().to_owned(),
+                membership.handle.as_str().to_owned(),
+            )
+        });
+        let after = self.identity.transition_membership(
+            &capability,
+            &membership_id,
+            transition,
+            reason_class,
+        )?;
+        if after.is_terminal()
+            && let Some((tenant, application, handle)) = consent_scope
+        {
+            self.client_authority_mut()
+                .reclaim_owner_grants_for_membership(&tenant, &application, &handle)?;
+        }
+        Ok(after.as_token().to_owned())
+    }
+
+    /// Open an adjudication case that marks a person suspected-duplicate or contested through
+    /// the operator channel, so dependent flows can be exercised without inventing dispute
+    /// state outside the register's journal.
+    pub fn open_identity_resolution_case(
+        &mut self,
+        subject: &str,
+        case: &str,
+        decision: ratahq_identity::DuplicateRiskDecision,
+    ) -> Result<(), ServiceError> {
+        let subject = SubjectId::new(subject).map_err(|error| ServiceError::ConsumerRefused {
+            code: "identity-provisioning-refused",
+            detail: format!("subject is not a canonical identifier: {error}"),
+        })?;
+        let case =
+            ratahq_identity::domain::ResolutionCaseId::new(case).map_err(ServiceError::Identity)?;
+        let operator = ratahq_identity::domain::ActorRef::new("identity-provisioning")
+            .map_err(ServiceError::Identity)?;
+        let adjudicator = self
+            .bootstrap
+            .grant(IdentityActorRole::IdentityAdjudicator, operator);
+        self.identity
+            .open_resolution_case(&adjudicator, &subject, case, decision)?;
+        Ok(())
+    }
+
     /// Run one directory command through the pipeline.
     ///
     /// Enrolment used to admit a no-op, drop the permit, and mutate the directory afterwards.
@@ -851,23 +1100,55 @@ impl RataHqService {
         self.seal_with_registry(&self.registry, revision)
     }
 
-    /// Count canonical authority bytes without cloning the growing collections.
+    /// Count canonical authority bytes without cloning the growing collections. The sealed
+    /// client authority's owner-presentation grants are charged against their reserved
+    /// partition, not `limit`: neither side of the split can crowd out the other. The
+    /// returned total is ordinary bytes plus partition bytes — the exact serialized size of
+    /// the seal the store would publish.
     pub(crate) fn check_snapshot_capacity(
         &self,
         registry: &ApplicationRegistry,
         limit: usize,
     ) -> Result<usize, ServiceError> {
         let mut budget = crate::snapshot_capacity::Budget::new(limit);
+        let mut grant_budget = crate::snapshot_capacity::Budget::new(
+            crate::snapshot_capacity::OWNER_GRANT_PARTITION_BYTES,
+        );
         let result = (|| {
             self.identity.write_snapshot(&mut budget)?;
             self.sessions.write_snapshot(&mut budget)?;
             self.pdp.write_snapshot(&mut budget)?;
             serde_json::to_writer(&mut budget, &self.directory)?;
             registry.write_snapshot(&mut budget)?;
-            self.client_auth.write_snapshot(&mut budget)
+            self.client_auth.write_snapshot_view(&mut budget)
         })();
         result.map_err(|_: serde_json::Error| crate::snapshot_capacity::refused(limit))?;
-        Ok(budget.used())
+        // The partition meter sees the map payload; the serialized `,"owner_presentation_grants":`
+        // member framing is charged on top so the two budgets split the seal exactly. An
+        // absent partition charges nothing.
+        let partition_result = (|| {
+            self.client_auth
+                .write_snapshot_grant_partition(&mut grant_budget)?;
+            if let Some(partition) = self.client_auth.owner_grant_partition_bytes() {
+                grant_budget
+                    .charge(partition - grant_budget.used())
+                    .map_err(serde_json::Error::io)?;
+            }
+            Ok(())
+        })();
+        partition_result.map_err(|_: serde_json::Error| {
+            crate::snapshot_capacity::refused(crate::snapshot_capacity::OWNER_GRANT_PARTITION_BYTES)
+        })?;
+        let total = budget.used() + grant_budget.used();
+        // Only reserve-limit callers can reach this: `limit` is at most the publication
+        // bound, but the partition spends band bytes ordinary admission never could, so a
+        // reserve-recovered state proves here that view plus partition still seals.
+        if total > crate::snapshot_capacity::MAX_AUTHORITY_BYTES {
+            return Err(crate::snapshot_capacity::refused(
+                crate::snapshot_capacity::MAX_AUTHORITY_BYTES,
+            ));
+        }
+        Ok(total)
     }
 
     /// Seal a detached registry candidate together with every other authoritative component.
@@ -1286,6 +1567,10 @@ impl RataHqService {
     ) -> Result<Self, ServiceError> {
         let history_retention_seconds = configured_business_history_retention_seconds()?;
         let custody = ServiceCustody::establish(config.custody, &config.instance_id)?;
+        let contextual_evidence = crate::contextual_evidence::ContextualEvidence::establish(
+            &custody,
+            &config.contextual_evidence,
+        )?;
 
         // The freshness anchor: the sealed state names the store revision it was sealed at,
         // and it must BE the store's current revision — equality, not "not newer". Equality
@@ -1323,6 +1608,7 @@ impl RataHqService {
             client_auth: verified.client_auth,
             pending_operation: None,
             custody,
+            contextual_evidence,
             history_retention_seconds,
         })
     }
@@ -1561,7 +1847,8 @@ struct SealedServiceStateWire<B: AsRef<[u8]> + From<Vec<u8>> = Vec<u8>, S = Stri
 }
 
 impl SealedServiceState {
-    /// Canonical payload budget, checked before encoding, staging, or verification.
+    /// Canonical payload budgets. The hard publication limit always covers every byte;
+    /// ordinary commits reserve a separate partition for standalone presentation grants.
     pub(crate) fn check_capacity(&self, limit: usize) -> Result<(), ServiceError> {
         let lengths = [
             self.identity.snapshot.len(),
@@ -1571,11 +1858,45 @@ impl SealedServiceState {
             self.registry.snapshot.len(),
             self.client_authority.len(),
         ];
-        let mut remaining = limit;
-        for length in lengths {
-            remaining = remaining
-                .checked_sub(length)
-                .ok_or_else(|| crate::snapshot_capacity::refused(limit))?;
+        let total = lengths.into_iter().try_fold(0usize, |total, length| {
+            total
+                .checked_add(length)
+                .filter(|total| *total <= crate::snapshot_capacity::MAX_AUTHORITY_BYTES)
+                .ok_or_else(|| {
+                    crate::snapshot_capacity::refused(crate::snapshot_capacity::MAX_AUTHORITY_BYTES)
+                })
+        })?;
+        // Most snapshots fit without partition accounting. When the combined payload
+        // exceeds the ordinary budget, measure the candidate itself: staging has already
+        // restored live memory, whose grant map may differ from this candidate.
+        if total > limit {
+            #[derive(Deserialize)]
+            struct GrantPartition<'a> {
+                #[serde(borrow)]
+                owner_presentation_grants: Option<&'a serde_json::value::RawValue>,
+                #[serde(borrow)]
+                owner_grant_consent_revisions: Option<&'a serde_json::value::RawValue>,
+            }
+            let partition: GrantPartition<'_> = serde_json::from_slice(&self.client_authority)
+                .map_err(|_| crate::snapshot_capacity::refused(limit))?;
+            let grant_bytes = partition.owner_presentation_grants.map_or(0, |grants| {
+                crate::client_auth::OWNER_GRANT_MEMBER_BYTES + grants.get().len()
+            }) + partition
+                .owner_grant_consent_revisions
+                .map_or(0, |revisions| {
+                    crate::client_auth::OWNER_GRANT_REVISION_MEMBER_BYTES + revisions.get().len()
+                });
+            if grant_bytes > crate::snapshot_capacity::OWNER_GRANT_PARTITION_BYTES {
+                return Err(crate::snapshot_capacity::refused(
+                    crate::snapshot_capacity::OWNER_GRANT_PARTITION_BYTES,
+                ));
+            }
+            if total
+                .checked_sub(grant_bytes)
+                .is_none_or(|ordinary| ordinary > limit)
+            {
+                return Err(crate::snapshot_capacity::refused(limit));
+            }
         }
         // Generated signatures are fixed-size. Refuse pathological caller-built wire
         // values before JSON could allocate for them; cryptographic checks remain separate.
@@ -2060,7 +2381,9 @@ mod tests {
                 directory_snapshot,
                 registry_snapshot: [6u8; 32],
                 session_signing_key_id: "service-session-key.v1".to_owned(),
+                evidence: crate::EvidenceCustodyMaterial::default(),
             },
+            contextual_evidence: crate::ContextualEvidenceCatalog::default(),
             assurance_catalog: catalog(),
             max_authentication_fact_age_seconds: 300,
             provider_routes: ProviderRouteRegistry::from_iter([]),
