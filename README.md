@@ -54,6 +54,10 @@ open-work record is
 closed OKF 0.2 conceptual-foundation phase and stay at the root because checkers resolve them
 by path — check each file's header for its status, and trust the audit index for open work.
 
+**AI agents:** [`AGENTS.md`](AGENTS.md) is the canonical entry point — persona-based
+reading paths (integrate / operate / change) plus the hard rules an automated reader
+must not violate (idempotency ceremony, `/api/v1`, provisioning source of truth).
+
 ## Deploying
 
 A version change is a clean cut, not a migration: RataHQ has no customers and no data anyone

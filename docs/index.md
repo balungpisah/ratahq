@@ -14,6 +14,7 @@ the authoritative file rather than duplicating it.
 | Changing engine behavior | [architecture](architecture.md) → [`engine/`](../engine/) |
 | Reviewing readiness claims | [governance](governance.md) → [`operations/production-admission/`](../operations/production-admission/) |
 | Tracing why a rule exists | [`knowledge/index.md`](../knowledge/index.md) (the OKF 0.2 bundle) |
+| Onboarding an AI agent | [`AGENTS.md`](../AGENTS.md) — canonical entry point |
 
 ## The repository map, once
 
