@@ -1,0 +1,12 @@
+Running ExUnit with seed: 455388, max_cases: 16
+
+...........................
+05:54:46.656 [notice] TLS :server: In state :wait_finished received CLIENT ALERT: Fatal - Unknown CA
+
+
+05:54:46.656 [notice] TLS :client: In state :wait_cert_cr at ssl_handshake.erl:2248 generated CLIENT ALERT: Fatal - Unknown CA
+
+.........
+Finished in 12.2 seconds (12.2s async, 0.00s sync)
+
+Result: 36 passed

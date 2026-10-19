@@ -37,7 +37,7 @@ defmodule RatahqConsumerTest do
 
   # --- credentials -----------------------------------------------------------
 
-  test "credentials load derives the Ed25519 keypair from the seed" do
+  test "credentials load derives the Ed25519 keypair from the seed and enforces 0600 mode" do
     path = Path.join(System.tmp_dir!(), "cred-#{System.unique_integer([:positive])}.json")
 
     File.write!(
@@ -49,6 +49,10 @@ defmodule RatahqConsumerTest do
       })
     )
 
+    File.chmod!(path, 0o644)
+    assert {:error, %Error{reason: :insecure_credential_permissions}} = Credentials.load(path)
+
+    File.chmod!(path, 0o600)
     assert {:ok, %Credentials{} = credentials} = Credentials.load(path)
     assert credentials.client_id == "client-1"
     assert byte_size(credentials.private_key) > 0
@@ -488,8 +492,9 @@ defmodule RatahqConsumerTest do
     assert :counters.get(mints, 1) == 1
   end
 
-  test "a 401 drops the cached token so the next call mints again" do
+  test "a 401 drops the cached token and transparently retries once with a fresh mint" do
     mints = :counters.new(1, [])
+    gets = :counters.new(1, [])
 
     transport = fn
       {:post, _url, _h, _b} ->
@@ -497,13 +502,55 @@ defmodule RatahqConsumerTest do
         {:ok, {200, [], @token_body}}
 
       {:get, _url, _h, _b} ->
-        {:ok, {401, [], :json.encode(%{"code" => "invalid-token"})}}
+        :counters.add(gets, 1, 1)
+
+        if :counters.get(gets, 1) == 1 do
+          {:ok, {401, [], :json.encode(%{"code" => "invalid-token"})}}
+        else
+          {:ok, {200, [], :json.encode(%{"state" => "active"})}}
+        end
     end
 
     session = session(transport: transport)
-    assert {:error, %Error{status: 401}} = Session.dispute_state(session, "c")
-    assert {:error, %Error{status: 401}} = Session.dispute_state(session, "c")
+    assert {:ok, %{"state" => "active"}} = Session.dispute_state(session, "c")
     assert :counters.get(mints, 1) == 2
+    assert :counters.get(gets, 1) == 2
+  end
+
+  test "retry-after headers are parsed onto Error.retry_after and history wrappers work" do
+    transport = fn
+      {:post, url, _h, body} ->
+        cond do
+          String.ends_with?(url, "/api/v1/token") ->
+            {:ok, {200, [], @token_body}}
+
+          String.ends_with?(url, "/api/v1/history") ->
+            assert %{"limit" => 10} = :json.decode(body)
+
+            {:ok,
+             {503, [{"Retry-After", "7"}], :json.encode(%{"code" => "dependency-unavailable"})}}
+
+          String.ends_with?(url, "/api/v1/history/detail") ->
+            assert %{"event_id" => "ev-1"} = :json.decode(body)
+            {:ok, {200, [], :json.encode(%{"event" => %{"event_id" => "ev-1"}})}}
+        end
+    end
+
+    session = session(transport: transport)
+
+    assert {:error, %Error{status: 503, code: "dependency-unavailable", retry_after: 7}} =
+             Session.history(session, %{"limit" => 10})
+
+    assert {:ok, %{"event" => %{"event_id" => "ev-1"}}} = Session.history_detail(session, "ev-1")
+  end
+
+  test "loopback http origins are permitted when paired with an https token audience" do
+    assert {:ok, %Client{origin: "http://127.0.0.1:8791"}} =
+             Client.new(
+               origin: "http://127.0.0.1:8791",
+               credentials: credentials(),
+               token_audience: "https://ratahq.internal/api/v1/token"
+             )
   end
 
   test "header values with CR or LF are refused before anything is sent" do

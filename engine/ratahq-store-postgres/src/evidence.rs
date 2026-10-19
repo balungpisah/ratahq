@@ -96,6 +96,7 @@ fn evidence_record_row(row: &sqlx::postgres::PgRow) -> Result<StoredEvidenceReco
     };
     let tombstone_witness = tombstone_witness(&payload);
     Ok(StoredEvidenceRecord {
+        tenant_id: tenant_id.clone(),
         record_kind,
         record_id,
         record_sha256,
@@ -133,6 +134,7 @@ fn evidence_transition_row(
     let transition_bytes: Vec<u8> = row.try_get("transition_bytes").map_err(read_failed)?;
     verify_bytes_digest(&transition_bytes, &transition_sha256, "evidence transition")?;
     Ok(StoredEvidenceTransition {
+        tenant_id: tenant_id.clone(),
         transition_id,
         target_kind,
         target_id,
@@ -184,8 +186,10 @@ impl PostgresStore {
                 }
                 let existing = sqlx::query(
                     "SELECT record_sha256, (record_bytes IS NULL) AS erased \
-                     FROM evidence_records WHERE record_kind = $1 AND record_id = $2",
+                     FROM evidence_records \
+                     WHERE tenant_id = $1 AND record_kind = $2 AND record_id = $3",
                 )
+                .bind(&envelope.delivery.tenant_id)
                 .bind(&envelope.record_kind)
                 .bind(&envelope.record_id)
                 .fetch_optional(&mut *connection)
@@ -250,6 +254,7 @@ impl PostgresStore {
                     connection,
                     recorded_at,
                     StoreEvent::EvidenceRecordStored {
+                        tenant_id: envelope.delivery.tenant_id.clone(),
                         record_kind: envelope.record_kind,
                         record_id: envelope.record_id,
                         record_sha256: digest.clone(),
@@ -266,16 +271,20 @@ impl PostgresStore {
 
     pub(crate) async fn get_evidence_record_impl(
         &self,
+        tenant_id: &str,
         record_kind: &str,
         record_id: &str,
     ) -> Result<Option<StoredEvidenceRecord>, StoreError> {
+        check_store_key(tenant_id, "evidence tenant id")?;
         check_store_key(record_kind, "evidence record kind")?;
         check_store_key(record_id, "evidence record id")?;
         let row = sqlx::query(
             "SELECT record_kind, record_id, tenant_id, key_epoch, idempotency_key, \
              record_sha256, record_bytes, tombstone_bytes, tombstone_sha256, lifecycle_revision \
-             FROM evidence_records WHERE record_kind = $1 AND record_id = $2",
+             FROM evidence_records \
+             WHERE tenant_id = $1 AND record_kind = $2 AND record_id = $3",
         )
+        .bind(tenant_id)
         .bind(record_kind)
         .bind(record_id)
         .fetch_optional(&self.pool)
@@ -289,12 +298,16 @@ impl PostgresStore {
 
     pub(crate) async fn list_evidence_records_impl(
         &self,
+        tenant_id: &str,
     ) -> Result<Vec<StoredEvidenceRecord>, StoreError> {
+        check_store_key(tenant_id, "evidence tenant id")?;
         let rows = sqlx::query(
             "SELECT record_kind, record_id, tenant_id, key_epoch, idempotency_key, \
              record_sha256, record_bytes, tombstone_bytes, tombstone_sha256, lifecycle_revision \
-             FROM evidence_records ORDER BY record_kind, record_id",
+             FROM evidence_records WHERE tenant_id = $1 \
+             ORDER BY record_kind, record_id",
         )
+        .bind(tenant_id)
         .fetch_all(&self.pool)
         .await
         .map_err(read_failed)?;
@@ -335,15 +348,18 @@ impl PostgresStore {
                 // Lock the target row before judging a novel transition. The row-local
                 // lifecycle revision is the cooperative multi-process fence; the transaction
                 // keeps this comparison atomic with transition, delivery, journal, and counter.
-                let stored_revision: Option<i64> = sqlx::query_scalar(
+                let target_row = sqlx::query(
                     "SELECT lifecycle_revision FROM evidence_records \
-                     WHERE record_kind = $1 AND record_id = $2 FOR UPDATE",
+                     WHERE tenant_id = $1 AND record_kind = $2 AND record_id = $3 FOR UPDATE",
                 )
+                .bind(&envelope.delivery.tenant_id)
                 .bind(&envelope.target_kind)
                 .bind(&envelope.target_id)
                 .fetch_optional(&mut *connection)
                 .await?;
-                let Some(stored_revision) = stored_revision else {
+                // The target lookup is partition-scoped: a record identity stored only
+                // under another tenant resolves as "not stored" here.
+                let Some(target_row) = target_row else {
                     return Err(AttemptError::Refused(StoreError::RecordRefused {
                         reason: format!(
                             "evidence transition targets record {}/{} which is not stored",
@@ -351,6 +367,9 @@ impl PostgresStore {
                         ),
                     }));
                 };
+                let stored_revision: i64 = target_row
+                    .try_get("lifecycle_revision")
+                    .map_err(read_failed)?;
                 let found = evidence_lifecycle_revision_from_row(stored_revision)?;
                 if found != envelope.expected_lifecycle_revision {
                     return Err(AttemptError::Refused(StoreError::RevisionConflict {
@@ -369,8 +388,9 @@ impl PostgresStore {
                 let next_revision = evidence_lifecycle_revision_for_row(found + 1)?;
                 let existing: Option<String> = sqlx::query_scalar(
                     "SELECT transition_sha256 FROM evidence_transitions \
-                     WHERE transition_id = $1",
+                     WHERE tenant_id = $1 AND transition_id = $2",
                 )
+                .bind(&envelope.delivery.tenant_id)
                 .bind(&envelope.transition_id)
                 .fetch_optional(&mut *connection)
                 .await?;
@@ -418,9 +438,10 @@ impl PostgresStore {
                 .execute(&mut *connection)
                 .await?;
                 let advanced = sqlx::query(
-                    "UPDATE evidence_records SET lifecycle_revision = $3 \
-                     WHERE record_kind = $1 AND record_id = $2",
+                    "UPDATE evidence_records SET lifecycle_revision = $4 \
+                     WHERE tenant_id = $1 AND record_kind = $2 AND record_id = $3",
                 )
+                .bind(&envelope.delivery.tenant_id)
                 .bind(&envelope.target_kind)
                 .bind(&envelope.target_id)
                 .bind(next_revision)
@@ -438,6 +459,7 @@ impl PostgresStore {
                     connection,
                     recorded_at,
                     StoreEvent::EvidenceTransitionStored {
+                        tenant_id: envelope.delivery.tenant_id.clone(),
                         transition_id: envelope.transition_id,
                         target_kind: envelope.target_kind,
                         target_id: envelope.target_id,
@@ -455,14 +477,17 @@ impl PostgresStore {
 
     pub(crate) async fn get_evidence_transition_impl(
         &self,
+        tenant_id: &str,
         transition_id: &str,
     ) -> Result<Option<StoredEvidenceTransition>, StoreError> {
+        check_store_key(tenant_id, "evidence tenant id")?;
         check_store_key(transition_id, "evidence transition id")?;
         let row = sqlx::query(
             "SELECT transition_id, target_kind, target_id, tenant_id, key_epoch, \
              idempotency_key, transition_sha256, transition_bytes \
-             FROM evidence_transitions WHERE transition_id = $1",
+             FROM evidence_transitions WHERE tenant_id = $1 AND transition_id = $2",
         )
+        .bind(tenant_id)
         .bind(transition_id)
         .fetch_optional(&self.pool)
         .await
@@ -475,12 +500,15 @@ impl PostgresStore {
 
     pub(crate) async fn list_evidence_transitions_impl(
         &self,
+        tenant_id: &str,
     ) -> Result<Vec<StoredEvidenceTransition>, StoreError> {
+        check_store_key(tenant_id, "evidence tenant id")?;
         let rows = sqlx::query(
             "SELECT transition_id, target_kind, target_id, tenant_id, key_epoch, \
              idempotency_key, transition_sha256, transition_bytes \
-             FROM evidence_transitions ORDER BY transition_id",
+             FROM evidence_transitions WHERE tenant_id = $1 ORDER BY transition_id",
         )
+        .bind(tenant_id)
         .fetch_all(&self.pool)
         .await
         .map_err(read_failed)?;
@@ -504,8 +532,9 @@ impl PostgresStore {
                 // and target exactly the record the erasure names.
                 let transition = sqlx::query(
                     "SELECT target_kind, target_id FROM evidence_transitions \
-                     WHERE transition_id = $1",
+                     WHERE tenant_id = $1 AND transition_id = $2",
                 )
+                .bind(&request.tenant_id)
                 .bind(&request.erasure_transition_id)
                 .fetch_optional(&mut *connection)
                 .await?;
@@ -534,8 +563,10 @@ impl PostgresStore {
                 }
                 let record = sqlx::query(
                     "SELECT (record_bytes IS NULL) AS erased, tombstone_bytes \
-                     FROM evidence_records WHERE record_kind = $1 AND record_id = $2",
+                     FROM evidence_records \
+                     WHERE tenant_id = $1 AND record_kind = $2 AND record_id = $3",
                 )
+                .bind(&request.tenant_id)
                 .bind(&request.record_kind)
                 .bind(&request.record_id)
                 .fetch_optional(&mut *connection)
@@ -579,9 +610,10 @@ impl PostgresStore {
                 // tombstone is caught on read, never returned.
                 sqlx::query(
                     "UPDATE evidence_records \
-                     SET record_bytes = NULL, tombstone_bytes = $3, tombstone_sha256 = $4 \
-                     WHERE record_kind = $1 AND record_id = $2",
+                     SET record_bytes = NULL, tombstone_bytes = $4, tombstone_sha256 = $5 \
+                     WHERE tenant_id = $1 AND record_kind = $2 AND record_id = $3",
                 )
+                .bind(&request.tenant_id)
                 .bind(&request.record_kind)
                 .bind(&request.record_id)
                 .bind(&request.tombstone_bytes)
@@ -592,6 +624,7 @@ impl PostgresStore {
                     connection,
                     recorded_at,
                     StoreEvent::EvidenceRecordErased {
+                        tenant_id: request.tenant_id,
                         record_kind: request.record_kind,
                         record_id: request.record_id,
                         erasure_transition_id: request.erasure_transition_id,

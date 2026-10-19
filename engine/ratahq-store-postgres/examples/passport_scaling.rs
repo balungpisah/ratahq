@@ -4,10 +4,11 @@
 
 use ratahq_engine::OperatorPrincipal;
 use ratahq_store::{
-    AtomicServiceOperationOutcome, ContributionProjectionCounts, ContributionProjectionFields,
-    ContributionProjectionPage, ContributionProjectionQuery, ContributionProjectionState,
-    ContributionRecordKind, ContributionRecordWrite, OperationKey, OperationRecord,
-    SealedServiceSnapshot, ServiceOperationWrite, SnapshotRevision, Store, bytes_sha256,
+    AtomicServiceOperationOutcome, ContributionLedgerStore, ContributionProjectionCounts,
+    ContributionProjectionFields, ContributionProjectionPage, ContributionProjectionQuery,
+    ContributionProjectionState, ContributionRecordKind, ContributionRecordWrite, OperationKey,
+    OperationRecord, SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore,
+    SnapshotRevision, bytes_sha256,
 };
 use ratahq_store_postgres::PostgresStore;
 use serde_json::{Value, json};
@@ -319,7 +320,7 @@ struct Scenario {
 
 fn scenarios(rows: u64) -> Vec<Scenario> {
     let query = ContributionProjectionQuery {
-        scope_key: SCOPE.to_owned(),
+        scope_keys: vec![SCOPE.to_owned()],
         grant_id: "common".to_owned(),
         purpose: "living_record".to_owned(),
         recipient: "recipient".to_owned(),

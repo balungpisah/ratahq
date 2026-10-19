@@ -40,6 +40,9 @@ pub const AUTHN_JOURNAL_DIGEST_DOMAIN: &str = "ratahq:authn:journal-entry:v1";
 /// The head digest of an empty journal.
 pub const AUTHN_JOURNAL_GENESIS: &str = "genesis";
 
+/// Maximum authentication events retained in the in-memory sealed journal.
+pub const MAX_RETAINED_AUTHN_JOURNAL_ENTRIES: usize = 16_384;
+
 /// The transitions this crate records. One variant per transition; a transition that does
 /// not fit an existing variant gets a new one rather than being folded into a neighbour.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
@@ -113,10 +116,12 @@ pub struct AuthnEvent {
     pub entry_digest: String,
 }
 
-/// The append-only log.
+/// The append-only log, bounded to [`MAX_RETAINED_AUTHN_JOURNAL_ENTRIES`] retained entries.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AuthnJournal {
     events: Vec<AuthnEvent>,
+    #[serde(default)]
+    next_sequence: u64,
 }
 
 impl AuthnJournal {
@@ -158,7 +163,8 @@ impl AuthnJournal {
         outcome: &str,
         detail: BTreeMap<String, String>,
     ) {
-        let sequence = self.events.len() as u64;
+        let sequence = self.next_sequence.max(self.events.len() as u64);
+        self.next_sequence = sequence.saturating_add(1);
         let sequence_text = sequence.to_string();
         let at_text = at.to_string();
         let mut fields: Vec<String> = vec![
@@ -188,6 +194,10 @@ impl AuthnJournal {
             detail,
             entry_digest,
         });
+        if self.events.len() > MAX_RETAINED_AUTHN_JOURNAL_ENTRIES {
+            let overflow = self.events.len() - MAX_RETAINED_AUTHN_JOURNAL_ENTRIES;
+            self.events.drain(0..overflow);
+        }
     }
 }
 

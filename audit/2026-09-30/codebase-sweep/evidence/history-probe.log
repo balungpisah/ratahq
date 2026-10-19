@@ -1,0 +1,39 @@
+   Compiling serde_core v1.0.229
+   Compiling form_urlencoded v1.2.2
+   Compiling subtle v2.6.1
+   Compiling futures-channel v0.3.34
+   Compiling tokio v1.53.1
+   Compiling curve25519-dalek v5.0.0
+   Compiling rustls v0.23.45
+   Compiling ed25519-dalek v3.0.0
+   Compiling serde v1.0.229
+   Compiling serde_json v1.0.151
+   Compiling smallvec v1.15.2
+   Compiling either v1.18.0
+   Compiling ratahq-engine v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-engine)
+   Compiling icu_normalizer v2.3.0
+   Compiling parking_lot_core v0.9.12
+   Compiling parking_lot v0.12.5
+   Compiling futures-intrusive v0.5.0
+   Compiling idna_adapter v1.2.2
+   Compiling tokio-stream v0.1.19
+   Compiling idna v1.1.0
+   Compiling url v2.5.8
+   Compiling sqlx-core v0.9.0
+   Compiling ratahq-store v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-store)
+   Compiling sqlx-postgres v0.9.0
+   Compiling sqlx-macros-core v0.9.0
+   Compiling sqlx-macros v0.9.0
+   Compiling sqlx v0.9.0
+   Compiling ratahq-store-postgres v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-store-postgres)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 20.88s
+     Running tests/sweep_history_probe.rs (engine/target/debug/deps/sweep_history_probe-733bf645ee6a3ead)
+
+running 1 test
+query="ticket_1": literal reference=1 rows, PostgreSQL=2 rows
+query="%": literal reference=0 rows, PostgreSQL=2 rows
+query="\\": literal reference=0 rows, PostgreSQL=0 rows
+test sweep_probe_history_literal_search_parity ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 54 filtered out; finished in 1.10s
+

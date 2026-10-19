@@ -1448,11 +1448,17 @@ Depth: tree 4   Mode: orchestrated
 
 ## Raya contribution seam closure
 
+**Historical completion record, not current acceptance.** Superseded on 2026-10-19
+by the platform-neutral [contribution contract gates](gates/contribution-contract/root.md).
+Every consumer now uses the same RataHQ-owned versioned protocol. The named corpus
+and its checkers below were retired; their paths record the earlier work, not
+required artifacts or supported aliases.
+
 Depth: tree 4   Mode: orchestrated
 
-### Contract
+### Historical contract
 
-- Normative meeting point: `knowledge/applications/raya-contribution-seam.md`; its response vocabulary is closed unless its body and dated §10 status log are changed together. The raya-side copy is never edited in this task.
+- Historical meeting point: `knowledge/prior-art/raya-contribution-seam.md` (moved from `knowledge/applications/`). Its response vocabulary was closed unless its body and dated §10 status log changed together. The raya-side copy was outside this task.
 - Public commands: typed-claim submit and lifecycle-event submit require `Idempotency-Key` and expected participation epoch, preserve byte-identical retry, and use only the closed production-consumer problem registry.
 - Public queries: the owner-presented passport projection is bound to purpose, recipient, and period; dispute read returns only contract-named state. No response body contains a whole-person number.
 - Evidence input: §2 typed claims are authoritative submitted input. Existing affirmative/adverse `uint32` pair counts survive only as derived compatibility views, never as the submission vocabulary.

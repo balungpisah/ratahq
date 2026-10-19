@@ -133,7 +133,7 @@ fn genesis_plan(at: u64) -> GenesisRegistryPlan {
     .unwrap()
 }
 
-fn config(at: u64) -> ServiceConfig {
+pub(crate) fn config(at: u64) -> ServiceConfig {
     let profile = AssuranceProfileId::new("assurance.passkey.v1").unwrap();
     ServiceConfig {
         operator: OperatorPrincipal::new(OPERATOR).unwrap(),
@@ -158,7 +158,9 @@ fn config(at: u64) -> ServiceConfig {
             directory_snapshot: [105; 32],
             registry_snapshot: [106; 32],
             session_signing_key_id: "http-session-key.v1".to_owned(),
+            evidence: ratahq_service::EvidenceCustodyMaterial::default(),
         },
+        contextual_evidence: ratahq_service::ContextualEvidenceCatalog::default(),
         assurance_catalog: AssuranceCatalog::new(
             BTreeMap::from([(
                 profile.clone(),
@@ -341,7 +343,20 @@ pub(crate) async fn initialized_service_with_store_at<S: ratahq_store::Store>(
     at: u64,
     store: S,
 ) -> PersistedService<S> {
-    let mut service = PersistedService::start(config(at), store).await.unwrap();
+    initialized_service_with_config_at(at, store, config(at)).await
+}
+
+/// Start, seal genesis, and install management authority under a caller-supplied config.
+/// Derivation-serving tests use this to admit contextual evidence and evidence custody;
+/// callers may pre-seed the store before starting.
+pub(crate) async fn initialized_service_with_config_at<S: ratahq_store::Store>(
+    at: u64,
+    store: S,
+    service_config: ServiceConfig,
+) -> PersistedService<S> {
+    let mut service = PersistedService::start(service_config, store)
+        .await
+        .unwrap();
     service
         .genesis(
             genesis_plan(at),

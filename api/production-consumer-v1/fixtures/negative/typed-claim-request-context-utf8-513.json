@@ -1,0 +1,20 @@
+{
+  "signal_type": "community:appreciation/v1",
+  "category": "affirmation",
+  "intended_use": "living_record",
+  "authority": "human",
+  "subject": "0123456789abcdef0123456789abcdef",
+  "actor": "member-two",
+  "recorded_at": "2026-09-04T10:00:00Z",
+  "receipt": "receipt-unknown-field",
+  "context_ref": "ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééx",
+  "entitlement": "participant",
+  "vantage": "direct",
+  "known_gaps": "none declared",
+  "contest_path": "case-one",
+  "sensitivity": "member-visible",
+  "evidence": [
+    "evidence-one"
+  ],
+  "claimed_at": "2026-09-04T10:00:00Z"
+}

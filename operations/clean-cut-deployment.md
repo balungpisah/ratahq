@@ -81,19 +81,15 @@ docker run --rm --network none --entrypoint /usr/local/bin/ratahq-api ratahq:dev
 sudo install -d -o 65532 -g 65532 -m 0700 ../../ratahq-init-tmp
 docker run --rm --network none -v "$(realpath ../../ratahq-init-tmp):/out" \
     --entrypoint /usr/local/bin/ratahq-api ratahq:development \
-    init --directory /out/runtime --public-origin https://ratahq.internal
+    init --directory /out/runtime --public-origin https://ratahq.internal --container-paths
 sudo mv ../../ratahq-init-tmp/runtime ./runtime && sudo rmdir ../../ratahq-init-tmp
 
-# 6. Repoint runtime.json at the CONTAINER paths and bind to all interfaces.
-#    `init` records the paths it was given and defaults to 127.0.0.1, but the service
-#    reads the files where Compose mounts them and Caddy dials it over the bridge
-#    network. Without this the API refuses with "custody bundle could not be read",
-#    and once that is fixed it still answers only on loopback so Caddy returns 502.
-#    Set: custody_bundle.path       = /run/secrets/ratahq/custody.json
+# 6. Verify runtime.json points at the CONTAINER paths and binds to all interfaces.
+#    `--container-paths` sets:
+#         custody_bundle.path       = /run/secrets/ratahq/custody.json
 #         genesis_plan.path         = /run/config/ratahq/genesis-plan.json
 #         management_bootstrap.path = /run/secrets/ratahq/management-bootstrap.json
 #         listen_address            = 0.0.0.0:8791
-
 # 7. Ownership: the service user is 65532 and reads the two secrets; the operator owns
 #    the rest. The directory must stay traversable so `compose cp` can publish the cert.
 sudo chown sabrang:sabrang runtime && sudo chmod 0755 runtime

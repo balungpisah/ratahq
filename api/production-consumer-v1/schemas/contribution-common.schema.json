@@ -7,6 +7,14 @@
       "minLength": 1,
       "maxLength": 2048
     },
+    "text512": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "x-maxUtf8Bytes": 512,
+      "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F\\uD800-\\uDFFF]+$",
+      "description": "Non-control UTF-8, at most 512 encoded bytes. maxLength is a code-point ceiling; x-maxUtf8Bytes is the normative byte bound enforced by the service, SDK query validator and contract gate."
+    },
     "claimIdentifier": {
       "type": "string",
       "minLength": 1,

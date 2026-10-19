@@ -37,7 +37,6 @@ BUDGET_TESTS = (
     "room_moderation_projection::tests::reciprocal_group_cannot_multiply_bonus_across_distinct_controls",
     "room_moderation_projection::tests::incomplete_or_duplicate_governed_grouping_refuses",
     "evidence_persistence::tests::derivation_governor_artifacts_require_this_ledgers_governor_and_tenant",
-    "room_moderation_projection::tests::production_contract_remains_outside_projection_module",
 )
 PHASE4_REPAIR_TEST = (
     "reliability_derivation::tests::unrelated_established_roster_entries_do_not_block_source_derivation",

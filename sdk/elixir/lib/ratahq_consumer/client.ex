@@ -56,7 +56,7 @@ defmodule RatahqConsumer.Client do
   defp fetch_origin(opts) do
     case Keyword.get(opts, :origin) do
       origin when is_binary(origin) ->
-        if https_base?(origin) and URI.parse(origin).path in [nil, "", "/"] do
+        if origin_base?(origin) and URI.parse(origin).path in [nil, "", "/"] do
           {:ok, String.trim_trailing(origin, "/")}
         else
           {:error, Error.local(:invalid_origin)}
@@ -89,6 +89,15 @@ defmodule RatahqConsumer.Client do
   # fragment, or userinfo would swallow or redirect every request path.
   # Check with :uri_string too: it refuses malformed authorities that
   # URI.parse tolerates (whitespace, "host:443:80").
+  defp origin_base?(raw) do
+    uri = URI.parse(raw)
+
+    (uri.scheme == "https" or (uri.scheme == "http" and loopback_host?(uri.host))) and
+      is_binary(uri.host) and uri.host != "" and
+      is_nil(uri.query) and is_nil(uri.fragment) and is_nil(uri.userinfo) and
+      is_map(:uri_string.parse(raw)) and not String.match?(raw, ~r/[\s\\]/)
+  end
+
   defp https_base?(raw) do
     uri = URI.parse(raw)
 
@@ -96,6 +105,9 @@ defmodule RatahqConsumer.Client do
       is_nil(uri.query) and is_nil(uri.fragment) and is_nil(uri.userinfo) and
       is_map(:uri_string.parse(raw)) and not String.match?(raw, ~r/[\s\\]/)
   end
+
+  defp loopback_host?(host) when host in ["localhost", "127.0.0.1", "::1", "[::1]"], do: true
+  defp loopback_host?(_), do: false
 
   defp check_ssl_opts(opts) do
     ssl_opts = Keyword.get(opts, :ssl_opts, [])

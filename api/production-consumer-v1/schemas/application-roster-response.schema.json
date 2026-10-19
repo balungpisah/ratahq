@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:application-roster-response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["application_id", "tenant_id", "operator_principal", "roster", "admission_policies"],
+  "properties": {
+    "application_id": {"type": "string"},
+    "tenant_id": {"type": "string"},
+    "operator_principal": {"type": "string"},
+    "roster": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["operator_principal", "entries"],
+      "properties": {
+        "operator_principal": {"type": "string"},
+        "entries": {"type": "object", "additionalProperties": {"type": "string"}}
+      }
+    },
+    "admission_policies": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["operator_principal", "subject", "evidence_epoch", "policy_scope", "authority_groups", "required_distinct_authority_groups"],
+        "properties": {
+          "operator_principal": {"type": "string"},
+          "subject": {"type": "string"},
+          "evidence_epoch": {"type": "string"},
+          "policy_scope": {"type": "string"},
+          "authority_groups": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["members"],
+              "properties": {"members": {"type": "object", "additionalProperties": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}}
+            }
+          },
+          "required_distinct_authority_groups": {"type": "integer", "minimum": 0}
+        }
+      }
+    }
+  }
+}

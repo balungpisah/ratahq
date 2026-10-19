@@ -31,9 +31,9 @@ use ratahq_service::{
     service::{InstanceId, RataHqService},
 };
 use ratahq_store::{
-    AtomicServiceOperationOutcome, JournalRecord, OperationKey, OperationRecord,
-    SealedServiceSnapshot, ServiceOperationWrite, SnapshotRevision, Store, StoreError,
-    StoredServiceSnapshot, memory::InMemoryStore,
+    AtomicServiceOperationOutcome, ContributionLedgerStore, EngineArtifactStore, EvidenceV2Store,
+    JournalRecord, OperationKey, OperationRecord, SealedServiceSnapshot, ServiceOperationWrite,
+    ServiceStateStore, SnapshotRevision, StoreError, StoredServiceSnapshot, memory::InMemoryStore,
 };
 use ratahq_tenancy::{
     GenesisDeploymentId, GenesisIdentity, GenesisRegistryPlan,
@@ -80,7 +80,9 @@ fn config() -> ServiceConfig {
             directory_snapshot: [5u8; 32],
             registry_snapshot: [6u8; 32],
             session_signing_key_id: "service-session-key.v1".to_owned(),
+            evidence: ratahq_service::EvidenceCustodyMaterial::default(),
         },
+        contextual_evidence: ratahq_service::ContextualEvidenceCatalog::default(),
         assurance_catalog: catalog(),
         max_authentication_fact_age_seconds: 300,
         provider_routes: ProviderRouteRegistry::default(),
@@ -277,7 +279,7 @@ impl TestStore {
     }
 }
 
-impl Store for TestStore {
+impl ServiceStateStore for TestStore {
     async fn put_service_snapshot(
         &self,
         operator: &OperatorPrincipal,
@@ -349,6 +351,25 @@ impl Store for TestStore {
             .put_service_snapshot_and_operation(operator, write)
             .await
     }
+
+    async fn get_operation(
+        &self,
+        operator: &OperatorPrincipal,
+        key: &OperationKey,
+    ) -> Result<Option<OperationRecord>, StoreError> {
+        self.inner.get_operation(operator, key).await
+    }
+
+    async fn get_operation_by_id(
+        &self,
+        operator: &OperatorPrincipal,
+        operation_id: &str,
+    ) -> Result<Option<OperationRecord>, StoreError> {
+        self.inner.get_operation_by_id(operator, operation_id).await
+    }
+}
+
+impl ContributionLedgerStore for TestStore {
     async fn list_contribution_records(
         &self,
         operator: &OperatorPrincipal,
@@ -388,23 +409,9 @@ impl Store for TestStore {
     ) -> Result<ratahq_store::ContributionProjectionPage, StoreError> {
         self.inner.contribution_projection(operator, query).await
     }
+}
 
-    async fn get_operation(
-        &self,
-        operator: &OperatorPrincipal,
-        key: &OperationKey,
-    ) -> Result<Option<OperationRecord>, StoreError> {
-        self.inner.get_operation(operator, key).await
-    }
-
-    async fn get_operation_by_id(
-        &self,
-        operator: &OperatorPrincipal,
-        operation_id: &str,
-    ) -> Result<Option<OperationRecord>, StoreError> {
-        self.inner.get_operation_by_id(operator, operation_id).await
-    }
-
+impl EngineArtifactStore for TestStore {
     async fn put_roster(&self, roster: &FirstPartyControlRoster) -> Result<(), StoreError> {
         self.inner.put_roster(roster).await
     }
@@ -454,6 +461,8 @@ impl Store for TestStore {
         self.inner.journal_high_water().await
     }
 }
+
+impl EvidenceV2Store for TestStore {}
 
 // ---------------------------------------------------------------------------
 

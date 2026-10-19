@@ -131,6 +131,7 @@
 pub mod client_auth;
 pub mod consumer;
 pub mod context_contracts;
+pub mod contextual_evidence;
 pub mod contextual_release;
 pub mod custody;
 pub mod directory;
@@ -155,6 +156,11 @@ pub use contextual_release::{
     ContextualReleaseAuthority, ContextualReleaseRefusal, ExternalAuthorizationLifecycle,
     ExternalProductionAuthorization, FrozenTechnicalAdvancement, TWO_CHANNEL_CANDIDATE_ID,
     TWO_CHANNEL_PREREGISTRATION_SCHEMA,
+};
+
+pub use contextual_evidence::{
+    ContextualEvidence, ContextualEvidenceCatalog, RoomServingConfig, ScopedParameterSet,
+    TrustedEvidenceSigner,
 };
 
 pub use context_contracts::{
@@ -209,7 +215,7 @@ pub use evidence_persistence::{
 };
 
 pub use consumer::{
-    AffectedParties, ApplicationActivationDecision, ApprovedConsumerPackage,
+    AffectedParties, ApplicationActivationDecision, ApplicationRosterView, ApprovedConsumerPackage,
     BusinessHistoryPageView, BusinessHistoryRequest, ClientInventoryRow, ClientInventoryView,
     ClientLifecycleAction, ClientLifecycleCommand, ClientLifecycleResult, ConfidenceBand,
     ConsumerOperationResult, ConsumerSubmissionCommand, ContextualAbstentionReason,
@@ -221,15 +227,20 @@ pub use consumer::{
     ContributionLifecycleKind, ContributionOrigin, ContributionPeriod, ContributionPurpose,
     ContributionSensitivity, DEFAULT_PASSPORT_LIMIT, DisputeState, GraphEvidenceSufficiency,
     InitialManagementAuthority, LifecycleEventResult, MANAGEMENT_SCOPE, MAX_PASSPORT_LIMIT,
-    ManagementOnboardingCommand, OnboardingResult, OperationView, OrientationBand,
-    OwnerPresentedProjectionRequest, PassportProjection, PassportSignal, RegistrationDecision,
+    ManagementOnboardingCommand, NarrowOwnerPresentationGrantCommand, OnboardingResult,
+    OperationView, OrientationBand, OwnerPresentationGrantNarrowedResult,
+    OwnerPresentationGrantResult, OwnerPresentationGrantStatus,
+    OwnerPresentationGrantSupersededResult, OwnerPresentationGrantTerms,
+    OwnerPresentationGrantWithdrawResult, OwnerPresentedProjectionRequest, PassportProjection,
+    PassportSignal, RegisterOwnerPresentationGrantCommand, RegistrationDecision,
     RegistrationDecisionCommand, RegistrationDecisionResult, RegistrationFilingCommand,
     RegistrationFilingResult, RegistrationRequestListView, RegistrationRequestView,
-    SUBMISSION_SCOPE, SignalTypeCounts, SnapshotInput, SubjectContextualOrientation,
-    SubmitLifecycleEventCommand, SubmitTypedClaimCommand, TestimonyVantage, TrustResult,
-    TypedClaimResult, TypedContributionClaim,
+    ReliabilityDerivationServingRequest, RoomModerationServingRequest, SUBMISSION_SCOPE,
+    SignalTypeCounts, SnapshotInput, SubjectContextualOrientation, SubmitLifecycleEventCommand,
+    SubmitTypedClaimCommand, SupersedeOwnerPresentationGrantCommand, TestimonyVantage, TrustResult,
+    TypedClaimResult, TypedContributionClaim, WithdrawOwnerPresentationGrantCommand,
 };
-pub use custody::ConsumerHistoryCursorMac;
+pub use custody::{ConsumerHistoryCursorMac, EvidenceCustodyMaterial, GovernorSeedMaterial};
 pub use error::ServiceError;
 pub use persistence::registration_status::{
     REGISTRATION_STATUS_CHALLENGE_TTL_SECONDS, REGISTRATION_STATUS_PROOF_AUDIENCE,
@@ -237,8 +248,9 @@ pub use persistence::registration_status::{
 };
 pub use persistence::{
     DurableGenesisReceipt, FetchedDisputeRead, FetchedOperationRead, FetchedPassportRead,
-    PersistedService, PersistenceHealth, PersistenceStatus, PreparedDisputeRead,
-    PreparedOperationRead, PreparedPassportRead,
+    FetchedReliabilityDerivation, FetchedRoomModeration, PersistedService, PersistenceHealth,
+    PersistenceStatus, PreparedDisputeRead, PreparedOperationRead, PreparedPassportRead,
+    PreparedReliabilityDerivation, PreparedRoomModeration,
 };
 pub use reliability_derivation::{
     AdverseMaterialSummary, BaselineMode, DerivationCaps, DerivedReliability, MappingLineage,
@@ -260,8 +272,8 @@ pub use room_moderation_projection::{
     project_room_moderation, verify_room_moderation_projection,
 };
 pub use service::{
-    InstanceId, LocalGenesisApproval, RataHqService, RequestedPermission, SealedServiceState,
-    ServiceConfig,
+    IdentityMembershipProvisioning, InstanceId, LocalGenesisApproval, ProvisionedMembership,
+    RataHqService, RequestedPermission, SealedServiceState, ServiceConfig,
 };
 
 pub mod snapshot_capacity;

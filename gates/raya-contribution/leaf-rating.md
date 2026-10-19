@@ -1,7 +1,10 @@
 # Gates: Raya presentation boundary
 
+Historical gate record: a consumer's receipt-first lists and four-word glow are downstream UI policy; removed from active gates 2026-10-19, superseded by `gates/contribution-contract/root.md`. The cited card moved to `knowledge/prior-art/raya-rating-form-evaluation.md`; the `raya_contribution_seam` target below is a dated reference.
+historical: true
+
 Scope: Keep Raya's receipt-first lists and four-word glow as downstream UI policy, not the
-RataHQ Passport schema. `knowledge/rating/raya-rating-form-evaluation.md` remains the separate
+RataHQ Passport schema. `knowledge/prior-art/raya-rating-form-evaluation.md` records the separate
 candidate evaluation; today's checks do not establish an adopted or empirically validated rating
 form. Evidence below was observed by Main on 2026-09-05.
 

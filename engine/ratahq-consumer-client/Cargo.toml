@@ -13,7 +13,6 @@ path = "src/main.rs"
 base64.workspace = true
 ed25519-dalek.workspace = true
 getrandom.workspace = true
-ratahq-service = { path = "../ratahq-service" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

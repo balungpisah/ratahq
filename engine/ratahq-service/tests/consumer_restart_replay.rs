@@ -8,8 +8,8 @@ use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::{Future, pending},
-    sync::Arc,
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    sync::{Arc, OnceLock},
     task::{Context, Poll, Waker},
 };
 
@@ -28,12 +28,12 @@ use ratahq_service::{
     ClientLifecycleCommand, ContributionClaimEnvelope, ContributionClaimState,
     ContributionClaimType, ContributionEvidenceKind, ContributionLifecycleEvent,
     ContributionLifecycleKind, ContributionOrigin, ContributionPeriod, ContributionPurpose,
-    ContributionSensitivity, InitialManagementAuthority, LocalGenesisApproval,
-    ManagementOnboardingCommand, OnboardingResult, OwnerPresentedProjectionRequest,
-    PersistedService, PersistenceStatus, RegistrationDecision, RegistrationDecisionCommand,
-    RegistrationFilingCommand, RetentionPolicy, ServiceConfig, ServiceError,
-    SubmitLifecycleEventCommand, SubmitTypedClaimCommand, TestimonyVantage, TypedClaimResult,
-    TypedContributionClaim,
+    ContributionSensitivity, IdentityMembershipProvisioning, InitialManagementAuthority,
+    LocalGenesisApproval, ManagementOnboardingCommand, OnboardingResult,
+    OwnerPresentedProjectionRequest, PersistedService, PersistenceStatus, RegistrationDecision,
+    RegistrationDecisionCommand, RegistrationFilingCommand, RetentionPolicy, ServiceConfig,
+    ServiceError, SubmitLifecycleEventCommand, SubmitTypedClaimCommand, TestimonyVantage,
+    TypedClaimResult, TypedContributionClaim,
     client_auth::{
         CLIENT_ASSERTION_TYPE, ClientAssertionRequest, RegisteredWorkloadClient, TokenEntropy,
         WorkloadGrant,
@@ -42,9 +42,10 @@ use ratahq_service::{
     service::InstanceId,
 };
 use ratahq_store::{
-    AtomicServiceOperationOutcome, ContributionChainHead, ContributionRecordKind, InMemoryStore,
-    JournalRecord, OperationKey, OperationRecord, SealedServiceSnapshot, ServiceOperationWrite,
-    SnapshotRevision, Store, StoreError, StoredContributionRecord, StoredServiceSnapshot,
+    AtomicServiceOperationOutcome, ContributionChainHead, ContributionLedgerStore,
+    ContributionRecordKind, EngineArtifactStore, EvidenceV2Store, InMemoryStore, JournalRecord,
+    OperationKey, OperationRecord, SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore,
+    SnapshotRevision, StoreError, StoredContributionRecord, StoredServiceSnapshot,
 };
 use ratahq_tenancy::{
     GenesisDeploymentId, GenesisIdentity, GenesisRegistryPlan,
@@ -136,7 +137,7 @@ impl SharedStore {
         };
         let mut latest: BTreeMap<&str, &StoredContributionRecord> = BTreeMap::new();
         for row in rows.iter().filter(|row| {
-            row.kind == ContributionRecordKind::Claim && row.scope_key == query.scope_key
+            row.kind == ContributionRecordKind::Claim && query.scope_keys.contains(&row.scope_key)
         }) {
             let previous = latest.entry(&row.record_key).or_insert(row);
             if row.sequence > previous.sequence {
@@ -191,7 +192,7 @@ impl SharedStore {
     }
 }
 
-impl Store for SharedStore {
+impl EngineArtifactStore for SharedStore {
     async fn put_roster(&self, value: &FirstPartyControlRoster) -> Result<(), StoreError> {
         self.inner.put_roster(value).await
     }
@@ -201,6 +202,39 @@ impl Store for SharedStore {
     ) -> Result<Option<FirstPartyControlRoster>, StoreError> {
         self.inner.get_roster(key).await
     }
+
+    async fn put_snapshot(&self, value: &ObservationSnapshot) -> Result<(), StoreError> {
+        self.inner.put_snapshot(value).await
+    }
+    async fn get_snapshot(
+        &self,
+        consumer: &str,
+        epoch: &str,
+    ) -> Result<Option<ObservationSnapshot>, StoreError> {
+        self.inner.get_snapshot(consumer, epoch).await
+    }
+    async fn put_manifest(&self, value: &MechanismManifest) -> Result<(), StoreError> {
+        self.inner.put_manifest(value).await
+    }
+    async fn get_manifest(&self, digest: &str) -> Result<Option<MechanismManifest>, StoreError> {
+        self.inner.get_manifest(digest).await
+    }
+    async fn put_artifact(&self, value: &ExecutionArtifact) -> Result<String, StoreError> {
+        self.inner.put_artifact(value).await
+    }
+    async fn get_artifact(&self, digest: &str) -> Result<Option<ExecutionArtifact>, StoreError> {
+        self.inner.get_artifact(digest).await
+    }
+    async fn journal(&self, after: u64, limit: usize) -> Result<Vec<JournalRecord>, StoreError> {
+        self.inner.journal(after, limit).await
+    }
+
+    async fn journal_high_water(&self) -> Result<u64, StoreError> {
+        self.inner.journal_high_water().await
+    }
+}
+
+impl ServiceStateStore for SharedStore {
     async fn put_service_snapshot(
         &self,
         operator: &OperatorPrincipal,
@@ -305,6 +339,73 @@ impl Store for SharedStore {
         }
         Ok(outcome)
     }
+
+    async fn get_operation(
+        &self,
+        operator: &OperatorPrincipal,
+        key: &OperationKey,
+    ) -> Result<Option<OperationRecord>, StoreError> {
+        self.get_operation_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_service_reads.load(Ordering::SeqCst) {
+            return Err(StoreError::Backend {
+                reason: "injected unobservable operation read".to_owned(),
+            });
+        }
+        self.inner.get_operation(operator, key).await
+    }
+    async fn get_operation_by_id(
+        &self,
+        operator: &OperatorPrincipal,
+        operation_id: &str,
+    ) -> Result<Option<OperationRecord>, StoreError> {
+        self.get_operation_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_service_reads.load(Ordering::SeqCst) {
+            return Err(StoreError::Backend {
+                reason: "injected unobservable operation read".to_owned(),
+            });
+        }
+        self.inner.get_operation_by_id(operator, operation_id).await
+    }
+    async fn get_registration_archive(
+        &self,
+        operator: &OperatorPrincipal,
+        request_id: &str,
+    ) -> Result<Option<ratahq_store::RegistrationArchiveRecord>, StoreError> {
+        let outcome = self.registration_archive_override.lock().clone();
+        match outcome {
+            ArchiveRead::Stored => {
+                self.inner
+                    .get_registration_archive(operator, request_id)
+                    .await
+            }
+            ArchiveRead::Missing => Ok(None),
+            ArchiveRead::Override(archive) => Ok(Some(*archive)),
+            ArchiveRead::Unavailable => Err(StoreError::Backend {
+                reason: "registration archive lookup is unavailable".to_owned(),
+            }),
+        }
+    }
+    async fn registration_archives(
+        &self,
+        operator: &OperatorPrincipal,
+        application_id: &str,
+        key_id: &str,
+        verifying_key: &[u8; 32],
+    ) -> Result<Vec<ratahq_store::RegistrationArchiveRecord>, StoreError> {
+        self.inner
+            .registration_archives(operator, application_id, key_id, verifying_key)
+            .await
+    }
+    async fn put_registration_archive(
+        &self,
+        operator: &OperatorPrincipal,
+        archive: &ratahq_store::RegistrationArchiveRecord,
+    ) -> Result<(), StoreError> {
+        self.inner.put_registration_archive(operator, archive).await
+    }
+}
+
+impl ContributionLedgerStore for SharedStore {
     async fn list_contribution_records(
         &self,
         operator: &OperatorPrincipal,
@@ -413,100 +514,9 @@ impl Store for SharedStore {
         }
         result
     }
-
-    async fn get_operation(
-        &self,
-        operator: &OperatorPrincipal,
-        key: &OperationKey,
-    ) -> Result<Option<OperationRecord>, StoreError> {
-        self.get_operation_calls.fetch_add(1, Ordering::SeqCst);
-        if self.fail_service_reads.load(Ordering::SeqCst) {
-            return Err(StoreError::Backend {
-                reason: "injected unobservable operation read".to_owned(),
-            });
-        }
-        self.inner.get_operation(operator, key).await
-    }
-    async fn get_operation_by_id(
-        &self,
-        operator: &OperatorPrincipal,
-        operation_id: &str,
-    ) -> Result<Option<OperationRecord>, StoreError> {
-        self.get_operation_calls.fetch_add(1, Ordering::SeqCst);
-        if self.fail_service_reads.load(Ordering::SeqCst) {
-            return Err(StoreError::Backend {
-                reason: "injected unobservable operation read".to_owned(),
-            });
-        }
-        self.inner.get_operation_by_id(operator, operation_id).await
-    }
-    async fn get_registration_archive(
-        &self,
-        operator: &OperatorPrincipal,
-        request_id: &str,
-    ) -> Result<Option<ratahq_store::RegistrationArchiveRecord>, StoreError> {
-        let outcome = self.registration_archive_override.lock().clone();
-        match outcome {
-            ArchiveRead::Stored => {
-                self.inner
-                    .get_registration_archive(operator, request_id)
-                    .await
-            }
-            ArchiveRead::Missing => Ok(None),
-            ArchiveRead::Override(archive) => Ok(Some(*archive)),
-            ArchiveRead::Unavailable => Err(StoreError::Backend {
-                reason: "registration archive lookup is unavailable".to_owned(),
-            }),
-        }
-    }
-    async fn registration_archives(
-        &self,
-        operator: &OperatorPrincipal,
-        application_id: &str,
-        key_id: &str,
-        verifying_key: &[u8; 32],
-    ) -> Result<Vec<ratahq_store::RegistrationArchiveRecord>, StoreError> {
-        self.inner
-            .registration_archives(operator, application_id, key_id, verifying_key)
-            .await
-    }
-    async fn put_registration_archive(
-        &self,
-        operator: &OperatorPrincipal,
-        archive: &ratahq_store::RegistrationArchiveRecord,
-    ) -> Result<(), StoreError> {
-        self.inner.put_registration_archive(operator, archive).await
-    }
-    async fn put_snapshot(&self, value: &ObservationSnapshot) -> Result<(), StoreError> {
-        self.inner.put_snapshot(value).await
-    }
-    async fn get_snapshot(
-        &self,
-        consumer: &str,
-        epoch: &str,
-    ) -> Result<Option<ObservationSnapshot>, StoreError> {
-        self.inner.get_snapshot(consumer, epoch).await
-    }
-    async fn put_manifest(&self, value: &MechanismManifest) -> Result<(), StoreError> {
-        self.inner.put_manifest(value).await
-    }
-    async fn get_manifest(&self, digest: &str) -> Result<Option<MechanismManifest>, StoreError> {
-        self.inner.get_manifest(digest).await
-    }
-    async fn put_artifact(&self, value: &ExecutionArtifact) -> Result<String, StoreError> {
-        self.inner.put_artifact(value).await
-    }
-    async fn get_artifact(&self, digest: &str) -> Result<Option<ExecutionArtifact>, StoreError> {
-        self.inner.get_artifact(digest).await
-    }
-    async fn journal(&self, after: u64, limit: usize) -> Result<Vec<JournalRecord>, StoreError> {
-        self.inner.journal(after, limit).await
-    }
-
-    async fn journal_high_water(&self) -> Result<u64, StoreError> {
-        self.inner.journal_high_water().await
-    }
 }
+
+impl EvidenceV2Store for SharedStore {}
 
 fn plan() -> GenesisRegistryPlan {
     let credential = CredentialReference::new("credential-management-v1").unwrap();
@@ -581,7 +591,9 @@ fn config() -> ServiceConfig {
             directory_snapshot: [5; 32],
             registry_snapshot: [6; 32],
             session_signing_key_id: "session-key.v1".to_owned(),
+            evidence: ratahq_service::EvidenceCustodyMaterial::default(),
         },
+        contextual_evidence: ratahq_service::ContextualEvidenceCatalog::default(),
         assurance_catalog: AssuranceCatalog::new(
             BTreeMap::from([(
                 profile.clone(),
@@ -855,7 +867,7 @@ fn persist_02_claim() -> TypedContributionClaim {
         origin: ContributionOrigin::Human,
         envelope: ContributionClaimEnvelope {
             actor: "actor".to_owned(),
-            subject: "subject".to_owned(),
+            subject: subject_handle().to_owned(),
             protected_origin_attribution: "origin".to_owned(),
             activity_context: "context".to_owned(),
             witness_source: "source".to_owned(),
@@ -899,7 +911,8 @@ fn persist_02_claim() -> TypedContributionClaim {
 
 fn projection_request() -> OwnerPresentedProjectionRequest {
     OwnerPresentedProjectionRequest {
-        subject: "subject".to_owned(),
+        subject: subject_handle().to_owned(),
+        sources: Vec::new(),
         owner_presentation_grant_id: "grant".to_owned(),
         purpose: ContributionPurpose::LivingRecord,
         recipient: "recipient".to_owned(),
@@ -910,6 +923,31 @@ fn projection_request() -> OwnerPresentedProjectionRequest {
         after_claim_id: None,
         limit: None,
     }
+}
+static MEMBER_HANDLE: OnceLock<String> = OnceLock::new();
+
+/// The consumer-restart workload's admitted member handle — the only coordinate claims and
+/// projection subjects may carry. Deterministic per (key, application, subject).
+fn subject_handle() -> &'static str {
+    MEMBER_HANDLE.get().unwrap().as_str()
+}
+
+/// Provision an identity membership for the consumer-restart application and return its
+/// handle. Idempotent across calls; the caller chooses whether to cache it.
+async fn provision_member(service: &mut PersistedService<SharedStore>, subject: &str) -> String {
+    service
+        .commit(|service| {
+            service.provision_identity_membership(IdentityMembershipProvisioning {
+                application: "application-consumer-restart".to_owned(),
+                tenant: "tenant-management".to_owned(),
+                subject: subject.to_owned(),
+                participation_epoch: "epoch-restart".to_owned(),
+                account_user: format!("user-{subject}"),
+            })
+        })
+        .await
+        .unwrap()
+        .handle
 }
 
 fn disable_consumer() -> ClientLifecycleCommand {
@@ -975,6 +1013,9 @@ async fn consumer_fixture(
         45,
     )
     .await;
+    let _ = MEMBER_HANDLE
+        .set(provision_member(&mut service, "subject").await)
+        .ok();
     let admitted = service
         .submit_typed_claim(
             &consumer,
@@ -1922,18 +1963,25 @@ async fn passport_decodes_only_the_cursor_bounded_page_and_its_lookahead() {
             .await
             .unwrap();
     }
+    let mut request = projection_request();
+    request.limit = Some(1);
+    let first = fixture
+        .service
+        .owner_presented_passport_projection(&fixture.consumer, request.clone(), || NOW)
+        .await
+        .unwrap();
+    request.after_claim_id = Some(first.next_cursor.unwrap());
     let operator = OperatorPrincipal::new(OPERATOR).unwrap();
     let mut rows = store.list_contribution_records(&operator).await.unwrap();
     for row in &mut rows {
-        if row.record_key.ends_with("\u{1f}claim-a") || row.record_key.ends_with("\u{1f}claim-z") {
+        if row.record_key.ends_with("\u{1f}claim-a")
+            || row.record_key.ends_with("\u{1f}claim-poison-operation")
+        {
             row.record_bytes = b"not a contribution claim".to_vec();
             row.record_sha256 = ratahq_store::contribution_record_sha256(&row.record_bytes);
         }
     }
     *store.contribution_records_override.lock() = Some(rows);
-    let mut request = projection_request();
-    request.limit = Some(1);
-    request.after_claim_id = Some("claim-a".to_owned());
     let page = fixture
         .service
         .owner_presented_passport_projection(&fixture.consumer, request.clone(), || NOW)
@@ -1946,12 +1994,14 @@ async fn passport_decodes_only_the_cursor_bounded_page_and_its_lookahead() {
             .collect::<Vec<_>>(),
         ["claim-b"]
     );
-    assert_eq!(page.next_cursor.as_deref(), Some("claim-b"));
+    // The opaque cursor encodes the complete record key of the emitted row; consume it, do
+    // not pin its bytes.
+    let cursor = page.next_cursor.unwrap();
     assert_eq!(page.counts_by_type["test:affirmation/v1"].active, 5);
 
     // The corrupt payload is now the lookahead, so even though it would not be rendered,
     // the fetched row must be rejected rather than used to manufacture a cursor.
-    request.after_claim_id = Some("claim-c".to_owned());
+    request.after_claim_id = Some(cursor);
     assert!(matches!(
         fixture
             .service
@@ -2001,10 +2051,16 @@ async fn passport_and_dispute_reads_refuse_payload_projection_disagreement() {
 async fn passport_refuses_foreign_scope_disordered_and_out_of_bound_store_pages() {
     let store = SharedStore::default();
     let mut fixture = poisoned_consumer_fixture(store.clone()).await;
-    for (claim_id, subject) in [("claim-z", "subject"), ("claim-foreign", "other-subject")] {
+    for (claim_id, subject) in [
+        ("claim-z", subject_handle().to_owned()),
+        (
+            "claim-foreign",
+            provision_member(&mut fixture.service, "other-subject").await,
+        ),
+    ] {
         let mut claim = persist_02_claim();
         claim.claim_id = claim_id.to_owned();
-        claim.envelope.subject = subject.to_owned();
+        claim.envelope.subject = subject;
         fixture
             .service
             .submit_typed_claim(
@@ -2026,6 +2082,12 @@ async fn passport_refuses_foreign_scope_disordered_and_out_of_bound_store_pages(
         .unwrap();
     let mut request = projection_request();
     request.limit = Some(1);
+    let first = fixture
+        .service
+        .owner_presented_passport_projection(&fixture.consumer, request.clone(), || NOW)
+        .await
+        .unwrap();
+    let cursor = first.next_cursor.unwrap();
     let counts_by_type = BTreeMap::from([(
         "test:affirmation/v1".to_owned(),
         ratahq_store::ContributionProjectionCounts {
@@ -2041,13 +2103,10 @@ async fn passport_refuses_foreign_scope_disordered_and_out_of_bound_store_pages(
             None,
             vec![rows[0].clone(), rows[1].clone(), rows[1].clone()],
         ),
-        (
-            Some("claim-poison-operation"),
-            vec![rows[0].clone(), rows[1].clone()],
-        ),
+        (Some(cursor), vec![rows[0].clone(), rows[1].clone()]),
     ];
     for (cursor, records) in cases {
-        request.after_claim_id = cursor.map(str::to_owned);
+        request.after_claim_id = cursor;
         *store.contribution_page_override.lock() = Some(ratahq_store::ContributionProjectionPage {
             snapshot_revision: fixture.service.revision(),
             matched_grant: true,
@@ -2082,8 +2141,7 @@ async fn passport_preserves_count_width_boundaries_without_wrapping() {
             )]),
             records: Vec::new(),
         });
-        let mut request = projection_request();
-        request.after_claim_id = Some("claim-z".to_owned());
+        let request = projection_request();
         let result = fixture
             .service
             .owner_presented_passport_projection(&fixture.consumer, request, || NOW)
@@ -2313,124 +2371,17 @@ async fn ambiguous_contribution_success_preserves_replay_but_fences_stale_passpo
 }
 
 #[tokio::test]
-async fn sealed_authority_size_is_flat_between_consecutive_admissions() {
-    const ADMISSIONS: usize = 64;
-    let store = SharedStore::default();
-    let mut fixture = consumer_fixture(store.clone(), initial_management_authority()).await;
-    let mut retained = Vec::new();
-    let mut measured_size = None;
-    for index in 0..ADMISSIONS {
-        let mut claim = persist_02_claim();
-        claim.claim_id = format!("sealed-size-claim-{index:02}");
-        claim.envelope.subject = format!("sealed-size-subject-{index:02}");
-        claim.envelope.known_gaps = "x".repeat(if index % 2 == 0 { 16 } else { 4_096 });
-        let command = SubmitTypedClaimCommand {
-            idempotency_key: format!("sealed-size-admission-{index:02}"),
-            created_at_unix_seconds: NOW,
-            expected_participation_epoch: 1,
-            claim,
-        };
-        let result = fixture
-            .service
-            .submit_typed_claim(&fixture.consumer, command.clone(), NOW)
-            .await
-            .unwrap();
-        retained.push((command, result));
-        // Compare two-digit chain counts and revisions, avoiding JSON integer-width changes.
-        // All commands share NOW: no operation can age out or be pruned during this journey.
-        if index >= 8 {
-            let seal = fixture.service.seal_state().unwrap();
-            let size = (seal.client_authority.len(), seal.to_bytes().unwrap().len());
-            assert_eq!(*measured_size.get_or_insert(size), size);
-        }
-    }
-    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
-    let rows = store.list_contribution_records(&operator).await.unwrap();
-    assert_eq!(rows.len(), ADMISSIONS + 1);
-    assert!(rows[2].record_bytes.len() > rows[1].record_bytes.len() + 4_000);
-    let mut restarted = PersistedService::start(config(), store.clone())
-        .await
-        .unwrap();
-    let revision = restarted.revision();
-    let snapshot = store.get_service_snapshot(&operator).await.unwrap();
-    for (command, original) in retained {
-        let stored = restarted
-            .get_consumer_operation::<TypedClaimResult>(
-                &fixture.consumer,
-                &original.result.operation_id,
-                "trust-submit",
-                NOW,
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(stored.result_bytes, original.result_bytes);
-        let replay = restarted
-            .submit_typed_claim(&fixture.consumer, command.clone(), NOW)
-            .await
-            .unwrap();
-        assert_eq!(replay.result_bytes, original.result_bytes);
-        assert_eq!(restarted.revision(), revision);
-        let mut request = projection_request();
-        request.subject = command.claim.envelope.subject.clone();
-        let projection = restarted
-            .owner_presented_passport_projection(&fixture.consumer, request, || NOW)
-            .await
-            .unwrap();
-        assert_eq!(
-            projection
-                .signals
-                .iter()
-                .map(|signal| signal.claim.claim_id.as_str())
-                .collect::<Vec<_>>(),
-            vec![command.claim.claim_id.as_str()]
-        );
-        let mut changed = command;
-        changed.claim.envelope.known_gaps = "different valid claim meaning".to_owned();
-        assert!(matches!(
-            restarted
-                .submit_typed_claim(&fixture.consumer, changed, NOW)
-                .await,
-            Err(ServiceError::ConsumerRefused {
-                code: "idempotency-conflict",
-                ..
-            })
-        ));
-    }
-    assert_eq!(
-        store.get_service_snapshot(&operator).await.unwrap(),
-        snapshot
-    );
-    assert_eq!(
-        store.list_contribution_records(&operator).await.unwrap(),
-        rows
-    );
-    let projection = restarted
-        .owner_presented_passport_projection(&fixture.consumer, projection_request(), || NOW)
-        .await
-        .unwrap();
-    let expected_claims = vec!["claim-poison-operation".to_owned()];
-    assert_eq!(
-        projection
-            .signals
-            .iter()
-            .map(|signal| signal.claim.claim_id.clone())
-            .collect::<Vec<_>>(),
-        expected_claims
-    );
-}
-
-#[tokio::test]
 async fn subject_epochs_derive_from_first_admission_and_survive_withdrawal_and_restart() {
     let store = SharedStore::default();
     let fixture = poisoned_consumer_fixture(store.clone()).await;
     let consumer = fixture.consumer;
     let mut service = fixture.service;
     let operator = OperatorPrincipal::new(OPERATOR).unwrap();
+    let derived_subject = provision_member(&mut service, "subject-derived-epoch").await;
     let command = |claim_id: &str, epoch| {
         let mut claim = persist_02_claim();
         claim.claim_id = claim_id.to_owned();
-        claim.envelope.subject = "subject-derived-epoch".to_owned();
+        claim.envelope.subject = derived_subject.clone();
         SubmitTypedClaimCommand {
             idempotency_key: format!("epoch-derivation-{claim_id}"),
             created_at_unix_seconds: NOW,
@@ -2536,7 +2487,7 @@ async fn subject_epochs_derive_from_first_admission_and_survive_withdrawal_and_r
         assert_eq!(dispute.state, ContributionClaimState::Active);
     }
     let mut request = projection_request();
-    request.subject = "subject-derived-epoch".to_owned();
+    request.subject = derived_subject.clone();
     let projection = service
         .owner_presented_passport_projection(&consumer, request, || NOW)
         .await

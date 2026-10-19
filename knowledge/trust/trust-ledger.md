@@ -65,8 +65,8 @@ containing its typed `claim`, lifecycle `state`, and `finalized` flag. Its `coun
 each platform-declared `signal_type` to `{active, disputed}` over the full authorized selection,
 not merely the current page. Finalized-active claims count as active; disputed signals stay
 visible without active credit. Withdrawn, revoked, corrected, superseded, and expired payloads
-are excluded. Stable claim-ID ordering and `next_cursor` support pagination without reducing
-the record to a fixed set of domain counts.
+are excluded. Stable tenant/application/claim-key ordering and opaque `next_cursor` values
+support pagination, including colliding local IDs, without reducing the record to fixed domain counts.
 
 This is an owner-presented view bound to the authenticated tenant/application, subject, grant,
 purpose, recipient, and period. The query window must overlap each claim's consent period, and
@@ -75,3 +75,10 @@ inactivity or non-disclosure. Reviewed safety reports remain typed claims restri
 authorized safety purpose, not “adverse” edges. The authoritative record remains the typed claim
 and its lifecycle events; neither type counts nor downstream selections become a universal
 person score or a reverse admission path for pair integers.
+
+The subject coordinate is an active application-scoped membership handle resolved by the
+service-owned IdentityRegister. Trusted operator provisioning is separate from workload
+authentication. An explicitly selected source application contributes only when that source
+registered a matching standalone owner-presentation grant for its active membership handle.
+Shared person continuity or a source claim's consent fields alone never widen disclosure.
+Authorization is checked again before releasing a fetched page.

@@ -390,6 +390,10 @@
           <form id="dispute-form" novalidate>
             <h3>Read a claim's dispute state</h3>
             <div class="field">
+              <label for="dispute-application">Application ID</label>
+              <input id="dispute-application" type="text" autocomplete="off" spellcheck="false" required>
+            </div>
+            <div class="field">
               <label for="dispute-claim">Claim ID</label>
               <input id="dispute-claim" type="text" autocomplete="off" spellcheck="false" required>
             </div>
@@ -412,7 +416,7 @@
           <div>
             <p class="table-caption">Applications submitted by this shell (session memory)</p>
             <div id="roster-apps"></div>
-            <p class="panel-note"><span class="not-exposed">Full client and application roster: not exposed by this build</span></p>
+            <p class="panel-note">See <strong>Applications &amp; clients</strong> above for the authoritative live client inventory.</p>
           </div>
         </div>
       </section>

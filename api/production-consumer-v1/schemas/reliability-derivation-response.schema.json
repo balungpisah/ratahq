@@ -1,0 +1,157 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:reliability-derivation-response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "content", "content_digest"],
+  "properties": {
+    "schema_version": {"type": "string", "minLength": 1},
+    "content": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "method_identifier",
+        "parameter_set",
+        "parameter_set_digest",
+        "evidence_state_manifest_digest",
+        "vocabulary_pack_digest",
+        "mapping_lineage",
+        "continuity_roster_digest",
+        "continuity_roster_version",
+        "input_records",
+        "dependency_cluster_digests",
+        "calculation_cutoff_unix_seconds",
+        "calculation_epoch",
+        "key",
+        "counts",
+        "reliability",
+        "comparators",
+        "stewardship",
+        "adverse_material",
+        "replay_input"
+      ],
+      "properties": {
+        "method_identifier": {"type": "string", "minLength": 1},
+        "parameter_set": {"type": "object", "minProperties": 1},
+        "parameter_set_digest": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/digest"},
+        "evidence_state_manifest_digest": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/digest"},
+        "vocabulary_pack_digest": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/digest"},
+        "mapping_lineage": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mapping_set_id", "mapping_set_version", "mapping_set_digest", "mapping_hops"],
+          "properties": {
+            "mapping_set_id": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/identifier"},
+            "mapping_set_version": {"type": "integer", "minimum": 1},
+            "mapping_set_digest": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/digest"},
+            "mapping_hops": {"type": "integer", "minimum": 0}
+          }
+        },
+        "continuity_roster_digest": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/digest"},
+        "continuity_roster_version": {"type": "integer", "minimum": 1},
+        "input_records": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["record", "content_digest"],
+            "properties": {
+              "record": {"type": "object", "minProperties": 1},
+              "content_digest": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/digest"}
+            }
+          }
+        },
+        "dependency_cluster_digests": {"type": "array", "items": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/digest"}},
+        "calculation_cutoff_unix_seconds": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/unixSeconds"},
+        "calculation_epoch": {"type": "integer", "minimum": 1},
+        "key": {"type": "object", "minProperties": 1},
+        "counts": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["raw_favorable", "raw_unfavorable", "effective_favorable", "effective_unfavorable", "effective_independent_clusters", "distinct_control_groups", "maximum_control_group_share", "mature_resolution_rate", "mature_unresolved_count"],
+          "properties": {
+            "raw_favorable": {"type": "integer", "minimum": 0},
+            "raw_unfavorable": {"type": "integer", "minimum": 0},
+            "effective_favorable": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/rational"},
+            "effective_unfavorable": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/rational"},
+            "effective_independent_clusters": {"type": "integer", "minimum": 0},
+            "distinct_control_groups": {"type": "integer", "minimum": 0},
+            "maximum_control_group_share": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/rational"},
+            "mature_resolution_rate": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/rational"},
+            "mature_unresolved_count": {"type": "integer", "minimum": 0}
+          }
+        },
+        "reliability": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["state", "estimate"],
+              "properties": {
+                "state": {"const": "published"},
+                "estimate": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["posterior_mean", "baseline_distance_from_prior", "conservative_lower_quantile", "central_interval_lower", "central_interval_upper"],
+                  "properties": {
+                    "posterior_mean": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/rational"},
+                    "baseline_distance_from_prior": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/rational"},
+                    "conservative_lower_quantile": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/rational"},
+                    "central_interval_lower": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/rational"},
+                    "central_interval_upper": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/rational"}
+                  }
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["state", "reasons"],
+              "properties": {
+                "state": {"const": "abstained"},
+                "reasons": {
+                  "type": "array",
+                  "minItems": 1,
+                  "uniqueItems": true,
+                  "items": {"enum": ["too-few-eligible-trials", "too-few-independent-terminal-clusters", "credible-interval-too-wide", "mature-resolution-coverage-below-floor", "selective-resolution", "censoring-or-positivity-failure", "dependency-unbounded", "common-control-unavailable", "material-context-protocol-outcome-continuity-or-authority-change", "unstable-contest-or-adjudication", "self-validating-output", "sensitivity-instability", "missing-provenance", "missing-lifecycle", "missing-identity-budget", "missing-derivation-lineage", "arithmetic-unavailable"]}
+                }
+              }
+            }
+          ]
+        },
+        "comparators": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["no_publication", "direct_only_resolved_count", "local_unpooled_beta_mean", "wilson_lower_bound", "wilson_only_available"],
+          "properties": {
+            "no_publication": {"type": "boolean"},
+            "direct_only_resolved_count": {"type": "integer", "minimum": 0},
+            "local_unpooled_beta_mean": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/rational"},
+            "wilson_lower_bound": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/rational"},
+            "wilson_only_available": {"type": "boolean"}
+          }
+        },
+        "stewardship": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["eligible_records", "bonus"],
+          "properties": {
+            "eligible_records": {"type": "array", "items": {"type": "object", "minProperties": 1}},
+            "bonus": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/rational"}
+          }
+        },
+        "adverse_material": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["corroborated_records", "numeric_score"],
+          "properties": {
+            "corroborated_records": {"type": "array", "items": {"type": "object", "minProperties": 1}},
+            "numeric_score": {"type": ["string", "null"], "pattern": "^-?(?:0|[1-9][0-9]*)(?:/[1-9][0-9]*)?$"}
+          }
+        },
+        "replay_input": {"type": "object", "minProperties": 1}
+      }
+    },
+    "content_digest": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/digest"}
+  }
+}

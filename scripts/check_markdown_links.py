@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Repo-wide markdown link integrity.
 
-Every relative link target in every tracked markdown file must resolve to a
-file that exists on disk. Absolute filesystem paths (e.g. a writer's local
-home directory) are broken for every other reader, so they are refused too —
+Every relative link target in every tracked or non-ignored new markdown file must
+resolve to a file on disk. Deleted files are not part of the worktree. Absolute
+filesystem paths are broken for every other reader, so they are refused too —
 except inside knowledge/references/, where hash-pinned immutable review
 artifacts preserve their original bytes by design (their verifiers, not this
 script, own their content).
@@ -25,18 +25,19 @@ SKIP_SCHEMES = ("http://", "https://", "mailto:", "urn:", "#")
 ALLOW_ABSOLUTE_UNDER = "knowledge/references/"
 
 
-def tracked_markdown(repo: Path) -> list[Path]:
+def worktree_markdown(repo: Path) -> list[Path]:
     out = subprocess.run(
-        ["git", "ls-files", "*.md"],
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.md"],
         cwd=repo, capture_output=True, text=True, check=True,
     )
-    return [repo / line for line in out.stdout.split()]
+    paths = {repo / name for name in out.stdout.split("\0") if name}
+    return sorted(path for path in paths if path.is_file())
 
 
 def main() -> int:
     repo = Path(__file__).resolve().parent.parent
     errors: list[str] = []
-    for path in tracked_markdown(repo):
+    for path in worktree_markdown(repo):
         rel = path.relative_to(repo)
         for target in LINK.findall(path.read_text(encoding="utf-8")):
             if target.startswith(SKIP_SCHEMES):

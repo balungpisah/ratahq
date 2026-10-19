@@ -12,6 +12,7 @@ newest record, not the oldest checklist.
 | [`2026-09-24/`](2026-09-24/) | Concurrency lane and option-A measurements; consumer-review remediation record | Closed measurements |
 | [`2026-09-28/`](2026-09-28/) | Browser sweep, browser remediation (integration gates all checked) and system sweep | Closed campaigns |
 | [`2026-09-29/`](2026-09-29/) | Development-host deployment of `53feb67`, the `28a3ad9` shell redeploy, and the live browser resweep | **Current open work**: [`browser-resweep/REPORT.md`](2026-09-29/browser-resweep/REPORT.md) — R01–R02 (P2) and R03–R06 (P3) are open findings |
+| [`2026-09-30/codebase-sweep/`](2026-09-30/codebase-sweep/) | Codebase correctness sweep and repository remediation | **Closed S01 (P1) and S02 (P2)** — [`REMEDIATION.md`](2026-09-30/codebase-sweep/REMEDIATION.md); 1,500 Rust tests, real PostgreSQL/process checks, strict Clippy/formatting, Python, Elixir, and documentation gates passed |
 
 Older readiness ledgers live in [`gates/`](../gates/) — the root `gates/*.md` files are
 machine-marked `historical: true` and excluded from current readiness; the subdirectories are

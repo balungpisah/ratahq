@@ -15,11 +15,19 @@ you, over a secure channel:
 - the **token audience** (for example `https://ratahq.internal/api/v1/token`),
 - an **owner presentation grant id** — required on typed-claim submissions,
 - the **expected participation epoch** — required on lifecycle events.
+- the **active membership handle** for each subject in your application and tenant.
 
 The seed is the only secret. It never appears in a request — you sign with it.
 Store it like a private key: filesystem permission `0600`, owned by the workload
 identity, never logged, never committed. The Rust reference client refuses to
 load a credential file that grants any group or other permission.
+
+Identity provisioning is a separate trusted operator action (`ratahq-api seed --file <seed.json>`),
+not an HTTP workload capability. Claim and projection subjects are application-scoped handles:
+exactly 32 lowercase hexadecimal characters. Canonical person IDs and URI-shaped subject strings
+are not accepted. Workload authentication neither provisions people nor establishes human consent.
+Obtain the owner's purpose-, recipient-, and period-bound authorization before submitting or
+presenting their records. The handles in OpenAPI examples are illustrative, not provisioned identities.
 
 ## Step 1 — sign a client assertion
 
@@ -37,8 +45,12 @@ assertion = signing_input + "." + base64url(signature)
 
 Constraints the service enforces: `exp - iat` may not exceed 300 seconds and
 `iat` must be recent (max authentication fact age is 300 s — keep your clock
-NTP-synced); `jti` is **single-use per client** — replaying one returns
-`429`; all base64url is unpadded.
+NTP-synced); `jti` is **single-use per client** — replaying one is an
+authentication failure and returns `401 invalid-client` like every other bad
+assertion; a `429` at this endpoint is only the bounded issuance capacity
+(`assertion-replay-capacity-exhausted` or `access-token-capacity-exhausted`),
+which means back off rather than mint new assertions; all base64url is
+unpadded.
 
 Reference in every supported language lives in the repo: the Rust client at
 `engine/ratahq-consumer-client/src/lib.rs` implements exactly this ceremony.
@@ -86,16 +98,17 @@ curl -sS -X POST "$ORIGIN/api/v1/contribution/typed-claims" \
   -H "Expected-Participation-Epoch: <epoch>" \
   -d @claim.json        # schema: schemas/typed-claim-request.schema.json
 
-# Submit a lifecycle event (same header set)
+# Submit a lifecycle event (no grant header; the rest of the ceremony matches)
 curl -sS -X POST "$ORIGIN/api/v1/contribution/lifecycle-events" \
   -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
   -H "Idempotency-Key: <fresh key>" \
   -H "Expected-Participation-Epoch: <epoch>" \
   -d @event.json
 
 # Read a subject's passport projection — the five bindings are required
 # query fields; purpose ∈ living_record | standing_evidence | safety
-curl -sS "$ORIGIN/api/v1/passport/subjects/<url-encoded-subject>/projection\
+curl -sS "$ORIGIN/api/v1/passport/subjects/<membership-handle>/projection\
 ?owner_presentation_grant_id=<grant id>\
 &purpose=living_record\
 &recipient=<url-encoded recipient id>\
@@ -110,26 +123,103 @@ curl -sS "$ORIGIN/api/v1/contribution/claims/<url-encoded-claim>/dispute-state" 
   -H "Authorization: Bearer $TOKEN"
 ```
 
-Identifiers are opaque UTF-8 and may be URI-shaped (`example://...`). Encode
-each identifier as **one** percent-encoded path segment — `%2F` inside an id
-must stay encoded; never split on `/`.
+Claim identifiers remain opaque UTF-8 and may be URI-shaped (`example://...`). Encode each
+claim identifier as **one** percent-encoded path segment — `%2F` inside an ID must stay encoded;
+never split on `/`. Membership handles have their separate 32-hex profile.
+
+To select another application, add `sources=application-a,application-b` (at
+most eight). Two independent authorizations then apply. Your own scope is
+authorized either by a standalone grant registered under your application and
+the presented `owner_presentation_grant_id`, or by your admitted claims whose
+consent fields match those bindings exactly. Every named source application's
+scope is authorized only by a standalone grant that source registered through
+`POST /api/v1/passport/grants` under its own credential, keyed by its own
+application and active membership handle for the same person, carrying the
+same grant id, purpose, recipient, and a period containing the request.
+Identity linkage or a source claim's consent fields alone never authorize
+cross-application disclosure. Follow emitted cursors unchanged.
+Missing, inactive, cross-tenant, and unconsented source memberships all return
+the same `422 owner-presentation-refused` problem. A refusal does not reveal
+whether the person belongs to a named source application.
+
+## Owner consent grants
+
+Standalone grants are registered and maintained by the owning application
+through `/api/v1/passport/grants`, never by the reading consumer:
+
+```sh
+# Register consent for your membership handle (grant id is a required header)
+curl -sS -X POST "$ORIGIN/api/v1/passport/grants" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -H "Idempotency-Key: <fresh key>" \
+  -H "Owner-Presentation-Grant-Id: <grant id>" \
+  -d '{
+    "subject": "<membership handle>",
+    "purpose": "living_record",
+    "recipient": "<recipient id>",
+    "period_starts_at_unix_seconds": <start>,
+    "period_ends_at_unix_seconds": <end>,
+    "expected_consent_revision": 0
+  }'
+
+# Inspect: returns {"consent_revision": <n>, "grant": <object or null>}
+curl -sS "$ORIGIN/api/v1/passport/grants/<grant id>?subject=<membership handle>" \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+`expected_consent_revision` is a compare-and-swap on the membership's consent
+revision: it is `0` before the first effective grant mutation, every effective
+mutation (register, supersede, narrow, withdraw) advances it by one, and a
+stale value is refused as `409 owner-presentation-revision`. Read it from the
+inspect response before any mutation; never guess. An identical live replay
+returns the current revision without advancing it, so retries are safe.
+
+Lifecycle routes take `Idempotency-Key` and the grant id in the path:
+
+- `POST /api/v1/passport/grants/{id}/withdraw` — body `{subject,
+  expected_consent_revision}`; revokes consent and remains available while
+  the membership is suspended or terminal.
+- `POST /api/v1/passport/grants/{id}/supersede` — same body as registration;
+  replaces the terms wholesale and binds them to the current active
+  membership epochs.
+- `POST /api/v1/passport/grants/{id}/narrow` — body `{subject,
+  expected_consent_revision, period_starts_at_unix_seconds,
+  period_ends_at_unix_seconds}` naming a strict subinterval; purpose and
+  recipient cannot change and narrowing never revives an invalidated grant.
+
+Two invariants to plan around. **Period containment is strict**: a read or
+submission is authorized only when the grant's period fully contains the
+requested interval — a wider request is refused, never clipped, so size the
+grant for the largest intended period. **Membership epochs invalidate**:
+grants bind the membership and binding epochs live at registration, and any
+membership transition — suspend, reactivate, supersede, terminate — advances
+them, so a pre-transition grant satisfies no further read and the owner must
+reconsent through supersede (or a fresh grant) under the current epochs.
+
+Finally, `recipient` and other bounded text fields are measured in **UTF-8
+encoded bytes, at most 512** — not 512 characters. The schema `maxLength`
+is only a code-point ceiling; the service enforces the byte bound, so a
+multi-byte-heavy string may refuse below 512 characters.
 
 ## Errors and retry posture
 
 Every non-2xx body is `application/problem+json` with a stable `code` from
 `problem-types.json`, a `request_id` for support, and a `type` URI. Codes are a
 closed registry — handle the codes, not the prose. `429` means back off;
-`401`/`403` mean fix credentials or authority, not retry. `503
-dependency-unavailable` is retryable: resend the identical request with the
-same `Idempotency-Key`. When it carries a `Retry-After` header, the write
-provably did not take effect; wait that many seconds first.
+`401`/`403` mean fix credentials or authority, not retry. `409
+owner-presentation-revision` means the consent revision moved — re-inspect
+and resubmit, do not blind-retry. `503 dependency-unavailable` is retryable:
+resend the identical request with the same `Idempotency-Key`. When it
+carries a `Retry-After` header, the write provably did not take effect;
+wait that many seconds first.
 
 ## Client libraries
 
 - **Rust**: `engine/ratahq-consumer-client` — credential loading, assertion
   signing, token cache with early refresh, typed calls, bounded responses.
   The reference implementation of this ceremony.
-- **Elixir**: `sdk/elixir` — the first-party client for the Wala integration.
+- **Elixir**: `sdk/elixir` — the first-party Elixir client for this contract.
 - **Everything else**: generate the transport from `openapi.json`
   (openapi-generator or your stack's equivalent) and implement the ~30 lines of
   assertion signing per Step 1.

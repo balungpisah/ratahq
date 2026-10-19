@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
+pub mod problem;
+
 use std::{
     collections::BTreeMap,
     fmt,
@@ -13,9 +15,39 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signer, SigningKey};
-use ratahq_service::client_auth::{
-    CLIENT_ASSERTION_TYPE, validate_consumer_identifier, validate_idempotency_key,
-};
+pub const CLIENT_ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+pub const MIN_IDEMPOTENCY_KEY_BYTES: usize = 22;
+pub const MAX_IDEMPOTENCY_KEY_BYTES: usize = 128;
+pub const MAX_CONSUMER_IDENTIFIER_BYTES: usize = 128;
+
+/// Canonical opaque consumer idempotency-key profile shared by transport and service.
+pub fn validate_idempotency_key(value: &str) -> Result<(), Error> {
+    if value.len() < MIN_IDEMPOTENCY_KEY_BYTES
+        || value.len() > MAX_IDEMPOTENCY_KEY_BYTES
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(Error::InvalidIdempotencyKey);
+    }
+    Ok(())
+}
+
+/// Canonical configured/workload identifier profile.
+pub fn validate_consumer_identifier(value: &str) -> Result<(), Error> {
+    let bytes = value.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > MAX_CONSUMER_IDENTIFIER_BYTES
+        || !bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        || !bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        || !bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return Err(Error::InvalidClientId);
+    }
+    Ok(())
+}
 use reqwest::{
     StatusCode,
     blocking::{Client, Response},
@@ -56,6 +88,8 @@ pub enum Error {
     InvalidClientId,
     #[error("invalid passport page limit: expected a value from 1 through 200")]
     InvalidPassportLimit,
+    #[error("invalid passport source applications: expected up to 8 comma-free identifiers")]
+    InvalidPassportSources,
     #[error("invalid registration queue status: expected pending, approved, refused or all")]
     InvalidRegistrationStatus,
     #[error("invalid business history query")]
@@ -545,6 +579,11 @@ pub struct PassportQuery<'a> {
     pub period_ends_at_unix_seconds: u64,
     pub after_claim_id: Option<&'a str>,
     pub limit: Option<u16>,
+    /// Explicit source applications for cross-application selection. Sent on the wire as one
+    /// comma-separated `sources` query parameter, so each entry must be a canonical
+    /// application id (which can never contain a comma). Empty reads the caller's own scope
+    /// only.
+    pub sources: &'a [&'a str],
 }
 
 impl PassportQuery<'_> {
@@ -557,10 +596,20 @@ impl PassportQuery<'_> {
             return Err(Error::InvalidProjectionBinding);
         }
         if let Some(after_claim_id) = self.after_claim_id {
-            validate_claim_identifier(after_claim_id)?;
+            // `after_claim_id` carries the service's opaque composite cursor (URL-safe
+            // base64 of a complete record key), bounded well past a bare claim id.
+            validate_projection_cursor(after_claim_id)?;
         }
         if self.limit.is_some_and(|limit| !(1..=200).contains(&limit)) {
             return Err(Error::InvalidPassportLimit);
+        }
+        if self.sources.len() > 8
+            || self
+                .sources
+                .iter()
+                .any(|source| source.is_empty() || source.contains(','))
+        {
+            return Err(Error::InvalidPassportSources);
         }
         Ok(())
     }
@@ -768,6 +817,9 @@ impl AssertionBearer {
                 );
             if let Some(after_claim_id) = query.after_claim_id {
                 pairs.append_pair("after_claim_id", after_claim_id);
+            }
+            if !query.sources.is_empty() {
+                pairs.append_pair("sources", &query.sources.join(","));
             }
             if let Some(limit) = query.limit {
                 pairs.append_pair("limit", &limit.to_string());
@@ -1156,6 +1208,126 @@ impl ConsumerClient {
             .push("dispute-state");
         self.get_with_retry(&url)
     }
+    /// Read one application's claim dispute state within the manager's tenant.
+    pub fn get_management_dispute_state(
+        &self,
+        application_id: &str,
+        claim_id: &str,
+    ) -> Result<Value, Error> {
+        validate_consumer_identifier(application_id).map_err(|_| Error::InvalidApplicationId)?;
+        validate_claim_identifier(claim_id)?;
+        let mut url = self
+            .origin
+            .join("api/v1/management/applications/")
+            .map_err(|_| Error::InvalidOrigin)?;
+        url.path_segments_mut()
+            .map_err(|_| Error::InvalidOrigin)?
+            .pop_if_empty()
+            .push(application_id)
+            .push("claims")
+            .push(claim_id)
+            .push("dispute-state");
+        self.get_with_retry(&url)
+    }
+    /// Read one registered application's control roster and admission policies.
+    pub fn get_application_roster(&self, application_id: &str) -> Result<Value, Error> {
+        validate_consumer_identifier(application_id).map_err(|_| Error::InvalidApplicationId)?;
+        let mut url = self
+            .origin
+            .join("api/v1/management/applications/")
+            .map_err(|_| Error::InvalidOrigin)?;
+        url.path_segments_mut()
+            .map_err(|_| Error::InvalidOrigin)?
+            .pop_if_empty()
+            .push(application_id)
+            .push("roster");
+        self.get_with_retry(&url)
+    }
+    /// Register a standalone owner presentation grant for passport projection reads.
+    pub fn register_owner_presentation_grant(
+        &self,
+        body: &Value,
+        owner_presentation_grant_id: &str,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        validate_idempotency_key(owner_presentation_grant_id)
+            .map_err(|_| Error::InvalidProjectionBinding)?;
+        self.post_with_expected_epoch(
+            "api/v1/passport/grants",
+            body,
+            idempotency,
+            None,
+            Some(owner_presentation_grant_id),
+        )
+    }
+    /// Read one grant id for a membership: the stored terms when the grant exists, and
+    /// always the membership's current consent revision for compare-and-swap mutation.
+    pub fn inspect_owner_presentation_grant(
+        &self,
+        owner_presentation_grant_id: &str,
+        subject: &str,
+    ) -> Result<Value, Error> {
+        validate_idempotency_key(owner_presentation_grant_id)
+            .map_err(|_| Error::InvalidProjectionBinding)?;
+        let mut url = self
+            .origin
+            .join("api/v1/passport/grants/")
+            .map_err(|_| Error::InvalidOrigin)?;
+        url.path_segments_mut()
+            .map_err(|_| Error::InvalidOrigin)?
+            .pop_if_empty()
+            .push(owner_presentation_grant_id);
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("subject", subject);
+        }
+        self.get_with_retry(&url)
+    }
+    /// Withdraw one owner presentation grant. The body carries `{subject,
+    /// expected_consent_revision}`; the path grant id is also echoed in the
+    /// owner-presentation-grant-id header for binding.
+    pub fn withdraw_owner_presentation_grant(
+        &self,
+        body: &Value,
+        owner_presentation_grant_id: &str,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        self.post_owner_grant_lifecycle("withdraw", body, owner_presentation_grant_id, idempotency)
+    }
+    /// Supersede one owner presentation grant with replacement terms. The body carries
+    /// `{subject, purpose, recipient, period_starts_at_unix_seconds,
+    /// period_ends_at_unix_seconds, expected_consent_revision}`.
+    pub fn supersede_owner_presentation_grant(
+        &self,
+        body: &Value,
+        owner_presentation_grant_id: &str,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        self.post_owner_grant_lifecycle("supersede", body, owner_presentation_grant_id, idempotency)
+    }
+    /// Narrow one owner presentation grant to a strictly contained period. The body
+    /// carries `{subject, period_starts_at_unix_seconds, period_ends_at_unix_seconds,
+    /// expected_consent_revision}`.
+    pub fn narrow_owner_presentation_grant(
+        &self,
+        body: &Value,
+        owner_presentation_grant_id: &str,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        self.post_owner_grant_lifecycle("narrow", body, owner_presentation_grant_id, idempotency)
+    }
+    /// Derive a Contextual Passport v2 reliability snapshot from governed evidence. The body
+    /// names only `{key, declarations, mapping_hops}`; the parameter set, ledger keys, and
+    /// manifest governor are service-held governed configuration.
+    pub fn derive_passport_reliability(&self, body: &Value) -> Result<Value, Error> {
+        self.post("api/v1/passport/reliability-derivation", body, None)
+    }
+    /// Project Contextual Passport v2 room moderation. The body is
+    /// `{room_id, grouping, input}`; the room declaration and moderation policy are
+    /// catalog-owned, and the grouping must name the caller's own tenant/application/room.
+    pub fn project_passport_room_moderation(&self, body: &Value) -> Result<Value, Error> {
+        self.post("api/v1/passport/room-moderation-projection", body, None)
+    }
     pub fn get_passport_projection(&self, query: &PassportQuery<'_>) -> Result<Value, Error> {
         query.validate()?;
         let mut url = self
@@ -1186,6 +1358,9 @@ impl ConsumerClient {
                 );
             if let Some(after_claim_id) = query.after_claim_id {
                 pairs.append_pair("after_claim_id", after_claim_id);
+            }
+            if !query.sources.is_empty() {
+                pairs.append_pair("sources", &query.sources.join(","));
             }
             if let Some(limit) = query.limit {
                 pairs.append_pair("limit", &limit.to_string());
@@ -1277,6 +1452,20 @@ impl ConsumerClient {
             .join("api/v1/management/clients")
             .map_err(|_| Error::InvalidOrigin)?;
         self.get_with_retry(&url)
+    }
+    /// Read the workload's own committed business history.
+    pub fn get_consumer_history(&self, query: &Value) -> Result<Value, Error> {
+        let body = history_query_body(query)?;
+        self.post("api/v1/history", &body, None)
+    }
+    /// Read one history event under the workload's own authorization.
+    pub fn get_consumer_history_detail(&self, event_id: &str) -> Result<Value, Error> {
+        validate_event_id(event_id)?;
+        self.post(
+            "api/v1/history/detail",
+            &json!({"event_id": event_id}),
+            None,
+        )
     }
     /// File a self-service registration request. The body carries public key material only;
     /// applicant secrets never leave the applicant. Any submission-scoped credential files.
@@ -1456,6 +1645,34 @@ impl ConsumerClient {
             owner_presentation_grant_id,
         )
     }
+    /// Shared POST for the grant lifecycle routes: the grant id lives in the path segment
+    /// and is echoed in the owner-presentation-grant-id header for binding.
+    fn post_owner_grant_lifecycle(
+        &self,
+        action: &str,
+        body: &Value,
+        owner_presentation_grant_id: &str,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        validate_idempotency_key(owner_presentation_grant_id)
+            .map_err(|_| Error::InvalidProjectionBinding)?;
+        let mut url = self
+            .origin
+            .join("api/v1/passport/grants/")
+            .map_err(|_| Error::InvalidOrigin)?;
+        url.path_segments_mut()
+            .map_err(|_| Error::InvalidOrigin)?
+            .pop_if_empty()
+            .push(owner_presentation_grant_id)
+            .push(action);
+        self.post_url(
+            &url,
+            body,
+            idempotency,
+            None,
+            Some(owner_presentation_grant_id),
+        )
+    }
     fn post_url(
         &self,
         url: &Url,
@@ -1501,6 +1718,13 @@ impl ConsumerClient {
 
 fn validate_claim_identifier(value: &str) -> Result<(), Error> {
     validate_contribution_reference(value, 128)
+}
+
+/// The projection continuation cursor is the service's opaque `next_cursor`: URL-safe
+/// base64 of a complete `{tenant}\u{1f}{application}\u{1f}{claim_id}` record key, bounded
+/// to what the service itself validates (768 bytes covers any in-spec key).
+fn validate_projection_cursor(value: &str) -> Result<(), Error> {
+    validate_contribution_reference(value, 768)
 }
 
 fn validate_event_id(value: &str) -> Result<(), Error> {
@@ -2588,6 +2812,7 @@ mod tests {
                     period_ends_at_unix_seconds: 2,
                     after_claim_id: None,
                     limit: None,
+                    sources: &[],
                 }),
                 Err(Error::InvalidContributionIdentifier)
             ));
@@ -2606,6 +2831,7 @@ mod tests {
                 period_ends_at_unix_seconds: 2,
                 after_claim_id: None,
                 limit: None,
+                sources: &[],
             }),
             Err(Error::InvalidContributionIdentifier)
         ));
@@ -2620,6 +2846,7 @@ mod tests {
                     period_ends_at_unix_seconds: 2,
                     after_claim_id: None,
                     limit: Some(limit),
+                    sources: &[],
                 }),
                 Err(Error::InvalidPassportLimit)
             ));
@@ -2634,6 +2861,7 @@ mod tests {
                 period_ends_at_unix_seconds: 2,
                 after_claim_id: Some("line\nbreak"),
                 limit: Some(50),
+                sources: &[],
             }),
             Err(Error::InvalidContributionIdentifier)
         ));
@@ -2646,6 +2874,7 @@ mod tests {
             period_ends_at_unix_seconds: 2,
             after_claim_id: Some("claim-opaque-0007"),
             limit: Some(200),
+            sources: &[],
         }
         .validate()
         .unwrap();
@@ -2659,6 +2888,7 @@ mod tests {
                 period_ends_at_unix_seconds: 2,
                 after_claim_id: None,
                 limit: None,
+                sources: &[],
             },
             PassportQuery {
                 subject: "member-one",
@@ -2669,6 +2899,7 @@ mod tests {
                 period_ends_at_unix_seconds: 2,
                 after_claim_id: None,
                 limit: None,
+                sources: &[],
             },
         ] {
             assert!(matches!(
@@ -3360,6 +3591,7 @@ mod tests {
             period_ends_at_unix_seconds: 2,
             after_claim_id: Some("collaboration://claims/opaque/0007"),
             limit: Some(37),
+            sources: &[],
         };
         assert_eq!(
             client.get_passport_projection(&query).unwrap()["subject"],

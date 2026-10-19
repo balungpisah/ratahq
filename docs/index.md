@@ -9,7 +9,7 @@ the authoritative file rather than duplicating it.
 
 | You are | Start here |
 | --- | --- |
-| Integrating a consumer (like Wala) | [integration](integration.md) → [the quickstart](../api/production-consumer-v1/GETTING-STARTED.md) |
+| Integrating a consumer application | [integration](integration.md) → [the quickstart](../api/production-consumer-v1/GETTING-STARTED.md) |
 | Operating a deployment | [operations](operations.md) → [the stack runbook](../deploy/development/README.md) |
 | Changing engine behavior | [architecture](architecture.md) → [`engine/`](../engine/) |
 | Reviewing readiness claims | [governance](governance.md) → [`operations/production-admission/`](../operations/production-admission/) |
@@ -21,8 +21,8 @@ the authoritative file rather than duplicating it.
   shell BFF, consumer client). All runtime behavior.
 - [`api/`](../api/) — the versioned public contract: OpenAPI, schemas, fixtures, problem
   registry. The single source of truth for integrators.
-- [`sdk/`](../sdk/) — consumer client libraries (`elixir/` for Wala; the Rust client is
-  `engine/ratahq-consumer-client`).
+- [`sdk/`](../sdk/) — consumer client libraries (`elixir/` is the first-party Elixir client;
+  the Rust client is `engine/ratahq-consumer-client`).
 - [`deploy/`](../deploy/) — compose/Caddy/Kubernetes/OpenTofu for the development host.
 - [`operations/`](../operations/) — runbooks and the production-admission evidence packet.
 - [`knowledge/`](../knowledge/) — the OKF 0.2 knowledge bundle: concepts, ontology, prior art.

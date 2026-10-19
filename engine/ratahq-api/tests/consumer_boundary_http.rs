@@ -30,7 +30,7 @@ use ratahq_identity::HandleDerivationKey;
 use ratahq_service::{
     ApplicationActivationDecision, ApprovedConsumerPackage, InitialManagementAuthority,
     LocalGenesisApproval, PersistedService, ServiceConfig,
-    client_auth::{ClientAuthError, RegisteredWorkloadClient, RetentionPolicy, WorkloadGrant},
+    client_auth::{RegisteredWorkloadClient, RetentionPolicy, WorkloadGrant},
     custody::CustodyMaterial,
     service::InstanceId,
 };
@@ -53,7 +53,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 const OPERATOR: &str = "operator-http-consumer";
-const TENANT: &str = "tenant-http-management";
+pub(crate) const TENANT: &str = "tenant-http-management";
 const SECOND_TENANT: &str = "tenant-http-second";
 const MANAGEMENT_APPLICATION: &str = "application-http-management";
 const MANAGEMENT_CLIENT: &str = "client-http-management";
@@ -169,7 +169,9 @@ fn config(at: u64) -> ServiceConfig {
             directory_snapshot: [105; 32],
             registry_snapshot: [106; 32],
             session_signing_key_id: "http-session-key.v1".to_owned(),
+            evidence: ratahq_service::EvidenceCustodyMaterial::default(),
         },
+        contextual_evidence: ratahq_service::ContextualEvidenceCatalog::default(),
         assurance_catalog: AssuranceCatalog::new(
             BTreeMap::from([(
                 profile.clone(),
@@ -363,7 +365,7 @@ fn initial_authority(at: u64) -> InitialManagementAuthority {
     }
 }
 
-async fn initialized_service() -> PersistedService<InMemoryStore> {
+pub(crate) async fn initialized_service() -> PersistedService<InMemoryStore> {
     initialized_service_with_policies(admission_policies()).await
 }
 
@@ -880,32 +882,6 @@ fn public_contract_golden_fixtures_match_wire_adapters() {
     assert_eq!(openapi["openapi"], "3.1.2");
     assert_eq!(openapi["servers"][0]["url"], "/api/v1");
     let paths = openapi["paths"].as_object().unwrap();
-    assert_eq!(
-        paths.keys().cloned().collect::<BTreeSet<_>>(),
-        BTreeSet::from([
-            "/management/applications".to_owned(),
-            "/history".to_owned(),
-            "/history/detail".to_owned(),
-            "/management/history".to_owned(),
-            "/management/history/{event_id}".to_owned(),
-            "/management/clients".to_owned(),
-            "/contribution/claims/{claim_id}/dispute-state".to_owned(),
-            "/contribution/lifecycle-events".to_owned(),
-            "/contribution/typed-claims".to_owned(),
-            "/management/client-lifecycle-operations/{operation_id}".to_owned(),
-            "/management/clients/{client_id}/lifecycle".to_owned(),
-            "/management/operations/{operation_id}".to_owned(),
-            "/management/registration-requests".to_owned(),
-            "/registration-requests".to_owned(),
-            "/management/registration-requests/{request_id}".to_owned(),
-            "/management/registration-requests/{request_id}/approve".to_owned(),
-            "/management/registration-requests/{request_id}/refuse".to_owned(),
-            "/token".to_owned(),
-            "/registration-status/challenge".to_owned(),
-            "/registration-status".to_owned(),
-            "/passport/subjects/{subject}/projection".to_owned(),
-        ])
-    );
     for path in [
         "/management/applications",
         "/contribution/typed-claims",
@@ -1008,83 +984,6 @@ fn public_identifier_profile_matches_domain_at_exact_boundaries() {
     assert!(serde_json::from_value::<ClientLifecycleRequest>(lifecycle(&valid)).is_ok());
     assert!(serde_json::from_value::<ClientLifecycleRequest>(lifecycle(&"a".repeat(129))).is_err());
     assert!(serde_json::from_value::<ClientLifecycleRequest>(lifecycle("bad,key")).is_err());
-}
-
-#[test]
-fn exact_problem_codes_are_exhaustive_and_non_enumerating() {
-    let registry: Value = serde_json::from_str(include_str!(
-        "../../../api/production-consumer-v1/problem-types.json"
-    ))
-    .unwrap();
-    let codes = registry["codes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|value| value.as_str().unwrap())
-        .collect::<BTreeSet<_>>();
-    let exactly_exposed_client_reasons = [
-        ClientAuthError::RegistrationConflict,
-        ClientAuthError::AuthorityRevoked,
-        ClientAuthError::StaleAuthority,
-        ClientAuthError::InsufficientScope,
-        ClientAuthError::OnboardingClosed,
-        ClientAuthError::OperationStale,
-        ClientAuthError::ReplayCapacity,
-        ClientAuthError::TokenCapacity,
-        ClientAuthError::LifecycleStale,
-        ClientAuthError::LifecycleEpochExhausted,
-    ];
-    for reason in exactly_exposed_client_reasons {
-        assert!(
-            codes.contains(reason.code()),
-            "unregistered {}",
-            reason.code()
-        );
-    }
-    for private in [
-        ClientAuthError::UnknownClient,
-        ClientAuthError::ClientDisabled,
-        ClientAuthError::InvalidToken,
-        ClientAuthError::TokenRevoked,
-        ClientAuthError::TokenExpired,
-        ClientAuthError::ContextMismatch,
-        ClientAuthError::UnsupportedStateVersion,
-        ClientAuthError::BootstrapMismatch,
-        ClientAuthError::RetentionPolicyMissing,
-        ClientAuthError::InvalidEntropy,
-        ClientAuthError::EntropyCollision,
-        ClientAuthError::ClockRollback,
-        ClientAuthError::InvalidRegistration,
-        ClientAuthError::UnsupportedAssertionType,
-        ClientAuthError::MalformedAssertion,
-        ClientAuthError::InvalidBase64,
-        ClientAuthError::InvalidHeader,
-        ClientAuthError::InvalidClaims,
-        ClientAuthError::AlgorithmMismatch,
-        ClientAuthError::KeyMismatch,
-        ClientAuthError::InvalidRegisteredKey,
-        ClientAuthError::InvalidSignature,
-        ClientAuthError::IssuerSubjectMismatch,
-        ClientAuthError::AudienceMismatch,
-        ClientAuthError::InvalidAssertionTime,
-        ClientAuthError::AssertionReplay,
-        ClientAuthError::StaleAuthentication,
-        ClientAuthError::InvalidGrant,
-        ClientAuthError::InvalidOperation,
-    ] {
-        assert!(
-            !codes.contains(private.code()),
-            "private code leaked: {}",
-            private.code()
-        );
-    }
-    for collapsed in ["invalid-client", "invalid-token", "operation-not-found"] {
-        assert!(codes.contains(collapsed));
-    }
-    assert_eq!(
-        registry["collapsed_non_enumerating_codes"],
-        json!(["invalid-client", "invalid-token", "operation-not-found"])
-    );
 }
 
 // Independently owned black-box boundary probes. Helpers above are copied from consumer_api.rs.

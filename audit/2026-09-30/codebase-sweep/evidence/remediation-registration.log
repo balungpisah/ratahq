@@ -1,0 +1,11 @@
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+   Compiling ratahq-service v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-service)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.38s
+     Running tests/consumer_service_journey.rs (engine/target/debug/deps/consumer_service_journey-c24b1cfc986201a7)
+
+running 1 test
+test registration_management_is_scoped_before_decisions_and_receipt_replay ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 35 filtered out; finished in 0.18s
+

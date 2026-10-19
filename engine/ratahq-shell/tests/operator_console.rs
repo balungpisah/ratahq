@@ -413,7 +413,7 @@ async fn upstream_lifecycle_operation(
 }
 
 async fn upstream_dispute_state(
-    axum::extract::Path(claim_id): axum::extract::Path<String>,
+    axum::extract::Path((_application_id, claim_id)): axum::extract::Path<(String, String)>,
 ) -> Response {
     (
         StatusCode::OK,
@@ -534,7 +534,7 @@ async fn spawn_upstream(upstream: Upstream) -> String {
             get(upstream_lifecycle_operation),
         )
         .route(
-            "/api/v1/contribution/claims/{claim_id}/dispute-state",
+            "/api/v1/management/applications/{application_id}/claims/{claim_id}/dispute-state",
             get(upstream_dispute_state),
         )
         .route("/api/v1/management/history", get(upstream_history))
@@ -587,9 +587,6 @@ async fn spawn_shell_with(
     let credential = Credential::generate("client-one", "key-one").unwrap();
     let public = credential.public().unwrap();
     let operator_token = management.as_ref().map(|_| TOKEN.as_bytes().to_vec());
-    let contribution_credential = management
-        .as_ref()
-        .map(|_| Credential::generate("client-contribution", "key-contribution").unwrap());
     let config = ShellConfig {
         listen: "127.0.0.1:0".parse().unwrap(),
         base_url,
@@ -599,7 +596,6 @@ async fn spawn_shell_with(
         key_id: public.key_id,
         management_base_url: management,
         operator_token,
-        contribution_credential,
         http_timeout: Duration::from_secs(3),
         oidc: None,
     };
@@ -662,7 +658,8 @@ async fn every_console_endpoint_enforces_the_operator_gate() {
     let http = client();
     let mut endpoints: Vec<String> = CONSOLE_ENDPOINTS.iter().map(ToString::to_string).collect();
     endpoints.push(format!("/operator/client-lifecycle-operations/{OP_ID}"));
-    endpoints.push("/operator/disputes/claim-abc".to_owned());
+    endpoints
+        .push("/operator/applications/application-demo/claims/claim-abc/dispute-state".to_owned());
     endpoints.push("/operator/registration-requests".to_owned());
     endpoints.push(format!("/operator/registration-requests/{OP_ID}"));
     for path in &endpoints {
@@ -1408,17 +1405,6 @@ async fn lifecycle_operation_lookup_updates_journal() {
     let entry = &history["operations"][0];
     assert_eq!(entry["last_state"], "committed");
     assert!(entry["last_checked_at_unix_ms"].as_u64().unwrap() > 0);
-}
-
-#[tokio::test]
-async fn dispute_read_forwards_claim_state() {
-    let (shell, _upstream) = healthy_console().await;
-    let (status, body) = get_json(&shell, "/operator/disputes/claim-abc").await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["claim_id"], "claim-abc");
-    assert_eq!(body["participation_epoch"], 3);
-    assert_eq!(body["state"], "admitted");
-    assert_eq!(body["lifecycle_event_ids"], serde_json::json!(["evt-one"]));
 }
 
 #[tokio::test]

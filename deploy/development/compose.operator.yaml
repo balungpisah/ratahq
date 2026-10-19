@@ -112,7 +112,6 @@ services:
       RATAHQ_SHELL_CREDENTIAL: /run/secrets/ratahq-shell/credential.json
       RATAHQ_SHELL_MANAGEMENT_BASE_URL: http://127.0.0.1:8791
       RATAHQ_SHELL_OPERATOR_TOKEN_FILE: /run/secrets/ratahq-shell/operator-token
-      RATAHQ_SHELL_CONTRIBUTION_CREDENTIAL: /run/secrets/ratahq-shell/contribution-credential.json
       RATAHQ_SHELL_DEMO_ROUTES: disabled
       RATAHQ_EDGE_ROOT: /run/config/ratahq-shell/edge-root.crt
       RATAHQ_SHELL_OIDC_ISSUER: ${RATAHQ_SHELL_OIDC_ISSUER:-}
@@ -124,7 +123,6 @@ services:
     volumes:
       - ${RATAHQ_SHELL_OPERATOR_CREDENTIAL:?set RATAHQ_SHELL_OPERATOR_CREDENTIAL to the 0600 manager credential}:/run/secrets/ratahq-shell/credential.json:ro
       - ${RATAHQ_SHELL_OPERATOR_TOKEN_FILE:?set RATAHQ_SHELL_OPERATOR_TOKEN_FILE to the 0600 operator token file}:/run/secrets/ratahq-shell/operator-token:ro
-      - ${RATAHQ_SHELL_CONTRIBUTION_CREDENTIAL:?set RATAHQ_SHELL_CONTRIBUTION_CREDENTIAL to the 0600 workload credential for contribution reads}:/run/secrets/ratahq-shell/contribution-credential.json:ro
       - ./runtime/edge-root.crt:/run/config/ratahq-shell/edge-root.crt:ro
       - ${RATAHQ_SHELL_OIDC_CLIENT_SECRET_FILE:-/dev/null}:/run/secrets/ratahq-shell/oidc-client-secret:ro
       - ${RATAHQ_SHELL_OIDC_ALLOWLIST_FILE:-/dev/null}:/run/secrets/ratahq-shell/oidc-allowlist:ro

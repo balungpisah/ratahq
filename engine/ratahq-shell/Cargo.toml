@@ -34,7 +34,6 @@ openidconnect.workspace = true
 url.workspace = true
 
 [dev-dependencies]
-ratahq-api = { path = "../ratahq-api" }
 tokio = { workspace = true, features = ["net", "signal", "sync", "time"] }
 # Mock-OP test JWT minting only; all already ride the lockfile via openidconnect.
 base64 = "0.22"

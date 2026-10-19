@@ -35,7 +35,7 @@ directory is, so you can skip what you do not need.
 | [`docs/`](docs/index.md) | The documentation wiki — curated reading paths for operators, integrators, and reviewers | You want the map before the territory |
 | [`engine/`](engine/) | The Rust 2024 modular monolith. All runtime behaviour lives here. | You are changing how RataHQ works |
 | [`api/`](api/) | The versioned public consumer contract: OpenAPI plus request/response fixtures | You are integrating against RataHQ |
-| [`sdk/`](sdk/) | Consumer client libraries (`elixir/` for Wala; the Rust client lives in `engine/ratahq-consumer-client`) | You are writing a consumer integration |
+| [`sdk/`](sdk/) | Consumer client libraries (`elixir/` is the first-party Elixir client; the Rust client lives in `engine/ratahq-consumer-client`) | You are writing a consumer integration |
 | [`knowledge/`](knowledge/) | The OKF 0.2 knowledge bundle — the concepts, ontology and prior art the engine implements | You want to know *why* a rule exists |
 | [`scripts/`](scripts/) | Every executable gate and check. The aggregates named above live here | You are running verification |
 | [`deploy/`](deploy/) | Compose, Caddy, Kubernetes and OpenTofu for the development host | You are deploying or changing infrastructure |
@@ -154,7 +154,8 @@ engine/target/debug/ratahq-consumer --help
 
 The [development deployment guide](deploy/development/README.md) documents the public route policy,
 SSH-tunneled management workflow, and key-custody boundary. Browser frontends are not trusted
-clients: Raya and Rakan must keep RataHQ private keys and bearer tokens in their backends.
+clients: browser frontends never hold workload secrets, so every consumer keeps its RataHQ
+private keys and bearer tokens in its own backend.
 
 ## Production admission
 

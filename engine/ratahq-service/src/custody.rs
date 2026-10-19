@@ -19,9 +19,15 @@ use ratahq_authn::{
 };
 use ratahq_authz::snapshot::SnapshotSigner as AuthzSnapshotSigner;
 use ratahq_identity::snapshot::SnapshotSigner as IdentitySnapshotSigner;
-use ratahq_tenancy::snapshot::{RegistrySnapshotSigner, RegistrySnapshotVerifyingKey};
+use ratahq_tenancy::{
+    domain::TenantId,
+    snapshot::{RegistrySnapshotSigner, RegistrySnapshotVerifyingKey},
+};
 
+use ed25519_dalek::SigningKey;
 use sha2::{Digest, Sha256};
+
+use std::{collections::BTreeMap, sync::Arc};
 
 use crate::{
     directory_snapshot::{DirectorySnapshotSigner, DirectorySnapshotVerifyingKey},
@@ -42,6 +48,61 @@ pub struct CustodyMaterial {
     pub directory_snapshot: [u8; 32],
     pub registry_snapshot: [u8; 32],
     pub session_signing_key_id: String,
+    /// Custody for the served contextual-evidence derivation boundary: the ledger
+    /// attestation secret plus each tenant's continuity-governor signing seed.
+    /// `EvidenceCustodyMaterial::default()` means the derivation routes are not
+    /// configured and must refuse rather than fake an authority.
+    pub evidence: EvidenceCustodyMaterial,
+}
+
+/// One tenant's continuity-governor signing seed, supplied by the operator at startup.
+///
+/// The service seals state manifests and authenticates derivation artifacts under this
+/// key; the same seed must be configured on every replica that serves the tenant's
+/// derivation routes.
+#[derive(Clone)]
+pub struct GovernorSeedMaterial {
+    pub tenant_id: TenantId,
+    pub seed: [u8; 32],
+}
+
+impl std::fmt::Debug for GovernorSeedMaterial {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GovernorSeedMaterial")
+            .field("tenant_id", &self.tenant_id)
+            .field("seed", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Custody material for the served derivation boundary.
+///
+/// The attestation secret authenticates stored evidence metadata; each governor seed
+/// derives the ed25519 key that seals that tenant's evidence state manifests and
+/// verifies its continuity artifacts. An empty value disables the boundary: routes
+/// that need it then refuse as unconfigured instead of minting authority.
+#[derive(Clone, Default)]
+pub struct EvidenceCustodyMaterial {
+    /// Service-held metadata attestation secret, 32 bytes, required to open an
+    /// authenticated ledger view. `None` leaves the boundary unconfigured.
+    pub attestation_secret: Option<[u8; 32]>,
+    /// Per-tenant continuity-governor signing seeds. A tenant absent here has no
+    /// governor and its derivation routes refuse as unconfigured.
+    pub governor_signing_seeds: Vec<GovernorSeedMaterial>,
+}
+
+impl std::fmt::Debug for EvidenceCustodyMaterial {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EvidenceCustodyMaterial")
+            .field(
+                "attestation_secret",
+                &self.attestation_secret.map(|_| "<redacted>"),
+            )
+            .field("governor_signing_seeds", &self.governor_signing_seeds)
+            .finish()
+    }
 }
 
 impl std::fmt::Debug for CustodyMaterial {
@@ -67,6 +128,13 @@ pub struct ServiceCustody {
     /// consumer history cursor domain. It is never serialized or returned directly by custody;
     /// the owning service exposes only the narrow API seam that needs to verify its cursors.
     history_cursor_key: [u8; 32],
+    /// The metadata attestation secret for the served derivation boundary's evidence
+    /// ledger. `None` when the boundary is not configured.
+    evidence_attestation: Option<[u8; 32]>,
+    /// Per-tenant continuity-governor signing keys for the served derivation boundary,
+    /// derived at startup from the operator's seeds. `Arc` so a detached ledger fetch can
+    /// hold the key without extending a custody borrow past the service lock.
+    evidence_governors: BTreeMap<TenantId, Arc<SigningKey>>,
     /// The maintenance-token binding for THIS running instance: a digest over the key
     /// authority and the operator-supplied instance id. Held here — not recomputed from the
     /// token — so the administration check compares against the instance this custody was
@@ -89,21 +157,34 @@ impl ConsumerHistoryCursorMac {
 
     /// Compute the domain-specific HMAC-SHA256 tag for opaque cursor material.
     pub fn tag(&self, message: &[u8]) -> [u8; 32] {
-        let mut ipad = [0x36_u8; 64];
-        let mut opad = [0x5c_u8; 64];
-        for (index, byte) in self.key.iter().enumerate() {
-            ipad[index] ^= byte;
-            opad[index] ^= byte;
-        }
-        let mut inner = Sha256::new();
-        inner.update(ipad);
-        inner.update(message);
-        let inner_digest = inner.finalize();
-        let mut outer = Sha256::new();
-        outer.update(opad);
-        outer.update(inner_digest);
-        outer.finalize().into()
+        hmac_sha256(&self.key, message)
     }
+}
+
+/// RFC 2104 HMAC-SHA256 over `message` with `key`.
+pub(crate) fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    const BLOCK: usize = 64;
+    let mut key_block = [0_u8; BLOCK];
+    if key.len() > BLOCK {
+        let hashed = Sha256::digest(key);
+        key_block[..32].copy_from_slice(hashed.as_slice());
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36_u8; BLOCK];
+    let mut opad = [0x5c_u8; BLOCK];
+    for index in 0..BLOCK {
+        ipad[index] ^= key_block[index];
+        opad[index] ^= key_block[index];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(message);
+    let inner_digest = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    outer.finalize().into()
 }
 
 impl std::fmt::Debug for ConsumerHistoryCursorMac {
@@ -131,7 +212,7 @@ impl ServiceCustody {
         material: CustodyMaterial,
         instance_id: &crate::service::InstanceId,
     ) -> Result<Self, ServiceError> {
-        let secrets = [
+        let mut secrets: Vec<(&'static str, [u8; 32])> = vec![
             ("identity-snapshot", material.identity_snapshot),
             ("authn-snapshot", material.authn_snapshot),
             ("authz-snapshot", material.authz_snapshot),
@@ -139,6 +220,16 @@ impl ServiceCustody {
             ("directory-snapshot", material.directory_snapshot),
             ("registry-snapshot", material.registry_snapshot),
         ];
+        if let Some(attestation) = material.evidence.attestation_secret {
+            secrets.push(("evidence-attestation", attestation));
+        }
+        secrets.extend(
+            material
+                .evidence
+                .governor_signing_seeds
+                .iter()
+                .map(|seed| ("evidence-continuity-governor", seed.seed)),
+        );
 
         for (domain, secret) in &secrets {
             if secret.iter().all(|byte| *byte == 0) {
@@ -158,6 +249,24 @@ impl ServiceCustody {
                         ),
                     });
                 }
+            }
+        }
+
+        let mut evidence_governors: BTreeMap<TenantId, Arc<SigningKey>> = BTreeMap::new();
+        for governor_seed in &material.evidence.governor_signing_seeds {
+            if evidence_governors
+                .insert(
+                    governor_seed.tenant_id.clone(),
+                    Arc::new(SigningKey::from_bytes(&governor_seed.seed)),
+                )
+                .is_some()
+            {
+                return Err(ServiceError::CustodyRefused {
+                    detail: format!(
+                        "tenant {} holds two evidence continuity-governor seeds",
+                        governor_seed.tenant_id.as_str()
+                    ),
+                });
             }
         }
 
@@ -212,6 +321,8 @@ impl ServiceCustody {
             session_verification,
             session_signing_key_id,
             history_cursor_key,
+            evidence_attestation: material.evidence.attestation_secret,
+            evidence_governors,
             instance_binding,
         })
     }
@@ -314,6 +425,24 @@ impl ServiceCustody {
         ConsumerHistoryCursorMac::from_key(self.history_cursor_key)
     }
 
+    /// The evidence-ledger metadata attestation secret, when the served derivation
+    /// boundary is configured. Held (not returned as a signer) because the ledger uses it
+    /// directly for MAC verification rather than through a domain signer type.
+    pub(crate) fn evidence_attestation(&self) -> Option<[u8; 32]> {
+        self.evidence_attestation
+    }
+
+    /// The continuity-governor signing key for `tenant_id`, if configured. The `Arc` lets a
+    /// detached ledger fetch hold the key after the service lock is released.
+    pub(crate) fn evidence_governor(&self, tenant_id: &TenantId) -> Option<Arc<SigningKey>> {
+        self.evidence_governors.get(tenant_id).cloned()
+    }
+
+    /// Every configured evidence governor, for building the ledger key registry.
+    pub(crate) fn evidence_governors(&self) -> &BTreeMap<TenantId, Arc<SigningKey>> {
+        &self.evidence_governors
+    }
+
     /// The public verification keys, for an operator to record out of band.
     ///
     /// Public halves only. There is no accessor for any secret, and none may be added: a
@@ -411,6 +540,7 @@ mod tests {
             directory_snapshot: [5u8; 32],
             registry_snapshot: [6u8; 32],
             session_signing_key_id: "service-session-key-1".to_owned(),
+            evidence: EvidenceCustodyMaterial::default(),
         }
     }
 

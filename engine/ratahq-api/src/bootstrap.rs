@@ -51,6 +51,11 @@ use crate::runtime_config::{
 };
 
 pub(crate) const DEFAULT_LISTEN_ADDRESS: &str = "127.0.0.1:8791";
+pub(crate) const CONTAINER_LISTEN_ADDRESS: &str = "0.0.0.0:8791";
+pub(crate) const CONTAINER_CUSTODY_PATH: &str = "/run/secrets/ratahq/custody.json";
+pub(crate) const CONTAINER_GENESIS_PATH: &str = "/run/config/ratahq/genesis-plan.json";
+pub(crate) const CONTAINER_MANAGEMENT_BOOTSTRAP_PATH: &str =
+    "/run/secrets/ratahq/management-bootstrap.json";
 
 const RUNTIME_FILE: &str = "runtime.json";
 const GENESIS_FILE: &str = "genesis-plan.json";
@@ -59,7 +64,6 @@ const CUSTODY_FILE: &str = "custody.json";
 const MANAGER_CREDENTIAL_FILE: &str = "manager-credential.json";
 const DEMO_CREDENTIAL_FILE: &str = "demo-credential.json";
 const SUMMARY_FILE: &str = "bootstrap-summary.json";
-
 const OPERATOR_ID: &str = "operator-local-bootstrap";
 const TENANT_ID: &str = "tenant-local-demo";
 const MANAGEMENT_APPLICATION_ID: &str = "application-local-management";
@@ -84,8 +88,8 @@ pub(crate) struct InitOptions {
     pub(crate) directory: PathBuf,
     pub(crate) public_origin: String,
     pub(crate) listen_address: Option<String>,
+    pub(crate) container_paths: bool,
 }
-
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct BootstrapSummary {
     summary_version: u8,
@@ -153,10 +157,15 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
 
     let public_origin = canonical_public_origin(&options.public_origin)
         .map_err(|_| BootstrapError::new("public origin must be a valid HTTPS origin"))?;
+    let default_listen = if options.container_paths {
+        CONTAINER_LISTEN_ADDRESS
+    } else {
+        DEFAULT_LISTEN_ADDRESS
+    };
     let listen_address = options
         .listen_address
         .as_deref()
-        .unwrap_or(DEFAULT_LISTEN_ADDRESS)
+        .unwrap_or(default_listen)
         .parse::<SocketAddr>()
         .map_err(|_| BootstrapError::new("listen address is invalid"))?;
     let directory = prepare_new_directory(&options.directory)?;
@@ -278,7 +287,9 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
         directory_snapshot,
         registry_snapshot,
         handle_derivation_key,
-    ] = random_distinct_secrets::<7>()?;
+        evidence_attestation,
+        evidence_governor_seed,
+    ] = random_distinct_secrets::<9>()?;
     let custody = CustodyBundle {
         identity_snapshot: hex::encode(&identity_snapshot),
         authn_snapshot: hex::encode(&authn_snapshot),
@@ -288,6 +299,13 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
         registry_snapshot: hex::encode(&registry_snapshot),
         session_signing_key_id: format!("session-key-{suffix}"),
         handle_derivation_key: hex::encode(&handle_derivation_key),
+        evidence: Some(crate::runtime_config::EvidenceCustodyBundle {
+            attestation_secret: Some(hex::encode(&evidence_attestation)),
+            continuity_governor_signing_seeds: vec![crate::runtime_config::TenantSeed {
+                tenant_id: TENANT_ID.to_owned(),
+                seed: hex::encode(&evidence_governor_seed),
+            }],
+        }),
     };
     let genesis_bytes = json_bytes(&genesis_plan)?;
     let management_bytes = json_bytes(&ManagementBootstrap::from(&initial_authority))?;
@@ -297,22 +315,28 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
     let attempt = domain(ratahq_tenancy::domain::AttemptId::new(format!(
         "attempt-{suffix}"
     )))?;
+    let (custody_path, genesis_path, management_path) = if options.container_paths {
+        (
+            PathBuf::from(CONTAINER_CUSTODY_PATH),
+            PathBuf::from(CONTAINER_GENESIS_PATH),
+            PathBuf::from(CONTAINER_MANAGEMENT_BOOTSTRAP_PATH),
+        )
+    } else {
+        (
+            directory.join(CUSTODY_FILE),
+            directory.join(GENESIS_FILE),
+            directory.join(MANAGEMENT_BOOTSTRAP_FILE),
+        )
+    };
     let runtime = RuntimeConfigFile::for_local_bootstrap(
         listen_address,
         public_origin.clone(),
         OPERATOR_ID.to_owned(),
         format!("instance-{suffix}"),
         BootstrapReferences {
-            custody_bundle: FileReference::pinned(directory.join(CUSTODY_FILE), &custody_bytes),
-            genesis_plan: GenesisReference::pinned(
-                directory.join(GENESIS_FILE),
-                &genesis_bytes,
-                attempt,
-            ),
-            management_bootstrap: FileReference::pinned(
-                directory.join(MANAGEMENT_BOOTSTRAP_FILE),
-                &management_bytes,
-            ),
+            custody_bundle: FileReference::pinned(custody_path, &custody_bytes),
+            genesis_plan: GenesisReference::pinned(genesis_path, &genesis_bytes, attempt),
+            management_bootstrap: FileReference::pinned(management_path, &management_bytes),
         },
         assurance_catalog()?,
     );

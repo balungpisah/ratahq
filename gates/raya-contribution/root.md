@@ -1,5 +1,8 @@
 # Gates: Raya contribution seam root
 
+Historical gate record: closed 2026-09-05 as named-adapter seam evidence; superseded 2026-10-19 by `gates/contribution-contract/root.md`, which enforces one platform-neutral RataHQ contract for every consumer. CHECK commands citing `scripts/check_raya_fixtures.py` and the `raya_contribution_seam` test target are dated references — both were removed in the consumer-neutralization cutover. Not current readiness evidence.
+historical: true
+
 Scope: Reconciled local evidence for Raya as a platform adapter into the current contribution and
 Passport contract. Main observed these results on 2026-09-05. The sibling ledgers describe their
 bounded facets; parsing those ledgers is not evidence of runtime behavior.

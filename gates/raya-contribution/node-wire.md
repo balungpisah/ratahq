@@ -1,5 +1,8 @@
 # Gates: Contribution wire integration
 
+Historical gate record: superseded 2026-10-19 by `gates/contribution-contract/root.md`; the `raya_contribution_seam` target below is a dated reference.
+historical: true
+
 Scope: Integrate the platform-neutral wire and lossless Passport behaviors described in
 `leaf-wire-counts.md`. Evidence was observed by Main on 2026-09-05.
 

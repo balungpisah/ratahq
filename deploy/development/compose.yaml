@@ -16,7 +16,7 @@ name: sabrang-development
 #   RATAHQ_IMAGE / RATAHQ_SHELL_IMAGE are optional: unset builds and runs the local
 #   ratahq:development / ratahq-shell:development tags. A host that runs a released image sets
 #   them in its .env to the signed digest (for example
-#   RATAHQ_IMAGE=ghcr.io/sabrang-mdp/ratahq@sha256:...), so the deployed compose.yaml stays
+#   RATAHQ_IMAGE=ghcr.io/balungpisah/ratahq@sha256:...), so the deployed compose.yaml stays
 #   byte-identical to this file. Never `docker compose build` with a digest reference set.
 #
 # Third-party images are pinned by the multi-arch index digest their tag resolved to on the date in

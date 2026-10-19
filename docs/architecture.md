@@ -32,6 +32,13 @@ boundaries:
 - **Operator**: the console runs in a second shell process sharing the API's
   network namespace; the public shell keeps no operator role (enforced by
   `scripts/development/check-compose-config.sh`).
+- **Persistence**: `Store` composes `EngineArtifactStore`, `ServiceStateStore`,
+  `ContributionLedgerStore`, and `EvidenceV2Store`; each method belongs to one
+  domain trait. Concrete adapter callers import the trait they use, rather than
+  relying on duplicate forwarding methods on `Store`.
+- **Evidence isolation**: memory and PostgreSQL key records and lifecycle
+  transitions by tenant. Reads, erasure, continuity rosters, and ledger rebuilds
+  retain that tenant boundary; equal local IDs in different tenants are distinct.
 
 ## Design vocabulary
 

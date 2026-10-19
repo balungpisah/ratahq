@@ -5,8 +5,8 @@ This is not the mock-upstream contract in check-edge-route-contract.py.
 It talks to real ratahq-api and ratahq-shell processes through the committed
 development Caddyfile: token exchange, typed-claim and lifecycle submit,
 grant-bound projection, dispute query, the same operations through the shell
-edge, encoded opaque identifiers on both edges, and handler typed refusals
-(not proxy 404) for unauthorized calls.
+edge, encoded opaque claim identifiers on both edges, and handler typed refusals
+(not proxy 404) for unauthorized calls. Subjects use trusted-provisioned handles.
 
 Management onboarding uses the API container loopback (management is not on
 the public edge). Public operations use pinned-TLS HTTPS to Caddy.
@@ -350,13 +350,6 @@ def parse_origin(origin: str) -> tuple[str, int]:
     return hostport, 443
 
 
-def self_check_encoding() -> None:
-    if encode_id(OPAQUE_SUBJECT) != "example:%2F%2Fmember%2Falex":
-        fail("subject encoding drifted from the consumer-client wire form")
-    if encode_id(OPAQUE_CLAIM) != "example:%2F%2Fmember%2Falex%2Fevent%2F3":
-        fail("claim encoding drifted from the consumer-client wire form")
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--api-origin", required=True)
@@ -368,13 +361,6 @@ def main() -> int:
     parser.add_argument("--api-container", required=True)
     parser.add_argument("--token-audience", required=True)
     args = parser.parse_args()
-
-    self_check_encoding()
-    encoded_subject = encode_id(OPAQUE_SUBJECT)
-    encoded_claim = encode_id(OPAQUE_CLAIM)
-    encoded_shell_claim = encode_id(OPAQUE_CLAIM_SHELL)
-    if "://" in encoded_subject or "://" in encoded_claim:
-        fail("encoded identifiers still contain raw slashes")
 
     bootstrap = load_json(args.bootstrap)
     demo = load_json(args.demo_credential)
@@ -393,6 +379,7 @@ def main() -> int:
     ):
         if required not in bootstrap:
             fail(f"bootstrap summary is missing {required}")
+    subject = bootstrap["demo_subject"]
 
     manager["expected_consumer_client_id"] = bootstrap["demo_client_id"]
     onboard_demo(args.api_container, manager, args.token_audience, bootstrap["demo_application_id"])
@@ -439,12 +426,19 @@ def main() -> int:
     token = body["access_token"]
     print("T02_TOKEN_EXCHANGE_OK", flush=True)
 
+    status, headers, body = http_json(
+        api, "GET", projection_path(OPAQUE_SUBJECT, bootstrap),
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    expect_status("unprovisioned subject alias", status, 422, body)
+    expect_problem("unprovisioned subject alias", headers, body, "membership-not-admitted")
+
     claim_key = "t02-api-typed-claim-" + secrets.token_hex(6)
     status, headers, body = http_json(
         api,
         "POST",
         "/api/v1/contribution/typed-claims",
-        typed_claim(bootstrap, OPAQUE_CLAIM, OPAQUE_SUBJECT),
+        typed_claim(bootstrap, OPAQUE_CLAIM, subject),
         claim_headers(bootstrap, claim_key, token),
     )
     expect_status("claim submit", status, 200, body)
@@ -483,16 +477,14 @@ def main() -> int:
         fail(f"lifecycle submit did not dispute the claim: {body!r}")
     print("T02_LIFECYCLE_SUBMIT_OK", flush=True)
 
-    path = projection_path(OPAQUE_SUBJECT, bootstrap)
-    if encoded_subject not in path.split("?", 1)[0]:
-        fail("projection request-target is not the encoded subject wire form")
+    path = projection_path(subject, bootstrap)
     status, headers, body = http_json(
         api, "GET", path, headers={"Authorization": f"Bearer {token}"}
     )
     expect_status("grant-bound projection", status, 200, body)
     if not isinstance(body, dict):
         fail(f"projection response is not JSON: {body!r}")
-    if body.get("subject") != OPAQUE_SUBJECT:
+    if body.get("subject") != subject:
         fail(f"projection subject was rewritten: {body.get('subject')!r}")
     if body.get("owner_presentation_grant_id") != bootstrap["owner_presentation_grant_id"]:
         fail("projection is not bound to the presented grant")
@@ -507,7 +499,7 @@ def main() -> int:
         fail(f"grant-bound projection did not return the admitted encoded claim: {body!r}")
     print("T02_GRANT_BOUND_PROJECTION_OK", flush=True)
 
-    unbound_path = projection_path(OPAQUE_SUBJECT, bootstrap, UNBOUND_GRANT)
+    unbound_path = projection_path(subject, bootstrap, UNBOUND_GRANT)
     status, headers, body = http_json(
         api, "GET", unbound_path, headers={"Authorization": f"Bearer {token}"}
     )
@@ -516,8 +508,6 @@ def main() -> int:
     expect_problem("unbound grant projection", headers, body, "owner-presentation-refused")
 
     path = dispute_path(OPAQUE_CLAIM)
-    if encoded_claim not in path:
-        fail("dispute request-target is not the encoded claim wire form")
     status, headers, body = http_json(
         api, "GET", path, headers={"Authorization": f"Bearer {token}"}
     )
@@ -534,7 +524,7 @@ def main() -> int:
         "POST",
         "/demo/contribution/typed-claims",
         {
-            "claim": typed_claim(bootstrap, OPAQUE_CLAIM_SHELL, OPAQUE_SUBJECT),
+            "claim": typed_claim(bootstrap, OPAQUE_CLAIM_SHELL, subject),
             "expected_participation_epoch": bootstrap["expected_participation_epoch"],
             "owner_presentation_grant_id": bootstrap["owner_presentation_grant_id"],
             "idempotency_key": shell_key,
@@ -546,7 +536,7 @@ def main() -> int:
         fail(f"shell submit did not admit the encoded claim: {body!r}")
     print("T02_SHELL_SUBMIT_OK", flush=True)
 
-    path = f"/demo/contribution/claims/{encoded_shell_claim}/dispute-state"
+    path = f"/demo/contribution/claims/{encode_id(OPAQUE_CLAIM_SHELL)}/dispute-state"
     status, headers, body = http_json(shell, "GET", path)
     expect_not_proxy_404("shell dispute query", status, headers, body)
     expect_status("shell dispute query", status, 200, body)
@@ -554,12 +544,10 @@ def main() -> int:
         fail(f"shell dispute query rewrote the claim id: {body!r}")
     print("T02_SHELL_DISPUTE_QUERY_OK", flush=True)
 
-    path = shell_projection_path(OPAQUE_SUBJECT, bootstrap)
-    if encoded_subject not in path.split("?", 1)[0]:
-        fail("shell projection request-target is not the encoded subject wire form")
+    path = shell_projection_path(subject, bootstrap)
     status, headers, body = http_json(shell, "GET", path)
     expect_status("shell encoded projection", status, 200, body)
-    if not isinstance(body, dict) or body.get("subject") != OPAQUE_SUBJECT:
+    if not isinstance(body, dict) or body.get("subject") != subject:
         fail(f"shell projection subject was rewritten: {body!r}")
     print("T02_ENCODED_IDENTIFIERS_OK", flush=True)
     print("REAL_EDGE_JOURNEY_OK", flush=True)

@@ -146,7 +146,9 @@ pub(crate) fn config() -> ServiceConfig {
             directory_snapshot: [5; 32],
             registry_snapshot: [6; 32],
             session_signing_key_id: "session-key.v1".to_owned(),
+            evidence: crate::EvidenceCustodyMaterial::default(),
         },
+        contextual_evidence: crate::ContextualEvidenceCatalog::default(),
         assurance_catalog: AssuranceCatalog::new(
             BTreeMap::from([(
                 profile.clone(),

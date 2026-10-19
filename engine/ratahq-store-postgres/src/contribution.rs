@@ -278,12 +278,13 @@ impl PostgresStore {
     ) -> Result<ContributionProjectionPage, StoreError> {
         check_contribution_projection_query(query)?;
         // One SQL statement fixes revision, grant overlap, counts and payloads to the same
-        // MVCC snapshot. The exact cover costs <=466 indexed count lookups; each eligible
-        // membership lookup stops at limit+1 before the bounded global merge. Sequence is
-        // joined from current only for those merged keys, so cover width does not multiply
-        // metadata probes. Payload bytes are fetched only for the byte-bounded prefix that
-        // `contribution_projection_row_admitted` admits: sizes are summed from stored lengths
-        // first, so an over-budget tail is never transferred or decoded.
+        // MVCC snapshot. The exact cover costs <=466 indexed count lookups per authorized
+        // scope; each eligible membership lookup stops at limit+1 before the bounded global
+        // merge across scopes. Sequence is joined from current only for those merged keys, so
+        // cover width does not multiply metadata probes. Payload bytes are fetched only for
+        // the byte-bounded prefix that `contribution_projection_row_admitted` admits:
+        // sizes are summed from stored lengths first, so an over-budget tail is never
+        // transferred or decoded.
         let (levels, prefixes) = contribution_range_cover(query.period_start, query.period_end);
         let page_bytes = i64::try_from(MAX_CONTRIBUTION_PROJECTION_PAGE_BYTES).map_err(|_| {
             StoreError::Backend {
@@ -292,11 +293,17 @@ impl PostgresStore {
         })?;
         let rows = sqlx::query(
             r#"WITH partition AS MATERIALIZED (
-                SELECT partition_id, partition_no FROM contribution_projection_partitions
-                WHERE partition_id = contribution_partition_id($1, $2, $3, $4, $5)
-                  AND operator_principal = $1 AND scope_key = $2
-                  AND projection_grant_id = $3 AND projection_purpose = $4
-                  AND projection_recipient = $5
+                SELECT matched.partition_id, matched.partition_no
+                FROM unnest($2::text[]) AS scopes(scope_key)
+                CROSS JOIN LATERAL (
+                    SELECT partition_id, partition_no FROM contribution_projection_partitions
+                    WHERE partition_id = contribution_partition_id(
+                        $1, scopes.scope_key, $3, $4, $5)
+                      AND operator_principal = $1 AND scope_key = scopes.scope_key
+                      AND projection_grant_id = $3 AND projection_purpose = $4
+                      AND projection_recipient = $5
+                    LIMIT 1
+                ) AS matched
             ), cover AS MATERIALIZED (
                 SELECT node_level, node_prefix::numeric AS node_prefix
                 FROM unnest($10::smallint[], $11::text[]) AS nodes(node_level, node_prefix)
@@ -310,8 +317,10 @@ impl PostgresStore {
                     OFFSET 0
                 ) AS node_counts
                 GROUP BY signal_type
-            ), keys AS MATERIALIZED (
-                SELECT member.record_key
+            ), merged_keys AS MATERIALIZED (
+                -- The same record_key may be admitted under several authorized scopes;
+                -- dedupe the union before paginating it as one global order.
+                SELECT DISTINCT member.record_key
                 FROM partition CROSS JOIN cover CROSS JOIN LATERAL (
                     SELECT record_key FROM contribution_projection_members
                     WHERE partition_no = partition.partition_no
@@ -319,13 +328,15 @@ impl PostgresStore {
                       AND record_key > coalesce($8::text, '') COLLATE "C"
                     ORDER BY record_key LIMIT $9
                 ) AS member
-                ORDER BY member.record_key COLLATE "C" LIMIT $9
+            ), keys AS MATERIALIZED (
+                SELECT record_key FROM merged_keys
+                ORDER BY record_key COLLATE "C" LIMIT $9
             ), page AS MATERIALIZED (
                 SELECT current.sequence, keys.record_key
                 FROM keys
                 INNER JOIN contribution_projection_current AS current
                   ON current.operator_principal = $1
-                 AND current.scope_key = $2
+                 AND current.scope_key = ANY($2)
                  AND current.record_key = keys.record_key
                 ORDER BY keys.record_key COLLATE "C"
             ), sized AS MATERIALIZED (
@@ -390,7 +401,7 @@ impl PostgresStore {
             FROM result ORDER BY row_kind, record_key COLLATE "C""#,
         )
         .bind(operator.as_str())
-        .bind(&query.scope_key)
+        .bind(&query.scope_keys)
         .bind(&query.grant_id)
         .bind(&query.purpose)
         .bind(&query.recipient)

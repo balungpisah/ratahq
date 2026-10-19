@@ -99,6 +99,16 @@ To return the console to tunnel-only: remove the `operator.<domain>` site block 
 but the three declared sites, so update the checker with the removal), sync the
 Caddyfile to the host, and `up -d` Caddy. The tunnel path is unaffected.
 
+
+## Trusted CLI commands
+
+The console covers web-facing operations. Custody-gated operations that must never enter
+HTTP — evidence bundle admission, lifecycle/erasure transitions, retention disposition
+reads, governor grouping signatures, continuity roster publication, and membership
+transitions — run through `ratahq-api` offline subcommands on the host, documented in
+[`production-consumer-v1.md`](production-consumer-v1.md#trusted-offline-commands). Each
+reads one bounded JSON file, prints a receipt, and exits nonzero on refusal.
+
 ## Acceptance gate (Phase 1)
 
 On Contabo dev, over the established drill path: log in over TLS, confirm the session

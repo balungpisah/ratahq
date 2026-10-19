@@ -10,12 +10,15 @@ use super::*;
 // State coordinates and the sealed state manifest
 // --------------------------------------------------------------------------
 
-/// The exact durable coordinates of one ledger: journal high water, row and binding counts,
-/// and a digest over every stored coordinate. Derived only from the store, so any ledger
-/// instance over the same store reproduces it byte-for-byte.
+/// The exact durable coordinates of one ledger: the tenant evidence stream's high water,
+/// row and binding counts, and a digest over every stored coordinate. Derived only from
+/// the store, so any ledger instance over the same store reproduces it byte-for-byte.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct StateCoordinates {
-    pub(super) journal_high_water: u64,
+    /// Greatest committed `tenant_sequence` of this tenant's evidence stream. Only
+    /// this tenant's own journal rows advance it; unrelated commits anywhere else do
+    /// not move it.
+    pub(super) tenant_evidence_revision: u64,
     pub(super) record_count: usize,
     pub(super) transition_count: usize,
     pub(super) delivery_count: usize,
@@ -33,18 +36,21 @@ struct StateDigestInput {
     deliveries: Vec<(String, u64, String, String)>,
 }
 
-/// A sealed snapshot of the durable ledger state. It binds the journal high water and an exact
-/// state digest so a regressed journal is a rollback and a non-reproducing state is stale; both
-/// are refused, never served. It also carries the tenant it was sealed for and a governor
-/// signature over its canonical seal bytes, so a manifest replayed from another tenant is
-/// foreign and a manifest nobody signed — or signed with the wrong key — is unauthenticated;
-/// both are refused before any coordinate is compared.
+/// A sealed snapshot of the durable ledger state. It binds the tenant evidence stream's
+/// high water and an exact state digest so a regressed stream is a rollback and a
+/// non-reproducing state is stale; both are refused, never served. It also carries the
+/// tenant it was sealed for and a governor signature over its canonical seal bytes, so a
+/// manifest replayed from another tenant is foreign and a manifest nobody signed — or
+/// signed with the wrong key — is unauthenticated; both are refused before any coordinate
+/// is compared.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EvidenceStateManifest {
     pub schema_version: String,
     pub tenant_id: TenantId,
-    pub journal_high_water: u64,
+    /// Greatest committed `tenant_sequence` of this tenant's evidence stream at seal
+    /// time — the tenant-scoped coordinate, not the store-global journal sequence.
+    pub tenant_evidence_revision: u64,
     pub record_count: usize,
     pub transition_count: usize,
     pub delivery_count: usize,
@@ -59,7 +65,7 @@ pub struct EvidenceStateManifest {
 struct EvidenceStateManifestSeal {
     schema_version: String,
     tenant_id: TenantId,
-    journal_high_water: u64,
+    tenant_evidence_revision: u64,
     record_count: usize,
     transition_count: usize,
     delivery_count: usize,
@@ -71,7 +77,7 @@ impl EvidenceStateManifest {
         let seal = EvidenceStateManifestSeal {
             schema_version: self.schema_version.clone(),
             tenant_id: self.tenant_id.clone(),
-            journal_high_water: self.journal_high_water,
+            tenant_evidence_revision: self.tenant_evidence_revision,
             record_count: self.record_count,
             transition_count: self.transition_count,
             delivery_count: self.delivery_count,
@@ -80,19 +86,22 @@ impl EvidenceStateManifest {
         serde_json::to_vec(&seal).map_err(serialization_error)
     }
 }
-
-/// Derive the current state coordinates from the store. Every row's delivery binding must still
-/// resolve to its own witness digest; a row whose binding disagrees is a divergence and refuses
-/// the derivation rather than being counted.
-pub(super) async fn current_state_coordinates<S: Store>(
+/// Derive the current state coordinates of ONE tenant partition from the store. Every row's
+/// delivery binding must still resolve to its own witness digest; a row whose binding
+/// disagrees is a divergence and refuses the derivation rather than being counted.
+pub(super) async fn current_state_coordinates<S: EngineArtifactStore + EvidenceV2Store>(
     store: &S,
+    tenant_id: &TenantId,
 ) -> Result<StateCoordinates, EvidencePersistenceError> {
     for _ in 0..3 {
-        // Stability guard on the high water: the journal is gapless and
-        // append-only, so equal waters mean the identical journal.
-        let before = store.journal_high_water().await?;
-        let coordinates = current_state_coordinates_at(store, before).await?;
-        let after = store.journal_high_water().await?;
+        // Stability guard on the tenant stream's high water: the tenant-scoped
+        // journal sequence is gapless and append-only, so equal waters mean the
+        // identical tenant history. Unrelated commits — other tenants' evidence,
+        // service-snapshot writes — never move this coordinate, so a routine commit
+        // elsewhere can no longer churn a manifest snapshot into an unbounded retry.
+        let before = store.tenant_journal_high_water(tenant_id.as_str()).await?;
+        let coordinates = current_state_coordinates_at(store, tenant_id, before).await?;
+        let after = store.tenant_journal_high_water(tenant_id.as_str()).await?;
         if before == after {
             return Ok(coordinates);
         }
@@ -102,13 +111,13 @@ pub(super) async fn current_state_coordinates<S: Store>(
     ))
 }
 
-async fn current_state_coordinates_at<S: Store>(
+async fn current_state_coordinates_at<S: EngineArtifactStore + EvidenceV2Store>(
     store: &S,
-    journal_high_water: u64,
+    tenant_id: &TenantId,
+    tenant_evidence_revision: u64,
 ) -> Result<StateCoordinates, EvidencePersistenceError> {
-    let records = store.list_evidence_records().await?;
-    let transitions = store.list_evidence_transitions().await?;
-
+    let records = store.list_evidence_records(tenant_id.as_str()).await?;
+    let transitions = store.list_evidence_transitions(tenant_id.as_str()).await?;
     let mut record_coordinates: Vec<(String, String, String, u64, String, Option<String>)> =
         Vec::with_capacity(records.len());
     let mut transition_coordinates: Vec<(String, String)> = Vec::with_capacity(transitions.len());
@@ -171,7 +180,7 @@ async fn current_state_coordinates_at<S: Store>(
     };
     let digest_bytes = serde_json::to_vec(&digest_input).map_err(serialization_error)?;
     Ok(StateCoordinates {
-        journal_high_water,
+        tenant_evidence_revision,
         record_count: records.len(),
         transition_count: transitions.len(),
         delivery_count,
@@ -317,7 +326,7 @@ fn decode_and_verify_stored_roster(
 /// governor signature is authenticated before any per-entry scan, and every membership handle
 /// must appear once. The write is fenced against the revision read here, so a concurrent
 /// publisher cannot silently discard this one.
-pub async fn publish_continuity_roster<S: Store>(
+pub async fn publish_continuity_roster<S: EvidenceV2Store>(
     store: &S,
     keys: &EvidenceKeyRegistry,
     wire: CanonicalContinuityRosterWire,
@@ -392,7 +401,7 @@ pub async fn publish_continuity_roster<S: Store>(
 /// when the tenant has no roster. Governance-internal: the roster discloses the full handle
 /// partition, so it is not a public surface — callers outside this crate answer through the
 /// counts-only [`shared_control_budget`] instead.
-pub(crate) async fn open_continuity_roster<S: Store>(
+pub(crate) async fn open_continuity_roster<S: EvidenceV2Store>(
     store: &S,
     keys: &EvidenceKeyRegistry,
     tenant_id: &TenantId,

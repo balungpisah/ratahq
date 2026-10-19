@@ -5,9 +5,10 @@
 
 use ratahq_engine::OperatorPrincipal;
 use ratahq_store::{
-    AtomicServiceOperationOutcome, ContributionProjectionFields, ContributionProjectionState,
-    ContributionRecordKind, ContributionRecordWrite, OperationKey, OperationRecord,
-    SealedServiceSnapshot, ServiceOperationWrite, SnapshotRevision, Store, bytes_sha256,
+    AtomicServiceOperationOutcome, ContributionLedgerStore, ContributionProjectionFields,
+    ContributionProjectionState, ContributionRecordKind, ContributionRecordWrite, OperationKey,
+    OperationRecord, SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore,
+    SnapshotRevision, bytes_sha256,
 };
 use ratahq_store_postgres::PostgresStore;
 use sqlx::{

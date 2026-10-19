@@ -69,6 +69,9 @@ mod recovery;
 /// unrestorable `MAX`. Every advance is `checked_add`-guarded and pre-validated before any
 /// mutation, so no command can panic, wrap to a reused value, leave a partial mutation behind
 /// on overflow, or seal a snapshot that cannot restart.
+/// Maximum in-memory identity events retained inside the sealed register snapshot.
+pub const MAX_RETAINED_IDENTITY_EVENTS: usize = 16_384;
+
 fn checked_advance(value: u64, counter: &'static str) -> Result<u64, IdentityError> {
     let next = value
         .checked_add(1)
@@ -1210,6 +1213,24 @@ impl IdentityRegister {
         let membership = self.pair_reserving_membership(subject, application)?;
         let person = self.persons.get(subject)?;
         Some(membership.view(person.participation.status))
+    }
+
+    /// The membership whose derived [`MembershipHandle`] this is, when the handle was issued
+    /// for `application` and still names a record.
+    ///
+    /// Handles are unguessable and scoped: one application's handle never resolves inside
+    /// another, and a terminal membership's handle resolves to that terminal record — the
+    /// caller decides which states admit effects. Scanning memberships is deliberate: the
+    /// handle space is exactly the issued set, so a false positive means two memberships
+    /// share a handle, which restore-time validation refuses.
+    pub fn membership_by_handle(
+        &self,
+        application: &ApplicationId,
+        handle: &MembershipHandle,
+    ) -> Option<&MembershipRecord> {
+        self.memberships.values().find(|membership| {
+            &membership.handle == handle && &membership.application == application
+        })
     }
 
     // -----------------------------------------------------------------------------------
@@ -2763,6 +2784,10 @@ impl IdentityRegister {
             binding_epoch: refs.binding_epoch,
             dependency_fence,
         });
+        if self.events.len() > MAX_RETAINED_IDENTITY_EVENTS {
+            let overflow = self.events.len() - MAX_RETAINED_IDENTITY_EVENTS;
+            self.events.drain(0..overflow);
+        }
         Ok(())
     }
 }
@@ -2796,7 +2821,7 @@ fn binding_cause(route: CreationRoute) -> BindingCause {
 /// Which roles may apply which membership transition. Reactivation, supersession, and
 /// tombstoning are adjudicator-only; ordinary activation, departure, and closure belong to
 /// the subject controller; restriction and suspension are policy or adjudication decisions.
-fn required_membership_roles(transition: MembershipTransition) -> &'static [IdentityActorRole] {
+pub fn required_membership_roles(transition: MembershipTransition) -> &'static [IdentityActorRole] {
     match transition {
         MembershipTransition::Activate
         | MembershipTransition::Leave

@@ -517,7 +517,7 @@ def self_test() -> int:
     if refusals(clean):
         failures.append("admin-only SSH must be accepted")
 
-    allowed, problems = parse_allowlist("203.0.113.10  # raya\n\n2001:db8:10::/48\n")
+    allowed, problems = parse_allowlist("203.0.113.10  # site-a\n\n2001:db8:10::/48\n")
     if problems or len(allowed) != 2:
         failures.append(f"an address and a /48 allowlist must parse: {problems}")
     if not parse_allowlist("0.0.0.0/0\n")[1] or not parse_allowlist("not-an-ip\n")[1]:

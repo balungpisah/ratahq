@@ -1,5 +1,8 @@
 # Gates: Contribution knowledge integration
 
+Historical gate record: superseded 2026-10-19 by `gates/contribution-contract/root.md`; the `check_raya_fixtures.py` CHECK below is a dated reference.
+historical: true
+
 Scope: Ground the seam and trust-ledger cards in executable contracts, with Raya presentation
 kept downstream. The lifecycle and rating leaves record bounded behavior, not prose parsing or
 a new rating-selection decision. Evidence was observed by Main on 2026-09-05.

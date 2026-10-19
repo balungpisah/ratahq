@@ -125,10 +125,14 @@ use crate::{
     dto::{
         BusinessHistoryDetailRequest, BusinessHistoryDetailResponse, BusinessHistoryRequest,
         BusinessHistoryResponse, CanonicalOperationResponse, ClientInventoryResponse,
-        ManagementOnboardingRequest, PassportProjectionQuery, RegistrationDecisionRequest,
+        ManagementOnboardingRequest, NarrowOwnerPresentationGrantRequest,
+        OwnerPresentationGrantInspectQuery, PassportProjectionQuery,
+        RegisterOwnerPresentationGrantRequest, RegistrationDecisionRequest,
         RegistrationFilingRequest, RegistrationListQuery, RegistrationStatusChallengeRequest,
         RegistrationStatusChallengeResponse, RegistrationStatusRequest, RegistrationStatusResponse,
-        SubmitLifecycleEventRequest, SubmitTypedClaimRequest, TokenRequest, TokenResponse,
+        SubmitLifecycleEventRequest, SubmitTypedClaimRequest,
+        SupersedeOwnerPresentationGrantRequest, TokenRequest, TokenResponse,
+        WithdrawOwnerPresentationGrantRequest,
     },
     error::ApiError,
     extract::{
@@ -190,83 +194,8 @@ pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_IN_FLIGHT_REQUESTS: usize = 64;
 pub const DEFAULT_HISTORY_LIMIT: u16 = ratahq_store::DEFAULT_BUSINESS_HISTORY_PAGE;
 
-/// Closed supported-consumer problem vocabulary. Operator-shell-only `ApiError` variants are
-/// deliberately absent. The middleware, contract checker, and mapping tests all consume this
-/// one table so an unregistered detail can only fail closed to `serialization`.
-pub const CONSUMER_PROBLEM_CODES: &[(&str, u16)] = &[
-    ("malformed-request", 400),
-    ("invalid-client", 401),
-    ("invalid-token", 401),
-    ("access-denied", 403),
-    ("access_token_scope_insufficient", 403),
-    ("workload_authority_revoked", 403),
-    ("not-found", 404),
-    ("operation-not-found", 404),
-    ("claim-not-found", 404),
-    ("registration-request-not-found", 404),
-    ("history-event-not-found", 404),
-    ("method-not-allowed", 405),
-    ("idempotency-conflict", 409),
-    ("idempotency-window-stale", 409),
-    ("client_registration_conflict", 409),
-    ("workload_authority_stale", 409),
-    ("client-lifecycle-stale", 409),
-    ("authority-stale", 409),
-    ("participation-epoch-mismatch", 409),
-    ("claim-conflict", 409),
-    ("lifecycle-event-conflict", 409),
-    ("registration-request-pending", 409),
-    ("application-already-registered", 409),
-    ("registration-decision-conflict", 409),
-    ("permit-stale", 409),
-    ("payload-too-large", 413),
-    ("unsupported-media-type", 415),
-    ("application-onboarding-closed", 422),
-    ("client-lifecycle-epoch-exhausted", 422),
-    ("request-refused", 422),
-    ("application-onboarding-not-approved", 422),
-    ("client-lifecycle-self-refused", 422),
-    ("application-context-invalid", 422),
-    ("application-context-mismatch", 422),
-    ("application-not-active", 422),
-    ("input-bound-exceeded", 422),
-    ("idempotency-key-invalid", 422),
-    ("typed-claim-invalid", 422),
-    ("lifecycle-transition-invalid", 422),
-    ("owner-presentation-refused", 422),
-    ("projection-count-exhausted", 422),
-    ("registration-request-invalid", 422),
-    ("registration-decision-invalid", 422),
-    ("history-query-invalid", 422),
-    ("first-party-roster-entry-absent", 422),
-    ("engine-duplicate-subject", 422),
-    ("engine-empty-subject-set", 422),
-    ("admission-no-admissible-evidence", 422),
-    ("admission-policy-absent", 422),
-    ("admission-authority-threshold-unmet", 422),
-    ("engine-empty-anchor-set", 422),
-    ("engine-unknown-anchor-subject", 422),
-    ("engine-duplicate-anchor-designation", 422),
-    ("engine-non-positive-anchor-weight", 422),
-    ("engine-unknown-observation-endpoint", 422),
-    ("engine-self-observation", 422),
-    ("engine-unobserved-count", 422),
-    ("engine-conflicting-duplicate-observation", 422),
-    ("assertion-replay-capacity-exhausted", 429),
-    ("access-token-capacity-exhausted", 429),
-    ("registration-status-capacity-exhausted", 429),
-    ("registration-queue-exhausted", 429),
-    ("registration-status-invalid", 422),
-    ("registration-status-not-found", 404),
-    ("registration-capacity-exhausted", 503),
-    ("dependency-unavailable", 503),
-    ("serialization", 500),
-];
-
 pub(crate) fn consumer_problem_status(code: &str) -> Option<StatusCode> {
-    CONSUMER_PROBLEM_CODES
-        .iter()
-        .find_map(|(candidate, status)| (*candidate == code).then_some(*status))
+    ratahq_consumer_client::problem::canonical_status(code)
         .and_then(|status| StatusCode::from_u16(status).ok())
 }
 
@@ -594,13 +523,13 @@ impl<S: Store> Clone for ConsumerAppState<S> {
 
 /// The supported consumer router. It contains no operator-shell routes and has no maintenance
 /// header or request field.
-pub fn consumer_router<S: Store + 'static>(state: ConsumerAppState<S>) -> Router {
+pub fn consumer_router<S: Store + Clone + 'static>(state: ConsumerAppState<S>) -> Router {
     build_consumer_router(state, MAX_COMMAND_BODY_BYTES)
 }
 
 /// Build the supported router under a deployment-configured total body ceiling. A runtime may
 /// lower the repository maximum but cannot raise it or disable it with zero.
-pub fn consumer_router_with_limit<S: Store + 'static>(
+pub fn consumer_router_with_limit<S: Store + Clone + 'static>(
     state: ConsumerAppState<S>,
     max_request_bytes: usize,
 ) -> Result<Router, &'static str> {
@@ -610,7 +539,7 @@ pub fn consumer_router_with_limit<S: Store + 'static>(
     Ok(build_consumer_router(state, max_request_bytes))
 }
 
-fn build_consumer_router<S: Store + 'static>(
+fn build_consumer_router<S: Store + Clone + 'static>(
     state: ConsumerAppState<S>,
     max_request_bytes: usize,
 ) -> Router {
@@ -680,6 +609,42 @@ fn build_consumer_router<S: Store + 'static>(
         .route(
             "/contribution/claims/{claim_id}/dispute-state",
             get(get_dispute_state::<S>),
+        )
+        .route(
+            "/management/applications/{application_id}/claims/{claim_id}/dispute-state",
+            get(get_management_dispute_state::<S>),
+        )
+        .route(
+            "/passport/grants",
+            post(register_owner_presentation_grant::<S>),
+        )
+        .route(
+            "/passport/grants/{grant_id}",
+            get(inspect_owner_presentation_grant::<S>),
+        )
+        .route(
+            "/passport/grants/{grant_id}/withdraw",
+            post(withdraw_owner_presentation_grant::<S>),
+        )
+        .route(
+            "/passport/grants/{grant_id}/supersede",
+            post(supersede_owner_presentation_grant::<S>),
+        )
+        .route(
+            "/passport/grants/{grant_id}/narrow",
+            post(narrow_owner_presentation_grant::<S>),
+        )
+        .route(
+            "/management/applications/{application_id}/roster",
+            get(get_application_roster::<S>),
+        )
+        .route(
+            "/passport/reliability-derivation",
+            post(derive_passport_reliability::<S>),
+        )
+        .route(
+            "/passport/room-moderation-projection",
+            post(project_passport_room_moderation::<S>),
         )
         .layer(DefaultBodyLimit::max(max_request_bytes));
     // Applicant status is authenticated by the dedicated proof domain, never by a workload
@@ -1017,11 +982,20 @@ async fn admit_request<S: Store>(
         return ApiError::DependencyUnavailable.into_response();
     };
     // At most 32 reads and 32 writes, 64 total, including abandoned owned writes.
-    // Classification uses only the method, never speculative tenant/body extraction.
-    let capacity = if matches!(
+    // Classification uses only the method and exact static read-query paths, never speculative
+    // tenant/body extraction.
+    let is_read = matches!(
         *request.method(),
         axum::http::Method::GET | axum::http::Method::HEAD
-    ) {
+    ) || (*request.method() == axum::http::Method::POST
+        && matches!(
+            request.uri().path(),
+            "/api/v1/history"
+                | "/api/v1/history/detail"
+                | "/api/v1/passport/reliability-derivation"
+                | "/api/v1/passport/room-moderation-projection"
+        ));
+    let capacity = if is_read {
         &state.read_capacity
     } else {
         &state.write_capacity
@@ -1269,6 +1243,240 @@ async fn get_passport_projection<S: Store>(
     Ok(Json(projection).into_response())
 }
 
+async fn register_owner_presentation_grant<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    idempotency_key: IdempotencyKey,
+    owner_grant: OwnerPresentationGrantId,
+    StrictJson(request): StrictJson<RegisterOwnerPresentationGrantRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                let command = request.into_command(
+                    idempotency_key.into_inner(),
+                    owner_grant.into_inner(),
+                    now,
+                );
+                service
+                    .register_owner_presentation_grant(token, command, now)
+                    .await
+                    .map(CanonicalOperationResponse::from)
+                    .map_err(map_protected_error)
+            })
+        })
+        .await
+}
+
+/// The path segment is the binding coordinate for the lifecycle routes. Validate it under
+/// the same opaque-grant grammar the register header enforces so a malformed id is refused
+/// at the edge with the same 400 profile.
+fn validate_path_grant_id(grant_id: &str) -> Result<(), ApiError> {
+    ratahq_service::validate_idempotency_key(grant_id).map_err(|_| ApiError::MalformedRequest {
+        reason: "grant id must be 22..128 URL-safe opaque characters".to_owned(),
+    })
+}
+
+/// The presented Owner-Presentation-Grant-Id header, when present on a lifecycle route,
+/// must name the same grant as the path: a divergence is a malformed request, not a
+/// silently preferred coordinate.
+fn bind_header_grant_id(header: OwnerPresentationGrantId, path: &str) -> Result<(), ApiError> {
+    if header.into_inner() != path {
+        return Err(ApiError::MalformedRequest {
+            reason: "Owner-Presentation-Grant-Id header must match the path grant id".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+async fn inspect_owner_presentation_grant<S: Store>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    ApiPath(grant_id): ApiPath<String>,
+    ApiQuery(query): ApiQuery<OwnerPresentationGrantInspectQuery>,
+) -> Result<Json<ratahq_service::OwnerPresentationGrantStatus>, ApiError> {
+    validate_path_grant_id(&grant_id)?;
+    let (service, now) = state.lock_for_authorized_now().await?;
+    service
+        .inspect_owner_presentation_grant(token.expose_to_service(), &grant_id, &query.subject, now)
+        .map(Json)
+        .map_err(map_protected_error)
+}
+
+async fn withdraw_owner_presentation_grant<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    idempotency_key: IdempotencyKey,
+    owner_grant: Option<OwnerPresentationGrantId>,
+    ApiPath(grant_id): ApiPath<String>,
+    StrictJson(request): StrictJson<WithdrawOwnerPresentationGrantRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    validate_path_grant_id(&grant_id)?;
+    if let Some(header) = owner_grant {
+        bind_header_grant_id(header, &grant_id)?;
+    }
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                let command = request.into_command(idempotency_key.into_inner(), grant_id, now);
+                service
+                    .withdraw_owner_presentation_grant(token, command, now)
+                    .await
+                    .map(CanonicalOperationResponse::from)
+                    .map_err(map_protected_error)
+            })
+        })
+        .await
+}
+
+async fn supersede_owner_presentation_grant<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    idempotency_key: IdempotencyKey,
+    owner_grant: Option<OwnerPresentationGrantId>,
+    ApiPath(grant_id): ApiPath<String>,
+    StrictJson(request): StrictJson<SupersedeOwnerPresentationGrantRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    validate_path_grant_id(&grant_id)?;
+    if let Some(header) = owner_grant {
+        bind_header_grant_id(header, &grant_id)?;
+    }
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                let command = request.into_command(idempotency_key.into_inner(), grant_id, now);
+                service
+                    .supersede_owner_presentation_grant(token, command, now)
+                    .await
+                    .map(CanonicalOperationResponse::from)
+                    .map_err(map_protected_error)
+            })
+        })
+        .await
+}
+
+async fn narrow_owner_presentation_grant<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    idempotency_key: IdempotencyKey,
+    owner_grant: Option<OwnerPresentationGrantId>,
+    ApiPath(grant_id): ApiPath<String>,
+    StrictJson(request): StrictJson<NarrowOwnerPresentationGrantRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    validate_path_grant_id(&grant_id)?;
+    if let Some(header) = owner_grant {
+        bind_header_grant_id(header, &grant_id)?;
+    }
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                let command = request.into_command(idempotency_key.into_inner(), grant_id, now);
+                service
+                    .narrow_owner_presentation_grant(token, command, now)
+                    .await
+                    .map(CanonicalOperationResponse::from)
+                    .map_err(map_protected_error)
+            })
+        })
+        .await
+}
+
+async fn get_application_roster<S: Store>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    ApiPath(application_id): ApiPath<String>,
+) -> Result<Json<ratahq_service::ApplicationRosterView>, ApiError> {
+    let (service, now) = state.lock_for_authorized_now().await?;
+    service
+        .management_application_roster(token.expose_to_service(), &application_id, now)
+        .map(Json)
+        .map_err(map_protected_error)
+}
+
+/// A served reliability-derivation request. The body names only the evidence key, the trial
+/// declarations, and the requested mapping hops: the parameter set, context digests, cutoff,
+/// ledger keys, and governor all come from governed configuration — the request can never
+/// select an authority.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReliabilityDerivationApiRequest {
+    pub key: ratahq_service::ReliabilityKey,
+    pub declarations: Vec<ratahq_service::TrialEligibilityDeclaration>,
+    #[serde(default)]
+    pub mapping_hops: usize,
+}
+
+async fn derive_passport_reliability<S: Store + Clone>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    StrictJson(request): StrictJson<ReliabilityDerivationApiRequest>,
+) -> Result<Json<ratahq_service::ReliabilitySnapshot>, ApiError> {
+    let serving = ratahq_service::ReliabilityDerivationServingRequest {
+        key: request.key,
+        declarations: request.declarations,
+        mapping_hops: request.mapping_hops,
+    };
+    let prepared = {
+        let (service, now) = state.lock_for_authorized_now().await?;
+        service
+            .prepare_passport_reliability_derivation(token.expose_to_service(), serving, now)
+            .map_err(map_protected_error)?
+    };
+    let fetched = prepared.fetch().await;
+    let (service, now) = state.lock_for_authorized_now().await?;
+    service
+        .finalize_passport_reliability_authorization(fetched, now)
+        .map(Json)
+        .map_err(map_protected_error)
+}
+
+/// A served room-moderation request. The caller supplies the governor-signed grouping and
+/// the projection input only; the room declaration and moderation policy are catalog-owned,
+/// and the grouping must name the authorized workload's own tenant, application, and room.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomModerationProjectionApiRequest {
+    pub room_id: ratahq_service::RoomId,
+    pub grouping: ratahq_service::RoomInfluenceGrouping,
+    pub input: ratahq_service::RoomModerationProjectionInput,
+}
+
+async fn project_passport_room_moderation<S: Store + Clone>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    StrictJson(request): StrictJson<RoomModerationProjectionApiRequest>,
+) -> Result<Json<ratahq_service::RoomModerationProjection>, ApiError> {
+    let serving = ratahq_service::RoomModerationServingRequest {
+        room_id: request.room_id,
+        grouping: request.grouping,
+        input: request.input,
+    };
+    let prepared = {
+        let (service, now) = state.lock_for_authorized_now().await?;
+        service
+            .prepare_room_moderation_projection(token.expose_to_service(), serving, now)
+            .map_err(map_protected_error)?
+    };
+    let fetched = prepared.fetch().await;
+    let (service, now) = state.lock_for_authorized_now().await?;
+    service
+        .finalize_room_moderation_authorization(fetched, now)
+        .map(Json)
+        .map_err(map_protected_error)
+}
+
 async fn get_dispute_state<S: Store>(
     State(state): State<ConsumerAppState<S>>,
     token: BearerToken,
@@ -1278,6 +1486,30 @@ async fn get_dispute_state<S: Store>(
         let (service, now) = state.lock_for_authorized_now().await?;
         service
             .prepare_dispute_state_read(token.expose_to_service(), &claim_id, now)
+            .map_err(map_protected_error)?
+    };
+    let fetched = prepared.fetch().await;
+    let (service, now) = state.lock_for_authorized_now().await?;
+    service
+        .finalize_dispute_state_read(fetched, now)
+        .map(Json)
+        .map_err(map_protected_error)
+}
+
+async fn get_management_dispute_state<S: Store>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    ApiPath((application_id, claim_id)): ApiPath<(String, String)>,
+) -> Result<Json<ratahq_service::DisputeState>, ApiError> {
+    let prepared = {
+        let (service, now) = state.lock_for_authorized_now().await?;
+        service
+            .prepare_management_dispute_state_read(
+                token.expose_to_service(),
+                &application_id,
+                &claim_id,
+                now,
+            )
             .map_err(map_protected_error)?
     };
     let fetched = prepared.fetch().await;
@@ -1690,6 +1922,9 @@ fn map_token_error(error: ServiceError) -> ApiError {
         | ServiceError::CheckpointReinstallFailed { .. }
         | ServiceError::DurableStateUnreadable { .. } => ApiError::DependencyUnavailable,
         ServiceError::PersistenceRetryable { .. } => ApiError::DependencyRetryable,
+        ServiceError::ClientAuth(reason @ ClientAuthError::OwnerGrantCapacity) => {
+            map_protected_client_error(reason)
+        }
         ServiceError::ClientAuth(
             reason @ (ClientAuthError::ReplayCapacity | ClientAuthError::TokenCapacity),
         ) => ApiError::TypedRefusal {
@@ -1726,6 +1961,7 @@ fn map_token_error(error: ServiceError) -> ApiError {
             | ClientAuthError::InsufficientScope
             | ClientAuthError::OnboardingClosed
             | ClientAuthError::OperationStale
+            | ClientAuthError::OwnerGrantStale
             | ClientAuthError::LifecycleStale
             | ClientAuthError::LifecycleEpochExhausted,
         ) => ApiError::TypedRefusal {
@@ -1832,6 +2068,16 @@ fn map_protected_client_error(reason: ClientAuthError) -> ApiError {
         | ClientAuthError::UnknownClient
         | ClientAuthError::ClientDisabled => ApiError::InvalidAccessToken,
         ClientAuthError::ContextMismatch => operation_not_found(),
+        ClientAuthError::OwnerGrantCapacity => ApiError::TypedRefusal {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: "owner-presentation-capacity",
+            detail: "the owner-presentation grant partition is full".to_owned(),
+        },
+        ClientAuthError::OwnerGrantStale => ApiError::TypedRefusal {
+            status: StatusCode::CONFLICT,
+            code: "owner-presentation-revision",
+            detail: "the consent revision the request expects is no longer current".to_owned(),
+        },
         reason @ (ClientAuthError::InsufficientScope | ClientAuthError::AuthorityRevoked) => {
             ApiError::TypedRefusal {
                 status: StatusCode::FORBIDDEN,

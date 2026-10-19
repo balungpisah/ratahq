@@ -12,7 +12,41 @@ use std::{
 /// 1 MiB per command; this generous cap only stops an endless source such as /dev/zero.
 const MAX_INPUT_BYTES: u64 = 4 * 1024 * 1024;
 
-const USAGE: &str = "usage:\n  ratahq-consumer key generate --client-id <id> --key-id <id> --output <file>\n  ratahq-consumer key public --credential <file>\n  ratahq-consumer onboard --base-url <origin> --token-audience <https-url> --credential <file> --application-id <id> [--idempotency-key <key>] [--prepared-request <file>]\n  ratahq-consumer manage-client-lifecycle --base-url <origin> --credential <file> --client-id <id> --input <file|-> [--idempotency-key <key>]\n  ratahq-consumer get-client-lifecycle-operation --base-url <origin> --credential <file> --operation-id <id>\n  ratahq-consumer submit-typed-claim --base-url <origin> --credential <file> --input <file|-> --expected-participation-epoch <n> --owner-presentation-grant-id <id> [--idempotency-key <key>]\n  ratahq-consumer submit-lifecycle-event --base-url <origin> --credential <file> --input <file|-> --expected-participation-epoch <n> [--idempotency-key <key>]\n  ratahq-consumer get-dispute-state --base-url <origin> --credential <file> --claim-id <id>\n  ratahq-consumer get-passport-projection --base-url <origin> --credential <file> --subject <id> --owner-presentation-grant-id <id> --purpose <purpose> --recipient <id> --period-start <unix> --period-end <unix> [--after-claim-id <id>] [--limit <1..200>]\n  ratahq-consumer get-management-operation --base-url <origin> --credential <file> --operation-id <id>\n\nenvironment:\n  RATAHQ_EDGE_ROOT=<pem>  trust only the root certificate(s) in this PEM file for the origin (private edge)\n\n--base-url is https://host[:port], or http:// to a loopback host (tunnel or local proxy), written canonically. --token-audience defaults to <base-url>/api/v1/token; with an https base URL it must be that same endpoint, and only a loopback base URL may name the public edge it tunnels to.\n\n--input (file or - for stdin) is read up to 4 MiB; credential and prepared-request files up to 64 KiB.\n\nOnboard writes <credential>.onboard.<application-id>.json (or --prepared-request) before HTTP so a lost response can be retried after process restart without changing the service fingerprint. Keep that file until the operation is observed.\n";
+const USAGE: &str = r#"usage:
+  ratahq-consumer key generate --client-id <id> --key-id <id> --output <file>
+  ratahq-consumer key public --credential <file>
+  ratahq-consumer onboard --base-url <origin> --credential <file> --application-id <id> [--idempotency-key <key>] [--prepared-request <file>]
+  ratahq-consumer manage-client-lifecycle --base-url <origin> --credential <file> --client-id <id> --input <file|-> [--idempotency-key <key>]
+  ratahq-consumer get-client-lifecycle-operation --base-url <origin> --credential <file> --operation-id <id>
+  ratahq-consumer submit-typed-claim --base-url <origin> --credential <file> --input <file|-> --expected-participation-epoch <n> --owner-presentation-grant-id <id> [--idempotency-key <key>]
+  ratahq-consumer submit-lifecycle-event --base-url <origin> --credential <file> --input <file|-> --expected-participation-epoch <n> [--idempotency-key <key>]
+  ratahq-consumer get-dispute-state --base-url <origin> --credential <file> --claim-id <id>
+  ratahq-consumer get-management-dispute-state --base-url <origin> --credential <file> --application-id <id> --claim-id <id>
+  ratahq-consumer get-application-roster --base-url <origin> --credential <file> --application-id <id>
+  ratahq-consumer register-grant --base-url <origin> --credential <file> --input <file|-> --owner-presentation-grant-id <id> [--idempotency-key <key>]
+  ratahq-consumer inspect-grant --base-url <origin> --credential <file> --subject <handle> --owner-presentation-grant-id <id>
+  ratahq-consumer withdraw-grant --base-url <origin> --credential <file> --input <file|-> --owner-presentation-grant-id <id> [--idempotency-key <key>]
+  ratahq-consumer supersede-grant --base-url <origin> --credential <file> --input <file|-> --owner-presentation-grant-id <id> [--idempotency-key <key>]
+  ratahq-consumer narrow-grant --base-url <origin> --credential <file> --input <file|-> --owner-presentation-grant-id <id> [--idempotency-key <key>]
+  ratahq-consumer derive-reliability --base-url <origin> --credential <file> --input <file|->
+  ratahq-consumer project-room-moderation --base-url <origin> --credential <file> --input <file|->
+  ratahq-consumer get-passport-projection --base-url <origin> --credential <file> --subject <handle> --owner-presentation-grant-id <id> --purpose <purpose> --recipient <text> --period-start <unix> --period-end <unix> [--after-claim-id <cursor>] [--sources <app-id,app-id,...>] [--limit <1..200>]
+  ratahq-consumer get-management-operation --base-url <origin> --credential <file> --operation-id <id>
+  ratahq-consumer get-history --base-url <origin> --credential <file> [--input <file|->]
+  ratahq-consumer get-history-detail --base-url <origin> --credential <file> --event-id <id>
+  ratahq-consumer file-registration-request --base-url <origin> --credential <file> --input <file|-> [--idempotency-key <key>]
+
+Every network command accepts [--token-audience <https-url>].
+
+environment:
+  RATAHQ_EDGE_ROOT=<pem>  trust only the root certificate(s) in this PEM file for the origin (private edge)
+
+--base-url is https://host[:port], or http:// to a loopback host (tunnel or local proxy), written canonically. --token-audience defaults to <base-url>/api/v1/token; with an https base URL it must be that same endpoint, and only a loopback base URL may name the public edge it tunnels to.
+
+--input (file or - for stdin) is read up to 4 MiB; credential and prepared-request files up to 64 KiB.
+
+Onboard writes <credential>.onboard.<application-id>.json (or --prepared-request) before HTTP so a lost response can be retried after process restart without changing the service fingerprint. Keep that file until the operation is observed.
+"#;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = run(
@@ -92,10 +126,10 @@ fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, String> {
         }
         "manage-client-lifecycle" => {
             let client_id = req(&flags, "client-id")?;
-            ratahq_service::validate_consumer_identifier(client_id)
+            ratahq_consumer_client::validate_consumer_identifier(client_id)
                 .map_err(|_| "invalid client id".to_owned())?;
             if let Some(key) = flags.get("idempotency-key") {
-                ratahq_service::validate_idempotency_key(key)
+                ratahq_consumer_client::validate_idempotency_key(key)
                     .map_err(|_| "invalid idempotency key".to_owned())?;
             }
             let body = read_json_input(&flags, stdin)?;
@@ -132,7 +166,59 @@ fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, String> {
         "get-dispute-state" => client(&flags, credential()?)?
             .get_dispute_state(req(&flags, "claim-id")?)
             .map_err(|e| e.to_string()),
+        "get-management-dispute-state" => client(&flags, credential()?)?
+            .get_management_dispute_state(req(&flags, "application-id")?, req(&flags, "claim-id")?)
+            .map_err(|e| e.to_string()),
+        "get-application-roster" => client(&flags, credential()?)?
+            .get_application_roster(req(&flags, "application-id")?)
+            .map_err(|e| e.to_string()),
+        "register-grant" => {
+            let body = read_json_input(&flags, stdin)?;
+            client(&flags, credential()?)?
+                .register_owner_presentation_grant(
+                    &body,
+                    req(&flags, "owner-presentation-grant-id")?,
+                    flags.get("idempotency-key").map(String::as_str),
+                )
+                .map_err(|e| e.to_string())
+        }
+        "inspect-grant" => client(&flags, credential()?)?
+            .inspect_owner_presentation_grant(
+                req(&flags, "owner-presentation-grant-id")?,
+                req(&flags, "subject")?,
+            )
+            .map_err(|e| e.to_string()),
+        "withdraw-grant" | "supersede-grant" | "narrow-grant" => {
+            let body = read_json_input(&flags, stdin)?;
+            let client = client(&flags, credential()?)?;
+            let grant_id = req(&flags, "owner-presentation-grant-id")?;
+            let idempotency = flags.get("idempotency-key").map(String::as_str);
+            match command.as_str() {
+                "withdraw-grant" => {
+                    client.withdraw_owner_presentation_grant(&body, grant_id, idempotency)
+                }
+                "supersede-grant" => {
+                    client.supersede_owner_presentation_grant(&body, grant_id, idempotency)
+                }
+                _ => client.narrow_owner_presentation_grant(&body, grant_id, idempotency),
+            }
+            .map_err(|e| e.to_string())
+        }
+        "derive-reliability" | "project-room-moderation" => {
+            let body = read_json_input(&flags, stdin)?;
+            let client = client(&flags, credential()?)?;
+            if command == "derive-reliability" {
+                client.derive_passport_reliability(&body)
+            } else {
+                client.project_passport_room_moderation(&body)
+            }
+            .map_err(|e| e.to_string())
+        }
         "get-passport-projection" => {
+            let source_refs = flags
+                .get("sources")
+                .map(|value| value.split(',').collect::<Vec<_>>())
+                .unwrap_or_default();
             let query = PassportQuery {
                 subject: req(&flags, "subject")?,
                 owner_presentation_grant_id: req(&flags, "owner-presentation-grant-id")?,
@@ -149,6 +235,7 @@ fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, String> {
                             .map_err(|_| "usage: --limit must be an unsigned integer".to_owned())
                     })
                     .transpose()?,
+                sources: &source_refs,
             };
             query.validate().map_err(|e| e.to_string())?;
             client(&flags, credential()?)?
@@ -161,6 +248,25 @@ fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, String> {
         "get-client-lifecycle-operation" => client(&flags, credential()?)?
             .get_client_lifecycle_operation(req(&flags, "operation-id")?)
             .map_err(|e| e.to_string()),
+        "get-history" => {
+            let body = if flags.contains_key("input") {
+                read_json_input(&flags, stdin)?
+            } else {
+                serde_json::json!({})
+            };
+            client(&flags, credential()?)?
+                .get_consumer_history(&body)
+                .map_err(|e| e.to_string())
+        }
+        "get-history-detail" => client(&flags, credential()?)?
+            .get_consumer_history_detail(req(&flags, "event-id")?)
+            .map_err(|e| e.to_string()),
+        "file-registration-request" => {
+            let body = read_json_input(&flags, stdin)?;
+            client(&flags, credential()?)?
+                .file_registration_request(&body, flags.get("idempotency-key").map(String::as_str))
+                .map_err(|e| e.to_string())
+        }
         _ => Err(format!("usage: unknown command {command}")),
     }
 }
@@ -239,6 +345,36 @@ fn contract(command: &str) -> Option<FlagContract> {
             required: &["base-url", "credential", "claim-id"],
             optional: &["token-audience"],
         },
+        "get-management-dispute-state" => FlagContract {
+            required: &["base-url", "credential", "application-id", "claim-id"],
+            optional: &["token-audience"],
+        },
+        "get-application-roster" => FlagContract {
+            required: &["base-url", "credential", "application-id"],
+            optional: &["token-audience"],
+        },
+        "register-grant" | "withdraw-grant" | "supersede-grant" | "narrow-grant" => FlagContract {
+            required: &[
+                "base-url",
+                "credential",
+                "input",
+                "owner-presentation-grant-id",
+            ],
+            optional: &["token-audience", "idempotency-key"],
+        },
+        "inspect-grant" => FlagContract {
+            required: &[
+                "base-url",
+                "credential",
+                "subject",
+                "owner-presentation-grant-id",
+            ],
+            optional: &["token-audience"],
+        },
+        "derive-reliability" | "project-room-moderation" => FlagContract {
+            required: &["base-url", "credential", "input"],
+            optional: &["token-audience"],
+        },
         "get-passport-projection" => FlagContract {
             required: &[
                 "base-url",
@@ -250,11 +386,23 @@ fn contract(command: &str) -> Option<FlagContract> {
                 "period-start",
                 "period-end",
             ],
-            optional: &["token-audience", "after-claim-id", "limit"],
+            optional: &["token-audience", "after-claim-id", "sources", "limit"],
         },
         "get-management-operation" => FlagContract {
             required: &["base-url", "credential", "operation-id"],
             optional: &["token-audience"],
+        },
+        "get-history" => FlagContract {
+            required: &["base-url", "credential"],
+            optional: &["token-audience", "input"],
+        },
+        "get-history-detail" => FlagContract {
+            required: &["base-url", "credential", "event-id"],
+            optional: &["token-audience"],
+        },
+        "file-registration-request" => FlagContract {
+            required: &["base-url", "credential", "input"],
+            optional: &["token-audience", "idempotency-key"],
         },
         _ => return None,
     })

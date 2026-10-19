@@ -3,7 +3,9 @@
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
+use base64::Engine as _;
 use common::{quota_with, signing_key};
 use ed25519_dalek::{Signer, VerifyingKey};
 use ratahq_authn::{
@@ -24,10 +26,10 @@ use ratahq_service::{
     ConsumerSubmissionCommand, ContributionClaimEnvelope, ContributionClaimState,
     ContributionClaimType, ContributionEvidenceKind, ContributionLifecycleEvent,
     ContributionLifecycleKind, ContributionOrigin, ContributionPeriod, ContributionPurpose,
-    ContributionSensitivity, InitialManagementAuthority, LocalGenesisApproval,
-    ManagementOnboardingCommand, OwnerPresentedProjectionRequest, PersistedService,
-    RegistrationDecision, RegistrationDecisionCommand, RegistrationFilingCommand, RetentionPolicy,
-    ServiceConfig, ServiceError, SnapshotInput, SubmitLifecycleEventCommand,
+    ContributionSensitivity, IdentityMembershipProvisioning, InitialManagementAuthority,
+    LocalGenesisApproval, ManagementOnboardingCommand, OwnerPresentedProjectionRequest,
+    PersistedService, RegistrationDecision, RegistrationDecisionCommand, RegistrationFilingCommand,
+    RetentionPolicy, ServiceConfig, ServiceError, SnapshotInput, SubmitLifecycleEventCommand,
     SubmitTypedClaimCommand, TestimonyVantage, TypedContributionClaim,
     client_auth::{
         CLIENT_ASSERTION_TYPE, ClientAssertionRequest, ClientAuthError, RegisteredWorkloadClient,
@@ -37,7 +39,8 @@ use ratahq_service::{
     service::InstanceId,
 };
 use ratahq_store::{
-    BusinessEventKind, ContributionRecordKind, InMemoryStore, ServiceOperationWrite, Store,
+    BusinessEventKind, ContributionLedgerStore, ContributionRecordKind, InMemoryStore,
+    ServiceOperationWrite, ServiceStateStore,
 };
 use ratahq_tenancy::{
     GenesisDeploymentId, GenesisIdentity, GenesisRegistryPlan,
@@ -155,7 +158,9 @@ fn config() -> ServiceConfig {
             directory_snapshot: [5; 32],
             registry_snapshot: [6; 32],
             session_signing_key_id: "session-key.v1".to_owned(),
+            evidence: ratahq_service::EvidenceCustodyMaterial::default(),
         },
+        contextual_evidence: ratahq_service::ContextualEvidenceCatalog::default(),
         assurance_catalog: AssuranceCatalog::new(
             BTreeMap::from([(
                 profile.clone(),
@@ -1829,6 +1834,10 @@ fn contribution_period() -> ContributionPeriod {
 }
 
 fn typed_claim(claim_id: &str) -> TypedContributionClaim {
+    typed_claim_for(&subject_handle(), claim_id)
+}
+
+fn typed_claim_for(subject: &str, claim_id: &str) -> TypedContributionClaim {
     TypedContributionClaim {
         claim_id: claim_id.to_owned(),
         signal_type: "test:affirmation/v1".to_owned(),
@@ -1837,7 +1846,7 @@ fn typed_claim(claim_id: &str) -> TypedContributionClaim {
         origin: ContributionOrigin::Human,
         envelope: ContributionClaimEnvelope {
             actor: "actor".to_owned(),
-            subject: "subject".to_owned(),
+            subject: subject.to_owned(),
             protected_origin_attribution: "origin".to_owned(),
             activity_context: "context".to_owned(),
             witness_source: "source".to_owned(),
@@ -1880,8 +1889,13 @@ fn typed_claim(claim_id: &str) -> TypedContributionClaim {
 }
 
 fn projection_request() -> OwnerPresentedProjectionRequest {
+    projection_request_for(&subject_handle())
+}
+
+fn projection_request_for(subject: &str) -> OwnerPresentedProjectionRequest {
     OwnerPresentedProjectionRequest {
-        subject: "subject".to_owned(),
+        subject: subject.to_owned(),
+        sources: Vec::new(),
         owner_presentation_grant_id: "grant".to_owned(),
         purpose: ContributionPurpose::LivingRecord,
         recipient: "recipient".to_owned(),
@@ -1892,16 +1906,85 @@ fn projection_request() -> OwnerPresentedProjectionRequest {
 }
 
 async fn affirmation_count(service: &PersistedService<InMemoryStore>, token: &str) -> u32 {
+    affirmation_count_of(service, token, &subject_handle()).await
+}
+
+async fn affirmation_count_of(
+    service: &PersistedService<InMemoryStore>,
+    token: &str,
+    subject: &str,
+) -> u32 {
     service
-        .owner_presented_passport_projection(token, projection_request(), || NOW)
+        .owner_presented_passport_projection(token, projection_request_for(subject), || NOW)
         .await
         .unwrap()
         .counts_by_type
         .get("test:affirmation/v1")
         .map_or(0, |counts| counts.active)
 }
+/// Provision the shared member's identity for the consumer application and return its
+/// membership handle — the only coordinate claims and projection subjects may carry.
+/// The once-locked handle is deterministic per (key, application, subject), so every test
+/// that provisions sees the same value.
+async fn member(service: &mut PersistedService<InMemoryStore>) -> String {
+    let handle = provision_member(service, "subject", CONSUMER_APPLICATION, TENANT).await;
+    let _ = MEMBER_HANDLE.set(handle.clone());
+    handle
+}
+
+/// Provision an identity membership for one (subject, application, tenant) triple and return
+/// its handle. Idempotent across calls; the caller chooses whether to cache it.
+async fn provision_member(
+    service: &mut PersistedService<InMemoryStore>,
+    subject: &str,
+    application: &str,
+    tenant: &str,
+) -> String {
+    service
+        .commit(|service| {
+            service.provision_identity_membership(IdentityMembershipProvisioning {
+                application: application.to_owned(),
+                tenant: tenant.to_owned(),
+                subject: subject.to_owned(),
+                participation_epoch: "epoch-consumer".to_owned(),
+                account_user: format!("user-{subject}"),
+            })
+        })
+        .await
+        .unwrap()
+        .handle
+}
+
+/// The shared consumer-application member handle. Panics if no test provisioned it first —
+/// every claim or projection flow must run `member` or `admit_claim` before building one.
+fn subject_handle() -> String {
+    MEMBER_HANDLE.get().unwrap().clone()
+}
+
+/// The opaque continuation cursor wire form: URL-safe base64 of the complete record key
+/// `{tenant}\u{1f}{application}\u{1f}{claim_id}`. Tests build one only to position a
+/// store-side boundary; they never pin emitted cursor bytes.
+fn journey_cursor(claim_id: &str) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!(
+        "{TENANT}\u{1f}{CONSUMER_APPLICATION}\u{1f}{claim_id}"
+    ))
+}
+
+static MEMBER_HANDLE: OnceLock<String> = OnceLock::new();
 
 async fn admit_claim(service: &mut PersistedService<InMemoryStore>, token: &str, claim_id: &str) {
+    let subject = member(service).await;
+    admit_claim_as(service, token, claim_id, &subject).await;
+}
+
+/// Admit a claim whose envelope subject is an explicit membership handle, for flows whose
+/// token belongs to a non-default application or tenant.
+async fn admit_claim_as(
+    service: &mut PersistedService<InMemoryStore>,
+    token: &str,
+    claim_id: &str,
+    subject: &str,
+) {
     service
         .submit_typed_claim(
             token,
@@ -1909,7 +1992,7 @@ async fn admit_claim(service: &mut PersistedService<InMemoryStore>, token: &str,
                 idempotency_key: command_key(&format!("{claim_id}-admit")),
                 created_at_unix_seconds: NOW,
                 expected_participation_epoch: 1,
-                claim: typed_claim(claim_id),
+                claim: typed_claim_for(subject, claim_id),
             },
             NOW,
         )
@@ -1992,6 +2075,7 @@ fn inactive_lifecycle_cases() -> [(
 #[tokio::test]
 async fn passport_pages_keep_global_counts_and_latest_lifecycle_dispositions() {
     let (mut service, token) = onboarded().await;
+    member(&mut service).await;
     for (index, claim_id) in ["claim-中", "claim-é", "claim-z", "claim-a"]
         .into_iter()
         .enumerate()
@@ -2039,20 +2123,10 @@ async fn passport_pages_keep_global_counts_and_latest_lifecycle_dispositions() {
     .await;
     let mut request = projection_request();
     request.limit = Some(1);
-    for (claim_id, state, finalized, cursor) in [
-        (
-            "claim-a",
-            ContributionClaimState::Final,
-            true,
-            Some("claim-a"),
-        ),
-        (
-            "claim-z",
-            ContributionClaimState::Disputed,
-            false,
-            Some("claim-z"),
-        ),
-        ("claim-中", ContributionClaimState::Active, false, None),
+    for (claim_id, state, finalized, continues) in [
+        ("claim-a", ContributionClaimState::Final, true, true),
+        ("claim-z", ContributionClaimState::Disputed, false, true),
+        ("claim-中", ContributionClaimState::Active, false, false),
     ] {
         let page = service
             .owner_presented_passport_projection(&token, request.clone(), || NOW)
@@ -2073,8 +2147,8 @@ async fn passport_pages_keep_global_counts_and_latest_lifecycle_dispositions() {
         );
         assert_eq!(page.counts_by_type["test:affirmation/v1"].active, 2);
         assert_eq!(page.counts_by_type["test:affirmation/v1"].disputed, 1);
-        assert_eq!(page.next_cursor.as_deref(), cursor);
-        request.after_claim_id = Some(claim_id.to_owned());
+        assert_eq!(page.next_cursor.is_some(), continues);
+        request.after_claim_id = Some(journey_cursor(claim_id));
     }
     let exhausted = service
         .owner_presented_passport_projection(&token, request, || NOW)
@@ -2093,6 +2167,7 @@ async fn passport_pages_keep_global_counts_and_latest_lifecycle_dispositions() {
 #[tokio::test]
 async fn passport_pages_split_large_claims_by_stored_bytes_without_loss() {
     let (mut service, token) = onboarded().await;
+    member(&mut service).await;
     // Each claim stores about 390 KiB, so three exceed the 1 MiB page budget long before
     // the count limit of 200 is reached.
     let claim_ids = (0..6)
@@ -2136,7 +2211,6 @@ async fn passport_pages_split_large_claims_by_stored_bytes_without_loss() {
         );
         match page.next_cursor {
             Some(cursor) => {
-                assert_eq!(Some(&cursor), emitted.last());
                 request.after_claim_id = Some(cursor);
             }
             None => break,
@@ -2152,6 +2226,7 @@ async fn passport_pages_split_large_claims_by_stored_bytes_without_loss() {
 #[tokio::test]
 async fn passport_keeps_purpose_confidentiality_and_empty_match_semantics() {
     let (mut service, token) = onboarded().await;
+    member(&mut service).await;
     let mut confidential = typed_claim("claim-confidential-living");
     confidential.envelope.sensitivity = ContributionSensitivity::Confidential;
     let mut standing = typed_claim("claim-standing");
@@ -2811,8 +2886,9 @@ async fn remediation_persist_01_supersession_requires_an_eligible_same_subject_r
     ] {
         admit_claim(&mut service, &token, claim_id).await;
     }
-    let mut foreign = typed_claim("claim-other-subject");
-    foreign.envelope.subject = "other-subject".to_owned();
+    let other_subject =
+        provision_member(&mut service, "other-subject", CONSUMER_APPLICATION, TENANT).await;
+    let foreign = typed_claim_for(&other_subject, "claim-other-subject");
     service
         .submit_typed_claim(
             &token,
@@ -3311,8 +3387,19 @@ async fn registration_file_approve_first_call() {
 
     // The approved credential authenticates and files its first claim.
     let applicant = applicant_token(&mut service, "applicant-one").await;
-    admit_claim(&mut service, &applicant, "claim-applicant-one").await;
-    assert_eq!(affirmation_count(&service, &applicant).await, 1);
+    let applicant_subject =
+        provision_member(&mut service, "subject", APPLICANT_APPLICATION, TENANT).await;
+    admit_claim_as(
+        &mut service,
+        &applicant,
+        "claim-applicant-one",
+        &applicant_subject,
+    )
+    .await;
+    assert_eq!(
+        affirmation_count_of(&service, &applicant, &applicant_subject).await,
+        1
+    );
 
     // The seeded roster and applicant-key admission policy admit trust input for the
     // requested subjects.
@@ -4313,4 +4400,1242 @@ async fn expired_operation_rows_are_absent_before_the_purge_reaches_them() {
         fresh.result.operation_id,
         unrelated_result.result.operation_id
     );
+}
+
+#[tokio::test]
+async fn management_dispute_lookup_selects_one_application_and_reauthorizes_release() {
+    let mut authority = initial_authority();
+    let mut second = second_tenant_package();
+    second.tenant_template = tenant_wire(TENANT);
+    second.application_template =
+        application_wire("application-secondary", TENANT, "credential-secondary-v1");
+    second.registration.tenant_id = TENANT.to_owned();
+    second.grant.tenant_id = TENANT.to_owned();
+    authority.approved_packages.push(second);
+    let mut service = initialized_with(InMemoryStore::new(), authority).await;
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "manager-dispute-scope",
+        91,
+    )
+    .await;
+    service
+        .onboard_workload(&manager, onboarding("dispute-primary-onboard"), NOW)
+        .await
+        .unwrap();
+    service
+        .onboard_workload(
+            &manager,
+            ManagementOnboardingCommand {
+                idempotency_key: command_key("dispute-secondary-onboard"),
+                created_at_unix_seconds: NOW,
+                application_id: "application-secondary".to_owned(),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let first = token(
+        &mut service,
+        CONSUMER_CLIENT,
+        "consumer-key",
+        12,
+        "first-dispute-scope",
+        92,
+    )
+    .await;
+    let second = token(
+        &mut service,
+        "client-secondary",
+        "secondary-key",
+        16,
+        "second-dispute-scope",
+        93,
+    )
+    .await;
+    let second_subject =
+        provision_member(&mut service, "subject", "application-secondary", TENANT).await;
+    admit_claim(&mut service, &first, "same-local-claim").await;
+    admit_claim_as(&mut service, &second, "same-local-claim", &second_subject).await;
+    apply_lifecycle(
+        &mut service,
+        &second,
+        "second-dispute",
+        "same-local-claim",
+        ContributionLifecycleKind::Dispute,
+        None,
+    )
+    .await;
+    for (application, expected) in [
+        (CONSUMER_APPLICATION, ContributionClaimState::Active),
+        ("application-secondary", ContributionClaimState::Disputed),
+    ] {
+        let fetched = service
+            .prepare_management_dispute_state_read(&manager, application, "same-local-claim", NOW)
+            .unwrap()
+            .fetch()
+            .await;
+        let result = service.finalize_dispute_state_read(fetched, NOW).unwrap();
+        assert_eq!(result.claim_id, "same-local-claim");
+        assert_eq!(result.state, expected);
+    }
+    admit_claim_as(
+        &mut service,
+        &second,
+        "secondary-only-claim",
+        &second_subject,
+    )
+    .await;
+    let fetched = service
+        .prepare_management_dispute_state_read(
+            &manager,
+            CONSUMER_APPLICATION,
+            "secondary-only-claim",
+            NOW,
+        )
+        .unwrap()
+        .fetch()
+        .await;
+    assert!(matches!(
+        service.finalize_dispute_state_read(fetched, NOW),
+        Err(ServiceError::ConsumerRefused {
+            code: "claim-not-found",
+            ..
+        })
+    ));
+    assert!(matches!(
+        service.prepare_management_dispute_state_read(
+            &manager,
+            "application-unregistered",
+            "same-local-claim",
+            NOW,
+        ),
+        Err(ServiceError::ConsumerRefused {
+            code: "claim-not-found",
+            ..
+        })
+    ));
+    assert!(matches!(
+        service.prepare_management_dispute_state_read(
+            &first,
+            CONSUMER_APPLICATION,
+            "same-local-claim",
+            NOW,
+        ),
+        Err(ServiceError::ClientAuth(_))
+    ));
+    let fetched = service
+        .prepare_management_dispute_state_read(
+            &manager,
+            CONSUMER_APPLICATION,
+            "same-local-claim",
+            NOW,
+        )
+        .unwrap()
+        .fetch()
+        .await;
+    assert!(matches!(
+        service.finalize_dispute_state_read(fetched, NOW + 3_601),
+        Err(ServiceError::ClientAuth(_))
+    ));
+}
+
+/// Owner-presentation grant isolation, finding 3: a source scope's matched rows must never
+/// authorize the caller's own scope. The caller presents no claim of its own and no
+/// standalone grant; only the source application's scope carries a matching row. Before the
+/// caller-scope probe, the union `matched_grant` released this read.
+#[tokio::test]
+async fn source_scope_match_never_authorizes_the_callers_own_scope() {
+    let mut authority = initial_authority();
+    let mut secondary = second_tenant_package();
+    secondary.tenant_template = tenant_wire(TENANT);
+    secondary.application_template =
+        application_wire("application-secondary", TENANT, "credential-secondary-v1");
+    secondary.registration.tenant_id = TENANT.to_owned();
+    secondary.grant.tenant_id = TENANT.to_owned();
+    authority.approved_packages.push(secondary);
+    let mut service = initialized_with(InMemoryStore::new(), authority).await;
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "manager-source-scope",
+        55,
+    )
+    .await;
+    service
+        .onboard_workload(&manager, onboarding("primary-source-scope"), NOW)
+        .await
+        .unwrap();
+    service
+        .onboard_workload(
+            &manager,
+            ManagementOnboardingCommand {
+                idempotency_key: command_key("secondary-source-scope"),
+                created_at_unix_seconds: NOW,
+                application_id: "application-secondary".to_owned(),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let caller = token(
+        &mut service,
+        CONSUMER_CLIENT,
+        "consumer-key",
+        12,
+        "caller-source-scope",
+        56,
+    )
+    .await;
+    let source = token(
+        &mut service,
+        "client-secondary",
+        "secondary-key",
+        16,
+        "source-source-scope",
+        57,
+    )
+    .await;
+    // One person, two per-application membership handles; the caller passes its own handle.
+    let caller_handle = member(&mut service).await;
+    let source_handle =
+        provision_member(&mut service, "subject", "application-secondary", TENANT).await;
+    // The source scope carries a claim matching the request tuple; the caller scope has
+    // none. Stored grants validate the grant id as a canonical idempotency key, so the claim
+    // consent tuple, the standalone registration, and the read request all name one
+    // well-formed id.
+    const ISOLATION_GRANT: &str = "grant-source-scope-isolation";
+    let mut source_claim = typed_claim_for(&source_handle, "source-scope-claim");
+    source_claim.envelope.consent_grant_id = ISOLATION_GRANT.to_owned();
+    service
+        .submit_typed_claim(
+            &source,
+            SubmitTypedClaimCommand {
+                idempotency_key: command_key("source-scope-claim"),
+                created_at_unix_seconds: NOW,
+                expected_participation_epoch: 1,
+                claim: source_claim,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    // The source application consents to cross-application selection with a standalone grant
+    // bound to its own handle — the caller registers no grant of its own.
+    service
+        .register_owner_presentation_grant(
+            &source,
+            ratahq_service::RegisterOwnerPresentationGrantCommand {
+                idempotency_key: command_key("source-scope-grant"),
+                created_at_unix_seconds: NOW,
+                owner_presentation_grant_id: ISOLATION_GRANT.to_owned(),
+                subject: source_handle,
+                purpose: ContributionPurpose::LivingRecord,
+                recipient: "recipient".to_owned(),
+                period: contribution_period(),
+                expected_consent_revision: 0,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let mut request = projection_request_for(&caller_handle);
+    request.owner_presentation_grant_id = ISOLATION_GRANT.to_owned();
+    request.sources = vec!["application-secondary".to_owned()];
+    assert!(matches!(
+        service
+            .owner_presented_passport_projection(&caller, request, || NOW)
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "owner-presentation-refused",
+            ..
+        })
+    ));
+}
+
+/// Owner-presentation grant fencing: a standalone grant committed between fetch and
+/// finalize is a consent generation change, so the frozen witness no longer matches and
+/// the read is refused rather than legalized on moving authority.
+#[tokio::test]
+async fn grant_arriving_during_fetch_refuses_the_fetched_snapshot() {
+    let (mut service, token) = onboarded().await;
+    member(&mut service).await;
+    const MID_FETCH_GRANT: &str = "grant-mid-fetch-registration";
+    let mut request = projection_request();
+    request.owner_presentation_grant_id = MID_FETCH_GRANT.to_owned();
+    let prepared = service.prepare_passport_read(&token, request, NOW).unwrap();
+    let fetched = prepared.fetch().await;
+    service
+        .register_owner_presentation_grant(
+            &token,
+            ratahq_service::RegisterOwnerPresentationGrantCommand {
+                idempotency_key: command_key("mid-fetch-grant"),
+                created_at_unix_seconds: NOW,
+                owner_presentation_grant_id: MID_FETCH_GRANT.to_owned(),
+                subject: subject_handle(),
+                purpose: ContributionPurpose::LivingRecord,
+                recipient: "recipient".to_owned(),
+                period: contribution_period(),
+                expected_consent_revision: 0,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        service.finalize_passport_read(fetched, NOW),
+        Err(ServiceError::ConsumerRefused {
+            code: "owner-presentation-refused",
+            ..
+        })
+    ));
+}
+
+/// Grant lifecycle CAS: every mutation carries the membership's consent revision.
+/// A stale expectation is refused `owner-presentation-revision`; a narrow outside the
+/// stored period is refused `owner-presentation-refused`; the effective mutation
+/// advances the revision exactly once.
+#[tokio::test]
+async fn owner_grant_mutation_enforces_consent_revision_cas() {
+    let (mut service, token) = onboarded().await;
+    member(&mut service).await;
+    const CAS_GRANT: &str = "grant-consent-revision-cas";
+    service
+        .register_owner_presentation_grant(
+            &token,
+            ratahq_service::RegisterOwnerPresentationGrantCommand {
+                idempotency_key: command_key("cas-grant-register"),
+                created_at_unix_seconds: NOW,
+                owner_presentation_grant_id: CAS_GRANT.to_owned(),
+                subject: subject_handle(),
+                purpose: ContributionPurpose::LivingRecord,
+                recipient: "recipient".to_owned(),
+                period: contribution_period(),
+                expected_consent_revision: 0,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    // A period exceeding the stored bounds is refused as a narrow regardless of revision.
+    assert!(matches!(
+        service
+            .narrow_owner_presentation_grant(
+                &token,
+                ratahq_service::NarrowOwnerPresentationGrantCommand {
+                    idempotency_key: command_key("cas-narrow-outside"),
+                    created_at_unix_seconds: NOW,
+                    owner_presentation_grant_id: CAS_GRANT.to_owned(),
+                    subject: subject_handle(),
+                    period: ContributionPeriod {
+                        starts_at_unix_seconds: NOW - 100,
+                        ends_at_unix_seconds: NOW + 200,
+                    },
+                    expected_consent_revision: 1,
+                },
+                NOW,
+            )
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "owner-presentation-refused",
+            ..
+        })
+    ));
+    // A strictly contained period under a stale revision names the consent CAS.
+    assert!(matches!(
+        service
+            .narrow_owner_presentation_grant(
+                &token,
+                ratahq_service::NarrowOwnerPresentationGrantCommand {
+                    idempotency_key: command_key("cas-narrow-stale"),
+                    created_at_unix_seconds: NOW,
+                    owner_presentation_grant_id: CAS_GRANT.to_owned(),
+                    subject: subject_handle(),
+                    period: ContributionPeriod {
+                        starts_at_unix_seconds: NOW - 50,
+                        ends_at_unix_seconds: NOW + 50,
+                    },
+                    expected_consent_revision: 0,
+                },
+                NOW,
+            )
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "owner-presentation-revision",
+            ..
+        })
+    ));
+    // The stored grant is untouched by both refusals.
+    let status = service
+        .inspect_owner_presentation_grant(&token, CAS_GRANT, &subject_handle(), NOW)
+        .unwrap();
+    assert_eq!(status.consent_revision, 1);
+    assert_eq!(status.grant.unwrap().period_ends_at_unix_seconds, NOW + 100);
+    // The contained narrow succeeds at the current revision and advances it once.
+    service
+        .narrow_owner_presentation_grant(
+            &token,
+            ratahq_service::NarrowOwnerPresentationGrantCommand {
+                idempotency_key: command_key("cas-narrow-commit"),
+                created_at_unix_seconds: NOW,
+                owner_presentation_grant_id: CAS_GRANT.to_owned(),
+                subject: subject_handle(),
+                period: ContributionPeriod {
+                    starts_at_unix_seconds: NOW - 50,
+                    ends_at_unix_seconds: NOW + 50,
+                },
+                expected_consent_revision: 1,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let status = service
+        .inspect_owner_presentation_grant(&token, CAS_GRANT, &subject_handle(), NOW)
+        .unwrap();
+    assert_eq!(status.consent_revision, 2);
+    assert_eq!(status.grant.unwrap().period_ends_at_unix_seconds, NOW + 50);
+    // Withdraw at the fresh revision; afterwards the tombstone CAS still enforces, so a
+    // replacement create against revision zero is refused.
+    service
+        .withdraw_owner_presentation_grant(
+            &token,
+            ratahq_service::WithdrawOwnerPresentationGrantCommand {
+                idempotency_key: command_key("cas-grant-withdraw"),
+                created_at_unix_seconds: NOW,
+                owner_presentation_grant_id: CAS_GRANT.to_owned(),
+                subject: subject_handle(),
+                expected_consent_revision: 2,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let status = service
+        .inspect_owner_presentation_grant(&token, CAS_GRANT, &subject_handle(), NOW)
+        .unwrap();
+    assert_eq!(status.consent_revision, 3);
+    assert!(status.grant.is_none());
+    assert!(matches!(
+        service
+            .register_owner_presentation_grant(
+                &token,
+                ratahq_service::RegisterOwnerPresentationGrantCommand {
+                    idempotency_key: command_key("cas-grant-recreate"),
+                    created_at_unix_seconds: NOW,
+                    owner_presentation_grant_id: CAS_GRANT.to_owned(),
+                    subject: subject_handle(),
+                    purpose: ContributionPurpose::LivingRecord,
+                    recipient: "recipient".to_owned(),
+                    period: contribution_period(),
+                    expected_consent_revision: 0,
+                },
+                NOW,
+            )
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "owner-presentation-revision",
+            ..
+        })
+    ));
+}
+
+/// Membership lifecycle fencing: grants bound to one membership generation stop matching
+/// across a suspend/reactivate cycle, and a read fetched mid-transition refuses on the
+/// drifted witness. A fresh grant bound to the new generation re-admits reads.
+#[tokio::test]
+async fn owner_grant_suspend_reactivate_fences_prior_grants() {
+    let (mut service, token) = onboarded().await;
+    let membership = service
+        .commit(|service| {
+            service.provision_identity_membership(IdentityMembershipProvisioning {
+                application: CONSUMER_APPLICATION.to_owned(),
+                tenant: TENANT.to_owned(),
+                subject: "subject".to_owned(),
+                participation_epoch: "epoch-consumer".to_owned(),
+                account_user: "user-subject".to_owned(),
+            })
+        })
+        .await
+        .unwrap();
+    const FENCED_GRANT: &str = "grant-membership-generation";
+    service
+        .register_owner_presentation_grant(
+            &token,
+            ratahq_service::RegisterOwnerPresentationGrantCommand {
+                idempotency_key: command_key("fenced-grant-register"),
+                created_at_unix_seconds: NOW,
+                owner_presentation_grant_id: FENCED_GRANT.to_owned(),
+                subject: membership.handle.clone(),
+                purpose: ContributionPurpose::LivingRecord,
+                recipient: "recipient".to_owned(),
+                period: contribution_period(),
+                expected_consent_revision: 0,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let mut request = projection_request_for(&membership.handle);
+    request.owner_presentation_grant_id = FENCED_GRANT.to_owned();
+    // A read already fetched at the old generation refuses once the membership moves.
+    let prepared = service
+        .prepare_passport_read(&token, request.clone(), NOW)
+        .unwrap();
+    let fetched = prepared.fetch().await;
+    service
+        .commit(|service| {
+            service.transition_identity_membership(
+                &membership.membership,
+                ratahq_identity::MembershipTransition::Suspend,
+                "fencing-test",
+            )
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        service.finalize_passport_read(fetched, NOW),
+        Err(ServiceError::ConsumerRefused { .. })
+    ));
+    service
+        .commit(|service| {
+            service.transition_identity_membership(
+                &membership.membership,
+                ratahq_identity::MembershipTransition::Reactivate,
+                "fencing-test",
+            )
+        })
+        .await
+        .unwrap();
+    // The reactivated membership runs a new generation; the old grant no longer matches.
+    assert!(matches!(
+        service
+            .owner_presented_passport_projection(&token, request.clone(), || NOW)
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "owner-presentation-refused",
+            ..
+        })
+    ));
+    // Revocation stays legal even against a stale generation — the subject can always
+    // pull consent; it still advances the revision.
+    service
+        .withdraw_owner_presentation_grant(
+            &token,
+            ratahq_service::WithdrawOwnerPresentationGrantCommand {
+                idempotency_key: command_key("fenced-grant-withdraw"),
+                created_at_unix_seconds: NOW,
+                owner_presentation_grant_id: FENCED_GRANT.to_owned(),
+                subject: membership.handle.clone(),
+                expected_consent_revision: 1,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    // A fresh binding at the new generation re-admits reads.
+    service
+        .register_owner_presentation_grant(
+            &token,
+            ratahq_service::RegisterOwnerPresentationGrantCommand {
+                idempotency_key: command_key("fenced-grant-rebound"),
+                created_at_unix_seconds: NOW,
+                owner_presentation_grant_id: "grant-rebound-generation".to_owned(),
+                subject: membership.handle.clone(),
+                purpose: ContributionPurpose::LivingRecord,
+                recipient: "recipient".to_owned(),
+                period: contribution_period(),
+                expected_consent_revision: 2,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let mut rebounded = request;
+    rebounded.owner_presentation_grant_id = "grant-rebound-generation".to_owned();
+    service
+        .owner_presented_passport_projection(&token, rebounded, || NOW)
+        .await
+        .unwrap();
+}
+
+/// Terminal membership reclaim: closing a departure removes the membership's grants and
+/// its consent revision. A re-provisioned membership under the same handle starts at
+/// revision zero — its capacity and CAS budget were freed with the departed generation.
+#[tokio::test]
+async fn terminal_membership_transition_reclaims_owner_grants() {
+    let (mut service, token) = onboarded().await;
+    let membership = service
+        .commit(|service| {
+            service.provision_identity_membership(IdentityMembershipProvisioning {
+                application: CONSUMER_APPLICATION.to_owned(),
+                tenant: TENANT.to_owned(),
+                subject: "subject".to_owned(),
+                participation_epoch: "epoch-consumer".to_owned(),
+                account_user: "user-subject".to_owned(),
+            })
+        })
+        .await
+        .unwrap();
+    const DEPARTED_GRANT: &str = "grant-departed-membership";
+    service
+        .register_owner_presentation_grant(
+            &token,
+            ratahq_service::RegisterOwnerPresentationGrantCommand {
+                idempotency_key: command_key("departed-grant-register"),
+                created_at_unix_seconds: NOW,
+                owner_presentation_grant_id: DEPARTED_GRANT.to_owned(),
+                subject: membership.handle.clone(),
+                purpose: ContributionPurpose::LivingRecord,
+                recipient: "recipient".to_owned(),
+                period: contribution_period(),
+                expected_consent_revision: 0,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    service
+        .commit(|service| {
+            service.transition_identity_membership(
+                &membership.membership,
+                ratahq_identity::MembershipTransition::Leave,
+                "fencing-test",
+            )
+        })
+        .await
+        .unwrap();
+    service
+        .commit(|service| {
+            service.transition_identity_membership(
+                &membership.membership,
+                ratahq_identity::MembershipTransition::CloseTermination,
+                "fencing-test",
+            )
+        })
+        .await
+        .unwrap();
+    // The terminated membership no longer admits — and so cannot be probed at all.
+    assert!(matches!(
+        service.inspect_owner_presentation_grant(&token, DEPARTED_GRANT, &membership.handle, NOW),
+        Err(ServiceError::ConsumerRefused {
+            code: "membership-not-admitted",
+            ..
+        })
+    ));
+    // Re-provisioning the same pair yields a fresh generation whose consent ledger is
+    // empty — register at revision zero, which would CAS-fail against reclaimed residue.
+    let reprovisioned = service
+        .commit(|service| {
+            service.provision_identity_membership(IdentityMembershipProvisioning {
+                application: CONSUMER_APPLICATION.to_owned(),
+                tenant: TENANT.to_owned(),
+                subject: "subject".to_owned(),
+                participation_epoch: "epoch-consumer".to_owned(),
+                account_user: "user-subject".to_owned(),
+            })
+        })
+        .await
+        .unwrap();
+    assert_ne!(reprovisioned.handle, membership.handle);
+    service
+        .register_owner_presentation_grant(
+            &token,
+            ratahq_service::RegisterOwnerPresentationGrantCommand {
+                idempotency_key: command_key("rebound-after-terminate"),
+                created_at_unix_seconds: NOW,
+                owner_presentation_grant_id: DEPARTED_GRANT.to_owned(),
+                subject: reprovisioned.handle.clone(),
+                purpose: ContributionPurpose::LivingRecord,
+                recipient: "recipient".to_owned(),
+                period: contribution_period(),
+                expected_consent_revision: 0,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let status = service
+        .inspect_owner_presentation_grant(&token, DEPARTED_GRANT, &reprovisioned.handle, NOW)
+        .unwrap();
+    assert_eq!(status.consent_revision, 1);
+    assert!(status.grant.is_some());
+}
+
+/// A withdrawn grant stays withdrawn across a snapshot/restart cycle: the tombstone,
+/// the consent revision, and the projection refusal all survive restore.
+#[tokio::test]
+async fn owner_grant_withdraw_survives_restart() {
+    let store = InMemoryStore::new();
+    let mut service = initialized_with(store.clone(), initial_authority()).await;
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "manager-grant-restart",
+        41,
+    )
+    .await;
+    service
+        .onboard_workload(&manager, onboarding("grant-restart"), NOW)
+        .await
+        .unwrap();
+    let consumer = token(
+        &mut service,
+        CONSUMER_CLIENT,
+        "consumer-key",
+        12,
+        "consumer-grant-restart",
+        42,
+    )
+    .await;
+    member(&mut service).await;
+    const RESTART_GRANT: &str = "grant-restart-withdraw";
+    service
+        .register_owner_presentation_grant(
+            &consumer,
+            ratahq_service::RegisterOwnerPresentationGrantCommand {
+                idempotency_key: command_key("restart-grant-register"),
+                created_at_unix_seconds: NOW,
+                owner_presentation_grant_id: RESTART_GRANT.to_owned(),
+                subject: subject_handle(),
+                purpose: ContributionPurpose::LivingRecord,
+                recipient: "recipient".to_owned(),
+                period: contribution_period(),
+                expected_consent_revision: 0,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    service
+        .withdraw_owner_presentation_grant(
+            &consumer,
+            ratahq_service::WithdrawOwnerPresentationGrantCommand {
+                idempotency_key: command_key("restart-grant-withdraw"),
+                created_at_unix_seconds: NOW,
+                owner_presentation_grant_id: RESTART_GRANT.to_owned(),
+                subject: subject_handle(),
+                expected_consent_revision: 1,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let restarted = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    let status = restarted
+        .inspect_owner_presentation_grant(&consumer, RESTART_GRANT, &subject_handle(), NOW)
+        .unwrap();
+    assert!(status.grant.is_none());
+    assert_eq!(status.consent_revision, 2);
+    let mut request = projection_request();
+    request.owner_presentation_grant_id = RESTART_GRANT.to_owned();
+    assert!(matches!(
+        restarted
+            .owner_presented_passport_projection(&consumer, request, || NOW)
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "owner-presentation-refused",
+            ..
+        })
+    ));
+}
+
+/// Same-tenant two-application fixture: the primary consumer app and
+/// `application-secondary` are both approved and onboarded, returning the caller and source
+/// workload tokens.
+async fn two_app_onboarded() -> (PersistedService<InMemoryStore>, String, String) {
+    let mut authority = initial_authority();
+    let mut secondary = second_tenant_package();
+    secondary.tenant_template = tenant_wire(TENANT);
+    secondary.application_template =
+        application_wire("application-secondary", TENANT, "credential-secondary-v1");
+    secondary.registration.tenant_id = TENANT.to_owned();
+    secondary.grant.tenant_id = TENANT.to_owned();
+    authority.approved_packages.push(secondary);
+    let mut service = initialized_with(InMemoryStore::new(), authority).await;
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "manager-two-app",
+        77,
+    )
+    .await;
+    service
+        .onboard_workload(&manager, onboarding("primary-two-app"), NOW)
+        .await
+        .unwrap();
+    service
+        .onboard_workload(
+            &manager,
+            ManagementOnboardingCommand {
+                idempotency_key: command_key("secondary-two-app"),
+                created_at_unix_seconds: NOW,
+                application_id: "application-secondary".to_owned(),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let caller = token(
+        &mut service,
+        CONSUMER_CLIENT,
+        "consumer-key",
+        12,
+        "caller-two-app",
+        78,
+    )
+    .await;
+    let source = token(
+        &mut service,
+        "client-secondary",
+        "secondary-key",
+        16,
+        "source-two-app",
+        79,
+    )
+    .await;
+    (service, caller, source)
+}
+
+/// One standalone owner-presentation grant registered by `application`'s token for
+/// `subject` (a handle inside that application), consenting to the shared request tuple.
+async fn standalone_grant(
+    service: &mut PersistedService<InMemoryStore>,
+    token: &str,
+    key: &str,
+    grant_id: &str,
+    subject: &str,
+) {
+    service
+        .register_owner_presentation_grant(
+            token,
+            ratahq_service::RegisterOwnerPresentationGrantCommand {
+                idempotency_key: command_key(key),
+                created_at_unix_seconds: NOW,
+                owner_presentation_grant_id: grant_id.to_owned(),
+                subject: subject.to_owned(),
+                purpose: ContributionPurpose::LivingRecord,
+                recipient: "recipient".to_owned(),
+                period: contribution_period(),
+                expected_consent_revision: 0,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+}
+
+/// Cross-application selection, authorized: the caller's own scope and one explicitly named
+/// source scope each carry a claim under the *same local claim id*. Union pagination must
+/// emit both rows exactly once and terminate, driven entirely by the returned opaque
+/// cursor.
+#[tokio::test]
+async fn source_scope_union_paginates_colliding_claim_ids_exactly_once() {
+    let (mut service, caller, source) = two_app_onboarded().await;
+    let caller_handle = member(&mut service).await;
+    let source_handle =
+        provision_member(&mut service, "subject", "application-secondary", TENANT).await;
+    const UNION_GRANT: &str = "grant-source-union-0001";
+    for (token, handle, context) in [
+        (&caller, caller_handle.as_str(), "caller-app-context"),
+        (&source, source_handle.as_str(), "source-app-context"),
+    ] {
+        let mut claim = typed_claim_for(handle, "shared-local-claim");
+        claim.envelope.consent_grant_id = UNION_GRANT.to_owned();
+        claim.envelope.activity_context = context.to_owned();
+        service
+            .submit_typed_claim(
+                token,
+                SubmitTypedClaimCommand {
+                    idempotency_key: command_key(&format!("claim-{context}")),
+                    created_at_unix_seconds: NOW,
+                    expected_participation_epoch: 1,
+                    claim,
+                },
+                NOW,
+            )
+            .await
+            .unwrap();
+    }
+    standalone_grant(
+        &mut service,
+        &caller,
+        "caller-union-grant",
+        UNION_GRANT,
+        &caller_handle,
+    )
+    .await;
+    standalone_grant(
+        &mut service,
+        &source,
+        "source-union-grant",
+        UNION_GRANT,
+        &source_handle,
+    )
+    .await;
+    let mut request = projection_request_for(&caller_handle);
+    request.owner_presentation_grant_id = UNION_GRANT.to_owned();
+    request.sources = vec!["application-secondary".to_owned()];
+    request.limit = Some(1);
+    let first = service
+        .owner_presented_passport_projection(&caller, request.clone(), || NOW)
+        .await
+        .unwrap();
+    assert_eq!(first.signals.len(), 1);
+    let cursor = first.next_cursor.unwrap();
+    let second = service
+        .owner_presented_passport_projection(
+            &caller,
+            OwnerPresentedProjectionRequest {
+                after_claim_id: Some(cursor),
+                ..request.clone()
+            },
+            || NOW,
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.signals.len(), 1);
+    assert_eq!(second.next_cursor, None);
+    // Both rows share the local claim id; the union distinguished them by record key.
+    let contexts: Vec<_> = first
+        .signals
+        .iter()
+        .chain(second.signals.iter())
+        .map(|signal| signal.claim.envelope.activity_context.as_str())
+        .collect();
+    assert_eq!(contexts.len(), 2);
+    assert!(contexts.contains(&"caller-app-context"));
+    assert!(contexts.contains(&"source-app-context"));
+    for signal in first.signals.iter().chain(second.signals.iter()) {
+        assert_eq!(signal.claim.claim_id, "shared-local-claim");
+    }
+    // A cursor whose application is not among this read's scopes is refused, never widened.
+    let foreign_key = format!("{TENANT}\u{1f}application-secondary\u{1f}shared-local-claim");
+    let foreign_cursor =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(foreign_key.as_bytes());
+    let mut narrow = projection_request_for(&caller_handle);
+    narrow.owner_presentation_grant_id = UNION_GRANT.to_owned();
+    narrow.after_claim_id = Some(foreign_cursor);
+    assert!(matches!(
+        service
+            .owner_presented_passport_projection(&caller, narrow, || NOW)
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "owner-presentation-refused",
+            ..
+        })
+    ));
+    // So is a cursor that never decodes into a record key at all.
+    let mut opaque = projection_request_for(&caller_handle);
+    opaque.owner_presentation_grant_id = UNION_GRANT.to_owned();
+    opaque.after_claim_id = Some("not-a-cursor".to_owned());
+    assert!(matches!(
+        service
+            .owner_presented_passport_projection(&caller, opaque, || NOW)
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "owner-presentation-refused",
+            ..
+        })
+    ));
+}
+
+/// Cross-application selection refusals: source scopes fail closed. A missing standalone
+/// grant in the source application and a source with no membership for the same person are
+/// refused; malformed source identifiers and empty segments are refused before admission.
+#[tokio::test]
+async fn source_scope_selection_fails_closed() {
+    let (mut service, caller, source) = two_app_onboarded().await;
+    let caller_handle = member(&mut service).await;
+    let source_handle =
+        provision_member(&mut service, "subject", "application-secondary", TENANT).await;
+    const SELECT_GRANT: &str = "grant-source-selection";
+    standalone_grant(
+        &mut service,
+        &caller,
+        "caller-selection-grant",
+        SELECT_GRANT,
+        &caller_handle,
+    )
+    .await;
+    let mut request = projection_request_for(&caller_handle);
+    request.owner_presentation_grant_id = SELECT_GRANT.to_owned();
+    request.sources = vec!["application-secondary".to_owned()];
+    // No standalone grant in the source application yet: refused.
+    assert!(matches!(
+        service
+            .owner_presented_passport_projection(&caller, request.clone(), || NOW)
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "owner-presentation-refused",
+            ..
+        })
+    ));
+    standalone_grant(
+        &mut service,
+        &source,
+        "source-selection-grant",
+        SELECT_GRANT,
+        &source_handle,
+    )
+    .await;
+    // With the source grant the same request is admitted (the union may be empty).
+    service
+        .owner_presented_passport_projection(&caller, request.clone(), || NOW)
+        .await
+        .unwrap();
+    // Naming the caller's own application as a source is a no-op, not a refusal.
+    let mut self_named = request.clone();
+    self_named.sources = vec![CONSUMER_APPLICATION.to_owned()];
+    service
+        .owner_presented_passport_projection(&caller, self_named, || NOW)
+        .await
+        .unwrap();
+    // A source where the same person holds no membership refuses opaquely.
+    let mut unknown = request.clone();
+    unknown.sources = vec!["application-never-joined".to_owned()];
+    assert!(matches!(
+        service
+            .owner_presented_passport_projection(&caller, unknown, || NOW)
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "owner-presentation-refused",
+            ..
+        })
+    ));
+    // Malformed source identifiers, empty comma segments, and the source bound all refuse.
+    for sources in [
+        vec!["".to_owned()],
+        vec!["application-secondary".to_owned(), "".to_owned()],
+        vec!["bad source!".to_owned()],
+        vec!["application-secondary".to_owned(); 9],
+    ] {
+        let mut refused = request.clone();
+        refused.sources = sources;
+        assert!(matches!(
+            service
+                .owner_presented_passport_projection(&caller, refused, || NOW)
+                .await,
+            Err(ServiceError::ConsumerRefused {
+                code: "owner-presentation-refused",
+                ..
+            })
+        ));
+    }
+}
+
+#[tokio::test]
+async fn source_membership_refusals_do_not_disclose_linkage() {
+    let (mut service, caller, _) = two_app_onboarded().await;
+    let caller_handle = member(&mut service).await;
+    let source = service
+        .commit(|service| {
+            service.provision_identity_membership(IdentityMembershipProvisioning {
+                application: "application-secondary".to_owned(),
+                tenant: TENANT.to_owned(),
+                subject: "subject".to_owned(),
+                participation_epoch: "epoch-consumer".to_owned(),
+                account_user: "user-subject".to_owned(),
+            })
+        })
+        .await
+        .unwrap();
+    provision_member(
+        &mut service,
+        "subject",
+        "application-other-tenant",
+        "tenant-other",
+    )
+    .await;
+    let public_refusal = |error| match error {
+        ServiceError::ConsumerRefused { code, detail } => (code, detail),
+        error => panic!("unexpected refusal: {error:?}"),
+    };
+    let mut request = projection_request_for(&caller_handle);
+    request.owner_presentation_grant_id = "privacy-probe-grant-0001".to_owned();
+    request.sources = vec!["application-secondary".to_owned()];
+    // No caller grant is needed to reach source admission. None of these identity
+    // states may be exposed to the workload, even before its own disclosure gate.
+    let unconsented = public_refusal(
+        service
+            .owner_presented_passport_projection(&caller, request.clone(), || NOW)
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(unconsented.0, "owner-presentation-refused");
+    for application in ["application-never-joined", "application-other-tenant"] {
+        request.sources = vec![application.to_owned()];
+        let refused = service
+            .owner_presented_passport_projection(&caller, request.clone(), || NOW)
+            .await
+            .unwrap_err();
+        assert_eq!(public_refusal(refused), unconsented);
+    }
+    service
+        .commit(|service| {
+            service.transition_identity_membership(
+                &source.membership,
+                ratahq_identity::MembershipTransition::Suspend,
+                "privacy-regression",
+            )
+        })
+        .await
+        .unwrap();
+    request.sources = vec!["application-secondary".to_owned()];
+    let suspended = service
+        .owner_presented_passport_projection(&caller, request, || NOW)
+        .await
+        .unwrap_err();
+    assert_eq!(public_refusal(suspended), unconsented);
+}
+
+/// Membership-handle admission is opaque at the boundary: any subject text that is not an
+/// exact canonical membership handle — including text that only *resolves* to one through
+/// JSON escapes — gets the one `membership-not-admitted` refusal.
+#[tokio::test]
+async fn membership_subject_boundary_is_opaque() {
+    let (mut service, token) = onboarded().await;
+    let handle = member(&mut service).await;
+    admit_claim(&mut service, &token, "boundary-claim").await;
+    // A JSON-escaped rendering of a real handle must not pass admission. Escape the first
+    // character unconditionally so the text always differs from any possible handle.
+    let first = handle.chars().next().unwrap() as u32;
+    let escaped = format!("\\u{first:04x}{}", &handle[1..]);
+    for (index, subject) in [
+        "not-a-handle".to_owned(),
+        String::new(),
+        escaped,
+        format!("{handle}x"),
+        handle.to_uppercase(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let request = projection_request_for(&subject);
+        assert!(matches!(
+            service
+                .owner_presented_passport_projection(&token, request, || NOW)
+                .await,
+            Err(ServiceError::ConsumerRefused {
+                code: "membership-not-admitted",
+                ..
+            })
+        ));
+        // Submissions through a malformed handle subject refuse the same way.
+        assert!(matches!(
+            service
+                .submit_typed_claim(
+                    &token,
+                    SubmitTypedClaimCommand {
+                        idempotency_key: command_key(&format!("submit-boundary-{index}")),
+                        created_at_unix_seconds: NOW,
+                        expected_participation_epoch: 1,
+                        claim: typed_claim_for(&subject, "boundary-subject"),
+                    },
+                    NOW,
+                )
+                .await,
+            Err(ServiceError::ConsumerRefused {
+                code: "membership-not-admitted",
+                ..
+            })
+        ));
+    }
+    // The real handle still admits both paths.
+    service
+        .owner_presented_passport_projection(&token, projection_request_for(&handle), || NOW)
+        .await
+        .unwrap();
+}
+
+/// Multiple retained grants charge the reserved partition exactly: the canonical seal
+/// stays inside the publication bound, restart re-validates the same ledgers, the grant
+/// still authorizes its standalone read, and the MAX-limit recovery path keeps working —
+/// the partition never spends the band reserved for recovery.
+#[tokio::test]
+async fn retained_grants_stay_inside_their_partition_through_seal_and_restart() {
+    let store = InMemoryStore::new();
+    let mut service = initialized_with(store.clone(), initial_authority()).await;
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "manager-grant-partition",
+        71,
+    )
+    .await;
+    service
+        .onboard_workload(&manager, onboarding("grant-partition-onboard"), NOW)
+        .await
+        .unwrap();
+    let consumer = token(
+        &mut service,
+        CONSUMER_CLIENT,
+        "consumer-key",
+        12,
+        "consumer-grant-partition",
+        72,
+    )
+    .await;
+    member(&mut service).await;
+    // Several grants in one scope exercise per-entry metering, including the escaped
+    // key separators and map framing the partition accounts byte for byte.
+    for index in 0..4_usize {
+        service
+            .register_owner_presentation_grant(
+                &consumer,
+                ratahq_service::RegisterOwnerPresentationGrantCommand {
+                    idempotency_key: command_key(&format!("sealed-grant-{index}")),
+                    created_at_unix_seconds: NOW,
+                    owner_presentation_grant_id: format!("grant-sealed-{index:016}"),
+                    subject: subject_handle().to_owned(),
+                    purpose: ContributionPurpose::LivingRecord,
+                    recipient: format!("recipient-{index}"),
+                    period: contribution_period(),
+                    expected_consent_revision: index as u64,
+                },
+                NOW,
+            )
+            .await
+            .unwrap();
+    }
+    // Seal at the publication bound: ordinary bytes, the grant partition, and their sum
+    // all fit — the committed composite is persistable.
+    let sealed = service.service().seal(service.revision().unwrap()).unwrap();
+    let composite = sealed.to_bytes().unwrap();
+    assert!(composite.len() <= ratahq_store::MAX_SERVICE_SNAPSHOT_BYTES);
+    // Restart replays the snapshot through restore validation: the same quotas, byte
+    // ledgers, and composite keys are re-proven before authority is usable again.
+    let mut restarted = PersistedService::start(config(), store).await.unwrap();
+    let mut request = projection_request();
+    request.owner_presentation_grant_id = "grant-sealed-0000000000000000".to_owned();
+    request.recipient = "recipient-0".to_owned();
+    let projection = restarted
+        .owner_presented_passport_projection(&consumer, request, || NOW)
+        .await
+        .unwrap();
+    assert!(projection.signals.is_empty());
+    // Recovery headroom: the MAX-limit path still admits commands with the grant
+    // partition populated — its band is untouched by retained grants.
+    let _post_restart_manager = token(
+        &mut restarted,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "manager-after-grants",
+        73,
+    )
+    .await;
 }

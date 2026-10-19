@@ -5,8 +5,6 @@
 //! files through the demo workload credential, and refuses anything outside the declared
 //! shape — a `seed` field anywhere in the body is a 400, never a forward.
 
-use std::io::Read;
-
 use axum::{
     Json,
     extract::State,
@@ -16,7 +14,6 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ratahq_consumer_client::valid_consumer_identifier;
 use serde::Deserialize;
-use serde_json::Value;
 
 use crate::{
     app::ShellState,
@@ -61,68 +58,6 @@ struct StatusChallengeBody {
 struct StatusProofBody {
     challenge_id: String,
     proof: String,
-}
-
-const MAX_STATUS_RESPONSE_BYTES: u64 = 256 * 1024;
-
-/// The applicant-status API is intentionally unauthenticated at the transport
-/// layer. Keep this tiny client in the shell so the configured demo credential
-/// cannot accidentally become an authorization path for status checks.
-fn status_request(
-    client: &reqwest::blocking::Client,
-    base_url: &str,
-    endpoint: &str,
-    body: &Value,
-) -> Result<Value, ratahq_consumer_client::Error> {
-    let origin = ratahq_consumer_client::validate_origin(base_url)?;
-    let url = origin
-        .join(endpoint)
-        .map_err(|_| ratahq_consumer_client::Error::InvalidOrigin)?;
-    let response = client
-        .post(url)
-        .json(body)
-        .send()
-        .map_err(|_| ratahq_consumer_client::Error::Transport)?;
-    let status = response.status();
-    let retry_after = response
-        .headers()
-        .get("retry-after")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<u64>().ok());
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_STATUS_RESPONSE_BYTES)
-    {
-        return Err(ratahq_consumer_client::Error::ResponseTooLarge);
-    }
-    let mut bytes = Vec::new();
-    response
-        .take(MAX_STATUS_RESPONSE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| ratahq_consumer_client::Error::Transport)?;
-    if bytes.len() as u64 > MAX_STATUS_RESPONSE_BYTES {
-        return Err(ratahq_consumer_client::Error::ResponseTooLarge);
-    }
-    if status.is_success() {
-        return serde_json::from_slice(&bytes)
-            .map_err(|_| ratahq_consumer_client::Error::ResponseJson);
-    }
-    let problem: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    let clean = |field: &str| {
-        problem.get(field).and_then(Value::as_str).map(|value| {
-            value
-                .chars()
-                .filter(|character| !character.is_control())
-                .take(512)
-                .collect()
-        })
-    };
-    Err(ratahq_consumer_client::Error::Http {
-        status,
-        code: clean("code"),
-        detail: clean("detail"),
-        retry_after,
-    })
 }
 
 /// File one registration request through the demo workload credential.
@@ -241,18 +176,13 @@ pub async fn status_challenge(
         "key_id": parsed.key_id,
         "verifying_key": parsed.verifying_key,
     });
-    let (status_client, base_url) = state.status_probe();
+    let client = state.assertion_client();
     let Ok(permit) = state.try_upstream_permit() else {
         return crate::demo::capacity_problem(&request_id);
     };
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        status_request(
-            &status_client,
-            &base_url,
-            "api/v1/registration-status/challenge",
-            &request,
-        )
+        client.issue_status_challenge(&request)
     })
     .await;
     crate::demo::upstream_response(result, None, &request_id)
@@ -296,18 +226,13 @@ pub async fn status(
         "challenge_id": parsed.challenge_id,
         "proof": parsed.proof,
     });
-    let (status_client, base_url) = state.status_probe();
+    let client = state.assertion_client();
     let Ok(permit) = state.try_upstream_permit() else {
         return crate::demo::capacity_problem(&request_id);
     };
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        status_request(
-            &status_client,
-            &base_url,
-            "api/v1/registration-status",
-            &request,
-        )
+        client.check_registration_status(&request)
     })
     .await;
     crate::demo::upstream_response(result, None, &request_id)

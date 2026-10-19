@@ -38,6 +38,7 @@ const IAT = 1790333468;
 
 function makeElement() {
   return {
+    dataset: {},
     disabled: true,
     value: "",
     files: [],

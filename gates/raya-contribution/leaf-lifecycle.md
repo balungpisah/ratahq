@@ -1,5 +1,8 @@
 # Gates: Raya lifecycle mapping
 
+Historical gate record: a consumer's native lifecycle-word mapping is adapter-owned policy, not a RataHQ contract requirement; removed from active gates 2026-10-19. The `check_raya_fixtures.py` CHECK and `raya_contribution_seam` target below are dated references.
+historical: true
+
 Scope: Raya's native lifecycle words map to platform events; the seam card documents that
 adapter policy. The verified boundary is executable lifecycle behavior, not whether prose
 contains a word list. Evidence was observed by Main on 2026-09-05.

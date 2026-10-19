@@ -2,7 +2,7 @@
 //!
 //! This module extends the Phase 2 admission boundary into authoritative persistence. It does
 //! not create a rival person-balance store, an API surface, a fixture, a parameter, or any
-//! production behavior: persistence runs through the existing [`Store`] contract, admission
+//! production behavior: persistence runs through the existing [`ratahq_store::Store`] contract, admission
 //! rules stay exactly the Phase 2 ones, and production still returns direct evidence plus the
 //! typed `propagation-not-authorized` result. Nothing here authorizes a concealed evaluation,
 //! an external pilot, person-facing contextual output, or production activation.
@@ -43,12 +43,17 @@
 //!   regressed journal is a rollback refusal and a non-reproducing snapshot is stale. The
 //!   digest binds each row's payload discriminator and tombstone coordinates, so a pre-tombstone
 //!   manifest goes stale after physical erasure completes.
-//! - **Store-global ledger.** Record and transition identities are store-global
-//!   `(record_kind, record_id)` / `transition_id` keys. The `tenant_id` passed to
-//!   [`DurableEvidenceLedger::open`] is the **governor identity** used to seal and verify state
-//!   manifests. It is not a tenant storage partition: identical local IDs collide across
-//!   envelope tenants, and this type must not be described as tenant-isolated. Shared-tenant
-//!   v2 promotion remains unauthorized. The durable [`Store`] remains the live HTTP fence.
+//! - **Tenant-partitioned ledger.** Record and transition identities are
+//!   `(tenant_id, record_kind, record_id)` / `(tenant_id, transition_id)` keys; the
+//!   `tenant_id` passed to [`DurableEvidenceLedger::open`] is the **storage partition** the
+//!   ledger owns and the governor identity used to seal and verify state manifests. A
+//!   submission whose envelope tenant differs from the ledger's tenant refuses with
+//!   [`EvidencePersistenceError::ForeignEvidenceRefused`]; reads, lists, erasures, manifest
+//!   counts and digests, and journal witnessing are all scoped to the partition. The store
+//!   keeps a gapless per-tenant evidence sequence, so a hole in the tenant's own history
+//!   refuses while an unrelated commit elsewhere never disturbs this partition's cuts.
+//!   Shared-tenant v2 promotion remains unauthorized. The durable [`ratahq_store::Store`] remains
+//!   the live HTTP fence.
 //! - **Canonical continuity with nondisclosure.** [`CanonicalContinuityRosterWire`] is a
 //!   governor-signed, forward-only, tenant-scoped partition of application membership handles
 //!   into internal control groups. [`shared_control_budget`] answers only *how many* distinct
@@ -73,9 +78,9 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use ratahq_store::{
-    EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload, EvidencePutOutcome,
-    EvidenceRecordEnvelope, EvidenceTransitionEnvelope, SealedContinuityRoster, Store, StoreError,
-    StoreEvent, StoredContinuityRoster, bytes_sha256,
+    EngineArtifactStore, EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload,
+    EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceTransitionEnvelope, EvidenceV2Store,
+    SealedContinuityRoster, StoreError, StoreEvent, StoredContinuityRoster, bytes_sha256,
 };
 use ratahq_tenancy::domain::{ApplicationId, TenantId};
 
@@ -91,7 +96,7 @@ use crate::evidence_contracts::{
 pub const EVIDENCE_PERSISTENCE_ENTRY_SCHEMA: &str = "ratahq-evidence-persistence-entry/2";
 pub const EVIDENCE_TRANSITION_ENTRY_SCHEMA: &str = "ratahq-evidence-transition-entry/2";
 pub const EVIDENCE_TOMBSTONE_SCHEMA: &str = "ratahq-evidence-tombstone/2";
-pub const EVIDENCE_STATE_MANIFEST_SCHEMA: &str = "ratahq-evidence-state-manifest/2";
+pub const EVIDENCE_STATE_MANIFEST_SCHEMA: &str = "ratahq-evidence-state-manifest/3";
 pub const CANONICAL_CONTINUITY_ROSTER_SCHEMA: &str = "ratahq-canonical-continuity-roster/1";
 
 /// A governed parameter: one record authority declaration may name at most this many purposes.
@@ -134,6 +139,8 @@ pub enum EvidencePersistenceError {
     InvalidVerifyingKey,
     #[error("propagated or inferred values never re-enter the ledger as direct truth")]
     PropagatedProvenanceRefused,
+    #[error("submission names a different tenant than this ledger's partition")]
+    ForeignEvidenceRefused,
     #[error("declared independence dependency is not grounded in the ledger")]
     UnknownAuthorityDependency,
     #[error("a purpose cannot be both authorized and conflicted")]
@@ -495,37 +502,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("sha256:{:x}", Sha256::digest(bytes))
 }
 
-/// HMAC-SHA256 (RFC 2104) over `message` with `key`. The MAC key is the service-held
-/// attestation secret from [`EvidenceKeyRegistry`], not a verifying key and not an unkeyed
-/// digest stored beside the row. A storage-only rewrite of still-valid metadata, even by a
-/// party that knows every signer's public key, cannot recompute the MAC. The message binds
-/// the signer identity and its verifying key so one secret cannot be replayed across signers.
-/// Compromising the secret is the same trust-root as compromising the process's custody.
-fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    const BLOCK: usize = 64;
-    let mut key_block = [0u8; BLOCK];
-    if key.len() > BLOCK {
-        let hashed = Sha256::digest(key);
-        key_block[..32].copy_from_slice(hashed.as_slice());
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
-    }
-    let mut ipad = [0x36u8; BLOCK];
-    let mut opad = [0x5cu8; BLOCK];
-    for index in 0..BLOCK {
-        ipad[index] ^= key_block[index];
-        opad[index] ^= key_block[index];
-    }
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(message);
-    let inner_hash = inner.finalize();
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_hash);
-    outer.finalize().into()
-}
-
+use crate::custody::hmac_sha256;
+use subtle::ConstantTimeEq;
 impl EvidenceKeyRegistry {
     fn attestation_mac(
         &self,
@@ -560,7 +538,7 @@ impl EvidenceKeyRegistry {
         presented: &str,
     ) -> Result<(), EvidencePersistenceError> {
         let expected = self.attestation_mac(tenant_id, actor_handle, message)?;
-        if expected != presented {
+        if expected.as_bytes().ct_eq(presented.as_bytes()).unwrap_u8() != 1 {
             return Err(EvidencePersistenceError::MetadataAttestationMismatch);
         }
         Ok(())
@@ -790,7 +768,9 @@ impl PersistedRecord {
         }
     }
 
-    fn envelope(&self) -> &EvidenceEnvelope {
+    /// The record's authority envelope. Crate-private so the Phase 4 derivation engine can
+    /// partition a served cut by application without exposing envelope internals further.
+    pub(crate) fn envelope(&self) -> &EvidenceEnvelope {
         match self {
             Self::Event { wire } => wire.envelope(),
             Self::Assessment { wire } => wire.envelope(),
@@ -1160,7 +1140,7 @@ fn authenticate_available_entry(
     Ok(())
 }
 
-async fn authenticate_record_coordinates<S: Store>(
+async fn authenticate_record_coordinates<S: EvidenceV2Store>(
     store: &S,
     row: &ratahq_store::StoredEvidenceRecord,
     entry: &PersistedEvidenceEntry,
@@ -1230,7 +1210,7 @@ fn authenticate_transition_entry(
     Ok(())
 }
 
-async fn authenticate_transition_coordinates<S: Store>(
+async fn authenticate_transition_coordinates<S: EvidenceV2Store>(
     store: &S,
     row: &ratahq_store::StoredEvidenceTransition,
     entry: &PersistedTransitionEntry,
@@ -1277,32 +1257,34 @@ pub fn system_evidence_clock() -> EvidenceClock {
 // --------------------------------------------------------------------------
 
 /// The Phase 3 authoritative evidence/lifecycle boundary: the Phase 2 admission view plus
-/// write-ahead durable persistence through the existing [`Store`] contract, signature
+/// write-ahead durable persistence through the existing [`ratahq_store::Store`] contract, signature
 /// authentication through a governed [`EvidenceKeyRegistry`], and fail-closed rebuild.
 ///
-/// This is a **store-global** ledger: record and transition keys are not tenant-partitioned.
-/// `governor_tenant_id` is the continuity/manifest governor identity, not a promise that
-/// `open(..., tenant A, ...)` isolates tenant A's rows. Identical local IDs collide. This is
-/// not a production activation and not an API surface. It persists only what Phase 2
-/// admission already accepts, refuses everything Phase 2 refuses, and adds refusals of its
-/// own; it never relaxes an existing rule.
-pub struct DurableEvidenceLedger<S: Store> {
+/// The ledger's tenant is a **real partition**: every identity lookup, list, erasure, and
+/// journal-witness read resolves inside `tenant_id`'s evidence namespace, and a submission
+/// whose envelope names another tenant is refused before admission. Identical local IDs under
+/// another tenant are invisible to this ledger. This is not a production activation and not
+/// an API surface. It persists only what Phase 2 admission already accepts, refuses everything
+/// Phase 2 refuses, and adds refusals of its own; it never relaxes an existing rule.
+pub struct DurableEvidenceLedger<S: EngineArtifactStore + EvidenceV2Store> {
     store: S,
     keys: EvidenceKeyRegistry,
     view: UnifiedEvidenceLedger,
-    /// Governor identity for sealing and verifying state manifests. Not a tenant storage
-    /// partition: the ledger is store-global and identical local IDs collide.
-    governor_tenant_id: TenantId,
+    /// The evidence partition this ledger owns: all reads, lists, transitions and erasures
+    /// resolve inside it, and foreign-tenant submissions are refused. It is also the
+    /// governor identity for sealing and verifying state manifests.
+    tenant_id: TenantId,
     /// The single injected ingestion-time source. Ingestion time is ledger-stamped, never
     /// caller supplied.
     clock: EvidenceClock,
     /// The greatest ingestion time durable in the store. A freshly stamped time that regresses
     /// behind it is refused, so the ledger's own clock can never move history backwards.
     max_ingested_at: u64,
-    /// Journal high water observed when this handle last synchronized with the store. A later
-    /// high water means another writer advanced durable history and this handle must resync
-    /// before admitting a transition against a stale cached view.
-    observed_journal_high_water: u64,
+    /// Tenant evidence stream high water observed when this handle last synchronized with
+    /// the store. A later tenant water means another writer advanced this partition's
+    /// durable history and this handle must resync before admitting a transition against
+    /// a stale cached view; commits outside the partition never move it.
+    observed_tenant_evidence_revision: u64,
     /// Uncertain store commits poison this handle until a rebuild from durable truth succeeds.
     poisoned: bool,
 }
@@ -1315,34 +1297,33 @@ fn delivery_key_of(envelope: &EvidenceEnvelope) -> EvidenceDeliveryKey {
     }
 }
 
-impl<S: Store> DurableEvidenceLedger<S> {
+impl<S: EngineArtifactStore + EvidenceV2Store> DurableEvidenceLedger<S> {
     /// Open the ledger against a store by rebuilding the admission view from durable truth.
     /// An empty store opens an empty ledger; any inconsistency refuses the open entirely —
     /// a partially rebuilt ledger is never served. Rebuild re-verifies every stored signature
     /// and re-runs every Section 6 gate under `keys`, so a restart is at least as strict as
     /// admission and an empty registry refuses to open a store that holds records.
     ///
-    /// `tenant_id` is the **governor identity** for manifest sealing and continuity, not a
-    /// tenant-isolated storage partition. The ledger is store-global: identical local record
-    /// IDs collide across envelope tenants. `clock` is the single injected ingestion-time
-    /// source; the ledger stamps every submission from it and refuses a stamp that regresses
-    /// behind the durable high water it recovered here.
+    /// `tenant_id` is the ledger's **partition and governor identity**: only evidence stored
+    /// under it is rebuilt, read, or mutated, and manifests and continuity rosters are sealed
+    /// under it. `clock` is the single injected ingestion-time source; the ledger stamps every
+    /// submission from it and refuses a stamp that regresses behind the durable high water.
     pub async fn open(
         store: S,
         keys: EvidenceKeyRegistry,
         tenant_id: TenantId,
         clock: EvidenceClock,
     ) -> Result<Self, EvidencePersistenceError> {
-        let (view, max_ingested_at, observed_journal_high_water) =
-            rebuild_fresh_stable(&store, &keys).await?;
+        let (view, max_ingested_at, observed_tenant_evidence_revision) =
+            rebuild_fresh_stable(&store, &keys, &tenant_id).await?;
         Ok(Self {
             store,
             keys,
             view,
-            governor_tenant_id: tenant_id,
+            tenant_id,
             clock,
             max_ingested_at,
-            observed_journal_high_water,
+            observed_tenant_evidence_revision,
             poisoned: false,
         })
     }
@@ -1370,19 +1351,24 @@ impl<S: Store> DurableEvidenceLedger<S> {
         self.poisoned = true;
     }
 
-    /// Reload the admission view from a stable durable cut when another writer has advanced the
-    /// journal. A mutex in this process is not a fence; the store remains the live authority.
+    /// Reload the admission view from a stable durable cut when another writer has advanced
+    /// this tenant's evidence stream. A mutex in this process is not a fence; the store
+    /// remains the live authority. Commits outside this partition never move the observed
+    /// water, so unrelated writes can no longer churn a resync.
     async fn resync_if_stale(&mut self) -> Result<(), EvidencePersistenceError> {
         self.require_usable()?;
-        let high_water = self.store.journal_head().await?;
-        if high_water <= self.observed_journal_high_water {
+        let high_water = self
+            .store
+            .tenant_journal_head(self.tenant_id.as_str())
+            .await?;
+        if high_water <= self.observed_tenant_evidence_revision {
             return Ok(());
         }
-        let (view, max_ingested_at, observed_journal_high_water) =
-            rebuild_fresh_stable(&self.store, &self.keys).await?;
+        let (view, max_ingested_at, observed_tenant_evidence_revision) =
+            rebuild_fresh_stable(&self.store, &self.keys, &self.tenant_id).await?;
         self.view = view;
         self.max_ingested_at = max_ingested_at;
-        self.observed_journal_high_water = observed_journal_high_water;
+        self.observed_tenant_evidence_revision = observed_tenant_evidence_revision;
         Ok(())
     }
 
@@ -1390,11 +1376,11 @@ impl<S: Store> DurableEvidenceLedger<S> {
         &mut self,
         view: UnifiedEvidenceLedger,
         max_ingested_at: u64,
-        observed_journal_high_water: u64,
+        observed_tenant_evidence_revision: u64,
     ) {
         self.view = view;
         self.max_ingested_at = max_ingested_at;
-        self.observed_journal_high_water = observed_journal_high_water;
+        self.observed_tenant_evidence_revision = observed_tenant_evidence_revision;
         self.poisoned = false;
     }
 
@@ -1404,7 +1390,11 @@ impl<S: Store> DurableEvidenceLedger<S> {
     ) -> Result<Option<DeliveryOutcome>, EvidencePersistenceError> {
         let persisted = match self
             .store
-            .get_evidence_record(&envelope.record_kind, &envelope.record_id)
+            .get_evidence_record(
+                self.tenant_id.as_str(),
+                &envelope.record_kind,
+                &envelope.record_id,
+            )
             .await
         {
             Ok(persisted) => persisted,
@@ -1425,11 +1415,11 @@ impl<S: Store> DurableEvidenceLedger<S> {
         if !exact {
             return Err(EvidencePersistenceError::LedgerPoisoned);
         }
-        let (view, max_ingested_at, observed_journal_high_water) =
-            rebuild_fresh_stable(&self.store, &self.keys)
+        let (view, max_ingested_at, observed_tenant_evidence_revision) =
+            rebuild_fresh_stable(&self.store, &self.keys, &self.tenant_id)
                 .await
                 .map_err(|_| EvidencePersistenceError::LedgerPoisoned)?;
-        self.install_reconciled_view(view, max_ingested_at, observed_journal_high_water);
+        self.install_reconciled_view(view, max_ingested_at, observed_tenant_evidence_revision);
         Ok(Some(DeliveryOutcome::Accepted))
     }
 
@@ -1440,7 +1430,7 @@ impl<S: Store> DurableEvidenceLedger<S> {
     ) -> Result<Option<LifecycleStatus>, EvidencePersistenceError> {
         let persisted = match self
             .store
-            .get_evidence_transition(&envelope.transition_id)
+            .get_evidence_transition(self.tenant_id.as_str(), &envelope.transition_id)
             .await
         {
             Ok(persisted) => persisted,
@@ -1458,14 +1448,14 @@ impl<S: Store> DurableEvidenceLedger<S> {
         if !exact {
             return Err(EvidencePersistenceError::LedgerPoisoned);
         }
-        let (view, max_ingested_at, observed_journal_high_water) =
-            rebuild_fresh_read_only_stable(&self.store, &self.keys)
+        let (view, max_ingested_at, observed_tenant_evidence_revision) =
+            rebuild_fresh_read_only_stable(&self.store, &self.keys, &self.tenant_id)
                 .await
                 .map_err(|_| EvidencePersistenceError::LedgerPoisoned)?;
         let status = view
             .status(target)
             .ok_or(EvidencePersistenceError::LedgerPoisoned)?;
-        self.install_reconciled_view(view, max_ingested_at, observed_journal_high_water);
+        self.install_reconciled_view(view, max_ingested_at, observed_tenant_evidence_revision);
         Ok(Some(status))
     }
 
@@ -1493,6 +1483,11 @@ impl<S: Store> DurableEvidenceLedger<S> {
         &mut self,
         submission: EvidenceSubmission<W>,
     ) -> Result<DeliveryOutcome, EvidencePersistenceError> {
+        // Partition fence first: a submission naming another tenant's envelope never reaches
+        // the store or the admission view.
+        if submission.wire.envelope().tenant_id != self.tenant_id {
+            return Err(EvidencePersistenceError::ForeignEvidenceRefused);
+        }
         self.resync_if_stale().await?;
         let wire = submission.wire;
         let envelope = wire.envelope().clone();
@@ -1581,11 +1576,15 @@ impl<S: Store> DurableEvidenceLedger<S> {
             Ok(EvidencePutOutcome::Stored { record_sha256 })
                 if record_sha256 == expected_record_sha256 =>
             {
-                let (view, max_ingested_at, observed_journal_high_water) =
-                    rebuild_fresh_stable(&self.store, &self.keys)
+                let (view, max_ingested_at, observed_tenant_evidence_revision) =
+                    rebuild_fresh_stable(&self.store, &self.keys, &self.tenant_id)
                         .await
                         .map_err(|_| EvidencePersistenceError::LedgerPoisoned)?;
-                self.install_reconciled_view(view, max_ingested_at, observed_journal_high_water);
+                self.install_reconciled_view(
+                    view,
+                    max_ingested_at,
+                    observed_tenant_evidence_revision,
+                );
                 Ok(DeliveryOutcome::Accepted)
             }
             Ok(EvidencePutOutcome::Stored { .. } | EvidencePutOutcome::DuplicateDelivery) => {
@@ -1598,14 +1597,14 @@ impl<S: Store> DurableEvidenceLedger<S> {
                 match self.recover_committed_record(&store_envelope).await? {
                     Some(outcome) => Ok(outcome),
                     None => {
-                        let (view, max_ingested_at, observed_journal_high_water) =
-                            rebuild_fresh_stable(&self.store, &self.keys)
+                        let (view, max_ingested_at, observed_tenant_evidence_revision) =
+                            rebuild_fresh_stable(&self.store, &self.keys, &self.tenant_id)
                                 .await
                                 .map_err(|_| EvidencePersistenceError::LedgerPoisoned)?;
                         self.install_reconciled_view(
                             view,
                             max_ingested_at,
-                            observed_journal_high_water,
+                            observed_tenant_evidence_revision,
                         );
                         Err(EvidencePersistenceError::Store(error))
                     }
@@ -1720,11 +1719,15 @@ impl<S: Store> DurableEvidenceLedger<S> {
                 // Rebuild a stable committed cut before making any view usable. The handle stays
                 // poisoned with an empty view if cancellation occurs during this await, and the
                 // rebuild also incorporates unrelated writers that committed concurrently.
-                let (view, max_ingested_at, observed_journal_high_water) =
-                    rebuild_fresh_read_only_stable(&self.store, &self.keys)
+                let (view, max_ingested_at, observed_tenant_evidence_revision) =
+                    rebuild_fresh_read_only_stable(&self.store, &self.keys, &self.tenant_id)
                         .await
                         .map_err(|_| EvidencePersistenceError::LedgerPoisoned)?;
-                self.install_reconciled_view(view, max_ingested_at, observed_journal_high_water);
+                self.install_reconciled_view(
+                    view,
+                    max_ingested_at,
+                    observed_tenant_evidence_revision,
+                );
             }
             Ok(EvidencePutOutcome::Stored { .. } | EvidencePutOutcome::DuplicateDelivery) => {
                 match self
@@ -1744,11 +1747,15 @@ impl<S: Store> DurableEvidenceLedger<S> {
                 let (Some(expected), Some(found)) = (expected, found) else {
                     return Err(EvidencePersistenceError::LedgerPoisoned);
                 };
-                let (view, max_ingested_at, observed_journal_high_water) =
-                    rebuild_fresh_read_only_stable(&self.store, &self.keys)
+                let (view, max_ingested_at, observed_tenant_evidence_revision) =
+                    rebuild_fresh_read_only_stable(&self.store, &self.keys, &self.tenant_id)
                         .await
                         .map_err(|_| EvidencePersistenceError::LedgerPoisoned)?;
-                self.install_reconciled_view(view, max_ingested_at, observed_journal_high_water);
+                self.install_reconciled_view(
+                    view,
+                    max_ingested_at,
+                    observed_tenant_evidence_revision,
+                );
                 return Err(EvidencePersistenceError::LifecycleRevisionConflict {
                     expected,
                     found,
@@ -1766,14 +1773,18 @@ impl<S: Store> DurableEvidenceLedger<S> {
                         return Ok(status);
                     }
                     None => {
-                        let (view, max_ingested_at, observed_journal_high_water) =
-                            rebuild_fresh_read_only_stable(&self.store, &self.keys)
-                                .await
-                                .map_err(|_| EvidencePersistenceError::LedgerPoisoned)?;
+                        let (view, max_ingested_at, observed_tenant_evidence_revision) =
+                            rebuild_fresh_read_only_stable(
+                                &self.store,
+                                &self.keys,
+                                &self.tenant_id,
+                            )
+                            .await
+                            .map_err(|_| EvidencePersistenceError::LedgerPoisoned)?;
                         self.install_reconciled_view(
                             view,
                             max_ingested_at,
-                            observed_journal_high_water,
+                            observed_tenant_evidence_revision,
                         );
                         return Err(EvidencePersistenceError::Store(error));
                     }
@@ -1799,7 +1810,7 @@ impl<S: Store> DurableEvidenceLedger<S> {
         let transition_id = wire.content.transition_id.as_str();
         let row = self
             .store
-            .get_evidence_transition(transition_id)
+            .get_evidence_transition(self.tenant_id.as_str(), transition_id)
             .await?
             .ok_or_else(|| corrupt(format!("duplicate erasure {transition_id} is not stored")))?;
         let persisted = decode_transition_entry(&row.transition_bytes)?;
@@ -1821,12 +1832,12 @@ impl<S: Store> DurableEvidenceLedger<S> {
         wire: &EvidenceLifecycleTransitionWire,
         erased_at: u64,
     ) -> Result<LifecycleStatus, EvidencePersistenceError> {
-        complete_erasure(&self.store, &self.keys, wire, erased_at).await?;
+        complete_erasure(&self.store, &self.keys, &self.tenant_id, wire, erased_at).await?;
         let record_kind = record_kind_of(&wire.content.target);
         let record_id = record_id_of(&wire.content.target);
         let Some(row) = self
             .store
-            .get_evidence_record(record_kind, &record_id)
+            .get_evidence_record(self.tenant_id.as_str(), record_kind, &record_id)
             .await?
         else {
             return Err(EvidencePersistenceError::ErasureCleanupPending);
@@ -1848,12 +1859,16 @@ impl<S: Store> DurableEvidenceLedger<S> {
         let record_kind = record_kind_of(record);
         let record_id = record_id_of(record);
         for _ in 0..3 {
-            // Stability guard on the unverified head: the journal is append-only,
-            // so equal heads mean the identical journal. Seal and rebuild verify gaps.
-            let before = self.store.journal_head().await?;
+            // Stability guard on the unverified tenant head: the tenant stream is
+            // append-only, so equal heads mean the identical tenant history. Seal and
+            // rebuild verify gaps.
+            let before = self
+                .store
+                .tenant_journal_head(self.tenant_id.as_str())
+                .await?;
             let Some(row) = self
                 .store
-                .get_evidence_record(record_kind, &record_id)
+                .get_evidence_record(self.tenant_id.as_str(), record_kind, &record_id)
                 .await?
             else {
                 return if self.effective_erasure(record) {
@@ -1880,11 +1895,17 @@ impl<S: Store> DurableEvidenceLedger<S> {
                     // Verify the tombstone's keyed service attestation, then authenticate its
                     // erasure coordinates against the signed transition and journal witness by
                     // rebuilding a read-only cut (which must never turn this read into cleanup).
-                    let _ = rebuild_fresh_read_only(&self.store, &self.keys).await?;
+                    let _ =
+                        rebuild_fresh_read_only(&self.store, &self.keys, &self.tenant_id).await?;
                     decode_tombstone(tombstone_bytes, &self.keys)?.retention
                 }
             };
-            if before == self.store.journal_head().await? {
+            if before
+                == self
+                    .store
+                    .tenant_journal_head(self.tenant_id.as_str())
+                    .await?
+            {
                 return Ok(disposition);
             }
         }
@@ -1893,8 +1914,8 @@ impl<S: Store> DurableEvidenceLedger<S> {
         ))
     }
 
-    /// Seal the current durable state into a manifest binding this ledger's tenant, journal high
-    /// water, exact row and binding counts, and a state digest over every stored coordinate. The
+    /// Seal the current durable state into a manifest binding this ledger's tenant, its
+    /// evidence stream's high water, exact row and binding counts, and a state digest
     /// registry holds only verifying keys, so the governor signature is produced by the injected
     /// `sign` closure over the manifest's canonical seal bytes — governance signs, the ledger
     /// never holds a signing key. The returned manifest carries that signature so any holder of
@@ -1904,11 +1925,11 @@ impl<S: Store> DurableEvidenceLedger<S> {
         F: FnOnce(&[u8]) -> String,
     {
         self.require_usable()?;
-        let coordinates = current_state_coordinates(&self.store).await?;
+        let coordinates = current_state_coordinates(&self.store, &self.tenant_id).await?;
         let mut manifest = EvidenceStateManifest {
             schema_version: EVIDENCE_STATE_MANIFEST_SCHEMA.to_owned(),
-            tenant_id: self.governor_tenant_id.clone(),
-            journal_high_water: coordinates.journal_high_water,
+            tenant_id: self.tenant_id.clone(),
+            tenant_evidence_revision: coordinates.tenant_evidence_revision,
             record_count: coordinates.record_count,
             transition_count: coordinates.transition_count,
             delivery_count: coordinates.delivery_count,
@@ -1924,7 +1945,7 @@ impl<S: Store> DurableEvidenceLedger<S> {
     /// tenant is foreign and is refused first; a manifest whose governor signature does not verify
     /// over its own seal bytes is unauthenticated and is refused next — an unsigned or replayed
     /// manifest can never defeat the rollback check below. Only then are the coordinates compared:
-    /// a journal that regressed behind the manifest's high water is a rollback and is refused; a
+    /// a tenant evidence stream that regressed behind the manifest's high water is a rollback and is refused; a
     /// state that no longer reproduces the manifest's digest exactly is stale and is refused.
     /// Neither refusal is recoverable by serving the snapshot: an unavailable snapshot is the only
     /// outcome.
@@ -1940,19 +1961,16 @@ impl<S: Store> DurableEvidenceLedger<S> {
         }
         // Tenant identity is checked before anything else: a manifest sealed for another tenant's
         // ledger is foreign, whatever its coordinates or signature claim.
-        if manifest.tenant_id != self.governor_tenant_id {
+        if manifest.tenant_id != self.tenant_id {
             return Err(EvidencePersistenceError::ForeignManifestRefused);
         }
         // Authenticate the seal under this tenant's governor key before trusting any coordinate,
         // so a forged, unsigned, or replayed manifest is refused rather than compared.
         let seal_bytes = manifest.seal_bytes()?;
-        self.keys.verify_governor_seal(
-            &self.governor_tenant_id,
-            &seal_bytes,
-            &manifest.signature_hex,
-        )?;
-        let coordinates = current_state_coordinates(&self.store).await?;
-        if coordinates.journal_high_water < manifest.journal_high_water {
+        self.keys
+            .verify_governor_seal(&self.tenant_id, &seal_bytes, &manifest.signature_hex)?;
+        let coordinates = current_state_coordinates(&self.store, &self.tenant_id).await?;
+        if coordinates.tenant_evidence_revision < manifest.tenant_evidence_revision {
             return Err(EvidencePersistenceError::RollbackRefused);
         }
         if coordinates.record_count != manifest.record_count
@@ -1980,13 +1998,17 @@ impl<S: Store> DurableEvidenceLedger<S> {
         let record_kind = record_kind_of(record);
         let record_id = record_id_of(record);
         for _ in 0..3 {
-            // Stability guard on the unverified head: the journal is append-only,
-            // so equal heads mean the identical journal. Seal and rebuild verify gaps.
-            let before = self.store.journal_head().await?;
+            // Stability guard on the unverified tenant head: the tenant stream is
+            // append-only, so equal heads mean the identical tenant history. Seal and
+            // rebuild verify gaps.
+            let before = self
+                .store
+                .tenant_journal_head(self.tenant_id.as_str())
+                .await?;
             let durably_erased = self.durably_erased_set().await?;
             let row = self
                 .store
-                .get_evidence_record(record_kind, &record_id)
+                .get_evidence_record(self.tenant_id.as_str(), record_kind, &record_id)
                 .await?;
             if self.effective_erasure(record)
                 || durably_erased.contains(&(record_kind, record_id.clone()))
@@ -2004,7 +2026,12 @@ impl<S: Store> DurableEvidenceLedger<S> {
             let entry = decode_evidence_entry(record_bytes)?;
             authenticate_available_entry(&self.keys, &row, &entry)?;
             authenticate_record_coordinates(&self.store, &row, &entry).await?;
-            if before != self.store.journal_head().await? {
+            if before
+                != self
+                    .store
+                    .tenant_journal_head(self.tenant_id.as_str())
+                    .await?
+            {
                 continue;
             }
             return authorize_inspection(requestor, entry.record.envelope(), &entry.authority);
@@ -2023,11 +2050,18 @@ impl<S: Store> DurableEvidenceLedger<S> {
     ) -> Result<Vec<DerivationLedgerRecord>, EvidencePersistenceError> {
         self.require_usable()?;
         for _ in 0..3 {
-            // Stability guard on the high water: the journal is gapless and
-            // append-only, so equal waters mean the identical journal.
-            let before = self.store.journal_high_water().await?;
-            let (fresh_view, _) = rebuild_fresh_read_only(&self.store, &self.keys).await?;
-            let rows = self.store.list_evidence_records().await?;
+            // Stability guard on the tenant stream's high water: the stream is gapless
+            // and append-only, so equal waters mean the identical tenant history.
+            let before = self
+                .store
+                .tenant_journal_high_water(self.tenant_id.as_str())
+                .await?;
+            let (fresh_view, _) =
+                rebuild_fresh_read_only(&self.store, &self.keys, &self.tenant_id).await?;
+            let rows = self
+                .store
+                .list_evidence_records(self.tenant_id.as_str())
+                .await?;
             let mut derived = Vec::new();
             for row in rows {
                 let EvidencePayload::Available { ref record_bytes } = row.payload else {
@@ -2052,7 +2086,12 @@ impl<S: Store> DurableEvidenceLedger<S> {
                     status,
                 });
             }
-            if before != self.store.journal_high_water().await? {
+            if before
+                != self
+                    .store
+                    .tenant_journal_high_water(self.tenant_id.as_str())
+                    .await?
+            {
                 continue;
             }
             derived.sort_by_key(|record| record.record.record_ref());
@@ -2071,7 +2110,11 @@ impl<S: Store> DurableEvidenceLedger<S> {
         &self,
     ) -> Result<BTreeSet<(&'static str, String)>, EvidencePersistenceError> {
         let mut erased = BTreeSet::new();
-        for row in self.store.list_evidence_transitions().await? {
+        for row in self
+            .store
+            .list_evidence_transitions(self.tenant_id.as_str())
+            .await?
+        {
             let entry = decode_transition_entry(&row.transition_bytes)?;
             authenticate_transition_entry(&self.keys, &row, &entry)?;
             authenticate_transition_coordinates(&self.store, &row, &entry).await?;
@@ -2090,7 +2133,7 @@ impl<S: Store> DurableEvidenceLedger<S> {
     pub(crate) async fn derivation_continuity_roster(
         &self,
     ) -> Result<Option<CanonicalContinuityRosterWire>, EvidencePersistenceError> {
-        open_continuity_roster(&self.store, &self.keys, &self.governor_tenant_id).await
+        open_continuity_roster(&self.store, &self.keys, &self.tenant_id).await
     }
 
     /// Authenticate one crate-owned derivation artifact under this ledger's continuity governor.
@@ -2104,7 +2147,7 @@ impl<S: Store> DurableEvidenceLedger<S> {
         signature_hex: &str,
         signature_sha256: &str,
     ) -> Result<(), EvidencePersistenceError> {
-        if tenant_id != &self.governor_tenant_id {
+        if tenant_id != &self.tenant_id {
             return Err(EvidencePersistenceError::ForeignManifestRefused);
         }
         self.keys.verify_governor_signature(
@@ -2119,16 +2162,20 @@ impl<S: Store> DurableEvidenceLedger<S> {
 /// Complete one erasure against the store: read the available entry, build the minimal
 /// non-reconstructing tombstone, and replace the payload. Idempotent — an already tombstoned
 /// record is left exactly as it is, with no second journal event.
-async fn complete_erasure<S: Store>(
+async fn complete_erasure<S: EvidenceV2Store>(
     store: &S,
     keys: &EvidenceKeyRegistry,
+    tenant_id: &TenantId,
     wire: &EvidenceLifecycleTransitionWire,
     erased_at: u64,
 ) -> Result<(), EvidencePersistenceError> {
     let target = &wire.content.target;
     let record_kind = record_kind_of(target).to_owned();
     let record_id = record_id_of(target);
-    let Some(row) = store.get_evidence_record(&record_kind, &record_id).await? else {
+    let Some(row) = store
+        .get_evidence_record(tenant_id.as_str(), &record_kind, &record_id)
+        .await?
+    else {
         return Err(corrupt(format!(
             "erasure target {record_kind}/{record_id} is not stored"
         )));
@@ -2167,6 +2214,7 @@ async fn complete_erasure<S: Store>(
     let tombstone_bytes = serde_json::to_vec(&tombstone).map_err(serialization_error)?;
     store
         .erase_evidence_record(&EvidenceErasureRequest {
+            tenant_id: tenant_id.as_str().to_owned(),
             record_kind,
             record_id,
             erasure_transition_id: wire.content.transition_id.as_str().to_owned(),
@@ -2224,10 +2272,12 @@ fn decode_tombstone(
     Ok(tombstone)
 }
 
-/// Read the complete gapless journal. Returns the high-water sequence and every record. The
-/// sequence must start at 1 and increment by exactly 1 with no gap and no repeat: an excised or
-/// reordered middle row means history was truncated or tampered with, and is refused rather than
-/// read past, so a rebuild or manifest derivation can never silently accept a hole.
+/// Read one tenant's complete gapless evidence stream. The tenant-scoped sequence must
+/// start at 1 and increment by exactly 1 with no gap and no repeat: an excised or
+/// reordered middle row means the partition's history was truncated or tampered with,
+/// and is refused rather than read past, so a rebuild or manifest derivation can never
+/// silently accept a hole. Foreign-tenant and non-evidence events can never legitimately
+/// occupy this stream — a row that claims one is store corruption and is refused.
 /// Everything rebuild derives from the journal, collected while paging so the full
 /// event list is never retained. Only identities and witness digests accumulate; the
 /// byte-heavy row payloads stay in the row lists rebuild already holds.
@@ -2242,31 +2292,47 @@ struct JournalWitnesses {
     erasure_witness: BTreeMap<(String, String), (String, String)>,
 }
 
-async fn read_journal_witnesses<S: Store>(
+async fn read_journal_witnesses<S: EngineArtifactStore + EvidenceV2Store>(
     store: &S,
+    tenant_id: &TenantId,
 ) -> Result<JournalWitnesses, EvidencePersistenceError> {
     let mut witnesses = JournalWitnesses::default();
     let mut after = 0u64;
-    // Gapless from 1, checked incrementally: the expected sequence advances per event
-    // across page boundaries, so a hole refuses with the same report as a whole-journal
-    // read, on the page that contains it.
+    // Gapless from 1, checked incrementally: the expected tenant sequence advances per
+    // event across page boundaries, so a hole refuses with the same report as a
+    // whole-stream read, on the page that contains it.
     let mut expected = 1u64;
     loop {
-        let page = store.journal(after, JOURNAL_PAGE).await?;
+        let page = store
+            .tenant_journal(tenant_id.as_str(), after, JOURNAL_PAGE)
+            .await?;
         let short = page.len() < JOURNAL_PAGE;
-        for record in &page {
-            if record.sequence != expected {
+        for wrapped in &page {
+            if wrapped.tenant_sequence != expected {
                 return Err(corrupt(format!(
-                    "journal is not gapless: expected sequence {expected}, found {}",
-                    record.sequence
+                    "tenant journal is not gapless: expected sequence {expected}, found {}",
+                    wrapped.tenant_sequence
                 )));
             }
             expected += 1;
+            // The tenant stream holds exactly this tenant's evidence events: a row that
+            // carries no tenant identity or another tenant's identity means the store
+            // partitioned a foreign commit into this stream, and the read refuses.
+            let event_tenant = wrapped.record.event.tenant_id().ok_or_else(|| {
+                corrupt("tenant journal stream holds an event with no tenant identity".to_owned())
+            })?;
+            if event_tenant != tenant_id.as_str() {
+                return Err(corrupt(format!(
+                    "tenant journal stream holds an event for tenant {event_tenant}"
+                )));
+            }
+            let record = &wrapped.record;
             match &record.event {
                 StoreEvent::EvidenceRecordStored {
                     record_kind,
                     record_id,
                     record_sha256,
+                    ..
                 } => {
                     witnesses
                         .records
@@ -2281,11 +2347,12 @@ async fn read_journal_witnesses<S: Store>(
                     transition_sha256,
                     target_kind,
                     target_id,
+                    ..
                 } => {
                     witnesses.transitions.insert(transition_id.clone());
                     witnesses
                         .sequence_of
-                        .insert(transition_id.clone(), record.sequence);
+                        .insert(transition_id.clone(), wrapped.tenant_sequence);
                     witnesses.transition_witness.insert(
                         transition_id.clone(),
                         (
@@ -2300,6 +2367,7 @@ async fn read_journal_witnesses<S: Store>(
                     record_id,
                     erasure_transition_id,
                     tombstone_sha256,
+                    ..
                 } => {
                     witnesses
                         .erasures
@@ -2309,11 +2377,18 @@ async fn read_journal_witnesses<S: Store>(
                         (erasure_transition_id.clone(), tombstone_sha256.clone()),
                     );
                 }
-                _ => {}
+                // Roster replacements live in the tenant stream but carry no evidence
+                // witness the rebuild cross-checks.
+                StoreEvent::ContinuityRosterReplaced { .. } => {}
+                _ => {
+                    return Err(corrupt(
+                        "tenant journal stream holds a non-evidence event".to_owned(),
+                    ));
+                }
             }
         }
         if let Some(last) = page.last() {
-            after = last.sequence;
+            after = last.tenant_sequence;
         }
         if short {
             break;
@@ -2331,20 +2406,23 @@ enum PendingErasureMode {
 /// Rebuild the admission view from durable truth: re-verify every stored signature and re-run
 /// every Section 6 gate under `keys`, revalidate every available record at its stamped ingestion
 /// instant, restore erased records from their tombstones, replay every stored transition in
-/// journal order, optionally complete pending erasures, and cross-check rows against the gapless journal in
-/// BOTH directions and against the delivery bindings. A restart is at least as strict as
-/// admission: a missing or tampered signature, a failed gate, a resurrected erasure, a journal
-/// hole, a stored row without its event, or a journaled event without its row all refuse the
-/// rebuild; nothing is validated away. Returns the greatest ingestion time durable in the store —
-/// the high water a reopened ledger's own clock must not regress behind.
-async fn rebuild<S: Store>(
+/// journal order, optionally complete pending erasures, and cross-check rows against the gapless
+/// tenant evidence stream in BOTH directions and against the delivery bindings. All reads —
+/// rows and journal alike — are scoped to `tenant_id`'s partition, so rebuilding one tenant
+/// never scans another's events. A restart is at least as strict as admission: a missing or
+/// tampered signature, a failed gate, a resurrected erasure, a journal hole, a stored row without
+/// its event, or a journaled event without its row all refuse the rebuild; nothing is validated
+/// away. Returns the greatest ingestion time durable in the store — the high water a reopened
+/// ledger's own clock must not regress behind.
+async fn rebuild<S: EngineArtifactStore + EvidenceV2Store>(
     store: &S,
     keys: &EvidenceKeyRegistry,
+    tenant_id: &TenantId,
     view: &mut UnifiedEvidenceLedger,
     pending_erasure_mode: PendingErasureMode,
 ) -> Result<u64, EvidencePersistenceError> {
-    let records = store.list_evidence_records().await?;
-    let transitions = store.list_evidence_transitions().await?;
+    let records = store.list_evidence_records(tenant_id.as_str()).await?;
+    let transitions = store.list_evidence_transitions(tenant_id.as_str()).await?;
 
     // Read the gapless journal FIRST (C-A, W-F). Same-instant transitions replay in journal
     // order, not by a caller-chosen identifier, and every cross-check below needs the journal;
@@ -2358,7 +2436,7 @@ async fn rebuild<S: Store>(
         record_witness: journal_record_witness,
         transition_witness: journal_transition_witness,
         erasure_witness: journal_erasure_witness,
-    } = read_journal_witnesses(store).await?;
+    } = read_journal_witnesses(store, tenant_id).await?;
 
     let mut max_ingested_at: u64 = 0;
 
@@ -2777,8 +2855,14 @@ async fn rebuild<S: Store>(
                         ))
                     })?;
                 if pending_erasure_mode == PendingErasureMode::Complete {
-                    complete_erasure(store, keys, &erasure.wire, erasure.ingested_at_unix_seconds)
-                        .await?;
+                    complete_erasure(
+                        store,
+                        keys,
+                        tenant_id,
+                        &erasure.wire,
+                        erasure.ingested_at_unix_seconds,
+                    )
+                    .await?;
                     tombstoned = true;
                 }
             }
@@ -2793,8 +2877,8 @@ async fn rebuild<S: Store>(
     // is re-read through the same gapless check, so a completion that somehow broke sequencing is
     // still refused.
     let (records, journaled_erasures) = if tombstoned {
-        let records = store.list_evidence_records().await?;
-        let witnesses = read_journal_witnesses(store).await?;
+        let records = store.list_evidence_records(tenant_id.as_str()).await?;
+        let witnesses = read_journal_witnesses(store, tenant_id).await?;
         (records, witnesses.erasures)
     } else {
         (records, journaled_erasures)
@@ -2905,22 +2989,25 @@ async fn rebuild<S: Store>(
 
     Ok(max_ingested_at)
 }
-
 /// Rebuild only from a journal-stable cut. Store adapters make each transition row, delivery
 /// binding, record revision, and journal event atomic, while this sandwich prevents an opener
 /// from combining two separately observed committed cuts.
-async fn rebuild_fresh_stable_with_mode<S: Store>(
+async fn rebuild_fresh_stable_with_mode<S: EngineArtifactStore + EvidenceV2Store>(
     store: &S,
     keys: &EvidenceKeyRegistry,
+    tenant_id: &TenantId,
     pending_erasure_mode: PendingErasureMode,
 ) -> Result<(UnifiedEvidenceLedger, u64, u64), EvidencePersistenceError> {
     for _ in 0..3 {
-        // Stability guard on the high water: the journal is gapless and
-        // append-only, so equal waters mean the identical journal.
-        let before = store.journal_high_water().await?;
+        // Stability guard on the tenant stream's high water: the tenant-scoped
+        // sequence is gapless and append-only, so equal waters mean the identical
+        // tenant history. Unrelated commits — other tenants' evidence, service
+        // snapshots — never move the water, so a routine commit elsewhere can no
+        // longer churn a rebuild into an unbounded retry.
+        let before = store.tenant_journal_high_water(tenant_id.as_str()).await?;
         let mut view = UnifiedEvidenceLedger::new();
-        let rebuilt = rebuild(store, keys, &mut view, pending_erasure_mode).await;
-        let after = store.journal_high_water().await?;
+        let rebuilt = rebuild(store, keys, tenant_id, &mut view, pending_erasure_mode).await;
+        let after = store.tenant_journal_high_water(tenant_id.as_str()).await?;
         if before != after {
             continue;
         }
@@ -2932,29 +3019,39 @@ async fn rebuild_fresh_stable_with_mode<S: Store>(
     ))
 }
 
-async fn rebuild_fresh_stable<S: Store>(
+async fn rebuild_fresh_stable<S: EngineArtifactStore + EvidenceV2Store>(
     store: &S,
     keys: &EvidenceKeyRegistry,
+    tenant_id: &TenantId,
 ) -> Result<(UnifiedEvidenceLedger, u64, u64), EvidencePersistenceError> {
-    rebuild_fresh_stable_with_mode(store, keys, PendingErasureMode::Complete).await
+    rebuild_fresh_stable_with_mode(store, keys, tenant_id, PendingErasureMode::Complete).await
 }
 
-async fn rebuild_fresh_read_only_stable<S: Store>(
+async fn rebuild_fresh_read_only_stable<S: EngineArtifactStore + EvidenceV2Store>(
     store: &S,
     keys: &EvidenceKeyRegistry,
+    tenant_id: &TenantId,
 ) -> Result<(UnifiedEvidenceLedger, u64, u64), EvidencePersistenceError> {
-    rebuild_fresh_stable_with_mode(store, keys, PendingErasureMode::ReadOnly).await
+    rebuild_fresh_stable_with_mode(store, keys, tenant_id, PendingErasureMode::ReadOnly).await
 }
 
 /// Authenticate and replay durable truth without turning a read into erasure cleanup. Pending
 /// erasures remain represented as Erased in the fresh lifecycle view, while all replay, journal,
 /// witness, and delivery-binding cross-checks still run.
-async fn rebuild_fresh_read_only<S: Store>(
+async fn rebuild_fresh_read_only<S: EngineArtifactStore + EvidenceV2Store>(
     store: &S,
     keys: &EvidenceKeyRegistry,
+    tenant_id: &TenantId,
 ) -> Result<(UnifiedEvidenceLedger, u64), EvidencePersistenceError> {
     let mut view = UnifiedEvidenceLedger::new();
-    let max_ingested_at = rebuild(store, keys, &mut view, PendingErasureMode::ReadOnly).await?;
+    let max_ingested_at = rebuild(
+        store,
+        keys,
+        tenant_id,
+        &mut view,
+        PendingErasureMode::ReadOnly,
+    )
+    .await?;
     Ok((view, max_ingested_at))
 }
 
@@ -2988,9 +3085,10 @@ mod tests {
         OperatorPrincipal,
     };
     use ratahq_store::{
-        AtomicServiceOperationOutcome, InMemoryStore, JournalRecord, OperationKey, OperationRecord,
-        SealedServiceSnapshot, ServiceOperationWrite, SnapshotRevision, StoredEvidenceRecord,
-        StoredEvidenceTransition, StoredServiceSnapshot,
+        AtomicServiceOperationOutcome, ContributionLedgerStore, InMemoryStore, JournalRecord,
+        OperationKey, OperationRecord, SealedServiceSnapshot, ServiceOperationWrite,
+        ServiceStateStore, SnapshotRevision, StoredEvidenceRecord, StoredEvidenceTransition,
+        StoredServiceSnapshot, TenantJournalRecord,
     };
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -3438,9 +3536,152 @@ mod tests {
                 transition_barrier: None,
             }
         }
-    }
 
-    impl Store for FaultInjectedStore {
+        /// Apply every configured journal tamper to one record. Both journal surfaces —
+        /// the global `journal` and the tenant-scoped `tenant_journal` — run the same
+        /// per-record corruption so a tamper scenario behaves identically whichever
+        /// reader consumes the event.
+        async fn tamper_journal_record(
+            &self,
+            record: &mut JournalRecord,
+        ) -> Result<(), StoreError> {
+            match self.journal_tamper {
+                JournalTamper::None => {}
+                JournalTamper::RecordKind => {
+                    if let StoreEvent::EvidenceRecordStored { record_kind, .. } = &mut record.event
+                    {
+                        *record_kind = "tampered-kind".to_owned();
+                    }
+                }
+                JournalTamper::RecordId => {
+                    if let StoreEvent::EvidenceRecordStored { record_id, .. } = &mut record.event {
+                        *record_id = "tampered-record".to_owned();
+                    }
+                }
+                JournalTamper::RecordSha256 => {
+                    if let StoreEvent::EvidenceRecordStored { record_sha256, .. } =
+                        &mut record.event
+                    {
+                        *record_sha256 = format!("sha256:{}", "0".repeat(64));
+                    }
+                }
+                JournalTamper::TransitionId => {
+                    if let StoreEvent::EvidenceTransitionStored { transition_id, .. } =
+                        &mut record.event
+                    {
+                        *transition_id = "tampered-transition".to_owned();
+                    }
+                }
+                JournalTamper::TransitionSha256 => {
+                    if let StoreEvent::EvidenceTransitionStored {
+                        transition_sha256, ..
+                    } = &mut record.event
+                    {
+                        *transition_sha256 = format!("sha256:{}", "0".repeat(64));
+                    }
+                }
+                JournalTamper::TransitionTargetKind => {
+                    if let StoreEvent::EvidenceTransitionStored { target_kind, .. } =
+                        &mut record.event
+                    {
+                        *target_kind = "tampered-kind".to_owned();
+                    }
+                }
+                JournalTamper::TransitionTargetId => {
+                    if let StoreEvent::EvidenceTransitionStored { target_id, .. } =
+                        &mut record.event
+                    {
+                        *target_id = "tampered-record".to_owned();
+                    }
+                }
+                JournalTamper::ErasureRecordKind => {
+                    if let StoreEvent::EvidenceRecordErased { record_kind, .. } = &mut record.event
+                    {
+                        *record_kind = "tampered-kind".to_owned();
+                    }
+                }
+                JournalTamper::ErasureRecordId => {
+                    if let StoreEvent::EvidenceRecordErased { record_id, .. } = &mut record.event {
+                        *record_id = "tampered-record".to_owned();
+                    }
+                }
+                JournalTamper::ErasureTransitionId => {
+                    if let StoreEvent::EvidenceRecordErased {
+                        erasure_transition_id,
+                        ..
+                    } = &mut record.event
+                    {
+                        *erasure_transition_id = "tampered-erasure-transition".to_owned();
+                    }
+                }
+                JournalTamper::ErasureExistingTransitionId => {
+                    if let StoreEvent::EvidenceRecordErased {
+                        erasure_transition_id,
+                        ..
+                    } = &mut record.event
+                    {
+                        *erasure_transition_id = "transition-withdraw".to_owned();
+                    }
+                }
+                JournalTamper::TombstoneSha256 => {
+                    if let StoreEvent::EvidenceRecordErased {
+                        tombstone_sha256, ..
+                    } = &mut record.event
+                    {
+                        *tombstone_sha256 = format!("sha256:{}", "0".repeat(64));
+                    }
+                }
+            }
+            if self.tamper_tombstone_transition_id
+                && let StoreEvent::EvidenceRecordErased {
+                    tenant_id,
+                    record_kind,
+                    record_id,
+                    tombstone_sha256,
+                    ..
+                } = &mut record.event
+            {
+                let row = self
+                    .inner
+                    .get_evidence_record(tenant_id, record_kind, record_id)
+                    .await?;
+                if let Some(ratahq_store::StoredEvidenceRecord {
+                    payload: EvidencePayload::Erased { tombstone_bytes },
+                    ..
+                }) = row
+                {
+                    let mut tombstone: EvidenceTombstone =
+                        serde_json::from_slice(&tombstone_bytes).unwrap();
+                    if let RetentionDisposition::Erased {
+                        erasure_transition_id,
+                        ..
+                    } = &mut tombstone.retention
+                    {
+                        *erasure_transition_id = id("transition-withdraw", TransitionId::new);
+                    }
+                    *tombstone_sha256 = sha256_hex(&serde_json::to_vec(&tombstone).unwrap());
+                }
+            }
+            if let Some((_tamper, enabled)) = &self.tombstone_tamper
+                && enabled.load(Ordering::SeqCst)
+                && let StoreEvent::EvidenceRecordErased {
+                    tenant_id,
+                    record_kind,
+                    record_id,
+                    tombstone_sha256,
+                    ..
+                } = &mut record.event
+                && let Some(row) = self
+                    .inner
+                    .get_evidence_record(tenant_id, record_kind, record_id)
+                    .await?
+            {
+                *tombstone_sha256 = row.tombstone_sha256.clone().unwrap();
+            }
+            Ok(())
+        }
+    }
+    impl EngineArtifactStore for FaultInjectedStore {
         async fn put_roster(&self, roster: &FirstPartyControlRoster) -> Result<(), StoreError> {
             self.inner.put_roster(roster).await
         }
@@ -3450,94 +3691,6 @@ mod tests {
             operator: &OperatorPrincipal,
         ) -> Result<Option<FirstPartyControlRoster>, StoreError> {
             self.inner.get_roster(operator).await
-        }
-
-        async fn put_service_snapshot(
-            &self,
-            operator: &OperatorPrincipal,
-            snapshot: &SealedServiceSnapshot,
-            expected: Option<SnapshotRevision>,
-        ) -> Result<SnapshotRevision, StoreError> {
-            self.inner
-                .put_service_snapshot(operator, snapshot, expected)
-                .await
-        }
-
-        async fn get_service_snapshot(
-            &self,
-            operator: &OperatorPrincipal,
-        ) -> Result<Option<StoredServiceSnapshot>, StoreError> {
-            self.inner.get_service_snapshot(operator).await
-        }
-
-        async fn put_service_snapshot_and_operation(
-            &self,
-            operator: &OperatorPrincipal,
-            write: ServiceOperationWrite<'_>,
-        ) -> Result<AtomicServiceOperationOutcome, StoreError> {
-            self.inner
-                .put_service_snapshot_and_operation(operator, write)
-                .await
-        }
-
-        async fn list_contribution_records(
-            &self,
-            operator: &OperatorPrincipal,
-        ) -> Result<Vec<ratahq_store::StoredContributionRecord>, StoreError> {
-            self.inner.list_contribution_records(operator).await
-        }
-
-        async fn contribution_chain_head(
-            &self,
-            operator: &OperatorPrincipal,
-        ) -> Result<Option<ratahq_store::ContributionChainHead>, StoreError> {
-            self.inner.contribution_chain_head(operator).await
-        }
-
-        async fn latest_contribution_record(
-            &self,
-            operator: &OperatorPrincipal,
-            kind: ratahq_store::ContributionRecordKind,
-            record_key: &str,
-        ) -> Result<Option<ratahq_store::StoredContributionRecord>, StoreError> {
-            self.inner
-                .latest_contribution_record(operator, kind, record_key)
-                .await
-        }
-
-        async fn first_contribution_record_in_scope(
-            &self,
-            operator: &OperatorPrincipal,
-            kind: ratahq_store::ContributionRecordKind,
-            scope_key: &str,
-        ) -> Result<Option<ratahq_store::StoredContributionRecord>, StoreError> {
-            self.inner
-                .first_contribution_record_in_scope(operator, kind, scope_key)
-                .await
-        }
-
-        async fn contribution_projection(
-            &self,
-            operator: &OperatorPrincipal,
-            query: &ratahq_store::ContributionProjectionQuery,
-        ) -> Result<ratahq_store::ContributionProjectionPage, StoreError> {
-            self.inner.contribution_projection(operator, query).await
-        }
-
-        async fn get_operation(
-            &self,
-            operator: &OperatorPrincipal,
-            key: &OperationKey,
-        ) -> Result<Option<OperationRecord>, StoreError> {
-            self.inner.get_operation(operator, key).await
-        }
-
-        async fn get_operation_by_id(
-            &self,
-            operator: &OperatorPrincipal,
-            operation_id: &str,
-        ) -> Result<Option<OperationRecord>, StoreError> {
-            self.inner.get_operation_by_id(operator, operation_id).await
         }
 
         async fn put_snapshot(&self, snapshot: &ObservationSnapshot) -> Result<(), StoreError> {
@@ -3586,179 +3739,106 @@ mod tests {
             limit: usize,
         ) -> Result<Vec<JournalRecord>, StoreError> {
             let mut records = self.inner.journal(after_sequence, limit).await?;
-            match self.journal_tamper {
-                JournalTamper::None => {}
-                JournalTamper::RecordKind => {
-                    for record in &mut records {
-                        if let StoreEvent::EvidenceRecordStored { record_kind, .. } =
-                            &mut record.event
-                        {
-                            *record_kind = "tampered-kind".to_owned();
-                        }
-                    }
-                }
-                JournalTamper::RecordId => {
-                    for record in &mut records {
-                        if let StoreEvent::EvidenceRecordStored { record_id, .. } =
-                            &mut record.event
-                        {
-                            *record_id = "tampered-record".to_owned();
-                        }
-                    }
-                }
-                JournalTamper::RecordSha256 => {
-                    for record in &mut records {
-                        if let StoreEvent::EvidenceRecordStored { record_sha256, .. } =
-                            &mut record.event
-                        {
-                            *record_sha256 = format!("sha256:{}", "0".repeat(64));
-                        }
-                    }
-                }
-                JournalTamper::TransitionId => {
-                    for record in &mut records {
-                        if let StoreEvent::EvidenceTransitionStored { transition_id, .. } =
-                            &mut record.event
-                        {
-                            *transition_id = "tampered-transition".to_owned();
-                        }
-                    }
-                }
-                JournalTamper::TransitionSha256 => {
-                    for record in &mut records {
-                        if let StoreEvent::EvidenceTransitionStored {
-                            transition_sha256, ..
-                        } = &mut record.event
-                        {
-                            *transition_sha256 = format!("sha256:{}", "0".repeat(64));
-                        }
-                    }
-                }
-                JournalTamper::TransitionTargetKind => {
-                    for record in &mut records {
-                        if let StoreEvent::EvidenceTransitionStored { target_kind, .. } =
-                            &mut record.event
-                        {
-                            *target_kind = "tampered-kind".to_owned();
-                        }
-                    }
-                }
-                JournalTamper::TransitionTargetId => {
-                    for record in &mut records {
-                        if let StoreEvent::EvidenceTransitionStored { target_id, .. } =
-                            &mut record.event
-                        {
-                            *target_id = "tampered-record".to_owned();
-                        }
-                    }
-                }
-                JournalTamper::ErasureRecordKind => {
-                    for record in &mut records {
-                        if let StoreEvent::EvidenceRecordErased { record_kind, .. } =
-                            &mut record.event
-                        {
-                            *record_kind = "tampered-kind".to_owned();
-                        }
-                    }
-                }
-                JournalTamper::ErasureRecordId => {
-                    for record in &mut records {
-                        if let StoreEvent::EvidenceRecordErased { record_id, .. } =
-                            &mut record.event
-                        {
-                            *record_id = "tampered-record".to_owned();
-                        }
-                    }
-                }
-                JournalTamper::ErasureTransitionId => {
-                    for record in &mut records {
-                        if let StoreEvent::EvidenceRecordErased {
-                            erasure_transition_id,
-                            ..
-                        } = &mut record.event
-                        {
-                            *erasure_transition_id = "tampered-erasure-transition".to_owned();
-                        }
-                    }
-                }
-                JournalTamper::ErasureExistingTransitionId => {
-                    for record in &mut records {
-                        if let StoreEvent::EvidenceRecordErased {
-                            erasure_transition_id,
-                            ..
-                        } = &mut record.event
-                        {
-                            *erasure_transition_id = "transition-withdraw".to_owned();
-                        }
-                    }
-                }
-                JournalTamper::TombstoneSha256 => {
-                    for record in &mut records {
-                        if let StoreEvent::EvidenceRecordErased {
-                            tombstone_sha256, ..
-                        } = &mut record.event
-                        {
-                            *tombstone_sha256 = format!("sha256:{}", "0".repeat(64));
-                        }
-                    }
-                }
-            }
-            if self.tamper_tombstone_transition_id {
-                let rows = self.inner.list_evidence_records().await?;
-                for record in &mut records {
-                    if let StoreEvent::EvidenceRecordErased {
-                        record_kind,
-                        record_id,
-                        tombstone_sha256,
-                        ..
-                    } = &mut record.event
-                    {
-                        let row = rows.iter().find(|row| {
-                            row.record_kind == *record_kind && row.record_id == *record_id
-                        });
-                        if let Some(ratahq_store::StoredEvidenceRecord {
-                            payload: EvidencePayload::Erased { tombstone_bytes },
-                            ..
-                        }) = row
-                        {
-                            let mut tombstone: EvidenceTombstone =
-                                serde_json::from_slice(tombstone_bytes).unwrap();
-                            if let RetentionDisposition::Erased {
-                                erasure_transition_id,
-                                ..
-                            } = &mut tombstone.retention
-                            {
-                                *erasure_transition_id =
-                                    id("transition-withdraw", TransitionId::new);
-                            }
-                            *tombstone_sha256 =
-                                sha256_hex(&serde_json::to_vec(&tombstone).unwrap());
-                        }
-                    }
-                }
-            }
-            if let Some((_tamper, enabled)) = &self.tombstone_tamper
-                && enabled.load(Ordering::SeqCst)
-            {
-                let rows = self.list_evidence_records().await?;
-                for record in &mut records {
-                    if let StoreEvent::EvidenceRecordErased {
-                        record_kind,
-                        record_id,
-                        tombstone_sha256,
-                        ..
-                    } = &mut record.event
-                        && let Some(row) = rows.iter().find(|row| {
-                            row.record_kind == *record_kind && row.record_id == *record_id
-                        })
-                    {
-                        *tombstone_sha256 = row.tombstone_sha256.clone().unwrap();
-                    }
-                }
+            for record in &mut records {
+                self.tamper_journal_record(record).await?;
             }
             Ok(records)
         }
+    }
 
+    impl ServiceStateStore for FaultInjectedStore {
+        async fn put_service_snapshot(
+            &self,
+            operator: &OperatorPrincipal,
+            snapshot: &SealedServiceSnapshot,
+            expected: Option<SnapshotRevision>,
+        ) -> Result<SnapshotRevision, StoreError> {
+            self.inner
+                .put_service_snapshot(operator, snapshot, expected)
+                .await
+        }
+
+        async fn get_service_snapshot(
+            &self,
+            operator: &OperatorPrincipal,
+        ) -> Result<Option<StoredServiceSnapshot>, StoreError> {
+            self.inner.get_service_snapshot(operator).await
+        }
+
+        async fn put_service_snapshot_and_operation(
+            &self,
+            operator: &OperatorPrincipal,
+            write: ServiceOperationWrite<'_>,
+        ) -> Result<AtomicServiceOperationOutcome, StoreError> {
+            self.inner
+                .put_service_snapshot_and_operation(operator, write)
+                .await
+        }
+
+        async fn get_operation(
+            &self,
+            operator: &OperatorPrincipal,
+            key: &OperationKey,
+        ) -> Result<Option<OperationRecord>, StoreError> {
+            self.inner.get_operation(operator, key).await
+        }
+
+        async fn get_operation_by_id(
+            &self,
+            operator: &OperatorPrincipal,
+            operation_id: &str,
+        ) -> Result<Option<OperationRecord>, StoreError> {
+            self.inner.get_operation_by_id(operator, operation_id).await
+        }
+    }
+
+    impl ContributionLedgerStore for FaultInjectedStore {
+        async fn list_contribution_records(
+            &self,
+            operator: &OperatorPrincipal,
+        ) -> Result<Vec<ratahq_store::StoredContributionRecord>, StoreError> {
+            self.inner.list_contribution_records(operator).await
+        }
+
+        async fn contribution_chain_head(
+            &self,
+            operator: &OperatorPrincipal,
+        ) -> Result<Option<ratahq_store::ContributionChainHead>, StoreError> {
+            self.inner.contribution_chain_head(operator).await
+        }
+
+        async fn latest_contribution_record(
+            &self,
+            operator: &OperatorPrincipal,
+            kind: ratahq_store::ContributionRecordKind,
+            record_key: &str,
+        ) -> Result<Option<ratahq_store::StoredContributionRecord>, StoreError> {
+            self.inner
+                .latest_contribution_record(operator, kind, record_key)
+                .await
+        }
+
+        async fn first_contribution_record_in_scope(
+            &self,
+            operator: &OperatorPrincipal,
+            kind: ratahq_store::ContributionRecordKind,
+            scope_key: &str,
+        ) -> Result<Option<ratahq_store::StoredContributionRecord>, StoreError> {
+            self.inner
+                .first_contribution_record_in_scope(operator, kind, scope_key)
+                .await
+        }
+
+        async fn contribution_projection(
+            &self,
+            operator: &OperatorPrincipal,
+            query: &ratahq_store::ContributionProjectionQuery,
+        ) -> Result<ratahq_store::ContributionProjectionPage, StoreError> {
+            self.inner.contribution_projection(operator, query).await
+        }
+    }
+
+    impl EvidenceV2Store for FaultInjectedStore {
         async fn put_evidence_record(
             &self,
             envelope: &EvidenceRecordEnvelope,
@@ -3779,12 +3859,13 @@ mod tests {
 
         async fn get_evidence_record(
             &self,
+            tenant_id: &str,
             record_kind: &str,
             record_id: &str,
         ) -> Result<Option<StoredEvidenceRecord>, StoreError> {
             let mut row = self
                 .inner
-                .get_evidence_record(record_kind, record_id)
+                .get_evidence_record(tenant_id, record_kind, record_id)
                 .await?;
             if let (Some(row), Some((tamper, enabled))) = (&mut row, &self.tombstone_tamper)
                 && enabled.load(Ordering::SeqCst)
@@ -3796,7 +3877,10 @@ mod tests {
             Ok(row)
         }
 
-        async fn list_evidence_records(&self) -> Result<Vec<StoredEvidenceRecord>, StoreError> {
+        async fn list_evidence_records(
+            &self,
+            tenant_id: &str,
+        ) -> Result<Vec<StoredEvidenceRecord>, StoreError> {
             if let Some(interleave) = &self.read_interleave
                 && interleave.active.load(Ordering::SeqCst)
                 && interleave.list_calls.fetch_add(1, Ordering::SeqCst) == 0
@@ -3806,7 +3890,7 @@ mod tests {
                     tokio::task::yield_now().await;
                 }
             }
-            let mut rows = self.inner.list_evidence_records().await?;
+            let mut rows = self.inner.list_evidence_records(tenant_id).await?;
             if self.tamper_listed_tombstone_sha256 {
                 for row in &mut rows {
                     if row.tombstone_sha256.is_some() {
@@ -3877,15 +3961,19 @@ mod tests {
 
         async fn get_evidence_transition(
             &self,
+            tenant_id: &str,
             transition_id: &str,
         ) -> Result<Option<StoredEvidenceTransition>, StoreError> {
-            self.inner.get_evidence_transition(transition_id).await
+            self.inner
+                .get_evidence_transition(tenant_id, transition_id)
+                .await
         }
 
         async fn list_evidence_transitions(
             &self,
+            tenant_id: &str,
         ) -> Result<Vec<StoredEvidenceTransition>, StoreError> {
-            let mut rows = self.inner.list_evidence_transitions().await?;
+            let mut rows = self.inner.list_evidence_transitions(tenant_id).await?;
             if self
                 .tamper_listed_transition_after_open
                 .as_ref()
@@ -3941,6 +4029,32 @@ mod tests {
                 return Ok(None);
             }
             self.inner.get_continuity_roster(tenant_id).await
+        }
+
+        async fn tenant_journal(
+            &self,
+            tenant_id: &str,
+            after_tenant_sequence: u64,
+            limit: usize,
+        ) -> Result<Vec<TenantJournalRecord>, StoreError> {
+            let mut records = self
+                .inner
+                .tenant_journal(tenant_id, after_tenant_sequence, limit)
+                .await?;
+            for wrapped in &mut records {
+                self.tamper_journal_record(&mut wrapped.record).await?;
+            }
+            Ok(records)
+        }
+
+        async fn tenant_journal_high_water(&self, tenant_id: &str) -> Result<u64, StoreError> {
+            // Tamper modes rewrite event content, never the sequence run, so the
+            // inner high water is the tampered view's high water too.
+            self.inner.tenant_journal_high_water(tenant_id).await
+        }
+
+        async fn tenant_journal_head(&self, tenant_id: &str) -> Result<u64, StoreError> {
+            self.inner.tenant_journal_head(tenant_id).await
         }
     }
 
@@ -4014,7 +4128,7 @@ mod tests {
             .unwrap();
 
         let row = store
-            .get_evidence_record("typed-interaction-event", "event-1")
+            .get_evidence_record("tenant-1", "typed-interaction-event", "event-1")
             .await
             .unwrap()
             .unwrap();
@@ -4070,8 +4184,17 @@ mod tests {
                 .await,
             Err(EvidencePersistenceError::IngestionTimeRegressed)
         ));
-        assert_eq!(store.list_evidence_records().await.unwrap().len(), 1);
-        assert!(store.list_evidence_transitions().await.unwrap().is_empty());
+        assert_eq!(
+            store.list_evidence_records("tenant-1").await.unwrap().len(),
+            1
+        );
+        assert!(
+            store
+                .list_evidence_transitions("tenant-1")
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(regressed.view().record_count(), 1);
 
         // An equal instant is not a regression: the high water is inclusive.
@@ -4109,7 +4232,13 @@ mod tests {
             ledger.admit(default_submission(wire, signature_hex)).await,
             Err(EvidencePersistenceError::UnknownSigner)
         ));
-        assert!(store.list_evidence_records().await.unwrap().is_empty());
+        assert!(
+            store
+                .list_evidence_records("tenant-1")
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         // Malformed signature encoding.
         let keys = registry(&[("actor-1", &signing)]);
@@ -4144,7 +4273,13 @@ mod tests {
             ledger.admit(submission).await,
             Err(EvidencePersistenceError::SignatureVerificationFailed)
         ));
-        assert!(store.list_evidence_records().await.unwrap().is_empty());
+        assert!(
+            store
+                .list_evidence_records("tenant-1")
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -4206,7 +4341,13 @@ mod tests {
             Err(EvidencePersistenceError::PropagatedProvenanceRefused)
         ));
         // Anti-circularity invariant 4: nothing reaches the store.
-        assert!(store.list_evidence_records().await.unwrap().is_empty());
+        assert!(
+            store
+                .list_evidence_records("tenant-1")
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         // A transition carries the same refusal.
         let (wire, signature_hex) =
@@ -4578,7 +4719,7 @@ mod tests {
 
         // The payload is now a non-reconstructing tombstone; identity and digest survive.
         let row = store
-            .get_evidence_record("typed-interaction-event", "event-1")
+            .get_evidence_record("tenant-1", "typed-interaction-event", "event-1")
             .await
             .unwrap()
             .unwrap();
@@ -4693,7 +4834,7 @@ mod tests {
         // The record is still available before the rebuild finishes the erasure.
         assert!(matches!(
             store
-                .get_evidence_record("typed-interaction-event", "event-1")
+                .get_evidence_record("tenant-1", "typed-interaction-event", "event-1")
                 .await
                 .unwrap()
                 .unwrap()
@@ -4710,7 +4851,7 @@ mod tests {
             Some(LifecycleStatus::Erased)
         );
         let completed = store
-            .get_evidence_record("typed-interaction-event", "event-1")
+            .get_evidence_record("tenant-1", "typed-interaction-event", "event-1")
             .await
             .unwrap()
             .unwrap();
@@ -4753,7 +4894,7 @@ mod tests {
         // what is refused here is the regressed coordinate, not the seal (W-G signs the high
         // water into the seal, so an unsigned bump would be ManifestUnauthenticated instead).
         let mut regressed: EvidenceStateManifest = serde_json::from_slice(&manifest).unwrap();
-        regressed.journal_high_water += 1_000;
+        regressed.tenant_evidence_revision += 1_000;
         regressed.signature_hex = sign(&regressed.seal_bytes().unwrap());
         let regressed_bytes = serde_json::to_vec(&regressed).unwrap();
         assert!(matches!(
@@ -4774,6 +4915,186 @@ mod tests {
             ledger.verify_state_manifest(b"not-json").await,
             Err(EvidencePersistenceError::MalformedManifest)
         ));
+
+        // A manifest sealed under the retired /2 wire version — the version whose
+        // coordinate field was the store-global `journal_high_water` — is refused as
+        // malformed, never re-interpreted under the tenant-scoped schema.
+        let mut retired: EvidenceStateManifest = serde_json::from_slice(&manifest).unwrap();
+        retired.schema_version = "ratahq-evidence-state-manifest/2".to_owned();
+        retired.signature_hex = sign(&retired.seal_bytes().unwrap());
+        assert!(matches!(
+            ledger
+                .verify_state_manifest(&serde_json::to_vec(&retired).unwrap())
+                .await,
+            Err(EvidencePersistenceError::MalformedManifest)
+        ));
+    }
+
+    /// F2/F3/F5: manifest coordinates fence on the tenant's evidence stream, so commits
+    /// outside that stream — a store-global `ServiceSnapshotReplaced` (every service
+    /// command, including token exchange) or another tenant's evidence write — can
+    /// neither invalidate a sealed manifest nor advance this tenant's sealed revision.
+    /// A same-tenant commit still moves the revision and stales the manifest.
+    #[tokio::test]
+    async fn manifest_coordinates_ignore_store_global_and_foreign_commits() {
+        let store = InMemoryStore::new();
+        let signing = signing_key(1);
+        let other_signing = signing_key(2);
+        let governor = signing_key(9);
+        let tenant_b = must(TenantId::new("tenant-2"));
+        let mut keys = registry(&[("actor-1", &signing)]);
+        keys.establish_signer(
+            tenant_b.clone(),
+            id("actor-1", MembershipHandle::new),
+            verifying(&other_signing),
+        )
+        .unwrap();
+        keys.establish_continuity_governor(tenant(), verifying(&governor))
+            .unwrap();
+        let mut ledger =
+            DurableEvidenceLedger::open(store.clone(), keys.clone(), tenant(), clock_at(NOW))
+                .await
+                .unwrap();
+        let (wire, sig) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        ledger.admit(default_submission(wire, sig)).await.unwrap();
+        let sign = |bytes: &[u8]| encode_hex(&governor.sign(bytes).to_bytes());
+        let manifest = ledger.seal_state_manifest(&sign).await.unwrap();
+
+        // A store-global service commit between seal and verify: the kind of commit every
+        // token exchange performs, which used to advance the manifest's bound coordinate.
+        let operator = OperatorPrincipal::new("operator-principal").unwrap();
+        store
+            .put_service_snapshot(
+                &operator,
+                &SealedServiceSnapshot {
+                    snapshot_bytes: b"sealed-service-v1".to_vec(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        // A foreign tenant's evidence commit: same journal, different partition.
+        let mut envelope_b = envelope("actor-1", "idem-foreign");
+        envelope_b.tenant_id = tenant_b.clone();
+        let (wire_b, sig_b) =
+            signed_event_wire_in(envelope_b, "event-foreign", "fact-foreign", &other_signing);
+        let mut ledger_b = DurableEvidenceLedger::open(
+            store.clone(),
+            keys.clone(),
+            tenant_b.clone(),
+            clock_at(NOW),
+        )
+        .await
+        .unwrap();
+        ledger_b
+            .admit(default_submission(wire_b, sig_b))
+            .await
+            .unwrap();
+
+        // The global journal advanced by two commits; tenant-1's evidence revision did not.
+        let sealed: EvidenceStateManifest = serde_json::from_slice(&manifest).unwrap();
+        assert_eq!(sealed.tenant_evidence_revision, 1);
+        assert_eq!(store.tenant_journal_head("tenant-1").await.unwrap(), 1);
+        assert_eq!(store.tenant_journal_head("tenant-2").await.unwrap(), 1);
+        assert_eq!(store.journal_head().await.unwrap(), 3);
+
+        ledger
+            .verify_state_manifest(&manifest)
+            .await
+            .expect("foreign and store-global commits must not stale the manifest");
+
+        // Resealing now yields the identical manifest: the sealed identity is stable under
+        // unrelated commits, which is what lets a derivation-time snapshot survive to the
+        // projection request (computation-F2).
+        let resealed = ledger.seal_state_manifest(&sign).await.unwrap();
+        assert_eq!(manifest, resealed);
+
+        // The tenant's own commit still advances its revision and stales the old manifest.
+        let (wire, sig) = signed_event_wire("event-2", "actor-1", "idem-2", "fact-2", &signing);
+        ledger.admit(default_submission(wire, sig)).await.unwrap();
+        assert_eq!(store.tenant_journal_head("tenant-1").await.unwrap(), 2);
+        assert!(matches!(
+            ledger.verify_state_manifest(&manifest).await,
+            Err(EvidencePersistenceError::StaleSnapshotRefused)
+        ));
+    }
+
+    /// F5: a foreign tenant's commits during the rebuild window cannot exhaust the
+    /// stability fence — the fence compares tenant-1's evidence stream only, so the
+    /// reopened ledger resyncs to the same tenant history instead of spinning on global
+    /// high-water movement. Before tenant scoping, each foreign commit during a window
+    /// counted as journal movement and three windows meant CorruptLedger.
+    #[tokio::test]
+    async fn reopen_ignores_foreign_tenant_and_store_global_journal_growth() {
+        let store = InMemoryStore::new();
+        let signing = signing_key(1);
+        let other_signing = signing_key(2);
+        let tenant_b = must(TenantId::new("tenant-2"));
+        let mut keys = registry(&[("actor-1", &signing)]);
+        keys.establish_signer(
+            tenant_b.clone(),
+            id("actor-1", MembershipHandle::new),
+            verifying(&other_signing),
+        )
+        .unwrap();
+        let mut ledger =
+            DurableEvidenceLedger::open(store.clone(), keys.clone(), tenant(), clock_at(NOW))
+                .await
+                .unwrap();
+        let (wire, sig) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        ledger.admit(default_submission(wire, sig)).await.unwrap();
+
+        // Grow the global journal past tenant-1's cached view without touching tenant-1's
+        // stream: three foreign evidence commits plus a service commit exceed the three
+        // rebuild windows the old global fence would have refused through.
+        let mut ledger_b = DurableEvidenceLedger::open(
+            store.clone(),
+            keys.clone(),
+            tenant_b.clone(),
+            clock_at(NOW),
+        )
+        .await
+        .unwrap();
+        for index in 0..3 {
+            let mut envelope_b = envelope("actor-1", &format!("idem-foreign-{index}"));
+            envelope_b.tenant_id = tenant_b.clone();
+            let (wire_b, sig_b) = signed_event_wire_in(
+                envelope_b,
+                &format!("event-foreign-{index}"),
+                "fact-foreign",
+                &other_signing,
+            );
+            ledger_b
+                .admit(default_submission(wire_b, sig_b))
+                .await
+                .unwrap();
+        }
+        let operator = OperatorPrincipal::new("operator-principal").unwrap();
+        store
+            .put_service_snapshot(
+                &operator,
+                &SealedServiceSnapshot {
+                    snapshot_bytes: b"sealed-service-v1".to_vec(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.journal_head().await.unwrap(), 5);
+
+        // Reopen over the grown journal: tenant-1 sees exactly its own history.
+        let reopened = DurableEvidenceLedger::open(store.clone(), keys, tenant(), clock_at(NOW))
+            .await
+            .expect("foreign and store-global commits must not fail tenant-1's rebuild");
+        assert_eq!(reopened.view().record_count(), 1);
+        assert!(reopened.view().status(&event_ref("event-1")).is_some());
+        assert!(
+            reopened
+                .view()
+                .status(&event_ref("event-foreign-0"))
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -5199,7 +5520,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             store
-                .get_evidence_record("typed-interaction-event", "event-1")
+                .get_evidence_record("tenant-1", "typed-interaction-event", "event-1")
                 .await
                 .unwrap()
                 .unwrap()
@@ -5217,7 +5538,7 @@ mod tests {
         );
 
         store
-            .remove_evidence_transition_for_test("transition-erase")
+            .remove_evidence_transition_for_test("tenant-1", "transition-erase")
             .unwrap();
         assert!(matches!(
             DurableEvidenceLedger::open(store, keys, tenant(), clock_at(NOW)).await,
@@ -5231,7 +5552,7 @@ mod tests {
         let store = store.clone();
         async move {
             let row = store
-                .get_evidence_record("typed-interaction-event", "event-1")
+                .get_evidence_record("tenant-1", "typed-interaction-event", "event-1")
                 .await
                 .unwrap()
                 .unwrap();
@@ -5268,6 +5589,7 @@ mod tests {
         let tampered = serde_json::to_vec(&entry).unwrap();
         store
             .overwrite_evidence_record_bytes_for_test(
+                "tenant-1",
                 "typed-interaction-event",
                 "event-1",
                 tampered,
@@ -5301,6 +5623,7 @@ mod tests {
         let tampered = serde_json::to_vec(&entry).unwrap();
         store
             .overwrite_evidence_record_bytes_for_test(
+                "tenant-1",
                 "typed-interaction-event",
                 "event-1",
                 tampered,
@@ -5509,14 +5832,14 @@ mod tests {
         );
         assert!(
             inner
-                .get_evidence_transition("transition-erase")
+                .get_evidence_transition("tenant-1", "transition-erase")
                 .await
                 .unwrap()
                 .is_some()
         );
         assert!(matches!(
             inner
-                .get_evidence_record("typed-interaction-event", "event-1")
+                .get_evidence_record("tenant-1", "typed-interaction-event", "event-1")
                 .await
                 .unwrap()
                 .unwrap()
@@ -5531,7 +5854,7 @@ mod tests {
         assert_eq!(reopened.view(), ledger.view());
         assert!(matches!(
             inner
-                .get_evidence_record("typed-interaction-event", "event-1")
+                .get_evidence_record("tenant-1", "typed-interaction-event", "event-1")
                 .await
                 .unwrap()
                 .unwrap()
@@ -5691,7 +6014,10 @@ mod tests {
             ))
         ));
         assert_eq!(ledger.view().record_count(), 1);
-        assert_eq!(store.list_evidence_records().await.unwrap().len(), 1);
+        assert_eq!(
+            store.list_evidence_records("tenant-1").await.unwrap().len(),
+            1
+        );
 
         // The transition path: a withdrawal is admitted, then a re-entry copies its digest under
         // its delivery identity. Without the binding check the redelivery short-circuit would
@@ -5735,7 +6061,14 @@ mod tests {
             ledger.view().status(&event_ref("event-1")),
             Some(LifecycleStatus::Withdrawn)
         );
-        assert_eq!(store.list_evidence_transitions().await.unwrap().len(), 1);
+        assert_eq!(
+            store
+                .list_evidence_transitions("tenant-1")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     /// W-E: publication is fenced by the store's compare-and-set revision. A publisher whose
@@ -6005,7 +6338,13 @@ mod tests {
                 ..
             })
         ));
-        assert!(store.list_evidence_records().await.unwrap().is_empty());
+        assert!(
+            store
+                .list_evidence_records("tenant-1")
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         // Exactly the conflict bound is admitted.
         let (wire, sig) = signed_event_wire("e-ok", "actor-1", "k-ok", "fact-1", &signing);
@@ -6177,11 +6516,11 @@ mod tests {
             );
             assert!(
                 store
-                    .get_evidence_transition(&format!("transition-{label}-second"))
+                    .get_evidence_transition("tenant-1", &format!("transition-{label}-second"))
                     .await
                     .unwrap()
                     .is_none(),
-                "{label}: refused transition is absent"
+                "{label}: refused transition must not persist"
             );
             let reopened =
                 DurableEvidenceLedger::open(store.clone(), keys, tenant(), clock_at(NOW))
@@ -6289,18 +6628,25 @@ mod tests {
 
         assert_eq!(
             inner
-                .get_evidence_record("typed-interaction-event", "event-1")
+                .get_evidence_record("tenant-1", "typed-interaction-event", "event-1")
                 .await
                 .unwrap()
                 .unwrap()
                 .lifecycle_revision,
             1
         );
-        assert_eq!(inner.list_evidence_transitions().await.unwrap().len(), 1);
+        assert_eq!(
+            inner
+                .list_evidence_transitions("tenant-1")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
         assert_eq!(journal_len(&inner).await, 2);
         assert!(
             inner
-                .get_evidence_transition(loser_transition)
+                .get_evidence_transition("tenant-1", loser_transition)
                 .await
                 .unwrap()
                 .is_none()
@@ -6326,7 +6672,12 @@ mod tests {
             Some(winner_status)
         );
         inner
-            .set_evidence_lifecycle_revision_for_test("typed-interaction-event", "event-1", 0)
+            .set_evidence_lifecycle_revision_for_test(
+                "tenant-1",
+                "typed-interaction-event",
+                "event-1",
+                0,
+            )
             .unwrap();
         assert!(matches!(
             DurableEvidenceLedger::open(inner, keys, tenant(), clock_at(NOW)).await,
@@ -6376,7 +6727,7 @@ mod tests {
         );
         assert!(
             cancelled
-                .get_evidence_transition("transition-cancel")
+                .get_evidence_transition("tenant-1", "transition-cancel")
                 .await
                 .unwrap()
                 .is_none()
@@ -6417,7 +6768,7 @@ mod tests {
         );
         assert!(
             committed
-                .get_evidence_transition("transition-uncertain")
+                .get_evidence_transition("tenant-1", "transition-uncertain")
                 .await
                 .unwrap()
                 .is_some()
@@ -6526,11 +6877,11 @@ mod tests {
             ));
 
             let stored_transition = inner
-                .get_evidence_transition("transition-cancelled")
+                .get_evidence_transition("tenant-1", "transition-cancelled")
                 .await
                 .unwrap();
             let record = inner
-                .get_evidence_record("typed-interaction-event", "event-1")
+                .get_evidence_record("tenant-1", "typed-interaction-event", "event-1")
                 .await
                 .unwrap()
                 .unwrap();
@@ -6616,7 +6967,7 @@ mod tests {
         ));
         assert!(matches!(
             inner
-                .get_evidence_record("typed-interaction-event", "event-1")
+                .get_evidence_record("tenant-1", "typed-interaction-event", "event-1")
                 .await
                 .unwrap()
                 .unwrap()
@@ -6692,7 +7043,7 @@ mod tests {
         );
         assert!(matches!(
             inner
-                .get_evidence_record("typed-interaction-event", "event-1")
+                .get_evidence_record("tenant-1", "typed-interaction-event", "event-1")
                 .await
                 .unwrap()
                 .unwrap()
@@ -6715,7 +7066,7 @@ mod tests {
         );
         assert!(matches!(
             inner
-                .get_evidence_record("typed-interaction-event", "event-1")
+                .get_evidence_record("tenant-1", "typed-interaction-event", "event-1")
                 .await
                 .unwrap()
                 .unwrap()
@@ -6736,7 +7087,7 @@ mod tests {
         );
         assert!(matches!(
             inner
-                .get_evidence_record("typed-interaction-event", "event-1")
+                .get_evidence_record("tenant-1", "typed-interaction-event", "event-1")
                 .await
                 .unwrap()
                 .unwrap()
@@ -6753,7 +7104,7 @@ mod tests {
         );
         assert!(matches!(
             inner
-                .get_evidence_record("typed-interaction-event", "event-1")
+                .get_evidence_record("tenant-1", "typed-interaction-event", "event-1")
                 .await
                 .unwrap()
                 .unwrap()
@@ -6909,8 +7260,12 @@ mod tests {
             .expect("unrelated journal traffic must not stale an exact evidence digest");
     }
 
+    /// Tenancy: identical local IDs under a different tenant are a disjoint partition, not a
+    /// global collision. A submission naming a foreign tenant is refused by this ledger's
+    /// partition fence before any signature or store work, and the tenant-2 ledger admits the
+    /// same local identifiers without disturbing tenant-1 rows.
     #[tokio::test]
-    async fn remediation_persist_08_identical_local_ids_are_store_global() {
+    async fn remediation_persist_08_foreign_tenant_evidence_is_partitioned_and_refused() {
         let store = InMemoryStore::new();
         let signing = signing_key(1);
         let other = signing_key(2);
@@ -6936,6 +7291,22 @@ mod tests {
         wire_b.content_digest = sha256_hex(&content_bytes);
         let signature = other.sign(&content_bytes);
         wire_b.signature_sha256 = sha256_hex(&signature.to_bytes());
+        let signature_hex = encode_hex(&signature.to_bytes());
+
+        // The partition fence: this ledger refuses an envelope naming tenant-2 before it can
+        // reach signature authentication or the store.
+        let refused = ledger_a
+            .admit(default_submission(wire_b.clone(), signature_hex.clone()))
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(EvidencePersistenceError::ForeignEvidenceRefused)
+            ),
+            "a foreign-tenant envelope must be refused by the partition fence: {refused:?}"
+        );
+
+        // The tenant-2 ledger admits the same local identifiers in its own partition.
         let mut ledger_b = DurableEvidenceLedger::open(
             store.clone(),
             keys.clone(),
@@ -6944,28 +7315,123 @@ mod tests {
         )
         .await
         .unwrap();
-        let refused = ledger_b
-            .admit(default_submission(
-                wire_b,
-                encode_hex(&signature.to_bytes()),
-            ))
-            .await;
-        assert!(
-            refused.is_err(),
-            "identical local IDs must collide on the store-global ledger: {refused:?}"
-        );
-        assert_eq!(store.list_evidence_records().await.unwrap().len(), 1);
+        ledger_b
+            .admit(default_submission(wire_b, signature_hex))
+            .await
+            .expect("tenant-2 ledger admits its own partition");
+
+        // Each partition sees exactly its own row.
         assert_eq!(
-            ledger_a.view().status(&event_ref("event-shared")),
-            Some(LifecycleStatus::Active)
+            store.list_evidence_records("tenant-1").await.unwrap().len(),
+            1
+        );
+        assert_eq!(
+            store.list_evidence_records("tenant-2").await.unwrap().len(),
+            1
         );
         assert!(
             store
-                .get_evidence_record("typed-interaction-event", "event-shared")
+                .get_evidence_record("tenant-1", "typed-interaction-event", "event-shared")
                 .await
                 .unwrap()
                 .is_some()
         );
+        assert!(
+            store
+                .get_evidence_record("tenant-2", "typed-interaction-event", "event-shared")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            ledger_a.view().status(&event_ref("event-shared")),
+            Some(LifecycleStatus::Active)
+        );
+        assert_eq!(
+            ledger_b.view().status(&event_ref("event-shared")),
+            Some(LifecycleStatus::Active)
+        );
+    }
+
+    /// Tenancy: two partitions share one gapless journal. A tenant-2 ledger rebuilt over a store
+    /// holding tenant-1 rows sees an empty partition (tenant-1 events are counted for sequence
+    /// but never witnessed), and a tenant-1 manifest sealed before the tenant-2 admission keeps
+    /// its own counts, digest, and high water — foreign events neither stale nor contaminate it.
+    #[tokio::test]
+    async fn tenant_partitions_rebuild_independently_under_one_journal() {
+        let store = InMemoryStore::new();
+        let signing = signing_key(1);
+        let other = signing_key(2);
+        let governor = signing_key(9);
+        let mut keys = registry(&[("actor-1", &signing)]);
+        keys.establish_signer(
+            must(TenantId::new("tenant-2")),
+            id("actor-1", MembershipHandle::new),
+            verifying(&other),
+        )
+        .unwrap();
+        keys.establish_continuity_governor(tenant(), verifying(&governor))
+            .unwrap();
+
+        let mut ledger_a =
+            DurableEvidenceLedger::open(store.clone(), keys.clone(), tenant(), clock_at(NOW))
+                .await
+                .unwrap();
+        let (wire_a, sig_a) = signed_event_wire("event-a", "actor-1", "idem-a", "fact-a", &signing);
+        ledger_a
+            .admit(default_submission(wire_a, sig_a))
+            .await
+            .unwrap();
+
+        // The manifest seals exactly this tenant's partition coordinates.
+        let sign = |bytes: &[u8]| encode_hex(&governor.sign(bytes).to_bytes());
+        let manifest_a = ledger_a.seal_state_manifest(&sign).await.unwrap();
+
+        // A tenant-2 ledger opened over the same store rebuilds to an empty partition: the
+        // tenant-1 journal events are counted for global gaplessness but never witnessed.
+        let tenant_b = must(TenantId::new("tenant-2"));
+        let mut ledger_b = DurableEvidenceLedger::open(
+            store.clone(),
+            keys.clone(),
+            tenant_b.clone(),
+            clock_at(NOW),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ledger_b.view().record_count(), 0);
+        assert!(
+            ledger_b.view().status(&event_ref("event-a")).is_none(),
+            "tenant-2 partition must not witness tenant-1 records"
+        );
+
+        // Tenant-2 admission appends to the same journal and stores in its own partition.
+        let mut envelope_b = envelope("actor-1", "idem-b");
+        envelope_b.tenant_id = tenant_b;
+        let (wire_b, sig_b) = signed_event_wire_in(envelope_b, "event-b", "fact-b", &other);
+        ledger_b
+            .admit(default_submission(wire_b, sig_b))
+            .await
+            .unwrap();
+        assert_eq!(journal_len(&store).await, 2);
+        assert_eq!(
+            store.list_evidence_records("tenant-1").await.unwrap().len(),
+            1
+        );
+        assert_eq!(
+            store.list_evidence_records("tenant-2").await.unwrap().len(),
+            1
+        );
+
+        // The earlier tenant-1 manifest still verifies: its coordinates and digest are scoped
+        // to tenant-1's partition, so the foreign event can neither stale nor contaminate it.
+        let reopened_a = DurableEvidenceLedger::open(store.clone(), keys, tenant(), clock_at(NOW))
+            .await
+            .unwrap();
+        assert_eq!(reopened_a.view().record_count(), 1);
+        reopened_a
+            .verify_state_manifest(&manifest_a)
+            .await
+            .expect("tenant-1 manifest stays exact across foreign journal events");
     }
 
     /// PERSIST-09 (independent review): the attestation key must be a service-held secret. A
@@ -7008,6 +7474,7 @@ mod tests {
         assert_ne!(tampered.attestation_mac, original.attestation_mac);
         store
             .overwrite_evidence_record_bytes_for_test(
+                "tenant-1",
                 "typed-interaction-event",
                 "event-1",
                 serde_json::to_vec(&tampered).unwrap(),
@@ -7049,6 +7516,7 @@ mod tests {
         );
         store
             .overwrite_evidence_record_bytes_for_test(
+                "tenant-1",
                 "typed-interaction-event",
                 "event-1",
                 serde_json::to_vec(&original).unwrap(),
@@ -7139,6 +7607,7 @@ mod tests {
             }
             store
                 .overwrite_evidence_record_bytes_for_test(
+                    "tenant-1",
                     "typed-interaction-event",
                     "event-1",
                     serde_json::to_vec(&entry).unwrap(),
@@ -7154,6 +7623,7 @@ mod tests {
             }
             store
                 .overwrite_evidence_record_bytes_for_test(
+                    "tenant-1",
                     "typed-interaction-event",
                     "event-1",
                     original_bytes.clone(),
@@ -7180,7 +7650,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             store
-                .get_evidence_record("typed-interaction-event", "event-1")
+                .get_evidence_record("tenant-1", "typed-interaction-event", "event-1")
                 .await
                 .unwrap()
                 .unwrap()
@@ -7361,6 +7831,7 @@ mod tests {
             BTreeSet::from([id("attacker-purpose", RegisteredPurposeId::new)]);
         store
             .overwrite_evidence_record_bytes_for_test(
+                "tenant-1",
                 "typed-interaction-event",
                 "event-1",
                 serde_json::to_vec(&entry).unwrap(),
@@ -7389,6 +7860,7 @@ mod tests {
         entry.retention = RetentionPolicy::ErasureObligated;
         store
             .overwrite_evidence_record_bytes_for_test(
+                "tenant-1",
                 "typed-interaction-event",
                 "event-1",
                 serde_json::to_vec(&entry).unwrap(),
@@ -7455,6 +7927,7 @@ mod tests {
         entry.ingested_at_unix_seconds += 1;
         store
             .overwrite_evidence_record_bytes_for_test(
+                "tenant-1",
                 "typed-interaction-event",
                 "event-1",
                 serde_json::to_vec(&entry).unwrap(),
@@ -7518,7 +7991,7 @@ mod tests {
         let bytes = read.await.unwrap().unwrap();
         let manifest: EvidenceStateManifest = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(manifest.record_count, 2);
-        assert_eq!(manifest.journal_high_water, 2);
+        assert_eq!(manifest.tenant_evidence_revision, 2);
         assert!(interleave.list_calls.load(Ordering::SeqCst) >= 2);
     }
 

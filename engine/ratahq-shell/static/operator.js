@@ -102,6 +102,7 @@ const el = {
   lifecycleLookupSubmit: $("lifecycle-lookup-submit"),
   lifecycleLookupResult: $("lifecycle-lookup-result"),
   disputeForm: $("dispute-form"),
+  disputeApplication: $("dispute-application"),
   disputeClaim: $("dispute-claim"),
   disputeSubmit: $("dispute-submit"),
   disputeResult: $("dispute-result"),
@@ -1438,6 +1439,12 @@ async function lookupLifecycleOperation(trigger = el.lifecycleLookupSubmit) {
 }
 
 async function lookupDispute(trigger = el.disputeSubmit) {
+  const applicationId = el.disputeApplication.value.trim();
+  if (applicationId === "") {
+    renderResult(el.disputeResult, "refused", "Not sent", [["Reason", "Enter the application ID."]]);
+    el.disputeApplication.focus();
+    return;
+  }
   const claimId = el.disputeClaim.value.trim();
   if (claimId === "") {
     renderResult(el.disputeResult, "refused", "Not sent", [["Reason", "Enter the claim ID."]]);
@@ -1446,7 +1453,7 @@ async function lookupDispute(trigger = el.disputeSubmit) {
   }
   trigger.disabled = true;
   try {
-    const result = await api(`/operator/disputes/${encodeURIComponent(claimId)}`);
+    const result = await api(`/operator/applications/${encodeURIComponent(applicationId)}/claims/${encodeURIComponent(claimId)}/dispute-state`);
     const reaction = await gateReaction(result);
     if (reaction === "absent") {
       showView("absent", "The operator role disappeared while you were working.");
@@ -1460,6 +1467,7 @@ async function lookupDispute(trigger = el.disputeSubmit) {
       const data = result.data;
       const events = Array.isArray(data.lifecycle_event_ids) ? data.lifecycle_event_ids : [];
       renderResult(el.disputeResult, "ok", "Dispute state", [
+        ["Application", applicationId],
         ["Claim", typeof data.claim_id === "string" ? data.claim_id : claimId],
         ["State", typeof data.state === "string" ? data.state : "not reported"],
         ["Participation epoch", Number.isFinite(data.participation_epoch) ? String(data.participation_epoch) : "not reported"],

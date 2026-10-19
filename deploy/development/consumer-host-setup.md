@@ -1,4 +1,4 @@
-# Consumer host setup for Raya and Rakan
+# Consumer workload host setup
 
 RataHQ answers only under `ratahq.internal`, served from Contabo `154.26.135.242` and
 `2407:3640:2268:1319::1`. By owner decision (2026-09-24) the development edge is open to the
@@ -29,8 +29,10 @@ Smoke test from the host:
 
 ```sh
 curl --cacert edge-root.crt https://ratahq.internal/readyz
-RATAHQ_EDGE_ROOT=edge-root.crt ratahq-consumer submit \
-  --base-url https://ratahq.internal --credential <credential.json> --input <request.json>
+RATAHQ_EDGE_ROOT=edge-root.crt ratahq-consumer submit-typed-claim \
+  --base-url https://ratahq.internal --credential <credential.json> \
+  --input <request.json> --expected-participation-epoch <epoch> \
+  --owner-presentation-grant-id <grant id>
 ```
 
 Onboarded and waiting: `client-local-demo` (application `application-local-demo`).

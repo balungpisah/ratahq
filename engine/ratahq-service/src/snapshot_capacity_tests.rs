@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{persistence::PersistedService, test_fixtures::*};
-use ratahq_store::{InMemoryStore, Store};
+use ratahq_store::{InMemoryStore, ServiceStateStore};
 
 async fn seeded() -> (PersistedService<InMemoryStore>, InMemoryStore) {
     let store = InMemoryStore::new();
@@ -138,6 +138,148 @@ async fn token(
         .await
         .unwrap()
         .access_token
+}
+
+#[tokio::test]
+async fn ordinary_authority_and_grants_use_independent_budgets_through_commit_and_restore() {
+    let (mut service, store) = seeded().await;
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        MANAGEMENT_KEY,
+        MANAGEMENT_SEED,
+        "mixed-cap-manager",
+        81,
+    )
+    .await;
+    service
+        .onboard_workload(
+            &manager,
+            crate::ManagementOnboardingCommand {
+                idempotency_key: "mixed-cap-onboard-consumer".to_owned(),
+                created_at_unix_seconds: NOW,
+                application_id: CONSUMER_APPLICATION.to_owned(),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let consumer = token(
+        &mut service,
+        CONSUMER_CLIENT,
+        CONSUMER_KEY,
+        CONSUMER_SEED,
+        "mixed-cap-consumer",
+        82,
+    )
+    .await;
+    let member = service
+        .commit(|owner| {
+            owner.provision_identity_membership(crate::IdentityMembershipProvisioning {
+                application: CONSUMER_APPLICATION.to_owned(),
+                tenant: "tenant-management".to_owned(),
+                subject: "mixed-cap-owner".to_owned(),
+                participation_epoch: "mixed-cap-owner-epoch".to_owned(),
+                account_user: "mixed-cap-owner-account".to_owned(),
+            })
+        })
+        .await
+        .unwrap();
+    fn add_members(
+        owner: &mut RataHqService,
+        start: usize,
+        count: usize,
+    ) -> Result<(), ServiceError> {
+        for index in start..start + count {
+            owner.provision_identity_membership(crate::IdentityMembershipProvisioning {
+                application: CONSUMER_APPLICATION.to_owned(),
+                tenant: "tenant-management".to_owned(),
+                subject: format!("mixed-cap-subject-{index:05}"),
+                participation_epoch: format!("mixed-cap-epoch-{index:05}"),
+                account_user: format!("mixed-cap-account-{index:05}"),
+            })?;
+        }
+        Ok(())
+    }
+    // Both maps grow only in the staged candidate. Metering the restored live grant
+    // partition instead would charge these bytes against the ordinary budget.
+    service
+        .commit(|owner| {
+            let prepared = owner.prepare_owner_presentation_grant(
+                &consumer,
+                crate::RegisterOwnerPresentationGrantCommand {
+                    idempotency_key: "mixed_capacity_key_000000".to_owned(),
+                    created_at_unix_seconds: NOW,
+                    owner_presentation_grant_id: "mixed_capacity_grant_000000".to_owned(),
+                    subject: member.handle.clone(),
+                    purpose: crate::ContributionPurpose::LivingRecord,
+                    recipient: "r".repeat(512),
+                    period: crate::ContributionPeriod {
+                        starts_at_unix_seconds: 1,
+                        ends_at_unix_seconds: NOW,
+                    },
+                    expected_consent_revision: 0,
+                },
+                NOW,
+            )?;
+            owner.register_owner_presentation_grant(prepared, NOW)?;
+            let template = owner
+                .client_auth
+                .inspect_owner_presentation_grant(
+                    "tenant-management",
+                    CONSUMER_APPLICATION,
+                    "mixed_capacity_grant_000000",
+                    &member.handle,
+                )
+                .0
+                .cloned()
+                .unwrap();
+            // Populate the authority partition inside this same staged candidate, without
+            // pretending one service command can publish multiple operation receipts.
+            for index in 1..200 {
+                let mut grant = template.clone();
+                grant.grant_id = format!("mixed_capacity_grant_{index:06}");
+                owner
+                    .client_auth
+                    .insert_owner_presentation_grant(grant, index)?;
+            }
+            let partition = owner.client_auth.owner_grant_partition_bytes().unwrap();
+            let ordinary_bytes = |owner: &RataHqService| {
+                owner
+                    .check_snapshot_capacity(
+                        owner.registry(),
+                        crate::snapshot_capacity::MAX_AUTHORITY_BYTES,
+                    )
+                    .unwrap()
+                    - partition
+            };
+            let before = ordinary_bytes(owner);
+            add_members(owner, 0, 10)?;
+            let after = ordinary_bytes(owner);
+            let per_member = (after - before) / 10;
+            let remaining = crate::snapshot_capacity::NORMAL_AUTHORITY_BYTES - 64 * 1024 - after;
+            add_members(owner, 10, remaining / per_member)?;
+            let ordinary = ordinary_bytes(owner);
+            assert!(ordinary <= crate::snapshot_capacity::NORMAL_AUTHORITY_BYTES);
+            assert!(ordinary + partition > crate::snapshot_capacity::NORMAL_AUTHORITY_BYTES);
+            assert!(partition <= crate::snapshot_capacity::OWNER_GRANT_PARTITION_BYTES);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    service.commit(|_| Ok(())).await.unwrap();
+    let restored = PersistedService::start(config(), store).await.unwrap();
+    let (grant, revision) = restored
+        .service()
+        .client_authority()
+        .inspect_owner_presentation_grant(
+            "tenant-management",
+            CONSUMER_APPLICATION,
+            "mixed_capacity_grant_000199",
+            &member.handle,
+        );
+    assert_eq!(revision, 200);
+    assert_eq!(grant.unwrap().recipient, "r".repeat(512));
 }
 
 #[tokio::test]

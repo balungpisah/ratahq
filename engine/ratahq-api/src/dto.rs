@@ -19,9 +19,11 @@ use ratahq_service::{
     ContributionClaimType, ContributionDomain, ContributionEvidenceKind,
     ContributionIncentiveContext, ContributionLifecycleEvent, ContributionOrigin,
     ContributionPeriod, ContributionPurpose, ContributionSensitivity, ManagementOnboardingCommand,
-    OwnerPresentedProjectionRequest, RegistrationDecision, RegistrationDecisionCommand,
+    NarrowOwnerPresentationGrantCommand, OwnerPresentedProjectionRequest,
+    RegisterOwnerPresentationGrantCommand, RegistrationDecision, RegistrationDecisionCommand,
     RegistrationFilingCommand, SubmitLifecycleEventCommand, SubmitTypedClaimCommand,
-    TestimonyVantage, TypedContributionClaim,
+    SupersedeOwnerPresentationGrantCommand, TestimonyVantage, TypedContributionClaim,
+    WithdrawOwnerPresentationGrantCommand,
 };
 
 /// History filters are deliberately separate from operation commands. A cursor is an opaque
@@ -668,12 +670,23 @@ pub struct PassportProjectionQuery {
     pub after_claim_id: Option<String>,
     #[serde(default)]
     pub limit: Option<u16>,
+    /// Explicit source applications for cross-application selection, sent as one
+    /// comma-separated `sources=<application_id>[,<application_id>...]` query parameter
+    /// (`serde_urlencoded` cannot repeat a key). Canonical application ids never contain
+    /// commas. Empty or absent reads the caller's own scope only.
+    #[serde(default)]
+    pub sources: Option<String>,
 }
 
 impl PassportProjectionQuery {
     pub fn into_request(self, subject: String) -> OwnerPresentedProjectionRequest {
         OwnerPresentedProjectionRequest {
             subject,
+            sources: self
+                .sources
+                .as_deref()
+                .map(|sources| sources.split(',').map(str::to_owned).collect())
+                .unwrap_or_default(),
             owner_presentation_grant_id: self.owner_presentation_grant_id,
             purpose: self.purpose,
             recipient: self.recipient,
@@ -683,6 +696,142 @@ impl PassportProjectionQuery {
             },
             after_claim_id: self.after_claim_id,
             limit: self.limit,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterOwnerPresentationGrantRequest {
+    pub subject: String,
+    pub purpose: ContributionPurpose,
+    pub recipient: String,
+    pub period_starts_at_unix_seconds: u64,
+    pub period_ends_at_unix_seconds: u64,
+    /// The membership consent revision this registration expects — compare-and-swap
+    /// against concurrent lifecycle mutations.
+    pub expected_consent_revision: u64,
+}
+
+impl RegisterOwnerPresentationGrantRequest {
+    pub fn into_command(
+        self,
+        idempotency_key: String,
+        owner_presentation_grant_id: String,
+        received_at_unix_seconds: u64,
+    ) -> RegisterOwnerPresentationGrantCommand {
+        RegisterOwnerPresentationGrantCommand {
+            idempotency_key,
+            created_at_unix_seconds: received_at_unix_seconds,
+            owner_presentation_grant_id,
+            subject: self.subject,
+            purpose: self.purpose,
+            recipient: self.recipient,
+            period: ContributionPeriod {
+                starts_at_unix_seconds: self.period_starts_at_unix_seconds,
+                ends_at_unix_seconds: self.period_ends_at_unix_seconds,
+            },
+            expected_consent_revision: self.expected_consent_revision,
+        }
+    }
+}
+
+/// The read filter for `GET /passport/grants/{grant_id}`: subject selects the membership
+/// whose consent state the inspection returns.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerPresentationGrantInspectQuery {
+    pub subject: String,
+}
+
+/// Withdrawal body: the caller names the membership and the consent revision it read.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WithdrawOwnerPresentationGrantRequest {
+    pub subject: String,
+    pub expected_consent_revision: u64,
+}
+
+impl WithdrawOwnerPresentationGrantRequest {
+    pub fn into_command(
+        self,
+        idempotency_key: String,
+        owner_presentation_grant_id: String,
+        received_at_unix_seconds: u64,
+    ) -> WithdrawOwnerPresentationGrantCommand {
+        WithdrawOwnerPresentationGrantCommand {
+            idempotency_key,
+            created_at_unix_seconds: received_at_unix_seconds,
+            owner_presentation_grant_id,
+            subject: self.subject,
+            expected_consent_revision: self.expected_consent_revision,
+        }
+    }
+}
+
+/// Supersession body: replacement terms plus the consent revision compare-and-swap.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SupersedeOwnerPresentationGrantRequest {
+    pub subject: String,
+    pub purpose: ContributionPurpose,
+    pub recipient: String,
+    pub period_starts_at_unix_seconds: u64,
+    pub period_ends_at_unix_seconds: u64,
+    pub expected_consent_revision: u64,
+}
+
+impl SupersedeOwnerPresentationGrantRequest {
+    pub fn into_command(
+        self,
+        idempotency_key: String,
+        owner_presentation_grant_id: String,
+        received_at_unix_seconds: u64,
+    ) -> SupersedeOwnerPresentationGrantCommand {
+        SupersedeOwnerPresentationGrantCommand {
+            idempotency_key,
+            created_at_unix_seconds: received_at_unix_seconds,
+            owner_presentation_grant_id,
+            subject: self.subject,
+            purpose: self.purpose,
+            recipient: self.recipient,
+            period: ContributionPeriod {
+                starts_at_unix_seconds: self.period_starts_at_unix_seconds,
+                ends_at_unix_seconds: self.period_ends_at_unix_seconds,
+            },
+            expected_consent_revision: self.expected_consent_revision,
+        }
+    }
+}
+
+/// Narrowing body: a strictly contained replacement period plus the consent revision
+/// compare-and-swap.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NarrowOwnerPresentationGrantRequest {
+    pub subject: String,
+    pub period_starts_at_unix_seconds: u64,
+    pub period_ends_at_unix_seconds: u64,
+    pub expected_consent_revision: u64,
+}
+
+impl NarrowOwnerPresentationGrantRequest {
+    pub fn into_command(
+        self,
+        idempotency_key: String,
+        owner_presentation_grant_id: String,
+        received_at_unix_seconds: u64,
+    ) -> NarrowOwnerPresentationGrantCommand {
+        NarrowOwnerPresentationGrantCommand {
+            idempotency_key,
+            created_at_unix_seconds: received_at_unix_seconds,
+            owner_presentation_grant_id,
+            subject: self.subject,
+            period: ContributionPeriod {
+                starts_at_unix_seconds: self.period_starts_at_unix_seconds,
+                ends_at_unix_seconds: self.period_ends_at_unix_seconds,
+            },
+            expected_consent_revision: self.expected_consent_revision,
         }
     }
 }

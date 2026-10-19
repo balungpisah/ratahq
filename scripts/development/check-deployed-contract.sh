@@ -69,7 +69,7 @@ curl() {
     if [[ -n ${DEVELOPMENT_RESOLVE:-} ]]; then
         args+=(--resolve "$DEVELOPMENT_RESOLVE")
     fi
-    command curl "${args[@]}" "$@"
+    command curl ${args[@]+"${args[@]}"} "$@"
 }
 
 probe() {

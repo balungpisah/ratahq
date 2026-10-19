@@ -231,6 +231,32 @@ fn explicit_listen_address_is_retained_in_runtime_configuration() {
 }
 
 #[test]
+fn container_paths_flag_pins_container_mounts_and_default_container_listen_address() {
+    let directory = temporary_path("container-paths");
+    let output = init(&directory, &["--container-paths"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let runtime = json(&directory.join("runtime.json"));
+    assert_eq!(runtime["listen_address"], "0.0.0.0:8791");
+    assert_eq!(
+        runtime["custody_bundle"]["path"],
+        "/run/secrets/ratahq/custody.json"
+    );
+    assert_eq!(
+        runtime["genesis_plan"]["path"],
+        "/run/config/ratahq/genesis-plan.json"
+    );
+    assert_eq!(
+        runtime["management_bootstrap"]["path"],
+        "/run/secrets/ratahq/management-bootstrap.json"
+    );
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn help_and_invalid_commands_do_not_require_runtime_database_or_keys() {
     let unavailable_config = temporary_path("unavailable-config");
     let help = Command::new(env!("CARGO_BIN_EXE_ratahq-api"))

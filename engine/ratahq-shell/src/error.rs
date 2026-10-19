@@ -13,85 +13,9 @@ use axum::{
 };
 use serde::Serialize;
 
-/// Mirror of `ratahq_api::consumer::CONSUMER_PROBLEM_CODES`. A drift test
-/// (`tests/problem_codes_drift.rs`-equivalent unit test in this crate's test
-/// target via dev-dependency on `ratahq-api`) asserts equality; the prod
-/// binary stays free of the whole `ratahq-api` dependency tree.
-pub const CONSUMER_PROBLEM_CODES: &[(&str, u16)] = &[
-    ("malformed-request", 400),
-    ("invalid-client", 401),
-    ("invalid-token", 401),
-    ("access-denied", 403),
-    ("access_token_scope_insufficient", 403),
-    ("workload_authority_revoked", 403),
-    ("not-found", 404),
-    ("operation-not-found", 404),
-    ("claim-not-found", 404),
-    ("registration-request-not-found", 404),
-    ("history-event-not-found", 404),
-    ("method-not-allowed", 405),
-    ("idempotency-conflict", 409),
-    ("idempotency-window-stale", 409),
-    ("client_registration_conflict", 409),
-    ("workload_authority_stale", 409),
-    ("client-lifecycle-stale", 409),
-    ("authority-stale", 409),
-    ("participation-epoch-mismatch", 409),
-    ("claim-conflict", 409),
-    ("lifecycle-event-conflict", 409),
-    ("registration-request-pending", 409),
-    ("application-already-registered", 409),
-    ("registration-decision-conflict", 409),
-    ("permit-stale", 409),
-    ("payload-too-large", 413),
-    ("unsupported-media-type", 415),
-    ("application-onboarding-closed", 422),
-    ("client-lifecycle-epoch-exhausted", 422),
-    ("request-refused", 422),
-    ("application-onboarding-not-approved", 422),
-    ("client-lifecycle-self-refused", 422),
-    ("application-context-invalid", 422),
-    ("application-context-mismatch", 422),
-    ("application-not-active", 422),
-    ("input-bound-exceeded", 422),
-    ("idempotency-key-invalid", 422),
-    ("typed-claim-invalid", 422),
-    ("lifecycle-transition-invalid", 422),
-    ("owner-presentation-refused", 422),
-    ("projection-count-exhausted", 422),
-    ("registration-request-invalid", 422),
-    ("registration-decision-invalid", 422),
-    ("history-query-invalid", 422),
-    ("first-party-roster-entry-absent", 422),
-    ("engine-duplicate-subject", 422),
-    ("engine-empty-subject-set", 422),
-    ("admission-no-admissible-evidence", 422),
-    ("admission-policy-absent", 422),
-    ("admission-authority-threshold-unmet", 422),
-    ("engine-empty-anchor-set", 422),
-    ("engine-unknown-anchor-subject", 422),
-    ("engine-duplicate-anchor-designation", 422),
-    ("engine-non-positive-anchor-weight", 422),
-    ("engine-unknown-observation-endpoint", 422),
-    ("engine-self-observation", 422),
-    ("engine-unobserved-count", 422),
-    ("engine-conflicting-duplicate-observation", 422),
-    ("assertion-replay-capacity-exhausted", 429),
-    ("access-token-capacity-exhausted", 429),
-    ("registration-status-capacity-exhausted", 429),
-    ("registration-queue-exhausted", 429),
-    ("registration-status-invalid", 422),
-    ("registration-status-not-found", 404),
-    ("registration-capacity-exhausted", 503),
-    ("dependency-unavailable", 503),
-    ("serialization", 500),
-];
-
 /// Canonical status for a closed-vocabulary code.
 pub fn canonical_status(code: &str) -> Option<StatusCode> {
-    CONSUMER_PROBLEM_CODES
-        .iter()
-        .find_map(|(candidate, status)| (*candidate == code).then_some(*status))
+    ratahq_consumer_client::problem::canonical_status(code)
         .and_then(|status| StatusCode::from_u16(status).ok())
 }
 
@@ -185,6 +109,13 @@ pub fn map_client_error(error: ratahq_consumer_client::Error) -> (StatusCode, St
             StatusCode::BAD_REQUEST,
             "malformed-request".to_owned(),
             "status must be pending, approved, refused or all".to_owned(),
+        ),
+        ratahq_consumer_client::Error::InvalidHistoryQuery
+        | ratahq_consumer_client::Error::InvalidHistoryCursor
+        | ratahq_consumer_client::Error::InvalidPassportSources => (
+            StatusCode::BAD_REQUEST,
+            "malformed-request".to_owned(),
+            "read query is invalid".to_owned(),
         ),
         // Local credential/origin misconfiguration cannot happen per-request
         // after a successful boot; transport and clock faults mean the
@@ -388,6 +319,17 @@ mod tests {
                 "owner-presentation-refused"
             )
         );
+        for error in [
+            ClientError::InvalidHistoryQuery,
+            ClientError::InvalidHistoryCursor,
+            ClientError::InvalidPassportSources,
+        ] {
+            let (status, code, _) = map_client_error(error);
+            assert_eq!(
+                (status, code.as_str()),
+                (StatusCode::BAD_REQUEST, "malformed-request")
+            );
+        }
         assert!(canonical_status("idempotency-key-invalid").is_some());
         assert!(canonical_status("application-context-invalid").is_some());
     }

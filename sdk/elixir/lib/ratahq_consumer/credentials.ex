@@ -60,9 +60,32 @@ defmodule RatahqConsumer.Credentials do
   end
 
   defp read_file(path) do
-    case File.read(path) do
-      {:ok, raw} -> {:ok, raw}
+    with :ok <- check_permissions(path),
+         {:ok, raw} <- File.read(path) do
+      {:ok, raw}
+    else
+      {:error, %RatahqConsumer.Error{}} = err -> err
       {:error, reason} -> {:error, RatahqConsumer.Error.local({:credential_file, reason})}
+    end
+  end
+
+  defp check_permissions(path) do
+    case :os.type() do
+      {:unix, _} ->
+        case File.stat(path) do
+          {:ok, %File.Stat{mode: mode}} ->
+            if Bitwise.band(mode, 0o077) != 0 do
+              {:error, RatahqConsumer.Error.local(:insecure_credential_permissions)}
+            else
+              :ok
+            end
+
+          {:error, reason} ->
+            {:error, RatahqConsumer.Error.local({:credential_file, reason})}
+        end
+
+      _ ->
+        :ok
     end
   end
 

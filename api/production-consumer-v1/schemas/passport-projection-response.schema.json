@@ -5,7 +5,7 @@
   "additionalProperties": false,
   "required": ["subject", "owner_presentation_grant_id", "purpose", "recipient", "period", "signals", "counts_by_type", "next_cursor", "coverage_states"],
   "properties": {
-    "subject": {"type": "string", "minLength": 1},
+    "subject": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
     "owner_presentation_grant_id": {"type": "string", "minLength": 1},
     "purpose": {"$ref": "urn:ratahq:production-consumer-v1:contribution-common#/$defs/purpose"},
     "recipient": {"type": "string", "minLength": 1},
@@ -16,7 +16,7 @@
       "propertyNames": {"minLength": 3, "maxLength": 256, "pattern": "^[^:]+:.+$"},
       "additionalProperties": {"$ref": "#/$defs/signalTypeCounts"}
     },
-    "next_cursor": {"type": ["string", "null"], "minLength": 1, "maxLength": 128},
+    "next_cursor": {"type": ["string", "null"], "minLength": 1, "maxLength": 768, "description": "Opaque continuation cursor encoding the complete record key of the last emitted signal; pass it back as after_claim_id."},
     "coverage_states": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"enum": ["observed-activity", "declared-inactivity", "not-observed", "not-integrated", "not-disclosed", "unknown"]}}
   },
   "$defs": {
@@ -71,7 +71,7 @@
       "required": ["actor", "subject", "protected_origin_attribution", "activity_context", "witness_source", "vantage", "authority", "audience_purpose", "evidence_uris", "known_gaps", "activity_at_unix_seconds", "observed_at_unix_seconds", "claimed_at_unix_seconds", "book_open_at_unix_seconds", "consent_grant_id", "consent_recipient", "consent_period", "contest_path", "sensitivity", "processing_basis", "jurisdiction", "affected_parties", "accountable_operator"],
       "properties": {
         "actor": {"type": "string", "minLength": 1},
-        "subject": {"type": "string", "minLength": 1},
+        "subject": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
         "protected_origin_attribution": {"type": "string", "minLength": 1},
         "activity_context": {"type": "string", "minLength": 1},
         "witness_source": {"type": "string", "minLength": 1},

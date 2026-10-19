@@ -19,6 +19,10 @@ use ratahq_engine::{
     FirstPartyControlRoster, IssuerId, MechanismManifest, Observation, ObservationSnapshot,
     OperatorPrincipal, PolicyScopeId, SignedControlReceipt, SnapshotEpoch, SubjectId,
 };
+use ratahq_identity::{
+    ApplicationId as IdentityApplicationId, MembershipHandle, MembershipState,
+    ParticipationEpochStatus, PersonDisposition, TenantId as IdentityTenantId,
+};
 use ratahq_tenancy::{
     domain::{
         ApplicationId, ApplicationLifecycleState, ApprovalReference, AttemptId, ConsequenceClass,
@@ -38,9 +42,9 @@ use crate::{
         AuthorizedWorkload, ClientAssertionRequest, LifecycleExpectation,
         MAX_PENDING_REGISTRATION_REQUESTS, MAX_REGISTRATION_APPLICATION_ID_BYTES,
         MAX_REGISTRATION_CONTACT_BYTES, MAX_REGISTRATION_REASON_BYTES, MAX_REGISTRATION_SUBJECTS,
-        PENDING_REGISTRATION_REQUEST_TTL_SECONDS, RegisteredWorkloadClient, RetentionPolicy,
-        StoredRegistrationDecision, StoredRegistrationRequest, TokenEntropy, TokenOutcome,
-        WorkloadGrant,
+        OwnerPresentationGrantQuery, PENDING_REGISTRATION_REQUEST_TTL_SECONDS,
+        RegisteredWorkloadClient, RetentionPolicy, StoredRegistrationDecision,
+        StoredRegistrationRequest, TokenEntropy, TokenOutcome, WorkloadGrant,
     },
     error::ServiceError,
     service::RataHqService,
@@ -411,7 +415,10 @@ pub enum ContributionPurpose {
 }
 
 impl ContributionPurpose {
-    fn as_str(self) -> &'static str {
+    /// Canonical snake_case spelling used in persisted summary bindings and error text.
+    /// The enum's serde rename produces the same literals — this exists for call sites
+    /// that need the string without serializing.
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::LivingRecord => "living_record",
             Self::StandingEvidence => "standing_evidence",
@@ -642,13 +649,175 @@ pub const MAX_PASSPORT_LIMIT: u16 = 200;
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OwnerPresentedProjectionRequest {
+    /// The caller's membership handle in its own application — never a canonical subject id.
     pub subject: String,
+    /// Applications, in the caller's tenant, whose memberships for the same person this read
+    /// explicitly selects. Each source is authorized by a standalone owner-presentation grant
+    /// registered by that source application; an empty list reads only the caller's scope.
+    #[serde(default)]
+    pub sources: Vec<String>,
     pub owner_presentation_grant_id: String,
     pub purpose: ContributionPurpose,
     pub recipient: String,
     pub period: ContributionPeriod,
     pub after_claim_id: Option<String>,
     pub limit: Option<u16>,
+}
+
+/// A served reliability-derivation request. The caller names the evidence key and its trial
+/// declarations only; the parameter set, context digests, cutoff, and all key material come
+/// from governed configuration and the authorized workload — never from the request.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReliabilityDerivationServingRequest {
+    pub key: crate::reliability_derivation::ReliabilityKey,
+    pub declarations: Vec<crate::reliability_derivation::TrialEligibilityDeclaration>,
+    /// Requested mapping hops; bounded by the governed parameter set's maximum.
+    pub mapping_hops: usize,
+}
+
+/// A served room-moderation request. The caller supplies the governor-signed grouping and
+/// the projection input; the room declaration and policy are catalog-owned.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomModerationServingRequest {
+    pub room_id: crate::context_contracts::RoomId,
+    pub grouping: crate::room_moderation_projection::RoomInfluenceGrouping,
+    pub input: crate::room_moderation_projection::RoomModerationProjectionInput,
+}
+
+/// Everything a detached reliability-derivation fetch needs, frozen under the service lock.
+/// The workload triple identifies the authorized scope; the plan carries governed material.
+pub(crate) struct ReliabilityDerivationPlan {
+    pub workload: AuthorizedWorkload,
+    pub parts: crate::contextual_evidence::DerivationServingParts,
+}
+
+/// The same for one room-moderation projection.
+pub(crate) struct RoomModerationPlan {
+    pub workload: AuthorizedWorkload,
+    pub parts: crate::contextual_evidence::RoomServingParts,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterOwnerPresentationGrantCommand {
+    pub idempotency_key: String,
+    pub created_at_unix_seconds: u64,
+    pub owner_presentation_grant_id: String,
+    pub subject: String,
+    pub purpose: ContributionPurpose,
+    pub recipient: String,
+    pub period: ContributionPeriod,
+    /// The consent revision the caller last observed for this membership; the mutation is
+    /// refused when consent moved on, so a stale create can never revive a withdrawn grant.
+    pub expected_consent_revision: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerPresentationGrantResult {
+    pub operation_id: String,
+    pub owner_presentation_grant_id: String,
+    pub subject: String,
+    pub purpose: ContributionPurpose,
+    pub recipient: String,
+    pub period: ContributionPeriod,
+    /// The consent revision after this mutation — the only value a subsequent mutation may
+    /// offer as `expected_consent_revision` for the same membership.
+    #[serde(default)]
+    pub consent_revision: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WithdrawOwnerPresentationGrantCommand {
+    pub idempotency_key: String,
+    pub created_at_unix_seconds: u64,
+    pub owner_presentation_grant_id: String,
+    pub subject: String,
+    pub expected_consent_revision: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerPresentationGrantWithdrawResult {
+    pub operation_id: String,
+    pub owner_presentation_grant_id: String,
+    pub subject: String,
+    pub consent_revision: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SupersedeOwnerPresentationGrantCommand {
+    pub idempotency_key: String,
+    pub created_at_unix_seconds: u64,
+    pub owner_presentation_grant_id: String,
+    pub subject: String,
+    pub purpose: ContributionPurpose,
+    pub recipient: String,
+    pub period: ContributionPeriod,
+    pub expected_consent_revision: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerPresentationGrantSupersededResult {
+    pub operation_id: String,
+    pub owner_presentation_grant_id: String,
+    pub subject: String,
+    pub purpose: ContributionPurpose,
+    pub recipient: String,
+    pub period: ContributionPeriod,
+    pub consent_revision: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NarrowOwnerPresentationGrantCommand {
+    pub idempotency_key: String,
+    pub created_at_unix_seconds: u64,
+    pub owner_presentation_grant_id: String,
+    pub subject: String,
+    pub period: ContributionPeriod,
+    pub expected_consent_revision: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerPresentationGrantNarrowedResult {
+    pub operation_id: String,
+    pub owner_presentation_grant_id: String,
+    pub subject: String,
+    pub purpose: ContributionPurpose,
+    pub recipient: String,
+    pub period: ContributionPeriod,
+    pub consent_revision: u64,
+}
+
+/// The public terms of one stored owner-presentation grant, without internal identity
+/// coordinates — the epochs a grant binds are a fence, never an emitted field.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerPresentationGrantTerms {
+    pub grant_id: String,
+    pub subject: String,
+    pub purpose: ContributionPurpose,
+    pub recipient: String,
+    pub period_starts_at_unix_seconds: u64,
+    pub period_ends_at_unix_seconds: u64,
+    pub registered_at_unix_seconds: u64,
+}
+
+/// One membership's view of a grant id: the stored terms when a grant exists, and always
+/// the membership's current consent revision — the value lifecycle mutations compare
+/// and swap against.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerPresentationGrantStatus {
+    pub consent_revision: u64,
+    pub grant: Option<OwnerPresentationGrantTerms>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -876,6 +1045,16 @@ pub struct ClientInventoryView {
     pub clients: Vec<ClientInventoryRow>,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplicationRosterView {
+    pub application_id: String,
+    pub tenant_id: String,
+    pub operator_principal: String,
+    pub roster: FirstPartyControlRoster,
+    pub admission_policies: AdmissionPolicySet,
+}
+
 /// An authorized, validated command and its canonical durable intent. Only this module can
 /// construct one; persistence checks its immutable operation row before staging the command.
 type ReplayFingerprint<C> = fn(&C, u64) -> Result<String, ServiceError>;
@@ -965,6 +1144,22 @@ impl ConsumerOperationResult for RegistrationFilingResult {
 
 impl ConsumerOperationResult for RegistrationDecisionResult {
     const OPERATION_KIND: &'static str = "registration-decision";
+}
+
+impl ConsumerOperationResult for OwnerPresentationGrantResult {
+    const OPERATION_KIND: &'static str = "owner-presentation-grant";
+}
+
+impl ConsumerOperationResult for OwnerPresentationGrantWithdrawResult {
+    const OPERATION_KIND: &'static str = "owner-presentation-grant-withdraw";
+}
+
+impl ConsumerOperationResult for OwnerPresentationGrantSupersededResult {
+    const OPERATION_KIND: &'static str = "owner-presentation-grant-supersede";
+}
+
+impl ConsumerOperationResult for OwnerPresentationGrantNarrowedResult {
+    const OPERATION_KIND: &'static str = "owner-presentation-grant-narrow";
 }
 
 /// The complete install set for one approved application, whether its approval came from
@@ -1279,6 +1474,9 @@ impl RataHqService {
         let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
         stamp_workload_provenance(&mut command.claim, &workload);
         check_command(&command.idempotency_key, &command)?;
+        // The envelope subject must name an admitted membership in this workload's
+        // application: unknown or stale identities never reach the ledger.
+        self.admit_membership_subject(&workload, &command.claim.envelope.subject)?;
         validate_typed_claim(&command.claim)?;
         // Receipt time is transport metadata; provenance and semantic claim content are bound.
         let fingerprint = fingerprint(&(command.expected_participation_epoch, &command.claim))?;
@@ -2128,6 +2326,44 @@ impl RataHqService {
         Ok(RegistrationRequestListView { requests })
     }
 
+    pub(crate) fn application_roster_view(
+        &self,
+        presented_token: &str,
+        application_id: &str,
+        now: u64,
+    ) -> Result<ApplicationRosterView, ServiceError> {
+        if crate::client_auth::validate_consumer_identifier(application_id).is_err() {
+            return consumer_refusal(
+                "application-context-invalid",
+                "application identifier is not canonical",
+            );
+        }
+        let manager = self.authorize(presented_token, MANAGEMENT_SCOPE, now)?;
+        let registered = self
+            .client_authority()
+            .registered_clients()
+            .find(|r| r.application_id == application_id && r.tenant_id == manager.tenant_id)
+            .ok_or_else(|| ServiceError::ConsumerRefused {
+                code: "application-not-active",
+                detail: "application is not registered in this tenant".to_owned(),
+            })?;
+        let authority_bytes = self
+            .client_authority()
+            .application_authority(&registered.application_id)
+            .ok_or_else(|| ServiceError::ConsumerRefused {
+                code: "application-not-active",
+                detail: "application has no computation authority".to_owned(),
+            })?;
+        let authority: ApplicationAuthority = decode(authority_bytes)?;
+        Ok(ApplicationRosterView {
+            application_id: registered.application_id.clone(),
+            tenant_id: registered.tenant_id.clone(),
+            operator_principal: authority.roster.operator_principal.to_string(),
+            roster: authority.roster,
+            admission_policies: authority.admission_policies,
+        })
+    }
+
     pub(crate) fn manage_client_lifecycle(
         &mut self,
         prepared: PreparedConsumerOperation<ClientLifecycleCommand>,
@@ -2257,6 +2493,8 @@ impl RataHqService {
         } = prepared;
         self.client_authority_mut().observe_service_time(now)?;
         let operation_id = &intent.operation_id;
+        // Re-admit at commit so a membership suspended after preparation never lands a claim.
+        self.admit_membership_subject(&intent.workload, &command.claim.envelope.subject)?;
         let subject_epoch = rows
             .first_subject_claim
             .as_ref()
@@ -2293,11 +2531,25 @@ impl RataHqService {
         )?;
         let result = TypedClaimResult {
             operation_id: operation_id.clone(),
-            claim_id: command.claim.claim_id,
+            claim_id: command.claim.claim_id.clone(),
             participation_epoch: command.expected_participation_epoch,
             state: ContributionClaimState::Active,
         };
-        store_view(self, intent, now, now, result)
+        let purpose = command.claim.envelope.audience_purpose.as_str();
+        store_view_with_summary(
+            self,
+            intent,
+            now,
+            now,
+            result,
+            Some(ClaimSummaryBindings {
+                signal_type: command.claim.signal_type,
+                subject: command.claim.envelope.subject,
+                owner_presentation_grant_id: command.claim.envelope.consent_grant_id,
+                purpose: purpose.to_owned(),
+                recipient: command.claim.envelope.consent_recipient,
+            }),
+        )
     }
 
     pub(crate) fn submit_contribution_lifecycle_event(
@@ -2371,27 +2623,610 @@ impl RataHqService {
         store_view(self, intent, now, now, result)
     }
 
+    pub(crate) fn prepare_owner_presentation_grant(
+        &self,
+        presented_token: &str,
+        command: RegisterOwnerPresentationGrantCommand,
+        now: u64,
+    ) -> Result<PreparedConsumerOperation<RegisterOwnerPresentationGrantCommand>, ServiceError>
+    {
+        check_command(&command.idempotency_key, &command)?;
+        validate_projection_request(&OwnerPresentedProjectionRequest {
+            subject: command.subject.clone(),
+            sources: Vec::new(),
+            owner_presentation_grant_id: command.owner_presentation_grant_id.clone(),
+            purpose: command.purpose,
+            recipient: command.recipient.clone(),
+            period: command.period.clone(),
+            after_claim_id: None,
+            limit: None,
+        })?;
+        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
+        let fingerprint = fingerprint(&(
+            &command.owner_presentation_grant_id,
+            &command.subject,
+            command.purpose,
+            &command.recipient,
+            &command.period,
+        ))?;
+        let intent = ConsumerOperationIntent::new(
+            workload,
+            OwnerPresentationGrantResult::OPERATION_KIND,
+            &command.idempotency_key,
+            fingerprint,
+        );
+        Ok(PreparedConsumerOperation {
+            command,
+            intent,
+            replay_fingerprint: None,
+        })
+    }
+
+    pub(crate) fn register_owner_presentation_grant(
+        &mut self,
+        prepared: PreparedConsumerOperation<RegisterOwnerPresentationGrantCommand>,
+        now: u64,
+    ) -> Result<OperationView<OwnerPresentationGrantResult>, ServiceError> {
+        let PreparedConsumerOperation {
+            command, intent, ..
+        } = prepared;
+        self.client_authority_mut().observe_service_time(now)?;
+        let workload = &intent.workload;
+        // The stored subject is the caller's admitted membership handle, resolved under the
+        // same staged command as the insert: the grant authorizes that application's own
+        // membership scope, not a free-text subject other applications could reinterpret.
+        let admitted = self.admit_membership_subject(workload, &command.subject)?;
+        let stored_subject = admitted.handle.as_str().to_owned();
+        let consent_revision = self
+            .client_authority_mut()
+            .insert_owner_presentation_grant(
+                crate::client_auth::StoredOwnerPresentationGrant {
+                    grant_id: command.owner_presentation_grant_id.clone(),
+                    tenant_id: workload.tenant_id.clone(),
+                    application_id: workload.application_id.clone(),
+                    subject: stored_subject.clone(),
+                    purpose: command.purpose,
+                    recipient: command.recipient.clone(),
+                    period_start: command.period.starts_at_unix_seconds,
+                    period_end: command.period.ends_at_unix_seconds,
+                    registered_at_unix_seconds: now,
+                    identity: Some(crate::client_auth::StoredGrantIdentityBinding {
+                        membership_epoch: admitted.membership_epoch,
+                        binding_epoch: admitted.binding_epoch,
+                    }),
+                },
+                command.expected_consent_revision,
+            )
+            .map_err(owner_grant_mutation_refusal)?;
+        let result = OwnerPresentationGrantResult {
+            operation_id: intent.operation_id.clone(),
+            owner_presentation_grant_id: command.owner_presentation_grant_id.clone(),
+            subject: stored_subject.clone(),
+            purpose: command.purpose,
+            recipient: command.recipient.clone(),
+            period: command.period,
+            consent_revision,
+        };
+        store_view_with_summary(
+            self,
+            intent,
+            command.created_at_unix_seconds,
+            now,
+            result,
+            Some(ClaimSummaryBindings {
+                signal_type: "passport:owner-presentation-grant/v1".to_owned(),
+                subject: stored_subject,
+                owner_presentation_grant_id: command.owner_presentation_grant_id,
+                purpose: command.purpose.as_str().to_owned(),
+                recipient: command.recipient,
+            }),
+        )
+    }
+
+    pub(crate) fn prepare_owner_presentation_grant_withdraw(
+        &self,
+        presented_token: &str,
+        command: WithdrawOwnerPresentationGrantCommand,
+        now: u64,
+    ) -> Result<PreparedConsumerOperation<WithdrawOwnerPresentationGrantCommand>, ServiceError>
+    {
+        check_command(&command.idempotency_key, &command)?;
+        validate_owner_grant_field(
+            "owner_presentation_grant_id",
+            &command.owner_presentation_grant_id,
+        )?;
+        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
+        let fingerprint = fingerprint(&(
+            &command.owner_presentation_grant_id,
+            &command.subject,
+            command.expected_consent_revision,
+        ))?;
+        let intent = ConsumerOperationIntent::new(
+            workload,
+            OwnerPresentationGrantWithdrawResult::OPERATION_KIND,
+            &command.idempotency_key,
+            fingerprint,
+        );
+        Ok(PreparedConsumerOperation {
+            command,
+            intent,
+            replay_fingerprint: None,
+        })
+    }
+
+    pub(crate) fn withdraw_owner_presentation_grant(
+        &mut self,
+        prepared: PreparedConsumerOperation<WithdrawOwnerPresentationGrantCommand>,
+        now: u64,
+    ) -> Result<OperationView<OwnerPresentationGrantWithdrawResult>, ServiceError> {
+        let PreparedConsumerOperation {
+            command, intent, ..
+        } = prepared;
+        self.client_authority_mut().observe_service_time(now)?;
+        let workload = &intent.workload;
+        // Withdrawal is identity-free: it reaches suspended, terminal-bound, and
+        // legacy-unbound grants, so the stored subject — not admission — decides the
+        // membership scope. The consent revision CAS still fences stale replays.
+        let bindings = self
+            .client_authority()
+            .inspect_owner_presentation_grant(
+                &workload.tenant_id,
+                &workload.application_id,
+                &command.owner_presentation_grant_id,
+                &command.subject,
+            )
+            .0
+            .map(|grant| ClaimSummaryBindings {
+                signal_type: "passport:owner-presentation-grant/v1".to_owned(),
+                subject: command.subject.clone(),
+                owner_presentation_grant_id: command.owner_presentation_grant_id.clone(),
+                purpose: grant.purpose.as_str().to_owned(),
+                recipient: grant.recipient.clone(),
+            });
+        let consent_revision = self
+            .client_authority_mut()
+            .withdraw_owner_presentation_grant(
+                &workload.tenant_id,
+                &workload.application_id,
+                &command.owner_presentation_grant_id,
+                &command.subject,
+                command.expected_consent_revision,
+            )
+            .map_err(owner_grant_mutation_refusal)?;
+        let result = OwnerPresentationGrantWithdrawResult {
+            operation_id: intent.operation_id.clone(),
+            owner_presentation_grant_id: command.owner_presentation_grant_id.clone(),
+            subject: command.subject.clone(),
+            consent_revision,
+        };
+        store_view_with_summary(
+            self,
+            intent,
+            command.created_at_unix_seconds,
+            now,
+            result,
+            bindings,
+        )
+    }
+
+    pub(crate) fn prepare_owner_presentation_grant_supersede(
+        &self,
+        presented_token: &str,
+        command: SupersedeOwnerPresentationGrantCommand,
+        now: u64,
+    ) -> Result<PreparedConsumerOperation<SupersedeOwnerPresentationGrantCommand>, ServiceError>
+    {
+        check_command(&command.idempotency_key, &command)?;
+        validate_projection_request(&OwnerPresentedProjectionRequest {
+            subject: command.subject.clone(),
+            sources: Vec::new(),
+            owner_presentation_grant_id: command.owner_presentation_grant_id.clone(),
+            purpose: command.purpose,
+            recipient: command.recipient.clone(),
+            period: command.period.clone(),
+            after_claim_id: None,
+            limit: None,
+        })?;
+        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
+        let fingerprint = fingerprint(&(
+            &command.owner_presentation_grant_id,
+            &command.subject,
+            command.purpose,
+            &command.recipient,
+            &command.period,
+            command.expected_consent_revision,
+        ))?;
+        let intent = ConsumerOperationIntent::new(
+            workload,
+            OwnerPresentationGrantSupersededResult::OPERATION_KIND,
+            &command.idempotency_key,
+            fingerprint,
+        );
+        Ok(PreparedConsumerOperation {
+            command,
+            intent,
+            replay_fingerprint: None,
+        })
+    }
+
+    pub(crate) fn supersede_owner_presentation_grant(
+        &mut self,
+        prepared: PreparedConsumerOperation<SupersedeOwnerPresentationGrantCommand>,
+        now: u64,
+    ) -> Result<OperationView<OwnerPresentationGrantSupersededResult>, ServiceError> {
+        let PreparedConsumerOperation {
+            command, intent, ..
+        } = prepared;
+        self.client_authority_mut().observe_service_time(now)?;
+        let workload = &intent.workload;
+        // Supersession rebinds the grant to the caller's currently admitted membership
+        // epochs: a grant written under an older fence takes the new terms and the new
+        // identity binding together.
+        let admitted = self.admit_membership_subject(workload, &command.subject)?;
+        let stored_subject = admitted.handle.as_str().to_owned();
+        let consent_revision = self
+            .client_authority_mut()
+            .supersede_owner_presentation_grant(
+                crate::client_auth::StoredOwnerPresentationGrant {
+                    grant_id: command.owner_presentation_grant_id.clone(),
+                    tenant_id: workload.tenant_id.clone(),
+                    application_id: workload.application_id.clone(),
+                    subject: stored_subject.clone(),
+                    purpose: command.purpose,
+                    recipient: command.recipient.clone(),
+                    period_start: command.period.starts_at_unix_seconds,
+                    period_end: command.period.ends_at_unix_seconds,
+                    registered_at_unix_seconds: now,
+                    identity: Some(crate::client_auth::StoredGrantIdentityBinding {
+                        membership_epoch: admitted.membership_epoch,
+                        binding_epoch: admitted.binding_epoch,
+                    }),
+                },
+                command.expected_consent_revision,
+            )
+            .map_err(owner_grant_mutation_refusal)?;
+        let result = OwnerPresentationGrantSupersededResult {
+            operation_id: intent.operation_id.clone(),
+            owner_presentation_grant_id: command.owner_presentation_grant_id.clone(),
+            subject: stored_subject.clone(),
+            purpose: command.purpose,
+            recipient: command.recipient.clone(),
+            period: command.period,
+            consent_revision,
+        };
+        store_view_with_summary(
+            self,
+            intent,
+            command.created_at_unix_seconds,
+            now,
+            result,
+            Some(ClaimSummaryBindings {
+                signal_type: "passport:owner-presentation-grant/v1".to_owned(),
+                subject: stored_subject,
+                owner_presentation_grant_id: command.owner_presentation_grant_id,
+                purpose: command.purpose.as_str().to_owned(),
+                recipient: command.recipient,
+            }),
+        )
+    }
+
+    pub(crate) fn prepare_owner_presentation_grant_narrow(
+        &self,
+        presented_token: &str,
+        command: NarrowOwnerPresentationGrantCommand,
+        now: u64,
+    ) -> Result<PreparedConsumerOperation<NarrowOwnerPresentationGrantCommand>, ServiceError> {
+        check_command(&command.idempotency_key, &command)?;
+        validate_owner_grant_field(
+            "owner_presentation_grant_id",
+            &command.owner_presentation_grant_id,
+        )?;
+        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
+        let fingerprint = fingerprint(&(
+            &command.owner_presentation_grant_id,
+            &command.subject,
+            &command.period,
+            command.expected_consent_revision,
+        ))?;
+        let intent = ConsumerOperationIntent::new(
+            workload,
+            OwnerPresentationGrantNarrowedResult::OPERATION_KIND,
+            &command.idempotency_key,
+            fingerprint,
+        );
+        Ok(PreparedConsumerOperation {
+            command,
+            intent,
+            replay_fingerprint: None,
+        })
+    }
+
+    pub(crate) fn narrow_owner_presentation_grant(
+        &mut self,
+        prepared: PreparedConsumerOperation<NarrowOwnerPresentationGrantCommand>,
+        now: u64,
+    ) -> Result<OperationView<OwnerPresentationGrantNarrowedResult>, ServiceError> {
+        let PreparedConsumerOperation {
+            command, intent, ..
+        } = prepared;
+        self.client_authority_mut().observe_service_time(now)?;
+        let workload = &intent.workload;
+        // Narrowing keeps the stored terms and identity binding; it can only shrink the
+        // covered period, so admission is not re-required. The stored grant supplies the
+        // purpose and recipient echoed in the result.
+        let consent_revision = self
+            .client_authority_mut()
+            .narrow_owner_presentation_grant(
+                &workload.tenant_id,
+                &workload.application_id,
+                &command.owner_presentation_grant_id,
+                &command.subject,
+                (
+                    command.period.starts_at_unix_seconds,
+                    command.period.ends_at_unix_seconds,
+                ),
+                command.expected_consent_revision,
+            )
+            .map_err(owner_grant_mutation_refusal)?;
+        let (stored, _) = self.client_authority().inspect_owner_presentation_grant(
+            &workload.tenant_id,
+            &workload.application_id,
+            &command.owner_presentation_grant_id,
+            &command.subject,
+        );
+        let (purpose, recipient) = stored
+            .map(|grant| (grant.purpose, grant.recipient.clone()))
+            .ok_or_else(|| ServiceError::DurableStateUnreadable {
+                detail: "a narrowed owner presentation grant is absent".to_owned(),
+            })?;
+        let result = OwnerPresentationGrantNarrowedResult {
+            operation_id: intent.operation_id.clone(),
+            owner_presentation_grant_id: command.owner_presentation_grant_id.clone(),
+            subject: command.subject.clone(),
+            purpose,
+            recipient: recipient.clone(),
+            period: command.period.clone(),
+            consent_revision,
+        };
+        store_view_with_summary(
+            self,
+            intent,
+            command.created_at_unix_seconds,
+            now,
+            result,
+            Some(ClaimSummaryBindings {
+                signal_type: "passport:owner-presentation-grant/v1".to_owned(),
+                subject: command.subject,
+                owner_presentation_grant_id: command.owner_presentation_grant_id,
+                purpose: purpose.as_str().to_owned(),
+                recipient,
+            }),
+        )
+    }
+
+    /// One membership's view of a grant id: the stored terms when the grant exists, and
+    /// always the membership's current consent revision — the value lifecycle mutations
+    /// compare and swap against. The subject handle must admit for this workload, so the
+    /// route can never be probed for another application's consent state.
+    pub(crate) fn inspect_owner_presentation_grant(
+        &self,
+        presented_token: &str,
+        owner_presentation_grant_id: &str,
+        subject: &str,
+        now: u64,
+    ) -> Result<OwnerPresentationGrantStatus, ServiceError> {
+        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
+        let admitted = self.admit_membership_subject(&workload, subject)?;
+        let (stored, consent_revision) = self.client_authority().inspect_owner_presentation_grant(
+            &workload.tenant_id,
+            &workload.application_id,
+            owner_presentation_grant_id,
+            admitted.handle.as_str(),
+        );
+        Ok(OwnerPresentationGrantStatus {
+            consent_revision,
+            grant: stored.map(|grant| OwnerPresentationGrantTerms {
+                grant_id: owner_presentation_grant_id.to_owned(),
+                subject: admitted.handle.as_str().to_owned(),
+                purpose: grant.purpose,
+                recipient: grant.recipient.clone(),
+                period_starts_at_unix_seconds: grant.period_start,
+                period_ends_at_unix_seconds: grant.period_end,
+                registered_at_unix_seconds: grant.registered_at_unix_seconds,
+            }),
+        })
+    }
+
+    /// Parse a presented membership handle and admit its membership for this workload's
+    /// effects. Handles are the only application-visible subject coordinates: admission
+    /// resolves the handle inside the workload's application, requires the membership to be
+    /// the pair-reserving, Active membership of a canonical, currently controlled person in
+    /// the workload's tenant, and requires that person's participation epoch to be Active.
+    ///
+    /// Every refusal is opaque: malformed handle, unknown handle, foreign tenant, any
+    /// non-active membership state, a provisional or terminal person, suspected-duplicate or
+    /// contested uncertainty, withdrawn control, and a non-active epoch all return the same
+    /// refusal so the endpoint is never an oracle over identity states.
+    pub(crate) fn admit_membership_subject(
+        &self,
+        workload: &AuthorizedWorkload,
+        subject: &str,
+    ) -> Result<AdmittedMembership, ServiceError> {
+        let handle = MembershipHandle::deserialize(serde::de::value::StrDeserializer::<
+            serde::de::value::Error,
+        >::new(subject))
+        .map_err(|_| membership_not_admitted())?;
+        let Ok(application) = IdentityApplicationId::new(workload.application_id.clone()) else {
+            return Err(membership_not_admitted());
+        };
+        let Ok(tenant) = IdentityTenantId::new(workload.tenant_id.clone()) else {
+            return Err(membership_not_admitted());
+        };
+        let membership = self
+            .identity()
+            .membership_by_handle(&application, &handle)
+            .filter(|membership| {
+                membership.tenant == tenant && membership.state == MembershipState::Active
+            })
+            .ok_or_else(membership_not_admitted)?;
+        let person = self
+            .identity()
+            .person(&membership.subject)
+            .filter(|person| {
+                person.uncertainty().is_none()
+                    && person.control().is_current()
+                    && *person.disposition() == PersonDisposition::Canonical
+                    && person.participation().status() == ParticipationEpochStatus::Active
+            })
+            .ok_or_else(membership_not_admitted)?;
+        let _ = person;
+        Ok(AdmittedMembership {
+            handle,
+            subject: membership.subject.clone(),
+            membership_epoch: membership.membership_epoch,
+            binding_epoch: membership.binding_epoch,
+        })
+    }
+
+    /// Authorize one owner-presented read and freeze its selection: the caller's membership
+    /// handle resolves to its admitted scope first, then each named source application
+    /// contributes the same person's own membership scope. The returned vector pairs each
+    /// `scope_keys[1..]` with the source application and handle it was authorized under, so
+    /// release re-authorization can re-check the standalone grant per source scope. The
+    /// witness freezes the caller's identity epochs, its standalone-grant match, and the
+    /// membership's consent revision so a consent change mid-fetch is refused at finalize.
     pub(crate) fn prepare_passport_read(
         &self,
         presented_token: &str,
         request: &OwnerPresentedProjectionRequest,
         now: u64,
-    ) -> Result<ratahq_store::ContributionProjectionQuery, ServiceError> {
+    ) -> Result<
+        (
+            ratahq_store::ContributionProjectionQuery,
+            Vec<AuthorizedSourceScope>,
+            ConsentWitness,
+        ),
+        ServiceError,
+    > {
         validate_projection_request(request)?;
         let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
-        Ok(ratahq_store::ContributionProjectionQuery {
-            scope_key: contribution_key(&workload, &request.subject),
-            grant_id: request.owner_presentation_grant_id.clone(),
-            purpose: request.purpose.as_str().to_owned(),
-            recipient: request.recipient.clone(),
-            period_start: request.period.starts_at_unix_seconds,
-            period_end: request.period.ends_at_unix_seconds,
-            after_record_key: request
-                .after_claim_id
-                .as_deref()
-                .map(|claim_id| contribution_key(&workload, claim_id)),
-            limit: request.limit.unwrap_or(DEFAULT_PASSPORT_LIMIT),
-        })
+        let admitted = self.admit_membership_subject(&workload, &request.subject)?;
+        let caller_subject = admitted.handle.as_str();
+        let mut scope_keys = vec![contribution_key(&workload, caller_subject)];
+        let mut sources = Vec::with_capacity(request.sources.len());
+        let tenant_id = workload.tenant_id.clone();
+        for source_application_id in &request.sources {
+            // Naming the caller's own application adds nothing: it is already scope zero.
+            if source_application_id == &workload.application_id {
+                continue;
+            }
+            let application =
+                IdentityApplicationId::new(source_application_id.clone()).map_err(|_| {
+                    ServiceError::ConsumerRefused {
+                        code: "owner-presentation-refused",
+                        detail: "a source application id is malformed".to_owned(),
+                    }
+                })?;
+            // The source scope is derived from the same canonical person's Active,
+            // same-tenant membership. Its existence is not disclosure consent: absence
+            // must be indistinguishable from a missing source-owned grant.
+            let membership = self
+                .identity()
+                .pair_reserving_membership(&admitted.subject, &application)
+                .filter(|membership| {
+                    membership.subject == admitted.subject
+                        && membership.tenant.as_str() == tenant_id
+                        && membership.state == MembershipState::Active
+                })
+                .ok_or_else(|| ServiceError::ConsumerRefused {
+                    code: "owner-presentation-refused",
+                    detail: "a source scope has no matching owner-presented grant".to_owned(),
+                })?;
+            // Claim rows cannot consent to cross-application selection: the source scope is
+            // authorized only by a standalone owner-presentation grant the source
+            // application registered for its own handle, under the epochs live right now.
+            if !self.client_authority().matches_owner_presentation_grant(
+                OwnerPresentationGrantQuery {
+                    tenant_id: &tenant_id,
+                    application_id: source_application_id,
+                    subject: membership.handle.as_str(),
+                    grant_id: &request.owner_presentation_grant_id,
+                    purpose: request.purpose,
+                    recipient: &request.recipient,
+                    period: (
+                        request.period.starts_at_unix_seconds,
+                        request.period.ends_at_unix_seconds,
+                    ),
+                    membership_epoch: membership.membership_epoch,
+                    binding_epoch: membership.binding_epoch,
+                },
+            ) {
+                return consumer_refusal(
+                    "owner-presentation-refused",
+                    "a source scope has no matching owner-presented grant",
+                );
+            }
+            scope_keys.push(contribution_scope_key(
+                &tenant_id,
+                source_application_id,
+                membership.handle.as_str(),
+            ));
+            sources.push(AuthorizedSourceScope {
+                application_id: source_application_id.clone(),
+                subject: membership.handle.as_str().to_owned(),
+                membership_epoch: membership.membership_epoch,
+                binding_epoch: membership.binding_epoch,
+                consent_revision: self.client_authority().owner_grant_consent_revision(
+                    &tenant_id,
+                    source_application_id,
+                    membership.handle.as_str(),
+                ),
+            });
+        }
+        let after_record_key = request
+            .after_claim_id
+            .as_deref()
+            .map(|cursor| decode_projection_cursor(cursor, &workload.tenant_id, &scope_keys))
+            .transpose()?;
+        let caller_consent = ConsentWitness {
+            membership_epoch: admitted.membership_epoch,
+            binding_epoch: admitted.binding_epoch,
+            consent_revision: self.client_authority().owner_grant_consent_revision(
+                &tenant_id,
+                &workload.application_id,
+                caller_subject,
+            ),
+            standalone_matched: self.client_authority().matches_owner_presentation_grant(
+                OwnerPresentationGrantQuery {
+                    tenant_id: &tenant_id,
+                    application_id: &workload.application_id,
+                    subject: caller_subject,
+                    grant_id: &request.owner_presentation_grant_id,
+                    purpose: request.purpose,
+                    recipient: &request.recipient,
+                    period: (
+                        request.period.starts_at_unix_seconds,
+                        request.period.ends_at_unix_seconds,
+                    ),
+                    membership_epoch: admitted.membership_epoch,
+                    binding_epoch: admitted.binding_epoch,
+                },
+            ),
+        };
+        Ok((
+            ratahq_store::ContributionProjectionQuery {
+                scope_keys,
+                grant_id: request.owner_presentation_grant_id.clone(),
+                purpose: request.purpose.as_str().to_owned(),
+                recipient: request.recipient.clone(),
+                period_start: request.period.starts_at_unix_seconds,
+                period_end: request.period.ends_at_unix_seconds,
+                after_record_key,
+                limit: request.limit.unwrap_or(DEFAULT_PASSPORT_LIMIT),
+            },
+            sources,
+            caller_consent,
+        ))
     }
 
     pub(crate) fn project_contribution_page(
@@ -2438,7 +3273,7 @@ impl RataHqService {
         let mut previous_key = query.after_record_key.as_deref();
         for (position, row) in page.records.iter().enumerate() {
             let fields = row.projection.as_ref().ok_or_else(invalid_page)?;
-            if row.scope_key != query.scope_key
+            if !query.scope_keys.iter().any(|scope| scope == &row.scope_key)
                 || previous_key.is_some_and(|key| row.record_key.as_str() <= key)
                 || fields.grant_id != query.grant_id
                 || fields.purpose != query.purpose
@@ -2458,7 +3293,7 @@ impl RataHqService {
                 continue;
             }
             if truncated && position + 1 == emitted {
-                next_cursor = Some(stored.claim.claim_id.clone());
+                next_cursor = Some(encode_projection_cursor(&row.record_key));
             }
             signals.push(PassportSignal {
                 claim: stored.claim,
@@ -2495,6 +3330,158 @@ impl RataHqService {
         Ok(contribution_key(&workload, claim_id))
     }
 
+    pub(crate) fn prepare_management_dispute_read(
+        &self,
+        presented_token: &str,
+        application_id: &str,
+        claim_id: &str,
+        now: u64,
+    ) -> Result<String, ServiceError> {
+        validate_text("claim_id", claim_id, 128)?;
+        if crate::client_auth::validate_consumer_identifier(application_id).is_err() {
+            return consumer_refusal(
+                "application-context-invalid",
+                "application identifier is not canonical",
+            );
+        }
+        let manager = self.authorize(presented_token, MANAGEMENT_SCOPE, now)?;
+        if !self
+            .client_authority()
+            .registered_clients()
+            .any(|registration| {
+                registration.tenant_id == manager.tenant_id
+                    && registration.application_id == application_id
+            })
+        {
+            return consumer_refusal(
+                "claim-not-found",
+                "claim is not admitted for this application",
+            );
+        }
+        Ok(format!(
+            "{}\u{1f}{application_id}\u{1f}{claim_id}",
+            manager.tenant_id
+        ))
+    }
+
+    /// Authorize one served reliability derivation and freeze every governed input under the
+    /// service lock. The request contributes only the key, declarations, and requested hops;
+    /// workload tenant/application bind the parameter set, the ledger partition, and the
+    /// governor that seals the manifest.
+    pub(crate) fn prepare_reliability_derivation(
+        &self,
+        presented_token: &str,
+        request: ReliabilityDerivationServingRequest,
+        now: u64,
+    ) -> Result<ReliabilityDerivationPlan, ServiceError> {
+        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
+        // The reliability subject must be an Active, pair-reserving membership inside this
+        // workload's own application — the roster alone cannot establish current membership.
+        self.admit_membership_subject(&workload, request.key.source_continuity.as_str())?;
+        let catalog = self
+            .contextual_evidence()
+            .ok_or_else(|| ServiceError::ConsumerRefused {
+                code: "contextual-evidence-unconfigured",
+                detail: "no governed contextual evidence is configured for this service".to_owned(),
+            })?;
+        let tenant = TenantId::new(workload.tenant_id.clone()).map_err(|_| {
+            ServiceError::ConsumerRefused {
+                code: "application-context-invalid",
+                detail: "workload tenant is not canonical".to_owned(),
+            }
+        })?;
+        let application = ApplicationId::new(workload.application_id.clone()).map_err(|_| {
+            ServiceError::ConsumerRefused {
+                code: "application-context-invalid",
+                detail: "workload application is not canonical".to_owned(),
+            }
+        })?;
+        let parts =
+            catalog.derivation_parts(&tenant, &application, request, self.custody(), now)?;
+        Ok(ReliabilityDerivationPlan { workload, parts })
+    }
+
+    /// Authorize one served room-moderation projection under the service lock. The grouping's
+    /// declared tenant, application, and room must equal the authorized workload's own —
+    /// checked here as an explicit refusal before any opaque engine check.
+    pub(crate) fn prepare_room_moderation(
+        &self,
+        presented_token: &str,
+        request: RoomModerationServingRequest,
+        now: u64,
+    ) -> Result<RoomModerationPlan, ServiceError> {
+        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
+        let catalog = self
+            .contextual_evidence()
+            .ok_or_else(|| ServiceError::ConsumerRefused {
+                code: "contextual-evidence-unconfigured",
+                detail: "no governed contextual evidence is configured for this service".to_owned(),
+            })?;
+        let tenant = TenantId::new(workload.tenant_id.clone()).map_err(|_| {
+            ServiceError::ConsumerRefused {
+                code: "application-context-invalid",
+                detail: "workload tenant is not canonical".to_owned(),
+            }
+        })?;
+        let application = ApplicationId::new(workload.application_id.clone()).map_err(|_| {
+            ServiceError::ConsumerRefused {
+                code: "application-context-invalid",
+                detail: "workload application is not canonical".to_owned(),
+            }
+        })?;
+        let parts = catalog.room_parts(&tenant, &application, request, self.custody(), now)?;
+        Ok(RoomModerationPlan { workload, parts })
+    }
+
+    /// Reauthorize after a detached fetch and prove the workload selection did not change
+    /// while the service lock was released. The governed plan is config-deterministic, so a
+    /// matching workload triple plus a matching unconfigured state reproduces it exactly.
+    pub(crate) fn finalize_reliability_derivation_authorization(
+        &self,
+        presented_token: &str,
+        plan: &ReliabilityDerivationPlan,
+        now: u64,
+    ) -> Result<(), ServiceError> {
+        self.check_frozen_workload(presented_token, &plan.workload, now)?;
+        // Re-admit at release: a membership suspended during the detached fetch must still
+        // refuse, so a snapshot is never released on a stale Active claim.
+        self.admit_membership_subject(
+            &plan.workload,
+            plan.parts.input.key.source_continuity.as_str(),
+        )?;
+        Ok(())
+    }
+
+    /// The room counterpart: reauthorize and compare the frozen workload.
+    pub(crate) fn finalize_room_moderation_authorization(
+        &self,
+        presented_token: &str,
+        plan: &RoomModerationPlan,
+        now: u64,
+    ) -> Result<(), ServiceError> {
+        self.check_frozen_workload(presented_token, &plan.workload, now)
+    }
+
+    fn check_frozen_workload(
+        &self,
+        presented_token: &str,
+        frozen: &AuthorizedWorkload,
+        now: u64,
+    ) -> Result<(), ServiceError> {
+        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
+        if (
+            &workload.client_id,
+            &workload.application_id,
+            &workload.tenant_id,
+        ) != (&frozen.client_id, &frozen.application_id, &frozen.tenant_id)
+        {
+            return Err(ServiceError::DurableStateUnreadable {
+                detail: "derivation authorization changed its workload during fetch".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn dispute_state_from_row(
         row: Option<ratahq_store::StoredContributionRecord>,
     ) -> Result<DisputeState, ServiceError> {
@@ -2511,7 +3498,7 @@ impl RataHqService {
         })
     }
 
-    pub(crate) fn authorize(
+    pub fn authorize(
         &self,
         token: &str,
         scope: &str,
@@ -2571,10 +3558,7 @@ impl RataHqService {
 }
 
 fn contribution_prefix(workload: &AuthorizedWorkload) -> String {
-    format!(
-        "{}\u{1f}{}\u{1f}",
-        workload.tenant_id, workload.application_id
-    )
+    contribution_prefix_from(&workload.tenant_id, &workload.application_id)
 }
 
 fn stamp_workload_provenance(claim: &mut TypedContributionClaim, workload: &AuthorizedWorkload) {
@@ -2598,6 +3582,160 @@ pub(crate) fn contribution_key(workload: &AuthorizedWorkload, identifier: &str) 
     format!("{}{identifier}", contribution_prefix(workload))
 }
 
+/// The complete scope coordinate of one membership's contribution records.
+pub(crate) fn contribution_scope_key(
+    tenant_id: &str,
+    application_id: &str,
+    subject: &str,
+) -> String {
+    format!("{tenant_id}\u{1f}{application_id}\u{1f}{subject}")
+}
+
+/// The `{tenant}\u{1f}{application}\u{1f}` prefix every contribution record key in that
+/// application scope starts with.
+pub(crate) fn contribution_prefix_from(tenant_id: &str, application_id: &str) -> String {
+    format!("{tenant_id}\u{1f}{application_id}\u{1f}")
+}
+
+/// Split one contribution record key back into its tenant, application, and identifier
+/// segments; `None` when the key does not carry exactly two separators.
+pub(crate) fn parse_contribution_key(key: &str) -> Option<(&str, &str, &str)> {
+    let (prefix, identifier) = key.rsplit_once('\u{1f}')?;
+    let (tenant_id, application_id) = prefix.split_once('\u{1f}')?;
+    (!identifier.is_empty() && !application_id.is_empty()).then_some((
+        tenant_id,
+        application_id,
+        identifier,
+    ))
+}
+
+/// Wire bound for the encoded projection cursor. The cursor encodes a complete record
+/// key — three segments of at most 128 bytes plus two separators — in unpadded base64,
+/// so any longer encoding is malformed by construction.
+pub(crate) const MAX_PROJECTION_CURSOR_BYTES: usize = (3 * 128_usize + 2).div_ceil(3) * 4;
+
+/// Map a grant-ledger failure onto the public refusal surface: capacity and stale
+/// compare-and-swap get their own codes; every other refusal stays opaque.
+fn owner_grant_mutation_refusal(error: crate::client_auth::ClientAuthError) -> ServiceError {
+    match error {
+        crate::client_auth::ClientAuthError::OwnerGrantCapacity => ServiceError::ConsumerRefused {
+            code: "owner-presentation-capacity",
+            detail: "the owner-presentation grant partition has no room for this grant".to_owned(),
+        },
+        crate::client_auth::ClientAuthError::OwnerGrantStale => ServiceError::ConsumerRefused {
+            code: "owner-presentation-revision",
+            detail: "the membership's consent revision no longer matches".to_owned(),
+        },
+        _ => ServiceError::ConsumerRefused {
+            code: "owner-presentation-refused",
+            detail: "owner presentation grant conflicts with an existing grant binding".to_owned(),
+        },
+    }
+}
+
+/// The grant-shape checks `validate_projection_request` gives read commands, for lifecycle
+/// commands that carry no full request.
+fn validate_owner_grant_field(_field: &'static str, value: &str) -> Result<(), ServiceError> {
+    if value.is_empty() || value.len() > 512 || value.chars().any(char::is_control) {
+        return consumer_refusal(
+            "owner-presentation-refused",
+            "the owner presentation grant id is malformed",
+        );
+    }
+    Ok(())
+}
+
+/// The cursor's wire form: URL-safe base64 of the complete record key
+/// (`{tenant}\u{1f}{application}\u{1f}{claim_id}`) of the last emitted row. Opaque to
+/// callers; only this encoding proves which authorized scope produced the boundary row.
+fn encode_projection_cursor(record_key: &str) -> String {
+    URL_SAFE_NO_PAD.encode(record_key)
+}
+
+/// Decode a presented cursor back to a complete record key and prove its tenant and
+/// application belong to the frozen authorized scopes. A malformed encoding, a foreign
+/// tenant, or an application outside `scope_keys` is refused rather than widened into a
+/// row the read was not authorized to reach.
+fn decode_projection_cursor(
+    cursor: &str,
+    tenant_id: &str,
+    scope_keys: &[String],
+) -> Result<String, ServiceError> {
+    let invalid = || ServiceError::ConsumerRefused {
+        code: "owner-presentation-refused",
+        detail: "the projection cursor is not a row this read is authorized to continue from"
+            .to_owned(),
+    };
+    let decoded = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| invalid())?;
+    let record_key = String::from_utf8(decoded).map_err(|_| invalid())?;
+    let (cursor_tenant, cursor_application, identifier) =
+        parse_contribution_key(&record_key).ok_or_else(invalid)?;
+    let _ = identifier;
+    // The cursor's scope must be one of the frozen authorized scopes: same tenant and
+    // application — the record's identifier segment is unconstrained.
+    let scope_authorized = scope_keys.iter().any(|scope| {
+        parse_contribution_key(scope).is_some_and(|(scope_tenant, scope_application, _)| {
+            scope_tenant == cursor_tenant && scope_application == cursor_application
+        })
+    });
+    if cursor_tenant != tenant_id || !scope_authorized {
+        return Err(invalid());
+    }
+    Ok(record_key)
+}
+
+/// A membership admitted to stand in for its person in one workload's effects. The handle is
+/// the only application-visible coordinate it carries; `subject` and the two identity epochs
+/// stay service-internal.
+pub(crate) struct AdmittedMembership {
+    /// The application-visible address of the admitted membership.
+    pub handle: MembershipHandle,
+    /// The canonical person behind it — used for same-person comparisons only, never emitted.
+    pub subject: SubjectId,
+    /// The membership epoch at admission: the identity fence grants bind and reads freeze.
+    pub membership_epoch: u64,
+    /// The binding epoch at admission: changes whenever a relation is rebound.
+    pub binding_epoch: u64,
+}
+
+/// One explicitly authorized cross-application source scope: the source application and the
+/// same person's derived membership handle in it. Frozen at read preparation, re-authorized
+/// at release; never part of any emitted result.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct AuthorizedSourceScope {
+    pub application_id: String,
+    /// Membership handle text as presented inside `application_id`.
+    pub subject: String,
+    /// The source membership's epoch frozen at preparation — any transition drifts the read.
+    pub membership_epoch: u64,
+    /// The source membership's binding epoch frozen at preparation.
+    pub binding_epoch: u64,
+    /// The source membership's consent revision frozen at preparation: a grant mutation
+    /// mid-fetch is a release refusal, never a straddled generation.
+    pub consent_revision: u64,
+}
+
+/// The caller membership's frozen consent state for one prepared read: its identity epochs,
+/// its standalone-grant match, and the consent revision live at preparation. Finalize
+/// compares a freshly frozen witness — any drift refuses release.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ConsentWitness {
+    pub membership_epoch: u64,
+    pub binding_epoch: u64,
+    pub consent_revision: u64,
+    /// Whether the caller's own standalone grant matched at preparation.
+    pub standalone_matched: bool,
+}
+
+/// The one refusal identity admission emits: no caller can distinguish a malformed handle,
+/// an unknown membership, a foreign tenant, or a person in any non-admitting state.
+fn membership_not_admitted() -> ServiceError {
+    ServiceError::ConsumerRefused {
+        code: "membership-not-admitted",
+        detail: "the presented membership does not admit this effect".to_owned(),
+    }
+}
+
 fn decode_contribution_claim(
     row: &ratahq_store::StoredContributionRecord,
 ) -> Result<StoredContributionClaim, ServiceError> {
@@ -2606,12 +3744,13 @@ fn decode_contribution_claim(
     };
     let stored: StoredContributionClaim =
         serde_json::from_slice(&row.record_bytes).map_err(|_| invalid())?;
-    let (prefix, identifier) = row.record_key.rsplit_once('\u{1f}').ok_or_else(invalid)?;
-    let (tenant_id, application_id) = prefix.split_once('\u{1f}').ok_or_else(invalid)?;
+    let (tenant_id, application_id, identifier) =
+        parse_contribution_key(&row.record_key).ok_or_else(invalid)?;
     let platform_authority = format!("tenant:{tenant_id}/application:{application_id}");
     if row.kind != ratahq_store::ContributionRecordKind::Claim
         || identifier != stored.claim.claim_id
-        || row.scope_key != format!("{prefix}\u{1f}{}", stored.claim.envelope.subject)
+        || row.scope_key
+            != contribution_scope_key(tenant_id, application_id, &stored.claim.envelope.subject)
         || stored.participation_epoch == 0
         || (stored.state == ContributionClaimState::Final && !stored.finalized)
         || validate_typed_claim(&stored.claim).is_err()
@@ -3090,15 +4229,50 @@ fn lifecycle_next_state(
 fn validate_projection_request(
     request: &OwnerPresentedProjectionRequest,
 ) -> Result<(), ServiceError> {
-    validate_text("subject", &request.subject, 512)?;
+    // `subject` is a membership handle: shape, resolution, and every boundary refusal
+    // belong to `admit_membership_subject`, not to free-text validation here.
     validate_text(
         "owner_presentation_grant_id",
         &request.owner_presentation_grant_id,
         512,
     )?;
     validate_text("recipient", &request.recipient, 512)?;
+    if request.sources.len() > ratahq_store::MAX_PROJECTION_SOURCES {
+        return consumer_refusal(
+            "owner-presentation-refused",
+            "projection source bound exceeded",
+        );
+    }
+    {
+        let mut seen = BTreeSet::new();
+        for source in &request.sources {
+            // Empty or oversized segments (a stray comma in the wire parameter) are refused,
+            // never widened or narrowed into another scope.
+            if source.is_empty() || source.len() > 128 || source.chars().any(char::is_control) {
+                return consumer_refusal(
+                    "owner-presentation-refused",
+                    "a projection source application id is malformed",
+                );
+            }
+            if !seen.insert(source) {
+                return consumer_refusal(
+                    "owner-presentation-refused",
+                    "projection sources must be distinct",
+                );
+            }
+        }
+    }
     if let Some(after_claim_id) = &request.after_claim_id {
-        validate_text("after_claim_id", after_claim_id, 128)?;
+        // The opaque cursor encodes a complete record key, not a bare claim id; an oversized
+        // or control-bearing cursor is a scope refusal, not a claim-validation defect.
+        if after_claim_id.len() > MAX_PROJECTION_CURSOR_BYTES
+            || after_claim_id.chars().any(char::is_control)
+        {
+            return consumer_refusal(
+                "owner-presentation-refused",
+                "the projection cursor is malformed",
+            );
+        }
     }
     if request.period.starts_at_unix_seconds > request.period.ends_at_unix_seconds {
         return consumer_refusal(
@@ -3194,12 +4368,31 @@ fn check_command<T: Serialize>(idempotency_key: &str, value: &T) -> Result<(), S
     Ok(())
 }
 
+struct ClaimSummaryBindings {
+    signal_type: String,
+    subject: String,
+    owner_presentation_grant_id: String,
+    purpose: String,
+    recipient: String,
+}
+
 fn store_view<T: Serialize + DeserializeOwned>(
     service: &mut RataHqService,
     intent: ConsumerOperationIntent,
     created_at_unix_seconds: u64,
     now: u64,
     result: T,
+) -> Result<OperationView<T>, ServiceError> {
+    store_view_with_summary(service, intent, created_at_unix_seconds, now, result, None)
+}
+
+fn store_view_with_summary<T: Serialize + DeserializeOwned>(
+    service: &mut RataHqService,
+    intent: ConsumerOperationIntent,
+    created_at_unix_seconds: u64,
+    now: u64,
+    result: T,
+    claim_bindings: Option<ClaimSummaryBindings>,
 ) -> Result<OperationView<T>, ServiceError> {
     let bytes = encode(&result)?;
     let result_json: serde_json::Value =
@@ -3222,7 +4415,11 @@ fn store_view<T: Serialize + DeserializeOwned>(
             }
         }
         "typed-claim" | "submit" => ratahq_store::BusinessEventKind::ClaimSubmitted,
-        "lifecycle-event" => ratahq_store::BusinessEventKind::LifecycleChanged,
+        "lifecycle-event"
+        | "owner-presentation-grant"
+        | "owner-presentation-grant-withdraw"
+        | "owner-presentation-grant-supersede"
+        | "owner-presentation-grant-narrow" => ratahq_store::BusinessEventKind::LifecycleChanged,
         "registration-request" => ratahq_store::BusinessEventKind::RegistrationFiled,
         "registration-decision" => {
             if result_json
@@ -3255,6 +4452,7 @@ fn store_view<T: Serialize + DeserializeOwned>(
     } else {
         [
             "claim_id",
+            "owner_presentation_grant_id",
             "request_id",
             "client_id",
             "application_id",
@@ -3365,9 +4563,15 @@ fn store_view<T: Serialize + DeserializeOwned>(
                 .get("participation_epoch")
                 .or_else(|| result_json.get("client_epoch"))
                 .and_then(serde_json::Value::as_u64),
-            signal_type: None,
+            signal_type: claim_bindings.as_ref().map(|b| b.signal_type.clone()),
             subject_count: None,
             idempotency_key: Some(intent.key.idempotency_key.clone()),
+            subject: claim_bindings.as_ref().map(|b| b.subject.clone()),
+            owner_presentation_grant_id: claim_bindings
+                .as_ref()
+                .map(|b| b.owner_presentation_grant_id.clone()),
+            purpose: claim_bindings.as_ref().map(|b| b.purpose.clone()),
+            recipient: claim_bindings.as_ref().map(|b| b.recipient.clone()),
         },
         provenance: "atomic-operation".to_owned(),
         coverage_revision: 0,

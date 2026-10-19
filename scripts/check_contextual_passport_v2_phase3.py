@@ -216,9 +216,12 @@ def matrix_in_adapter(text: str) -> dict[str, set[str]]:
 
 
 def check_boundary() -> int:
-    adapter = matrix_in_adapter(
+    adapter_src = (
         (ENGINE / "ratahq-store-postgres" / "src" / "lib.rs").read_text(encoding="utf-8")
+        + "\n"
+        + (ENGINE / "ratahq-store-postgres" / "src" / "connection.rs").read_text(encoding="utf-8")
     )
+    adapter = matrix_in_adapter(adapter_src)
     template = grants_in_sql(
         (REPO / "deploy" / "sql" / "least-privilege.sql.example").read_text(encoding="utf-8")
     )

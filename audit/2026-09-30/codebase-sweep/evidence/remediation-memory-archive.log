@@ -1,0 +1,22 @@
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on build directory
+   Compiling libc v0.2.189
+   Compiling curve25519-dalek v5.0.0
+   Compiling tokio v1.53.1
+   Compiling cpufeatures v0.3.1
+   Compiling cpufeatures v0.2.17
+   Compiling sha2 v0.11.0
+   Compiling sha2 v0.10.9
+   Compiling ed25519-dalek v3.0.0
+   Compiling ratahq-engine v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-engine)
+   Compiling ratahq-store v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-store)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 13.88s
+     Running unittests src/lib.rs (engine/target/debug/deps/ratahq_store-671de1edbbf92f0e)
+
+running 1 test
+test memory::tests::registration_archive_decision_copies_deadline_and_metadata ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 0.00s
+

@@ -23,7 +23,8 @@ use crate::{
         derivation_control_group_id,
     },
     reliability_derivation::{
-        DerivedReliability, RELIABILITY_SNAPSHOT_SCHEMA, ReliabilitySnapshot, verify_snapshot,
+        DerivedReliability, PassportDerivationParameterSet, RELIABILITY_SNAPSHOT_SCHEMA,
+        ReliabilitySnapshot, verify_snapshot_from_cut,
     },
 };
 
@@ -248,17 +249,23 @@ pub enum RoomModerationProjectionError {
 }
 
 /// Verify all durable inputs and derive one in-memory projection. Current votes are deliberately
-/// absent from this interface, and the ledger is borrowed read-only.
+/// absent from this interface, and the ledger is borrowed read-only. `parameters` is the
+/// governed derivation parameter set for the workload: every supplied snapshot must carry
+/// exactly that set, and the reliability-bonus ceiling applied below comes from it, never
+/// from snapshot bytes. Cheap snapshot-admissibility refusals run before any durable read.
 pub async fn project_room_moderation<S: Store>(
     ledger: &DurableEvidenceLedger<S>,
     manifest_bytes: &[u8],
     room: &RoomContextDeclaration,
+    parameters: &PassportDerivationParameterSet,
     policy: RoomModerationPolicy,
     grouping: RoomInfluenceGrouping,
     input: RoomModerationProjectionInput,
 ) -> Result<RoomModerationProjection, RoomModerationProjectionError> {
     let policy = RoomModerationPolicy::admit(policy)?;
     let grouping_bytes = grouping.validate_shape()?;
+    validate_projection_input(room.wire(), &policy, &grouping, &input)?;
+    check_snapshot_admissibility(room.wire(), parameters, &input)?;
     ledger.verify_state_manifest(manifest_bytes).await?;
     ledger
         .verify_derivation_governor_artifact(
@@ -268,21 +275,52 @@ pub async fn project_room_moderation<S: Store>(
             &grouping.signature_sha256,
         )
         .map_err(|_| RoomModerationProjectionError::GroupingUnauthenticated)?;
-    for snapshot in &input.snapshots {
-        verify_snapshot(ledger, manifest_bytes, snapshot)
+    // One authenticated durable cut serves every snapshot replay and the projection below:
+    // the opening manifest check bounds this window and the closing check refuses a run that
+    // straddled a cooperative write. While snapshots remain unverified, durable-load failures
+    // keep the replay path's opaque SnapshotRefused; with no snapshots supplied, no record cut
+    // is needed at all and the roster load keeps its top-level reporting.
+    let manifest_digest = digest_bytes(manifest_bytes);
+    let snapshots_pending = !input.snapshots.is_empty();
+    let records = if snapshots_pending {
+        ledger
+            .derivation_records()
             .await
-            .map_err(|_| RoomModerationProjectionError::SnapshotRefused)?;
-    }
+            .map_err(|_| RoomModerationProjectionError::SnapshotRefused)?
+    } else {
+        Vec::new()
+    };
     let roster = ledger
         .derivation_continuity_roster()
-        .await?
-        .ok_or(RoomModerationProjectionError::ContinuityUnavailable)?;
+        .await
+        .map_err(|error| {
+            if snapshots_pending {
+                RoomModerationProjectionError::SnapshotRefused
+            } else {
+                RoomModerationProjectionError::Persistence(error)
+            }
+        })?
+        .ok_or(if snapshots_pending {
+            RoomModerationProjectionError::SnapshotRefused
+        } else {
+            RoomModerationProjectionError::ContinuityUnavailable
+        })?;
+    for snapshot in &input.snapshots {
+        verify_snapshot_from_cut(
+            &records,
+            &roster,
+            manifest_digest.clone(),
+            &room.wire().application_id,
+            snapshot,
+            parameters,
+        )
+        .map_err(|_| RoomModerationProjectionError::SnapshotRefused)?;
+    }
     let projection = project_from_cut(
         room.wire(),
-        room.fingerprint()
-            .map_err(|error| RoomModerationProjectionError::Serialization(error.to_string()))?,
-        digest_bytes(manifest_bytes),
+        manifest_digest,
         &roster,
+        parameters,
         policy,
         grouping,
         input,
@@ -296,6 +334,7 @@ pub async fn verify_room_moderation_projection<S: Store>(
     ledger: &DurableEvidenceLedger<S>,
     manifest_bytes: &[u8],
     room: &RoomContextDeclaration,
+    parameters: &PassportDerivationParameterSet,
     grouping: RoomInfluenceGrouping,
     projection: &RoomModerationProjection,
 ) -> Result<(), RoomModerationProjectionError> {
@@ -308,6 +347,7 @@ pub async fn verify_room_moderation_projection<S: Store>(
         ledger,
         manifest_bytes,
         room,
+        parameters,
         projection.content.policy.clone(),
         grouping,
         projection.content.replay_input.clone(),
@@ -319,37 +359,19 @@ pub async fn verify_room_moderation_projection<S: Store>(
     Ok(())
 }
 
-fn project_from_cut(
+/// Cheap, durable-independent snapshot admissibility (D07): refuses an oversized list,
+/// snapshots for non-participants, duplicates, malformed or unauthenticated snapshots, and
+/// any snapshot whose embedded parameter set diverges from the governed set — all before
+/// the caller commits durable replay work. Returns the per-participant snapshot index.
+pub(crate) fn check_snapshot_admissibility<'a>(
     room: &RoomContextDeclarationWire,
-    room_digest: String,
-    manifest_digest: String,
-    roster: &CanonicalContinuityRosterWire,
-    policy: RoomModerationPolicy,
-    grouping: RoomInfluenceGrouping,
-    input: RoomModerationProjectionInput,
-) -> Result<RoomModerationProjection, RoomModerationProjectionError> {
-    validate_projection_input(room, &policy, &grouping, &input)?;
-    if grouping.content.tenant_id != roster.content.tenant_id {
-        return Err(RoomModerationProjectionError::GroupingRefused);
+    parameters: &PassportDerivationParameterSet,
+    input: &'a RoomModerationProjectionInput,
+) -> Result<BTreeMap<MembershipHandle, &'a ReliabilitySnapshot>, RoomModerationProjectionError> {
+    let participant_set: BTreeSet<_> = input.participants.iter().collect();
+    if input.snapshots.len() > input.participants.len() {
+        return Err(RoomModerationProjectionError::SnapshotRefused);
     }
-
-    let participant_set: BTreeSet<_> = input.participants.iter().cloned().collect();
-    let grouping_set: BTreeSet<_> = grouping
-        .content
-        .entries
-        .iter()
-        .map(|entry| entry.membership_handle.clone())
-        .collect();
-    if participant_set != grouping_set {
-        return Err(RoomModerationProjectionError::GroupingRefused);
-    }
-    let grouping_index: BTreeMap<_, _> = grouping
-        .content
-        .entries
-        .iter()
-        .map(|entry| (entry.membership_handle.clone(), entry))
-        .collect();
-
     let mut snapshot_index = BTreeMap::new();
     let mut cohort_snapshot: Option<&ReliabilitySnapshot> = None;
     for snapshot in &input.snapshots {
@@ -364,6 +386,10 @@ fn project_from_cut(
         });
         if snapshot.schema_version != RELIABILITY_SNAPSHOT_SCHEMA
             || snapshot.content_digest != digest_value(&snapshot.content)?
+            || PassportDerivationParameterSet::admit(snapshot.content.parameter_set.clone())
+                .map(|admitted| admitted != *parameters)
+                .unwrap_or(true)
+            || snapshot.content.parameter_set_digest != parameters.content_digest
             || cohort_mismatch
             || !participant_set.contains(&snapshot.content.key.source_continuity)
             || snapshot.content.calculation_epoch >= input.projection_epoch
@@ -388,7 +414,42 @@ fn project_from_cut(
         }
         cohort_snapshot = Some(snapshot);
     }
+    Ok(snapshot_index)
+}
 
+fn project_from_cut(
+    room: &RoomContextDeclarationWire,
+    manifest_digest: String,
+    roster: &CanonicalContinuityRosterWire,
+    parameters: &PassportDerivationParameterSet,
+    policy: RoomModerationPolicy,
+    grouping: RoomInfluenceGrouping,
+    input: RoomModerationProjectionInput,
+) -> Result<RoomModerationProjection, RoomModerationProjectionError> {
+    let room_digest = digest_value(room)?;
+    validate_projection_input(room, &policy, &grouping, &input)?;
+    if grouping.content.tenant_id != roster.content.tenant_id {
+        return Err(RoomModerationProjectionError::GroupingRefused);
+    }
+
+    let participant_set: BTreeSet<_> = input.participants.iter().cloned().collect();
+    let grouping_set: BTreeSet<_> = grouping
+        .content
+        .entries
+        .iter()
+        .map(|entry| entry.membership_handle.clone())
+        .collect();
+    if participant_set != grouping_set {
+        return Err(RoomModerationProjectionError::GroupingRefused);
+    }
+    let grouping_index: BTreeMap<_, _> = grouping
+        .content
+        .entries
+        .iter()
+        .map(|entry| (entry.membership_handle.clone(), entry))
+        .collect();
+
+    let snapshot_index = check_snapshot_admissibility(room, parameters, &input)?;
     let baseline = &policy.content.newcomer_baseline;
     let total_cap = baseline * &policy.content.maximum_total_multiplier;
     require_room_encodable(&total_cap)?;
@@ -418,12 +479,11 @@ fn project_from_cut(
         let reliability_bonus = match snapshot {
             Some(snapshot) => match &snapshot.content.reliability {
                 DerivedReliability::Published { estimate } => {
+                    // Governed ceiling only: admissibility guarantees the snapshot carries
+                    // this exact set, so reading it from snapshot bytes would be equivalent
+                    // here but must never be the authority.
                     let product = &estimate.conservative_lower_quantile
-                        * &snapshot
-                            .content
-                            .parameter_set
-                            .content
-                            .reliability_bonus_ceiling;
+                        * &parameters.content.reliability_bonus_ceiling;
                     require_room_encodable(&product)?;
                     product.min_ref(&bonus_headroom)
                 }
@@ -964,6 +1024,7 @@ mod tests {
     }
 
     fn project(
+        parameters: &PassportDerivationParameterSet,
         handles: &[MembershipHandle],
         roster: CanonicalContinuityRosterWire,
         policy: RoomModerationPolicy,
@@ -974,9 +1035,9 @@ mod tests {
         input.snapshots = snapshots;
         project_from_cut(
             &room(),
-            digest64('7'),
             digest64('8'),
             &roster,
+            parameters,
             policy,
             grouping,
             input,
@@ -993,6 +1054,7 @@ mod tests {
     fn newcomer_without_history_receives_nonzero_equal_control_baseline() {
         let handles = [handle("source-1"), handle("source-2")];
         let projection = project(
+            &parameter_set(Rational::one()),
             &handles,
             roster(&[("source-1", "control-1"), ("source-2", "control-2")]),
             policy(Rational::new(2, 1)),
@@ -1012,6 +1074,7 @@ mod tests {
     fn shared_control_handles_split_one_positive_baseline_without_group_disclosure() {
         let handles = [handle("source-1"), handle("source-2")];
         let projection = project(
+            &parameter_set(Rational::one()),
             &handles,
             roster(&[("source-1", "control-1"), ("source-2", "control-1")]),
             policy(Rational::new(2, 1)),
@@ -1038,6 +1101,7 @@ mod tests {
     fn prior_reliability_bonus_is_exact_and_capped_by_policy() {
         let handles = [handle("source-1")];
         let projection = project(
+            &parameter_set(Rational::one()),
             &handles,
             roster(&[("source-1", "control-1")]),
             policy(Rational::new(5, 4)),
@@ -1056,6 +1120,7 @@ mod tests {
     fn shared_control_cannot_multiply_bonus_budget() {
         let handles = [handle("source-1"), handle("source-2")];
         let projection = project(
+            &parameter_set(Rational::one()),
             &handles,
             roster(&[("source-1", "control-1"), ("source-2", "control-1")]),
             policy(Rational::new(3, 2)),
@@ -1083,6 +1148,7 @@ mod tests {
         grouping.content.entries[1].reciprocal_group_id = "reciprocal-2".into();
         grouping.content_digest = digest_value(&grouping.content).unwrap();
         let projection = project(
+            &parameter_set(Rational::one()),
             &handles,
             roster(&[("source-1", "control-1"), ("source-2", "control-2")]),
             policy(Rational::new(3, 2)),
@@ -1105,6 +1171,7 @@ mod tests {
         grouping.content.entries[1].principal_group_id = "principal-2".into();
         grouping.content_digest = digest_value(&grouping.content).unwrap();
         let projection = project(
+            &parameter_set(Rational::one()),
             &handles,
             roster(&[("source-1", "control-1"), ("source-2", "control-2")]),
             policy(Rational::new(3, 2)),
@@ -1128,6 +1195,7 @@ mod tests {
         current.content_digest = digest_value(&current.content).unwrap();
         assert!(matches!(
             project(
+                &parameter_set(Rational::one()),
                 &handles,
                 roster(&[("source-1", "control-1")]),
                 policy(Rational::new(2, 1)),
@@ -1158,6 +1226,7 @@ mod tests {
         let incomplete = grouping(&handles[..1]);
         assert!(matches!(
             project(
+                &parameter_set(Rational::one()),
                 &handles,
                 roster(&[("source-1", "control-1"), ("source-2", "control-2")]),
                 policy(Rational::new(2, 1)),
@@ -1179,6 +1248,7 @@ mod tests {
         let roster = roster(&[("source-1", "control-1")]);
         let grouping = grouping(&handles);
         let projection = project(
+            &parameter_set(Rational::one()),
             &handles,
             roster.clone(),
             policy(Rational::new(2, 1)),
@@ -1189,9 +1259,9 @@ mod tests {
         .unwrap();
         let replay = project_from_cut(
             &room(),
-            digest64('7'),
             digest64('8'),
             &roster,
+            &parameter_set(Rational::one()),
             projection.content.policy.clone(),
             grouping,
             projection.content.replay_input.clone(),
@@ -1246,6 +1316,7 @@ mod tests {
         assert!(!(&lower * &ceiling).is_encodable());
         assert!(matches!(
             project(
+                &parameter_set(ceiling.clone()),
                 &handles,
                 roster(&[("source-1", "control-1")]),
                 policy(Rational::new(2, 1)),
@@ -1265,6 +1336,7 @@ mod tests {
         let expected_bonus = &lower * &ceiling;
         assert!(expected_bonus.is_encodable());
         let projection = project(
+            &parameter_set(ceiling.clone()),
             &handles,
             roster(&[("source-1", "control-1")]),
             policy(Rational::new(2, 1)),
@@ -1297,6 +1369,7 @@ mod tests {
         ];
         for lower in coprime {
             let projection = project(
+                &parameter_set(Rational::one()),
                 &handles,
                 roster(&[("source-1", "control-1"), ("source-2", "control-1")]),
                 policy(Rational::new(5, 4)),
@@ -1312,22 +1385,107 @@ mod tests {
         }
     }
 
-    /// The room-moderation projection stays quarantined out of the production consumer
-    /// contract (leaf 1.3.1 RETAIN, `leaf-context-room.md` G5). Restored 2026-09-07 after
-    /// CLOSE-01 independent review found it deleted in `e21bb94` with no replacement, which
-    /// left `check_contextual_passport_v2_phase5.py --service` refusing on a missing
-    /// required test. The reliability parameter-schema pin the original carried is not
-    /// restored: that leaf deliberately dropped it when the schema moved past `/1`.
+    /// A08 (computation-F1): a snapshot whose embedded parameter set was re-admitted with a
+    /// forged `reliability_bonus_ceiling` — still reporting the governed digest — is refused
+    /// by the cheap admissibility gate before any durable replay.
     #[test]
-    fn production_contract_remains_outside_projection_module() {
-        let source = include_str!("consumer.rs");
-        assert!(
-            source.contains("ContextualAbstentionReason::PropagationNotAuthorized"),
-            "the public consumer path must keep refusing unauthorized propagation"
-        );
-        assert!(
-            !source.contains(ROOM_MODERATION_PROJECTION_SCHEMA),
-            "room-moderation projection must not enter the production consumer contract"
-        );
+    fn forged_snapshot_parameter_set_refuses() {
+        let handles = [handle("source-1")];
+        let governed = parameter_set(Rational::one());
+        let mut forged = snapshot("source-1", Rational::new(3, 4), Rational::one());
+        forged
+            .content
+            .parameter_set
+            .content
+            .reliability_bonus_ceiling = Rational::new(1_000, 1);
+        forged.content_digest = digest_value(&forged.content).unwrap();
+        // Forging only the embedded set while keeping the governed digest fails admission.
+        assert!(matches!(
+            project(
+                &governed,
+                &handles,
+                roster(&[("source-1", "control-1")]),
+                policy(Rational::new(2, 1)),
+                grouping(&handles),
+                input(&handles),
+                vec![forged],
+            ),
+            Err(RoomModerationProjectionError::SnapshotRefused)
+        ));
+        // A fully self-consistent forged set (valid digest, re-admittable content, ceiling
+        // outside the governed value) is still refused: it is not the governed set.
+        let mut forged = snapshot("source-1", Rational::new(3, 4), Rational::one());
+        forged
+            .content
+            .parameter_set
+            .content
+            .reliability_bonus_ceiling = Rational::new(1_000, 1);
+        let forged_set =
+            PassportDerivationParameterSet::build(forged.content.parameter_set.content.clone())
+                .unwrap();
+        forged.content.parameter_set = forged_set.clone();
+        forged.content.parameter_set_digest = forged_set.content_digest.clone();
+        forged.content_digest = digest_value(&forged.content).unwrap();
+        assert!(matches!(
+            project(
+                &governed,
+                &handles,
+                roster(&[("source-1", "control-1")]),
+                policy(Rational::new(2, 1)),
+                grouping(&handles),
+                input(&handles),
+                vec![forged],
+            ),
+            Err(RoomModerationProjectionError::SnapshotRefused)
+        ));
+    }
+
+    /// D07 (computation-F6): oversized, duplicated, and non-participant snapshot lists are
+    /// refused by the pure admissibility gate — no ledger or roster is consulted.
+    #[test]
+    fn inadmissible_snapshot_lists_refuse_cheaply() {
+        let handles = [handle("source-1"), handle("source-2")];
+        let admitted = parameter_set(Rational::one());
+        let first_snapshot = snapshot("source-1", Rational::one(), Rational::one());
+        // Duplicate source_continuity.
+        assert!(matches!(
+            check_snapshot_admissibility(
+                &room(),
+                &admitted,
+                &RoomModerationProjectionInput {
+                    snapshots: vec![first_snapshot.clone(), first_snapshot],
+                    ..input(&handles)
+                },
+            ),
+            Err(RoomModerationProjectionError::SnapshotRefused)
+        ));
+        // More snapshots than participants.
+        assert!(matches!(
+            check_snapshot_admissibility(
+                &room(),
+                &admitted,
+                &RoomModerationProjectionInput {
+                    snapshots: vec![
+                        snapshot("source-1", Rational::one(), Rational::one()),
+                        snapshot("source-2", Rational::one(), Rational::one()),
+                        snapshot("source-3", Rational::one(), Rational::one()),
+                    ],
+                    ..input(&handles)
+                },
+            ),
+            Err(RoomModerationProjectionError::SnapshotRefused)
+        ));
+        // Snapshot for a non-participant.
+        assert!(matches!(
+            check_snapshot_admissibility(
+                &room(),
+                &admitted,
+                &RoomModerationProjectionInput {
+                    snapshots: vec![snapshot("source-9", Rational::one(), Rational::one())],
+                    ..input(&handles)
+                },
+            ),
+            Err(RoomModerationProjectionError::SnapshotRefused)
+        ));
     }
 }

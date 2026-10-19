@@ -727,12 +727,12 @@ ABANDON: G118 Deferred release-integration gate, not a blanket coding prerequisi
   EXPECT: /ALL MET/
   EVIDENCE: The preparation root reports `ALL MET (4 met)` and the aggregate reports `PRODUCTION_ADMISSION_PREPARATION_OK` together with `PRODUCTION_ADMISSION_STATUS: NOT_ADMITTED`. This closes repository preparation only, not any human or real-environment release gate.
 
-## Raya contribution seam closure
+## Contribution contract
 
-- [x] G130: RataHQ closes its four owned raya contribution-seam gaps and passes all locally applicable F1–F8 handshake fixtures without adding a whole-person number or undocumented response field.
-  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/raya-contribution/root.md
+- [x] G130: RataHQ enforces one platform-neutral contribution and Passport contract for every consumer — public schemas, OpenAPI, closed typed-claim protocol, authority, wire ceremony and lossless pagination — without any consumer-specific fixture corpus, adapter policy or undocumented response field.
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/contribution-contract/root.md
   EXPECT: /ALL MET/
-  EVIDENCE: gates/raya-contribution/root.md: 6 gates | ALL MET (6 met)
+  EVIDENCE: 2026-10-19 — The public bundle/checksums, contribution-authority gate, lifecycle-wire gate, and `contribution_contract` suite passed. The neutral ledger status returned `ALL MET (4 met)`; named-consumer ledgers are historical only.
 
 ## Standing successor v7 AI technical review
 

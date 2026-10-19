@@ -104,8 +104,14 @@ fn valid_history_query(uri: &Uri) -> Result<String, &'static str> {
                         | "registration-approved"
                         | "registration-refused"
                 ) => {}
-            "state" if !value.is_empty() && value.len() <= 128 => {}
-            "query" if !value.is_empty() && value.len() <= 512 => {}
+            "state"
+                if !value.is_empty()
+                    && value.len() <= 512
+                    && value.chars().all(|character| !character.is_control()) => {}
+            "query"
+                if !value.is_empty()
+                    && value.len() <= 512
+                    && value.chars().all(|character| !character.is_control()) => {}
             _ => return Err("history query is not the declared shape"),
         }
     }
@@ -129,11 +135,8 @@ fn valid_history_event_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 256
         && !matches!(value, "." | "..")
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        && value.chars().all(|character| !character.is_control())
 }
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegistrationListQuery {
@@ -904,19 +907,17 @@ pub async fn lifecycle_operation(
     }
 }
 
-/// Read one claim's dispute state with the contribution credential: management tokens
-/// carry no contribution scope. Read-only: nothing is journaled beyond the request
-/// the activity feed already records.
+/// Read one application's claim through the tenant-bound management authority.
 pub async fn dispute(
     State(state): State<ShellState>,
     request_id: RequestId,
     headers: HeaderMap,
-    ShellPath(claim_id): ShellPath<String>,
+    ShellPath((application_id, claim_id)): ShellPath<(String, String)>,
 ) -> Response {
     if let Err(refusal) = gate(&state, &headers, &request_id) {
         return *refusal;
     }
-    let Some(contribution) = state.contribution_client() else {
+    let Some(mgmt) = state.management_client() else {
         return role_disabled(&request_id);
     };
     let Ok(permit) = state.try_upstream_permit() else {
@@ -929,7 +930,7 @@ pub async fn dispute(
     };
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        contribution.get_dispute_state(&claim_id)
+        mgmt.get_management_dispute_state(&application_id, &claim_id)
     })
     .await;
     match result {

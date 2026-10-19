@@ -6,8 +6,9 @@
 # migrations. Prefer ratahq:development / ratahq-shell:development when those
 # tags already know `init`; otherwise use (and if needed build) ratahq:t02-journey
 # from this checkout. The harness does not touch deploy/development/.env or
-# runtime/, and does not stop unrelated containers (including app-db-1,
-# sabrang-rakan-postgres-1, and rakan-consumer-openbao-7cca77244254).
+# runtime/, and does not stop unrelated containers. Every container running when
+# the harness starts is verified still running at cleanup; REAL_EDGE_PROTECTED
+# may name an explicit space-separated list instead of that snapshot.
 #
 # Acceptance sentinels (stdout):
 #   REAL_EDGE_JOURNEY_OK
@@ -24,7 +25,11 @@ repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 refuse() { printf 'REAL_EDGE_JOURNEY_REFUSED: %s\n' "$*" >&2; exit 1; }
 note() { printf 'real-edge-journey: %s\n' "$*" >&2; }
 
-PROTECTED_NAMES='app-db-1 sabrang-rakan-postgres-1 rakan-consumer-openbao-7cca77244254'
+# Containers unrelated to this disposable project must still be running after
+# cleanup. Default: every container running when this script starts, which is
+# strictly broader than naming individual workloads. REAL_EDGE_PROTECTED narrows
+# or extends that set for callers that know their co-tenant containers.
+PROTECTED_NAMES=${REAL_EDGE_PROTECTED:-}
 for tool in docker python3 curl; do
     command -v "$tool" >/dev/null || refuse "$tool is required"
 done
@@ -32,6 +37,9 @@ docker compose version >/dev/null || refuse 'Docker Compose v2 is required'
 docker info >/dev/null || refuse 'Docker must be running'
 docker image inspect postgres:18.6-bookworm >/dev/null 2>&1 || refuse 'postgres:18.6-bookworm image is not present'
 docker image inspect caddy:2.10-alpine >/dev/null 2>&1 || refuse 'caddy:2.10-alpine image is not present'
+if [ -z "$PROTECTED_NAMES" ]; then
+    PROTECTED_NAMES=$(docker ps --format '{{.Names}}')
+fi
 
 image_has_init() {
     local image=$1 usage
@@ -134,9 +142,6 @@ cleanup() {
             down --timeout 15 --volumes --remove-orphans >&2 || clean=0
     fi
     for name in $PROTECTED_NAMES; do
-        if ! docker inspect "$name" >/dev/null 2>&1; then
-            continue
-        fi
         if ! docker inspect --format '{{.State.Running}}' "$name" 2>/dev/null | grep -qx true; then
             printf 'REAL_EDGE_JOURNEY_REFUSED: protected container %s is no longer running\n' "$name" >&2
             status=1
@@ -253,6 +258,41 @@ for field, target in {
 }.items():
     config[field]["path"] = target
 path.write_text(json.dumps(config, indent=2) + "\n")
+PY
+
+# Provision through the trusted offline command before the API writer starts.
+python3 - "$compose_dir/runtime" <<'PY'
+import json, pathlib, sys
+folder = pathlib.Path(sys.argv[1])
+summary = json.loads((folder / "bootstrap-summary.json").read_text())
+bootstrap = json.loads((folder / "management-bootstrap.json").read_text())
+package = next(
+    package for package in bootstrap["approved_packages"]
+    if package["application_template"]["application"] == summary["demo_application_id"]
+)
+(folder / "identity-seed.json").write_text(json.dumps({"memberships": [{
+    "application": summary["demo_application_id"],
+    "tenant": package["tenant_template"]["tenant"],
+    "subject": summary["demo_subject"],
+    "participation_epoch": "epoch-real-edge-demo",
+    "account_user": "user-real-edge-demo",
+}]}))
+PY
+chmod 644 "$compose_dir/runtime/identity-seed.json"
+compose up -d postgres migrate grant-runtime >&2
+compose wait grant-runtime >&2
+compose run --rm --no-deps -T \
+    -v "$compose_dir/runtime/identity-seed.json:/run/config/ratahq/identity-seed.json:ro" \
+    ratahq seed --file /run/config/ratahq/identity-seed.json \
+    >"$compose_dir/runtime/identity-receipt.json"
+python3 - "$compose_dir/runtime" <<'PY'
+import json, pathlib, sys
+folder = pathlib.Path(sys.argv[1])
+path = folder / "bootstrap-summary.json"
+summary = json.loads(path.read_text())
+receipt = json.loads((folder / "identity-receipt.json").read_text())
+summary["demo_subject"] = receipt["memberships"][0]["handle"]
+path.write_text(json.dumps(summary, indent=2) + "\n")
 PY
 
 note "starting disposable postgres/api/caddy project $project"

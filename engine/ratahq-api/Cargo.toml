@@ -25,6 +25,7 @@ ratahq-store-postgres = { path = "../ratahq-store-postgres" }
 ratahq-tenancy.workspace = true
 axum.workspace = true
 base64.workspace = true
+ed25519-dalek.workspace = true
 getrandom = "0.4"
 # Already in the graph through axum; named directly so the process can set a header-read timer.
 hyper = { version = "1", features = ["http1", "server"] }
@@ -39,7 +40,6 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "signal", "sync", "time"] }
 
 [dev-dependencies]
-ed25519-dalek.workspace = true
 num-rational.workspace = true
 ratahq-authn.workspace = true
 ratahq-identity.workspace = true

@@ -244,6 +244,13 @@ pub struct PreparedPassportRead<S: Store> {
     presented_token: String,
     request: crate::consumer::OwnerPresentedProjectionRequest,
     query: ratahq_store::ContributionProjectionQuery,
+    /// The caller membership's frozen identity epochs, standalone-grant match, and consent
+    /// revision at preparation; finalize refuses release when a fresh freeze differs.
+    caller_consent: crate::consumer::ConsentWitness,
+    /// The cross-application scopes frozen at preparation, paired with their derived
+    /// handles and consent state. Each must hold a standalone owner-presentation grant at
+    /// release time, and none may have drifted.
+    source_scopes: Vec<crate::consumer::AuthorizedSourceScope>,
     revision: SnapshotRevision,
 }
 
@@ -257,6 +264,14 @@ enum PassportFetchOutcome {
     Page {
         revision: Option<SnapshotRevision>,
         projection: Result<crate::consumer::PassportProjection, ServiceError>,
+        /// Whether a claim row inside the *caller's own* scope matched the query tuple at
+        /// fetch. The union `matched_grant` cannot prove this once source scopes widen the
+        /// selection, so a multi-scope fetch probes the caller scope alone.
+        caller_row_matched: bool,
+        /// The raw page when no authorization held at fetch: a grant registered during the
+        /// await is legalized by finalize re-checking standalone state, so the already-fetched
+        /// snapshot is decoded there instead of being re-queried.
+        page: Option<ratahq_store::ContributionProjectionPage>,
     },
     StoreFailure(ServiceError),
 }
@@ -270,14 +285,68 @@ impl<S: Store> PreparedPassportRead<S> {
             .contribution_projection(&self.operator, &self.query)
             .await
         {
-            Ok(page) => PassportFetchOutcome::Page {
-                revision: page.snapshot_revision,
-                projection: RataHqService::project_contribution_page(
-                    &self.request,
-                    &self.query,
-                    page,
-                ),
-            },
+            Ok(mut page) => {
+                let store_matched = page.matched_grant;
+                // Multi-scope selection makes `matched_grant` a union over scopes: when the
+                // union matched but the caller's standalone grant did not, only a caller-scope
+                // probe can witness the row-match the caller scope is allowed to rely on.
+                // A union miss can never contain a caller match, so no probe is needed.
+                let caller_row_matched = if self.query.scope_keys.len() > 1
+                    && store_matched
+                    && !self.caller_consent.standalone_matched
+                {
+                    let mut probe = self.query.clone();
+                    probe.scope_keys = vec![self.query.scope_keys[0].clone()];
+                    match self
+                        .store
+                        .contribution_projection(&self.operator, &probe)
+                        .await
+                    {
+                        Ok(probe_page) => probe_page.matched_grant,
+                        Err(error) => {
+                            return FetchedPassportRead {
+                                prepared: self,
+                                outcome: PassportFetchOutcome::StoreFailure(
+                                    ServiceError::DurableStateUnreadable {
+                                        detail: error.to_string(),
+                                    },
+                                ),
+                            };
+                        }
+                    }
+                } else {
+                    store_matched
+                };
+                // Rows a source scope matched are decode-worthy whenever some scope could be
+                // authorized: the caller's standalone grant, or an explicit source selection
+                // (each source scope was standalone-checked under the prepare lock). Finalize
+                // still re-proves standalone authorization before anything is released.
+                let forced =
+                    self.caller_consent.standalone_matched || !self.source_scopes.is_empty();
+                if store_matched || forced {
+                    page.matched_grant = true;
+                    PassportFetchOutcome::Page {
+                        revision: page.snapshot_revision,
+                        projection: RataHqService::project_contribution_page(
+                            &self.request,
+                            &self.query,
+                            page,
+                        ),
+                        caller_row_matched,
+                        page: None,
+                    }
+                } else {
+                    PassportFetchOutcome::Page {
+                        revision: page.snapshot_revision,
+                        projection: Err(ServiceError::ConsumerRefused {
+                            code: "owner-presentation-refused",
+                            detail: "no admitted claim binds this subject, purpose, recipient, period, and owner-presented grant".to_owned(),
+                        }),
+                        caller_row_matched: false,
+                        page: Some(page),
+                    }
+                }
+            }
             Err(error) => {
                 PassportFetchOutcome::StoreFailure(ServiceError::DurableStateUnreadable {
                     detail: error.to_string(),
@@ -299,6 +368,7 @@ pub struct PreparedDisputeRead<S: Store> {
     presented_token: String,
     claim_id: String,
     claim_key: String,
+    management_application: Option<String>,
 }
 
 /// A fetched claim row that is released only after reauthorization by the same instance.
@@ -308,7 +378,7 @@ pub struct FetchedDisputeRead<S: Store> {
 }
 
 impl<S: Store> PreparedDisputeRead<S> {
-    /// Run the one store lookup outside the service mutex. Failures stay opaque until finalize.
+    /// Run the store lookup outside the service mutex. Failures stay opaque until finalize.
     pub async fn fetch(self) -> FetchedDisputeRead<S> {
         let outcome = self
             .store
@@ -356,6 +426,166 @@ impl<S: Store, T> PreparedOperationRead<S, T> {
                 detail: error.to_string(),
             });
         FetchedOperationRead {
+            prepared: self,
+            outcome,
+        }
+    }
+}
+
+/// An authorized, instance-bound reliability derivation: the workload and governed inputs
+/// were frozen under the service lock; the ledger read runs outside it.
+pub struct PreparedReliabilityDerivation<S: Store> {
+    store: Arc<S>,
+    operator: ratahq_engine::OperatorPrincipal,
+    presented_token: String,
+    plan: crate::consumer::ReliabilityDerivationPlan,
+}
+
+/// A derivation outcome that is released only after reauthorization by the same instance.
+pub struct FetchedReliabilityDerivation<S: Store> {
+    prepared: PreparedReliabilityDerivation<S>,
+    outcome: Result<crate::reliability_derivation::ReliabilitySnapshot, ServiceError>,
+}
+
+/// The room-moderation counterpart.
+pub struct PreparedRoomModeration<S: Store> {
+    store: Arc<S>,
+    operator: ratahq_engine::OperatorPrincipal,
+    presented_token: String,
+    plan: crate::consumer::RoomModerationPlan,
+}
+
+/// A projection outcome that is released only after reauthorization by the same instance.
+pub struct FetchedRoomModeration<S: Store> {
+    prepared: PreparedRoomModeration<S>,
+    outcome: Result<crate::room_moderation_projection::RoomModerationProjection, ServiceError>,
+}
+
+impl<S: Store + Clone> PreparedReliabilityDerivation<S> {
+    /// Open the tenant's evidence partition, prove the derivation subject holds active
+    /// continuity, seal the state manifest under the tenant governor, and derive — all
+    /// without holding the service mutex. Failures stay opaque until finalize.
+    pub async fn fetch(self) -> FetchedReliabilityDerivation<S> {
+        let plan = &self.plan;
+        let outcome = async {
+            let tenant = ratahq_tenancy::domain::TenantId::new(plan.workload.tenant_id.clone())
+                .map_err(|_| ServiceError::DurableStateUnreadable {
+                    detail: "authorized workload tenant is not canonical".to_owned(),
+                })?;
+            let application =
+                ratahq_tenancy::domain::ApplicationId::new(plan.workload.application_id.clone())
+                    .map_err(|_| ServiceError::DurableStateUnreadable {
+                        detail: "authorized workload application is not canonical".to_owned(),
+                    })?;
+            let store = (*self.store).clone();
+            let ledger = crate::evidence_persistence::DurableEvidenceLedger::open(
+                store,
+                plan.parts.keys.clone(),
+                tenant,
+                crate::evidence_persistence::system_evidence_clock(),
+            )
+            .await
+            .map_err(|error| ServiceError::DurableStateUnreadable {
+                detail: error.to_string(),
+            })?;
+            let roster = ledger
+                .derivation_continuity_roster()
+                .await
+                .map_err(|error| ServiceError::DurableStateUnreadable {
+                    detail: error.to_string(),
+                })?;
+            let roster = roster.ok_or(ServiceError::ConsumerRefused {
+                code: "derivation-refused",
+                detail: "the tenant's continuity roster is not published".to_owned(),
+            })?;
+            crate::evidence_persistence::derivation_control_group_id(
+                &roster,
+                &plan.parts.input.key.source_continuity,
+            )
+            .map_err(|_| ServiceError::ConsumerRefused {
+                code: "derivation-refused",
+                detail: "the requested subject holds no active membership on the roster".to_owned(),
+            })?;
+            let governor = plan.parts.governor.clone();
+            let manifest = ledger
+                .seal_state_manifest(move |bytes| {
+                    use ed25519_dalek::Signer;
+                    hex::encode(governor.sign(bytes).to_bytes())
+                })
+                .await
+                .map_err(|error| ServiceError::DurableStateUnreadable {
+                    detail: error.to_string(),
+                })?;
+            crate::reliability_derivation::derive_reliability_snapshot(
+                &ledger,
+                &manifest,
+                &application,
+                plan.parts.parameters.clone(),
+                plan.parts.input.clone(),
+            )
+            .await
+            .map_err(|error| ServiceError::ConsumerRefused {
+                code: "derivation-refused",
+                detail: format!("{error}"),
+            })
+        }
+        .await;
+        FetchedReliabilityDerivation {
+            prepared: self,
+            outcome,
+        }
+    }
+}
+
+impl<S: Store + Clone> PreparedRoomModeration<S> {
+    /// The room counterpart: seal, governor-verify the grouping inside the engine, project.
+    /// Active-membership refusal is the engine's `ContinuityUnavailable` path, so this fetch
+    /// performs no duplicate roster check.
+    pub async fn fetch(self) -> FetchedRoomModeration<S> {
+        let plan = &self.plan;
+        let outcome = async {
+            let tenant = ratahq_tenancy::domain::TenantId::new(plan.workload.tenant_id.clone())
+                .map_err(|_| ServiceError::DurableStateUnreadable {
+                    detail: "authorized workload tenant is not canonical".to_owned(),
+                })?;
+            let store = (*self.store).clone();
+            let ledger = crate::evidence_persistence::DurableEvidenceLedger::open(
+                store,
+                plan.parts.keys.clone(),
+                tenant,
+                crate::evidence_persistence::system_evidence_clock(),
+            )
+            .await
+            .map_err(|error| ServiceError::DurableStateUnreadable {
+                detail: error.to_string(),
+            })?;
+            let governor = plan.parts.governor.clone();
+            let manifest = ledger
+                .seal_state_manifest(move |bytes| {
+                    use ed25519_dalek::Signer;
+                    hex::encode(governor.sign(bytes).to_bytes())
+                })
+                .await
+                .map_err(|error| ServiceError::DurableStateUnreadable {
+                    detail: error.to_string(),
+                })?;
+            crate::room_moderation_projection::project_room_moderation(
+                &ledger,
+                &manifest,
+                &plan.parts.room,
+                &plan.parts.parameters,
+                plan.parts.policy.clone(),
+                plan.parts.grouping.clone(),
+                plan.parts.input.clone(),
+            )
+            .await
+            .map_err(|error| ServiceError::ConsumerRefused {
+                code: "projection-refused",
+                detail: format!("{error}"),
+            })
+        }
+        .await;
+        FetchedRoomModeration {
             prepared: self,
             outcome,
         }
@@ -1173,6 +1403,17 @@ impl<S: Store> PersistedService<S> {
         Ok(ClientInventoryView { clients })
     }
 
+    pub fn management_application_roster(
+        &self,
+        presented_token: &str,
+        application_id: &str,
+        now: u64,
+    ) -> Result<crate::consumer::ApplicationRosterView, ServiceError> {
+        self.ensure_not_poisoned()?;
+        self.service
+            .application_roster_view(presented_token, application_id, now)
+    }
+
     pub async fn manage_client_lifecycle(
         &mut self,
         presented_token: &str,
@@ -1333,6 +1574,103 @@ impl<S: Store> PersistedService<S> {
         };
         self.run(move |service| service.submit_contribution_lifecycle_event(prepared, rows, now))
             .await
+    }
+
+    pub async fn register_owner_presentation_grant(
+        &mut self,
+        presented_token: &str,
+        command: crate::consumer::RegisterOwnerPresentationGrantCommand,
+        now: u64,
+    ) -> Result<OperationView<crate::consumer::OwnerPresentationGrantResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let prepared =
+            self.service
+                .prepare_owner_presentation_grant(presented_token, command, now)?;
+        self.run_consumer_operation(
+            prepared,
+            now,
+            RataHqService::register_owner_presentation_grant,
+        )
+        .await
+    }
+
+    pub async fn withdraw_owner_presentation_grant(
+        &mut self,
+        presented_token: &str,
+        command: crate::consumer::WithdrawOwnerPresentationGrantCommand,
+        now: u64,
+    ) -> Result<OperationView<crate::consumer::OwnerPresentationGrantWithdrawResult>, ServiceError>
+    {
+        self.ensure_command_ready()?;
+        let prepared = self.service.prepare_owner_presentation_grant_withdraw(
+            presented_token,
+            command,
+            now,
+        )?;
+        self.run_consumer_operation(
+            prepared,
+            now,
+            RataHqService::withdraw_owner_presentation_grant,
+        )
+        .await
+    }
+
+    pub async fn supersede_owner_presentation_grant(
+        &mut self,
+        presented_token: &str,
+        command: crate::consumer::SupersedeOwnerPresentationGrantCommand,
+        now: u64,
+    ) -> Result<OperationView<crate::consumer::OwnerPresentationGrantSupersededResult>, ServiceError>
+    {
+        self.ensure_command_ready()?;
+        let prepared = self.service.prepare_owner_presentation_grant_supersede(
+            presented_token,
+            command,
+            now,
+        )?;
+        self.run_consumer_operation(
+            prepared,
+            now,
+            RataHqService::supersede_owner_presentation_grant,
+        )
+        .await
+    }
+
+    pub async fn narrow_owner_presentation_grant(
+        &mut self,
+        presented_token: &str,
+        command: crate::consumer::NarrowOwnerPresentationGrantCommand,
+        now: u64,
+    ) -> Result<OperationView<crate::consumer::OwnerPresentationGrantNarrowedResult>, ServiceError>
+    {
+        self.ensure_command_ready()?;
+        let prepared =
+            self.service
+                .prepare_owner_presentation_grant_narrow(presented_token, command, now)?;
+        self.run_consumer_operation(
+            prepared,
+            now,
+            RataHqService::narrow_owner_presentation_grant,
+        )
+        .await
+    }
+
+    /// Read-only grant inspection for the lifecycle endpoints: returns the stored terms
+    /// when the grant exists and always the membership's current consent revision.
+    pub fn inspect_owner_presentation_grant(
+        &self,
+        presented_token: &str,
+        owner_presentation_grant_id: &str,
+        subject: &str,
+        now: u64,
+    ) -> Result<crate::consumer::OwnerPresentationGrantStatus, ServiceError> {
+        self.ensure_not_poisoned()?;
+        self.service.inspect_owner_presentation_grant(
+            presented_token,
+            owner_presentation_grant_id,
+            subject,
+            now,
+        )
     }
 
     /// Lookup is read-only: cancellation here cannot leave an unpublished mutation. Only an
@@ -1848,9 +2186,9 @@ impl<S: Store> PersistedService<S> {
         now: u64,
     ) -> Result<PreparedPassportRead<S>, ServiceError> {
         self.ensure_not_poisoned()?;
-        let query = self
-            .service
-            .prepare_passport_read(presented_token, &request, now)?;
+        let (query, source_scopes, caller_consent) =
+            self.service
+                .prepare_passport_read(presented_token, &request, now)?;
         let revision = self
             .revision
             .ok_or_else(|| ServiceError::DurableStateUnreadable {
@@ -1862,6 +2200,8 @@ impl<S: Store> PersistedService<S> {
             presented_token: presented_token.to_owned(),
             request,
             query,
+            caller_consent,
+            source_scopes,
             revision,
         })
     }
@@ -1881,32 +2221,80 @@ impl<S: Store> PersistedService<S> {
                 detail: "Passport read belongs to a different service instance".to_owned(),
             });
         }
-        let query = self.service.prepare_passport_read(
+        let (query, source_scopes, caller_consent) = self.service.prepare_passport_read(
             &prepared.presented_token,
             &prepared.request,
             now,
         )?;
-        if query != prepared.query {
+        if query != prepared.query
+            || source_scopes.len() != prepared.source_scopes.len()
+            || source_scopes
+                .iter()
+                .zip(prepared.source_scopes.iter())
+                .any(|(fresh, frozen)| {
+                    fresh.application_id != frozen.application_id || fresh.subject != frozen.subject
+                })
+        {
             return Err(ServiceError::DurableStateUnreadable {
                 detail: "Passport authorization changed its selection during fetch".to_owned(),
             });
         }
-        match fetched.outcome {
-            PassportFetchOutcome::StoreFailure(error) => Err(error),
+        // Identity and consent generations frozen at prepare must hold at release: a
+        // membership transition or a grant mutation between the two freezes refuses the
+        // read rather than releasing a page authorized by authority that moved.
+        if caller_consent != prepared.caller_consent
+            || source_scopes
+                .iter()
+                .zip(prepared.source_scopes.iter())
+                .any(|(fresh, frozen)| {
+                    fresh.membership_epoch != frozen.membership_epoch
+                        || fresh.binding_epoch != frozen.binding_epoch
+                        || fresh.consent_revision != frozen.consent_revision
+                })
+        {
+            return Err(ServiceError::ConsumerRefused {
+                code: "owner-presentation-refused",
+                detail: "consent or membership state changed during the read".to_owned(),
+            });
+        }
+        // The fetch borrowed no service lock, so caller authorization is proven *now*: the
+        // re-frozen standalone match (itself epoch- and revision-checked above) or a claim
+        // row that matched the query tuple inside the caller's own scope at fetch. Source
+        // scopes were re-proven by the prepare freeze itself.
+        let (revision, projection, caller_row_matched, page) = match fetched.outcome {
             PassportFetchOutcome::Page {
                 revision,
                 projection,
-            } => {
-                if !matches!((revision, self.revision), (Some(observed), Some(current))
-                    if prepared.revision <= observed && observed <= current)
-                {
-                    return Err(ServiceError::DurableStateUnreadable {
-                        detail: "Passport snapshot is outside the authorized publication interval"
-                            .to_owned(),
-                    });
-                }
-                projection
+                caller_row_matched,
+                page,
+            } => (revision, projection, caller_row_matched, page),
+            // Workload, membership and source authorization were rechecked above.
+            // A failed read cannot establish either the presence or absence of a row grant.
+            PassportFetchOutcome::StoreFailure(error) => return Err(error),
+        };
+        if !(caller_row_matched || caller_consent.standalone_matched) {
+            return Err(ServiceError::ConsumerRefused {
+                code: "owner-presentation-refused",
+                detail: "no admitted claim binds this subject, purpose, recipient, period, and owner-presented grant".to_owned(),
+            });
+        }
+        if !matches!((revision, self.revision), (Some(observed), Some(current))
+            if prepared.revision <= observed && observed <= current)
+        {
+            return Err(ServiceError::DurableStateUnreadable {
+                detail: "Passport snapshot is outside the authorized publication interval"
+                    .to_owned(),
+            });
+        }
+        // `page` is retained only when authorization was absent at fetch; standalone
+        // revalidation passed above, so decode that same fetched snapshot rather
+        // than re-querying beyond the sealed revision window.
+        match page {
+            Some(mut raw) => {
+                raw.matched_grant = true;
+                RataHqService::project_contribution_page(&prepared.request, &prepared.query, raw)
             }
+            None => projection,
         }
     }
 
@@ -1954,6 +2342,32 @@ impl<S: Store> PersistedService<S> {
             presented_token: presented_token.to_owned(),
             claim_id: claim_id.to_owned(),
             claim_key,
+            management_application: None,
+        })
+    }
+
+    /// Authorize one application's claim under the owning-service lock.
+    pub fn prepare_management_dispute_state_read(
+        &self,
+        presented_token: &str,
+        application_id: &str,
+        claim_id: &str,
+        now: u64,
+    ) -> Result<PreparedDisputeRead<S>, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let claim_key = self.service.prepare_management_dispute_read(
+            presented_token,
+            application_id,
+            claim_id,
+            now,
+        )?;
+        Ok(PreparedDisputeRead {
+            store: Arc::clone(&self.store),
+            operator: self.operator.clone(),
+            presented_token: presented_token.to_owned(),
+            claim_id: claim_id.to_owned(),
+            claim_key,
+            management_application: Some(application_id.to_owned()),
         })
     }
 
@@ -1970,11 +2384,17 @@ impl<S: Store> PersistedService<S> {
                 detail: "dispute read belongs to a different service instance".to_owned(),
             });
         }
-        let claim_key = self.service.prepare_dispute_read(
-            &prepared.presented_token,
-            &prepared.claim_id,
-            now,
-        )?;
+        let claim_key = if let Some(application_id) = &prepared.management_application {
+            self.service.prepare_management_dispute_read(
+                &prepared.presented_token,
+                application_id,
+                &prepared.claim_id,
+                now,
+            )?
+        } else {
+            self.service
+                .prepare_dispute_read(&prepared.presented_token, &prepared.claim_id, now)?
+        };
         if claim_key != prepared.claim_key {
             return Err(ServiceError::DurableStateUnreadable {
                 detail: "dispute authorization changed its selection during fetch".to_owned(),
@@ -1983,6 +2403,86 @@ impl<S: Store> PersistedService<S> {
         RataHqService::dispute_state_from_row(fetched.outcome?)
     }
 
+    /// Prepare a served reliability derivation under the owning-service lock. The caller's
+    /// request contributes only key, declarations, and hops; everything else is governed.
+    pub fn prepare_passport_reliability_derivation(
+        &self,
+        presented_token: &str,
+        request: crate::consumer::ReliabilityDerivationServingRequest,
+        now: u64,
+    ) -> Result<PreparedReliabilityDerivation<S>, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let plan = self
+            .service
+            .prepare_reliability_derivation(presented_token, request, now)?;
+        Ok(PreparedReliabilityDerivation {
+            store: Arc::clone(&self.store),
+            operator: self.operator.clone(),
+            presented_token: presented_token.to_owned(),
+            plan,
+        })
+    }
+
+    /// Reauthorize with a freshly sampled trusted time, then release the fetched snapshot.
+    pub fn finalize_passport_reliability_authorization(
+        &self,
+        fetched: FetchedReliabilityDerivation<S>,
+        now: u64,
+    ) -> Result<crate::reliability_derivation::ReliabilitySnapshot, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let prepared = fetched.prepared;
+        if !Arc::ptr_eq(&self.store, &prepared.store) || self.operator != prepared.operator {
+            return Err(ServiceError::DurableStateUnreadable {
+                detail: "derivation belongs to a different service instance".to_owned(),
+            });
+        }
+        self.service.finalize_reliability_derivation_authorization(
+            &prepared.presented_token,
+            &prepared.plan,
+            now,
+        )?;
+        fetched.outcome
+    }
+
+    /// Prepare a served room-moderation projection under the owning-service lock.
+    pub fn prepare_room_moderation_projection(
+        &self,
+        presented_token: &str,
+        request: crate::consumer::RoomModerationServingRequest,
+        now: u64,
+    ) -> Result<PreparedRoomModeration<S>, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let plan = self
+            .service
+            .prepare_room_moderation(presented_token, request, now)?;
+        Ok(PreparedRoomModeration {
+            store: Arc::clone(&self.store),
+            operator: self.operator.clone(),
+            presented_token: presented_token.to_owned(),
+            plan,
+        })
+    }
+
+    /// Reauthorize with a freshly sampled trusted time, then release the projection.
+    pub fn finalize_room_moderation_authorization(
+        &self,
+        fetched: FetchedRoomModeration<S>,
+        now: u64,
+    ) -> Result<crate::room_moderation_projection::RoomModerationProjection, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let prepared = fetched.prepared;
+        if !Arc::ptr_eq(&self.store, &prepared.store) || self.operator != prepared.operator {
+            return Err(ServiceError::DurableStateUnreadable {
+                detail: "projection belongs to a different service instance".to_owned(),
+            });
+        }
+        self.service.finalize_room_moderation_authorization(
+            &prepared.presented_token,
+            &prepared.plan,
+            now,
+        )?;
+        fetched.outcome
+    }
     /// Persist exact sealed bytes while resolving acknowledgement ambiguity conservatively.
     ///
     /// The caller has already entered the committing state. Success does not clear it; only
@@ -2334,7 +2834,11 @@ fn operation_history_event(
             }
         }
         "typed-claim" | "submit" => ratahq_store::BusinessEventKind::ClaimSubmitted,
-        "lifecycle-event" => ratahq_store::BusinessEventKind::LifecycleChanged,
+        "lifecycle-event"
+        | "owner-presentation-grant"
+        | "owner-presentation-grant-withdraw"
+        | "owner-presentation-grant-supersede"
+        | "owner-presentation-grant-narrow" => ratahq_store::BusinessEventKind::LifecycleChanged,
         "registration-request" => ratahq_store::BusinessEventKind::RegistrationFiled,
         "registration-decision" => {
             let result: serde_json::Value = serde_json::from_slice(&operation.result_bytes)
@@ -2377,6 +2881,7 @@ fn operation_history_event(
     } else {
         [
             "claim_id",
+            "owner_presentation_grant_id",
             "request_id",
             "client_id",
             "application_id",
@@ -2491,9 +2996,8 @@ fn operation_history_event(
                 .get("participation_epoch")
                 .or_else(|| result_json.get("client_epoch"))
                 .and_then(serde_json::Value::as_u64),
-            signal_type: None,
-            subject_count: None,
             idempotency_key: Some(operation.key.idempotency_key.clone()),
+            ..ratahq_store::BusinessEventSummary::default()
         },
         provenance: "sealed-state-backfill".to_owned(),
         coverage_revision: revision.0,
@@ -2574,6 +3078,24 @@ fn backfilled_history_event_compatible(
     observed.event_position = 0;
     expected.service_revision = 0;
     expected.event_position = 0;
+    if expected.summary.signal_type.is_none() {
+        observed.summary.signal_type = None;
+    }
+    if expected.summary.subject_count.is_none() {
+        observed.summary.subject_count = None;
+    }
+    if expected.summary.subject.is_none() {
+        observed.summary.subject = None;
+    }
+    if expected.summary.owner_presentation_grant_id.is_none() {
+        observed.summary.owner_presentation_grant_id = None;
+    }
+    if expected.summary.purpose.is_none() {
+        observed.summary.purpose = None;
+    }
+    if expected.summary.recipient.is_none() {
+        observed.summary.recipient = None;
+    }
     observed == expected
 }
 

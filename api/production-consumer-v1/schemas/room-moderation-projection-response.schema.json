@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:room-moderation-projection-response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "content", "content_digest"],
+  "properties": {
+    "schema_version": {"type": "string", "minLength": 1},
+    "content": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "method_identifier",
+        "application_id",
+        "room_id",
+        "projection_epoch",
+        "weights_frozen_at_unix_seconds",
+        "voting_opens_at_unix_seconds",
+        "policy",
+        "policy_digest",
+        "room_context_declaration_digest",
+        "evidence_state_manifest_digest",
+        "continuity_roster_digest",
+        "continuity_roster_version",
+        "influence_grouping_digest",
+        "influence_grouping_signature_sha256",
+        "snapshot_digests",
+        "participant_influence",
+        "total_influence",
+        "replay_input"
+      ],
+      "properties": {
+        "method_identifier": {"type": "string", "minLength": 1},
+        "application_id": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/identifier"},
+        "room_id": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/identifier"},
+        "projection_epoch": {"type": "integer", "minimum": 1},
+        "weights_frozen_at_unix_seconds": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/unixSeconds"},
+        "voting_opens_at_unix_seconds": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/unixSeconds"},
+        "policy": {"type": "object", "minProperties": 1},
+        "policy_digest": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/digest"},
+        "room_context_declaration_digest": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/digest"},
+        "evidence_state_manifest_digest": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/digest"},
+        "continuity_roster_digest": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/digest"},
+        "continuity_roster_version": {"type": "integer", "minimum": 1},
+        "influence_grouping_digest": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/digest"},
+        "influence_grouping_signature_sha256": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/digest"},
+        "snapshot_digests": {"type": "array", "items": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/digest"}},
+        "participant_influence": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["membership_handle", "baseline_allocation", "reliability_bonus", "stewardship_bonus", "total_influence", "basis", "reliability_snapshot_digest"],
+            "properties": {
+              "membership_handle": {"type": "string", "minLength": 1},
+              "baseline_allocation": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/rational"},
+              "reliability_bonus": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/rational"},
+              "stewardship_bonus": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/rational"},
+              "total_influence": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/rational"},
+              "basis": {"enum": ["newcomer-baseline", "prior-reliability"]},
+              "reliability_snapshot_digest": {"type": ["string", "null"], "pattern": "^sha256:[0-9a-f]{64}$"}
+            }
+          }
+        },
+        "total_influence": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/rational"},
+        "replay_input": {"type": "object", "minProperties": 1}
+      }
+    },
+    "content_digest": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/digest"}
+  }
+}

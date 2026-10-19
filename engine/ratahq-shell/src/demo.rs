@@ -47,6 +47,9 @@ pub(crate) struct PassportQueryParams {
     recipient: String,
     period_starts_at_unix_seconds: u64,
     period_ends_at_unix_seconds: u64,
+    /// Explicit cross-application source scopes: one comma-separated `sources` parameter of
+    /// canonical application ids. Split here so the SDK sees the individual entries.
+    sources: Option<String>,
     after_claim_id: Option<String>,
     limit: Option<u16>,
 }
@@ -143,6 +146,11 @@ pub(crate) async fn passport_projection(
     let client = state.public_client();
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let sources = query
+            .sources
+            .as_deref()
+            .map(|value| value.split(',').collect::<Vec<_>>())
+            .unwrap_or_default();
         client.get_passport_projection(&PassportQuery {
             subject: &subject,
             owner_presentation_grant_id: &query.owner_presentation_grant_id,
@@ -152,6 +160,7 @@ pub(crate) async fn passport_projection(
             period_ends_at_unix_seconds: query.period_ends_at_unix_seconds,
             after_claim_id: query.after_claim_id.as_deref(),
             limit: query.limit,
+            sources: sources.as_slice(),
         })
     })
     .await;
