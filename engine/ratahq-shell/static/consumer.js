@@ -133,8 +133,109 @@ const state = {
   passport: { cursor: null, next: null, previous: [], loaded: false },
   idempotencySequence: 0,
   lastClaim: null,
+  journey: { intent: null, step: "chooser" },
 };
 
+const JOURNEY_INTENTS = new Set(["record", "change", "inspect", "reconcile"]);
+const CREDENTIAL_STEP = "credential";
+// Step keys marked done as the session progresses. "credential" is shared by
+// every rail; other keys are namespaced per intent ("record.send" etc.).
+const journeyDone = new Set();
+
+function stepIsLocked(key) {
+  return key !== "chooser" && key !== CREDENTIAL_STEP && credential.locked;
+}
+
+// The signing harness runs this file without a real DOM; every rail query
+// degrades to an empty list there while browsers get the live nodes.
+function journeyNodes(selector) {
+  return typeof document.querySelectorAll === "function" ? [...document.querySelectorAll(selector)] : [];
+}
+
+function updateRail() {
+  for (const button of journeyNodes(".rail-step")) {
+    const key = button.dataset.goto || "";
+    const locked = stepIsLocked(key);
+    const done = !locked && journeyDone.has(key);
+    const current = !locked && !done && state.journey.step === key;
+    button.classList.toggle("is-done", done);
+    button.classList.toggle("is-current", current);
+    button.classList.toggle("is-locked", locked);
+    button.classList.toggle("is-todo", !locked && !done && !current);
+    if (current) button.setAttribute("aria-current", "step");
+    else button.removeAttribute("aria-current");
+    if (locked) button.setAttribute("aria-disabled", "true");
+    else button.removeAttribute("aria-disabled");
+    const status = button.querySelector(".rail-step-status");
+    if (status) status.textContent = locked ? "🔒" : done ? "✓" : "";
+    button.title = locked ? "Unlock your credential first" : "";
+  }
+  for (const item of journeyNodes(".rail-intent")) {
+    const intent = item.dataset.intent || "";
+    const expanded = intent === state.journey.intent;
+    item.classList.toggle("is-active", expanded);
+    const header = item.querySelector(".rail-intent-button");
+    if (header) header.setAttribute("aria-expanded", expanded ? "true" : "false");
+    const list = item.querySelector(".rail-steps");
+    if (list) list.hidden = !expanded;
+    const note = item.querySelector(".rail-lock-note");
+    if (note) note.hidden = !(expanded && credential.locked);
+  }
+}
+
+function showPane(focus = true) {
+  const key = state.journey.step;
+  let pane = null;
+  for (const section of journeyNodes(".journey-step")) {
+    const active = section.dataset.step === key;
+    section.hidden = !active;
+    if (active) pane = section;
+  }
+  updateRail();
+  if (!pane) return;
+  pane.scrollIntoView({ behavior: "smooth", block: "start" });
+  if (focus) {
+    const heading = pane.querySelector("h2");
+    if (heading && typeof heading.focus === "function") heading.focus();
+  }
+}
+
+function goToStep(intent, key) {
+  if (intent === null || JOURNEY_INTENTS.has(intent)) state.journey.intent = intent;
+  state.journey.step = stepIsLocked(key) ? CREDENTIAL_STEP : key;
+  showPane();
+}
+
+function selectIntent(intent, focus = true) {
+  if (!JOURNEY_INTENTS.has(intent)) return;
+  state.journey.intent = intent;
+  const steps = journeyNodes(`.rail-step[data-intent="${intent}"]`).map((button) => button.dataset.goto || "");
+  let target;
+  if (credential.locked) target = CREDENTIAL_STEP;
+  else target = steps.find((key) => key !== CREDENTIAL_STEP && !journeyDone.has(key)) || steps[steps.length - 1] || CREDENTIAL_STEP;
+  state.journey.step = target;
+  showPane(focus);
+}
+
+function markDone(key) {
+  if (journeyDone.has(key)) return;
+  journeyDone.add(key);
+  updateRail();
+}
+function wireJourney() {
+  for (const button of journeyNodes(".rail-step")) {
+    button.addEventListener("click", () => goToStep(button.dataset.intent || null, button.dataset.goto || "chooser"));
+  }
+  for (const button of journeyNodes(".rail-intent-button")) {
+    button.addEventListener("click", () => {
+      const intent = button.closest(".rail-intent")?.dataset.intent || "";
+      selectIntent(intent);
+    });
+  }
+  for (const button of journeyNodes("[data-intent-pick]")) {
+    button.addEventListener("click", () => selectIntent(button.dataset.intentPick));
+  }
+}
 const ACTION_SUBMITS = [
   "claimSubmit",
   "eventSubmit",
@@ -560,6 +661,13 @@ function setLocked(locked, note, clearFile = true) {
   setActionButtons(true);
   setDisabled(el.unlock, false);
   if (note) renderResult(el.unlockResult, "refused", note, []);
+  journeyDone.delete(CREDENTIAL_STEP);
+  if (state.journey.step !== "chooser" && stepIsLocked(state.journey.step)) {
+    state.journey.step = CREDENTIAL_STEP;
+    showPane(false);
+  } else {
+    updateRail();
+  }
 }
 
 // The grant ID is declared by the caller on each claim, not issued by the
@@ -587,6 +695,7 @@ function setUnlocked(clientId, keyId) {
   setActionButtons(false);
   setDisabled(el.lock, false);
   suggestGrant(clientId);
+  markDone(CREDENTIAL_STEP);
   showStoredUnresolved(clientId);
 }
 
@@ -733,10 +842,10 @@ async function unlock(event) {
 function lock() {
   setLocked(true, "Locked. The credential was cleared from this session.");
 }
-
 function requireUnlocked(node = el.unlockResult) {
   if (credential.locked || credential.seed === null || credential.clientId === null || credential.audience === null) {
     renderResult(node, "refused", "Unlock with an approved credential first.", []);
+    goToStep(state.journey.intent, CREDENTIAL_STEP);
     focusNode(el.file);
     return false;
   }
@@ -831,8 +940,20 @@ function applyGuidedFields() {
     value.actor = value.subject;
     if (has(el.guidedActor)) el.guidedActor.value = value.subject;
   }
+  // contest_path embeds the subject; rebuild it whenever it is stale or was generated
+  // with an empty subject, keeping the /cases/ suffix or deriving it from receipt.
+  if (typeof value.contest_path === "string" && typeof value.subject === "string" && value.subject.trim() !== "") {
+    const match = /^(consumer:\/\/subjects\/)[^/]*(\/cases\/.+)$/.exec(value.contest_path);
+    if (match) {
+      value.contest_path = match[1] + value.subject.trim() + match[2];
+    } else if (value.contest_path.trim() === "" && typeof value.receipt === "string") {
+      const suffix = /^receipt-consumer-([0-9a-f]+)$/.exec(value.receipt);
+      if (suffix) value.contest_path = `consumer://subjects/${value.subject.trim()}/cases/${suffix[1]}`;
+    }
+  }
   el.claim.value = formatJson(value);
   setText(el.claimTemplateNote, "Guided fields applied. Extra JSON properties were preserved.");
+  markDone("record.compose");
 }
 
 function chooseTemplate() {
@@ -846,6 +967,7 @@ function chooseTemplate() {
   populateGuidedFields(JSON.parse(el.claim.value));
   setInvalid(el.claim, false);
   setText(el.claimTemplateNote, "Template loaded. Supply the provisioned membership handle and context, then review the claim before submitting.");
+  markDone("record.compose");
 }
 
 function setResponseTools(copyNode, downloadNode, kind, value) {
@@ -1087,6 +1209,10 @@ async function runMutation(action, path, payload, node, stateNode, submitNode, k
     setResponseTools(action === "claim" ? el.claimCopy : el.eventCopy, action === "claim" ? el.claimDownload : el.eventDownload, action, result.data);
     if (action === "claim") handleClaimHandoff(result.data, pending.payload);
     setDisabled(submitNode, false);
+    const intent = action === "claim" ? "record" : "change";
+    markDone(`${intent}.send`);
+    markDone(`${intent}.result`);
+    goToStep(intent, `${intent}.result`);
   } catch (error) {
     delete state.mutations[action];
     if (!currentGeneration(generation)) return;
@@ -1145,11 +1271,12 @@ function useClaimInLifecycle() {
   const claimId = state.lastClaim?.id;
   if (!claimId) return;
   if (!fillIfBlank(el.eventClaimId, claimId)) {
+    goToStep("change", "change.result");
     renderResult(el.eventResult, "degraded", "Lifecycle draft kept intact.", [["Next", "Clear Target claim ID if you want to use the returned claim."]]);
     return;
   }
   if (state.lastClaim.subject) fillIfBlank(el.eventActor, state.lastClaim.subject);
-  document.getElementById("lifecycle")?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+  goToStep("change", "change.compose");
   focusNode(el.eventKind);
 }
 
@@ -1157,10 +1284,11 @@ function useClaimInDispute() {
   const claimId = state.lastClaim?.id;
   if (!claimId) return;
   if (!fillIfBlank(el.disputeClaimId, claimId)) {
+    goToStep("change", "change.dispute");
     renderResult(el.disputeResult, "degraded", "Dispute draft kept intact.", [["Next", "Clear Claim ID if you want to use the returned claim."]]);
     return;
   }
-  document.getElementById("lifecycle")?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+  goToStep("change", "change.dispute");
   focusNode(el.disputeClaimId);
 }
 
@@ -1174,6 +1302,7 @@ function useClaimInPassport() {
     [el.recipient, last.recipient],
   ];
   if (fields.some(([node, value]) => !has(node) || typeof value !== "string" || value === "")) {
+    goToStep("inspect", "inspect.read");
     renderResult(el.projectionResult, "refused", "This claim does not contain complete passport bindings.", []);
     return;
   }
@@ -1203,7 +1332,7 @@ function useClaimInPassport() {
   setDisabled(el.passportNext, true);
   setDisabled(el.passportPrevious, true);
   setText(el.passportPageStatus, "Bindings set from the committed claim. Read the projection.");
-  document.getElementById("passport")?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+  goToStep("inspect", "inspect.load");
   focusNode(el.projectionSubmit);
 }
 
@@ -1213,7 +1342,7 @@ async function submitClaim(event) {
   const claim = parseJsonTextarea(el.claim, "Claim JSON");
   const epoch = parseEpoch(el.claimEpoch);
   const grant = el.claimGrant.value.trim();
-  clearInvalid([el.claim, el.claimEpoch, el.claimGrant]);
+  if (claim.error === null) markDone("record.compose");
   const invalid = [];
   if (claim.error !== null) invalid.push(el.claim);
   if (epoch === null) invalid.push(el.claimEpoch);
@@ -1226,6 +1355,20 @@ async function submitClaim(event) {
       ["Grant", validGrant(grant) ? grant : "must contain 22–128 ASCII letters, digits, hyphens or underscores"],
     ]);
     setPill(el.claimState, "Needs input", "refused");
+    return;
+  }
+  // Fields present but empty are what the service refuses ("must be non-empty,
+  // bounded UTF-8"); absent keys are legal — the signing harness proves it.
+  const empties = ["subject", "actor", "context_ref", "claim"].filter(
+    (field) => typeof claim.value[field] === "string" && claim.value[field].trim() === "",
+  );
+  if (empties.length > 0) {
+    renderResult(el.claimResult, "refused", "The claim form needs attention.", [
+      ["Empty", empties.join(", ")],
+      ["Action", "Fill the guided fields (or the JSON), apply, then send."],
+    ]);
+    setPill(el.claimState, "Needs input", "refused");
+    goToStep("record", "record.compose");
     return;
   }
   const payload = { claim: claim.value, expected_participation_epoch: epoch, owner_presentation_grant_id: grant };
@@ -1287,6 +1430,7 @@ async function submitEvent(event) {
     setPill(el.eventState, "Needs input", "refused");
     return;
   }
+  markDone("change.compose");
   const payload = { event: parsed.value, expected_participation_epoch: epoch };
   await runMutation("lifecycle", "/consumer/lifecycle-events", payload, el.eventResult, el.eventState, el.eventSubmit);
 }
@@ -1405,6 +1549,9 @@ async function loadProjection(event, mode = "submit") {
   }
   setPill(el.projectionState, "Loaded", "ok");
   setResponseTools(el.projectionCopy, el.projectionDownload, "projection", data);
+  markDone("inspect.load");
+  markDone("inspect.read");
+  if (mode === "submit") goToStep("inspect", "inspect.read");
 }
 
 function nextProjection() {
@@ -1455,6 +1602,7 @@ async function readDispute(event) {
   const data = result.data;
   const stateValue = data && typeof data === "object" ? data.state || data.status || "returned" : "returned";
   renderComplete(el.disputeResult, "ok", "Dispute state read.", [["Claim", claimId], ["State", stateValue]], data);
+  markDone("change.dispute");
 }
 
 function historyFilters() {
@@ -1507,9 +1655,14 @@ function eventIdentifier(event) {
 
 function eventSummary(event) {
   if (!event || typeof event !== "object") return { kind: "event", state: "unknown", time: "", target: "" };
+  const kind = event.kind || event.event_kind || "business action";
+  const state = event.result_state || event.state || event.status || "committed";
+  // Submit-type rows record the state at commit; later lifecycle events can change it.
+  // Annotate so a "claim-submitted · active" row is not read as the claim's live state.
+  const label = kind === "claim-submitted" || kind === "registration-filed" ? `${state} at commit` : state;
   return {
-    kind: event.kind || event.event_kind || "business action",
-    state: event.result_state || event.state || event.status || "committed",
+    kind,
+    state: label,
     time: event.server_recorded_at_unix_seconds || event.recorded_at_unix_seconds || event.created_at_unix_seconds || event.recorded_at || "",
     target: event.target_id || event.target_claim_id || event.operation_id || event.application_id || event.target?.subject_id || event.target?.application_id || event.target?.resource_id || "",
   };
@@ -1536,7 +1689,8 @@ function renderHistoryList(events) {
     const title = document.createElement("strong");
     title.textContent = String(summary.kind);
     const status = document.createElement("span");
-    status.className = "pill is-ok";
+    const live = String(summary.state).toLowerCase();
+    status.className = `pill ${/refused|revoked|expired|withdrawn/.test(live) ? "is-refused" : /disputed|degraded|pending/.test(live) ? "is-degraded" : "is-ok"}`;
     status.textContent = String(summary.state);
     heading.append(title, status);
     const meta = document.createElement("p");
@@ -1690,8 +1844,10 @@ async function loadHistory(event, mode = "first") {
     note.textContent = "An earlier write has no matching event on this page. Continue through the pages before retrying.";
     el.historyResult.appendChild(note);
   }
-  setPill(el.historyState, events.length ? "Loaded" : "Empty", "ok");
   setResponseTools(el.historyCopy, el.historyDownload, "history", result.data);
+  markDone("reconcile.load");
+  markDone("reconcile.detail");
+  if (mode === "first") goToStep("reconcile", "reconcile.detail");
 }
 
 async function viewHistoryDetail(eventId, item) {
@@ -1730,8 +1886,8 @@ function wireResponseTools(copyNode, downloadNode, kind, filename) {
     renderResult(el.overviewStatus, ok ? "ok" : "degraded", ok ? "JSON download started." : "Download was unavailable.", []);
   });
 }
-
 function boot() {
+  wireJourney();
   if (!ed || typeof ed.sign !== "function" || !window.crypto || !window.crypto.subtle) {
     setHidden(el.secureNote, false);
     setLocked(true);

@@ -482,9 +482,13 @@ async fn app_js() -> Response {
     response
 }
 
-/// The operator console document. Served even when the role is disabled: it holds no secret,
-/// and its JSON routes answer `404 not-found` in that case.
-async fn operator_page() -> Response {
+/// The operator console document. Served only when management is enabled: without it the
+/// unlock form can never complete (session exchange is unmounted), so the page falls
+/// through to the same `404 not-found` as the JSON routes.
+async fn operator_page(State(state): State<ShellState>, request_id: RequestId) -> Response {
+    if !state.management_enabled() {
+        return fallback(request_id).await;
+    }
     let mut response = (StatusCode::OK, OPERATOR_HTML).into_response();
     set_content_type(&mut response, "text/html; charset=utf-8");
     response
