@@ -51,6 +51,31 @@ closed error registry, `GETTING-STARTED.md` for the onboarding ceremony.
   )
 ```
 
+## Installation
+
+Not on Hex yet — depend on the repo path or git source:
+
+```elixir
+{:ratahq_consumer, git: "https://github.com/balungpisah/ratahq.git", sparse: "sdk/elixir"}
+```
+
+`{:ratahq_consumer, path: "../ratahq/sdk/elixir"}` for a local checkout.
+
+## Getting a credential
+
+Pure Elixir, no Rust toolchain needed:
+
+```elixir
+{:ok, creds} = RatahqConsumer.Credentials.generate(client_id, key_id)
+verifying_key = RatahqConsumer.Credentials.verifying_key(creds)   # hand to onboarding
+:ok = RatahqConsumer.Credentials.save(creds, "consumer.json")    # 0600, never overwrites
+```
+
+Send `verifying_key` to the authority operator with your `application_id`.
+Provisioning comes back as a `bootstrap-summary.json` (handle, context_ref,
+owner-presentation-grant, expected epoch) — the same file the workbench accepts.
+
+
 `subject` is the active, application-scoped membership handle supplied by trusted operator
 provisioning: 32 lowercase hexadecimal characters, not a canonical person ID. Workload
 credentials do not create identities or establish human consent.
@@ -70,6 +95,9 @@ unit tests need no external service. Transport regressions use loopback TCP/TLS 
 
 ## Status
 
-Supports the contribution, lifecycle, dispute-state, passport projection, and
-operation-status endpoints of the v1 contract. Add routes through
-`Session.request/5` or extend the module as new consumers need them.
+Supports the contribution, lifecycle, dispute-state, passport projection,
+grant (register / inspect / withdraw / supersede / narrow), history and
+history-detail, management-operation, and registration-request endpoints of
+the v1 contract. Credential bootstrap (`generate` / `verifying_key` / `save`)
+is pure Elixir — no Rust toolchain. Add routes through `Session.request/5`
+or extend the module as new consumers need them.

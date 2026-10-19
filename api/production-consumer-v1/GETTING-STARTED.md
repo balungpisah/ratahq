@@ -53,7 +53,22 @@ which means back off rather than mint new assertions; all base64url is
 unpadded.
 
 Reference in every supported language lives in the repo: the Rust client at
-`engine/ratahq-consumer-client/src/lib.rs` implements exactly this ceremony.
+`engine/ratahq-consumer-client/src/lib.rs` and the Elixir package at
+`sdk/elixir` implement exactly this ceremony. (Note: `engine/ratahq-cli` is
+the engine's offline operator tool — manifests, rosters, scores — not the
+consumer client; `engine/ratahq-consumer-client` builds the `ratahq-consumer`
+binary.)
+
+## What provisioning hands you back
+
+For local/demo stacks, `ratahq-api seed` emits a `bootstrap-summary.json`
+alongside the credential — it carries `owner_presentation_grant_id`,
+`expected_participation_epoch`, `demo_context_ref`, `demo_recipient`,
+`demo_purpose`, and the demo period bounds. Hand that file to the integrating
+team: the workbench's bindings step loads it directly, and every field above
+is one of its keys. `demo_subject` inside it is a display alias
+(`subject-demo-alex`), *not* the membership handle — the handle comes from the
+membership operation output.
 
 ## Step 2 — exchange the assertion for a token
 

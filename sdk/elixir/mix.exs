@@ -1,15 +1,19 @@
 defmodule RatahqConsumer.MixProject do
   use Mix.Project
 
+  @version "0.1.0"
+  @source_url "https://github.com/balungpisah/ratahq/tree/main/sdk/elixir"
+
   def project do
     [
       app: :ratahq_consumer,
-      version: "0.1.0",
+      version: @version,
       elixir: "~> 1.18",
       start_permanent: Mix.env() == :prod,
-      deps: [{:mint, "~> 1.10.1"}],
+      deps: deps(),
       description: "Thin first-party client for the RataHQ production-consumer-v1 API",
-      package: package()
+      package: package(),
+      docs: docs()
     ]
   end
 
@@ -19,10 +23,33 @@ defmodule RatahqConsumer.MixProject do
     ]
   end
 
+  defp deps do
+    [
+      # 1.10.1 is EEF-CVE-2026-91043 / -92103 / -94194; the security floor is 1.10.2.
+      {:mint, "~> 1.10.2"},
+      {:ex_doc, ">= 0.0.0", only: :dev, runtime: false}
+    ]
+  end
+
   defp package do
     [
+      name: "ratahq_consumer",
       licenses: ["Apache-2.0"],
-      files: ~w(lib mix.exs README.md)
+      files: ~w(lib mix.exs README.md),
+      maintainers: ["RataHQ"],
+      links: %{
+        "Contract" =>
+          "https://github.com/balungpisah/ratahq/tree/main/api/production-consumer-v1",
+        "Source" => @source_url
+      }
+    ]
+  end
+
+  defp docs do
+    [
+      main: "RatahqConsumer",
+      source_url: @source_url,
+      extras: ["README.md"]
     ]
   end
 end

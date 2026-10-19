@@ -63,6 +63,33 @@ defmodule RatahqConsumerTest do
     assert {:error, %Error{}} = Credentials.new("client-1", "key-1", "short")
   end
 
+  test "generate + save round-trips through load and produces a distinct key" do
+    path = Path.join(System.tmp_dir!(), "cred-gen-#{System.unique_integer([:positive])}.json")
+
+    assert {:ok, %Credentials{} = first} = Credentials.generate("client-1", "key-1")
+    assert :ok = Credentials.save(first, path)
+    assert {:ok, %File.Stat{mode: mode}} = File.stat(path)
+    assert Bitwise.band(mode, 0o077) == 0
+
+    assert {:ok, %Credentials{} = reloaded} = Credentials.load(path)
+    assert reloaded.client_id == first.client_id
+    assert reloaded.public_key == first.public_key
+    assert Credentials.verifying_key(reloaded) == Credentials.verifying_key(first)
+
+    # A second generate makes a different key — the approval boundary holds.
+    assert {:ok, %Credentials{} = second} = Credentials.generate("client-1", "key-1")
+    refute second.public_key == first.public_key
+
+    # save/2 never overwrites.
+    assert {:error, %Error{}} = Credentials.save(second, path)
+    File.rm!(path)
+  end
+
+  test "generate rejects empty identifiers" do
+    assert {:error, %Error{reason: :invalid_credential}} = Credentials.generate("", "key-1")
+    assert {:error, %Error{reason: :invalid_credential}} = Credentials.generate("client-1", "")
+  end
+
   # --- assertion ceremony ----------------------------------------------------
 
   test "assertion is a verifiable EdDSA JWT with the contract shape" do
