@@ -30,8 +30,11 @@ knowing which ones you need. This is that map.
    `/api/v1` only, `Idempotency-Key` on every consequential write
    (22–128 URL-safe chars, ≥128 bits CSPRNG, never in the body), present
    fields must be non-empty bounded UTF-8, unknown top-level fields refused.
-   Lifecycle verbs: `dispute | correct | supersede | withdraw | reinstate |
-   revoke`; supersession requires a distinct active replacement.
+   `lifecycleEvent.kind` is an exact wire enum — `Withdrawal | Correction |
+   Supersession | Dispute | Revocation | Expiry | Finality` (PascalCase;
+   anything else, e.g. `reinstate`, is refused as malformed). `Supersession`
+   requires a distinct active `replacement_claim_id`; no `Reinstate` verb
+   exists.
 2. `api/production-consumer-v1/GETTING-STARTED.md` — the ceremony:
    credential file (`client_id`, `key_id`, Ed25519 `seed`) → signed
    `private_key_jwt` assertion (`EdDSA` JWT, ≤300 s, single-use `jti`) →
