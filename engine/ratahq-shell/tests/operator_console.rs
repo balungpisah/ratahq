@@ -1434,7 +1434,7 @@ async fn operator_page_uses_document_csp_and_json_keeps_api_csp() {
     let disabled_origin = spawn_upstream(Upstream::default()).await;
     let disabled = spawn_shell(disabled_origin, None).await;
     let http = client();
-    for base in [&shell, &disabled] {
+    for base in [&shell] {
         let page = http.get(format!("{base}/operator")).send().await.unwrap();
         assert_eq!(page.status(), 200);
         assert_eq!(page.headers()["content-type"], "text/html; charset=utf-8");
@@ -1455,6 +1455,13 @@ async fn operator_page_uses_document_csp_and_json_keeps_api_csp() {
         );
         assert_eq!(script.headers()["content-security-policy"], DOC_CSP);
     }
+    // Management-disabled shell: /operator falls through to the typed 404
+    // fallback (same as the JSON routes) instead of serving a dead unlock form.
+    let gated = http.get(format!("{disabled}/operator")).send().await.unwrap();
+    assert_eq!(gated.status(), 404);
+    let problem: serde_json::Value = gated.json().await.unwrap();
+    assert_eq!(problem["code"], "not-found");
+
     let status = http
         .get(format!("{shell}/operator/status"))
         .header("authorization", format!("Bearer {TOKEN}"))

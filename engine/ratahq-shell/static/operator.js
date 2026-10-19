@@ -14,7 +14,6 @@ const MAX_EVENTS = 500;
 const $ = (id) => document.getElementById(id);
 
 const el = {
-  gate: $("gate"),
   gateForm: $("gate-form"),
   gateToken: $("gate-token"),
   gateSubmit: $("gate-submit"),
@@ -23,7 +22,9 @@ const el = {
   absent: $("absent"),
   absentMessage: $("absent-message"),
   live: $("live"),
-  sectionNav: $("section-nav"),
+  decisionPanel: $("decision-panel"),
+  decisionRecord: $("decision-record"),
+  disputeToLifecycle: $("dispute-to-lifecycle"),
   topbarStatus: $("topbar-status"),
   globalHealth: $("global-health"),
   sampleState: $("sample-state"),
@@ -151,7 +152,115 @@ const state = {
     filters: null,
     loading: false,
   },
+  journey: { intent: null, step: "chooser" },
+  decisionRequest: null,
 };
+
+// ---------------------------------------------------------------- Intent rail
+
+// Same contract as the consumer console: one step pane at a time, the rail marks
+// every step todo/current/done/locked, and the credential step is shared by all
+// journeys. "Locked" here means the operator session is not established.
+const JOURNEY_INTENTS = new Set(["onboard", "decide", "lifecycle", "dispute", "reconcile"]);
+const CREDENTIAL_STEP = "credential";
+const journeyDone = new Set();
+
+function credentialLocked() {
+  return state.view !== "live";
+}
+
+function stepIsLocked(key) {
+  return key !== "chooser" && key !== CREDENTIAL_STEP && credentialLocked();
+}
+
+function journeyNodes(selector) {
+  return typeof document.querySelectorAll === "function" ? [...document.querySelectorAll(selector)] : [];
+}
+
+function updateRail() {
+  for (const button of journeyNodes(".rail-step")) {
+    const key = button.dataset.goto || "";
+    const locked = stepIsLocked(key);
+    const done = !locked && journeyDone.has(key);
+    const current = !locked && !done && state.journey.step === key;
+    button.classList.toggle("is-done", done);
+    button.classList.toggle("is-current", current);
+    button.classList.toggle("is-locked", locked);
+    if (locked) button.setAttribute("aria-disabled", "true");
+    else button.removeAttribute("aria-disabled");
+    const status = button.querySelector(".rail-step-status");
+    if (status) status.textContent = locked ? "🔒" : done ? "✓" : "";
+    button.title = locked ? "Unlock with the operator token first" : "";
+  }
+  for (const item of journeyNodes(".rail-intent")) {
+    const intent = item.dataset.intent || "";
+    const expanded = intent === state.journey.intent;
+    item.classList.toggle("is-active", expanded);
+    const header = item.querySelector(".rail-intent-button");
+    if (header) header.setAttribute("aria-expanded", expanded ? "true" : "false");
+    const list = item.querySelector(".rail-steps");
+    if (list) list.hidden = !expanded;
+    const note = item.querySelector(".rail-lock-note");
+    if (note) note.hidden = !(expanded && credentialLocked());
+  }
+}
+
+function showPane(focus = true) {
+  const key = state.journey.step;
+  let pane = null;
+  for (const section of journeyNodes(".journey-step")) {
+    const active = section.dataset.step === key;
+    section.hidden = !active;
+    if (active) pane = section;
+  }
+  updateRail();
+  if (!pane) return;
+  // Only user-initiated navigation scrolls and focuses; silent refreshes (lock,
+  // unlock, background fills) leave the page where the operator put it.
+  if (focus) {
+    pane.scrollIntoView({ behavior: "smooth", block: "start" });
+    const heading = pane.querySelector("h2");
+    if (heading && typeof heading.focus === "function") heading.focus();
+  }
+}
+
+function goToStep(intent, key) {
+  if (intent === null || JOURNEY_INTENTS.has(intent)) state.journey.intent = intent;
+  state.journey.step = stepIsLocked(key) ? CREDENTIAL_STEP : key;
+  showPane();
+}
+
+function selectIntent(intent, focus = true) {
+  if (!JOURNEY_INTENTS.has(intent)) return;
+  state.journey.intent = intent;
+  const steps = journeyNodes(`.rail-step[data-intent="${intent}"]`).map((button) => button.dataset.goto || "");
+  let target;
+  if (credentialLocked()) target = CREDENTIAL_STEP;
+  else target = steps.find((key) => key !== CREDENTIAL_STEP && !journeyDone.has(key)) || steps[steps.length - 1] || CREDENTIAL_STEP;
+  state.journey.step = target;
+  showPane(focus);
+}
+
+function markDone(key) {
+  if (journeyDone.has(key)) return;
+  journeyDone.add(key);
+  updateRail();
+}
+
+function wireJourney() {
+  for (const button of journeyNodes(".rail-step")) {
+    button.addEventListener("click", () => goToStep(button.dataset.intent || null, button.dataset.goto || "chooser"));
+  }
+  for (const button of journeyNodes(".rail-intent-button")) {
+    button.addEventListener("click", () => {
+      const intent = button.closest(".rail-intent")?.dataset.intent || "";
+      selectIntent(intent);
+    });
+  }
+  for (const button of journeyNodes("[data-intent-pick]")) {
+    button.addEventListener("click", () => selectIntent(button.dataset.intentPick));
+  }
+}
 
 // ---------------------------------------------------------------- Transport
 
@@ -341,12 +450,27 @@ function alertTone(alert) {
 
 // ---------------------------------------------------------------- Views
 
+function resetDecisionPanel() {
+  state.decisionRequest = null;
+  el.decisionPanel.replaceChildren(node("p", {
+    className: "panel-empty",
+    text: "Pick Decide… on a pending request in the queue.",
+  }));
+}
+
+function resetDecisionRecord() {
+  el.decisionRecord.removeAttribute("class");
+  el.decisionRecord.replaceChildren(node("p", {
+    className: "panel-empty",
+    text: "Use Check record on a queue row to read the registration record here.",
+  }));
+}
+
 function showView(view, message) {
   state.view = view;
-  el.gate.hidden = view !== "locked";
+  document.body.classList.toggle("is-locked", view !== "live");
+  document.body.classList.toggle("is-absent", view === "absent");
   el.absent.hidden = view !== "absent";
-  el.live.hidden = view !== "live";
-  el.sectionNav.hidden = view !== "live";
   el.topbarStatus.hidden = view !== "live";
   el.gateToken.value = "";
   if (view === "locked") {
@@ -354,16 +478,28 @@ function showView(view, message) {
     el.gateToken.value = "";
     el.gateSubmit.disabled = false;
     el.gateSso.hidden = !state.ssoAvailable;
-    el.gateToken.focus();
   }
   if (view === "absent") {
     el.absentMessage.textContent = message || "";
+  }
+  if (view === "locked" && state.journey.step !== "chooser" && stepIsLocked(state.journey.step)) {
+    state.journey.step = CREDENTIAL_STEP;
+    showPane(false);
+  } else {
+    updateRail();
+  }
+  if (view === "locked" && state.journey.step === CREDENTIAL_STEP) {
+    el.gateToken.focus();
   }
 }
 
 function lock(message) {
   stopPolling();
   state.csrf = null;
+  state.pendingOnboard = null;
+  state.pendingLifecycle = null;
+  state.pendingDecision = null;
+  journeyDone.clear();
   resetData();
   showView("locked", message);
 }
@@ -385,6 +521,7 @@ function resetData() {
   state.approvalsLoaded = false;
   state.registrationByApplication.clear();
   state.approvalDrafts.clear();
+  state.decisionRequest = null;
   state.history.cursor = null;
   state.history.nextCursor = null;
   state.history.upperRevision = null;
@@ -409,6 +546,8 @@ function resetData() {
   setPanelMessage(el.clientsState, "", "Client inventory has not been loaded.");
   el.approvalsList.replaceChildren();
   el.approvalsMeta.textContent = "Not loaded";
+  resetDecisionPanel();
+  resetDecisionRecord();
   el.historyBody.replaceChildren();
   el.historyDetail.replaceChildren();
   el.historyMeta.textContent = "Not loaded";
@@ -886,6 +1025,28 @@ function renderClients(payload) {
       const ms = Number.isFinite(raw) ? (raw < 10_000_000_000 ? raw * 1000 : raw) : NaN;
       return Number.isFinite(ms) ? node("time", { text: utcStamp(ms), attrs: { datetime: new Date(ms).toISOString() } }) : "—";
     } },
+    { label: "Actions", render: (client) => {
+      const clientId = clientField(client, "client_id", "approved_client_id");
+      if (!clientId) return "";
+      const button = node("button", {
+        className: "secondary-action small-action",
+        text: "Use in lifecycle",
+        attrs: { type: "button", "aria-label": `Compose a lifecycle change for client ${clientId}` },
+      });
+      button.addEventListener("click", () => {
+        el.lifecycleClient.value = clientId;
+        const epochs = client.epochs || client.authority || {};
+        const set = (input, value) => {
+          if (Number.isSafeInteger(value)) input.value = String(value);
+        };
+        set(el.lifecycleEpochClient, epochs.client_epoch);
+        set(el.lifecycleEpochKey, epochs.key_epoch);
+        set(el.lifecycleEpochGrant, epochs.grant_epoch);
+        markDone("lifecycle.lookup");
+        goToStep("lifecycle", "lifecycle.compose");
+      });
+      return button;
+    } },
   ], clients, { rowClass: (client) => clientField(client, "enabled", "authority_enabled") === false ? "is-refused" : undefined }));
 }
 
@@ -910,6 +1071,7 @@ async function refreshClients() {
       return result;
     }
     renderClients(result.data);
+    markDone("lifecycle.lookup");
     return result;
   } finally {
     el.clientsRefresh.disabled = false;
@@ -985,7 +1147,13 @@ function renderHistory(payload, append = false) {
       eventId,
       at,
       kind: historyEventValue(event, "kind", "event_kind", "action") || "—",
-      state: historyEventValue(event, "result_state", "state", "status") || "—",
+      // Submit-type rows record the state at commit; later lifecycle events can
+      // change it. Same "at commit" annotation the consumer console applies.
+      state: (() => {
+        const kind = historyEventValue(event, "kind", "event_kind", "action") || "";
+        const raw = historyEventValue(event, "result_state", "state", "status") || "—";
+        return (kind === "claim-submitted" || kind === "registration-filed") && raw !== "—" ? `${raw} at commit` : raw;
+      })(),
       target: (() => {
         const target = event && event.target;
         if (target && typeof target === "object") {
@@ -1003,7 +1171,7 @@ function renderHistory(payload, append = false) {
     const rendered = table([
       { label: "Recorded", render: (row) => row.at === null ? "—" : node("time", { text: utcStamp(row.at), attrs: { datetime: new Date(row.at).toISOString() } }) },
       { label: "Action", render: (row) => row.kind },
-      { label: "State", render: (row) => row.state },
+      { label: "Recorded state", render: (row) => row.state },
       { label: "Target", mono: true, render: (row) => row.target },
       { label: "Actor", mono: true, render: (row) => row.actor },
       { label: "Event", mono: true, render: (row) => row.eventId || "—" },
@@ -1060,6 +1228,11 @@ async function loadHistory({ reset = true, cursor = null } = {}) {
     else state.history.cursor = cursor;
     renderHistory(result.data, !reset && Boolean(cursor));
     setPanelMessage(el.historyStateMessage, "ok", "History is scoped to this operator authority and the selected filters.");
+    if (reset) markDone("reconcile.filter");
+    markDone("reconcile.load");
+    if (state.journey.intent === "reconcile" && reset && cursor === null) {
+      goToStep("reconcile", "reconcile.detail");
+    }
     return result;
   } finally {
     state.history.loading = false;
@@ -1088,6 +1261,7 @@ async function loadHistoryDetail(eventId, trigger) {
       node("h3", { text: `Business event ${eventId}` }),
       node("pre", { text: JSON.stringify(result.data, null, 2), attrs: { tabindex: "0" } }),
     );
+    markDone("reconcile.detail");
   } finally {
     trigger.disabled = false;
   }
@@ -1130,16 +1304,19 @@ function renderOperations() {
           button.addEventListener("click", () => {
             if (op.action === "client-lifecycle") {
               el.lifecycleLookupId.value = op.operation_id;
+              goToStep("lifecycle", "lifecycle.result");
               void lookupLifecycleOperation(button);
             } else if (op.action === "registration-approve" || op.action === "registration-refuse") {
               const registrationId = registrationIdForOperation(op);
               if (registrationId) {
                 void lookupRegistration(registrationId, button);
               } else {
-                setPanelMessage(el.approvalsResult, "warning", "This decision has no linked registration record in the current queue. Refresh Registrations before checking it.");
+                setPanelMessage(el.approvalsMeta, "", "This decision has no linked registration record in the current queue. Refresh Registrations before checking it.");
+                goToStep("decide", "decide.queue");
               }
             } else {
               el.lookupId.value = op.operation_id;
+              goToStep("onboard", "onboard.result");
               void lookupOperation(button);
             }
           });
@@ -1148,6 +1325,7 @@ function renderOperations() {
       },
     ], operations, { rowClass: (op) => (op.outcome === "refused" ? "is-refused" : undefined) }));
   }
+  markDone("onboard.queue");
   renderRosterApps();
 }
 
@@ -1176,11 +1354,12 @@ async function lookupRegistration(requestId, trigger = el.approvalsRefresh) {
       return result;
     }
     if (!result.ok) {
-      renderProblemResult(el.approvalsResult, "Registration record unavailable", result);
+      renderProblemResult(el.decisionRecord, "Registration record unavailable", result);
+      goToStep("decide", "decide.result");
       return result;
     }
     const record = result.data && result.data.result ? result.data.result : result.data;
-    renderResult(el.approvalsResult, "ok", "Registration record", [
+    renderResult(el.decisionRecord, "ok", "Registration record", [
       ["Request", record.request_id || requestId],
       ["Application", record.application_id],
       ["Status", record.status || record.decision],
@@ -1188,6 +1367,8 @@ async function lookupRegistration(requestId, trigger = el.approvalsRefresh) {
       ["Decision", record.decision_operation_id || record.operation_id || "not reported"],
       ["Reason", record.reason || "none recorded"],
     ], result.data);
+    markDone("decide.result");
+    goToStep("decide", "decide.result");
     return result;
   } finally {
     trigger.disabled = false;
@@ -1296,6 +1477,9 @@ async function submitOnboard(applicationId, idempotencyKey) {
       ], data);
       el.onboardKey.value = randomKey();
       if (operationId) el.lookupId.value = operationId;
+      markDone("onboard.file");
+      markDone("onboard.result");
+      goToStep("onboard", "onboard.result");
     } else {
       renderProblemResult(el.onboardResult, "Onboarding refused · same key kept for a safe retry", result);
     }
@@ -1333,6 +1517,7 @@ async function lookupOperation(trigger = el.lookupSubmit) {
         ["State", pickString(data, "state", "status") || pickString(data && data.result, "state", "status") || "not reported"],
         ["Request", result.requestId],
       ], data);
+      markDone("onboard.result");
       await refreshOperations();
     } else {
       renderProblemResult(el.lookupResult, "Lookup refused", result);
@@ -1392,6 +1577,10 @@ async function submitLifecycle(pending) {
       el.lifecycleKey.value = randomKey();
       el.lifecycleCreated.value = "";
       if (operationId) el.lifecycleLookupId.value = operationId;
+      markDone("lifecycle.compose");
+      markDone("lifecycle.confirm");
+      markDone("lifecycle.result");
+      goToStep("lifecycle", "lifecycle.result");
     } else {
       renderProblemResult(el.lifecycleResult, "Lifecycle change refused · same key kept for a safe retry", result);
     }
@@ -1429,6 +1618,7 @@ async function lookupLifecycleOperation(trigger = el.lifecycleLookupSubmit) {
         ["State", pickString(data, "state", "status") || pickString(data && data.result, "state", "status") || "not reported"],
         ["Request", result.requestId],
       ], data);
+      markDone("lifecycle.result");
       await refreshOperations();
     } else {
       renderProblemResult(el.lifecycleLookupResult, "Lookup refused", result);
@@ -1474,6 +1664,9 @@ async function lookupDispute(trigger = el.disputeSubmit) {
         ["Lifecycle events", events.length === 0 ? "none" : events.join(", ")],
         ["Request", result.requestId],
       ], data);
+      markDone("dispute.read");
+      markDone("dispute.result");
+      goToStep("dispute", "dispute.result");
     } else {
       renderProblemResult(el.disputeResult, "Lookup refused", result);
     }
@@ -1491,7 +1684,7 @@ async function refreshApprovals() {
   el.approvalsRefresh.disabled = true;
   el.approvalsRefresh.setAttribute("aria-busy", "true");
   // Queue refreshes must not discard a refusal reason someone is composing.
-  for (const input of el.approvalsList.querySelectorAll("input[id^='decision-reason-']")) {
+  for (const input of document.querySelectorAll("input[id^='decision-reason-']")) {
     const requestId = input.id.slice("decision-reason-".length);
     if (requestId && input.value !== "") state.approvalDrafts.set(requestId, input.value);
   }
@@ -1528,6 +1721,7 @@ async function refreshApprovals() {
     state.approvalsLoaded = true;
     el.approvalsMeta.textContent = `${requests.length} ${status}`;
     renderApprovals(requests);
+    markDone("decide.queue");
     if (focusedId) {
       const focused = $(focusedId);
       if (focused) {
@@ -1555,71 +1749,120 @@ async function warmRegistrationIndex() {
   return result;
 }
 
+function approvalFacts(request) {
+  const requestId = typeof request.request_id === "string" ? request.request_id : "";
+  const facts = [
+    ["Application", pickString(request, "application_id")],
+    ["Request", requestId ? `${requestId.slice(0, 12)}…` : null],
+    ["Key", pickString(request, "key_id")],
+    ["Verifying key", pickString(request, "verifying_key")],
+    ["Contact", pickString(request, "contact")],
+    ["Subjects", Array.isArray(request.subjects) ? request.subjects.join(", ") : null],
+    ["Filed by", pickString(request, "filed_by_client_id")],
+    ["Filed at", Number.isFinite(request.filed_at_unix_seconds) ? utcStamp(request.filed_at_unix_seconds * 1000) : null],
+    ["Status", pickString(request, "status")],
+  ];
+  if (request.status !== "pending") {
+    facts.push(
+      ["Decided by", pickString(request, "decided_by_client_id")],
+      ["Decision operation", pickString(request, "decision_operation_id")],
+      ["Client", pickString(request, "approved_client_id")],
+      ["Reason", pickString(request, "reason")],
+    );
+  }
+  const list = node("dl", { className: "result-facts" });
+  factList(list, facts.filter(([, value]) => value !== null && value !== ""));
+  return list;
+}
+
+function checkRecordButton(requestId) {
+  const check = node("button", {
+    className: "secondary-action small-action",
+    text: "Check record",
+    attrs: { type: "button", "aria-label": `Check registration record ${requestId}` },
+  });
+  check.addEventListener("click", () => void lookupRegistration(requestId, check));
+  return node("div", { className: "approval-record-actions" }, [check]);
+}
+
+function buildApprovalCard(request) {
+  const requestId = typeof request.request_id === "string" ? request.request_id : "";
+  const card = node("article", { className: "approval-card" }, [
+    node("h4", { text: pickString(request, "application_id") || requestId }),
+    approvalFacts(request),
+  ]);
+  if (request.status === "pending" && requestId !== "") {
+    const decide = node("button", {
+      className: "secondary-action",
+      text: "Decide…",
+      attrs: { type: "button", "aria-label": `Decide registration ${requestId}` },
+    });
+    decide.addEventListener("click", () => openDecision(request));
+    card.appendChild(node("div", { className: "approval-actions" }, [decide]));
+  }
+  if (requestId !== "") {
+    card.appendChild(checkRecordButton(requestId));
+  }
+  return card;
+}
+
 function renderApprovals(requests) {
   if (requests.length === 0) {
     el.approvalsList.replaceChildren(node("p", {
       className: "panel-empty",
       text: "No registration requests match this filter. The queue is loaded and current.",
     }));
+  } else {
+    el.approvalsList.replaceChildren(...requests.map((request) => buildApprovalCard(request)));
+  }
+  if (!state.decisionRequest) return;
+  const current = requests.find((candidate) => candidate.request_id === state.decisionRequest);
+  // A refresh that shows the picked request already decided retires the decision pane;
+  // one filtered out of view leaves the drafted reason and the panel untouched.
+  if (!current) return;
+  if (current.status !== "pending") {
+    resetDecisionPanel();
     return;
   }
-  el.approvalsList.replaceChildren(...requests.map((request) => {
-    const requestId = typeof request.request_id === "string" ? request.request_id : "";
-    const facts = [
-      ["Application", pickString(request, "application_id")],
-      ["Request", requestId ? `${requestId.slice(0, 12)}…` : null],
-      ["Key", pickString(request, "key_id")],
-      ["Verifying key", pickString(request, "verifying_key")],
-      ["Contact", pickString(request, "contact")],
-      ["Subjects", Array.isArray(request.subjects) ? request.subjects.join(", ") : null],
-      ["Filed by", pickString(request, "filed_by_client_id")],
-      ["Filed at", Number.isFinite(request.filed_at_unix_seconds) ? utcStamp(request.filed_at_unix_seconds * 1000) : null],
-      ["Status", pickString(request, "status")],
-    ];
-    if (request.status !== "pending") {
-      facts.push(
-        ["Decided by", pickString(request, "decided_by_client_id")],
-        ["Decision operation", pickString(request, "decision_operation_id")],
-        ["Client", pickString(request, "approved_client_id")],
-        ["Reason", pickString(request, "reason")],
-      );
-    }
-    const list = node("dl", { className: "result-facts" });
-    factList(list, facts.filter(([, value]) => value !== null && value !== ""));
-    const card = node("article", { className: "approval-card" }, [
-      node("h4", { text: pickString(request, "application_id") || requestId }),
-      list,
-    ]);
-    if (request.status === "pending" && requestId !== "") {
-      const reasonId = `decision-reason-${requestId}`;
-      const reason = node("input", {
-        attrs: { id: reasonId, type: "text", autocomplete: "off", spellcheck: "false", maxlength: "512", placeholder: "Reason (required to refuse)" },
-      });
-      reason.value = state.approvalDrafts.get(requestId) || "";
-      reason.addEventListener("input", () => {
-        if (reason.value === "") state.approvalDrafts.delete(requestId);
-        else state.approvalDrafts.set(requestId, reason.value);
-      });
-      const approve = node("button", { className: "secondary-action", text: "Approve", attrs: { type: "button" } });
-      const refuse = node("button", { className: "danger-action", text: "Refuse", attrs: { type: "button" } });
-      approve.addEventListener("click", () => reviewDecision(request, true, reason.value.trim()));
-      refuse.addEventListener("click", () => reviewDecision(request, false, reason.value.trim()));
-      card.appendChild(node("div", { className: "approval-actions" }, [
-        node("div", { className: "field" }, [
-          node("label", { text: "Reason", attrs: { for: reasonId } }),
-          reason,
-        ]),
-        approve,
-        refuse,
-      ]));
-    }
-    if (requestId !== "") {
-      const check = node("button", { className: "secondary-action small-action", text: "Check record", attrs: { type: "button", "aria-label": `Check registration record ${requestId}` } });
-      check.addEventListener("click", () => void lookupRegistration(requestId, check));
-      card.appendChild(node("div", { className: "approval-record-actions" }, [check]));
-    }
-    return card;
-  }));
+  renderDecisionPanel(current);
+}
+
+function renderDecisionPanel(request) {
+  const requestId = request.request_id;
+  const reasonId = `decision-reason-${requestId}`;
+  const reason = node("input", {
+    attrs: { id: reasonId, type: "text", autocomplete: "off", spellcheck: "false", maxlength: "512", placeholder: "Reason (required to refuse)" },
+  });
+  reason.value = state.approvalDrafts.get(requestId) || "";
+  reason.addEventListener("input", () => {
+    if (reason.value === "") state.approvalDrafts.delete(requestId);
+    else state.approvalDrafts.set(requestId, reason.value);
+  });
+  const approve = node("button", { className: "secondary-action", text: "Approve", attrs: { type: "button" } });
+  const refuse = node("button", { className: "danger-action", text: "Refuse", attrs: { type: "button" } });
+  approve.addEventListener("click", () => reviewDecision(request, true, reason.value.trim()));
+  refuse.addEventListener("click", () => reviewDecision(request, false, reason.value.trim()));
+  el.decisionPanel.replaceChildren(node("article", { className: "approval-card" }, [
+    node("h4", { text: pickString(request, "application_id") || requestId }),
+    approvalFacts(request),
+    node("div", { className: "approval-actions" }, [
+      node("div", { className: "field" }, [
+        node("label", { text: "Reason", attrs: { for: reasonId } }),
+        reason,
+      ]),
+      approve,
+      refuse,
+    ]),
+  ]));
+}
+
+function openDecision(request) {
+  state.decisionRequest = typeof request.request_id === "string" ? request.request_id : null;
+  if (!state.decisionRequest) return;
+  renderDecisionPanel(request);
+  markDone("decide.queue");
+  markDone("decide.decide");
+  goToStep("decide", "decide.decide");
 }
 
 function decisionOutcomeUnknown(result) {
@@ -1662,7 +1905,7 @@ function appendDecisionRecovery(pending, checked = false) {
     const resolvedStatus = new Set(["approved", "refused", "approve", "refuse", "rejected", "denied"]);
     if (normalizedStatus && resolvedStatus.has(normalizedStatus)) {
       state.pendingDecision = null;
-      renderResult(el.approvalsResult, "ok", "Decision already recorded", [
+      renderResult(el.decisionRecord, "ok", "Decision already recorded", [
         ["Request", pending.requestId],
         ["Status", status],
         ["Decision", pickString(record, "decision_operation_id", "operation_id") || "not reported"],
@@ -1671,7 +1914,7 @@ function appendDecisionRecovery(pending, checked = false) {
       return;
     }
     if (status !== "pending") {
-      renderResult(el.approvalsResult, "degraded", "Record needs review", [
+      renderResult(el.decisionRecord, "degraded", "Record needs review", [
         ["Request", pending.requestId],
         ["Status", status || "not reported"],
         ["Retry", "The same decision remains retained; retry is disabled until the record is explicitly pending."],
@@ -1680,7 +1923,7 @@ function appendDecisionRecovery(pending, checked = false) {
       return;
     }
     pending.recordChecked = true;
-    renderResult(el.approvalsResult, "degraded", "Decision outcome still pending", [
+    renderResult(el.decisionRecord, "degraded", "Decision outcome still pending", [
       ["Request", pending.requestId],
       ["Decision", pending.approve ? "approve" : "refuse"],
       ["Idempotency key", pending.key],
@@ -1694,14 +1937,14 @@ function appendDecisionRecovery(pending, checked = false) {
     void submitDecision(pending);
   });
   actions.append(check, retry);
-  el.approvalsResult.appendChild(actions);
+  el.decisionRecord.appendChild(actions);
 }
 
 function renderUnknownDecision(pending, result) {
   const detail = result.kind === "network"
     ? "No response was received. The decision may have committed. Check the registration record before retrying."
     : "The decision response was unreadable or retryable. Check the registration record before retrying the exact same key.";
-  renderResult(el.approvalsResult, "degraded", "Decision outcome unknown", [
+  renderResult(el.decisionRecord, "degraded", "Decision outcome unknown", [
     ["Application", pending.applicationId],
     ["Decision", pending.approve ? "approve" : "refuse"],
     ["Idempotency key", pending.key],
@@ -1762,7 +2005,7 @@ async function submitDecision(pending) {
   }
   if (result.ok) {
     const inner = (result.data && result.data.result) || {};
-    renderResult(el.approvalsResult, "ok", "Decision recorded", [
+    renderResult(el.decisionRecord, "ok", "Decision recorded", [
       ["Application", pending.applicationId],
       ["Decision", pickString(inner, "decision") || (pending.approve ? "approved" : "refused")],
       ["Client", pickString(inner, "client_id") || "none (refused)"],
@@ -1770,11 +2013,16 @@ async function submitDecision(pending) {
       ["Request", result.requestId],
     ], result.data);
     state.pendingDecision = null;
+    resetDecisionPanel();
+    markDone("decide.decide");
+    markDone("decide.result");
+    goToStep("decide", "decide.result");
   } else if (decisionOutcomeUnknown(result)) {
     // Keep this object and its key alive. A missing, malformed, throttled,
     // or 5xx response cannot prove that the management write did not commit.
     pending.recordChecked = false;
     renderUnknownDecision(pending, result);
+    goToStep("decide", "decide.result");
   } else {
     state.pendingDecision = null;
     renderProblemResult(el.approvalsResult, "Decision refused", result);
@@ -1935,6 +2183,7 @@ function unlockProblem(result, reaction) {
     refused: `The shell refused the request (HTTP ${result.status}${result.problem ? ` ${result.problem.code}` : ""}).`,
   };
   showView("locked", messages[reaction] || "Unlock failed.");
+  goToStep(state.journey.intent, CREDENTIAL_STEP);
 }
 
 async function enterLive(status) {
@@ -1945,6 +2194,8 @@ async function enterLive(status) {
   el.onboardKey.value = el.onboardKey.value || randomKey();
   el.lifecycleKey.value = el.lifecycleKey.value || randomKey();
   syncLifecycleKeyFields();
+  markDone(CREDENTIAL_STEP);
+  showPane(false);
   await pollOnce();
   // Load operator-owned data on entry and on every successful session resume.
   // These calls only replace their result regions, so form drafts and focus stay intact.
@@ -2070,12 +2321,23 @@ el.confirmDialog.addEventListener("close", () => {
   state.pendingLifecycle = null;
   if (el.confirmDialog.returnValue !== "confirm") {
     state.pendingDecision = null;
-    (lifecycle ? el.lifecycleSubmit : el.onboardSubmit).focus();
+    if (decision) {
+      const reason = el.decisionPanel.querySelector("input");
+      (reason || el.decisionPanel).focus();
+    } else {
+      (lifecycle ? el.lifecycleSubmit : el.onboardSubmit).focus();
+    }
     return;
   }
+  el.approvalsResult.replaceChildren();
   if (onboard) void submitOnboard(onboard.applicationId, onboard.key);
   if (lifecycle) void submitLifecycle(lifecycle);
   if (decision) void submitDecision(decision);
+});
+
+el.disputeToLifecycle.addEventListener("click", () => {
+  markDone("dispute.decide");
+  selectIntent("lifecycle");
 });
 
 el.lookupForm.addEventListener("submit", (event) => {
@@ -2156,6 +2418,11 @@ el.lifecycleForm.addEventListener("submit", (event) => {
     ["Client", clientId],
     ["Expected epochs", `client ${clientEpoch} · key ${keyEpoch} · grant ${grantEpoch}`],
   ];
+  // Rotating or disabling this shell's own workload client severs the credential the
+  // console itself runs on; flag it in the confirm rather than letting it surprise you.
+  if (state.status && clientId === state.status.client_id) {
+    facts.push(["Warning", "This client is the shell's own workload identity; the change severs the credential this console signs with until the shell is reconfigured."]);
+  }
   if (action === "rotate-key") {
     const keyId = el.lifecycleKeyId.value.trim();
     const verifyingKey = el.lifecycleVerifying.value.trim();
@@ -2220,6 +2487,9 @@ el.historyClear?.addEventListener("click", () => {
   el.historyPage.textContent = "No page loaded.";
   el.historyNext.disabled = true;
   setPanelMessage(el.historyStateMessage, "", "Choose filters, then load the first page.");
+  journeyDone.delete("reconcile.load");
+  journeyDone.delete("reconcile.detail");
+  updateRail();
 });
 
 el.historyNext?.addEventListener("click", () => {
@@ -2247,5 +2517,7 @@ setInterval(() => {
 // ---------------------------------------------------------------- Boot
 
 (function boot() {
+  wireJourney();
+  showPane(false);
   void resume();
 })();

@@ -1,14 +1,25 @@
 "use strict";
 
 const DEMO = Object.freeze({
-  subject: "subject-demo-alex",
   grant: "owner-grant-local-demo",
   recipient: "context-local-demo",
   epoch: 1,
 });
 
+// A subject or actor left empty signals "supply the provisioned membership handle";
+// hardcoding a demo alias produced claims that could never be admitted (the handle
+// is an opaque per-deployment value the browser cannot know).
+const EMPTY_HANDLE = "";
+
+function currentHandle() {
+  return elements.captureSubject ? elements.captureSubject.value.trim() : EMPTY_HANDLE;
+}
+
 const elements = {
   captureForm: document.getElementById("capture-form"),
+  captureSubject: document.getElementById("capture-subject"),
+  captureContext: document.getElementById("capture-context"),
+  captureApply: document.getElementById("capture-apply"),
   captureExample: document.getElementById("capture-example"),
   captureExampleNote: document.getElementById("capture-example-note"),
   captureBody: document.getElementById("capture-body"),
@@ -17,6 +28,8 @@ const elements = {
   captureKey: document.getElementById("capture-key"),
   captureSubmit: document.getElementById("capture-submit"),
   captureLocalResult: document.getElementById("capture-local-result"),
+  captureBindingsFile: document.getElementById("capture-bindings-file"),
+  captureBindingsNote: document.getElementById("capture-bindings-note"),
   lifecycleForm: document.getElementById("lifecycle-form"),
   lifecycleBody: document.getElementById("lifecycle-body"),
   lifecycleKind: document.getElementById("lifecycle-kind"),
@@ -72,6 +85,95 @@ const mutationState = {
   lifecycle: null,
 };
 
+const JOURNEY_INTENTS = new Set(["demo", "change", "inspect"]);
+const journey = { intent: null, step: "chooser" };
+// Step keys marked done as the session progresses ("demo.bindings",
+// "change.send", "inspect.read", …). The workbench has no credential gate, so
+// only todo/current/done states apply.
+const journeyDone = new Set();
+
+// Keep every rail query behind one helper so the controller degrades to a
+// no-op if this file ever runs without a queryable DOM.
+function journeyNodes(selector) {
+  return typeof document.querySelectorAll === "function" ? [...document.querySelectorAll(selector)] : [];
+}
+
+function updateRail() {
+  for (const button of journeyNodes(".rail-step")) {
+    const key = button.dataset.goto || "";
+    const done = journeyDone.has(key);
+    const current = !done && journey.step === key;
+    button.classList.toggle("is-done", done);
+    button.classList.toggle("is-current", current);
+    button.classList.toggle("is-todo", !done && !current);
+    if (current) button.setAttribute("aria-current", "step");
+    else button.removeAttribute("aria-current");
+    const status = button.querySelector(".rail-step-status");
+    if (status) status.textContent = done ? "✓" : "";
+  }
+  for (const item of journeyNodes(".rail-intent")) {
+    const intent = item.dataset.intent || "";
+    const expanded = intent === journey.intent;
+    item.classList.toggle("is-active", expanded);
+    const header = item.querySelector(".rail-intent-button");
+    if (header) header.setAttribute("aria-expanded", expanded ? "true" : "false");
+    const list = item.querySelector(".rail-steps");
+    if (list) list.hidden = !expanded;
+  }
+}
+
+function showPane(focus = true) {
+  const key = journey.step;
+  let pane = null;
+  for (const section of journeyNodes(".journey-step")) {
+    const active = section.dataset.step === key;
+    section.hidden = !active;
+    if (active) pane = section;
+  }
+  updateRail();
+  if (!pane) return;
+  pane.scrollIntoView({ behavior: "smooth", block: "start" });
+  if (focus) {
+    const heading = pane.querySelector("h2");
+    if (heading && typeof heading.focus === "function") heading.focus();
+  }
+}
+
+function goToStep(intent, key) {
+  if (intent === null || JOURNEY_INTENTS.has(intent)) journey.intent = intent;
+  journey.step = key;
+  showPane();
+}
+
+function selectIntent(intent, focus = true) {
+  if (!JOURNEY_INTENTS.has(intent)) return;
+  journey.intent = intent;
+  const steps = journeyNodes(`.rail-step[data-intent="${intent}"]`).map((button) => button.dataset.goto || "");
+  journey.step = steps.find((key) => !journeyDone.has(key)) || steps[steps.length - 1] || "chooser";
+  showPane(focus);
+}
+
+function markDone(key) {
+  if (journeyDone.has(key)) return;
+  journeyDone.add(key);
+  updateRail();
+}
+
+function wireJourney() {
+  for (const button of journeyNodes(".rail-step")) {
+    button.addEventListener("click", () => goToStep(button.dataset.intent || null, button.dataset.goto || "chooser"));
+  }
+  for (const button of journeyNodes(".rail-intent-button")) {
+    button.addEventListener("click", () => {
+      const intent = button.closest(".rail-intent")?.dataset.intent || "";
+      selectIntent(intent);
+    });
+  }
+  for (const button of journeyNodes("[data-intent-pick]")) {
+    button.addEventListener("click", () => selectIntent(button.dataset.intentPick));
+  }
+}
+
 const exampleNotes = {
   community: "Human expression. A reaction records appreciation with direct vantage; it is testimony, not platform observation.",
   collaboration: "App observation. A witnessed task event states what the platform saw and preserves off-platform gaps.",
@@ -94,13 +196,14 @@ function freshIdempotencyKey() {
 }
 
 function commonClaim(suffix, statementTime, period) {
+  const subject = currentHandle();
   return {
     intended_use: "living_record",
-    subject: DEMO.subject,
+    subject,
     recorded_at: statementTime,
     receipt: `receipt-demo-${suffix}`,
-    context_ref: DEMO.recipient,
-    contest_path: `demo://subjects/${DEMO.subject}/cases/${suffix}`,
+    context_ref: elements.captureContext ? elements.captureContext.value.trim() || DEMO.recipient : DEMO.recipient,
+    contest_path: subject ? `demo://subjects/${subject}/cases/${suffix}` : "",
     sensitivity: "member-visible",
     period,
   };
@@ -125,7 +228,7 @@ function exampleClaim(name) {
       signal_type: "community:appreciation/v1",
       category: "reaction",
       authority: "human",
-      actor: "subject-demo-morgan",
+      actor: currentHandle(),
       claim: "Alex's context note helped me make a safer decision.",
       value: {
         sentiment: "positive",
@@ -146,7 +249,7 @@ function exampleClaim(name) {
       signal_type: "collaboration:task-completed/v1",
       category: "observation",
       authority: "app",
-      actor: DEMO.subject,
+      actor: currentHandle(),
       claim: "Accessibility review checklist completed for release candidate 14.",
       value: {
         checklist_revision: "14",
@@ -171,7 +274,7 @@ function exampleClaim(name) {
       signal_type: "marketplace:delivery-review/v1",
       category: "reaction",
       authority: "human",
-      actor: "subject-demo-samira",
+      actor: currentHandle(),
       claim: "The delivery arrived, but two accessibility labels did not match the listing.",
       value: {
         sentiment: "negative",
@@ -193,7 +296,7 @@ function exampleClaim(name) {
       signal_type: "learning:self-declared-skill/v1",
       category: "self_declaration",
       authority: "human",
-      actor: DEMO.subject,
+      actor: currentHandle(),
       claim: "I can facilitate a structured incident retrospective.",
       value: {
         skill: "incident retrospective facilitation",
@@ -214,7 +317,7 @@ function exampleClaim(name) {
       signal_type: "learning:course-credential/v1",
       category: "credential",
       authority: "app",
-      actor: "issuer-demo-learning-lab",
+      actor: currentHandle(),
       claim: "Learning Lab issued completion for the practical incident review course.",
       value: {
         course_revision: "2026.3",
@@ -234,7 +337,7 @@ function exampleClaim(name) {
       signal_type: "inference:follow-through-pattern/v1",
       category: "interpretation",
       authority: "app",
-      actor: "method-demo-collaboration-v1",
+      actor: currentHandle(),
       claim: "Three cited collaboration records match the declared follow-through rule.",
       value: {
         matched_records: 3,
@@ -276,7 +379,7 @@ function lifecycleRequest(targetClaimId, kind = "Dispute") {
       event_id: `event-demo-${kind.toLowerCase()}-${suffix}`,
       target_claim_id: targetClaimId || "",
       kind,
-      actor: DEMO.subject,
+      actor: currentHandle(),
       reason: reasons[kind] || "lifecycle state changed",
       occurred_at_unix_seconds: Math.floor((Date.now() - 60_000) / 1000),
       // Correction describes a corrected version without replacing the target.
@@ -449,6 +552,7 @@ function loadCaptureExample() {
   editorState.lastCaptureTemplate = name;
   showInlineResult(elements.captureLocalResult, "", "Template loaded. Review the editable JSON before sending.");
   syncPassportPeriod(claim);
+  markDone("demo.compose");
 }
 
 function showInlineResult(target, kind, message) {
@@ -491,6 +595,7 @@ function setExchangeState(kind, label, operation) {
   elements.exchangeState.className = `exchange-state is-${kind}`;
   elements.exchangeStateLabel.textContent = label;
   elements.exchangeOperation.textContent = operation;
+  if (kind !== "loading" && kind !== "idle") markDone("demo.exchange");
 }
 
 function resetResponseMeta() {
@@ -682,6 +787,75 @@ function setLifecycleTarget(claimId, { force = false } = {}) {
   return true;
 }
 
+// A provisioning bootstrap-summary carries the deployment bindings; loading one
+// fills every form the values belong to so the consumer never transcribes them.
+async function loadBindingsSummary(file) {
+  let summary;
+  try {
+    summary = JSON.parse(await file.text());
+  } catch {
+    showLocalError("Provisioning summary", "The selected file is not valid JSON.");
+    return;
+  }
+  if (typeof summary !== "object" || summary === null || Array.isArray(summary)) {
+    showLocalError("Provisioning summary", "Expected a JSON object.");
+    return;
+  }
+  const applied = [];
+  const setField = (el, value, label) => {
+    if (el && typeof value === "string" && value !== "") {
+      el.value = value;
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      if (!applied.includes(label)) applied.push(label);
+    }
+  };
+  setField(elements.captureContext, summary.demo_context_ref, "context reference");
+  setField(elements.captureGrant, summary.owner_presentation_grant_id, "owner presentation grant");
+  setField(elements.passportGrant, summary.owner_presentation_grant_id, "owner presentation grant");
+  setField(elements.passportPurpose, summary.demo_purpose, "purpose");
+  setField(elements.passportRecipient, summary.demo_recipient, "recipient");
+  if (Number.isSafeInteger(summary.expected_participation_epoch) && summary.expected_participation_epoch >= 1) {
+    const epoch = String(summary.expected_participation_epoch);
+    for (const el of [elements.captureEpoch, elements.lifecycleEpoch]) {
+      if (el) { el.value = epoch; el.dispatchEvent(new Event("input", { bubbles: true })); }
+    }
+    applied.push("participation epoch");
+  }
+  const periodSet = [elements.passportStart, elements.passportEnd].every((el, i) => {
+    const value = i === 0 ? summary.demo_period_starts_at_unix_seconds : summary.demo_period_ends_at_unix_seconds;
+    if (!el || !Number.isSafeInteger(value) || value < 0) return false;
+    el.value = String(value);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    return true;
+  });
+  if (periodSet) {
+    applied.push("passport period");
+    // The required date inputs sync date→unix only; fill them directly so the
+    // summary-loaded period is actually submittable.
+    if (elements.passportStartDate) elements.passportStartDate.value = unixSecondsToUTCDate(elements.passportStart.value) || "";
+    if (elements.passportEndDate) elements.passportEndDate.value = unixSecondsToUTCDate(elements.passportEnd.value) || "";
+  }
+  // demo_subject is a display alias ("subject-demo-alex"), not the membership handle;
+  // only adopt it if provisioning emitted a real 32-hex handle.
+  if (/^[0-9a-f]{32}$/.test(summary.demo_subject || "")) {
+    setField(elements.captureSubject, summary.demo_subject, "membership handle");
+    setField(elements.passportSubject, summary.demo_subject, "membership handle");
+  }
+  const note = elements.captureBindingsNote;
+  if (note) {
+    note.textContent = applied.length
+      ? `Loaded: ${applied.join(", ")}. The membership handle still comes from provisioning output.`
+      : "No recognized bindings found in this file.";
+  }
+  if (applied.length) markDone("demo.bindings");
+}
+
+elements.captureBindingsFile?.addEventListener("change", (event) => {
+  const file = event.target.files && event.target.files[0];
+  if (file) void loadBindingsSummary(file);
+});
+
 function updateLifecycleGuidance() {
   if (!elements.lifecycleKindNote) return;
   const kind = elements.lifecycleKind.value;
@@ -738,6 +912,41 @@ elements.captureExample.addEventListener("change", () => {
   loadCaptureExample();
 });
 
+function applyCaptureBindings() {
+  const parsed = (() => {
+    try { return JSON.parse(elements.captureBody.value); } catch { return null; }
+  })();
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    showLocalError("Capture", "Load a valid claim JSON object before applying bindings.");
+    elements.captureBody.focus();
+    return;
+  }
+  const subject = currentHandle();
+  if (subject !== "") {
+    parsed.subject = subject;
+    if (typeof parsed.actor === "string") parsed.actor = subject;
+    // Rebuild contest_path whenever it is empty or carries a stale/empty subject
+    // segment; the /cases/ suffix is preserved from whatever was generated.
+    if (typeof parsed.contest_path === "string") {
+      const match = /^(demo:\/\/subjects\/)[^/]*(\/cases\/.+)$/.exec(parsed.contest_path);
+      if (match) {
+        parsed.contest_path = match[1] + subject + match[2];
+      } else if (parsed.contest_path.trim() === "" && typeof parsed.receipt === "string") {
+        const suffix = /^receipt-demo-([0-9a-f]+)$/.exec(parsed.receipt);
+        if (suffix) parsed.contest_path = `demo://subjects/${subject}/cases/${suffix[1]}`;
+      }
+    }
+  }
+  const context = elements.captureContext ? elements.captureContext.value.trim() : "";
+  if (context !== "") parsed.context_ref = context;
+  elements.captureBody.value = JSON.stringify(parsed, null, 2);
+  editorState.captureDirty = true;
+  markDone("demo.bindings");
+  goToStep("demo", "demo.compose");
+}
+
+elements.captureApply?.addEventListener("click", applyCaptureBindings);
+
 elements.lifecycleKind.addEventListener("change", () => {
   if (editorState.lifecycleDirty && !window.confirm("Replace your edited lifecycle draft with the selected transition template? Your current draft will be discarded.")) {
     elements.lifecycleKind.value = editorState.lastLifecycleTemplate || "Dispute";
@@ -756,6 +965,15 @@ elements.captureForm.addEventListener("submit", (event) => {
   if (claim === null || epoch === null) {
     return;
   }
+  // Warn on fields that are present-but-empty (the service refusal class);
+  // absent keys are legal. The exchange still fires — a refused response is itself
+  // the teaching moment on this surface.
+  const emptyFields = ["subject", "actor", "context_ref", "claim"].filter(
+    (field) => typeof claim[field] === "string" && claim[field].trim() === "",
+  );
+  if (emptyFields.length > 0) {
+    elements.captureLocalResult.textContent = `Empty required fields: ${emptyFields.join(", ")} — the service will refuse; fill them in the bindings step or the JSON first.`;
+  }
   const logicalPayload = {
     claim,
     expected_participation_epoch: epoch,
@@ -771,6 +989,7 @@ elements.captureForm.addEventListener("submit", (event) => {
       "POST",
       pending.payload,
     );
+    goToStep("demo", "demo.result");
     if (!exchange.ok) {
       const unknown = mutationOutcomeUnknown(exchange);
       settleMutation("capture", pending, unknown ? "unknown" : "refused");
@@ -793,6 +1012,8 @@ elements.captureForm.addEventListener("submit", (event) => {
       return;
     }
     settleMutation("capture", pending, "committed");
+    markDone("demo.send");
+    markDone("demo.result");
     showInlineResult(
       elements.captureLocalResult,
       "ok",
@@ -801,6 +1022,7 @@ elements.captureForm.addEventListener("submit", (event) => {
     if (typeof result.claim_id === "string") {
       elements.disputeClaimId.value = result.claim_id;
       setLifecycleTarget(result.claim_id);
+      markDone("change.target");
     }
     if (Number.isSafeInteger(result.participation_epoch) && result.participation_epoch > 0) {
       elements.captureEpoch.value = String(result.participation_epoch);
@@ -831,6 +1053,7 @@ elements.lifecycleForm.addEventListener("submit", (event) => {
     elements.lifecycleBody.focus();
     return;
   }
+  markDone("change.compose");
   const logicalPayload = {
     event: upstreamRequest,
     expected_participation_epoch: epoch,
@@ -845,6 +1068,7 @@ elements.lifecycleForm.addEventListener("submit", (event) => {
       "POST",
       pending.payload,
     );
+    goToStep("change", "change.result");
     if (!exchange.ok) {
       const unknown = mutationOutcomeUnknown(exchange);
       settleMutation("lifecycle", pending, unknown ? "unknown" : "refused");
@@ -867,6 +1091,8 @@ elements.lifecycleForm.addEventListener("submit", (event) => {
       return;
     }
     settleMutation("lifecycle", pending, "committed");
+    markDone("change.send");
+    markDone("change.result");
     if (typeof result.claim_id === "string") {
       elements.disputeClaimId.value = result.claim_id;
     }
@@ -879,6 +1105,10 @@ elements.lifecycleForm.addEventListener("submit", (event) => {
     elements.disputeSummary.textContent = `Lifecycle event admitted. Claim ${String(result.claim_id || "unknown")} is ${String(result.state || "state unavailable")}.`;
     editorState.lifecycleDirty = false;
   });
+});
+
+elements.disputeClaimId?.addEventListener("change", () => {
+  if (elements.disputeClaimId.value.trim() !== "") markDone("change.target");
 });
 
 elements.disputeForm.addEventListener("submit", (event) => {
@@ -901,6 +1131,8 @@ elements.disputeForm.addEventListener("submit", (event) => {
     }
     elements.disputeSummary.className = "inline-result";
     elements.disputeSummary.textContent = `Claim ${String(data.claim_id || claimId)} is ${data.state}. Participation epoch ${String(data.participation_epoch || "unavailable")}.`;
+    markDone("change.dispute");
+    if (claimId !== "") markDone("change.target");
     if (Number.isSafeInteger(data.participation_epoch) && data.participation_epoch > 0) {
       elements.captureEpoch.value = String(data.participation_epoch);
       elements.lifecycleEpoch.value = String(data.participation_epoch);
@@ -1143,7 +1375,13 @@ async function fetchPassportPage() {
     resetPassportPagination("No Passport page loaded. Cursor state was reset after the failed request.");
     return false;
   }
-  return renderPassport(exchange.data);
+  const rendered = renderPassport(exchange.data);
+  if (rendered) {
+    markDone("inspect.scope");
+    markDone("inspect.read");
+    goToStep("inspect", "inspect.read");
+  }
+  return rendered;
 }
 
 elements.passportForm.addEventListener("submit", (event) => {
@@ -1225,7 +1463,9 @@ elements.captureEpoch.value = String(DEMO.epoch);
 elements.lifecycleEpoch.value = String(DEMO.epoch);
 elements.captureGrant.value = DEMO.grant;
 elements.passportGrant.value = DEMO.grant;
-elements.passportSubject.value = DEMO.subject;
+elements.passportSubject.value = currentHandle();
 elements.passportRecipient.value = DEMO.recipient;
 setLifecycleTarget("");
 updateLifecycleGuidance();
+wireJourney();
+updateRail();

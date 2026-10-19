@@ -205,8 +205,8 @@ section:focus {
   z-index: 10;
   top: 0;
   border-bottom: 1px solid var(--line);
-  background: rgba(12, 18, 19, 0.94);
-  backdrop-filter: blur(12px);
+  /* Opaque so scrolled content never bleeds through the pinned pills. */
+  background: var(--canvas);
 }
 
 .topbar-inner {
@@ -1119,19 +1119,161 @@ a.secondary-action.landing-cta {
   margin-top: 1.25rem;
 }
 
-.lifecycle-bindings {
-  padding-bottom: 1.25rem;
+/* Intent rail + single step pane. The rail lists journey intents; the pane
+   shows one step at a time and every step stays reachable. */
+.journey {
+  display: grid;
+  grid-template-columns: minmax(13.5rem, 16.5rem) minmax(0, 1fr);
+  align-items: start;
+  gap: clamp(1.5rem, 3vw, 3rem);
+  padding: clamp(1.75rem, 4vw, 3rem) 0;
 }
 
-.sub-workflow {
-  margin-top: 1.4rem;
-  padding-top: 1.2rem;
+.journey-rail {
+  position: sticky;
+  top: calc(var(--topbar-height) + 1rem);
+}
+
+
+.rail-steps[hidden],
+.rail-lock-note[hidden] {
+  display: none;
+}
+.rail-intents,
+.rail-steps {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.rail-intent {
+  padding: 0.65rem 0;
   border-top: 1px solid var(--line);
 }
 
-.sub-workflow h3 {
-  margin-bottom: 0.25rem;
+.rail-intent:first-child {
+  border-top: 0;
+  padding-top: 0;
 }
+
+.rail-intent-button {
+  display: grid;
+  width: 100%;
+  gap: 0.15rem;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink);
+  text-align: left;
+}
+
+.rail-intent-button:hover .rail-intent-label {
+  color: var(--accent-strong);
+}
+
+.rail-intent.is-active .rail-intent-label {
+  color: var(--accent-strong);
+}
+
+.rail-intent-label {
+  font-size: 0.82rem;
+  font-weight: 650;
+  letter-spacing: -0.005em;
+}
+
+.rail-intent-hint {
+  color: var(--faint);
+  font-size: 0.72rem;
+}
+
+.rail-steps {
+  display: grid;
+  gap: 0.15rem;
+  margin-top: 0.5rem;
+  margin-left: 0.35rem;
+  padding-left: 0.55rem;
+  border-left: 1px solid var(--line);
+}
+
+.rail-step {
+  display: grid;
+  grid-template-columns: 1.5rem minmax(0, 1fr) 1rem;
+  align-items: baseline;
+  gap: 0.4rem;
+  width: 100%;
+  padding: 0.4rem 0.45rem;
+  border: 0;
+  border-left: 2px solid transparent;
+  border-radius: 0 var(--radius-small) var(--radius-small) 0;
+  background: none;
+  color: var(--muted);
+  font-family: var(--sans);
+  font-size: 0.78rem;
+  text-align: left;
+}
+
+.rail-step:hover {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+
+.rail-step-index {
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 0.68rem;
+}
+
+.rail-step-label {
+  min-width: 0;
+}
+
+.rail-step-status {
+  color: var(--ok);
+  font-size: 0.72rem;
+  text-align: right;
+}
+
+.rail-step.is-current {
+  border-left-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--ink-strong);
+}
+
+.rail-step.is-done {
+  color: var(--ink);
+}
+
+.rail-step.is-locked {
+  color: var(--faint);
+}
+
+.rail-step.is-locked .rail-step-status {
+  color: var(--faint);
+}
+
+.rail-lock-note {
+  padding: 0.35rem 0.45rem 0.2rem;
+  color: var(--faint);
+  font-size: 0.72rem;
+}
+
+.journey-pane {
+  min-width: 0;
+}
+
+.journey-step[hidden] {
+  display: none;
+}
+
+.journey-step .section-heading {
+  margin-bottom: 1.25rem;
+}
+
+.journey-step .concepts {
+  border-bottom: 0;
+}
+
+
 
 .inline-result {
   margin-top: 0.9rem;
@@ -1766,7 +1908,8 @@ textarea[aria-invalid="true"] {
   font-size: 0.8rem;
 }
 
-.consumer-guidance article > a {
+.consumer-guidance article > a,
+.consumer-guidance article > button {
   width: 100%;
   margin-top: auto;
   padding-right: 0.65rem;
@@ -2580,6 +2723,12 @@ textarea[aria-invalid="true"] {
   margin: 0;
 }
 
+/* Journey steps render the same form chrome without the boxed-inset offsets. */
+.journey-step .history-filters {
+  padding: 0;
+  border-bottom: 0;
+}
+
 .history-filter-actions {
   grid-column: 1 / -1;
   justify-content: flex-end;
@@ -2628,21 +2777,10 @@ textarea[aria-invalid="true"] {
 
 /* Operations. */
 
-.ops-grid {
-  display: grid;
-  grid-template-columns: minmax(18rem, 0.8fr) minmax(0, 2fr);
-  align-items: start;
-}
-
-.ops-grid > * {
-  min-width: 0;
-}
-
 .ops-forms {
   display: grid;
   gap: 1.1rem;
-  padding: 0.9rem;
-  border-right: 1px solid var(--line);
+  padding: 0;
 }
 
 .ops-forms h3 {
@@ -2778,15 +2916,39 @@ textarea[aria-invalid="true"] {
   cursor: not-allowed;
 }
 
-/* Roster. */
+/* Operator intent rail: the telemetry above the journeys is ambient — it hides
+   while the token gate is out and while the absent-role gate owns the page. */
 
-.roster-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr);
+.console.is-locked .ambient,
+.console.is-absent #live {
+  display: none;
 }
 
-.roster-grid > div + div {
-  border-left: 1px solid var(--line);
+.console .journey {
+  margin-top: 0.5rem;
+  padding-top: 1.5rem;
+  border-top: 1px solid var(--line);
+}
+
+.console.is-locked .journey {
+  margin-top: 0;
+  padding-top: 0.5rem;
+  border-top: 0;
+}
+
+.console .consumer-guidance {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+
+.journey-step .panel-header-actions {
+  margin-bottom: 0.9rem;
+}
+
+.ops-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(16rem, 1fr);
+  align-items: start;
+  gap: 1.5rem;
 }
 
 .facts {
@@ -2903,8 +3065,7 @@ dialog[open] {
   }
 
   .console-columns,
-  .ops-grid,
-  .roster-grid {
+  .ops-split {
     grid-template-columns: minmax(0, 1fr);
   }
 
@@ -2916,14 +3077,8 @@ dialog[open] {
     justify-content: flex-start;
   }
 
-  .ops-forms {
-    border-right: 0;
-    border-bottom: 1px solid var(--line);
-  }
-
-  .roster-grid > div + div {
-    border-top: 1px solid var(--line);
-    border-left: 0;
+  .console .consumer-guidance {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 
   .topbar-inner {
@@ -2944,8 +3099,44 @@ dialog[open] {
   .intro,
   .workbench-grid,
   .passport-overview,
-  .status-grid {
+  .status-grid,
+  .journey {
     grid-template-columns: 1fr;
+  }
+
+  /* Rail collapses to a horizontal step strip on narrow screens. */
+  .journey-rail {
+    position: static;
+  }
+
+  .rail-intents {
+    display: flex;
+    gap: 1.25rem;
+    overflow-x: auto;
+    padding-bottom: 0.35rem;
+  }
+
+  .rail-intent {
+    flex: 0 0 auto;
+    min-width: 10rem;
+    padding: 0;
+    border-top: 0;
+  }
+
+  .rail-intent:first-child {
+    padding-top: 0;
+  }
+
+  .rail-steps {
+    display: flex;
+    gap: 0.15rem;
+    margin-left: 0;
+    padding-left: 0;
+    border-left: 0;
+  }
+
+  .rail-steps .rail-step {
+    white-space: nowrap;
   }
 
   .join-stepper {
@@ -2957,6 +3148,10 @@ dialog[open] {
   }
 
   .consumer-guidance {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .console .consumer-guidance {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
@@ -2991,6 +3186,10 @@ dialog[open] {
   .passport-bindings,
   .exchange-grid,
   .exchange-meta {
+    grid-template-columns: 1fr;
+  }
+
+  .console .consumer-guidance {
     grid-template-columns: 1fr;
   }
 
