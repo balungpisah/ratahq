@@ -3244,7 +3244,7 @@ async fn projection_revision_counts_and_payload_share_one_snapshot_under_writes(
 #[tokio::test]
 async fn contribution_projection_matches_reference_contract() {
     let harness = required_harness().await;
-    ratahq_store::check_contribution_projection_store_conformance(&harness.store)
+    ratahq_store::conformance::check_contribution_projection_store_conformance(&harness.store)
         .await
         .unwrap();
     harness.teardown().await;
@@ -3253,9 +3253,11 @@ async fn contribution_projection_matches_reference_contract() {
 #[tokio::test]
 async fn contribution_projection_pages_are_bounded_by_stored_bytes() {
     let harness = required_harness().await;
-    ratahq_store::check_contribution_projection_byte_budget_conformance(&harness.store)
-        .await
-        .unwrap();
+    ratahq_store::conformance::check_contribution_projection_byte_budget_conformance(
+        &harness.store,
+    )
+    .await
+    .unwrap();
     harness.teardown().await;
 }
 
@@ -5084,7 +5086,7 @@ async fn invalid_records_are_refused_before_storage() {
 #[tokio::test]
 async fn remediation_math_01_postgres_adapter_put_artifact_matrix() {
     let harness = required_harness().await;
-    ratahq_store::check_artifact_binding_store_conformance(&harness.store)
+    ratahq_store::conformance::check_artifact_binding_store_conformance(&harness.store)
         .await
         .unwrap();
     harness.teardown().await;

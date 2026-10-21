@@ -13,6 +13,9 @@ serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 
+[features]
+conformance = []
+
 [dev-dependencies]
 tokio.workspace = true
 

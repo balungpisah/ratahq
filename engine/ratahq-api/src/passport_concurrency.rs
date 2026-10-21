@@ -13,10 +13,7 @@ use std::{
 use axum::{Router, body::Body, http::StatusCode};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signer, SigningKey};
-use ratahq_engine::{
-    ExecutionArtifact, FirstPartyControlRoster, MechanismManifest, ObservationSnapshot,
-    OperatorPrincipal,
-};
+use ratahq_engine::OperatorPrincipal;
 use ratahq_service::{
     AffectedParties, ContributionClaimEnvelope, ContributionClaimType, ContributionEvidenceKind,
     ContributionOrigin, ContributionPeriod, ContributionPurpose, ContributionSensitivity,
@@ -26,10 +23,9 @@ use ratahq_service::{
 use ratahq_store::{
     AtomicServiceOperationOutcome, ContributionChainHead, ContributionLedgerStore,
     ContributionProjectionPage, ContributionProjectionQuery, ContributionRecordKind,
-    EngineArtifactStore, EvidenceV2Store, InMemoryStore, JournalRecord, OperationKey,
-    OperationRecord, RegistrationArchiveRecord, SealedServiceSnapshot, ServiceOperationWrite,
-    ServiceStateStore, SnapshotRevision, StatusChallengeRecord, StoreError,
-    StoredContributionRecord, StoredServiceSnapshot,
+    EvidenceV2Store, InMemoryStore, OperationKey, OperationRecord, RegistrationArchiveRecord,
+    SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore, SnapshotRevision,
+    StatusChallengeRecord, StoreError, StoredContributionRecord, StoredServiceSnapshot,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -135,47 +131,6 @@ impl ReadGate {
 struct GatedStore {
     inner: InMemoryStore,
     gate: Arc<ReadGate>,
-}
-
-impl EngineArtifactStore for GatedStore {
-    async fn put_roster(&self, roster: &FirstPartyControlRoster) -> Result<(), StoreError> {
-        self.inner.put_roster(roster).await
-    }
-    async fn get_roster(
-        &self,
-        operator: &OperatorPrincipal,
-    ) -> Result<Option<FirstPartyControlRoster>, StoreError> {
-        self.inner.get_roster(operator).await
-    }
-    async fn put_snapshot(&self, snapshot: &ObservationSnapshot) -> Result<(), StoreError> {
-        self.inner.put_snapshot(snapshot).await
-    }
-    async fn get_snapshot(
-        &self,
-        consumer_id: &str,
-        epoch: &str,
-    ) -> Result<Option<ObservationSnapshot>, StoreError> {
-        self.inner.get_snapshot(consumer_id, epoch).await
-    }
-    async fn put_manifest(&self, manifest: &MechanismManifest) -> Result<(), StoreError> {
-        self.inner.put_manifest(manifest).await
-    }
-    async fn get_manifest(&self, digest: &str) -> Result<Option<MechanismManifest>, StoreError> {
-        self.inner.get_manifest(digest).await
-    }
-    async fn put_artifact(&self, artifact: &ExecutionArtifact) -> Result<String, StoreError> {
-        self.inner.put_artifact(artifact).await
-    }
-    async fn get_artifact(&self, digest: &str) -> Result<Option<ExecutionArtifact>, StoreError> {
-        self.inner.get_artifact(digest).await
-    }
-    async fn journal(&self, after: u64, limit: usize) -> Result<Vec<JournalRecord>, StoreError> {
-        self.inner.journal(after, limit).await
-    }
-
-    async fn journal_high_water(&self) -> Result<u64, StoreError> {
-        self.inner.journal_high_water().await
-    }
 }
 
 impl ServiceStateStore for GatedStore {

@@ -2135,16 +2135,18 @@ mod tests {
 
     #[tokio::test]
     async fn contribution_projection_obeys_shared_store_contract() {
-        crate::check_contribution_projection_store_conformance(&InMemoryStore::new())
+        crate::conformance::check_contribution_projection_store_conformance(&InMemoryStore::new())
             .await
             .unwrap();
     }
 
     #[tokio::test]
     async fn contribution_projection_pages_are_bounded_by_stored_bytes() {
-        crate::check_contribution_projection_byte_budget_conformance(&InMemoryStore::new())
-            .await
-            .unwrap();
+        crate::conformance::check_contribution_projection_byte_budget_conformance(
+            &InMemoryStore::new(),
+        )
+        .await
+        .unwrap();
     }
 
     #[test]
@@ -5007,19 +5009,19 @@ mod tests {
 
     #[tokio::test]
     async fn remediation_math_01_memory_adapter_put_artifact_matrix() {
-        crate::check_artifact_binding_store_conformance(&InMemoryStore::new())
+        crate::conformance::check_artifact_binding_store_conformance(&InMemoryStore::new())
             .await
             .unwrap();
     }
 
     #[test]
     fn remediation_persist_06_validator_shape_table() {
-        crate::check_continuity_signature_shape_cases().unwrap();
+        crate::conformance::check_continuity_signature_shape_cases().unwrap();
     }
 
     #[tokio::test]
     async fn remediation_persist_06_memory_adapter_shape_cas_and_conflict() {
-        crate::check_continuity_signature_store_conformance(&InMemoryStore::new())
+        crate::conformance::check_continuity_signature_store_conformance(&InMemoryStore::new())
             .await
             .unwrap();
     }

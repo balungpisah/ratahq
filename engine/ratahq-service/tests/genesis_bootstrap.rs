@@ -17,10 +17,7 @@ use ratahq_authn::{
     AssuranceCatalog, AssuranceProfile, AssuranceProfileId, FactorClass, ProviderNamespaceId,
     ProviderRouteRegistry, StepUpBoundary,
 };
-use ratahq_engine::{
-    ExecutionArtifact, FirstPartyControlRoster, MechanismManifest, ObservationSnapshot,
-    OperatorPrincipal,
-};
+use ratahq_engine::OperatorPrincipal;
 use ratahq_identity::domain::HandleDerivationKey;
 use ratahq_service::{
     DurableGenesisReceipt, LocalGenesisApproval, PersistedService, ServiceConfig, ServiceError,
@@ -28,9 +25,9 @@ use ratahq_service::{
     service::{InstanceId, RataHqService},
 };
 use ratahq_store::{
-    AtomicServiceOperationOutcome, ContributionLedgerStore, EngineArtifactStore, EvidenceV2Store,
-    InMemoryStore, JournalRecord, OperationKey, OperationRecord, SealedServiceSnapshot,
-    ServiceOperationWrite, ServiceStateStore, SnapshotRevision, StoreError, StoredServiceSnapshot,
+    AtomicServiceOperationOutcome, ContributionLedgerStore, EvidenceV2Store, InMemoryStore,
+    OperationKey, OperationRecord, SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore,
+    SnapshotRevision, StoreError, StoredServiceSnapshot,
 };
 use ratahq_tenancy::{
     GenesisDeploymentId, GenesisIdentity, GenesisRegistryPlan, ResolutionOutcome,
@@ -373,95 +370,11 @@ impl ServiceStateStore for TestStore {
 }
 
 impl ContributionLedgerStore for TestStore {
-    async fn list_contribution_records(
-        &self,
-        operator: &OperatorPrincipal,
-    ) -> Result<Vec<ratahq_store::StoredContributionRecord>, StoreError> {
-        self.inner.list_contribution_records(operator).await
-    }
     async fn contribution_chain_head(
         &self,
         operator: &OperatorPrincipal,
     ) -> Result<Option<ratahq_store::ContributionChainHead>, StoreError> {
         self.inner.contribution_chain_head(operator).await
-    }
-    async fn latest_contribution_record(
-        &self,
-        operator: &OperatorPrincipal,
-        kind: ratahq_store::ContributionRecordKind,
-        record_key: &str,
-    ) -> Result<Option<ratahq_store::StoredContributionRecord>, StoreError> {
-        self.inner
-            .latest_contribution_record(operator, kind, record_key)
-            .await
-    }
-    async fn first_contribution_record_in_scope(
-        &self,
-        operator: &OperatorPrincipal,
-        kind: ratahq_store::ContributionRecordKind,
-        scope_key: &str,
-    ) -> Result<Option<ratahq_store::StoredContributionRecord>, StoreError> {
-        self.inner
-            .first_contribution_record_in_scope(operator, kind, scope_key)
-            .await
-    }
-    async fn contribution_projection(
-        &self,
-        operator: &OperatorPrincipal,
-        query: &ratahq_store::ContributionProjectionQuery,
-    ) -> Result<ratahq_store::ContributionProjectionPage, StoreError> {
-        self.inner.contribution_projection(operator, query).await
-    }
-}
-
-impl EngineArtifactStore for TestStore {
-    async fn put_roster(&self, roster: &FirstPartyControlRoster) -> Result<(), StoreError> {
-        self.inner.put_roster(roster).await
-    }
-    async fn get_roster(
-        &self,
-        operator: &OperatorPrincipal,
-    ) -> Result<Option<FirstPartyControlRoster>, StoreError> {
-        self.inner.get_roster(operator).await
-    }
-    async fn put_snapshot(&self, snapshot: &ObservationSnapshot) -> Result<(), StoreError> {
-        self.inner.put_snapshot(snapshot).await
-    }
-    async fn get_snapshot(
-        &self,
-        consumer_id: &str,
-        snapshot_epoch: &str,
-    ) -> Result<Option<ObservationSnapshot>, StoreError> {
-        self.inner.get_snapshot(consumer_id, snapshot_epoch).await
-    }
-    async fn put_manifest(&self, manifest: &MechanismManifest) -> Result<(), StoreError> {
-        self.inner.put_manifest(manifest).await
-    }
-    async fn get_manifest(
-        &self,
-        mechanism_sha256: &str,
-    ) -> Result<Option<MechanismManifest>, StoreError> {
-        self.inner.get_manifest(mechanism_sha256).await
-    }
-    async fn put_artifact(&self, artifact: &ExecutionArtifact) -> Result<String, StoreError> {
-        self.inner.put_artifact(artifact).await
-    }
-    async fn get_artifact(
-        &self,
-        artifact_sha256: &str,
-    ) -> Result<Option<ExecutionArtifact>, StoreError> {
-        self.inner.get_artifact(artifact_sha256).await
-    }
-    async fn journal(
-        &self,
-        after_sequence: u64,
-        limit: usize,
-    ) -> Result<Vec<JournalRecord>, StoreError> {
-        self.inner.journal(after_sequence, limit).await
-    }
-
-    async fn journal_high_water(&self) -> Result<u64, StoreError> {
-        self.inner.journal_high_water().await
     }
 }
 
