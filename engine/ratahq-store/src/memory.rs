@@ -32,8 +32,8 @@ use crate::{
     check_contribution_record_chain, check_contribution_record_key, check_evidence_delivery_key,
     check_evidence_erasure_request, check_evidence_record_envelope,
     check_evidence_transition_envelope, check_history_scope, check_operation, check_operation_key,
-    check_registration_archive, check_sealed_service_snapshot, check_status_challenge,
-    check_store_key, check_stored_contribution_record, content_sha256,
+    check_registration_archive, check_sealed_service_snapshot, check_sha256,
+    check_status_challenge, check_store_key, check_stored_contribution_record, content_sha256,
     contribution_chain_genesis_sha256, contribution_chain_step_sha256,
     contribution_projection_row_admitted, contribution_record_sha256,
 };
@@ -1949,6 +1949,31 @@ impl EvidenceV2Store for InMemoryStore {
     ) -> Result<Option<String>, StoreError> {
         check_evidence_delivery_key(delivery)?;
         self.with_state(|state| Ok(state.evidence_deliveries.get(delivery).cloned()))?
+    }
+
+    async fn list_evidence_deliveries(
+        &self,
+        tenant_id: &str,
+    ) -> Result<BTreeMap<EvidenceDeliveryKey, String>, StoreError> {
+        check_store_key(tenant_id, "evidence tenant id")?;
+        self.with_state(|state| {
+            let mut deliveries = BTreeMap::new();
+            for (key, bound) in &state.evidence_deliveries {
+                if key.tenant_id != tenant_id {
+                    continue;
+                }
+                check_evidence_delivery_key(key).map_err(|error| StoreError::Backend {
+                    reason: format!("stored evidence delivery key is corrupt: {error}"),
+                })?;
+                check_sha256(bound, "evidence delivery bound digest").map_err(|error| {
+                    StoreError::Backend {
+                        reason: format!("stored evidence delivery digest is corrupt: {error}"),
+                    }
+                })?;
+                deliveries.insert(key.clone(), bound.clone());
+            }
+            Ok(deliveries)
+        })?
     }
 
     async fn put_continuity_roster(

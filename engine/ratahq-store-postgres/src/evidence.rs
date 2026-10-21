@@ -9,10 +9,10 @@ use ratahq_store::{
     EvidenceRecordEnvelope, EvidenceTransitionEnvelope, MAX_EVIDENCE_LIFECYCLE_REVISION,
     StoreError, StoreEvent, StoredEvidenceRecord, StoredEvidenceTransition, bytes_sha256,
     check_evidence_delivery_key, check_evidence_erasure_request, check_evidence_record_envelope,
-    check_evidence_transition_envelope, check_store_key,
+    check_evidence_transition_envelope, check_sha256, check_store_key,
 };
 use sqlx::Row;
-
+use std::collections::BTreeMap;
 /// Widen a stored v2 evidence key epoch to the contract's `u64`. The schema constrains
 /// the column to `>= 0`, so this only fails on a row written around the CHECK —
 /// corruption, which is reported rather than returned.
@@ -657,5 +657,42 @@ impl PostgresStore {
         .await
         .map_err(read_failed)?;
         Ok(bound)
+    }
+
+    pub(crate) async fn list_evidence_deliveries_impl(
+        &self,
+        tenant_id: &str,
+    ) -> Result<BTreeMap<EvidenceDeliveryKey, String>, StoreError> {
+        check_store_key(tenant_id, "evidence tenant id")?;
+        let rows = sqlx::query(
+            "SELECT tenant_id, key_epoch, idempotency_key, bound_sha256 \
+             FROM evidence_deliveries WHERE tenant_id = $1 ORDER BY key_epoch, idempotency_key",
+        )
+        .bind(tenant_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(read_failed)?;
+        let mut deliveries = BTreeMap::new();
+        for row in &rows {
+            let tenant_id: String = row.try_get("tenant_id").map_err(read_failed)?;
+            let key_epoch: i64 = row.try_get("key_epoch").map_err(read_failed)?;
+            let idempotency_key: String = row.try_get("idempotency_key").map_err(read_failed)?;
+            let bound_sha256: String = row.try_get("bound_sha256").map_err(read_failed)?;
+            let key = EvidenceDeliveryKey {
+                tenant_id,
+                key_epoch: evidence_epoch_from_row(key_epoch)?,
+                idempotency_key,
+            };
+            check_evidence_delivery_key(&key).map_err(|error| StoreError::Backend {
+                reason: format!("stored evidence delivery key is corrupt: {error}"),
+            })?;
+            check_sha256(&bound_sha256, "evidence delivery bound digest").map_err(|error| {
+                StoreError::Backend {
+                    reason: format!("stored evidence delivery digest is corrupt: {error}"),
+                }
+            })?;
+            deliveries.insert(key, bound_sha256);
+        }
+        Ok(deliveries)
     }
 }

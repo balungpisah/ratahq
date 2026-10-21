@@ -284,11 +284,61 @@ fn latest_archive(
         })
 }
 
-impl<S: Store> PersistedService<S> {
+/// Cloneable, lock-free authority for applicant registration-status challenges and proofs.
+///
+/// Because status challenges and archive lookups depend only on the durable store, the operator
+/// principal, and the persistence health status, they can run without borrowing [`crate::RataHqService`]
+/// or holding the single-writer service mutex.
+pub struct RegistrationStatusAuthority<S: Store> {
+    store: std::sync::Arc<S>,
+    operator: ratahq_engine::OperatorPrincipal,
+    health: super::PersistenceHealth,
+}
+
+impl<S: Store> Clone for RegistrationStatusAuthority<S> {
+    fn clone(&self) -> Self {
+        Self {
+            store: std::sync::Arc::clone(&self.store),
+            operator: self.operator.clone(),
+            health: self.health.clone(),
+        }
+    }
+}
+
+impl<S: Store> std::fmt::Debug for RegistrationStatusAuthority<S> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RegistrationStatusAuthority")
+            .field("operator", &self.operator)
+            .field("health", &self.health.status())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S: Store> RegistrationStatusAuthority<S> {
+    pub(crate) fn new(
+        store: std::sync::Arc<S>,
+        operator: ratahq_engine::OperatorPrincipal,
+        health: super::PersistenceHealth,
+    ) -> Self {
+        Self {
+            store,
+            operator,
+            health,
+        }
+    }
+
+    fn ensure_not_poisoned(&self) -> Result<(), ServiceError> {
+        if self.health.status() == super::PersistenceStatus::Poisoned {
+            return Err(ServiceError::Poisoned);
+        }
+        Ok(())
+    }
+
     /// Issue one public applicant-status challenge.  The response is deliberately identical in
     /// shape for a valid unknown identity, a known identity, and a known identity with a wrong
     /// key.  Only the later proof check can discover whether the identity has an archive.
-    pub async fn registration_status_challenge(
+    pub async fn issue_challenge(
         &self,
         application_id: &str,
         key_id: &str,
@@ -331,7 +381,7 @@ impl<S: Store> PersistedService<S> {
     /// Verify and consume one applicant status proof, then return the latest durable archive for
     /// the identity bound by that proof.  Invalid proofs never consume the challenge; concurrent
     /// valid proofs race at the store's atomic consume and only one can observe a status.
-    pub async fn registration_status(
+    pub async fn check_status(
         &self,
         challenge_id: &str,
         proof: &str,
@@ -379,6 +429,47 @@ impl<S: Store> PersistedService<S> {
             .as_ref()
             .map(|archive| status_view(archive, now)))
     }
+}
+
+impl<S: Store> PersistedService<S> {
+    /// Return a cloneable, lock-free handle for applicant registration-status challenges and
+    /// status checks.
+    pub fn registration_status_authority(&self) -> RegistrationStatusAuthority<S> {
+        RegistrationStatusAuthority::new(
+            std::sync::Arc::clone(&self.store),
+            self.operator.clone(),
+            self.health.clone(),
+        )
+    }
+
+    /// Issue one public applicant-status challenge.  The response is deliberately identical in
+    /// shape for a valid unknown identity, a known identity, and a known identity with a wrong
+    /// key.  Only the later proof check can discover whether the identity has an archive.
+    pub async fn registration_status_challenge(
+        &self,
+        application_id: &str,
+        key_id: &str,
+        verifying_key: [u8; 32],
+        now: u64,
+    ) -> Result<RegistrationStatusChallengeView, ServiceError> {
+        self.registration_status_authority()
+            .issue_challenge(application_id, key_id, verifying_key, now)
+            .await
+    }
+
+    /// Verify and consume one applicant status proof, then return the latest durable archive for
+    /// the identity bound by that proof.  Invalid proofs never consume the challenge; concurrent
+    /// valid proofs race at the store's atomic consume and only one can observe a status.
+    pub async fn registration_status(
+        &self,
+        challenge_id: &str,
+        proof: &str,
+        now: u64,
+    ) -> Result<Option<RegistrationStatusView>, ServiceError> {
+        self.registration_status_authority()
+            .check_status(challenge_id, proof, now)
+            .await
+    }
 
     /// Alias used by API adapters that name the operation after its public route.
     pub async fn issue_registration_status_challenge(
@@ -388,7 +479,8 @@ impl<S: Store> PersistedService<S> {
         verifying_key: [u8; 32],
         now: u64,
     ) -> Result<RegistrationStatusChallengeView, ServiceError> {
-        self.registration_status_challenge(application_id, key_id, verifying_key, now)
+        self.registration_status_authority()
+            .issue_challenge(application_id, key_id, verifying_key, now)
             .await
     }
 
@@ -399,12 +491,15 @@ impl<S: Store> PersistedService<S> {
         proof: &str,
         now: u64,
     ) -> Result<Option<RegistrationStatusView>, ServiceError> {
-        self.registration_status(challenge_id, proof, now).await
+        self.registration_status_authority()
+            .check_status(challenge_id, proof, now)
+            .await
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
 
@@ -547,5 +642,99 @@ mod tests {
             decision.status = "refused".to_owned();
         }
         assert_eq!(status_view(&decided, 200).status, "refused");
+    }
+
+    #[tokio::test]
+    async fn authority_issues_challenge_consumes_valid_proof_and_refuses_when_poisoned() {
+        use ratahq_engine::OperatorPrincipal;
+        use ratahq_store::{InMemoryStore, ServiceStateStore};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU8, Ordering},
+        };
+
+        let signing_key = SigningKey::from_bytes(&[3_u8; 32]);
+        let verifying_key = signing_key.verifying_key().to_bytes();
+        let operator = OperatorPrincipal::new("operator-one").expect("valid operator principal");
+        let store = Arc::new(InMemoryStore::new());
+        let health_state = Arc::new(AtomicU8::new(super::super::PersistenceStatus::Ready as u8));
+        let health = super::super::PersistenceHealth(Arc::clone(&health_state));
+        let authority =
+            RegistrationStatusAuthority::new(Arc::clone(&store), operator.clone(), health).clone();
+
+        let archive = RegistrationArchiveRecord {
+            operator_principal: operator.as_str().to_owned(),
+            scope_tenant_id: Some("tenant-one".to_owned()),
+            request_id: "request-one".to_owned(),
+            application_id: "application-one".to_owned(),
+            key_id: "key-one".to_owned(),
+            verifying_key,
+            contact: "ops@example.test".to_owned(),
+            subjects: vec!["subject-one".to_owned()],
+            filed_at_unix_seconds: 100,
+            pending_expires_at_unix_seconds: 200,
+            retention_deadline_unix_seconds: 1_000,
+            provenance: "atomic-operation".to_owned(),
+            coverage_revision: 1,
+            decision: None,
+        };
+        store
+            .put_registration_archive(&operator, &archive)
+            .await
+            .expect("archive persists");
+
+        let issued = authority
+            .issue_challenge("application-one", "key-one", verifying_key, 110)
+            .await
+            .expect("challenge issues");
+        let nonce_bytes = URL_SAFE_NO_PAD
+            .decode(&issued.nonce)
+            .expect("nonce decodes");
+        let challenge_record = StatusChallengeRecord {
+            operator_principal: operator.as_str().to_owned(),
+            challenge_id: issued.challenge_id.clone(),
+            application_id: "application-one".to_owned(),
+            key_id: "key-one".to_owned(),
+            verifying_key,
+            nonce_digest: nonce_digest_hex(&nonce_bytes),
+            issued_at_unix_seconds: 110,
+            expires_at_unix_seconds: issued.expires_at_unix_seconds,
+        };
+        let signed_proof = proof(&signing_key, &challenge_record, 120);
+
+        let status = authority
+            .check_status(&issued.challenge_id, &signed_proof, 120)
+            .await
+            .expect("valid proof succeeds")
+            .expect("archive found");
+        assert_eq!(status.request_id, "request-one");
+        assert_eq!(status.application_id, "application-one");
+        assert_eq!(status.status, "pending");
+
+        // Replay of a consumed challenge is refused.
+        assert!(
+            authority
+                .check_status(&issued.challenge_id, &signed_proof, 120)
+                .await
+                .is_err()
+        );
+
+        // Poisoned health refuses both challenge issuance and status check.
+        health_state.store(
+            super::super::PersistenceStatus::Poisoned as u8,
+            Ordering::SeqCst,
+        );
+        assert!(matches!(
+            authority
+                .issue_challenge("application-one", "key-one", verifying_key, 125)
+                .await,
+            Err(ServiceError::Poisoned)
+        ));
+        assert!(matches!(
+            authority
+                .check_status(&issued.challenge_id, &signed_proof, 125)
+                .await,
+            Err(ServiceError::Poisoned)
+        ));
     }
 }

@@ -28,6 +28,9 @@ async fn seeded() -> (PersistedService<InMemoryStore>, InMemoryStore) {
 /// Grow real registry, identity event history, policy state, and token/replay ledgers.
 /// No fabricated sealed bytes: every accepted fixture must survive production restore.
 fn grow(owner: &mut RataHqService, start: usize, count: usize) -> Result<(), ServiceError> {
+    // This fixture reaches `owner.pdp`, `owner.registry`, and `owner.identity` directly rather
+    // than through a tracked seam, so the checkpoint seal must not reuse anything.
+    owner.dirty = ComponentTracker::all();
     use ratahq_tenancy::{domain as td, record, registry::RegisterApplication};
     let cap = owner.bootstrap.grant(
         ratahq_identity::event::IdentityActorRole::TenantAdministrator,

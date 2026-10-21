@@ -1674,6 +1674,20 @@ pub trait EvidenceV2Store: Send + Sync {
         }
     }
 
+    /// Every delivery binding currently stored under one tenant, keyed by delivery
+    /// identity. Delivery bindings survive erasure: they exist for invalidation safety,
+    /// not for content.
+    fn list_evidence_deliveries(
+        &self,
+        tenant_id: &str,
+    ) -> impl Future<Output = Result<BTreeMap<EvidenceDeliveryKey, String>, StoreError>> + Send
+    {
+        async move {
+            let _ = (self, tenant_id);
+            Err(v2_evidence_unsupported())
+        }
+    }
+
     /// Replace one tenant's sealed canonical-continuity roster whole, journalling the
     /// replacement. Current state exactly like a first-party control roster: the newest
     /// roster wins and history is in the journal. Bytes are stored verbatim and never
@@ -3472,7 +3486,7 @@ fn check_key(value: &str, label: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn check_sha256(value: &str, label: &str) -> Result<(), StoreError> {
+pub fn check_sha256(value: &str, label: &str) -> Result<(), StoreError> {
     let Some(hex) = value.strip_prefix("sha256:") else {
         return refused(format!("{label} is not a sha256 digest"));
     };

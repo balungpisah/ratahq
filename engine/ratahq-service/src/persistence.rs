@@ -477,53 +477,38 @@ impl<S: Store + Clone> PreparedReliabilityDerivation<S> {
                     .map_err(|_| ServiceError::DurableStateUnreadable {
                         detail: "authorized workload application is not canonical".to_owned(),
                     })?;
-            let store = (*self.store).clone();
-            let ledger = crate::evidence_persistence::DurableEvidenceLedger::open(
-                store,
-                plan.parts.keys.clone(),
-                tenant,
-                crate::evidence_persistence::system_evidence_clock(),
+            let governor = plan.parts.governor.clone();
+            let cut = crate::evidence_persistence::open_authenticated_derivation_cut(
+                &*self.store,
+                &plan.parts.keys,
+                &tenant,
+                move |bytes| {
+                    use ed25519_dalek::Signer;
+                    hex::encode(governor.sign(bytes).to_bytes())
+                },
             )
             .await
             .map_err(|error| ServiceError::DurableStateUnreadable {
                 detail: error.to_string(),
             })?;
-            let roster = ledger
-                .derivation_continuity_roster()
-                .await
-                .map_err(|error| ServiceError::DurableStateUnreadable {
-                    detail: error.to_string(),
-                })?;
-            let roster = roster.ok_or(ServiceError::ConsumerRefused {
+            let roster = cut.roster.as_ref().ok_or(ServiceError::ConsumerRefused {
                 code: "derivation-refused",
                 detail: "the tenant's continuity roster is not published".to_owned(),
             })?;
             crate::evidence_persistence::derivation_control_group_id(
-                &roster,
+                roster,
                 &plan.parts.input.key.source_continuity,
             )
             .map_err(|_| ServiceError::ConsumerRefused {
                 code: "derivation-refused",
                 detail: "the requested subject holds no active membership on the roster".to_owned(),
             })?;
-            let governor = plan.parts.governor.clone();
-            let manifest = ledger
-                .seal_state_manifest(move |bytes| {
-                    use ed25519_dalek::Signer;
-                    hex::encode(governor.sign(bytes).to_bytes())
-                })
-                .await
-                .map_err(|error| ServiceError::DurableStateUnreadable {
-                    detail: error.to_string(),
-                })?;
-            crate::reliability_derivation::derive_reliability_snapshot(
-                &ledger,
-                &manifest,
+            crate::reliability_derivation::derive_reliability_snapshot_from_cut(
+                &cut,
                 &application,
                 plan.parts.parameters.clone(),
                 plan.parts.input.clone(),
             )
-            .await
             .map_err(|error| ServiceError::ConsumerRefused {
                 code: "derivation-refused",
                 detail: format!("{error}"),
@@ -548,37 +533,29 @@ impl<S: Store + Clone> PreparedRoomModeration<S> {
                 .map_err(|_| ServiceError::DurableStateUnreadable {
                     detail: "authorized workload tenant is not canonical".to_owned(),
                 })?;
-            let store = (*self.store).clone();
-            let ledger = crate::evidence_persistence::DurableEvidenceLedger::open(
-                store,
-                plan.parts.keys.clone(),
-                tenant,
-                crate::evidence_persistence::system_evidence_clock(),
+            let governor = plan.parts.governor.clone();
+            let cut = crate::evidence_persistence::open_authenticated_derivation_cut(
+                &*self.store,
+                &plan.parts.keys,
+                &tenant,
+                move |bytes| {
+                    use ed25519_dalek::Signer;
+                    hex::encode(governor.sign(bytes).to_bytes())
+                },
             )
             .await
             .map_err(|error| ServiceError::DurableStateUnreadable {
                 detail: error.to_string(),
             })?;
-            let governor = plan.parts.governor.clone();
-            let manifest = ledger
-                .seal_state_manifest(move |bytes| {
-                    use ed25519_dalek::Signer;
-                    hex::encode(governor.sign(bytes).to_bytes())
-                })
-                .await
-                .map_err(|error| ServiceError::DurableStateUnreadable {
-                    detail: error.to_string(),
-                })?;
-            crate::room_moderation_projection::project_room_moderation(
-                &ledger,
-                &manifest,
-                &plan.parts.room,
+            crate::room_moderation_projection::project_room_moderation_from_cut(
+                &cut,
+                &plan.parts.keys,
+                plan.parts.room.wire(),
                 &plan.parts.parameters,
                 plan.parts.policy.clone(),
                 plan.parts.grouping.clone(),
                 plan.parts.input.clone(),
             )
-            .await
             .map_err(|error| ServiceError::ConsumerRefused {
                 code: "projection-refused",
                 detail: format!("{error}"),
@@ -1745,9 +1722,27 @@ impl<S: Store> PersistedService<S> {
     ) -> Result<Outcome, ServiceError> {
         self.ensure_not_poisoned()?;
 
-        // This pass borrows live authority and short-circuits before staging clones.
-        self.service
-            .check_snapshot_capacity(self.service.registry(), limit)?;
+        // The checkpoint-reusing path is taken only with a checkpoint live memory is proven to
+        // be the decode of; otherwise the original path seals and reinstalls a fresh one.
+        // Live memory is back at the checkpoint on every staging return, so it stays valid
+        // until a candidate is installed.
+        #[cfg(test)]
+        if self.reference_staging {
+            self.checkpoint = None;
+        }
+
+        // Capacity short-circuit before staging clones. A cached checkpoint already holds the
+        // exact serialized bytes of every component at the current durable state, so summing
+        // their lengths answers the same budget question the live serializer would — in O(1),
+        // without a full serialization pass. The staged candidate's own capacity check covers
+        // post-command growth. Only when no checkpoint exists does this borrow live authority.
+        match &self.checkpoint {
+            Some(checkpoint) => checkpoint.check_capacity(limit)?,
+            None => {
+                self.service
+                    .check_snapshot_capacity(self.service.registry(), limit)?;
+            }
+        }
 
         let current_revision = self.revision.ok_or_else(|| ServiceError::StartRefused {
             detail: "a complete service command cannot be staged without a durable revision"
@@ -1760,25 +1755,41 @@ impl<S: Store> PersistedService<S> {
             .ok_or_else(|| ServiceError::PersistenceFailed {
                 detail: format!("durable revision {current_revision} cannot be advanced"),
             })?;
-
-        // The checkpoint-reusing path is taken only with a checkpoint live memory is proven to
-        // be the decode of; otherwise the original path seals and reinstalls a fresh one.
-        // Live memory is back at the checkpoint on every staging return, so it stays valid
-        // until a candidate is installed.
-        #[cfg(test)]
-        if self.reference_staging {
-            self.checkpoint = None;
+        enum Staging<Outcome> {
+            OnCheckpoint {
+                outcome: Outcome,
+                staged: crate::service::StagedCandidate,
+                pending_operation: Option<crate::service::PendingOperation>,
+            },
+            Reference {
+                outcome: Outcome,
+                candidate: crate::service::SealedServiceState,
+                pending_operation: Option<crate::service::PendingOperation>,
+            },
         }
         let staged = match &self.checkpoint {
-            Some(checkpoint) => {
-                self.service
-                    .stage_command_on_checkpoint(checkpoint, candidate_revision, command)
-            }
+            Some(checkpoint) => self
+                .service
+                .stage_command_on_checkpoint(checkpoint, candidate_revision, command)
+                .map(
+                    |(outcome, staged, pending_operation)| Staging::OnCheckpoint {
+                        outcome,
+                        staged,
+                        pending_operation,
+                    },
+                ),
             None => self
                 .service
-                .stage_command(current_revision, candidate_revision, command),
+                .stage_command(current_revision, candidate_revision, command)
+                .map(
+                    |(outcome, candidate, pending_operation)| Staging::Reference {
+                        outcome,
+                        candidate,
+                        pending_operation,
+                    },
+                ),
         };
-        let (outcome, candidate, pending_operation) = match staged {
+        let staged = match staged {
             Ok(staged) => staged,
             Err(error) => {
                 // A checkpoint that could not be reinstalled leaves live memory uncertain
@@ -1788,6 +1799,18 @@ impl<S: Store> PersistedService<S> {
                 }
                 return Err(error);
             }
+        };
+        let (candidate, pending_operation) = match &staged {
+            Staging::OnCheckpoint {
+                staged,
+                pending_operation,
+                ..
+            } => (&staged.candidate, pending_operation),
+            Staging::Reference {
+                candidate,
+                pending_operation,
+                ..
+            } => (candidate, pending_operation),
         };
         candidate.check_capacity(limit)?;
         let stored = SealedServiceSnapshot {
@@ -1832,6 +1855,14 @@ impl<S: Store> PersistedService<S> {
             self.persist_exact_service_snapshot(&stored).await
         };
         let revision = persisted.map_err(|error| self.settle_failed_write(error))?;
+        let (outcome, staged) = match staged {
+            Staging::OnCheckpoint {
+                outcome, staged, ..
+            } => (outcome, Ok(staged)),
+            Staging::Reference {
+                outcome, candidate, ..
+            } => (outcome, Err(candidate)),
+        };
         if revision == current_revision {
             self.clear_poisoned();
             return Ok(outcome);
@@ -1844,15 +1875,16 @@ impl<S: Store> PersistedService<S> {
                 ),
             });
         }
-        match &self.checkpoint {
-            Some(checkpoint) => {
-                self.service
-                    .install_staged_candidate(checkpoint, &candidate, candidate_revision)?
-            }
-            None => self
+        let candidate = match staged {
+            Ok(staged) => self
                 .service
-                .install_sealed_candidate(&candidate, candidate_revision)?,
-        }
+                .install_staged_candidate(staged, candidate_revision)?,
+            Err(candidate) => {
+                self.service
+                    .install_sealed_candidate(&candidate, candidate_revision)?;
+                candidate
+            }
+        };
         self.revision = Some(revision);
         self.checkpoint = Some(candidate);
         self.clear_poisoned();
@@ -2811,157 +2843,58 @@ fn startup_unix_seconds() -> u64 {
         .map_or(0, |duration| duration.as_secs())
 }
 
+fn decode_backfill_descriptor<T: crate::consumer::ConsumerOperationResult>(
+    operation: &OperationRecord,
+    label: &str,
+) -> Result<crate::consumer::OperationHistoryDescriptor, ServiceError> {
+    let result: T = serde_json::from_slice(&operation.result_bytes).map_err(|error| {
+        ServiceError::DurableStateUnreadable {
+            detail: format!(
+                "recoverable {label} receipt {} is not decodable: {error}",
+                operation.operation_id
+            ),
+        }
+    })?;
+    Ok(result.history_descriptor())
+}
+
 fn operation_history_event(
     service: &RataHqService,
     operation: &OperationRecord,
     revision: SnapshotRevision,
 ) -> Result<Option<ratahq_store::BusinessHistoryEvent>, ServiceError> {
-    let operation_kind = operation.key.operation_kind.as_str();
-    let history_kind = match operation_kind {
-        "onboard" => ratahq_store::BusinessEventKind::ClientOnboarded,
+    let descriptor = match operation.key.operation_kind.as_str() {
+        "onboard" => decode_backfill_descriptor::<OnboardingResult>(operation, "operation")?,
         "client-lifecycle" => {
-            let result: serde_json::Value = serde_json::from_slice(&operation.result_bytes)
-                .map_err(|error| ServiceError::DurableStateUnreadable {
-                    detail: format!(
-                        "recoverable client lifecycle receipt {} is not decodable: {error}",
-                        operation.operation_id
-                    ),
-                })?;
-            if result.get("enabled").and_then(serde_json::Value::as_bool) == Some(false) {
-                ratahq_store::BusinessEventKind::ClientDisabled
-            } else {
-                ratahq_store::BusinessEventKind::ClientRotated
-            }
+            decode_backfill_descriptor::<ClientLifecycleResult>(operation, "client lifecycle")?
         }
-        "typed-claim" | "submit" => ratahq_store::BusinessEventKind::ClaimSubmitted,
-        "lifecycle-event"
-        | "owner-presentation-grant"
-        | "owner-presentation-grant-withdraw"
-        | "owner-presentation-grant-supersede"
-        | "owner-presentation-grant-narrow" => ratahq_store::BusinessEventKind::LifecycleChanged,
-        "registration-request" => ratahq_store::BusinessEventKind::RegistrationFiled,
-        "registration-decision" => {
-            let result: serde_json::Value = serde_json::from_slice(&operation.result_bytes)
-                .map_err(|error| ServiceError::DurableStateUnreadable {
-                    detail: format!(
-                        "recoverable registration decision receipt {} is not decodable: {error}",
-                        operation.operation_id
-                    ),
-                })?;
-            if result.get("decision").and_then(serde_json::Value::as_str) == Some("approved") {
-                ratahq_store::BusinessEventKind::RegistrationApproved
-            } else {
-                ratahq_store::BusinessEventKind::RegistrationRefused
-            }
+        "submit" => decode_backfill_descriptor::<TrustResult>(operation, "operation")?,
+        "typed-claim" => decode_backfill_descriptor::<TypedClaimResult>(operation, "operation")?,
+        "lifecycle-event" => {
+            decode_backfill_descriptor::<LifecycleEventResult>(operation, "operation")?
         }
+        "registration-request" => {
+            decode_backfill_descriptor::<RegistrationFilingResult>(operation, "operation")?
+        }
+        "registration-decision" => decode_backfill_descriptor::<RegistrationDecisionResult>(
+            operation,
+            "registration decision",
+        )?,
+        "owner-presentation-grant" => decode_backfill_descriptor::<
+            crate::consumer::OwnerPresentationGrantResult,
+        >(operation, "operation")?,
+        "owner-presentation-grant-withdraw" => decode_backfill_descriptor::<
+            crate::consumer::OwnerPresentationGrantWithdrawResult,
+        >(operation, "operation")?,
+        "owner-presentation-grant-supersede" => decode_backfill_descriptor::<
+            crate::consumer::OwnerPresentationGrantSupersededResult,
+        >(operation, "operation")?,
+        "owner-presentation-grant-narrow" => decode_backfill_descriptor::<
+            crate::consumer::OwnerPresentationGrantNarrowedResult,
+        >(operation, "operation")?,
         // Passport reads and any future operation kind are intentionally outside business
         // history. They carry no committed business action that can be safely reconstructed.
         _ => return Ok(None),
-    };
-    let result_json: serde_json::Value =
-        serde_json::from_slice(&operation.result_bytes).map_err(|error| {
-            ServiceError::DurableStateUnreadable {
-                detail: format!(
-                    "recoverable operation receipt {} is not decodable: {error}",
-                    operation.operation_id
-                ),
-            }
-        })?;
-    let target_id = if operation_kind == "lifecycle-event" {
-        result_json
-            .get("event_id")
-            .and_then(serde_json::Value::as_str)
-            .or_else(|| {
-                result_json
-                    .get("claim_id")
-                    .and_then(serde_json::Value::as_str)
-            })
-            .unwrap_or(&operation.operation_id)
-            .to_owned()
-    } else {
-        [
-            "claim_id",
-            "owner_presentation_grant_id",
-            "request_id",
-            "client_id",
-            "application_id",
-            "event_id",
-        ]
-        .into_iter()
-        .find_map(|key| result_json.get(key).and_then(serde_json::Value::as_str))
-        .unwrap_or(&operation.operation_id)
-        .to_owned()
-    };
-    let target_secondary_id = (operation_kind == "lifecycle-event")
-        .then(|| {
-            result_json
-                .get("claim_id")
-                .and_then(serde_json::Value::as_str)
-        })
-        .flatten()
-        .map(str::to_owned);
-    let state = result_json
-        .get("state")
-        .and_then(serde_json::Value::as_str)
-        .or_else(|| {
-            result_json
-                .get("decision")
-                .and_then(serde_json::Value::as_str)
-        })
-        .unwrap_or(if operation_kind == "registration-request" {
-            "pending"
-        } else {
-            "committed"
-        })
-        .to_owned();
-    let affected_scope = match operation_kind {
-        "registration-request" => result_json
-            .get("application_id")
-            .and_then(serde_json::Value::as_str)
-            .map(|application_id| {
-                crate::consumer::registration_history_scope(
-                    application_id,
-                    &operation.key.tenant_id,
-                )
-            }),
-        "onboard" | "registration-decision"
-            if operation_kind == "onboard"
-                || result_json
-                    .get("decision")
-                    .and_then(serde_json::Value::as_str)
-                    == Some("approved") =>
-        {
-            result_json
-                .get("client_id")
-                .and_then(serde_json::Value::as_str)
-                .and_then(|client_id| {
-                    let application_id = result_json
-                        .get("application_id")
-                        .and_then(serde_json::Value::as_str)?;
-                    let tenant_id = result_json
-                        .get("tenant_id")
-                        .and_then(serde_json::Value::as_str)?;
-                    Some(ratahq_store::HistoryScope::Workload {
-                        client_id: client_id.to_owned(),
-                        application_id: application_id.to_owned(),
-                        tenant_id: tenant_id.to_owned(),
-                    })
-                })
-        }
-        "client-lifecycle" => result_json
-            .get("client_id")
-            .and_then(serde_json::Value::as_str)
-            .and_then(|client_id| {
-                service
-                    .client_authority()
-                    .registration(client_id)
-                    .map(|registration| ratahq_store::HistoryScope::Workload {
-                        client_id: registration.client_id.clone(),
-                        application_id: registration.application_id.clone(),
-                        tenant_id: registration.tenant_id.clone(),
-                    })
-            }),
-        _ => None,
     };
     if operation.created_at_unix_seconds == 0 {
         return Err(ServiceError::DurableStateUnreadable {
@@ -2971,39 +2904,16 @@ fn operation_history_event(
             ),
         });
     }
-    Ok(Some(ratahq_store::BusinessHistoryEvent {
-        event_id: format!("history-{}", operation.operation_id),
-        schema_version: 1,
-        scope: affected_scope.unwrap_or_else(|| ratahq_store::HistoryScope::Workload {
-            client_id: operation.key.client_id.clone(),
-            application_id: operation.key.application_id.clone(),
-            tenant_id: operation.key.tenant_id.clone(),
-        }),
-        actor_client_id: operation.key.client_id.clone(),
-        kind: history_kind,
-        target: ratahq_store::HistoryTarget {
-            resource_type: operation_kind.to_owned(),
-            resource_id: target_id,
-            secondary_id: target_secondary_id,
-        },
-        operation_id: Some(operation.operation_id.clone()),
-        recorded_at_unix_seconds: operation.created_at_unix_seconds,
-        result_state: state.clone(),
-        summary: ratahq_store::BusinessEventSummary {
-            label: Some(operation_kind.to_owned()),
-            state: Some(state),
-            epoch: result_json
-                .get("participation_epoch")
-                .or_else(|| result_json.get("client_epoch"))
-                .and_then(serde_json::Value::as_u64),
-            idempotency_key: Some(operation.key.idempotency_key.clone()),
-            ..ratahq_store::BusinessEventSummary::default()
-        },
-        provenance: "sealed-state-backfill".to_owned(),
-        coverage_revision: revision.0,
-        service_revision: 0,
-        event_position: 0,
-    }))
+    Ok(Some(crate::consumer::build_operation_history_event(
+        service,
+        &operation.operation_id,
+        &operation.key,
+        descriptor,
+        operation.created_at_unix_seconds,
+        "sealed-state-backfill",
+        revision.0,
+        None,
+    )))
 }
 
 async fn append_backfilled_history_event<S: Store>(
