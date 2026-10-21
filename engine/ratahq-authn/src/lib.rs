@@ -111,8 +111,6 @@
 //!   [`SealedAuthoritySnapshot`], but storage and serialization of live mutation are outside
 //!   this crate. The selected PostgreSQL session record, keyed HMAC lookup verifier under a
 //!   rotating key, and measured revocation-propagation bound remain a later wave.
-//! - It does **not** replace `ratahq-api`'s interim operator token. That gate remains what
-//!   its own author documented it to be: not the selected authentication stack.
 //! - It implements **no** root-transition semantics, membership or participation cuts,
 //!   canonical-person predicate, genesis ceremony, external binding lifecycle, cookie
 //!   transport, rate limiting, or notification path. The epoch primitive here is what those
