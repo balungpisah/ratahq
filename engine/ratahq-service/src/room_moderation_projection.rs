@@ -19,8 +19,8 @@ use crate::{
     },
     evidence_contracts::MembershipHandle,
     evidence_persistence::{
-        CanonicalContinuityRosterWire, DurableEvidenceLedger, EvidencePersistenceError,
-        derivation_control_group_id,
+        AuthenticatedDerivationCut, CanonicalContinuityRosterWire, DurableEvidenceLedger,
+        EvidenceKeyRegistry, EvidencePersistenceError, derivation_control_group_id,
     },
     reliability_derivation::{
         DerivedReliability, PassportDerivationParameterSet, RELIABILITY_SNAPSHOT_SCHEMA,
@@ -327,6 +327,60 @@ pub async fn project_room_moderation<S: Store>(
     )?;
     ledger.verify_state_manifest(manifest_bytes).await?;
     Ok(projection)
+}
+
+/// Derive one in-memory room-moderation projection directly from an already-authenticated
+/// derivation cut, preserving the exact validation and refusal precedence of
+/// [`project_room_moderation`].
+pub(crate) fn project_room_moderation_from_cut(
+    cut: &AuthenticatedDerivationCut,
+    keys: &EvidenceKeyRegistry,
+    room: &RoomContextDeclarationWire,
+    parameters: &PassportDerivationParameterSet,
+    policy: RoomModerationPolicy,
+    grouping: RoomInfluenceGrouping,
+    input: RoomModerationProjectionInput,
+) -> Result<RoomModerationProjection, RoomModerationProjectionError> {
+    let policy = RoomModerationPolicy::admit(policy)?;
+    let grouping_bytes = grouping.validate_shape()?;
+    validate_projection_input(room, &policy, &grouping, &input)?;
+    check_snapshot_admissibility(room, parameters, &input)?;
+    if grouping.content.tenant_id != cut.tenant_id {
+        return Err(RoomModerationProjectionError::GroupingUnauthenticated);
+    }
+    keys.verify_governor_signature(
+        &grouping.content.tenant_id,
+        &grouping_bytes,
+        &grouping.signature_hex,
+        &grouping.signature_sha256,
+    )
+    .map_err(|_| RoomModerationProjectionError::GroupingUnauthenticated)?;
+    let snapshots_pending = !input.snapshots.is_empty();
+    let roster = cut.roster.as_ref().ok_or(if snapshots_pending {
+        RoomModerationProjectionError::SnapshotRefused
+    } else {
+        RoomModerationProjectionError::ContinuityUnavailable
+    })?;
+    for snapshot in &input.snapshots {
+        verify_snapshot_from_cut(
+            &cut.records,
+            roster,
+            cut.manifest_digest.clone(),
+            &room.application_id,
+            snapshot,
+            parameters,
+        )
+        .map_err(|_| RoomModerationProjectionError::SnapshotRefused)?;
+    }
+    project_from_cut(
+        room,
+        cut.manifest_digest.clone(),
+        roster,
+        parameters,
+        policy,
+        grouping,
+        input,
+    )
 }
 
 /// Re-verify every declared durable input and require byte-identical projection replay.
@@ -1487,5 +1541,57 @@ mod tests {
             ),
             Err(RoomModerationProjectionError::SnapshotRefused)
         ));
+    }
+
+    #[test]
+    fn project_room_moderation_from_cut_preserves_projection_and_governor_auth() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let handles = [handle("source-1"), handle("source-2")];
+        let governor = SigningKey::from_bytes(&[7u8; 32]);
+        let mut keys = EvidenceKeyRegistry::new();
+        keys.establish_continuity_governor(
+            TenantId::new("tenant-1").unwrap(),
+            governor.verifying_key().to_bytes(),
+        )
+        .unwrap();
+        let mut signed_grouping = grouping(&handles);
+        let grouping_bytes = serde_json::to_vec(&signed_grouping.content).unwrap();
+        let sig = governor.sign(&grouping_bytes).to_bytes();
+        signed_grouping.signature_hex = hex::encode(sig);
+        signed_grouping.signature_sha256 = digest_bytes(&sig);
+
+        let cut = AuthenticatedDerivationCut {
+            tenant_id: TenantId::new("tenant-1").unwrap(),
+            records: Vec::new(),
+            roster: Some(roster(&[
+                ("source-1", "control-1"),
+                ("source-2", "control-2"),
+            ])),
+            manifest_digest: digest64('8'),
+        };
+        let room_wire = room();
+        let params = parameter_set(Rational::one());
+        let actual = project_room_moderation_from_cut(
+            &cut,
+            &keys,
+            &room_wire,
+            &params,
+            policy(Rational::new(2, 1)),
+            signed_grouping.clone(),
+            input(&handles),
+        )
+        .unwrap();
+        let expected = project(
+            &params,
+            &handles,
+            cut.roster.unwrap(),
+            policy(Rational::new(2, 1)),
+            signed_grouping,
+            input(&handles),
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(actual, expected);
     }
 }

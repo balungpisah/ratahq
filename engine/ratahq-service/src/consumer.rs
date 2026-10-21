@@ -540,6 +540,21 @@ pub enum ContributionClaimState {
     Final,
 }
 
+impl ContributionClaimState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Withdrawn => "withdrawn",
+            Self::Corrected => "corrected",
+            Self::Superseded => "superseded",
+            Self::Disputed => "disputed",
+            Self::Revoked => "revoked",
+            Self::Expired => "expired",
+            Self::Final => "final",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct StoredContributionClaim {
@@ -1112,54 +1127,233 @@ pub(crate) struct LifecycleEventRows {
     pub replacement_claim: Option<ratahq_store::StoredContributionRecord>,
 }
 
+#[doc(hidden)]
+pub struct OperationHistoryDescriptor {
+    pub kind: ratahq_store::BusinessEventKind,
+    pub target_id: Option<String>,
+    pub target_secondary_id: Option<String>,
+    pub state: &'static str,
+    pub epoch: Option<u64>,
+    pub affected_scope: AffectedHistoryScope,
+}
+
+#[doc(hidden)]
+pub enum AffectedHistoryScope {
+    CallerWorkload,
+    RegistrationApplicant {
+        application_id: String,
+    },
+    ApprovedWorkload {
+        client_id: String,
+        application_id: String,
+        tenant_id: String,
+    },
+    RegisteredClient {
+        client_id: String,
+    },
+}
+
 /// The durable result shape of exactly one consumer operation kind. Receipt reads filter by this
 /// kind, so an operation id presented through another operation's route is simply absent.
 pub trait ConsumerOperationResult: DeserializeOwned {
     const OPERATION_KIND: &'static str;
+    #[doc(hidden)]
+    fn history_descriptor(&self) -> OperationHistoryDescriptor;
 }
 
 impl ConsumerOperationResult for OnboardingResult {
     const OPERATION_KIND: &'static str = "onboard";
+
+    fn history_descriptor(&self) -> OperationHistoryDescriptor {
+        OperationHistoryDescriptor {
+            kind: ratahq_store::BusinessEventKind::ClientOnboarded,
+            target_id: Some(self.client_id.clone()),
+            target_secondary_id: None,
+            state: "committed",
+            epoch: None,
+            affected_scope: AffectedHistoryScope::ApprovedWorkload {
+                client_id: self.client_id.clone(),
+                application_id: self.application_id.clone(),
+                tenant_id: self.tenant_id.clone(),
+            },
+        }
+    }
 }
 
 impl ConsumerOperationResult for ClientLifecycleResult {
     const OPERATION_KIND: &'static str = "client-lifecycle";
+
+    fn history_descriptor(&self) -> OperationHistoryDescriptor {
+        OperationHistoryDescriptor {
+            kind: if self.enabled {
+                ratahq_store::BusinessEventKind::ClientRotated
+            } else {
+                ratahq_store::BusinessEventKind::ClientDisabled
+            },
+            target_id: Some(self.client_id.clone()),
+            target_secondary_id: None,
+            state: "committed",
+            epoch: Some(self.client_epoch),
+            affected_scope: AffectedHistoryScope::RegisteredClient {
+                client_id: self.client_id.clone(),
+            },
+        }
+    }
 }
 
 impl ConsumerOperationResult for TrustResult {
     const OPERATION_KIND: &'static str = "submit";
+
+    fn history_descriptor(&self) -> OperationHistoryDescriptor {
+        OperationHistoryDescriptor {
+            kind: ratahq_store::BusinessEventKind::ClaimSubmitted,
+            target_id: Some(self.client_id.clone()),
+            target_secondary_id: None,
+            state: "committed",
+            epoch: None,
+            affected_scope: AffectedHistoryScope::CallerWorkload,
+        }
+    }
 }
 
 impl ConsumerOperationResult for TypedClaimResult {
     const OPERATION_KIND: &'static str = "typed-claim";
+
+    fn history_descriptor(&self) -> OperationHistoryDescriptor {
+        OperationHistoryDescriptor {
+            kind: ratahq_store::BusinessEventKind::ClaimSubmitted,
+            target_id: Some(self.claim_id.clone()),
+            target_secondary_id: None,
+            state: self.state.as_str(),
+            epoch: Some(self.participation_epoch),
+            affected_scope: AffectedHistoryScope::CallerWorkload,
+        }
+    }
 }
 
 impl ConsumerOperationResult for LifecycleEventResult {
     const OPERATION_KIND: &'static str = "lifecycle-event";
+
+    fn history_descriptor(&self) -> OperationHistoryDescriptor {
+        OperationHistoryDescriptor {
+            kind: ratahq_store::BusinessEventKind::LifecycleChanged,
+            target_id: Some(self.event_id.clone()),
+            target_secondary_id: Some(self.claim_id.clone()),
+            state: self.state.as_str(),
+            epoch: Some(self.participation_epoch),
+            affected_scope: AffectedHistoryScope::CallerWorkload,
+        }
+    }
 }
 
 impl ConsumerOperationResult for RegistrationFilingResult {
     const OPERATION_KIND: &'static str = "registration-request";
+
+    fn history_descriptor(&self) -> OperationHistoryDescriptor {
+        OperationHistoryDescriptor {
+            kind: ratahq_store::BusinessEventKind::RegistrationFiled,
+            target_id: Some(self.request_id.clone()),
+            target_secondary_id: None,
+            state: "pending",
+            epoch: None,
+            affected_scope: AffectedHistoryScope::RegistrationApplicant {
+                application_id: self.application_id.clone(),
+            },
+        }
+    }
 }
 
 impl ConsumerOperationResult for RegistrationDecisionResult {
     const OPERATION_KIND: &'static str = "registration-decision";
+
+    fn history_descriptor(&self) -> OperationHistoryDescriptor {
+        let approved = self.decision == "approved";
+        let affected_scope = if approved {
+            if let (Some(client_id), Some(tenant_id)) = (&self.client_id, &self.tenant_id) {
+                AffectedHistoryScope::ApprovedWorkload {
+                    client_id: client_id.clone(),
+                    application_id: self.application_id.clone(),
+                    tenant_id: tenant_id.clone(),
+                }
+            } else {
+                AffectedHistoryScope::CallerWorkload
+            }
+        } else {
+            AffectedHistoryScope::CallerWorkload
+        };
+        OperationHistoryDescriptor {
+            kind: if approved {
+                ratahq_store::BusinessEventKind::RegistrationApproved
+            } else {
+                ratahq_store::BusinessEventKind::RegistrationRefused
+            },
+            target_id: Some(self.request_id.clone()),
+            target_secondary_id: None,
+            state: if approved { "approved" } else { "refused" },
+            epoch: None,
+            affected_scope,
+        }
+    }
 }
 
 impl ConsumerOperationResult for OwnerPresentationGrantResult {
     const OPERATION_KIND: &'static str = "owner-presentation-grant";
+
+    fn history_descriptor(&self) -> OperationHistoryDescriptor {
+        OperationHistoryDescriptor {
+            kind: ratahq_store::BusinessEventKind::LifecycleChanged,
+            target_id: Some(self.owner_presentation_grant_id.clone()),
+            target_secondary_id: None,
+            state: "committed",
+            epoch: None,
+            affected_scope: AffectedHistoryScope::CallerWorkload,
+        }
+    }
 }
 
 impl ConsumerOperationResult for OwnerPresentationGrantWithdrawResult {
     const OPERATION_KIND: &'static str = "owner-presentation-grant-withdraw";
+
+    fn history_descriptor(&self) -> OperationHistoryDescriptor {
+        OperationHistoryDescriptor {
+            kind: ratahq_store::BusinessEventKind::LifecycleChanged,
+            target_id: Some(self.owner_presentation_grant_id.clone()),
+            target_secondary_id: None,
+            state: "committed",
+            epoch: None,
+            affected_scope: AffectedHistoryScope::CallerWorkload,
+        }
+    }
 }
 
 impl ConsumerOperationResult for OwnerPresentationGrantSupersededResult {
     const OPERATION_KIND: &'static str = "owner-presentation-grant-supersede";
+
+    fn history_descriptor(&self) -> OperationHistoryDescriptor {
+        OperationHistoryDescriptor {
+            kind: ratahq_store::BusinessEventKind::LifecycleChanged,
+            target_id: Some(self.owner_presentation_grant_id.clone()),
+            target_secondary_id: None,
+            state: "committed",
+            epoch: None,
+            affected_scope: AffectedHistoryScope::CallerWorkload,
+        }
+    }
 }
 
 impl ConsumerOperationResult for OwnerPresentationGrantNarrowedResult {
     const OPERATION_KIND: &'static str = "owner-presentation-grant-narrow";
+
+    fn history_descriptor(&self) -> OperationHistoryDescriptor {
+        OperationHistoryDescriptor {
+            kind: ratahq_store::BusinessEventKind::LifecycleChanged,
+            target_id: Some(self.owner_presentation_grant_id.clone()),
+            target_secondary_id: None,
+            state: "committed",
+            epoch: None,
+            affected_scope: AffectedHistoryScope::CallerWorkload,
+        }
+    }
 }
 
 /// The complete install set for one approved application, whether its approval came from
@@ -4368,15 +4562,100 @@ fn check_command<T: Serialize>(idempotency_key: &str, value: &T) -> Result<(), S
     Ok(())
 }
 
-struct ClaimSummaryBindings {
-    signal_type: String,
-    subject: String,
-    owner_presentation_grant_id: String,
-    purpose: String,
-    recipient: String,
+pub(crate) struct ClaimSummaryBindings {
+    pub signal_type: String,
+    pub subject: String,
+    pub owner_presentation_grant_id: String,
+    pub purpose: String,
+    pub recipient: String,
 }
 
-fn store_view<T: Serialize + DeserializeOwned>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_operation_history_event(
+    service: &RataHqService,
+    operation_id: &str,
+    key: &ratahq_store::OperationKey,
+    descriptor: OperationHistoryDescriptor,
+    recorded_at_unix_seconds: u64,
+    provenance: &'static str,
+    coverage_revision: u64,
+    claim_bindings: Option<ClaimSummaryBindings>,
+) -> ratahq_store::BusinessHistoryEvent {
+    // The authenticated workload remains the actor, while state-changing management actions
+    // are visible to the workload they affected. Tenant history includes this workload event
+    // through the store's tenant/workload scope relation. A filing has no approved client yet,
+    // so it uses the deterministic workload coordinates that approval will create; this keeps
+    // the filed event with the applicant's eventual client instead of a shared filing/demo
+    // credential. Approved decisions use the newly approved client coordinates as well.
+    let affected_scope = match descriptor.affected_scope {
+        AffectedHistoryScope::CallerWorkload => None,
+        AffectedHistoryScope::RegistrationApplicant { application_id } => {
+            Some(registration_history_scope(&application_id, &key.tenant_id))
+        }
+        AffectedHistoryScope::ApprovedWorkload {
+            client_id,
+            application_id,
+            tenant_id,
+        } => Some(ratahq_store::HistoryScope::Workload {
+            client_id,
+            application_id,
+            tenant_id,
+        }),
+        AffectedHistoryScope::RegisteredClient { client_id } => service
+            .client_authority()
+            .registration(&client_id)
+            .map(|registration| ratahq_store::HistoryScope::Workload {
+                client_id: registration.client_id.clone(),
+                application_id: registration.application_id.clone(),
+                tenant_id: registration.tenant_id.clone(),
+            }),
+    };
+    let history_scope = affected_scope.unwrap_or_else(|| ratahq_store::HistoryScope::Workload {
+        client_id: key.client_id.clone(),
+        application_id: key.application_id.clone(),
+        tenant_id: key.tenant_id.clone(),
+    });
+    let target_id = descriptor
+        .target_id
+        .unwrap_or_else(|| operation_id.to_owned());
+    let state = descriptor.state.to_owned();
+    let operation_kind = key.operation_kind.clone();
+    ratahq_store::BusinessHistoryEvent {
+        event_id: format!("history-{operation_id}"),
+        schema_version: 1,
+        scope: history_scope,
+        actor_client_id: key.client_id.clone(),
+        kind: descriptor.kind,
+        target: ratahq_store::HistoryTarget {
+            resource_type: operation_kind.clone(),
+            resource_id: target_id,
+            secondary_id: descriptor.target_secondary_id,
+        },
+        operation_id: Some(operation_id.to_owned()),
+        recorded_at_unix_seconds,
+        result_state: state.clone(),
+        summary: ratahq_store::BusinessEventSummary {
+            label: Some(operation_kind),
+            state: Some(state),
+            epoch: descriptor.epoch,
+            signal_type: claim_bindings.as_ref().map(|b| b.signal_type.clone()),
+            subject_count: None,
+            idempotency_key: Some(key.idempotency_key.clone()),
+            subject: claim_bindings.as_ref().map(|b| b.subject.clone()),
+            owner_presentation_grant_id: claim_bindings
+                .as_ref()
+                .map(|b| b.owner_presentation_grant_id.clone()),
+            purpose: claim_bindings.as_ref().map(|b| b.purpose.clone()),
+            recipient: claim_bindings.as_ref().map(|b| b.recipient.clone()),
+        },
+        provenance: provenance.to_owned(),
+        coverage_revision,
+        service_revision: 0,
+        event_position: 0,
+    }
+}
+
+fn store_view<T: Serialize + ConsumerOperationResult>(
     service: &mut RataHqService,
     intent: ConsumerOperationIntent,
     created_at_unix_seconds: u64,
@@ -4386,7 +4665,7 @@ fn store_view<T: Serialize + DeserializeOwned>(
     store_view_with_summary(service, intent, created_at_unix_seconds, now, result, None)
 }
 
-fn store_view_with_summary<T: Serialize + DeserializeOwned>(
+fn store_view_with_summary<T: Serialize + ConsumerOperationResult>(
     service: &mut RataHqService,
     intent: ConsumerOperationIntent,
     created_at_unix_seconds: u64,
@@ -4395,189 +4674,17 @@ fn store_view_with_summary<T: Serialize + DeserializeOwned>(
     claim_bindings: Option<ClaimSummaryBindings>,
 ) -> Result<OperationView<T>, ServiceError> {
     let bytes = encode(&result)?;
-    let result_json: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|error| ServiceError::StartRefused {
-            detail: format!("consumer result did not decode for history: {error}"),
-        })?;
-    let operation_id = intent.operation_id.clone();
-    let operation_kind = intent.key.operation_kind.clone();
-    let history_kind = match operation_kind.as_str() {
-        "onboard" => ratahq_store::BusinessEventKind::ClientOnboarded,
-        "client-lifecycle" => {
-            if result_json
-                .get("enabled")
-                .and_then(serde_json::Value::as_bool)
-                == Some(false)
-            {
-                ratahq_store::BusinessEventKind::ClientDisabled
-            } else {
-                ratahq_store::BusinessEventKind::ClientRotated
-            }
-        }
-        "typed-claim" | "submit" => ratahq_store::BusinessEventKind::ClaimSubmitted,
-        "lifecycle-event"
-        | "owner-presentation-grant"
-        | "owner-presentation-grant-withdraw"
-        | "owner-presentation-grant-supersede"
-        | "owner-presentation-grant-narrow" => ratahq_store::BusinessEventKind::LifecycleChanged,
-        "registration-request" => ratahq_store::BusinessEventKind::RegistrationFiled,
-        "registration-decision" => {
-            if result_json
-                .get("decision")
-                .and_then(serde_json::Value::as_str)
-                == Some("approved")
-            {
-                ratahq_store::BusinessEventKind::RegistrationApproved
-            } else {
-                ratahq_store::BusinessEventKind::RegistrationRefused
-            }
-        }
-        _ => {
-            return Err(ServiceError::StartRefused {
-                detail: format!("unsupported business operation kind {operation_kind}"),
-            });
-        }
-    };
-    let target_id = if operation_kind == "lifecycle-event" {
-        result_json
-            .get("event_id")
-            .and_then(serde_json::Value::as_str)
-            .or_else(|| {
-                result_json
-                    .get("claim_id")
-                    .and_then(serde_json::Value::as_str)
-            })
-            .unwrap_or(&operation_id)
-            .to_owned()
-    } else {
-        [
-            "claim_id",
-            "owner_presentation_grant_id",
-            "request_id",
-            "client_id",
-            "application_id",
-            "event_id",
-        ]
-        .into_iter()
-        .find_map(|key| result_json.get(key).and_then(serde_json::Value::as_str))
-        .unwrap_or(&operation_id)
-        .to_owned()
-    };
-    let target_secondary_id = (operation_kind == "lifecycle-event")
-        .then(|| {
-            result_json
-                .get("claim_id")
-                .and_then(serde_json::Value::as_str)
-        })
-        .flatten()
-        .map(str::to_owned);
-    let state = result_json
-        .get("state")
-        .and_then(serde_json::Value::as_str)
-        .or_else(|| {
-            result_json
-                .get("decision")
-                .and_then(serde_json::Value::as_str)
-        })
-        .unwrap_or(if operation_kind == "registration-request" {
-            "pending"
-        } else {
-            "committed"
-        })
-        .to_owned();
-    // The authenticated workload remains the actor, while state-changing management actions
-    // are visible to the workload they affected. Tenant history includes this workload event
-    // through the store's tenant/workload scope relation. A filing has no approved client yet,
-    // so it uses the deterministic workload coordinates that approval will create; this keeps
-    // the filed event with the applicant's eventual client instead of a shared filing/demo
-    // credential. Approved decisions use the newly approved client coordinates as well.
-    let affected_scope = match operation_kind.as_str() {
-        "registration-request" => result_json
-            .get("application_id")
-            .and_then(serde_json::Value::as_str)
-            .map(|application_id| {
-                registration_history_scope(application_id, &intent.workload.tenant_id)
-            }),
-        "onboard" | "registration-decision"
-            if operation_kind == "onboard"
-                || result_json
-                    .get("decision")
-                    .and_then(serde_json::Value::as_str)
-                    == Some("approved") =>
-        {
-            result_json
-                .get("client_id")
-                .and_then(serde_json::Value::as_str)
-                .and_then(|client_id| {
-                    let application_id = result_json
-                        .get("application_id")
-                        .and_then(serde_json::Value::as_str)?;
-                    let tenant_id = result_json
-                        .get("tenant_id")
-                        .and_then(serde_json::Value::as_str)?;
-                    Some(ratahq_store::HistoryScope::Workload {
-                        client_id: client_id.to_owned(),
-                        application_id: application_id.to_owned(),
-                        tenant_id: tenant_id.to_owned(),
-                    })
-                })
-        }
-        "client-lifecycle" => result_json
-            .get("client_id")
-            .and_then(serde_json::Value::as_str)
-            .and_then(|client_id| {
-                service
-                    .client_authority()
-                    .registration(client_id)
-                    .map(|registration| ratahq_store::HistoryScope::Workload {
-                        client_id: registration.client_id.clone(),
-                        application_id: registration.application_id.clone(),
-                        tenant_id: registration.tenant_id.clone(),
-                    })
-            }),
-        _ => None,
-    };
-    let history_scope = affected_scope.unwrap_or_else(|| ratahq_store::HistoryScope::Workload {
-        client_id: intent.workload.client_id.clone(),
-        application_id: intent.workload.application_id.clone(),
-        tenant_id: intent.workload.tenant_id.clone(),
-    });
-    let event = ratahq_store::BusinessHistoryEvent {
-        event_id: format!("history-{operation_id}"),
-        schema_version: 1,
-        scope: history_scope,
-        actor_client_id: intent.workload.client_id.clone(),
-        kind: history_kind,
-        target: ratahq_store::HistoryTarget {
-            resource_type: operation_kind.clone(),
-            resource_id: target_id,
-            secondary_id: target_secondary_id,
-        },
-        operation_id: Some(operation_id),
-        recorded_at_unix_seconds: now,
-        result_state: state.clone(),
-        summary: ratahq_store::BusinessEventSummary {
-            label: Some(operation_kind),
-            state: Some(state),
-            epoch: result_json
-                .get("participation_epoch")
-                .or_else(|| result_json.get("client_epoch"))
-                .and_then(serde_json::Value::as_u64),
-            signal_type: claim_bindings.as_ref().map(|b| b.signal_type.clone()),
-            subject_count: None,
-            idempotency_key: Some(intent.key.idempotency_key.clone()),
-            subject: claim_bindings.as_ref().map(|b| b.subject.clone()),
-            owner_presentation_grant_id: claim_bindings
-                .as_ref()
-                .map(|b| b.owner_presentation_grant_id.clone()),
-            purpose: claim_bindings.as_ref().map(|b| b.purpose.clone()),
-            recipient: claim_bindings.as_ref().map(|b| b.recipient.clone()),
-        },
-        provenance: "atomic-operation".to_owned(),
-        coverage_revision: 0,
-        service_revision: 0,
-        event_position: 0,
-    };
+    let descriptor = result.history_descriptor();
+    let event = build_operation_history_event(
+        service,
+        &intent.operation_id,
+        &intent.key,
+        descriptor,
+        now,
+        "atomic-operation",
+        0,
+        claim_bindings,
+    );
     let prune_before_unix_seconds = service
         .client_authority_mut()
         .prepare_operation(created_at_unix_seconds, now)?;
@@ -4598,7 +4705,10 @@ fn store_view_with_summary<T: Serialize + DeserializeOwned>(
             registration_archive: None,
         },
     })?;
-    decode_view(bytes)
+    Ok(OperationView {
+        result,
+        result_bytes: bytes,
+    })
 }
 
 fn decode_view<T: DeserializeOwned>(bytes: Vec<u8>) -> Result<OperationView<T>, ServiceError> {

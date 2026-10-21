@@ -154,8 +154,8 @@ pub const SERVICE_LOCK_WAIT: Duration = Duration::from_secs(30);
 /// Excess exchanges are refused immediately with the registered 429 issuance-capacity problem
 /// instead of queueing unbounded work ahead of authenticated requests.
 pub const MAX_CONCURRENT_TOKEN_EXCHANGES: usize = 16;
-/// Public status challenge issuance has its own small in-process cap so unauthenticated
-/// challenge traffic cannot consume all write admission slots.
+/// Public status work (challenge issuance and proof checks) shares one small in-process cap so
+/// unauthenticated status traffic cannot consume all write admission slots.
 pub const MAX_CONCURRENT_STATUS_CHALLENGES: usize = 8;
 /// Authorized Passport reads that may fetch, decode and serialize a page at once. The general
 /// read class admits 32 requests, and a Passport page is the one read whose size scales with
@@ -215,6 +215,8 @@ pub struct ConsumerAppState<S: Store> {
     read_capacity: Arc<Semaphore>,
     write_capacity: Arc<Semaphore>,
     history_cursor_mac: Arc<ConsumerHistoryCursorMac>,
+    registration_status:
+        ratahq_service::persistence::registration_status::RegistrationStatusAuthority<S>,
     #[cfg(test)]
     test_unix_now: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
@@ -222,6 +224,7 @@ pub struct ConsumerAppState<S: Store> {
 impl<S: Store> ConsumerAppState<S> {
     pub fn new(service: PersistedService<S>, public_issuer: &str) -> Result<Self, &'static str> {
         let history_cursor_mac = Arc::new(service.consumer_history_cursor_mac());
+        let registration_status = service.registration_status_authority();
         Ok(Self {
             service: Arc::new(Mutex::new(service)),
             problem_base: security::ProblemTypeBase::from_public_issuer(public_issuer)?,
@@ -237,6 +240,7 @@ impl<S: Store> ConsumerAppState<S> {
             read_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS / 2)),
             write_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS / 2)),
             history_cursor_mac,
+            registration_status,
             #[cfg(test)]
             test_unix_now: None,
         })
@@ -252,11 +256,14 @@ impl<S: Store> ConsumerAppState<S> {
         // service is not held by a request at this point; fail closed if a caller tries to
         // rebuild a router while a command still owns it rather than silently minting a second
         // cursor domain.
-        let history_cursor_mac = {
+        let (history_cursor_mac, registration_status) = {
             let service_guard = service
                 .try_lock()
                 .map_err(|_| "service lock unavailable while building consumer router")?;
-            Arc::new(service_guard.consumer_history_cursor_mac())
+            (
+                Arc::new(service_guard.consumer_history_cursor_mac()),
+                service_guard.registration_status_authority(),
+            )
         };
         Ok(Self {
             service,
@@ -273,6 +280,7 @@ impl<S: Store> ConsumerAppState<S> {
             read_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS / 2)),
             write_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS / 2)),
             history_cursor_mac,
+            registration_status,
             #[cfg(test)]
             test_unix_now: None,
         })
@@ -290,6 +298,7 @@ impl<S: Store> ConsumerAppState<S> {
         lock_wait: Duration,
     ) -> Result<Self, &'static str> {
         let history_cursor_mac = Arc::new(service.consumer_history_cursor_mac());
+        let registration_status = service.registration_status_authority();
         Ok(Self {
             service: Arc::new(Mutex::new(service)),
             problem_base: security::ProblemTypeBase::from_public_issuer(public_issuer)?,
@@ -305,6 +314,7 @@ impl<S: Store> ConsumerAppState<S> {
             read_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS / 2)),
             write_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS / 2)),
             history_cursor_mac,
+            registration_status,
             test_unix_now: Some(unix_now),
         })
     }
@@ -515,6 +525,7 @@ impl<S: Store> Clone for ConsumerAppState<S> {
             read_capacity: Arc::clone(&self.read_capacity),
             write_capacity: Arc::clone(&self.write_capacity),
             history_cursor_mac: Arc::clone(&self.history_cursor_mac),
+            registration_status: self.registration_status.clone(),
             #[cfg(test)]
             test_unix_now: self.test_unix_now.clone(),
         }
@@ -1662,6 +1673,14 @@ async fn issue_registration_status_challenge<S: Store + 'static>(
     State(state): State<ConsumerAppState<S>>,
     StrictJson(request): StrictJson<RegistrationStatusChallengeRequest>,
 ) -> Result<Json<RegistrationStatusChallengeResponse>, ApiError> {
+    if !state.mutations_healthy()
+        || state
+            .mutations
+            .closed
+            .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Err(ApiError::DependencyUnavailable);
+    }
     let _capacity = Arc::clone(&state.status_challenges)
         .try_acquire_owned()
         .map_err(|_| ApiError::TypedRefusal {
@@ -1669,9 +1688,10 @@ async fn issue_registration_status_challenge<S: Store + 'static>(
             code: "registration-status-capacity-exhausted",
             detail: "status challenge capacity is exhausted".to_owned(),
         })?;
-    let (service, now) = state.lock_for_authorized_now().await?;
-    service
-        .issue_registration_status_challenge(
+    let now = state.trusted_unix_now()?;
+    state
+        .registration_status
+        .issue_challenge(
             &request.application_id,
             &request.key_id,
             request.verifying_key,
@@ -1686,9 +1706,27 @@ async fn check_registration_status<S: Store + 'static>(
     State(state): State<ConsumerAppState<S>>,
     StrictJson(request): StrictJson<RegistrationStatusRequest>,
 ) -> Result<Json<RegistrationStatusResponse>, ApiError> {
-    let (service, now) = state.lock_for_authorized_now().await?;
-    service
-        .check_registration_status(&request.challenge_id, &request.proof, now)
+    if !state.mutations_healthy()
+        || state
+            .mutations
+            .closed
+            .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Err(ApiError::DependencyUnavailable);
+    }
+    // Unauthenticated status checks share the same bounded slot pool as challenge
+    // issuance so public traffic cannot queue unbounded store work.
+    let _capacity = Arc::clone(&state.status_challenges)
+        .try_acquire_owned()
+        .map_err(|_| ApiError::TypedRefusal {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: "registration-status-capacity-exhausted",
+            detail: "status challenge capacity is exhausted".to_owned(),
+        })?;
+    let now = state.trusted_unix_now()?;
+    state
+        .registration_status
+        .check_status(&request.challenge_id, &request.proof, now)
         .await
         .map_err(map_protected_error)?
         .ok_or_else(registration_status_not_found)

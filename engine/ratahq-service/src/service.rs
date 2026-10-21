@@ -374,6 +374,11 @@ pub struct RataHqService {
     registry: ApplicationRegistry,
     client_auth: ClientAuthAuthority,
     pending_operation: Option<PendingOperation>,
+    /// Which sealed authority components have been mutated since the last staging reset.
+    /// Checkpoint staging resets this before the command runs; every mutating seam sets
+    /// its flag so the candidate seal can reuse the checkpoint's bytes for untouched
+    /// components instead of re-serializing and re-signing them.
+    dirty: ComponentTracker,
     custody: ServiceCustody,
     /// The established governed catalog for the served derivation boundary; `None` when no
     /// evidence custody or catalog is configured. Config-derived, never sealed — a restore
@@ -389,6 +394,55 @@ pub(crate) struct PendingOperation {
     pub records: Vec<ratahq_store::ContributionRecordWrite>,
     pub expected_record_count: u64,
     pub history: ratahq_store::BusinessHistoryWrite,
+}
+
+/// One flag per sealed authority component, set when a service method mutates it.
+///
+/// Checkpoint staging resets the tracker before the command runs and reads it before the
+/// candidate is sealed: a `false` flag means the component still equals the checkpoint's
+/// verified decode, so its sealed bytes can be reused without serializing or signing the
+/// live component again.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ComponentTracker {
+    pub identity: bool,
+    pub sessions: bool,
+    pub pdp: bool,
+    pub directory: bool,
+    pub registry: bool,
+    pub client_auth: bool,
+}
+
+impl ComponentTracker {
+    /// Mark every component dirty. Test submodules that reach a component field directly —
+    /// rather than through a tracked seam — must set this so nothing seals stale bytes.
+    #[cfg(test)]
+    pub(crate) fn all() -> Self {
+        Self {
+            identity: true,
+            sessions: true,
+            pdp: true,
+            directory: true,
+            registry: true,
+            client_auth: true,
+        }
+    }
+}
+
+/// A sealed candidate plus the exact live components it was sealed from.
+///
+/// `unchanged` records which candidate components carry byte-identical copies of the
+/// checkpoint's sealed components. After the durable store acknowledges the candidate's
+/// revision, [`RataHqService::install_staged_candidate`] installs `components` in O(1)
+/// with no deserialization and no signature verification — except the decision point,
+/// whose process-local decision cache and event log are deliberately outside the seal:
+/// a changed `decisions` component still takes one verified decode so installed live
+/// state continues to equal the candidate's decode exactly.
+pub(crate) struct StagedCandidate {
+    pub candidate: SealedServiceState,
+    // Boxed: the persistence wrapper holds the staged candidate across durable-write awaits,
+    // and an unboxed `LiveComponents` would inflate the async state machine past the stack.
+    pub components: Box<LiveComponents>,
+    pub unchanged: ComponentTracker,
 }
 
 impl std::fmt::Debug for RataHqService {
@@ -445,6 +499,7 @@ impl RataHqService {
                 registry: ApplicationRegistry::new(),
                 client_auth: ClientAuthAuthority::new(),
                 pending_operation: None,
+                dirty: ComponentTracker::default(),
                 custody,
                 contextual_evidence,
                 history_retention_seconds,
@@ -470,6 +525,7 @@ impl RataHqService {
     }
 
     pub(crate) fn client_authority_mut(&mut self) -> &mut ClientAuthAuthority {
+        self.dirty.client_auth = true;
         &mut self.client_auth
     }
 
@@ -542,6 +598,7 @@ impl RataHqService {
         &mut self,
         request: ratahq_tenancy::registry::RegisterApplication,
     ) -> Result<ratahq_tenancy::domain::ApplicationId, ServiceError> {
+        self.dirty.registry = true;
         Ok(self.registry.register_application(request)?)
     }
 
@@ -549,6 +606,7 @@ impl RataHqService {
         &mut self,
         record: ratahq_tenancy::record::TenantRecord,
     ) -> Result<(), ServiceError> {
+        self.dirty.registry = true;
         Ok(self.registry.register_tenant(
             record,
             ratahq_tenancy::domain::RegistryRole::TenantApplicationAdministrator,
@@ -559,6 +617,7 @@ impl RataHqService {
         &mut self,
         request: ratahq_tenancy::registry::TransitionApplication,
     ) -> Result<(), ServiceError> {
+        self.dirty.registry = true;
         Ok(self.registry.transition(request)?)
     }
 
@@ -589,6 +648,7 @@ impl RataHqService {
         token: &MaintenanceToken,
     ) -> Result<&mut PolicyDecisionPoint, ServiceError> {
         self.custody.check_authority(token)?;
+        self.dirty.pdp = true;
         Ok(&mut self.pdp)
     }
 
@@ -615,6 +675,7 @@ impl RataHqService {
         token: &MaintenanceToken,
     ) -> Result<&mut ApplicationRegistry, ServiceError> {
         self.custody.check_authority(token)?;
+        self.dirty.registry = true;
         Ok(&mut self.registry)
     }
 
@@ -626,6 +687,7 @@ impl RataHqService {
         token: &MaintenanceToken,
     ) -> Result<&mut SessionAuthority, ServiceError> {
         self.custody.check_authority(token)?;
+        self.dirty.sessions = true;
         Ok(&mut self.sessions)
     }
 
@@ -640,6 +702,7 @@ impl RataHqService {
         session_id: SessionId,
         now: UnixSeconds,
     ) -> Result<IssuedSession, ServiceError> {
+        self.dirty.sessions = true;
         let Self {
             sessions, custody, ..
         } = self;
@@ -666,6 +729,7 @@ impl RataHqService {
         presented: &SessionId,
         now: UnixSeconds,
     ) -> Result<(VerifiedSession, EnrolledPrincipal), ServiceError> {
+        self.dirty.sessions = true;
         let Self {
             sessions,
             directory,
@@ -721,6 +785,8 @@ impl RataHqService {
         require_action(permission, action)?;
         context.require_competent(action, competent)?;
 
+        self.dirty.identity = true;
+        self.dirty.pdp = true;
         let Self {
             identity,
             bootstrap,
@@ -790,6 +856,7 @@ impl RataHqService {
         &mut self,
         provisioning: IdentityMembershipProvisioning,
     ) -> Result<ProvisionedMembership, ServiceError> {
+        self.dirty.identity = true;
         let application =
             ratahq_identity::domain::ApplicationId::new(provisioning.application.clone())
                 .map_err(ServiceError::Identity)?;
@@ -913,6 +980,7 @@ impl RataHqService {
         transition: ratahq_identity::MembershipTransition,
         reason_class: &str,
     ) -> Result<String, ServiceError> {
+        self.dirty.identity = true;
         let membership_id = ratahq_identity::domain::MembershipId::new(membership)
             .map_err(ServiceError::Identity)?;
         let role = ratahq_identity::required_membership_roles(transition)[0];
@@ -954,6 +1022,7 @@ impl RataHqService {
         case: &str,
         decision: ratahq_identity::DuplicateRiskDecision,
     ) -> Result<(), ServiceError> {
+        self.dirty.identity = true;
         let subject = SubjectId::new(subject).map_err(|error| ServiceError::ConsumerRefused {
             code: "identity-provisioning-refused",
             detail: format!("subject is not a canonical identifier: {error}"),
@@ -999,6 +1068,8 @@ impl RataHqService {
         )?;
         context.require_competent(action, competent)?;
 
+        self.dirty.directory = true;
+        self.dirty.pdp = true;
         let Self { directory, pdp, .. } = self;
         let admitted = context.admit_decision(pdp, action)?;
         let obligations = admitted.obligations().clone();
@@ -1062,6 +1133,8 @@ impl RataHqService {
         binding: SubjectBindingHandle,
         principal: EnrolledPrincipal,
     ) -> Result<(), ServiceError> {
+        self.dirty.directory = true;
+        self.dirty.pdp = true;
         if !self.directory.is_empty() {
             return Err(ServiceError::EnrolmentRefused {
                 detail: "the genesis seam is closed once any principal is enrolled".to_owned(),
@@ -1284,18 +1357,22 @@ impl RataHqService {
     /// exactly this purpose. The live components are copied before the command runs — clones
     /// of the five `Clone` components, and a fresh verified decode of the checkpoint's session
     /// authority, which is deliberately not `Clone` — so the command mutates copies that equal
-    /// the checkpoint's decode, and the untouched originals are put back before this returns.
-    /// Live memory is therefore back at the checkpoint on every return path, as with
-    /// [`Self::stage_command`], and the candidate is sealed exactly once.
+    /// the checkpoint's decode. Every mutating seam marks its component in `self.dirty`, so
+    /// the candidate seal reuses the checkpoint's signed bytes for untouched components
+    /// instead of serializing and signing them again. The mutated working copies are then
+    /// swapped aside while the untouched originals go back in, so live memory is back at the
+    /// checkpoint on every return path as with [`Self::stage_command`], and the returned
+    /// [`StagedCandidate`] installs in O(1) once the durable write acknowledges.
     pub(crate) fn stage_command_on_checkpoint<Outcome>(
         &mut self,
         checkpoint: &SealedServiceState,
         candidate_revision: ratahq_store::SnapshotRevision,
         command: impl FnOnce(&mut Self) -> Result<Outcome, ServiceError>,
-    ) -> Result<(Outcome, SealedServiceState, Option<PendingOperation>), ServiceError> {
+    ) -> Result<(Outcome, StagedCandidate, Option<PendingOperation>), ServiceError> {
         // Refuse incompatible checkpoints before copying authority or verifying sessions.
         checkpoint.check_capacity(crate::snapshot_capacity::MAX_AUTHORITY_BYTES)?;
         let live = self.detach_live_components(checkpoint)?;
+        self.dirty = ComponentTracker::default();
         self.pending_operation = None;
         let expected_record_count = self.client_auth.contribution_record_count();
         let genesis_before = self.registry.genesis_disposition().cloned();
@@ -1313,13 +1390,15 @@ impl RataHqService {
             return Err(ServiceError::GenesisDispositionChanged);
         }
 
-        let candidate = match self.seal(candidate_revision) {
-            Ok(candidate) => candidate,
-            Err(error) => {
-                self.reattach_live_components(live);
-                return Err(error);
-            }
-        };
+        let dirty = self.dirty;
+        let (candidate, unchanged) =
+            match self.seal_from_checkpoint(checkpoint, dirty, candidate_revision) {
+                Ok(sealed) => sealed,
+                Err(error) => {
+                    self.reattach_live_components(live);
+                    return Err(error);
+                }
+            };
         let records = self.client_auth.take_pending();
         let pending_operation = match self.pending_operation.take() {
             Some(mut pending) => {
@@ -1336,8 +1415,136 @@ impl RataHqService {
                 });
             }
         };
-        self.reattach_live_components(live);
-        Ok((outcome, candidate, pending_operation))
+        // Swap, not discard: the checkpoint components return to live memory exactly as the
+        // error paths above leave them, while the mutated working copies ride along inside
+        // the staged candidate for the O(1) install after durable acknowledgement.
+        let components = self.swap_live_components(live);
+        Ok((
+            outcome,
+            StagedCandidate {
+                candidate,
+                components: Box::new(components),
+                unchanged,
+            },
+            pending_operation,
+        ))
+    }
+
+    /// Seal the live components as one candidate, reusing the checkpoint's signed bytes for
+    /// every component `dirty` proves was not touched by the command.
+    ///
+    /// A dirty component is sealed exactly as [`Self::seal_with_registry`] seals it; when the
+    /// result still equals the checkpoint's sealed component byte for byte, the mask records
+    /// it as unchanged so the install keeps the checkpoint's live component rather than
+    /// taking an equal-value replacement. The composite binding signature and the sealed
+    /// capacity check cover the whole candidate either way, so the emitted state is
+    /// byte-identical to what [`Self::seal`] would produce for the same live components.
+    fn seal_from_checkpoint(
+        &self,
+        checkpoint: &SealedServiceState,
+        dirty: ComponentTracker,
+        revision: ratahq_store::SnapshotRevision,
+    ) -> Result<(SealedServiceState, ComponentTracker), ServiceError> {
+        let Self {
+            identity,
+            sessions,
+            pdp,
+            directory,
+            custody,
+            ..
+        } = self;
+        let mut unchanged = ComponentTracker::default();
+
+        // Same component order as `seal_with_registry`, so error precedence matches.
+        let directory = if dirty.directory {
+            let snapshot =
+                serde_json::to_vec(directory).map_err(|error| ServiceError::StartRefused {
+                    detail: format!("the principal directory did not serialize: {error}"),
+                })?;
+            let signature_hex = custody.directory_snapshot().sign_snapshot(&snapshot);
+            let sealed = SealedDirectorySnapshot {
+                snapshot,
+                signature_hex,
+            };
+            unchanged.directory = sealed == checkpoint.directory;
+            sealed
+        } else {
+            unchanged.directory = true;
+            checkpoint.directory.clone()
+        };
+        let identity = if dirty.identity {
+            let sealed = identity.seal(custody.identity_snapshot())?;
+            unchanged.identity = sealed == checkpoint.identity;
+            sealed
+        } else {
+            unchanged.identity = true;
+            checkpoint.identity.clone()
+        };
+        let sessions = if dirty.sessions {
+            let sealed = sessions.seal(custody.authn_snapshot())?;
+            unchanged.sessions = sealed == checkpoint.sessions;
+            sealed
+        } else {
+            unchanged.sessions = true;
+            checkpoint.sessions.clone()
+        };
+        let decisions = if dirty.pdp {
+            let sealed = pdp.seal(custody.authz_snapshot())?;
+            unchanged.pdp = sealed == checkpoint.decisions;
+            sealed
+        } else {
+            unchanged.pdp = true;
+            checkpoint.decisions.clone()
+        };
+        let registry = if dirty.registry {
+            let sealed = self.registry.seal(custody.registry_snapshot())?;
+            unchanged.registry = sealed == checkpoint.registry;
+            sealed
+        } else {
+            unchanged.registry = true;
+            checkpoint.registry.clone()
+        };
+        let client_authority = if dirty.client_auth {
+            let mut bytes = Vec::new();
+            self.client_auth
+                .write_snapshot(&mut bytes)
+                .map_err(|error| ServiceError::StartRefused {
+                    detail: format!("the client authority did not serialize: {error}"),
+                })?;
+            unchanged.client_auth = bytes == checkpoint.client_authority;
+            bytes
+        } else {
+            unchanged.client_auth = true;
+            checkpoint.client_authority.clone()
+        };
+
+        let binding_signature_hex =
+            custody
+                .directory_snapshot()
+                .sign_message(&composite_binding_message(
+                    &identity.snapshot,
+                    &sessions.snapshot,
+                    &decisions.snapshot,
+                    &directory.snapshot,
+                    &registry.snapshot,
+                    &client_authority,
+                    revision,
+                ));
+
+        let candidate = SealedServiceState {
+            identity,
+            sessions,
+            decisions,
+            registry,
+            client_authority,
+            directory,
+            binding_signature_hex,
+            revision,
+        };
+        // O(1) length summation over already-sealed bytes — exactly the budget
+        // `seal_with_registry` enforces before serializing, without metering a second pass.
+        candidate.check_capacity(crate::snapshot_capacity::MAX_AUTHORITY_BYTES)?;
+        Ok((candidate, unchanged))
     }
 
     /// Put working copies in place of the live components and return the originals.
@@ -1385,73 +1592,94 @@ impl RataHqService {
         self.pending_operation = None;
     }
 
-    /// Install a candidate staged by [`Self::stage_command_on_checkpoint`] after its durable
-    /// acknowledgement.
+    /// Reinstate the originals taken by [`Self::detach_live_components`] and return the
+    /// working copies that replaced them.
     ///
-    /// The result equals [`Self::install_sealed_candidate`] on the same candidate, component
-    /// for component: a component whose sealed bytes changed is decoded from the candidate
-    /// through the same verified per-component decoder; a component whose sealed bytes equal
-    /// the checkpoint's already equals the decode of those bytes, because live memory is the
-    /// checkpoint's decode, so it is kept. The six-component binding signature is not
-    /// re-verified: it authenticates bytes read from storage, and this candidate was sealed by
-    /// this process and never left memory. Nothing is installed unless every changed
-    /// component decodes.
+    /// Used on the success path of [`Self::stage_command_on_checkpoint`]: live memory goes
+    /// back to the checkpoint while the durable write is awaited, and the returned working
+    /// copies — already mutated by the command — ride inside the staged candidate so the
+    /// acknowledged install needs no decode.
+    fn swap_live_components(&mut self, mut live: LiveComponents) -> LiveComponents {
+        std::mem::swap(&mut self.identity, &mut live.identity);
+        std::mem::swap(&mut self.sessions, &mut live.sessions);
+        std::mem::swap(&mut self.pdp, &mut live.pdp);
+        std::mem::swap(&mut self.directory, &mut live.directory);
+        std::mem::swap(&mut self.registry, &mut live.registry);
+        std::mem::swap(&mut self.client_auth, &mut live.client_auth);
+        self.client_auth.discard_pending();
+        self.pending_operation = None;
+        live
+    }
+
+    /// Install a candidate staged by [`Self::stage_command_on_checkpoint`] after its durable
+    /// acknowledgement, and return the sealed state for the wrapper to cache as the next
+    /// checkpoint.
+    ///
+    /// The result equals [`Self::install_sealed_candidate`] on the same candidate: for every
+    /// component whose sealed bytes changed, the already-mutated working copy moves into
+    /// live memory — it is exactly the state those bytes were sealed from — and a component
+    /// whose bytes equal the checkpoint's keeps the checkpoint's live component. The six-
+    /// component binding signature is not re-verified: it authenticates bytes read from
+    /// storage, and this candidate was sealed by this process and never left memory.
+    ///
+    /// The decision point is the one component that still decodes: its decision cache and
+    /// event log are deliberately outside the seal, so installing a mutated working copy
+    /// would install process-local state a fresh decode does not carry. One verified decode
+    /// on a changed `decisions` component keeps installed live memory exactly equal to the
+    /// candidate's decode, which is what the staging oracle compares.
     pub(crate) fn install_staged_candidate(
         &mut self,
-        checkpoint: &SealedServiceState,
-        candidate: &SealedServiceState,
+        staged: StagedCandidate,
         expected_revision: ratahq_store::SnapshotRevision,
-    ) -> Result<(), ServiceError> {
-        if candidate.revision != expected_revision {
+    ) -> Result<SealedServiceState, ServiceError> {
+        if staged.candidate.revision != expected_revision {
             return Err(ServiceError::StaleSealedState {
                 detail: format!(
                     "sealed at revision {} but installation expected revision {}",
-                    candidate.revision, expected_revision
+                    staged.candidate.revision, expected_revision
                 ),
             });
         }
-        // Same component order as the verified composite decoder, so error precedence matches.
-        let custody = &self.custody;
-        let directory = (candidate.directory != checkpoint.directory)
-            .then(|| decode_directory(custody, &candidate.directory))
+        let StagedCandidate {
+            candidate,
+            components,
+            unchanged,
+        } = staged;
+        // The only fallible step runs before anything installs.
+        let pdp = (!unchanged.pdp)
+            .then(|| decode_decisions(&self.custody, &candidate.decisions))
             .transpose()?;
-        let identity = (candidate.identity != checkpoint.identity)
-            .then(|| decode_identity(custody, &candidate.identity))
-            .transpose()?;
-        let sessions = (candidate.sessions != checkpoint.sessions)
-            .then(|| decode_sessions(custody, &candidate.sessions))
-            .transpose()?;
-        let pdp = (candidate.decisions != checkpoint.decisions)
-            .then(|| decode_decisions(custody, &candidate.decisions))
-            .transpose()?;
-        let registry = (candidate.registry != checkpoint.registry)
-            .then(|| decode_registry(custody, &candidate.registry))
-            .transpose()?;
-        let client_auth = (candidate.client_authority != checkpoint.client_authority)
-            .then(|| restore_client_authority(&candidate.client_authority))
-            .transpose()?;
+        let LiveComponents {
+            identity,
+            sessions,
+            pdp: _,
+            directory,
+            registry,
+            client_auth,
+        } = *components;
 
-        if let Some(identity) = identity {
+        if !unchanged.identity {
             self.identity = identity;
         }
-        if let Some(sessions) = sessions {
+        if !unchanged.sessions {
             self.sessions = sessions;
         }
         if let Some(pdp) = pdp {
             self.pdp = pdp;
         }
-        if let Some(directory) = directory {
+        if !unchanged.directory {
             self.directory = directory;
         }
-        if let Some(registry) = registry {
+        if !unchanged.registry {
             self.registry = registry;
         }
         self.client_auth.discard_pending();
-        if let Some(client_auth) = client_auth {
+        if !unchanged.client_auth {
             self.client_auth = client_auth;
         }
         self.pending_operation = None;
-        Ok(())
+        self.dirty = ComponentTracker::default();
+        Ok(candidate)
     }
 
     /// Test-only: every live component, including process-local state no seal covers (the
@@ -1513,6 +1741,7 @@ impl RataHqService {
         self.client_auth = verified.client_auth;
         // Pending operation bytes are transaction-local and are never sealed into authority.
         self.pending_operation = None;
+        self.dirty = ComponentTracker::default();
         Ok(())
     }
 
@@ -1607,6 +1836,7 @@ impl RataHqService {
             registry: verified.registry,
             client_auth: verified.client_auth,
             pending_operation: None,
+            dirty: ComponentTracker::default(),
             custody,
             contextual_evidence,
             history_retention_seconds,
@@ -1700,24 +1930,13 @@ impl VerifiedComposite {
 }
 
 /// The live authoritative components set aside while a command runs on working copies.
-struct LiveComponents {
-    identity: IdentityRegister,
-    sessions: SessionAuthority,
-    pdp: PolicyDecisionPoint,
-    directory: PrincipalDirectory,
-    registry: ApplicationRegistry,
-    client_auth: ClientAuthAuthority,
-}
-
-/// Parse a directory snapshot whose signature has not yet been checked: verify, then parse.
-fn decode_directory(
-    custody: &ServiceCustody,
-    sealed: &SealedDirectorySnapshot,
-) -> Result<PrincipalDirectory, ServiceError> {
-    custody
-        .directory_verifying()?
-        .verify_snapshot(&sealed.snapshot, &sealed.signature_hex)?;
-    parse_verified_directory(sealed)
+pub(crate) struct LiveComponents {
+    pub identity: IdentityRegister,
+    pub sessions: SessionAuthority,
+    pub pdp: PolicyDecisionPoint,
+    pub directory: PrincipalDirectory,
+    pub registry: ApplicationRegistry,
+    pub client_auth: ClientAuthAuthority,
 }
 
 fn parse_verified_directory(
@@ -2133,6 +2352,8 @@ impl RataHqService {
         require_action(permission, action)?;
         let registry_role = context.registry_role(action)?;
 
+        self.dirty.registry = true;
+        self.dirty.pdp = true;
         let Self { registry, pdp, .. } = self;
         let admitted = context.admit_decision(pdp, action)?;
 
@@ -2268,6 +2489,7 @@ impl RataHqService {
         // for an identifier the registry just acted on — the `?` guards the invariant, not a
         // caller-reachable case.
         if to == ApplicationLifecycleState::Suspended {
+            self.dirty.sessions = true;
             let family = ratahq_authn::ApplicationId::new(target.as_str())?;
             self.sessions.revoke_application_family(
                 &family,

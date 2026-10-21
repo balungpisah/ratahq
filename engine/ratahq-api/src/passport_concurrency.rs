@@ -11,6 +11,8 @@ use std::{
 };
 
 use axum::{Router, body::Body, http::StatusCode};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use ed25519_dalek::{Signer, SigningKey};
 use ratahq_engine::{
     ExecutionArtifact, FirstPartyControlRoster, MechanismManifest, ObservationSnapshot,
     OperatorPrincipal,
@@ -25,10 +27,12 @@ use ratahq_store::{
     AtomicServiceOperationOutcome, ContributionChainHead, ContributionLedgerStore,
     ContributionProjectionPage, ContributionProjectionQuery, ContributionRecordKind,
     EngineArtifactStore, EvidenceV2Store, InMemoryStore, JournalRecord, OperationKey,
-    OperationRecord, SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore,
-    SnapshotRevision, StoreError, StoredContributionRecord, StoredServiceSnapshot,
+    OperationRecord, RegistrationArchiveRecord, SealedServiceSnapshot, ServiceOperationWrite,
+    ServiceStateStore, SnapshotRevision, StatusChallengeRecord, StoreError,
+    StoredContributionRecord, StoredServiceSnapshot,
 };
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
 use crate::{
@@ -228,6 +232,59 @@ impl ServiceStateStore for GatedStore {
         let result = self.inner.get_operation_by_id(operator, operation_id).await;
         self.gate.hold_row_read().await;
         result
+    }
+    async fn get_registration_archive(
+        &self,
+        operator: &OperatorPrincipal,
+        request_id: &str,
+    ) -> Result<Option<RegistrationArchiveRecord>, StoreError> {
+        self.inner
+            .get_registration_archive(operator, request_id)
+            .await
+    }
+    async fn registration_archives(
+        &self,
+        operator: &OperatorPrincipal,
+        application_id: &str,
+        key_id: &str,
+        verifying_key: &[u8; 32],
+    ) -> Result<Vec<RegistrationArchiveRecord>, StoreError> {
+        self.inner
+            .registration_archives(operator, application_id, key_id, verifying_key)
+            .await
+    }
+    async fn put_registration_archive(
+        &self,
+        operator: &OperatorPrincipal,
+        archive: &RegistrationArchiveRecord,
+    ) -> Result<(), StoreError> {
+        self.inner.put_registration_archive(operator, archive).await
+    }
+    async fn put_status_challenge(
+        &self,
+        operator: &OperatorPrincipal,
+        challenge: &StatusChallengeRecord,
+    ) -> Result<(), StoreError> {
+        self.inner.put_status_challenge(operator, challenge).await
+    }
+    async fn consume_status_challenge(
+        &self,
+        operator: &OperatorPrincipal,
+        challenge_id: &str,
+        now_unix_seconds: u64,
+    ) -> Result<Option<StatusChallengeRecord>, StoreError> {
+        self.inner
+            .consume_status_challenge(operator, challenge_id, now_unix_seconds)
+            .await
+    }
+    async fn get_status_challenge(
+        &self,
+        operator: &OperatorPrincipal,
+        challenge_id: &str,
+    ) -> Result<Option<StatusChallengeRecord>, StoreError> {
+        self.inner
+            .get_status_challenge(operator, challenge_id)
+            .await
     }
 }
 
@@ -710,4 +767,126 @@ async fn failed_claim_reads_fail_closed_and_retry_cleanly() {
         .unwrap();
     assert_eq!(service.lock().await.revision(), after);
     assert_eq!(replayed.result_bytes, committed.result_bytes);
+}
+
+/// Sign a status proof in the dedicated applicant-proof domain for one issued challenge.
+fn status_proof(
+    signing_key: &SigningKey,
+    application_id: &str,
+    key_id: &str,
+    challenge_id: &str,
+    nonce: &str,
+    at: u64,
+) -> String {
+    let nonce_bytes = URL_SAFE_NO_PAD
+        .decode(nonce)
+        .expect("challenge nonce decodes");
+    let header = json!({
+        "alg": "EdDSA",
+        "typ": "ratahq-registration-status+jwt",
+        "kid": key_id,
+    });
+    let claims = json!({
+        "iss": format!("client-{application_id}"),
+        "sub": format!("client-{application_id}"),
+        "aud": "ratahq-registration-status",
+        "iat": at,
+        "exp": at + 30,
+        "jti": "status-proof-lock-independence",
+        "challenge_id": challenge_id,
+        "nonce_digest": URL_SAFE_NO_PAD.encode(Sha256::digest(&nonce_bytes)),
+        "key_id": key_id,
+        "verifying_key": URL_SAFE_NO_PAD.encode(signing_key.verifying_key().to_bytes()),
+    });
+    let encoded_header = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
+    let encoded_claims = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
+    let input = format!("{encoded_header}.{encoded_claims}");
+    let signature = signing_key.sign(input.as_bytes());
+    format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes()))
+}
+
+/// Applicant status work lives in the durable store, not the single-writer service: both
+/// endpoints must complete while a concurrent caller holds the PersistedService mutex.
+#[tokio::test]
+async fn registration_status_endpoints_do_not_wait_on_service_lock() {
+    let fixture = fixture().await;
+
+    // File one registration before the lock is held so a durable archive exists for the
+    // applicant identity the challenge binds.
+    let applicant_signing_key = SigningKey::from_bytes(&[61_u8; 32]);
+    let applicant_verifying_key = applicant_signing_key.verifying_key().to_bytes();
+    let (status, _, body) = send(
+        &fixture.app,
+        command_request(
+            "/api/v1/registration-requests",
+            json!({
+                "created_at_unix_seconds": NOW,
+                "application_id": "application-status-locked",
+                "key_id": "status-locked-key",
+                "verifying_key": URL_SAFE_NO_PAD.encode(applicant_verifying_key),
+                "contact": "locked@example.test",
+                "subjects": ["status-locked-subject"],
+            }),
+            &fixture.token,
+            "status-lock-filing-key-12345",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let _held = fixture.state.shared_service().lock().await;
+
+    let (status, _, challenge) = tokio::time::timeout(
+        DEADLINE,
+        send(
+            &fixture.app,
+            request(
+                "POST",
+                "/api/v1/registration-status/challenge",
+                json!({
+                    "application_id": "application-status-locked",
+                    "key_id": "status-locked-key",
+                    "verifying_key": URL_SAFE_NO_PAD.encode(applicant_verifying_key),
+                })
+                .to_string(),
+                None,
+            ),
+        ),
+    )
+    .await
+    .expect("challenge issuance waited on the service lock");
+    assert_eq!(status, StatusCode::OK, "{challenge}");
+    let challenge_id = challenge["challenge_id"].as_str().unwrap().to_owned();
+    assert!(challenge_id.starts_with("ch_"));
+    let nonce = challenge["nonce"].as_str().unwrap().to_owned();
+
+    let proof = status_proof(
+        &applicant_signing_key,
+        "application-status-locked",
+        "status-locked-key",
+        &challenge_id,
+        &nonce,
+        NOW,
+    );
+    let (status, _, body) = tokio::time::timeout(
+        DEADLINE,
+        send(
+            &fixture.app,
+            request(
+                "POST",
+                "/api/v1/registration-status",
+                json!({
+                    "challenge_id": challenge_id,
+                    "proof": proof,
+                })
+                .to_string(),
+                None,
+            ),
+        ),
+    )
+    .await
+    .expect("status proof check waited on the service lock");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["application_id"], "application-status-locked");
+    assert_eq!(body["status"], "pending");
 }

@@ -244,7 +244,8 @@ pub use custody::{ConsumerHistoryCursorMac, EvidenceCustodyMaterial, GovernorSee
 pub use error::ServiceError;
 pub use persistence::registration_status::{
     REGISTRATION_STATUS_CHALLENGE_TTL_SECONDS, REGISTRATION_STATUS_PROOF_AUDIENCE,
-    REGISTRATION_STATUS_PROOF_TYPE, RegistrationStatusChallengeView, RegistrationStatusView,
+    REGISTRATION_STATUS_PROOF_TYPE, RegistrationStatusAuthority, RegistrationStatusChallengeView,
+    RegistrationStatusView,
 };
 pub use persistence::{
     DurableGenesisReceipt, FetchedDisputeRead, FetchedOperationRead, FetchedPassportRead,
