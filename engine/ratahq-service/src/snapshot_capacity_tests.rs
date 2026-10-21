@@ -30,7 +30,7 @@ async fn seeded() -> (PersistedService<InMemoryStore>, InMemoryStore) {
 fn grow(owner: &mut RataHqService, start: usize, count: usize) -> Result<(), ServiceError> {
     // This fixture reaches `owner.pdp`, `owner.registry`, and `owner.identity` directly rather
     // than through a tracked seam, so the checkpoint seal must not reuse anything.
-    owner.dirty = ComponentTracker::all();
+    owner.backup_all_for_test()?;
     use ratahq_tenancy::{domain as td, record, registry::RegisterApplication};
     let cap = owner.bootstrap.grant(
         ratahq_identity::event::IdentityActorRole::TenantAdministrator,

@@ -379,6 +379,10 @@ pub struct RataHqService {
     /// its flag so the candidate seal can reuse the checkpoint's bytes for untouched
     /// components instead of re-serializing and re-signing them.
     dirty: ComponentTracker,
+    /// Active checkpoint backup during [`Self::stage_command_on_checkpoint`]; `None` outside
+    /// staging. Each mutating seam snapshots its component into this backup before the first
+    /// mutation, so untouched components are neither cloned nor decoded from the checkpoint.
+    staging_backup: Option<Box<StagingBackup>>,
     custody: ServiceCustody,
     /// The established governed catalog for the served derivation boundary; `None` when no
     /// evidence custody or catalog is configured. Config-derived, never sealed — a restore
@@ -412,30 +416,14 @@ pub(crate) struct ComponentTracker {
     pub client_auth: bool,
 }
 
-impl ComponentTracker {
-    /// Mark every component dirty. Test submodules that reach a component field directly —
-    /// rather than through a tracked seam — must set this so nothing seals stale bytes.
-    #[cfg(test)]
-    pub(crate) fn all() -> Self {
-        Self {
-            identity: true,
-            sessions: true,
-            pdp: true,
-            directory: true,
-            registry: true,
-            client_auth: true,
-        }
-    }
-}
-
-/// A sealed candidate plus the exact live components it was sealed from.
+/// A sealed candidate plus the exact mutated live components it was sealed from.
 ///
 /// `unchanged` records which candidate components carry byte-identical copies of the
 /// checkpoint's sealed components. After the durable store acknowledges the candidate's
-/// revision, [`RataHqService::install_staged_candidate`] installs `components` in O(1)
-/// with no deserialization and no signature verification — except the decision point,
-/// whose process-local decision cache and event log are deliberately outside the seal:
-/// a changed `decisions` component still takes one verified decode so installed live
+/// revision, [`RataHqService::install_staged_candidate`] installs the `Some(...)` fields of
+/// `components` in O(1) with no deserialization and no signature verification — except the
+/// decision point, whose process-local decision cache and event log are deliberately outside
+/// the seal: a changed `decisions` component still takes one verified decode so installed live
 /// state continues to equal the candidate's decode exactly.
 pub(crate) struct StagedCandidate {
     pub candidate: SealedServiceState,
@@ -443,6 +431,12 @@ pub(crate) struct StagedCandidate {
     // and an unboxed `LiveComponents` would inflate the async state machine past the stack.
     pub components: Box<LiveComponents>,
     pub unchanged: ComponentTracker,
+}
+
+/// Working-copy backups captured on first mutation during [`RataHqService::stage_command_on_checkpoint`].
+struct StagingBackup {
+    checkpoint_sessions: Option<ratahq_authn::authority_snapshot::SealedAuthoritySnapshot>,
+    components: LiveComponents,
 }
 
 impl std::fmt::Debug for RataHqService {
@@ -500,6 +494,7 @@ impl RataHqService {
                 client_auth: ClientAuthAuthority::new(),
                 pending_operation: None,
                 dirty: ComponentTracker::default(),
+                staging_backup: None,
                 custody,
                 contextual_evidence,
                 history_retention_seconds,
@@ -525,8 +520,86 @@ impl RataHqService {
     }
 
     pub(crate) fn client_authority_mut(&mut self) -> &mut ClientAuthAuthority {
-        self.dirty.client_auth = true;
+        self.touch_client_auth();
         &mut self.client_auth
+    }
+
+    fn touch_identity(&mut self) {
+        if !self.dirty.identity {
+            if let Some(backup) = self.staging_backup.as_deref_mut() {
+                backup.components.identity = Some(self.identity.clone());
+            }
+            self.dirty.identity = true;
+        }
+    }
+
+    fn touch_pdp(&mut self) {
+        if !self.dirty.pdp {
+            if let Some(backup) = self.staging_backup.as_deref_mut() {
+                backup.components.pdp = Some(self.pdp.clone());
+            }
+            self.dirty.pdp = true;
+        }
+    }
+
+    fn touch_directory(&mut self) {
+        if !self.dirty.directory {
+            if let Some(backup) = self.staging_backup.as_deref_mut() {
+                backup.components.directory = Some(self.directory.clone());
+            }
+            self.dirty.directory = true;
+        }
+    }
+
+    fn touch_registry(&mut self) {
+        if !self.dirty.registry {
+            if let Some(backup) = self.staging_backup.as_deref_mut() {
+                backup.components.registry = Some(self.registry.clone());
+            }
+            self.dirty.registry = true;
+        }
+    }
+
+    fn touch_client_auth(&mut self) {
+        if !self.dirty.client_auth {
+            if let Some(backup) = self.staging_backup.as_deref_mut() {
+                backup.components.client_auth = Some(self.client_auth.clone());
+            }
+            self.dirty.client_auth = true;
+        }
+    }
+
+    /// Decode a working copy of `SessionAuthority` from the checkpoint on first session
+    /// mutation during staging, setting the live original aside in the backup.
+    fn touch_sessions(&mut self) -> Result<(), ServiceError> {
+        if !self.dirty.sessions {
+            if let Some(backup) = self.staging_backup.as_deref_mut()
+                && let Some(checkpoint_sessions) = backup.checkpoint_sessions.as_ref()
+            {
+                let sessions =
+                    decode_sessions(&self.custody, checkpoint_sessions).map_err(|error| {
+                        ServiceError::CheckpointReinstallFailed {
+                            detail: error.to_string(),
+                        }
+                    })?;
+                backup.components.sessions = Some(std::mem::replace(&mut self.sessions, sessions));
+            }
+            self.dirty.sessions = true;
+        }
+        Ok(())
+    }
+
+    /// Snapshot and mark every component dirty before a test fixture reaches component fields
+    /// directly rather than through a tracked seam.
+    #[cfg(test)]
+    pub(crate) fn backup_all_for_test(&mut self) -> Result<(), ServiceError> {
+        self.touch_identity();
+        self.touch_sessions()?;
+        self.touch_pdp();
+        self.touch_directory();
+        self.touch_registry();
+        self.touch_client_auth();
+        Ok(())
     }
 
     pub(crate) fn history_retention_seconds(&self) -> u64 {
@@ -598,7 +671,7 @@ impl RataHqService {
         &mut self,
         request: ratahq_tenancy::registry::RegisterApplication,
     ) -> Result<ratahq_tenancy::domain::ApplicationId, ServiceError> {
-        self.dirty.registry = true;
+        self.touch_registry();
         Ok(self.registry.register_application(request)?)
     }
 
@@ -606,7 +679,7 @@ impl RataHqService {
         &mut self,
         record: ratahq_tenancy::record::TenantRecord,
     ) -> Result<(), ServiceError> {
-        self.dirty.registry = true;
+        self.touch_registry();
         Ok(self.registry.register_tenant(
             record,
             ratahq_tenancy::domain::RegistryRole::TenantApplicationAdministrator,
@@ -617,7 +690,7 @@ impl RataHqService {
         &mut self,
         request: ratahq_tenancy::registry::TransitionApplication,
     ) -> Result<(), ServiceError> {
-        self.dirty.registry = true;
+        self.touch_registry();
         Ok(self.registry.transition(request)?)
     }
 
@@ -648,7 +721,7 @@ impl RataHqService {
         token: &MaintenanceToken,
     ) -> Result<&mut PolicyDecisionPoint, ServiceError> {
         self.custody.check_authority(token)?;
-        self.dirty.pdp = true;
+        self.touch_pdp();
         Ok(&mut self.pdp)
     }
 
@@ -675,7 +748,7 @@ impl RataHqService {
         token: &MaintenanceToken,
     ) -> Result<&mut ApplicationRegistry, ServiceError> {
         self.custody.check_authority(token)?;
-        self.dirty.registry = true;
+        self.touch_registry();
         Ok(&mut self.registry)
     }
 
@@ -687,7 +760,7 @@ impl RataHqService {
         token: &MaintenanceToken,
     ) -> Result<&mut SessionAuthority, ServiceError> {
         self.custody.check_authority(token)?;
-        self.dirty.sessions = true;
+        self.touch_sessions()?;
         Ok(&mut self.sessions)
     }
 
@@ -702,7 +775,7 @@ impl RataHqService {
         session_id: SessionId,
         now: UnixSeconds,
     ) -> Result<IssuedSession, ServiceError> {
-        self.dirty.sessions = true;
+        self.touch_sessions()?;
         let Self {
             sessions, custody, ..
         } = self;
@@ -729,7 +802,7 @@ impl RataHqService {
         presented: &SessionId,
         now: UnixSeconds,
     ) -> Result<(VerifiedSession, EnrolledPrincipal), ServiceError> {
-        self.dirty.sessions = true;
+        self.touch_sessions()?;
         let Self {
             sessions,
             directory,
@@ -785,8 +858,8 @@ impl RataHqService {
         require_action(permission, action)?;
         context.require_competent(action, competent)?;
 
-        self.dirty.identity = true;
-        self.dirty.pdp = true;
+        self.touch_identity();
+        self.touch_pdp();
         let Self {
             identity,
             bootstrap,
@@ -856,7 +929,7 @@ impl RataHqService {
         &mut self,
         provisioning: IdentityMembershipProvisioning,
     ) -> Result<ProvisionedMembership, ServiceError> {
-        self.dirty.identity = true;
+        self.touch_identity();
         let application =
             ratahq_identity::domain::ApplicationId::new(provisioning.application.clone())
                 .map_err(ServiceError::Identity)?;
@@ -980,7 +1053,7 @@ impl RataHqService {
         transition: ratahq_identity::MembershipTransition,
         reason_class: &str,
     ) -> Result<String, ServiceError> {
-        self.dirty.identity = true;
+        self.touch_identity();
         let membership_id = ratahq_identity::domain::MembershipId::new(membership)
             .map_err(ServiceError::Identity)?;
         let role = ratahq_identity::required_membership_roles(transition)[0];
@@ -1022,7 +1095,7 @@ impl RataHqService {
         case: &str,
         decision: ratahq_identity::DuplicateRiskDecision,
     ) -> Result<(), ServiceError> {
-        self.dirty.identity = true;
+        self.touch_identity();
         let subject = SubjectId::new(subject).map_err(|error| ServiceError::ConsumerRefused {
             code: "identity-provisioning-refused",
             detail: format!("subject is not a canonical identifier: {error}"),
@@ -1068,8 +1141,8 @@ impl RataHqService {
         )?;
         context.require_competent(action, competent)?;
 
-        self.dirty.directory = true;
-        self.dirty.pdp = true;
+        self.touch_directory();
+        self.touch_pdp();
         let Self { directory, pdp, .. } = self;
         let admitted = context.admit_decision(pdp, action)?;
         let obligations = admitted.obligations().clone();
@@ -1133,8 +1206,8 @@ impl RataHqService {
         binding: SubjectBindingHandle,
         principal: EnrolledPrincipal,
     ) -> Result<(), ServiceError> {
-        self.dirty.directory = true;
-        self.dirty.pdp = true;
+        self.touch_directory();
+        self.touch_pdp();
         if !self.directory.is_empty() {
             return Err(ServiceError::EnrolmentRefused {
                 detail: "the genesis seam is closed once any principal is enrolled".to_owned(),
@@ -1350,44 +1423,59 @@ impl RataHqService {
     }
 
     /// Stage one command exactly as [`Self::stage_command`] does, without re-sealing or
-    /// re-decoding the checkpoint.
+    /// re-decoding untouched checkpoint components.
     ///
     /// `checkpoint` must be the sealed state at the current durable revision whose verified
     /// decode every live component equals; the persistence wrapper keeps that sealed state for
-    /// exactly this purpose. The live components are copied before the command runs — clones
-    /// of the five `Clone` components, and a fresh verified decode of the checkpoint's session
-    /// authority, which is deliberately not `Clone` — so the command mutates copies that equal
-    /// the checkpoint's decode. Every mutating seam marks its component in `self.dirty`, so
-    /// the candidate seal reuses the checkpoint's signed bytes for untouched components
-    /// instead of serializing and signing them again. The mutated working copies are then
-    /// swapped aside while the untouched originals go back in, so live memory is back at the
-    /// checkpoint on every return path as with [`Self::stage_command`], and the returned
-    /// [`StagedCandidate`] installs in O(1) once the durable write acknowledges.
+    /// exactly this purpose. Each mutating seam captures a backup of its component on first
+    /// mutation — cloning a `Clone` component, or decoding `checkpoint.sessions` for the
+    /// non-`Clone` session authority — and marks its flag in `self.dirty`. Untouched
+    /// components are never cloned, decoded, re-serialized, or re-signed. The mutated working
+    /// copies are then swapped aside while the checkpoint originals return to `self`, so live
+    /// memory is back at the checkpoint on every return path as with [`Self::stage_command`],
+    /// and the returned [`StagedCandidate`] installs in O(1) once the durable write
+    /// acknowledges.
     pub(crate) fn stage_command_on_checkpoint<Outcome>(
         &mut self,
-        checkpoint: &SealedServiceState,
+        checkpoint: &mut SealedServiceState,
         candidate_revision: ratahq_store::SnapshotRevision,
         command: impl FnOnce(&mut Self) -> Result<Outcome, ServiceError>,
     ) -> Result<(Outcome, StagedCandidate, Option<PendingOperation>), ServiceError> {
-        // Refuse incompatible checkpoints before copying authority or verifying sessions.
+        // Refuse incompatible checkpoints before running the command.
         checkpoint.check_capacity(crate::snapshot_capacity::MAX_AUTHORITY_BYTES)?;
-        let live = self.detach_live_components(checkpoint)?;
         self.dirty = ComponentTracker::default();
         self.pending_operation = None;
+        let placeholder_sessions = ratahq_authn::authority_snapshot::SealedAuthoritySnapshot {
+            snapshot: Vec::new(),
+            signature_hex: String::new(),
+        };
+        self.staging_backup = Some(Box::new(StagingBackup {
+            checkpoint_sessions: Some(std::mem::replace(
+                &mut checkpoint.sessions,
+                placeholder_sessions,
+            )),
+            components: LiveComponents::default(),
+        }));
         let expected_record_count = self.client_auth.contribution_record_count();
         let genesis_before = self.registry.genesis_disposition().cloned();
 
         let outcome = match command(self) {
             Ok(outcome) => outcome,
             Err(error) => {
-                self.reattach_live_components(live);
+                self.rollback_staging_backup(checkpoint);
                 return Err(error);
             }
         };
 
         if self.registry.genesis_disposition() != genesis_before.as_ref() {
-            self.reattach_live_components(live);
+            self.rollback_staging_backup(checkpoint);
             return Err(ServiceError::GenesisDispositionChanged);
+        }
+
+        if let Some(backup) = self.staging_backup.as_deref_mut()
+            && let Some(sessions) = backup.checkpoint_sessions.take()
+        {
+            checkpoint.sessions = sessions;
         }
 
         let dirty = self.dirty;
@@ -1395,7 +1483,7 @@ impl RataHqService {
             match self.seal_from_checkpoint(checkpoint, dirty, candidate_revision) {
                 Ok(sealed) => sealed,
                 Err(error) => {
-                    self.reattach_live_components(live);
+                    self.rollback_staging_backup(checkpoint);
                     return Err(error);
                 }
             };
@@ -1408,7 +1496,7 @@ impl RataHqService {
             }
             None if records.is_empty() => None,
             None => {
-                self.reattach_live_components(live);
+                self.rollback_staging_backup(checkpoint);
                 return Err(ServiceError::PersistenceFailed {
                     detail: "contribution records require an atomic operation publication"
                         .to_owned(),
@@ -1418,12 +1506,12 @@ impl RataHqService {
         // Swap, not discard: the checkpoint components return to live memory exactly as the
         // error paths above leave them, while the mutated working copies ride along inside
         // the staged candidate for the O(1) install after durable acknowledgement.
-        let components = self.swap_live_components(live);
+        let components = self.take_staged_components();
         Ok((
             outcome,
             StagedCandidate {
                 candidate,
-                components: Box::new(components),
+                components,
                 unchanged,
             },
             pending_operation,
@@ -1547,68 +1635,82 @@ impl RataHqService {
         Ok((candidate, unchanged))
     }
 
-    /// Put working copies in place of the live components and return the originals.
-    ///
-    /// The session authority copy is decoded from the checkpoint rather than cloned. A decode
-    /// failure changes nothing live, but means the checkpoint no longer reproduces live
-    /// memory, so it reports as [`ServiceError::CheckpointReinstallFailed`] and poisons.
-    fn detach_live_components(
-        &mut self,
-        checkpoint: &SealedServiceState,
-    ) -> Result<LiveComponents, ServiceError> {
-        let sessions = decode_sessions(&self.custody, &checkpoint.sessions).map_err(|error| {
-            ServiceError::CheckpointReinstallFailed {
-                detail: error.to_string(),
+    /// Reinstate any checkpoint originals captured in [`Self::staging_backup`], discarding the
+    /// mutated working copies together with any transaction-local pending records.
+    fn rollback_staging_backup(&mut self, checkpoint: &mut SealedServiceState) {
+        if let Some(backup) = self.staging_backup.take() {
+            if let Some(checkpoint_sessions) = backup.checkpoint_sessions {
+                checkpoint.sessions = checkpoint_sessions;
             }
-        })?;
-        Ok(LiveComponents {
-            identity: self.identity.clone(),
-            sessions: std::mem::replace(&mut self.sessions, sessions),
-            pdp: self.pdp.clone(),
-            directory: self.directory.clone(),
-            registry: self.registry.clone(),
-            client_auth: self.client_auth.clone(),
-        })
-    }
-
-    /// Reinstate the originals taken by [`Self::detach_live_components`], discarding the
-    /// working copies together with any transaction-local pending records.
-    fn reattach_live_components(&mut self, live: LiveComponents) {
-        let LiveComponents {
-            identity,
-            sessions,
-            pdp,
-            directory,
-            registry,
-            client_auth,
-        } = live;
-        self.identity = identity;
-        self.sessions = sessions;
-        self.pdp = pdp;
-        self.directory = directory;
-        self.registry = registry;
-        self.client_auth.discard_pending();
-        self.client_auth = client_auth;
+            let LiveComponents {
+                identity,
+                sessions,
+                pdp,
+                directory,
+                registry,
+                client_auth,
+            } = backup.components;
+            if let Some(identity) = identity {
+                self.identity = identity;
+            }
+            if let Some(sessions) = sessions {
+                self.sessions = sessions;
+            }
+            if let Some(pdp) = pdp {
+                self.pdp = pdp;
+            }
+            if let Some(directory) = directory {
+                self.directory = directory;
+            }
+            if let Some(registry) = registry {
+                self.registry = registry;
+            }
+            self.client_auth.discard_pending();
+            if let Some(client_auth) = client_auth {
+                self.client_auth = client_auth;
+            }
+        } else {
+            self.client_auth.discard_pending();
+        }
         self.pending_operation = None;
+        self.dirty = ComponentTracker::default();
     }
 
-    /// Reinstate the originals taken by [`Self::detach_live_components`] and return the
-    /// working copies that replaced them.
+    /// Reinstate the checkpoint originals captured in [`Self::staging_backup`] and return the
+    /// mutated working copies that replaced them.
     ///
     /// Used on the success path of [`Self::stage_command_on_checkpoint`]: live memory goes
     /// back to the checkpoint while the durable write is awaited, and the returned working
     /// copies — already mutated by the command — ride inside the staged candidate so the
     /// acknowledged install needs no decode.
-    fn swap_live_components(&mut self, mut live: LiveComponents) -> LiveComponents {
-        std::mem::swap(&mut self.identity, &mut live.identity);
-        std::mem::swap(&mut self.sessions, &mut live.sessions);
-        std::mem::swap(&mut self.pdp, &mut live.pdp);
-        std::mem::swap(&mut self.directory, &mut live.directory);
-        std::mem::swap(&mut self.registry, &mut live.registry);
-        std::mem::swap(&mut self.client_auth, &mut live.client_auth);
+    fn take_staged_components(&mut self) -> Box<LiveComponents> {
+        let mut components = self
+            .staging_backup
+            .take()
+            .map(|backup| Box::new(backup.components))
+            .unwrap_or_default();
+        if let Some(identity) = components.identity.as_mut() {
+            std::mem::swap(&mut self.identity, identity);
+        }
+        if let Some(sessions) = components.sessions.as_mut() {
+            std::mem::swap(&mut self.sessions, sessions);
+        }
+        if let Some(pdp) = components.pdp.as_mut() {
+            std::mem::swap(&mut self.pdp, pdp);
+        }
+        if let Some(directory) = components.directory.as_mut() {
+            std::mem::swap(&mut self.directory, directory);
+        }
+        if let Some(registry) = components.registry.as_mut() {
+            std::mem::swap(&mut self.registry, registry);
+        }
+        if let Some(client_auth) = components.client_auth.as_mut() {
+            std::mem::swap(&mut self.client_auth, client_auth);
+        }
         self.client_auth.discard_pending();
         self.pending_operation = None;
-        live
+        self.dirty = ComponentTracker::default();
+        components
     }
 
     /// Install a candidate staged by [`Self::stage_command_on_checkpoint`] after its durable
@@ -1658,27 +1760,38 @@ impl RataHqService {
             client_auth,
         } = *components;
 
-        if !unchanged.identity {
+        if !unchanged.identity
+            && let Some(identity) = identity
+        {
             self.identity = identity;
         }
-        if !unchanged.sessions {
+        if !unchanged.sessions
+            && let Some(sessions) = sessions
+        {
             self.sessions = sessions;
         }
         if let Some(pdp) = pdp {
             self.pdp = pdp;
         }
-        if !unchanged.directory {
+        if !unchanged.directory
+            && let Some(directory) = directory
+        {
             self.directory = directory;
         }
-        if !unchanged.registry {
+        if !unchanged.registry
+            && let Some(registry) = registry
+        {
             self.registry = registry;
         }
         self.client_auth.discard_pending();
-        if !unchanged.client_auth {
+        if !unchanged.client_auth
+            && let Some(client_auth) = client_auth
+        {
             self.client_auth = client_auth;
         }
         self.pending_operation = None;
         self.dirty = ComponentTracker::default();
+        self.staging_backup = None;
         Ok(candidate)
     }
 
@@ -1742,6 +1855,7 @@ impl RataHqService {
         // Pending operation bytes are transaction-local and are never sealed into authority.
         self.pending_operation = None;
         self.dirty = ComponentTracker::default();
+        self.staging_backup = None;
         Ok(())
     }
 
@@ -1837,6 +1951,7 @@ impl RataHqService {
             client_auth: verified.client_auth,
             pending_operation: None,
             dirty: ComponentTracker::default(),
+            staging_backup: None,
             custody,
             contextual_evidence,
             history_retention_seconds,
@@ -1929,14 +2044,16 @@ impl VerifiedComposite {
     }
 }
 
-/// The live authoritative components set aside while a command runs on working copies.
+/// The mutated working copies captured during [`RataHqService::stage_command_on_checkpoint`].
+/// Untouched components remain `None` so staging never clones or decodes them.
+#[derive(Default)]
 pub(crate) struct LiveComponents {
-    pub identity: IdentityRegister,
-    pub sessions: SessionAuthority,
-    pub pdp: PolicyDecisionPoint,
-    pub directory: PrincipalDirectory,
-    pub registry: ApplicationRegistry,
-    pub client_auth: ClientAuthAuthority,
+    pub identity: Option<IdentityRegister>,
+    pub sessions: Option<SessionAuthority>,
+    pub pdp: Option<PolicyDecisionPoint>,
+    pub directory: Option<PrincipalDirectory>,
+    pub registry: Option<ApplicationRegistry>,
+    pub client_auth: Option<ClientAuthAuthority>,
 }
 
 fn parse_verified_directory(
@@ -2352,8 +2469,8 @@ impl RataHqService {
         require_action(permission, action)?;
         let registry_role = context.registry_role(action)?;
 
-        self.dirty.registry = true;
-        self.dirty.pdp = true;
+        self.touch_registry();
+        self.touch_pdp();
         let Self { registry, pdp, .. } = self;
         let admitted = context.admit_decision(pdp, action)?;
 
@@ -2489,7 +2606,7 @@ impl RataHqService {
         // for an identifier the registry just acted on — the `?` guards the invariant, not a
         // caller-reachable case.
         if to == ApplicationLifecycleState::Suspended {
-            self.dirty.sessions = true;
+            self.touch_sessions()?;
             let family = ratahq_authn::ApplicationId::new(target.as_str())?;
             self.sessions.revoke_application_family(
                 &family,

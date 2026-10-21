@@ -432,6 +432,81 @@ impl<S: Store, T> PreparedOperationRead<S, T> {
     }
 }
 
+/// An authorized, instance-bound business-history page read (consumer or management scope).
+/// Fetching owns no service borrow or lock.
+pub struct PreparedHistoryRead<S: Store> {
+    store: Arc<S>,
+    operator: ratahq_engine::OperatorPrincipal,
+    presented_token: String,
+    required_scope: &'static str,
+    workload: crate::client_auth::AuthorizedWorkload,
+    scope: ratahq_store::HistoryScope,
+    query: ratahq_store::BusinessHistoryQuery,
+}
+
+/// A fetched business-history page that is released only after reauthorization by the same instance.
+pub struct FetchedHistoryRead<S: Store> {
+    prepared: PreparedHistoryRead<S>,
+    outcome: Result<ratahq_store::BusinessHistoryPage, ServiceError>,
+}
+
+impl<S: Store> PreparedHistoryRead<S> {
+    /// Run the store lookup outside the service mutex. Failures stay opaque until finalize.
+    pub async fn fetch(self) -> FetchedHistoryRead<S> {
+        let outcome = self
+            .store
+            .business_history(&self.operator, &self.query)
+            .await
+            .map_err(|error| ServiceError::DurableStateUnreadable {
+                detail: error.to_string(),
+            });
+        FetchedHistoryRead {
+            prepared: self,
+            outcome,
+        }
+    }
+}
+
+/// An authorized, instance-bound business-history detail read (consumer or management scope).
+pub struct PreparedHistoryDetailRead<S: Store> {
+    store: Arc<S>,
+    operator: ratahq_engine::OperatorPrincipal,
+    presented_token: String,
+    required_scope: &'static str,
+    workload: crate::client_auth::AuthorizedWorkload,
+    scope: ratahq_store::HistoryScope,
+    event_id: String,
+    retention_before_unix_seconds: u64,
+}
+
+/// A fetched business-history detail row that is released only after reauthorization by the same instance.
+pub struct FetchedHistoryDetailRead<S: Store> {
+    prepared: PreparedHistoryDetailRead<S>,
+    outcome: Result<Option<ratahq_store::BusinessHistoryEvent>, ServiceError>,
+}
+
+impl<S: Store> PreparedHistoryDetailRead<S> {
+    /// Run the store lookup outside the service mutex. Failures stay opaque until finalize.
+    pub async fn fetch(self) -> FetchedHistoryDetailRead<S> {
+        let outcome = self
+            .store
+            .business_history_detail(
+                &self.operator,
+                &self.scope,
+                &self.event_id,
+                self.retention_before_unix_seconds,
+            )
+            .await
+            .map_err(|error| ServiceError::DurableStateUnreadable {
+                detail: error.to_string(),
+            });
+        FetchedHistoryDetailRead {
+            prepared: self,
+            outcome,
+        }
+    }
+}
+
 /// An authorized, instance-bound reliability derivation: the workload and governed inputs
 /// were frozen under the service lock; the ledger read runs outside it.
 pub struct PreparedReliabilityDerivation<S: Store> {
@@ -1217,33 +1292,39 @@ impl<S: Store> PersistedService<S> {
         request: BusinessHistoryRequest,
         now: u64,
     ) -> Result<BusinessHistoryPageView, ServiceError> {
+        let prepared = self.prepare_consumer_business_history(presented_token, request, now)?;
+        let fetched = prepared.fetch().await;
+        self.finalize_business_history_read(fetched, now)
+    }
+
+    pub fn prepare_consumer_business_history(
+        &self,
+        presented_token: &str,
+        request: BusinessHistoryRequest,
+        now: u64,
+    ) -> Result<PreparedHistoryRead<S>, ServiceError> {
         self.ensure_not_poisoned()?;
         let workload =
             self.service
                 .authorize(presented_token, crate::consumer::SUBMISSION_SCOPE, now)?;
         let scope = ratahq_store::HistoryScope::Workload {
-            client_id: workload.client_id,
-            application_id: workload.application_id,
-            tenant_id: workload.tenant_id,
+            client_id: workload.client_id.clone(),
+            application_id: workload.application_id.clone(),
+            tenant_id: workload.tenant_id.clone(),
         };
         let query = business_history_query(
             request,
             scope.clone(),
             now.saturating_sub(self.service.history_retention_seconds()),
         )?;
-        let page = self
-            .store
-            .business_history(&self.operator, &query)
-            .await
-            .map_err(|error| ServiceError::DurableStateUnreadable {
-                detail: error.to_string(),
-            })?;
-        Ok(BusinessHistoryPageView {
-            events: page.events,
-            next_cursor_position: page.next_cursor_position,
-            upper_revision: page.upper_revision,
-            retention_before_unix_seconds: page.retention_before_unix_seconds,
+        Ok(PreparedHistoryRead {
+            store: Arc::clone(&self.store),
+            operator: self.operator.clone(),
+            presented_token: presented_token.to_owned(),
+            required_scope: crate::consumer::SUBMISSION_SCOPE,
+            workload,
             scope,
+            query,
         })
     }
 
@@ -1253,26 +1334,38 @@ impl<S: Store> PersistedService<S> {
         event_id: &str,
         now: u64,
     ) -> Result<Option<ratahq_store::BusinessHistoryEvent>, ServiceError> {
+        let prepared =
+            self.prepare_consumer_business_history_detail(presented_token, event_id, now)?;
+        let fetched = prepared.fetch().await;
+        self.finalize_business_history_detail_read(fetched, now)
+    }
+
+    pub fn prepare_consumer_business_history_detail(
+        &self,
+        presented_token: &str,
+        event_id: &str,
+        now: u64,
+    ) -> Result<PreparedHistoryDetailRead<S>, ServiceError> {
         self.ensure_not_poisoned()?;
         let workload =
             self.service
                 .authorize(presented_token, crate::consumer::SUBMISSION_SCOPE, now)?;
         let scope = ratahq_store::HistoryScope::Workload {
-            client_id: workload.client_id,
-            application_id: workload.application_id,
-            tenant_id: workload.tenant_id,
+            client_id: workload.client_id.clone(),
+            application_id: workload.application_id.clone(),
+            tenant_id: workload.tenant_id.clone(),
         };
-        self.store
-            .business_history_detail(
-                &self.operator,
-                &scope,
-                event_id,
-                now.saturating_sub(self.service.history_retention_seconds()),
-            )
-            .await
-            .map_err(|error| ServiceError::DurableStateUnreadable {
-                detail: error.to_string(),
-            })
+        Ok(PreparedHistoryDetailRead {
+            store: Arc::clone(&self.store),
+            operator: self.operator.clone(),
+            presented_token: presented_token.to_owned(),
+            required_scope: crate::consumer::SUBMISSION_SCOPE,
+            workload,
+            scope,
+            event_id: event_id.to_owned(),
+            retention_before_unix_seconds: now
+                .saturating_sub(self.service.history_retention_seconds()),
+        })
     }
 
     pub async fn management_business_history(
@@ -1281,31 +1374,37 @@ impl<S: Store> PersistedService<S> {
         request: BusinessHistoryRequest,
         now: u64,
     ) -> Result<BusinessHistoryPageView, ServiceError> {
+        let prepared = self.prepare_management_business_history(presented_token, request, now)?;
+        let fetched = prepared.fetch().await;
+        self.finalize_business_history_read(fetched, now)
+    }
+
+    pub fn prepare_management_business_history(
+        &self,
+        presented_token: &str,
+        request: BusinessHistoryRequest,
+        now: u64,
+    ) -> Result<PreparedHistoryRead<S>, ServiceError> {
         self.ensure_not_poisoned()?;
         let manager =
             self.service
                 .authorize(presented_token, crate::consumer::MANAGEMENT_SCOPE, now)?;
         let scope = ratahq_store::HistoryScope::Tenant {
-            tenant_id: manager.tenant_id,
+            tenant_id: manager.tenant_id.clone(),
         };
         let query = business_history_query(
             request,
             scope.clone(),
             now.saturating_sub(self.service.history_retention_seconds()),
         )?;
-        let page = self
-            .store
-            .business_history(&self.operator, &query)
-            .await
-            .map_err(|error| ServiceError::DurableStateUnreadable {
-                detail: error.to_string(),
-            })?;
-        Ok(BusinessHistoryPageView {
-            events: page.events,
-            next_cursor_position: page.next_cursor_position,
-            upper_revision: page.upper_revision,
-            retention_before_unix_seconds: page.retention_before_unix_seconds,
+        Ok(PreparedHistoryRead {
+            store: Arc::clone(&self.store),
+            operator: self.operator.clone(),
+            presented_token: presented_token.to_owned(),
+            required_scope: crate::consumer::MANAGEMENT_SCOPE,
+            workload: manager,
             scope,
+            query,
         })
     }
 
@@ -1315,24 +1414,107 @@ impl<S: Store> PersistedService<S> {
         event_id: &str,
         now: u64,
     ) -> Result<Option<ratahq_store::BusinessHistoryEvent>, ServiceError> {
+        let prepared =
+            self.prepare_management_business_history_detail(presented_token, event_id, now)?;
+        let fetched = prepared.fetch().await;
+        self.finalize_business_history_detail_read(fetched, now)
+    }
+
+    pub fn prepare_management_business_history_detail(
+        &self,
+        presented_token: &str,
+        event_id: &str,
+        now: u64,
+    ) -> Result<PreparedHistoryDetailRead<S>, ServiceError> {
         self.ensure_not_poisoned()?;
         let manager =
             self.service
                 .authorize(presented_token, crate::consumer::MANAGEMENT_SCOPE, now)?;
         let scope = ratahq_store::HistoryScope::Tenant {
-            tenant_id: manager.tenant_id,
+            tenant_id: manager.tenant_id.clone(),
         };
-        self.store
-            .business_history_detail(
-                &self.operator,
-                &scope,
-                event_id,
-                now.saturating_sub(self.service.history_retention_seconds()),
-            )
-            .await
-            .map_err(|error| ServiceError::DurableStateUnreadable {
-                detail: error.to_string(),
-            })
+        Ok(PreparedHistoryDetailRead {
+            store: Arc::clone(&self.store),
+            operator: self.operator.clone(),
+            presented_token: presented_token.to_owned(),
+            required_scope: crate::consumer::MANAGEMENT_SCOPE,
+            workload: manager,
+            scope,
+            event_id: event_id.to_owned(),
+            retention_before_unix_seconds: now
+                .saturating_sub(self.service.history_retention_seconds()),
+        })
+    }
+
+    /// Reauthorize with a freshly sampled trusted time before releasing a fetched history page.
+    pub fn finalize_business_history_read(
+        &self,
+        fetched: FetchedHistoryRead<S>,
+        now: u64,
+    ) -> Result<BusinessHistoryPageView, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let prepared = fetched.prepared;
+        if !Arc::ptr_eq(&self.store, &prepared.store) || self.operator != prepared.operator {
+            return Err(ServiceError::DurableStateUnreadable {
+                detail: "history read belongs to a different service instance".to_owned(),
+            });
+        }
+        let workload =
+            self.service
+                .authorize(&prepared.presented_token, prepared.required_scope, now)?;
+        if (
+            &workload.client_id,
+            &workload.application_id,
+            &workload.tenant_id,
+        ) != (
+            &prepared.workload.client_id,
+            &prepared.workload.application_id,
+            &prepared.workload.tenant_id,
+        ) {
+            return Err(ServiceError::DurableStateUnreadable {
+                detail: "history authorization changed its workload during fetch".to_owned(),
+            });
+        }
+        let page = fetched.outcome?;
+        Ok(BusinessHistoryPageView {
+            events: page.events,
+            next_cursor_position: page.next_cursor_position,
+            upper_revision: page.upper_revision,
+            retention_before_unix_seconds: page.retention_before_unix_seconds,
+            scope: prepared.scope,
+        })
+    }
+
+    /// Reauthorize with a freshly sampled trusted time before releasing a fetched history detail row.
+    pub fn finalize_business_history_detail_read(
+        &self,
+        fetched: FetchedHistoryDetailRead<S>,
+        now: u64,
+    ) -> Result<Option<ratahq_store::BusinessHistoryEvent>, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let prepared = fetched.prepared;
+        if !Arc::ptr_eq(&self.store, &prepared.store) || self.operator != prepared.operator {
+            return Err(ServiceError::DurableStateUnreadable {
+                detail: "history detail read belongs to a different service instance".to_owned(),
+            });
+        }
+        let workload =
+            self.service
+                .authorize(&prepared.presented_token, prepared.required_scope, now)?;
+        if (
+            &workload.client_id,
+            &workload.application_id,
+            &workload.tenant_id,
+        ) != (
+            &prepared.workload.client_id,
+            &prepared.workload.application_id,
+            &prepared.workload.tenant_id,
+        ) {
+            return Err(ServiceError::DurableStateUnreadable {
+                detail: "history detail authorization changed its workload during fetch".to_owned(),
+            });
+        }
+        fetched.outcome
     }
 
     pub fn management_client_inventory(
@@ -1490,54 +1672,78 @@ impl<S: Store> PersistedService<S> {
         let prepared =
             self.service
                 .prepare_contribution_lifecycle_event(presented_token, command, now)?;
-        if let Some(original) = self.existing_consumer_operation(&prepared, now).await? {
-            return Ok(original);
-        }
         let claim_key = contribution_key(
             prepared.workload(),
             &prepared.command().event.target_claim_id,
         );
         let event_key = contribution_key(prepared.workload(), &prepared.command().event.event_id);
-        let claim = self
-            .store
-            .latest_contribution_record(&self.operator, ContributionRecordKind::Claim, &claim_key)
-            .await
-            .map_err(|error| ServiceError::DurableStateUnreadable {
-                detail: error.to_string(),
-            })?;
-        let event = if claim.is_some() {
-            self.store
-                .latest_contribution_record(
+        let replacement_key = (prepared.command().event.kind
+            == crate::consumer::ContributionLifecycleKind::Supersession)
+            .then(|| {
+                prepared
+                    .command()
+                    .event
+                    .replacement_claim_id
+                    .as_deref()
+                    .map(|replacement_id| contribution_key(prepared.workload(), replacement_id))
+            })
+            .flatten();
+        // Overlap the receipt lookup with the claim, event, and optional replacement-claim
+        // lookups so a lifecycle submission holds the single-writer service lock for one store
+        // round-trip instead of up to four. Sequential error precedence is preserved: receipt
+        // outcome first, then target claim, then event (only when claim exists), then
+        // replacement claim (only when claim exists and event is absent).
+        let (existing, (claim_outcome, (event_outcome, replacement_outcome))) = join_reads(
+            self.existing_consumer_operation(&prepared, now),
+            join_reads(
+                self.store.latest_contribution_record(
                     &self.operator,
-                    ContributionRecordKind::Event,
-                    &event_key,
-                )
-                .await
-                .map_err(|error| ServiceError::DurableStateUnreadable {
-                    detail: error.to_string(),
-                })?
+                    ContributionRecordKind::Claim,
+                    &claim_key,
+                ),
+                join_reads(
+                    self.store.latest_contribution_record(
+                        &self.operator,
+                        ContributionRecordKind::Event,
+                        &event_key,
+                    ),
+                    async {
+                        match &replacement_key {
+                            Some(key) => Some(
+                                self.store
+                                    .latest_contribution_record(
+                                        &self.operator,
+                                        ContributionRecordKind::Claim,
+                                        key,
+                                    )
+                                    .await,
+                            ),
+                            None => None,
+                        }
+                    },
+                ),
+            ),
+        )
+        .await;
+        if let Some(original) = existing? {
+            return Ok(original);
+        }
+        let claim = claim_outcome.map_err(|error| ServiceError::DurableStateUnreadable {
+            detail: error.to_string(),
+        })?;
+        let event = if claim.is_some() {
+            event_outcome.map_err(|error| ServiceError::DurableStateUnreadable {
+                detail: error.to_string(),
+            })?
         } else {
             None
         };
-        let replacement_claim = if claim.is_some()
-            && event.is_none()
-            && prepared.command().event.kind
-                == crate::consumer::ContributionLifecycleKind::Supersession
-        {
-            if let Some(replacement_id) = &prepared.command().event.replacement_claim_id {
-                let replacement_key = contribution_key(prepared.workload(), replacement_id);
-                self.store
-                    .latest_contribution_record(
-                        &self.operator,
-                        ContributionRecordKind::Claim,
-                        &replacement_key,
-                    )
-                    .await
-                    .map_err(|error| ServiceError::DurableStateUnreadable {
-                        detail: error.to_string(),
-                    })?
-            } else {
-                None
+        let replacement_claim = if claim.is_some() && event.is_none() {
+            match replacement_outcome {
+                Some(outcome) => outcome.map_err(|error| ServiceError::DurableStateUnreadable {
+                    detail: error.to_string(),
+                })?,
+                None => None,
             }
         } else {
             None
@@ -1767,7 +1973,7 @@ impl<S: Store> PersistedService<S> {
                 pending_operation: Option<crate::service::PendingOperation>,
             },
         }
-        let staged = match &self.checkpoint {
+        let staged = match &mut self.checkpoint {
             Some(checkpoint) => self
                 .service
                 .stage_command_on_checkpoint(checkpoint, candidate_revision, command)

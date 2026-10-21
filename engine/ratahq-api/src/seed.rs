@@ -8,12 +8,13 @@
 //! provisioned by a membership declaration in the same seed file; the derived handle comes
 //! from that declaration's provisioning receipt, never from the document or a stored lookup.
 //!
-//! Ordering: memberships commit one at a time and roster publication is a separate write, so
-//! a `seed` run is not atomic — re-running the same file re-commits already-provisioned
-//! memberships (each returns its derived handle unchanged) and then replays the roster
-//! publication, which the store accepts only when `roster_version` still strictly advances.
+//! Ordering: all memberships in a `seed` file commit in one batch and roster publication is
+//! a separate write, so a `seed` run is two durable steps at most — re-running the same file
+//! re-commits already-provisioned memberships (each returns its derived handle unchanged)
+//! and then replays the roster publication, which the store accepts only when
+//! `roster_version` still strictly advances.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ed25519_dalek::{Signer, SigningKey};
 use ratahq_service::{
@@ -34,6 +35,13 @@ const SEED_MAX_BYTES: u64 = 1024 * 1024;
 /// Bound on the same bounded runtime-readiness/least-privilege audit `serve` runs; seeding
 /// never bypasses it.
 const SEED_AUDIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const SUMMARY_FILE: &str = "bootstrap-summary.json";
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct SeedOptions {
+    pub file: PathBuf,
+    pub bootstrap_summary: Option<PathBuf>,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -110,14 +118,23 @@ pub(crate) fn find_provisioned<'a>(
     })
 }
 
-/// Provision every listed membership through the trusted commit channel, publish the optional
-/// roster under custody's own governor key, and print one JSON receipt: each derived handle,
-/// and the published roster version when present.
-pub(crate) async fn seed(runtime: LoadedRuntime, path: &Path) -> Result<(), &'static str> {
-    let seed = read_seed(path)?;
+/// Provision every listed membership in one batch through the trusted commit channel,
+/// publish the optional roster under custody's own governor key, record derived handles in
+/// `bootstrap-summary.json` when present (or explicitly supplied), and print one JSON
+/// receipt: each derived handle, and the published roster version when present.
+pub(crate) async fn seed(
+    runtime: LoadedRuntime,
+    options: &SeedOptions,
+) -> Result<(), &'static str> {
+    let seed = read_seed(&options.file)?;
     if seed.memberships.is_empty() && seed.continuity_roster.is_none() {
         return Err("seed file declares nothing to do");
     }
+    let mut explicit_summary = match &options.bootstrap_summary {
+        Some(path) => Some((path.as_path(), read_bootstrap_summary_file(path)?)),
+        None => None,
+    };
+    let config_path = runtime.config_path.clone();
     let evidence_custody = runtime.service_config.custody.evidence.clone();
     let store = PostgresStore::connect_runtime(&runtime.database_url)
         .await
@@ -145,30 +162,9 @@ pub(crate) async fn seed(runtime: LoadedRuntime, path: &Path) -> Result<(), &'st
         .await
         .map_err(|_| "durable genesis failed")?;
 
-    let mut provisioned: Vec<Value> = Vec::with_capacity(seed.memberships.len());
-    for membership in &seed.memberships {
-        let provisioning = IdentityMembershipProvisioning {
-            application: membership.application.clone(),
-            tenant: membership.tenant.clone(),
-            subject: membership.subject.clone(),
-            participation_epoch: membership.participation_epoch.clone(),
-            account_user: membership.account_user.clone(),
-        };
-        let application = membership.application.clone();
-        let subject = membership.subject.clone();
-        let outcome = service
-            .commit(move |owner| owner.provision_identity_membership(provisioning))
-            .await
-            .map_err(|_| "membership provisioning failed")?;
-        provisioned.push(serde_json::json!({
-            "application": application,
-            "subject": subject,
-            "tenant": membership.tenant.clone(),
-            "membership": outcome.membership,
-            "handle": outcome.handle,
-        }));
-    }
-
+    let provisioned = provision_memberships(&mut service, &seed.memberships)
+        .await
+        .map_err(|_| "membership provisioning failed")?;
     let roster_report = match &seed.continuity_roster {
         None => Value::Null,
         Some(roster) => {
@@ -236,10 +232,146 @@ pub(crate) async fn seed(runtime: LoadedRuntime, path: &Path) -> Result<(), &'st
         "continuity_roster": roster_report,
     }))
     .map_err(|_| "seed receipt encoding failed")?;
+
+    if let Some((summary_path, mut summary)) = explicit_summary.take() {
+        apply_provisioned_to_summary(&mut summary, &provisioned)?;
+        write_bootstrap_summary_file(summary_path, &summary)?;
+    } else if let Some(parent) = config_path.parent() {
+        let default_summary = parent.join(SUMMARY_FILE);
+        if default_summary.is_file() {
+            let _ = update_bootstrap_summary_file(&default_summary, &provisioned);
+        }
+    }
+
     println!("{output}");
     Ok(())
 }
 
+/// Provision all declared memberships in a single `PersistedService::commit` so seeding `K`
+/// memberships seals and persists one snapshot instead of `K`.
+pub(crate) async fn provision_memberships<S: ratahq_store::Store>(
+    service: &mut ratahq_service::PersistedService<S>,
+    memberships: &[SeedMembership],
+) -> Result<Vec<Value>, ratahq_service::ServiceError> {
+    if memberships.is_empty() {
+        return Ok(Vec::new());
+    }
+    let batch: Vec<(String, String, String, IdentityMembershipProvisioning)> = memberships
+        .iter()
+        .map(|membership| {
+            (
+                membership.application.clone(),
+                membership.subject.clone(),
+                membership.tenant.clone(),
+                IdentityMembershipProvisioning {
+                    application: membership.application.clone(),
+                    tenant: membership.tenant.clone(),
+                    subject: membership.subject.clone(),
+                    participation_epoch: membership.participation_epoch.clone(),
+                    account_user: membership.account_user.clone(),
+                },
+            )
+        })
+        .collect();
+    service
+        .commit(move |owner| {
+            let mut provisioned = Vec::with_capacity(batch.len());
+            for (application, subject, tenant, provisioning) in batch {
+                let outcome = owner.provision_identity_membership(provisioning)?;
+                provisioned.push(serde_json::json!({
+                    "application": application,
+                    "subject": subject,
+                    "tenant": tenant,
+                    "membership": outcome.membership,
+                    "handle": outcome.handle,
+                }));
+            }
+            Ok(provisioned)
+        })
+        .await
+}
+
+/// Record provisioned membership handles in a `bootstrap-summary.json` object, preserving
+/// `demo_subject` as the human display alias while populating `demo_subject_handle` for the
+/// matching demo membership and `seeded_memberships` for all seeded memberships.
+pub(crate) fn apply_provisioned_to_summary(
+    summary: &mut Value,
+    provisioned: &[Value],
+) -> Result<(), &'static str> {
+    let object = summary
+        .as_object_mut()
+        .ok_or("bootstrap summary is not a JSON object")?;
+    let demo_app = object
+        .get("demo_application_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let demo_tenant = object
+        .get("management_tenant_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let demo_subject = object
+        .get("demo_subject")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    let matched_handle = provisioned
+        .iter()
+        .find(|record| {
+            demo_app
+                .as_deref()
+                .is_some_and(|app| record["application"].as_str() == Some(app))
+                && demo_tenant
+                    .as_deref()
+                    .is_none_or(|tenant| record["tenant"].as_str() == Some(tenant))
+                && demo_subject
+                    .as_deref()
+                    .is_some_and(|subject| record["subject"].as_str() == Some(subject))
+        })
+        .and_then(|record| record["handle"].as_str())
+        .map(str::to_owned);
+
+    if let Some(handle) = matched_handle {
+        object.insert("demo_subject_handle".to_owned(), Value::String(handle));
+    }
+    object.insert(
+        "seeded_memberships".to_owned(),
+        Value::Array(provisioned.to_vec()),
+    );
+    Ok(())
+}
+
+pub(crate) fn read_bootstrap_summary_file(path: &Path) -> Result<Value, &'static str> {
+    let metadata = std::fs::metadata(path).map_err(|_| "bootstrap summary file cannot be read")?;
+    if !metadata.is_file() || metadata.len() > SEED_MAX_BYTES {
+        return Err("bootstrap summary file is missing or too large");
+    }
+    let bytes = std::fs::read(path).map_err(|_| "bootstrap summary file cannot be read")?;
+    let summary: Value =
+        serde_json::from_slice(&bytes).map_err(|_| "bootstrap summary file is invalid")?;
+    if !summary.is_object() {
+        return Err("bootstrap summary is not a JSON object");
+    }
+    Ok(summary)
+}
+
+pub(crate) fn write_bootstrap_summary_file(
+    path: &Path,
+    summary: &Value,
+) -> Result<(), &'static str> {
+    let mut encoded = serde_json::to_vec_pretty(summary)
+        .map_err(|_| "bootstrap summary file could not be encoded")?;
+    encoded.push(b'\n');
+    std::fs::write(path, encoded).map_err(|_| "bootstrap summary file could not be written")
+}
+
+pub(crate) fn update_bootstrap_summary_file(
+    path: &Path,
+    provisioned: &[Value],
+) -> Result<(), &'static str> {
+    let mut summary = read_bootstrap_summary_file(path)?;
+    apply_provisioned_to_summary(&mut summary, provisioned)?;
+    write_bootstrap_summary_file(path, &summary)
+}
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -318,5 +450,231 @@ mod tests {
             &roster_entry("subject-1", "app-1"),
         );
         assert_eq!(found.unwrap()["handle"].as_str(), Some("aaaa"));
+    }
+
+    fn test_service_config() -> ratahq_service::ServiceConfig {
+        use ratahq_authn::{
+            AssuranceCatalog, AssuranceProfile, AssuranceProfileId, FactorClass,
+            ProviderNamespaceId, ProviderRouteRegistry, StepUpBoundary,
+        };
+        use ratahq_engine::OperatorPrincipal;
+        use ratahq_identity::HandleDerivationKey;
+        use ratahq_service::{
+            LocalGenesisApproval, ServiceConfig, custody::CustodyMaterial, service::InstanceId,
+        };
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let plan = test_genesis_plan();
+        let profile = AssuranceProfileId::new("assurance.passkey.v1").unwrap();
+        ServiceConfig {
+            operator: OperatorPrincipal::new("operator-seed-test").unwrap(),
+            instance_id: InstanceId::new("instance-seed-test").unwrap(),
+            control_scope: (
+                ratahq_authz::TenantId::new("tenant-alpha").unwrap(),
+                ratahq_authz::ApplicationId::new("app-control").unwrap(),
+            ),
+            local_genesis_approval: Some(
+                LocalGenesisApproval::new(
+                    ratahq_tenancy::domain::AttemptId::new("attempt-seed-1").unwrap(),
+                    &plan,
+                )
+                .unwrap(),
+            ),
+            handle_key: HandleDerivationKey::new("10".repeat(32)).unwrap(),
+            custody: CustodyMaterial {
+                identity_snapshot: [11; 32],
+                authn_snapshot: [12; 32],
+                authz_snapshot: [13; 32],
+                session_signing: [14; 32],
+                directory_snapshot: [15; 32],
+                registry_snapshot: [16; 32],
+                session_signing_key_id: "session-seed-key".to_owned(),
+                evidence: ratahq_service::EvidenceCustodyMaterial::default(),
+            },
+            contextual_evidence: ratahq_service::ContextualEvidenceCatalog::default(),
+            assurance_catalog: AssuranceCatalog::new(
+                BTreeMap::from([(
+                    profile.clone(),
+                    AssuranceProfile {
+                        profile: profile.clone(),
+                        factor_class: FactorClass::Passkey,
+                        permitted_provider_namespaces: BTreeSet::from([ProviderNamespaceId::new(
+                            "namespace.seed",
+                        )
+                        .unwrap()]),
+                        requires_user_verification: true,
+                        absolute_session_lifetime_seconds: 3_600,
+                        idle_session_lifetime_seconds: 900,
+                        rank: 10,
+                        step_up_boundaries: BTreeSet::from([StepUpBoundary::Export]),
+                    },
+                )]),
+                profile,
+            )
+            .unwrap(),
+            max_authentication_fact_age_seconds: 300,
+            provider_routes: ProviderRouteRegistry::new(),
+        }
+    }
+
+    fn test_genesis_plan() -> ratahq_tenancy::GenesisRegistryPlan {
+        use ratahq_tenancy::{
+            GenesisDeploymentId, GenesisIdentity, GenesisRegistryPlan,
+            domain::{
+                ApplicationId, ApplicationLifecycleState, AssuranceTierId, ConsequenceClass,
+                CredentialReference, Environment, IntegrationCapabilityId, OperatorReference,
+                PolicyVersion, QuotaClass, QuotaProfileId, ResidencyProfileId, TenantId,
+                TenantKind, UnixSeconds,
+            },
+            record::{
+                ApplicationRecord, ApplicationRecordWire, DisplayMetadata, DisplayMetadataWire,
+                QuotaProfile, QuotaProfileWire, TenantRecord, TenantRecordWire,
+            },
+        };
+        use std::collections::BTreeSet;
+
+        let credential = CredentialReference::new("credential-seed-control").unwrap();
+        let quota = QuotaProfile::new(QuotaProfileWire {
+            profile: QuotaProfileId::new("quota-seed-v1").unwrap(),
+            ceilings: QuotaClass::ALL
+                .into_iter()
+                .map(|class| (class, 100))
+                .collect(),
+        })
+        .unwrap();
+        let tenant = TenantRecord::new(TenantRecordWire {
+            tenant: TenantId::new("tenant-alpha").unwrap(),
+            kind: TenantKind::Ordinary,
+            display: DisplayMetadata::new(DisplayMetadataWire {
+                display_name: "Seed tenant".to_owned(),
+                description: String::new(),
+            })
+            .unwrap(),
+            accountable_operator: OperatorReference::new("operator-seed-test").unwrap(),
+            created_at: UnixSeconds(1_700_000_000),
+        })
+        .unwrap();
+        let application = ApplicationRecord::new(ApplicationRecordWire {
+            application: ApplicationId::new("app-control").unwrap(),
+            owning_tenant: TenantId::new("tenant-alpha").unwrap(),
+            environment: Environment::Development,
+            display: DisplayMetadata::new(DisplayMetadataWire {
+                display_name: "Seed control app".to_owned(),
+                description: String::new(),
+            })
+            .unwrap(),
+            verified_operator: OperatorReference::new("operator-seed-test").unwrap(),
+            accountable_contacts: BTreeSet::new(),
+            declared_endpoints: BTreeSet::new(),
+            declared_capabilities: BTreeSet::from([
+                IntegrationCapabilityId::new("trust-submit").unwrap()
+            ]),
+            consequence_ceiling: ConsequenceClass::Informational,
+            quota_profile: quota,
+            residency_profile: ResidencyProfileId::new("local").unwrap(),
+            assurance_tier: AssuranceTierId::new("tier-seed").unwrap(),
+            effective_policy_version: PolicyVersion(1),
+            lifecycle_state: ApplicationLifecycleState::Proposed,
+            credential_references: BTreeSet::from([credential.clone()]),
+            predecessor: None,
+        })
+        .unwrap();
+        GenesisRegistryPlan::new(
+            GenesisDeploymentId::new("deployment-seed").unwrap(),
+            GenesisIdentity::new("genesis-seed").unwrap(),
+            tenant,
+            application,
+            credential,
+            None,
+            UnixSeconds(1_700_010_000),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn provision_memberships_batches_multiple_declarations_into_one_commit() {
+        let store = ratahq_store::InMemoryStore::new();
+        let mut service = ratahq_service::PersistedService::start(test_service_config(), store)
+            .await
+            .unwrap();
+        service
+            .genesis(
+                test_genesis_plan(),
+                ratahq_tenancy::domain::AttemptId::new("attempt-seed-1").unwrap(),
+                ratahq_tenancy::domain::UnixSeconds(1_700_000_100),
+            )
+            .await
+            .unwrap();
+        let revision_before = service.revision().unwrap();
+        assert_eq!(revision_before, ratahq_store::SnapshotRevision(1));
+
+        let memberships = (0..5)
+            .map(|index| SeedMembership {
+                application: "application-local-demo".to_owned(),
+                tenant: "tenant-alpha".to_owned(),
+                subject: format!("subject-demo-{index}"),
+                participation_epoch: format!("epoch-demo-{index}"),
+                account_user: format!("user-demo-{index}"),
+            })
+            .collect::<Vec<_>>();
+        let provisioned = provision_memberships(&mut service, &memberships)
+            .await
+            .unwrap();
+        assert_eq!(provisioned.len(), 5);
+        // All 5 memberships committed in a single durable revision step (1 -> 2), not 5 steps.
+        assert_eq!(service.revision(), Some(ratahq_store::SnapshotRevision(2)));
+        for (index, row) in provisioned.iter().enumerate() {
+            assert_eq!(
+                row["subject"].as_str(),
+                Some(format!("subject-demo-{index}").as_str())
+            );
+            let handle = row["handle"].as_str().unwrap();
+            assert_eq!(handle.len(), 32);
+            assert!(handle.chars().all(|ch| ch.is_ascii_hexdigit()));
+        }
+    }
+
+    #[test]
+    fn apply_provisioned_to_summary_preserves_demo_alias_and_records_handles() {
+        let mut summary = serde_json::json!({
+            "summary_version": 1,
+            "management_tenant_id": "tenant-local-demo",
+            "demo_application_id": "application-local-demo",
+            "demo_subject": "subject-demo-alex",
+        });
+        let provisioned = vec![
+            provisioned_record(
+                "subject-other",
+                "application-local-demo",
+                "tenant-local-demo",
+                "11111111111111111111111111111111",
+            ),
+            provisioned_record(
+                "subject-demo-alex",
+                "application-local-demo",
+                "tenant-local-demo",
+                "bc1432c1d2cee0edfe4373a48d807a17",
+            ),
+        ];
+        apply_provisioned_to_summary(&mut summary, &provisioned).unwrap();
+        assert_eq!(summary["demo_subject"].as_str(), Some("subject-demo-alex"));
+        assert_eq!(
+            summary["demo_subject_handle"].as_str(),
+            Some("bc1432c1d2cee0edfe4373a48d807a17")
+        );
+        assert_eq!(summary["seeded_memberships"].as_array().unwrap().len(), 2);
+
+        let mut non_matching = serde_json::json!({
+            "summary_version": 1,
+            "management_tenant_id": "tenant-local-demo",
+            "demo_application_id": "application-local-demo",
+            "demo_subject": "subject-demo-alex",
+        });
+        apply_provisioned_to_summary(&mut non_matching, &provisioned[..1]).unwrap();
+        assert!(non_matching.get("demo_subject_handle").is_none());
+        assert_eq!(
+            non_matching["seeded_memberships"].as_array().unwrap().len(),
+            1
+        );
     }
 }

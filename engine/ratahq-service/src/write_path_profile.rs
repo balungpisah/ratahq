@@ -297,7 +297,7 @@ async fn write_path_profile() {
         let candidate_revision = SnapshotRevision(revision.0 + 1);
         let started = Instant::now();
         let (_, staged_cmd, _) = service
-            .stage_command_on_checkpoint(&checkpoint, candidate_revision, |owner| {
+            .stage_command_on_checkpoint(&mut checkpoint, candidate_revision, |owner| {
                 run_claim(owner, &consumer, index, &subject_handle)
             })
             .unwrap();
