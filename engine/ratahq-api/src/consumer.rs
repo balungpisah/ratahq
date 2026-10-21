@@ -195,7 +195,7 @@ pub const MAX_IN_FLIGHT_REQUESTS: usize = 64;
 pub const DEFAULT_HISTORY_LIMIT: u16 = ratahq_store::DEFAULT_BUSINESS_HISTORY_PAGE;
 
 pub(crate) fn consumer_problem_status(code: &str) -> Option<StatusCode> {
-    ratahq_consumer_client::problem::canonical_status(code)
+    ratahq_contract::problem::canonical_status(code)
         .and_then(|status| StatusCode::from_u16(status).ok())
 }
 
@@ -813,7 +813,7 @@ fn decode_history_cursor(
     let Some(cursor) = cursor else {
         return Ok((None, None, None, None));
     };
-    if cursor.is_empty() || cursor.len() > 4096 {
+    if !ratahq_contract::valid_history_cursor(cursor) {
         return Err(ApiError::MalformedRequest {
             reason: "history cursor is invalid".to_owned(),
         });
@@ -1854,12 +1854,7 @@ async fn management_clients<S: Store + 'static>(
 }
 
 fn validate_history_event_id(event_id: &str) -> Result<(), ApiError> {
-    if event_id.is_empty()
-        || event_id.len() > 256
-        || event_id.chars().any(char::is_control)
-        || event_id == "."
-        || event_id == ".."
-    {
+    if !ratahq_contract::valid_history_event_id(event_id) {
         return Err(ApiError::MalformedRequest {
             reason: "event_id is invalid".to_owned(),
         });

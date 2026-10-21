@@ -14,6 +14,7 @@ name = "ratahq-shell"
 path = "src/main.rs"
 
 [dependencies]
+ratahq-contract.workspace = true
 ratahq-consumer-client = { path = "../ratahq-consumer-client" }
 axum.workspace = true
 base64.workspace = true

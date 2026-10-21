@@ -8,7 +8,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use ratahq_consumer_client::Credential;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use ed25519_dalek::SigningKey;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -46,6 +47,20 @@ fn init(directory: &Path, extra: &[&str]) -> Output {
 
 fn json(path: &Path) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+/// The verifying key of a generated credential file, after checking its seed is exactly
+/// 32 bytes of canonical unpadded base64url.
+fn credential_verifying_key(value: &Value) -> [u8; 32] {
+    let encoded = value["seed"].as_str().unwrap();
+    assert_eq!(encoded.len(), 43);
+    let mut seed = [0_u8; 32];
+    assert_eq!(
+        URL_SAFE_NO_PAD.decode_slice(encoded, &mut seed).unwrap(),
+        32
+    );
+    assert_eq!(URL_SAFE_NO_PAD.encode(seed), encoded);
+    SigningKey::from_bytes(&seed).verifying_key().to_bytes()
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -130,23 +145,36 @@ fn init_generates_loadable_pinned_private_state_and_never_overwrites_it() {
     }
 
     let management = json(&directory.join("management-bootstrap.json"));
-    let manager = Credential::load(directory.join("manager-credential.json")).unwrap();
-    let demo = Credential::load(directory.join("demo-credential.json")).unwrap();
+    let manager_json = json(&directory.join("manager-credential.json"));
+    let demo_json = json(&directory.join("demo-credential.json"));
+    for (credential, client_id, key_id) in [
+        (
+            &manager_json,
+            "client-local-management",
+            "key-local-management",
+        ),
+        (&demo_json, "client-local-demo", "key-local-demo"),
+    ] {
+        let fields: BTreeSet<_> = credential.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(
+            fields,
+            ["client_id", "key_id", "seed"].map(str::to_owned).into()
+        );
+        assert_eq!(credential["client_id"], client_id);
+        assert_eq!(credential["key_id"], key_id);
+    }
+    let manager_key = credential_verifying_key(&manager_json);
+    let demo_key = credential_verifying_key(&demo_json);
     assert_eq!(
         management["registration"]["verifying_key"],
-        serde_json::to_value(manager.public().unwrap().verifying_key).unwrap()
+        serde_json::to_value(manager_key).unwrap()
     );
     assert_eq!(
         management["approved_packages"][0]["registration"]["verifying_key"],
-        serde_json::to_value(demo.public().unwrap().verifying_key).unwrap()
+        serde_json::to_value(demo_key).unwrap()
     );
-    assert_ne!(
-        manager.public().unwrap().verifying_key,
-        demo.public().unwrap().verifying_key
-    );
+    assert_ne!(manager_key, demo_key);
 
-    let manager_json = json(&directory.join("manager-credential.json"));
-    let demo_json = json(&directory.join("demo-credential.json"));
     let custody = json(&directory.join("custody.json"));
     let public_output = String::from_utf8(first.stdout).unwrap();
     assert!(!public_output.contains(manager_json["seed"].as_str().unwrap()));

@@ -15,7 +15,7 @@ use serde::Serialize;
 
 /// Canonical status for a closed-vocabulary code.
 pub fn canonical_status(code: &str) -> Option<StatusCode> {
-    ratahq_consumer_client::problem::canonical_status(code)
+    ratahq_contract::problem::canonical_status(code)
         .and_then(|status| StatusCode::from_u16(status).ok())
 }
 

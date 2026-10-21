@@ -11,8 +11,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use ratahq_consumer_client::valid_consumer_identifier;
+use ratahq_contract::{valid_consumer_identifier, valid_verifying_key};
 use serde::Deserialize;
 
 use crate::{
@@ -156,13 +155,9 @@ pub async fn status_challenge(
         Ok(parsed) => parsed,
         Err(response) => return *response,
     };
-    let valid_verifying_key = parsed.verifying_key.len() == 43
-        && URL_SAFE_NO_PAD
-            .decode(&parsed.verifying_key)
-            .is_ok_and(|bytes| bytes.len() == 32);
     if !valid_consumer_identifier(&parsed.application_id)
         || !valid_consumer_identifier(&parsed.key_id)
-        || !valid_verifying_key
+        || !valid_verifying_key(&parsed.verifying_key)
     {
         return problem_response(
             StatusCode::BAD_REQUEST,

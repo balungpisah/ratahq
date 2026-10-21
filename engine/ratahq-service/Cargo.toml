@@ -12,6 +12,7 @@ ed25519-dalek.workspace = true
 getrandom.workspace = true
 ratahq-authn.workspace = true
 ratahq-authz.workspace = true
+ratahq-contract.workspace = true
 ratahq-engine.workspace = true
 ratahq-identity.workspace = true
 ratahq-store.workspace = true

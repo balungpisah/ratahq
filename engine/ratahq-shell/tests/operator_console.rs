@@ -1352,6 +1352,16 @@ async fn lifecycle_rejects_bad_identifiers_and_keys() {
     .await;
     assert_eq!(status, 400, "{body}");
 
+    let noncanonical_tail = format!("{}B", "A".repeat(42));
+    let (status, body) = lifecycle_post(
+        &shell,
+        "client-one",
+        rotate("key-two", &noncanonical_tail, good_key),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["code"], "malformed-request");
+
     let (status, body) =
         lifecycle_post(&shell, "client-one", rotate("key-two", VERIFYING_KEY, "x")).await;
     assert_eq!(status, 422, "{body}");
@@ -1457,7 +1467,11 @@ async fn operator_page_uses_document_csp_and_json_keeps_api_csp() {
     }
     // Management-disabled shell: /operator falls through to the typed 404
     // fallback (same as the JSON routes) instead of serving a dead unlock form.
-    let gated = http.get(format!("{disabled}/operator")).send().await.unwrap();
+    let gated = http
+        .get(format!("{disabled}/operator"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(gated.status(), 404);
     let problem: serde_json::Value = gated.json().await.unwrap();
     assert_eq!(problem["code"], "not-found");

@@ -946,7 +946,7 @@ fn public_identifier_profile_matches_domain_at_exact_boundaries() {
 
 #[test]
 fn problem_vocabulary_keeps_private_client_reasons_opaque() {
-    use ratahq_consumer_client::problem::canonical_status;
+    use ratahq_contract::problem::canonical_status;
     let exactly_exposed_client_reasons = [
         ClientAuthError::RegistrationConflict,
         ClientAuthError::AuthorityRevoked,

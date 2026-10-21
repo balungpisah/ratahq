@@ -1233,6 +1233,12 @@ async fn history_routes_reject_unscoped_or_malformed_requests_before_exchange() 
             "client_assertion": CONSUMER_ASSERTION_ONE,
             "kind": "unreviewed-kind"
         }),
+        serde_json::json!({
+            "client_id": "client-one",
+            "client_assertion": CONSUMER_ASSERTION_ONE,
+            "from_unix_seconds": 2,
+            "to_unix_seconds": 1
+        }),
     ] {
         let response = http
             .post(format!("{}/consumer/history", fx.shell_base))
@@ -1268,6 +1274,19 @@ async fn history_routes_reject_unscoped_or_malformed_requests_before_exchange() 
         .unwrap();
     assert_eq!(response.status(), 400);
     assert_eq!(operator.mgmt_hits.load(Ordering::SeqCst), 0);
+    for query in ["from=2&to=1", "query=a&qu%65ry=b", "cursor=a%2Fb"] {
+        let response = http
+            .get(format!("{}/operator/history?{query}", operator.shell_base))
+            .header("authorization", "Bearer operator-secret-token-value-1234")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400, "{query}");
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["code"], "malformed-request", "{query}");
+        assert_eq!(operator.token_hits.load(Ordering::SeqCst), 0, "{query}");
+        assert_eq!(operator.mgmt_hits.load(Ordering::SeqCst), 0, "{query}");
+    }
     let response = http
         .get(format!("{}/operator/clients", operator.shell_base))
         .send()

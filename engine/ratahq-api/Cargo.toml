@@ -16,7 +16,7 @@ path = "src/main.rs"
 [dependencies]
 ratahq-engine.workspace = true
 ratahq-authn.workspace = true
-ratahq-consumer-client = { path = "../ratahq-consumer-client" }
+ratahq-contract.workspace = true
 ratahq-authz.workspace = true
 ratahq-identity.workspace = true
 ratahq-service = { path = "../ratahq-service" }

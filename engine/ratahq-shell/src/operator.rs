@@ -9,16 +9,13 @@
 //! `HttpOnly` session cookie and sends the per-session CSRF token on mutations.
 //! A wrong CSRF token is 403 with the closed `access-denied` code.
 
-use std::collections::BTreeSet;
-
 use axum::{
     Json,
     extract::State,
     http::{HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use ratahq_consumer_client::valid_consumer_identifier;
+use ratahq_contract::{HistoryQueryError, valid_consumer_identifier};
 use serde::Deserialize;
 
 use crate::{
@@ -57,86 +54,26 @@ struct ActivityQuery {
     limit: Option<usize>,
 }
 
-const MAX_HISTORY_LIMIT: usize = 200;
-
 /// Validate the operator history filter before forwarding it. Scope is supplied
 /// exclusively by the authenticated management token; application/client and
 /// tenant selectors are intentionally not accepted from the browser.
 fn valid_history_query(uri: &Uri) -> Result<String, &'static str> {
-    let raw = uri.query().unwrap_or_default();
-    if raw.len() > MAX_QUERY_BYTES {
-        return Err("query exceeds the configured limit");
-    }
-    let mut seen = BTreeSet::new();
-    for (key, value) in url::form_urlencoded::parse(raw.as_bytes()) {
-        if !seen.insert(key.to_string()) {
-            return Err("history query parameters must not repeat");
-        }
-        match key.as_ref() {
-            "cursor"
-                if !value.is_empty()
-                    && value.len() <= 4096
-                    && value.bytes().all(|byte| {
-                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
-                    }) => {}
-            "limit" => {
-                let parsed = value
-                    .parse::<usize>()
-                    .map_err(|_| "history limit must be from 1 through 200")?;
-                if !(1..=MAX_HISTORY_LIMIT).contains(&parsed) {
-                    return Err("history limit must be from 1 through 200");
-                }
+    ratahq_contract::validate_management_history_query(uri.query().unwrap_or_default()).map_err(
+        |error| match error {
+            HistoryQueryError::QueryTooLong => "query exceeds the configured limit",
+            HistoryQueryError::DuplicateParameter => "history query parameters must not repeat",
+            HistoryQueryError::InvalidLimit => "history limit must be from 1 through 200",
+            HistoryQueryError::InvalidTimestamp => {
+                "history date must be an unsigned Unix timestamp"
             }
-            "from" | "to" => {
-                value
-                    .parse::<u64>()
-                    .map_err(|_| "history date must be an unsigned Unix timestamp")?;
+            HistoryQueryError::InvalidRange => "history start must not be after history end",
+            HistoryQueryError::InvalidQuery | HistoryQueryError::InvalidCursor => {
+                "history query is not the declared shape"
             }
-            "kind"
-                if matches!(
-                    value.as_ref(),
-                    "claim-submitted"
-                        | "lifecycle-changed"
-                        | "client-onboarded"
-                        | "client-rotated"
-                        | "client-disabled"
-                        | "registration-filed"
-                        | "registration-approved"
-                        | "registration-refused"
-                ) => {}
-            "state"
-                if !value.is_empty()
-                    && value.len() <= 512
-                    && value.chars().all(|character| !character.is_control()) => {}
-            "query"
-                if !value.is_empty()
-                    && value.len() <= 512
-                    && value.chars().all(|character| !character.is_control()) => {}
-            _ => return Err("history query is not the declared shape"),
-        }
-    }
-    let pairs = url::form_urlencoded::parse(raw.as_bytes())
-        .collect::<Vec<(std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>)>>();
-    let from = pairs
-        .iter()
-        .find(|(key, _)| key == "from")
-        .and_then(|(_, value)| value.parse::<u64>().ok());
-    let to = pairs
-        .iter()
-        .find(|(key, _)| key == "to")
-        .and_then(|(_, value)| value.parse::<u64>().ok());
-    if from.zip(to).is_some_and(|(from, to)| from > to) {
-        return Err("history start must not be after history end");
-    }
-    Ok(raw.to_owned())
+        },
+    )
 }
 
-fn valid_history_event_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 256
-        && !matches!(value, "." | "..")
-        && value.chars().all(|character| !character.is_control())
-}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegistrationListQuery {
@@ -170,17 +107,6 @@ struct LifecycleSubmission {
     key_id: Option<String>,
     verifying_key: Option<String>,
     idempotency_key: String,
-}
-
-/// Shape check only (43 unpadded base64url chars decoding to 32 bytes); the API
-/// judges tail-bit canonicity and refuses the rest with a closed code.
-fn valid_verifying_key(value: &str) -> bool {
-    if value.len() != 43 {
-        return false;
-    }
-    URL_SAFE_NO_PAD
-        .decode(value)
-        .is_ok_and(|bytes| bytes.len() == 32)
 }
 
 pub fn check_bearer(headers: &HeaderMap, expected: &[u8]) -> bool {
@@ -510,7 +436,7 @@ pub async fn history_detail(
     if let Err(refusal) = gate(&state, &headers, &request_id) {
         return *refusal;
     }
-    if !valid_history_event_id(&event_id) {
+    if !ratahq_contract::valid_history_event_id(&event_id) {
         return problem_response(
             StatusCode::BAD_REQUEST,
             "malformed-request",
@@ -766,7 +692,7 @@ pub async fn client_lifecycle(
             if !valid_consumer_identifier(&key_id) {
                 return malformed("key_id is not canonical");
             }
-            if !valid_verifying_key(&verifying_key) {
+            if !ratahq_contract::valid_verifying_key(&verifying_key) {
                 return malformed("verifying_key must be 43 unpadded base64url characters");
             }
             serde_json::json!({

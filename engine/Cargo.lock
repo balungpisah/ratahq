@@ -1794,7 +1794,7 @@ dependencies = [
  "num-rational",
  "ratahq-authn",
  "ratahq-authz",
- "ratahq-consumer-client",
+ "ratahq-contract",
  "ratahq-engine",
  "ratahq-identity",
  "ratahq-service",
@@ -1855,10 +1855,19 @@ dependencies = [
  "base64 0.22.1",
  "ed25519-dalek 3.0.0",
  "getrandom 0.4.3",
+ "ratahq-contract",
  "reqwest",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
+ "url",
+]
+
+[[package]]
+name = "ratahq-contract"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
  "url",
 ]
 
@@ -1903,6 +1912,7 @@ dependencies = [
  "pretty_assertions",
  "ratahq-authn",
  "ratahq-authz",
+ "ratahq-contract",
  "ratahq-engine",
  "ratahq-identity",
  "ratahq-store",
@@ -1929,6 +1939,7 @@ dependencies = [
  "openidconnect",
  "rand 0.8.8",
  "ratahq-consumer-client",
+ "ratahq-contract",
  "reqwest",
  "rsa",
  "serde",
