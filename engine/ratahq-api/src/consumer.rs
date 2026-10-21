@@ -1650,11 +1650,19 @@ async fn consumer_business_history<S: Store + 'static>(
 ) -> Result<Json<BusinessHistoryResponse>, ApiError> {
     let filters = request.clone();
     let (request, cursor_binding) = history_request(request, &state.history_cursor_mac)?;
-    let (service, now) = state.lock_for_authorized_now().await?;
-    let page = service
-        .consumer_business_history(token.expose_to_service(), request, now)
-        .await
-        .map_err(map_protected_error)?;
+    let prepared = {
+        let (service, now) = state.lock_for_authorized_now().await?;
+        service
+            .prepare_consumer_business_history(token.expose_to_service(), request, now)
+            .map_err(map_protected_error)?
+    };
+    let fetched = prepared.fetch().await;
+    let page = {
+        let (service, now) = state.lock_for_authorized_now().await?;
+        service
+            .finalize_business_history_read(fetched, now)
+            .map_err(map_protected_error)?
+    };
     if let Some((cursor_scope_digest, cursor_retention_before)) = cursor_binding {
         validate_history_cursor_binding(&cursor_scope_digest, cursor_retention_before, &page)?;
     }
@@ -1747,12 +1755,24 @@ async fn consumer_business_history_detail<S: Store + 'static>(
     StrictJson(request): StrictJson<BusinessHistoryDetailRequest>,
 ) -> Result<Json<BusinessHistoryDetailResponse>, ApiError> {
     validate_history_event_id(&request.event_id)?;
-    let (service, now) = state.lock_for_authorized_now().await?;
-    let event = service
-        .consumer_business_history_detail(token.expose_to_service(), &request.event_id, now)
-        .await
-        .map_err(map_protected_error)?
-        .ok_or_else(history_not_found)?;
+    let prepared = {
+        let (service, now) = state.lock_for_authorized_now().await?;
+        service
+            .prepare_consumer_business_history_detail(
+                token.expose_to_service(),
+                &request.event_id,
+                now,
+            )
+            .map_err(map_protected_error)?
+    };
+    let fetched = prepared.fetch().await;
+    let event = {
+        let (service, now) = state.lock_for_authorized_now().await?;
+        service
+            .finalize_business_history_detail_read(fetched, now)
+            .map_err(map_protected_error)?
+            .ok_or_else(history_not_found)?
+    };
     Ok(Json(BusinessHistoryDetailResponse {
         detail: event.summary.clone(),
         event,
@@ -1766,11 +1786,19 @@ async fn management_business_history<S: Store + 'static>(
 ) -> Result<Json<BusinessHistoryResponse>, ApiError> {
     let filters = query.clone();
     let (request, cursor_binding) = management_history_request(query, &state.history_cursor_mac)?;
-    let (service, now) = state.lock_for_authorized_now().await?;
-    let page = service
-        .management_business_history(token.expose_to_service(), request, now)
-        .await
-        .map_err(map_protected_error)?;
+    let prepared = {
+        let (service, now) = state.lock_for_authorized_now().await?;
+        service
+            .prepare_management_business_history(token.expose_to_service(), request, now)
+            .map_err(map_protected_error)?
+    };
+    let fetched = prepared.fetch().await;
+    let page = {
+        let (service, now) = state.lock_for_authorized_now().await?;
+        service
+            .finalize_business_history_read(fetched, now)
+            .map_err(map_protected_error)?
+    };
     if let Some((cursor_scope_digest, cursor_retention_before)) = cursor_binding {
         validate_history_cursor_binding(&cursor_scope_digest, cursor_retention_before, &page)?;
     }
@@ -1791,12 +1819,20 @@ async fn management_business_history_detail<S: Store + 'static>(
     ApiPath(event_id): ApiPath<String>,
 ) -> Result<Json<BusinessHistoryDetailResponse>, ApiError> {
     validate_history_event_id(&event_id)?;
-    let (service, now) = state.lock_for_authorized_now().await?;
-    let event = service
-        .management_business_history_detail(token.expose_to_service(), &event_id, now)
-        .await
-        .map_err(map_protected_error)?
-        .ok_or_else(history_not_found)?;
+    let prepared = {
+        let (service, now) = state.lock_for_authorized_now().await?;
+        service
+            .prepare_management_business_history_detail(token.expose_to_service(), &event_id, now)
+            .map_err(map_protected_error)?
+    };
+    let fetched = prepared.fetch().await;
+    let event = {
+        let (service, now) = state.lock_for_authorized_now().await?;
+        service
+            .finalize_business_history_detail_read(fetched, now)
+            .map_err(map_protected_error)?
+            .ok_or_else(history_not_found)?
+    };
     Ok(Json(BusinessHistoryDetailResponse {
         detail: event.summary.clone(),
         event,

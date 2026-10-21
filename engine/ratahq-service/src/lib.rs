@@ -248,9 +248,10 @@ pub use persistence::registration_status::{
     RegistrationStatusView,
 };
 pub use persistence::{
-    DurableGenesisReceipt, FetchedDisputeRead, FetchedOperationRead, FetchedPassportRead,
-    FetchedReliabilityDerivation, FetchedRoomModeration, PersistedService, PersistenceHealth,
-    PersistenceStatus, PreparedDisputeRead, PreparedOperationRead, PreparedPassportRead,
+    DurableGenesisReceipt, FetchedDisputeRead, FetchedHistoryDetailRead, FetchedHistoryRead,
+    FetchedOperationRead, FetchedPassportRead, FetchedReliabilityDerivation, FetchedRoomModeration,
+    PersistedService, PersistenceHealth, PersistenceStatus, PreparedDisputeRead,
+    PreparedHistoryDetailRead, PreparedHistoryRead, PreparedOperationRead, PreparedPassportRead,
     PreparedReliabilityDerivation, PreparedRoomModeration,
 };
 pub use reliability_derivation::{

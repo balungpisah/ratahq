@@ -50,13 +50,13 @@ const STARTUP_AUDIT_TIMEOUT: Duration = Duration::from_secs(10);
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Includes sockets still receiving headers, before request admission.
 const MAX_CONNECTIONS: usize = 1024;
-const USAGE: &str = "usage:\n  ratahq-api [serve]\n  ratahq-api migrate-only\n  ratahq-api --migrate-only\n  ratahq-api seed --file <seed.json>\n  ratahq-api init --directory <path> --public-origin <https-origin> [--listen <address>] [--container-paths]\n  ratahq-api evidence admit --file <bundle.json>\n  ratahq-api evidence transition --file <transitions.json>\n  ratahq-api evidence retention --file <query.json>\n  ratahq-api grouping sign --file <content.json>\n  ratahq-api roster publish --file <roster.json>\n  ratahq-api membership transition --file <transition.json>\n";
+const USAGE: &str = "usage:\n  ratahq-api [serve]\n  ratahq-api migrate-only\n  ratahq-api --migrate-only\n  ratahq-api seed --file <seed.json> [--bootstrap-summary <summary.json>]\n  ratahq-api init --directory <path> --public-origin <https-origin> [--listen <address>] [--container-paths]\n  ratahq-api evidence admit --file <bundle.json>\n  ratahq-api evidence transition --file <transitions.json>\n  ratahq-api evidence retention --file <query.json>\n  ratahq-api grouping sign --file <content.json>\n  ratahq-api roster publish --file <roster.json>\n  ratahq-api membership transition --file <transition.json>\n";
 
 #[derive(Debug, Eq, PartialEq)]
 enum Mode {
     Serve,
     MigrateOnly,
-    Seed(std::path::PathBuf),
+    Seed(seed::SeedOptions),
     Init(bootstrap::InitOptions),
     Operator(operator::OperatorCommand),
     Help,
@@ -123,12 +123,12 @@ async fn run() -> Result<(), &'static str> {
             })?;
             serve(runtime).await
         }
-        Mode::Seed(path) => {
+        Mode::Seed(options) => {
             let runtime = load_from_environment().map_err(|error| {
                 eprintln!("ratahq-api configuration refused: {error}");
                 "configuration is invalid"
             })?;
-            seed::seed(runtime, &path).await
+            seed::seed(runtime, &options).await
         }
         Mode::Operator(command) => {
             if command == operator::OperatorCommand::Help {
@@ -176,10 +176,7 @@ fn parse_mode(arguments: &[String]) -> Result<Mode, &'static str> {
             Ok(Mode::Help)
         }
         [command, rest @ ..] if command == "init" => parse_init_mode(rest),
-        [command, flag, file] if command == "seed" && flag == "--file" => {
-            Ok(Mode::Seed(std::path::PathBuf::from(file)))
-        }
-        [command] if command == "seed" => Err(USAGE),
+        [command, rest @ ..] if command == "seed" => parse_seed_mode(rest),
         [command, ..]
             if matches!(
                 command.as_str(),
@@ -231,6 +228,33 @@ fn parse_init_mode(arguments: &[String]) -> Result<Mode, &'static str> {
         public_origin: public_origin.ok_or(USAGE)?,
         listen_address,
         container_paths,
+    }))
+}
+
+fn parse_seed_mode(arguments: &[String]) -> Result<Mode, &'static str> {
+    let mut file = None;
+    let mut bootstrap_summary = None;
+    let mut index = 0;
+    while index < arguments.len() {
+        let flag = arguments[index].as_str();
+        let value = arguments
+            .get(index + 1)
+            .filter(|value| !value.starts_with("--"))
+            .ok_or(USAGE)?;
+        match flag {
+            "--file" if file.is_none() => {
+                file = Some(std::path::PathBuf::from(value));
+            }
+            "--bootstrap-summary" if bootstrap_summary.is_none() => {
+                bootstrap_summary = Some(std::path::PathBuf::from(value));
+            }
+            _ => return Err(USAGE),
+        }
+        index += 2;
+    }
+    Ok(Mode::Seed(seed::SeedOptions {
+        file: file.ok_or(USAGE)?,
+        bootstrap_summary,
     }))
 }
 
@@ -941,6 +965,37 @@ mod tests {
         ] {
             assert_eq!(parse_clock_tolerance(Some(value)), expected, "{value}");
         }
+    }
+
+    #[test]
+    fn seed_mode_accepts_optional_bootstrap_summary_flag() {
+        let file_only = parse_mode(&[
+            "seed".to_owned(),
+            "--file".to_owned(),
+            "/tmp/seed.json".to_owned(),
+        ]);
+        assert_eq!(
+            file_only,
+            Ok(Mode::Seed(seed::SeedOptions {
+                file: std::path::PathBuf::from("/tmp/seed.json"),
+                bootstrap_summary: None,
+            }))
+        );
+
+        let with_summary = parse_mode(&[
+            "seed".to_owned(),
+            "--file".to_owned(),
+            "/tmp/seed.json".to_owned(),
+            "--bootstrap-summary".to_owned(),
+            "/tmp/bootstrap-summary.json".to_owned(),
+        ]);
+        assert_eq!(
+            with_summary,
+            Ok(Mode::Seed(seed::SeedOptions {
+                file: std::path::PathBuf::from("/tmp/seed.json"),
+                bootstrap_summary: Some(std::path::PathBuf::from("/tmp/bootstrap-summary.json")),
+            }))
+        );
     }
 
     /// Send raw bytes on a fresh blocking connection and read until the server closes it.

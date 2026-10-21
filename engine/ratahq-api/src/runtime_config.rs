@@ -63,6 +63,7 @@ impl fmt::Display for RuntimeConfigError {
 impl std::error::Error for RuntimeConfigError {}
 
 pub(crate) struct LoadedRuntime {
+    pub config_path: PathBuf,
     pub listen_address: SocketAddr,
     pub public_issuer: String,
     pub max_request_bytes: usize,
@@ -442,6 +443,7 @@ fn load(config_path: &Path, database_url: String) -> Result<LoadedRuntime, Runti
     }
 
     Ok(LoadedRuntime {
+        config_path: config_path.to_path_buf(),
         listen_address: config
             .listen_address
             .parse()

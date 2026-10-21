@@ -233,6 +233,31 @@ impl ServiceStateStore for GatedStore {
         self.gate.hold_row_read().await;
         result
     }
+    async fn business_history(
+        &self,
+        operator: &OperatorPrincipal,
+        query: &ratahq_store::BusinessHistoryQuery,
+    ) -> Result<ratahq_store::BusinessHistoryPage, StoreError> {
+        let result = self.inner.business_history(operator, query).await;
+        self.gate.hold_row_read().await;
+        result
+    }
+    async fn business_history_detail(
+        &self,
+        operator: &OperatorPrincipal,
+        scope: &ratahq_store::HistoryScope,
+        event_id: &str,
+        retention_before_unix_seconds: u64,
+    ) -> Result<Option<ratahq_store::BusinessHistoryEvent>, StoreError> {
+        let result = self
+            .inner
+            .business_history_detail(operator, scope, event_id, retention_before_unix_seconds)
+            .await;
+        if retention_before_unix_seconds > 0 {
+            self.gate.hold_row_read().await;
+        }
+        result
+    }
     async fn get_registration_archive(
         &self,
         operator: &OperatorPrincipal,
@@ -889,4 +914,129 @@ async fn registration_status_endpoints_do_not_wait_on_service_lock() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["application_id"], "application-status-locked");
     assert_eq!(body["status"], "pending");
+}
+
+#[tokio::test]
+async fn business_history_http_reads_release_the_service_lock_and_reauthorize() {
+    for advance_clock in [false, true] {
+        let fixture = fixture().await;
+        let event_id = format!("history-{}", fixture.onboard_operation_id);
+        fixture.gate.gate_row_reads.store(true, Ordering::SeqCst);
+
+        for (method, uri, body, token) in [
+            (
+                "POST",
+                "/api/v1/history".to_owned(),
+                "{}".to_owned(),
+                fixture.token.clone(),
+            ),
+            (
+                "POST",
+                "/api/v1/history/detail".to_owned(),
+                json!({ "event_id": format!("history-{}", fixture.onboard_operation_id) })
+                    .to_string(),
+                fixture.token.clone(),
+            ),
+            (
+                "GET",
+                "/api/v1/management/history".to_owned(),
+                String::new(),
+                fixture.manager.clone(),
+            ),
+            (
+                "GET",
+                format!("/api/v1/management/history/{event_id}"),
+                String::new(),
+                fixture.manager.clone(),
+            ),
+        ] {
+            let app = fixture.app.clone();
+            let read = tokio::spawn(async move {
+                send(&app, request(method, &uri, Body::from(body), Some(&token))).await
+            });
+            fixture.gate.wait_for_reads(1).await;
+            let guard = tokio::time::timeout(DEADLINE, fixture.state.shared_service().lock())
+                .await
+                .expect("the history fetch retained the service lock");
+            drop(guard);
+            if advance_clock {
+                fixture.clock.store(NOW + 600, Ordering::SeqCst);
+            }
+            fixture.gate.release.add_permits(1);
+            let (status, _, response_body) =
+                tokio::time::timeout(DEADLINE, read).await.unwrap().unwrap();
+            if advance_clock {
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{response_body}");
+                assert_eq!(response_body["code"], "invalid-token");
+            } else {
+                assert_eq!(status, StatusCode::OK, "{response_body}");
+            }
+            fixture.clock.store(NOW, Ordering::SeqCst);
+        }
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_submission_overlaps_its_store_reads() {
+    let fixture = fixture().await;
+    // Seed a replacement claim so Supersession exercises all three contribution lookups.
+    fixture
+        .state
+        .shared_service()
+        .lock()
+        .await
+        .submit_typed_claim(
+            &fixture.token,
+            SubmitTypedClaimCommand {
+                idempotency_key: "passport-concurrency-replacement-claim".to_owned(),
+                created_at_unix_seconds: NOW,
+                expected_participation_epoch: 1,
+                claim: claim_with_id("claim-concurrent-replacement", &fixture.subject),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+
+    fixture.gate.submit_reads_peak.store(0, Ordering::SeqCst);
+    fixture
+        .gate
+        .submit_read_delay_ms
+        .store(250, Ordering::SeqCst);
+    let started = tokio::time::Instant::now();
+    fixture
+        .state
+        .shared_service()
+        .lock()
+        .await
+        .submit_contribution_lifecycle_event(
+            &fixture.token,
+            ratahq_service::SubmitLifecycleEventCommand {
+                idempotency_key: "passport-concurrency-lifecycle-supersede".to_owned(),
+                created_at_unix_seconds: NOW,
+                expected_participation_epoch: 1,
+                event: ratahq_service::ContributionLifecycleEvent {
+                    event_id: "event-concurrent-supersede".to_owned(),
+                    target_claim_id: "claim-concurrent".to_owned(),
+                    kind: ratahq_service::ContributionLifecycleKind::Supersession,
+                    actor: fixture.subject.clone(),
+                    reason: "superseded by replacement".to_owned(),
+                    occurred_at_unix_seconds: NOW,
+                    replacement_claim_id: Some("claim-concurrent-replacement".to_owned()),
+                },
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(
+        fixture.gate.submit_reads_peak.load(Ordering::SeqCst),
+        3,
+        "lifecycle-submission reads (target claim, event, replacement claim) did not overlap"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(250),
+        "injected read latency did not apply: {elapsed:?}"
+    );
 }
