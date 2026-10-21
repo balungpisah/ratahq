@@ -113,35 +113,17 @@ fn bounded_history_text(value: Option<&str>, max: usize) -> bool {
 }
 
 fn valid_history_cursor(value: Option<&str>) -> bool {
-    value.is_none_or(|value| {
-        !value.is_empty()
-            && value.len() <= 4096
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    })
+    value.is_none_or(ratahq_contract::valid_history_cursor)
 }
 
 fn valid_history_kind(value: Option<&str>) -> bool {
-    value.is_none_or(|value| {
-        matches!(
-            value,
-            "claim-submitted"
-                | "lifecycle-changed"
-                | "client-onboarded"
-                | "client-rotated"
-                | "client-disabled"
-                | "registration-filed"
-                | "registration-approved"
-                | "registration-refused"
-        )
-    })
+    value.is_none_or(ratahq_contract::valid_business_event_kind)
 }
 
 fn history_query(parsed: &HistoryBody) -> Result<serde_json::Value, &'static str> {
     if parsed
         .limit
-        .is_some_and(|limit| !(1..=200).contains(&limit))
+        .is_some_and(|limit| !(1..=ratahq_contract::MAX_HISTORY_LIMIT).contains(&limit))
     {
         return Err("history limit must be from 1 through 200");
     }
@@ -174,19 +156,11 @@ fn history_query(parsed: &HistoryBody) -> Result<serde_json::Value, &'static str
     Ok(query)
 }
 
-/// Mirror the service boundary: alphanumeric ends, `[A-Za-z0-9._-]` inside,
-/// at most 128 bytes. The service re-validates; this refuses browser mistakes
-/// with 400 before anything travels.
+/// Mirror the service boundary (the shared consumer-identifier grammar). The
+/// service re-validates; this refuses browser mistakes with 400 before anything
+/// travels.
 fn valid_client_id(value: &str) -> bool {
-    const MAX_CLIENT_ID_BYTES: usize = 128;
-    let bytes = value.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= MAX_CLIENT_ID_BYTES
-        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
-        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
-        && bytes
-            .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    ratahq_contract::valid_consumer_identifier(value)
 }
 
 /// Refusals are boxed: a `Response` is large and the success path must stay cheap.
@@ -492,11 +466,7 @@ pub async fn history_detail(
         Ok(parsed) => parsed,
         Err(response) => return *response,
     };
-    if parsed.event_id.is_empty()
-        || parsed.event_id.len() > 256
-        || parsed.event_id.chars().any(char::is_control)
-        || matches!(parsed.event_id.as_str(), "." | "..")
-    {
+    if !ratahq_contract::valid_history_event_id(&parsed.event_id) {
         return problem_response(
             StatusCode::BAD_REQUEST,
             "malformed-request",

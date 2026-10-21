@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-pub mod problem;
+pub use ratahq_contract::problem;
 
 use std::{
     collections::BTreeMap,
@@ -15,19 +15,15 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signer, SigningKey};
-pub const CLIENT_ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
-pub const MIN_IDEMPOTENCY_KEY_BYTES: usize = 22;
-pub const MAX_IDEMPOTENCY_KEY_BYTES: usize = 128;
-pub const MAX_CONSUMER_IDENTIFIER_BYTES: usize = 128;
+use ratahq_contract::HistoryQueryError;
+pub use ratahq_contract::{
+    CLIENT_ASSERTION_TYPE, MAX_CONSUMER_IDENTIFIER_BYTES, MAX_IDEMPOTENCY_KEY_BYTES,
+    MIN_IDEMPOTENCY_KEY_BYTES,
+};
 
 /// Canonical opaque consumer idempotency-key profile shared by transport and service.
 pub fn validate_idempotency_key(value: &str) -> Result<(), Error> {
-    if value.len() < MIN_IDEMPOTENCY_KEY_BYTES
-        || value.len() > MAX_IDEMPOTENCY_KEY_BYTES
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    {
+    if !ratahq_contract::valid_idempotency_key(value) {
         return Err(Error::InvalidIdempotencyKey);
     }
     Ok(())
@@ -35,15 +31,7 @@ pub fn validate_idempotency_key(value: &str) -> Result<(), Error> {
 
 /// Canonical configured/workload identifier profile.
 pub fn validate_consumer_identifier(value: &str) -> Result<(), Error> {
-    let bytes = value.as_bytes();
-    if bytes.is_empty()
-        || bytes.len() > MAX_CONSUMER_IDENTIFIER_BYTES
-        || !bytes.first().is_some_and(u8::is_ascii_alphanumeric)
-        || !bytes.last().is_some_and(u8::is_ascii_alphanumeric)
-        || !bytes
-            .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-    {
+    if !ratahq_contract::valid_consumer_identifier(value) {
         return Err(Error::InvalidClientId);
     }
     Ok(())
@@ -1728,83 +1716,17 @@ fn validate_projection_cursor(value: &str) -> Result<(), Error> {
 }
 
 fn validate_event_id(value: &str) -> Result<(), Error> {
-    validate_contribution_reference(value, 256).map_err(|_| Error::InvalidHistoryCursor)
+    if !ratahq_contract::valid_history_event_id(value) {
+        return Err(Error::InvalidHistoryCursor);
+    }
+    Ok(())
 }
 
 fn validate_management_history_query(query: &str) -> Result<String, Error> {
-    let query = query.strip_prefix('?').unwrap_or(query);
-    if query.len() > 4096 || query.chars().any(char::is_control) {
-        return Err(Error::InvalidHistoryQuery);
-    }
-    if query.is_empty() {
-        return Ok(String::new());
-    }
-    let mut seen = std::collections::BTreeSet::new();
-    for pair in query.split('&') {
-        let (raw_name, raw_value) = pair.split_once('=').ok_or(Error::InvalidHistoryQuery)?;
-        if raw_name.is_empty() || raw_value.len() > 4096 || raw_value.contains('#') {
-            return Err(Error::InvalidHistoryQuery);
-        }
-        let mut decoded = url::form_urlencoded::parse(pair.as_bytes());
-        let (name, value) = decoded.next().ok_or(Error::InvalidHistoryQuery)?;
-        if decoded.next().is_some()
-            || !matches!(
-                name.as_ref(),
-                "cursor" | "limit" | "from" | "to" | "kind" | "state" | "query"
-            )
-            || !seen.insert(name.to_string())
-            || value.is_empty()
-            || value.chars().any(char::is_control)
-        {
-            return Err(Error::InvalidHistoryQuery);
-        }
-        match name.as_ref() {
-            "cursor" => {
-                if value.len() > 4096
-                    || value
-                        .bytes()
-                        .any(|byte| !(byte.is_ascii_alphanumeric() || b"-_".contains(&byte)))
-                {
-                    return Err(Error::InvalidHistoryCursor);
-                }
-            }
-            "limit" => {
-                let limit = value
-                    .parse::<u16>()
-                    .map_err(|_| Error::InvalidHistoryQuery)?;
-                if !(1..=200).contains(&limit) {
-                    return Err(Error::InvalidHistoryQuery);
-                }
-            }
-            "from" | "to" => {
-                value
-                    .parse::<u64>()
-                    .map_err(|_| Error::InvalidHistoryQuery)?;
-            }
-            "kind" => {
-                if !matches!(
-                    value.as_ref(),
-                    "claim-submitted"
-                        | "lifecycle-changed"
-                        | "client-onboarded"
-                        | "client-rotated"
-                        | "client-disabled"
-                        | "registration-filed"
-                        | "registration-approved"
-                        | "registration-refused"
-                ) {
-                    return Err(Error::InvalidHistoryQuery);
-                }
-            }
-            "state" | "query" => {
-                if value.len() > 512 {
-                    return Err(Error::InvalidHistoryQuery);
-                }
-            }
-            _ => unreachable!(),
-        }
-    }
-    Ok(query.to_owned())
+    ratahq_contract::validate_management_history_query(query).map_err(|error| match error {
+        HistoryQueryError::InvalidCursor => Error::InvalidHistoryCursor,
+        _ => Error::InvalidHistoryQuery,
+    })
 }
 
 /// Keep the browser-facing history envelope out of the versioned API body. The BFF is allowed
@@ -1834,19 +1756,14 @@ fn history_query_body(query: &Value) -> Result<Value, Error> {
             "cursor" => {
                 if !value.is_null() {
                     let cursor = value.as_str().ok_or(Error::InvalidHistoryCursor)?;
-                    if cursor.is_empty()
-                        || cursor.len() > 4096
-                        || cursor
-                            .bytes()
-                            .any(|byte| !(byte.is_ascii_alphanumeric() || b"-_".contains(&byte)))
-                    {
+                    if !ratahq_contract::valid_history_cursor(cursor) {
                         return Err(Error::InvalidHistoryCursor);
                     }
                 }
             }
             "limit" => {
                 let limit = value.as_u64().ok_or(Error::InvalidHistoryQuery)?;
-                if !(1..=200).contains(&limit) {
+                if !(1..=u64::from(ratahq_contract::MAX_HISTORY_LIMIT)).contains(&limit) {
                     return Err(Error::InvalidHistoryQuery);
                 }
             }
@@ -1857,17 +1774,7 @@ fn history_query_body(query: &Value) -> Result<Value, Error> {
             }
             "kind" => {
                 if let Some(kind) = value.as_str()
-                    && !matches!(
-                        kind,
-                        "claim-submitted"
-                            | "lifecycle-changed"
-                            | "client-onboarded"
-                            | "client-rotated"
-                            | "client-disabled"
-                            | "registration-filed"
-                            | "registration-approved"
-                            | "registration-refused"
-                    )
+                    && !ratahq_contract::valid_business_event_kind(kind)
                 {
                     return Err(Error::InvalidHistoryQuery);
                 }
@@ -1915,12 +1822,7 @@ fn validate_status_challenge_body(body: &Value) -> Result<(), Error> {
         .get("verifying_key")
         .and_then(Value::as_str)
         .ok_or(Error::InvalidRegistrationStatusRequest)?;
-    if encoded.len() != 43
-        || encoded.as_bytes()[42] == b'='
-        || URL_SAFE_NO_PAD
-            .decode(encoded)
-            .map_or(true, |bytes| bytes.len() != 32)
-    {
+    if !ratahq_contract::valid_verifying_key(encoded) {
         return Err(Error::InvalidRegistrationStatusRequest);
     }
     Ok(())
@@ -1967,11 +1869,7 @@ fn validate_subject_identifier(value: &str) -> Result<(), Error> {
 /// the embedded slashes as one HTTP path segment. The dot segments "." and ".." are the
 /// exception: `push` drops them (it resolves them against the path), so they are refused.
 fn validate_contribution_reference(value: &str, max_bytes: usize) -> Result<(), Error> {
-    if value.is_empty()
-        || value.len() > max_bytes
-        || value.chars().any(char::is_control)
-        || matches!(value, "." | "..")
-    {
+    if !ratahq_contract::valid_contribution_reference(value, max_bytes) {
         return Err(Error::InvalidContributionIdentifier);
     }
     Ok(())
@@ -1985,11 +1883,7 @@ fn validate_projection_binding(value: &str) -> Result<(), Error> {
 }
 
 fn validate_operation_id(operation_id: &str) -> Result<(), Error> {
-    if operation_id.len() != 64
-        || !operation_id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+    if !ratahq_contract::valid_operation_id(operation_id) {
         return Err(Error::InvalidOperationId);
     }
     Ok(())
@@ -2022,7 +1916,7 @@ fn is_loopback_host(url: &Url) -> bool {
 /// Canonical consumer-identifier grammar (client, key, and application ids), shared with
 /// the service so shells and CLIs fail fast on the same rule the API enforces.
 pub fn valid_consumer_identifier(value: &str) -> bool {
-    validate_consumer_identifier(value).is_ok()
+    ratahq_contract::valid_consumer_identifier(value)
 }
 
 /// Validate a RataHQ origin: `https://host[:port]`, or `http://` to a loopback host (a local
@@ -2878,6 +2772,24 @@ mod tests {
         }
         .validate()
         .unwrap();
+        let cursor_at_bound = "c".repeat(768);
+        let cursor_over_bound = "c".repeat(769);
+        let with_cursor = |after_claim_id| PassportQuery {
+            subject: "member-one",
+            owner_presentation_grant_id: "owner-grant-client-001",
+            purpose: "living_record",
+            recipient: "community-room-one",
+            period_starts_at_unix_seconds: 1,
+            period_ends_at_unix_seconds: 2,
+            after_claim_id: Some(after_claim_id),
+            limit: Some(200),
+            sources: &[],
+        };
+        with_cursor(&cursor_at_bound).validate().unwrap();
+        assert!(matches!(
+            with_cursor(&cursor_over_bound).validate(),
+            Err(Error::InvalidContributionIdentifier)
+        ));
         for query in [
             PassportQuery {
                 subject: "member-one",
@@ -2914,6 +2826,26 @@ mod tests {
         assert!(matches!(
             client.get_operator_history("query=ok&query=again"),
             Err(Error::InvalidHistoryQuery)
+        ));
+        for reversed in ["from=2&to=1", "to=1&from=2"] {
+            assert!(matches!(
+                client.get_operator_history(reversed),
+                Err(Error::InvalidHistoryQuery)
+            ));
+        }
+        assert!(matches!(
+            client.get_operator_history("cursor=a%2Fb"),
+            Err(Error::InvalidHistoryCursor)
+        ));
+        for malformed in ["cursor=", "cursor=%0A"] {
+            assert!(matches!(
+                client.get_operator_history(malformed),
+                Err(Error::InvalidHistoryQuery)
+            ));
+        }
+        assert!(matches!(
+            client.get_operator_history_detail("."),
+            Err(Error::InvalidHistoryCursor)
         ));
         let malformed_history = json!({
             "client_id": "client-one",

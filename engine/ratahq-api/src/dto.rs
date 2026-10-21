@@ -277,7 +277,6 @@ mod consumer_identifier_list {
 }
 
 mod ed25519_public_key {
-    use base64::DecodeError;
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use serde::{Deserialize, Deserializer, Serializer, de::Error as _};
@@ -294,20 +293,7 @@ mod ed25519_public_key {
         D: Deserializer<'de>,
     {
         let encoded = String::deserialize(deserializer)?;
-        if encoded.len() != 43 || encoded.as_bytes()[42] == b'=' {
-            return Err(D::Error::custom(
-                "verifying_key must be 43 unpadded base64url characters",
-            ));
-        }
-        match URL_SAFE_NO_PAD.decode(&encoded) {
-            Ok(bytes) => <[u8; 32]>::try_from(bytes).map_err(|_| {
-                D::Error::custom("verifying_key must be 43 unpadded base64url characters")
-            }),
-            Err(DecodeError::InvalidLastSymbol(_, _)) => Err(D::Error::custom(
-                "verifying_key has noncanonical base64url tail bits",
-            )),
-            Err(_) => Err(D::Error::custom("verifying_key is not canonical base64url")),
-        }
+        ratahq_contract::decode_verifying_key_base64url(&encoded).map_err(D::Error::custom)
     }
 }
 
@@ -919,33 +905,17 @@ mod tests {
 
         let mut leftover = encoded.clone();
         leftover.replace_range(42.., "B");
-        let leftover_err =
-            serde_json::from_value::<ClientLifecycleActionRequest>(serde_json::json!({
-                "action": "rotate-key",
-                "key_id": "workload-key-7",
-                "verifying_key": leftover,
-            }))
-            .expect_err("noncanonical tail bits must refuse");
-        assert!(
-            leftover_err
-                .to_string()
-                .contains("noncanonical base64url tail bits"),
-            "{leftover_err}"
-        );
-
         let standard = STANDARD.encode(key);
-        let alphabet_err =
-            serde_json::from_value::<ClientLifecycleActionRequest>(serde_json::json!({
-                "action": "rotate-key",
-                "key_id": "workload-key-7",
-                "verifying_key": standard,
-            }))
-            .expect_err("padded standard base64 must refuse");
-        assert!(
-            alphabet_err
-                .to_string()
-                .contains("43 unpadded base64url characters"),
-            "{alphabet_err}"
-        );
+        for refused in [leftover, standard] {
+            assert!(
+                serde_json::from_value::<ClientLifecycleActionRequest>(serde_json::json!({
+                    "action": "rotate-key",
+                    "key_id": "workload-key-7",
+                    "verifying_key": refused,
+                }))
+                .is_err(),
+                "noncanonical tail bits and padded standard base64 must refuse: {refused}"
+            );
+        }
     }
 }

@@ -19,6 +19,10 @@ boundaries:
 - `ratahq-authn` — EdDSA assertion verification, token mint, session handling
 - `ratahq-api` — HTTP surface, typed `problem+json`, idempotency + replay
   enforcement, persistence wiring
+- `ratahq-contract` — the dependency-light wire contract: the closed problem
+  registry and the identifier/idempotency/history/verifying-key grammars that
+  the API, service, shell, and consumer client all enforce; the API depends on
+  it, never on the consumer client
 - `ratahq-shell` — browser-facing BFF; holds workload credentials, never the
   other way round; the operator console adds gated `/operator/*` reads
   ([its README](../engine/ratahq-shell/README.md))

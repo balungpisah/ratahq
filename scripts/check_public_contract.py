@@ -202,7 +202,7 @@ def main(root: pathlib.Path) -> None:
         raise SystemExit(
             "PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: invalid problem code registry"
         )
-    problem_rs = root.parents[1] / "engine" / "ratahq-consumer-client" / "src" / "problem.rs"
+    problem_rs = root.parents[1] / "engine" / "ratahq-contract" / "src" / "problem.rs"
     if problem_rs.is_file():
         source = problem_rs.read_text(encoding="utf-8")
         match = re.search(

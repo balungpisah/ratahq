@@ -21,16 +21,16 @@ use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const CLIENT_ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
-pub const MIN_IDEMPOTENCY_KEY_BYTES: usize = 22;
-pub const MAX_IDEMPOTENCY_KEY_BYTES: usize = 128;
+pub use ratahq_contract::{
+    CLIENT_ASSERTION_TYPE, MAX_CONSUMER_IDENTIFIER_BYTES, MAX_IDEMPOTENCY_KEY_BYTES,
+    MIN_IDEMPOTENCY_KEY_BYTES,
+};
 const MAX_ASSERTION_LIFETIME_SECONDS: u64 = 300;
 /// Future-`iat` leeway absorbing a client clock running slightly ahead of the service
 /// clock. `exp` stays strict and the lifetime is still bounded in both directions.
 const MAX_ASSERTION_IAT_FUTURE_SKEW_SECONDS: u64 = 30;
 const MAX_TOKEN_LIFETIME_SECONDS: u64 = 600;
 const MAX_ASSERTION_BYTES: usize = 8 * 1024;
-pub const MAX_CONSUMER_IDENTIFIER_BYTES: usize = 128;
 const MAX_SCOPES: usize = 32;
 const MAX_IDEMPOTENCY_AGE_SECONDS: u64 = 7 * 24 * 60 * 60;
 const MAX_IDEMPOTENCY_FUTURE_SKEW_SECONDS: u64 = 5 * 60;
@@ -71,12 +71,7 @@ pub(crate) const OWNER_GRANT_REVISION_MEMBER_BYTES: usize =
 
 /// Canonical opaque consumer idempotency-key profile shared by transport and service.
 pub fn validate_idempotency_key(value: &str) -> Result<(), ClientAuthError> {
-    if value.len() < MIN_IDEMPOTENCY_KEY_BYTES
-        || value.len() > MAX_IDEMPOTENCY_KEY_BYTES
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    {
+    if !ratahq_contract::valid_idempotency_key(value) {
         return Err(ClientAuthError::InvalidOperation);
     }
     Ok(())
@@ -85,15 +80,7 @@ pub fn validate_idempotency_key(value: &str) -> Result<(), ClientAuthError> {
 /// Canonical configured/workload identifier profile. Transport paths and schemas use this same
 /// grammar so an identifier admitted at the edge cannot be refused only after authentication.
 pub fn validate_consumer_identifier(value: &str) -> Result<(), ClientAuthError> {
-    let bytes = value.as_bytes();
-    if bytes.is_empty()
-        || bytes.len() > MAX_CONSUMER_IDENTIFIER_BYTES
-        || !bytes.first().is_some_and(u8::is_ascii_alphanumeric)
-        || !bytes.last().is_some_and(u8::is_ascii_alphanumeric)
-        || !bytes
-            .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-    {
+    if !ratahq_contract::valid_consumer_identifier(value) {
         return Err(ClientAuthError::InvalidRegistration);
     }
     Ok(())

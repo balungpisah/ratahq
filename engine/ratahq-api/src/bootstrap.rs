@@ -14,11 +14,12 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use ed25519_dalek::SigningKey;
 use ratahq_authn::{
     AssuranceCatalog, AssuranceProfile, AssuranceProfileId, FactorClass, ProviderNamespaceId,
     StepUpBoundary,
 };
-use ratahq_consumer_client::Credential;
 use ratahq_engine::{
     AdmissionPolicySet, AuthorityGroup, AuthorityGroupId, AuthorityPolicy, ControllerId,
     EvidenceEpochId, FirstPartyControlRoster, IssuerId, OperatorPrincipal, PolicyScopeId,
@@ -146,6 +147,37 @@ impl fmt::Display for BootstrapError {
 
 impl std::error::Error for BootstrapError {}
 
+/// The consumer credential file written for a bootstrap workload. Field order is the
+/// on-disk order the consumer client loads; the seed is a secret, so no `Debug`.
+#[derive(Serialize)]
+struct BootstrapCredential {
+    client_id: &'static str,
+    key_id: &'static str,
+    seed: String,
+}
+
+/// Generate a fresh workload credential and its Ed25519 verifying key.
+fn generate_bootstrap_credential(
+    client_id: &'static str,
+    key_id: &'static str,
+) -> Result<(BootstrapCredential, [u8; 32]), BootstrapError> {
+    let failed = || BootstrapError::new("credential generation failed");
+    if !ratahq_contract::valid_consumer_identifier(client_id)
+        || !ratahq_contract::valid_consumer_identifier(key_id)
+    {
+        return Err(failed());
+    }
+    let mut seed = [0_u8; 32];
+    getrandom::fill(&mut seed).map_err(|_| failed())?;
+    let verifying_key = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+    let credential = BootstrapCredential {
+        client_id,
+        key_id,
+        seed: URL_SAFE_NO_PAD.encode(seed),
+    };
+    Ok((credential, verifying_key))
+}
+
 pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, BootstrapError> {
     // All caller-controlled values and filesystem prerequisites are checked before randomness is
     // requested or a directory is created. Invalid invocations therefore cannot consume or write
@@ -179,18 +211,13 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
         .as_secs();
     let times = BootstrapTimes::new(now)?;
     let suffix = random_hex::<16>()?;
-    let manager_credential = Credential::generate(MANAGEMENT_CLIENT_ID, MANAGEMENT_KEY_ID)
-        .map_err(|_| BootstrapError::new("management credential generation failed"))?;
-    let manager_public = manager_credential
-        .public()
-        .map_err(|_| BootstrapError::new("management credential generation failed"))?;
+    let (manager_credential, manager_public) =
+        generate_bootstrap_credential(MANAGEMENT_CLIENT_ID, MANAGEMENT_KEY_ID)
+            .map_err(|_| BootstrapError::new("management credential generation failed"))?;
     let (demo_credential, demo_public) = loop {
-        let credential = Credential::generate(DEMO_CLIENT_ID, DEMO_KEY_ID)
+        let (credential, public) = generate_bootstrap_credential(DEMO_CLIENT_ID, DEMO_KEY_ID)
             .map_err(|_| BootstrapError::new("demo credential generation failed"))?;
-        let public = credential
-            .public()
-            .map_err(|_| BootstrapError::new("demo credential generation failed"))?;
-        if public.verifying_key != manager_public.verifying_key {
+        if public != manager_public {
             break (credential, public);
         }
     };
@@ -224,7 +251,7 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
     let management_registration = registration(
         MANAGEMENT_CLIENT_ID,
         MANAGEMENT_KEY_ID,
-        manager_public.verifying_key,
+        manager_public,
         MANAGEMENT_APPLICATION_ID,
         MANAGEMENT_CREDENTIAL_REFERENCE,
         &token_audience,
@@ -241,7 +268,7 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
     let demo_registration = registration(
         DEMO_CLIENT_ID,
         DEMO_KEY_ID,
-        demo_public.verifying_key,
+        demo_public,
         DEMO_APPLICATION_ID,
         DEMO_CREDENTIAL_REFERENCE,
         &token_audience,
@@ -264,7 +291,7 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
             registration: demo_registration,
             grant: demo_grant,
             roster: roster(&operator)?,
-            admission_policies: admission_policies(&operator, &demo_public.verifying_key)?,
+            admission_policies: admission_policies(&operator, &demo_public)?,
             activation: activation("demo", &suffix, times.activation_at)?,
             application_registration_at: times.application_registration_at,
             application_credential_expires_at: times.credential_expires_at,

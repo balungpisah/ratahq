@@ -637,20 +637,12 @@ pub fn generate_idempotency_key() -> Option<String> {
 
 /// 64 lowercase hex operation id, same grammar as the consumer API.
 pub fn valid_operation_id(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    ratahq_contract::valid_operation_id(value)
 }
 
 /// Idempotency-key grammar shared with the service: 22..128 `[A-Za-z0-9-_]`.
 pub fn valid_idempotency_key(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() >= 22
-        && value.len() <= 128
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    ratahq_contract::valid_idempotency_key(value)
 }
 
 #[cfg(test)]
