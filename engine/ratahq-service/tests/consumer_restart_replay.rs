@@ -19,8 +19,8 @@ use ratahq_authn::{
 };
 use ratahq_engine::{
     AdmissionPolicySet, AuthorityGroup, AuthorityGroupId, AuthorityPolicy, ControllerId,
-    EvidenceEpochId, ExecutionArtifact, FirstPartyControlRoster, IssuerId, MechanismManifest,
-    ObservationSnapshot, OperatorPrincipal, PolicyScopeId, SubjectId,
+    EvidenceEpochId, FirstPartyControlRoster, IssuerId, OperatorPrincipal, PolicyScopeId,
+    SubjectId,
 };
 use ratahq_identity::domain::HandleDerivationKey;
 use ratahq_service::{
@@ -43,8 +43,8 @@ use ratahq_service::{
 };
 use ratahq_store::{
     AtomicServiceOperationOutcome, ContributionChainHead, ContributionLedgerStore,
-    ContributionRecordKind, EngineArtifactStore, EvidenceV2Store, InMemoryStore, JournalRecord,
-    OperationKey, OperationRecord, SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore,
+    ContributionRecordKind, EngineArtifactStore, EvidenceV2Store, InMemoryStore, OperationKey,
+    OperationRecord, SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore,
     SnapshotRevision, StoreError, StoredContributionRecord, StoredServiceSnapshot,
 };
 use ratahq_tenancy::{
@@ -189,48 +189,6 @@ impl SharedStore {
             }
         }
         Ok(Some(page))
-    }
-}
-
-impl EngineArtifactStore for SharedStore {
-    async fn put_roster(&self, value: &FirstPartyControlRoster) -> Result<(), StoreError> {
-        self.inner.put_roster(value).await
-    }
-    async fn get_roster(
-        &self,
-        key: &OperatorPrincipal,
-    ) -> Result<Option<FirstPartyControlRoster>, StoreError> {
-        self.inner.get_roster(key).await
-    }
-
-    async fn put_snapshot(&self, value: &ObservationSnapshot) -> Result<(), StoreError> {
-        self.inner.put_snapshot(value).await
-    }
-    async fn get_snapshot(
-        &self,
-        consumer: &str,
-        epoch: &str,
-    ) -> Result<Option<ObservationSnapshot>, StoreError> {
-        self.inner.get_snapshot(consumer, epoch).await
-    }
-    async fn put_manifest(&self, value: &MechanismManifest) -> Result<(), StoreError> {
-        self.inner.put_manifest(value).await
-    }
-    async fn get_manifest(&self, digest: &str) -> Result<Option<MechanismManifest>, StoreError> {
-        self.inner.get_manifest(digest).await
-    }
-    async fn put_artifact(&self, value: &ExecutionArtifact) -> Result<String, StoreError> {
-        self.inner.put_artifact(value).await
-    }
-    async fn get_artifact(&self, digest: &str) -> Result<Option<ExecutionArtifact>, StoreError> {
-        self.inner.get_artifact(digest).await
-    }
-    async fn journal(&self, after: u64, limit: usize) -> Result<Vec<JournalRecord>, StoreError> {
-        self.inner.journal(after, limit).await
-    }
-
-    async fn journal_high_water(&self) -> Result<u64, StoreError> {
-        self.inner.journal_high_water().await
     }
 }
 
@@ -1374,7 +1332,7 @@ async fn a_consumer_write_proven_not_committed_is_retryable_without_poisoning() 
         .unwrap()
         .unwrap();
     let revision_before = fixture.service.revision();
-    let journal_before = store.journal_high_water().await.unwrap();
+    let journal_before = store.inner.journal_high_water().await.unwrap();
 
     store.fail_before_commit.store(true, Ordering::SeqCst);
     let manager = fixture.manager.clone();
@@ -1399,7 +1357,7 @@ async fn a_consumer_write_proven_not_committed_is_retryable_without_poisoning() 
         "a write proven not committed leaves durable state untouched"
     );
     assert_eq!(
-        store.journal_high_water().await.unwrap(),
+        store.inner.journal_high_water().await.unwrap(),
         journal_before,
         "a write proven not committed appends nothing"
     );
@@ -1428,7 +1386,7 @@ async fn a_consumer_write_proven_not_committed_is_retryable_without_poisoning() 
         fixture.service.revision(),
         revision_before.map(|revision| SnapshotRevision(revision.0 + 1))
     );
-    assert!(store.journal_high_water().await.unwrap() > journal_before);
+    assert!(store.inner.journal_high_water().await.unwrap() > journal_before);
     let replay = fixture
         .service
         .manage_client_lifecycle(&manager, disable_consumer(), NOW)

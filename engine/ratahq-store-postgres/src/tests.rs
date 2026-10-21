@@ -164,5 +164,5 @@ fn undeserializable_row_is_a_backend_failure_not_a_panic() {
 
 #[test]
 fn remediation_persist_06_validator_shape_table() {
-    ratahq_store::check_continuity_signature_shape_cases().unwrap();
+    ratahq_store::conformance::check_continuity_signature_shape_cases().unwrap();
 }

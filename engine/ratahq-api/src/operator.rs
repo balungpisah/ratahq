@@ -35,7 +35,7 @@ use ratahq_service::{
     ProtectedContentReference, RecordAuthorityDeclaration, RoomInfluenceGrouping,
     RoomInfluenceGroupingContent, TransitionSubmission, publish_continuity_roster,
 };
-use ratahq_store::{EngineArtifactStore, EvidenceV2Store};
+use ratahq_store::EvidenceV2Store;
 use ratahq_store_postgres::PostgresStore;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -341,7 +341,7 @@ async fn evidence_admit(runtime: LoadedRuntime, path: &Path) -> Result<(), Strin
 /// Dispatch one bundle record onto the typed `admit` entry point. The wire's record ref is
 /// read before the wire moves into the submission, because `PersistedRecord::record_ref` is
 /// crate-private while `EvidenceWire::record_ref` is the public surface for the same fact.
-async fn admit_record<S: EngineArtifactStore + EvidenceV2Store>(
+async fn admit_record<S: EvidenceV2Store>(
     ledger: &mut DurableEvidenceLedger<S>,
     record: EvidenceBundleRecord,
 ) -> Result<(&'static str, Value), String> {
@@ -441,7 +441,7 @@ async fn admit_record<S: EngineArtifactStore + EvidenceV2Store>(
     }
 }
 
-async fn admit_one<S: EngineArtifactStore + EvidenceV2Store, W: EvidenceWire>(
+async fn admit_one<S: EvidenceV2Store, W: EvidenceWire>(
     ledger: &mut DurableEvidenceLedger<S>,
     wire: W,
     signature_hex: String,

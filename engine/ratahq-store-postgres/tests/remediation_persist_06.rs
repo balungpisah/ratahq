@@ -14,7 +14,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use ratahq_store::{InMemoryStore, check_continuity_signature_store_conformance};
+use ratahq_store::{InMemoryStore, conformance::check_continuity_signature_store_conformance};
 use ratahq_store_postgres::PostgresStore;
 use sqlx::{
     AssertSqlSafe,
@@ -81,7 +81,7 @@ async fn harness() -> Option<Harness> {
 
 #[test]
 fn remediation_persist_06_validator_shape_table() {
-    ratahq_store::check_continuity_signature_shape_cases().unwrap();
+    ratahq_store::conformance::check_continuity_signature_shape_cases().unwrap();
 }
 
 #[tokio::test]
@@ -96,7 +96,7 @@ async fn remediation_persist_06_postgres_adapter_shape_cas_and_conflict() {
     let Some(harness) = harness().await else {
         // No database: still execute the shared validator so this test is neither
         // ignored nor vacuous. Adapter write coverage runs when the URL is set.
-        ratahq_store::check_continuity_signature_shape_cases().unwrap();
+        ratahq_store::conformance::check_continuity_signature_shape_cases().unwrap();
         eprintln!(
             "RATAHQ_TEST_DATABASE_URL unset: postgres adapter writes not executed; \
              shared validator table still ran"

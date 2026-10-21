@@ -89,7 +89,7 @@ impl EvidenceStateManifest {
 /// Derive the current state coordinates of ONE tenant partition from the store. Every row's
 /// delivery binding must still resolve to its own witness digest; a row whose binding
 /// disagrees is a divergence and refuses the derivation rather than being counted.
-pub(super) async fn current_state_coordinates<S: EngineArtifactStore + EvidenceV2Store>(
+pub(super) async fn current_state_coordinates<S: EvidenceV2Store>(
     store: &S,
     tenant_id: &TenantId,
 ) -> Result<StateCoordinates, EvidencePersistenceError> {
@@ -111,7 +111,7 @@ pub(super) async fn current_state_coordinates<S: EngineArtifactStore + EvidenceV
     ))
 }
 
-async fn current_state_coordinates_at<S: EngineArtifactStore + EvidenceV2Store>(
+async fn current_state_coordinates_at<S: EvidenceV2Store>(
     store: &S,
     tenant_id: &TenantId,
     tenant_evidence_revision: u64,

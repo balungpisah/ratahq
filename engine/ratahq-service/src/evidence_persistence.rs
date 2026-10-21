@@ -78,9 +78,9 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use ratahq_store::{
-    EngineArtifactStore, EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload,
-    EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceTransitionEnvelope, EvidenceV2Store,
-    SealedContinuityRoster, StoreError, StoreEvent, StoredContinuityRoster, bytes_sha256,
+    EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload, EvidencePutOutcome,
+    EvidenceRecordEnvelope, EvidenceTransitionEnvelope, EvidenceV2Store, SealedContinuityRoster,
+    StoreError, StoreEvent, StoredContinuityRoster, bytes_sha256,
 };
 use ratahq_tenancy::domain::{ApplicationId, TenantId};
 
@@ -1297,7 +1297,7 @@ pub fn system_evidence_clock() -> EvidenceClock {
 /// another tenant are invisible to this ledger. This is not a production activation and not
 /// an API surface. It persists only what Phase 2 admission already accepts, refuses everything
 /// Phase 2 refuses, and adds refusals of its own; it never relaxes an existing rule.
-pub struct DurableEvidenceLedger<S: EngineArtifactStore + EvidenceV2Store> {
+pub struct DurableEvidenceLedger<S: EvidenceV2Store> {
     store: S,
     keys: EvidenceKeyRegistry,
     view: UnifiedEvidenceLedger,
@@ -1328,7 +1328,7 @@ fn delivery_key_of(envelope: &EvidenceEnvelope) -> EvidenceDeliveryKey {
     }
 }
 
-impl<S: EngineArtifactStore + EvidenceV2Store> DurableEvidenceLedger<S> {
+impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
     /// Open the ledger against a store by rebuilding the admission view from durable truth.
     /// An empty store opens an empty ledger; any inconsistency refuses the open entirely —
     /// a partially rebuilt ledger is never served. Rebuild re-verifies every stored signature
@@ -2321,7 +2321,7 @@ struct JournalWitnesses {
     erasure_witness: BTreeMap<(String, String), (String, String)>,
 }
 
-async fn read_journal_witnesses<S: EngineArtifactStore + EvidenceV2Store>(
+async fn read_journal_witnesses<S: EvidenceV2Store>(
     store: &S,
     tenant_id: &TenantId,
 ) -> Result<JournalWitnesses, EvidencePersistenceError> {
@@ -2443,7 +2443,7 @@ enum PendingErasureMode {
 /// its event, or a journaled event without its row all refuse the rebuild; nothing is validated
 /// away. Returns the greatest ingestion time durable in the store — the high water a reopened
 /// ledger's own clock must not regress behind.
-async fn rebuild<S: EngineArtifactStore + EvidenceV2Store>(
+async fn rebuild<S: EvidenceV2Store>(
     store: &S,
     keys: &EvidenceKeyRegistry,
     tenant_id: &TenantId,
@@ -2470,7 +2470,7 @@ async fn rebuild<S: EngineArtifactStore + EvidenceV2Store>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn rebuild_from_loaded<S: EngineArtifactStore + EvidenceV2Store>(
+async fn rebuild_from_loaded<S: EvidenceV2Store>(
     store: &S,
     keys: &EvidenceKeyRegistry,
     tenant_id: &TenantId,
@@ -3069,7 +3069,7 @@ async fn rebuild_from_loaded<S: EngineArtifactStore + EvidenceV2Store>(
 /// Rebuild only from a journal-stable cut. Store adapters make each transition row, delivery
 /// binding, record revision, and journal event atomic, while this sandwich prevents an opener
 /// from combining two separately observed committed cuts.
-async fn rebuild_fresh_stable_with_mode<S: EngineArtifactStore + EvidenceV2Store>(
+async fn rebuild_fresh_stable_with_mode<S: EvidenceV2Store>(
     store: &S,
     keys: &EvidenceKeyRegistry,
     tenant_id: &TenantId,
@@ -3096,7 +3096,7 @@ async fn rebuild_fresh_stable_with_mode<S: EngineArtifactStore + EvidenceV2Store
     ))
 }
 
-async fn rebuild_fresh_stable<S: EngineArtifactStore + EvidenceV2Store>(
+async fn rebuild_fresh_stable<S: EvidenceV2Store>(
     store: &S,
     keys: &EvidenceKeyRegistry,
     tenant_id: &TenantId,
@@ -3104,7 +3104,7 @@ async fn rebuild_fresh_stable<S: EngineArtifactStore + EvidenceV2Store>(
     rebuild_fresh_stable_with_mode(store, keys, tenant_id, PendingErasureMode::Complete).await
 }
 
-async fn rebuild_fresh_read_only_stable<S: EngineArtifactStore + EvidenceV2Store>(
+async fn rebuild_fresh_read_only_stable<S: EvidenceV2Store>(
     store: &S,
     keys: &EvidenceKeyRegistry,
     tenant_id: &TenantId,
@@ -3115,7 +3115,7 @@ async fn rebuild_fresh_read_only_stable<S: EngineArtifactStore + EvidenceV2Store
 /// Authenticate and replay durable truth without turning a read into erasure cleanup. Pending
 /// erasures remain represented as Erased in the fresh lifecycle view, while all replay, journal,
 /// witness, and delivery-binding cross-checks still run.
-async fn rebuild_fresh_read_only<S: EngineArtifactStore + EvidenceV2Store>(
+async fn rebuild_fresh_read_only<S: EvidenceV2Store>(
     store: &S,
     keys: &EvidenceKeyRegistry,
     tenant_id: &TenantId,
@@ -3136,7 +3136,7 @@ async fn rebuild_fresh_read_only<S: EngineArtifactStore + EvidenceV2Store>(
 /// erasures remain represented as Erased in the fresh lifecycle view, while all replay, journal,
 /// witness, and delivery-binding cross-checks still run.
 #[allow(clippy::too_many_arguments)]
-async fn rebuild_read_only_from_loaded<S: EngineArtifactStore + EvidenceV2Store>(
+async fn rebuild_read_only_from_loaded<S: EvidenceV2Store>(
     store: &S,
     keys: &EvidenceKeyRegistry,
     tenant_id: &TenantId,
@@ -3171,7 +3171,7 @@ pub(crate) async fn open_authenticated_derivation_cut<S, F>(
     sign: F,
 ) -> Result<AuthenticatedDerivationCut, EvidencePersistenceError>
 where
-    S: EngineArtifactStore + EvidenceV2Store,
+    S: EvidenceV2Store,
     F: FnOnce(&[u8]) -> String,
 {
     for _ in 0..3 {
@@ -3251,15 +3251,11 @@ mod tests {
         TypedInteractionEventContent,
     };
     use ed25519_dalek::{Signer, SigningKey};
-    use ratahq_engine::{
-        ExecutionArtifact, FirstPartyControlRoster, MechanismManifest, ObservationSnapshot,
-        OperatorPrincipal,
-    };
+    use ratahq_engine::OperatorPrincipal;
     use ratahq_store::{
-        AtomicServiceOperationOutcome, ContributionLedgerStore, InMemoryStore, JournalRecord,
-        OperationKey, OperationRecord, SealedServiceSnapshot, ServiceOperationWrite,
+        EngineArtifactStore, InMemoryStore, JournalRecord, SealedServiceSnapshot,
         ServiceStateStore, SnapshotRevision, StoredEvidenceRecord, StoredEvidenceTransition,
-        StoredServiceSnapshot, TenantJournalRecord,
+        TenantJournalRecord,
     };
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -3708,10 +3704,7 @@ mod tests {
             }
         }
 
-        /// Apply every configured journal tamper to one record. Both journal surfaces —
-        /// the global `journal` and the tenant-scoped `tenant_journal` — run the same
-        /// per-record corruption so a tamper scenario behaves identically whichever
-        /// reader consumes the event.
+        /// Apply every configured journal tamper to one tenant-journal record.
         async fn tamper_journal_record(
             &self,
             record: &mut JournalRecord,
@@ -3850,162 +3843,6 @@ mod tests {
                 *tombstone_sha256 = row.tombstone_sha256.clone().unwrap();
             }
             Ok(())
-        }
-    }
-    impl EngineArtifactStore for FaultInjectedStore {
-        async fn put_roster(&self, roster: &FirstPartyControlRoster) -> Result<(), StoreError> {
-            self.inner.put_roster(roster).await
-        }
-
-        async fn get_roster(
-            &self,
-            operator: &OperatorPrincipal,
-        ) -> Result<Option<FirstPartyControlRoster>, StoreError> {
-            self.inner.get_roster(operator).await
-        }
-
-        async fn put_snapshot(&self, snapshot: &ObservationSnapshot) -> Result<(), StoreError> {
-            self.inner.put_snapshot(snapshot).await
-        }
-
-        async fn get_snapshot(
-            &self,
-            consumer_id: &str,
-            snapshot_epoch: &str,
-        ) -> Result<Option<ObservationSnapshot>, StoreError> {
-            self.inner.get_snapshot(consumer_id, snapshot_epoch).await
-        }
-
-        async fn put_manifest(&self, manifest: &MechanismManifest) -> Result<(), StoreError> {
-            self.inner.put_manifest(manifest).await
-        }
-
-        async fn get_manifest(
-            &self,
-            mechanism_sha256: &str,
-        ) -> Result<Option<MechanismManifest>, StoreError> {
-            self.inner.get_manifest(mechanism_sha256).await
-        }
-
-        async fn put_artifact(&self, artifact: &ExecutionArtifact) -> Result<String, StoreError> {
-            self.inner.put_artifact(artifact).await
-        }
-
-        async fn get_artifact(
-            &self,
-            artifact_sha256: &str,
-        ) -> Result<Option<ExecutionArtifact>, StoreError> {
-            self.inner.get_artifact(artifact_sha256).await
-        }
-
-        async fn journal_high_water(&self) -> Result<u64, StoreError> {
-            // Tamper modes rewrite event content, never the sequence run, so the
-            // inner high water is the tampered view's high water too.
-            self.inner.journal_high_water().await
-        }
-
-        async fn journal(
-            &self,
-            after_sequence: u64,
-            limit: usize,
-        ) -> Result<Vec<JournalRecord>, StoreError> {
-            let mut records = self.inner.journal(after_sequence, limit).await?;
-            for record in &mut records {
-                self.tamper_journal_record(record).await?;
-            }
-            Ok(records)
-        }
-    }
-
-    impl ServiceStateStore for FaultInjectedStore {
-        async fn put_service_snapshot(
-            &self,
-            operator: &OperatorPrincipal,
-            snapshot: &SealedServiceSnapshot,
-            expected: Option<SnapshotRevision>,
-        ) -> Result<SnapshotRevision, StoreError> {
-            self.inner
-                .put_service_snapshot(operator, snapshot, expected)
-                .await
-        }
-
-        async fn get_service_snapshot(
-            &self,
-            operator: &OperatorPrincipal,
-        ) -> Result<Option<StoredServiceSnapshot>, StoreError> {
-            self.inner.get_service_snapshot(operator).await
-        }
-
-        async fn put_service_snapshot_and_operation(
-            &self,
-            operator: &OperatorPrincipal,
-            write: ServiceOperationWrite<'_>,
-        ) -> Result<AtomicServiceOperationOutcome, StoreError> {
-            self.inner
-                .put_service_snapshot_and_operation(operator, write)
-                .await
-        }
-
-        async fn get_operation(
-            &self,
-            operator: &OperatorPrincipal,
-            key: &OperationKey,
-        ) -> Result<Option<OperationRecord>, StoreError> {
-            self.inner.get_operation(operator, key).await
-        }
-
-        async fn get_operation_by_id(
-            &self,
-            operator: &OperatorPrincipal,
-            operation_id: &str,
-        ) -> Result<Option<OperationRecord>, StoreError> {
-            self.inner.get_operation_by_id(operator, operation_id).await
-        }
-    }
-
-    impl ContributionLedgerStore for FaultInjectedStore {
-        async fn list_contribution_records(
-            &self,
-            operator: &OperatorPrincipal,
-        ) -> Result<Vec<ratahq_store::StoredContributionRecord>, StoreError> {
-            self.inner.list_contribution_records(operator).await
-        }
-
-        async fn contribution_chain_head(
-            &self,
-            operator: &OperatorPrincipal,
-        ) -> Result<Option<ratahq_store::ContributionChainHead>, StoreError> {
-            self.inner.contribution_chain_head(operator).await
-        }
-
-        async fn latest_contribution_record(
-            &self,
-            operator: &OperatorPrincipal,
-            kind: ratahq_store::ContributionRecordKind,
-            record_key: &str,
-        ) -> Result<Option<ratahq_store::StoredContributionRecord>, StoreError> {
-            self.inner
-                .latest_contribution_record(operator, kind, record_key)
-                .await
-        }
-
-        async fn first_contribution_record_in_scope(
-            &self,
-            operator: &OperatorPrincipal,
-            kind: ratahq_store::ContributionRecordKind,
-            scope_key: &str,
-        ) -> Result<Option<ratahq_store::StoredContributionRecord>, StoreError> {
-            self.inner
-                .first_contribution_record_in_scope(operator, kind, scope_key)
-                .await
-        }
-
-        async fn contribution_projection(
-            &self,
-            operator: &OperatorPrincipal,
-            query: &ratahq_store::ContributionProjectionQuery,
-        ) -> Result<ratahq_store::ContributionProjectionPage, StoreError> {
-            self.inner.contribution_projection(operator, query).await
         }
     }
 
