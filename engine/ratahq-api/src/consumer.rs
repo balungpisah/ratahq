@@ -2325,13 +2325,13 @@ mod tests {
         protected: (StatusCode, &'static str),
     ) {
         assert_eq!(
-            map_token_error(ServiceError::ClientAuth(reason.clone())).status_and_kind(),
+            map_token_error(ServiceError::ClientAuth(reason.clone())).status_and_code(),
             token,
             "token mapping for {}",
             reason.code()
         );
         assert_eq!(
-            map_protected_error(ServiceError::ClientAuth(reason.clone())).status_and_kind(),
+            map_protected_error(ServiceError::ClientAuth(reason.clone())).status_and_code(),
             protected,
             "protected mapping for {}",
             reason.code()
@@ -2350,7 +2350,7 @@ mod tests {
             ClientAuthError::AssertionReplay,
         ] {
             assert_eq!(
-                map_token_error(ServiceError::ClientAuth(reason)).status_and_kind(),
+                map_token_error(ServiceError::ClientAuth(reason)).status_and_code(),
                 (StatusCode::UNAUTHORIZED, "invalid-client")
             );
         }
@@ -2367,7 +2367,7 @@ mod tests {
             ClientAuthError::TokenExpired,
         ] {
             assert_eq!(
-                map_protected_error(ServiceError::ClientAuth(reason)).status_and_kind(),
+                map_protected_error(ServiceError::ClientAuth(reason)).status_and_code(),
                 (StatusCode::UNAUTHORIZED, "invalid-token")
             );
         }
@@ -2460,7 +2460,7 @@ mod tests {
             detail: "specific safe detail".to_owned(),
         });
         assert_eq!(
-            exact.status_and_kind(),
+            exact.status_and_code(),
             (StatusCode::UNPROCESSABLE_ENTITY, "engine-empty-anchor-set")
         );
         let unknown = map_protected_error(ServiceError::ConsumerRefused {
@@ -2468,7 +2468,7 @@ mod tests {
             detail: "must not become public".to_owned(),
         });
         assert_eq!(
-            unknown.status_and_kind(),
+            unknown.status_and_code(),
             (StatusCode::UNPROCESSABLE_ENTITY, "request-refused")
         );
         assert!(!unknown.to_string().contains("must not become public"));
@@ -2504,7 +2504,7 @@ mod tests {
             },
         ] {
             assert_eq!(
-                map_protected_error(error).status_and_kind(),
+                map_protected_error(error).status_and_code(),
                 (StatusCode::SERVICE_UNAVAILABLE, "dependency-unavailable")
             );
         }
@@ -2529,7 +2529,7 @@ mod tests {
             ServiceError::PrincipalNotEnrolled,
         ] {
             assert_eq!(
-                map_protected_error(error).status_and_kind(),
+                map_protected_error(error).status_and_code(),
                 (StatusCode::FORBIDDEN, "access-denied")
             );
         }
@@ -2545,7 +2545,7 @@ mod tests {
             },
         ] {
             assert_eq!(
-                map_protected_error(error).status_and_kind(),
+                map_protected_error(error).status_and_code(),
                 (StatusCode::UNPROCESSABLE_ENTITY, "request-refused")
             );
         }
@@ -2554,7 +2554,7 @@ mod tests {
                 action: "submit",
                 staleness: ratahq_authz::decision::PermitStaleness::ContextEpochMoved,
             })
-            .status_and_kind(),
+            .status_and_code(),
             (StatusCode::CONFLICT, "permit-stale")
         );
     }
@@ -2574,7 +2574,7 @@ mod tests {
         ] {
             assert!(matches!(mapped, ApiError::DependencyRetryable));
             assert_eq!(
-                mapped.status_and_kind(),
+                mapped.status_and_code(),
                 (StatusCode::SERVICE_UNAVAILABLE, "dependency-unavailable")
             );
             assert_eq!(

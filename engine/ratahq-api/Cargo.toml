@@ -3,7 +3,7 @@ name = "ratahq-api"
 version = "0.1.0"
 edition.workspace = true
 publish.workspace = true
-description = "Operator HTTP shell for the RataHQ first-party engine"
+description = "Consumer and management HTTP adapters for the RataHQ owning service"
 
 [lib]
 name = "ratahq_api"
