@@ -796,7 +796,7 @@ def trial(binary, after, container, endpoint, directory, bootstrap, port, number
                 (ROOT / "scripts/production-consumer/snapshot-capacity-preflight.sql").read_text()))
             require(record["snapshot_preflight"]["snapshot_rows"] == 1, "expected one service snapshot")
             require(not any(value for key, value in record["snapshot_preflight"].items() if key.endswith("refusals")),
-                    "snapshot failed upgrade preflight")
+                    f"snapshot failed upgrade preflight: {record['snapshot_preflight']}")
             safe_checkpoint(checkpoint)
             # Admission totals and the exact seeded retry must survive a real process restart.
             # Keep the issued bearer token: obtaining a fresh token would hide lost auth state.
