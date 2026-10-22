@@ -5,16 +5,50 @@ on:
   push:
     branches: [perf/mix32-coalesce-writer-route]
 
+# Runs the unchanged production-consumer A/B campaign inside the repository's
+# content-addressed CI environment (same image + nested Docker as
+# verification.yml) on the symbolic-heavy runner.
+
 jobs:
+  environment:
+    name: Prepare disposable CI environment
+    runs-on: [self-hosted, Linux, X64, symbolic-shared, symbolic-vm]
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.image.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build or reuse the content-addressed environment
+        id: image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ops/ci/build-environment
+
   campaign:
+    name: Unchanged 56-trial A/B campaign
+    needs: [environment]
     runs-on: [self-hosted, Linux, X64, symbolic-heavy]
-    timeout-minutes: 360
+    container:
+      image: ${{ needs.environment.outputs.image }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      options: --privileged --cpus 4 --memory 13g --memory-swap 14g --pids-limit 8192
+    timeout-minutes: 330
     env:
       CARGO_TERM_COLOR: never
       RUST_BACKTRACE: "1"
     steps:
-      - name: docker available
-        run: docker version
+      - name: Start job-owned Docker
+        run: /usr/local/bin/start-isolated-docker
+
+      - name: Verify nested Docker
+        run: ops/ci/verify-isolated-docker
 
       - name: checkout after (candidate)
         uses: actions/checkout@v4
@@ -28,17 +62,6 @@ jobs:
           git worktree prune
           rm -rf ../before-src
           git worktree add ../before-src a8803c0
-
-      - name: rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.97.1"
-
-      - name: cargo cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: mix32-acceptance
-          shared-key: engine-release
 
       - name: build before binary
         working-directory: before-src/engine
@@ -60,7 +83,7 @@ jobs:
             --after ../after-src/engine/target/release/ratahq-api \
             --requests 1000 \
             --repetitions 4 \
-            --build-settings "ci-symbolic before=a8803c0 after=${{ github.sha }} rustc=1.97.1 release" \
+            --build-settings "ci-symbolic before=a8803c0 after=${{ github.sha }} rust-toolchain.toml release" \
             --output ../ab-acceptance.json 2>&1 | tee ../ab-acceptance.log
 
       - name: upload campaign artifacts
