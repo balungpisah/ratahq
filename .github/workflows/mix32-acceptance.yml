@@ -24,7 +24,10 @@ jobs:
 
       - name: materialize before source (a8803c0)
         working-directory: after-src
-        run: git worktree add ../before-src a8803c0
+        run: |
+          git worktree prune
+          rm -rf ../before-src
+          git worktree add ../before-src a8803c0
 
       - name: rust toolchain
         uses: dtolnay/rust-toolchain@master
