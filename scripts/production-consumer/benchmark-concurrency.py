@@ -795,8 +795,13 @@ def trial(binary, after, container, endpoint, directory, bootstrap, port, number
             record["snapshot_preflight"] = json.loads(sql(container, db,
                 (ROOT / "scripts/production-consumer/snapshot-capacity-preflight.sql").read_text()))
             require(record["snapshot_preflight"]["snapshot_rows"] == 1, "expected one service snapshot")
-            require(not any(value for key, value in record["snapshot_preflight"].items() if key.endswith("refusals")),
-                    f"snapshot failed upgrade preflight: {record['snapshot_preflight']}")
+            if any(value for key, value in record["snapshot_preflight"].items() if key.endswith("refusals")):
+                # Schema-shape diagnostic only: top-level key names and JSON types, never values.
+                shape = sql(container, db, "SELECT jsonb_object_agg(key, jsonb_typeof(value)) "
+                                         "FROM service_snapshots, LATERAL jsonb_each("
+                                         "convert_from(snapshot_bytes,'UTF8')::jsonb)")
+                raise RuntimeError(f"snapshot failed upgrade preflight: {record['snapshot_preflight']} "
+                                   f"wire shape: {shape}")
             safe_checkpoint(checkpoint)
             # Admission totals and the exact seeded retry must survive a real process restart.
             # Keep the issued bearer token: obtaining a fresh token would hide lost auth state.
