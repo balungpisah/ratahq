@@ -798,11 +798,39 @@ def trial(binary, after, container, endpoint, directory, bootstrap, port, number
             if any(value for key, value in record["snapshot_preflight"].items() if key.endswith("refusals")):
                 # Schema-shape diagnostic only: key names, JSON types, and the format
                 # version number — never authority bytes, signatures, or identifiers.
-                # Single statement = single snapshot: the aggregate gate fields are
-                # recomputed alongside the wire shape on the identical row version.
-                record["wire_shape_debug"] = json.loads(sql(container, db,
-                    "WITH w AS (SELECT convert_from(snapshot_bytes,'UTF8')::jsonb AS wire, "
-                    "           octet_length(snapshot_bytes) AS encoded_bytes FROM service_snapshots)"
+                # Re-runs the aggregate gate and the shape probe inside ONE REPEATABLE
+                # READ transaction so both see the identical row snapshot.
+                combined = sql(container, db,
+                    "BEGIN ISOLATION LEVEL REPEATABLE READ;\n"
+                    "WITH envelope AS MATERIALIZED ("
+                    "    SELECT octet_length(snapshot_bytes) AS encoded_bytes,"
+                    "           CASE WHEN octet_length(snapshot_bytes) <= 8388608"
+                    "                THEN convert_from(snapshot_bytes, 'UTF8')::jsonb END AS wire"
+                    "    FROM service_snapshots"
+                    "), measured AS ("
+                    "    SELECT encoded_bytes, wire -> 'format_version' AS format_version,"
+                    "           sizes.authority_bytes, sizes.component_count,"
+                    "           coalesce(sizes.grant_partition_bytes, 0) AS grant_partition_bytes"
+                    "    FROM envelope"
+                    "    CROSS JOIN LATERAL ("
+                    "        SELECT sum(octet_length(decode(component #>> '{}', 'base64')))"
+                    "                   FILTER (WHERE jsonb_typeof(component) = 'string') AS authority_bytes,"
+                    "               count(*) FILTER (WHERE jsonb_typeof(component) = 'string') AS component_count,"
+                    "               sum(octet_length(decode(component #>> '{}', 'base64')))"
+                    "                   FILTER (WHERE name = 'owner_grants' AND jsonb_typeof(component) = 'string')"
+                    "                   AS grant_partition_bytes"
+                    "        FROM (VALUES ('identity', wire #> '{identity,snapshot}'),"
+                    "                     ('registry', wire #> '{registry,snapshot}'),"
+                    "                     ('client_authority', wire -> 'client_authority'),"
+                    "                     ('owner_grants', wire -> 'owner_grants')) AS parts(name, component)"
+                    "    ) AS sizes"
+                    ")"
+                    "SELECT json_build_object("
+                    "    'snapshot_rows', count(*),"
+                    "    'format_refusals', count(*) FILTER (WHERE encoded_bytes <= 8388608 AND"
+                    "        (format_version IS DISTINCT FROM '10'::jsonb OR component_count <> 4))"
+                    ") FROM measured;\n"
+                    "WITH w AS (SELECT convert_from(snapshot_bytes,'UTF8')::jsonb AS wire FROM service_snapshots)"
                     "SELECT jsonb_build_object("
                     " 'format_version', (SELECT wire -> 'format_version' FROM w),"
                     " 'shape', (SELECT jsonb_object_agg(key, jsonb_typeof(value)) FROM w, LATERAL jsonb_each(wire)),"
@@ -820,10 +848,12 @@ def trial(binary, after, container, endpoint, directory, bootstrap, port, number
                     "   LATERAL (VALUES (wire #> '{identity,snapshot}'),(wire #> '{registry,snapshot}'),"
                     "   (wire -> 'client_authority'),(wire -> 'owner_grants')) r(v)),"
                     " 'grant_decoded_bytes', (SELECT octet_length(decode(wire ->> 'owner_grants','base64')) FROM w),"
-                    " 'format_refusal_eval', (SELECT (wire -> 'format_version') IS DISTINCT FROM '10'::jsonb"
-                    "   OR (SELECT count(*) FILTER (WHERE jsonb_typeof(v)='string') FROM w,"
-                    "   LATERAL (VALUES (wire #> '{identity,snapshot}'),(wire #> '{registry,snapshot}'),"
-                    "   (wire -> 'client_authority'),(wire -> 'owner_grants')) s(v)) <> 4 FROM w))"))
+                    " 'row_meta', (SELECT jsonb_build_object('ctid', ctid::text, 'xmin', xmin::text,"
+                    "   'revision', revision) FROM service_snapshots));\n"
+                    "COMMIT;")
+                rows = [line for line in combined.splitlines() if line.startswith("{")]
+                record["wire_shape_debug"] = {"aggregate_same_txn": json.loads(rows[0]) if rows else None,
+                                              "shape_same_txn": json.loads(rows[1]) if len(rows) > 1 else None}
                 safe_checkpoint(checkpoint)
                 raise RuntimeError("snapshot failed upgrade preflight; see wire_shape_debug")
             safe_checkpoint(checkpoint)
