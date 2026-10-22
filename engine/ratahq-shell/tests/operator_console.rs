@@ -39,7 +39,18 @@ const CONSOLE_ENDPOINTS: [&str; 8] = [
     "/operator/history",
     "/operator/clients",
 ];
-
+/// Rules evaluated from `ratahq-api` counter/histogram windows.
+const WINDOWED_RULES: [&str; 9] = [
+    "RataHQAuthenticationRefusalSurge",
+    "RataHQAuthorizationOrIsolationRefusals",
+    "RataHQStaleAuthorityRefusals",
+    "RataHQIdempotencyConflicts",
+    "RataHQCapacityExhausted",
+    "RataHQRequestSizeRefusals",
+    "RataHQDependencyUnavailable",
+    "RataHQServerErrors",
+    "RataHQSlowRequests",
+];
 #[derive(Clone, Default)]
 struct Upstream {
     degraded: Arc<AtomicBool>,
@@ -51,6 +62,8 @@ struct Upstream {
     oversized_metrics: Arc<AtomicBool>,
     registration_decided: Arc<AtomicBool>,
     registration_status: Arc<Mutex<String>>,
+    /// Exposition lines appended to every normal `/metrics` response.
+    extra_metrics: Arc<Mutex<String>>,
 }
 
 fn metrics_text(degraded: bool) -> String {
@@ -108,6 +121,9 @@ async fn upstream_ready(State(upstream): State<Upstream>) -> Response {
 }
 
 async fn upstream_metrics(State(upstream): State<Upstream>) -> Response {
+    // Read before counting the hit: a test that changes `extra_metrics` after observing N hits
+    // knows those N responses did not include the change.
+    let extra = upstream.extra_metrics.lock().unwrap().clone();
     upstream.metrics_hits.fetch_add(1, Ordering::SeqCst);
     let delay = upstream.metrics_delay_ms.load(Ordering::SeqCst);
     if delay > 0 {
@@ -130,10 +146,12 @@ async fn upstream_metrics(State(upstream): State<Upstream>) -> Response {
         )
             .into_response();
     }
+    let mut text = metrics_text(upstream.degraded.load(Ordering::SeqCst));
+    text.push_str(&extra);
     (
         StatusCode::OK,
         [("content-type", "text/plain; version=0.0.4")],
-        metrics_text(upstream.degraded.load(Ordering::SeqCst)),
+        text,
     )
         .into_response()
 }
@@ -599,11 +617,7 @@ async fn spawn_shell_with(
         http_timeout: Duration::from_secs(3),
         oidc: None,
     };
-    let state =
-        tokio::task::spawn_blocking(move || ShellState::from_config_with(&config, demo_routes))
-            .await
-            .unwrap()
-            .unwrap();
+    let state = ShellState::from_config_with(&config, demo_routes).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
     let serve_state = state.clone();
@@ -783,26 +797,8 @@ async fn readiness_traffic_and_alerts_reflect_a_healthy_upstream() {
     assert_eq!(status, 200);
     assert_eq!(alerts["source"], "shell-derived");
     let list = alerts["alerts"].as_array().unwrap();
-    assert!(
-        list.iter()
-            .all(|a| a["state"] == "ok" || a["state"] == "not-evaluated"),
-        "{alerts}"
-    );
-    let first_not_evaluated = list
-        .iter()
-        .position(|a| a["state"] == "not-evaluated")
-        .unwrap();
-    assert!(
-        list[..first_not_evaluated]
-            .iter()
-            .all(|a| a["state"] == "ok")
-    );
-    assert!(
-        list[first_not_evaluated..]
-            .iter()
-            .all(|a| a["state"] == "not-evaluated" && a["since_unix_ms"].is_null())
-    );
-    for alert in &list[..first_not_evaluated] {
+    assert!(list.iter().all(|a| a["state"] == "ok"), "{alerts}");
+    for alert in list {
         assert!(alert["since_unix_ms"].is_u64(), "{alert}");
         assert!(alert["summary"].is_string());
         assert!(alert["severity"] == "page" || alert["severity"] == "warn");
@@ -817,9 +813,13 @@ async fn readiness_traffic_and_alerts_reflect_a_healthy_upstream() {
         "RataHQClockDrifting",
         "ShellEdgeNotReady",
         "RataHQServerErrors",
-        "RataHQContextualProbeStale",
     ] {
         assert!(ids.contains(&id), "{id} listed");
+    }
+    for id in WINDOWED_RULES {
+        let alert = list.iter().find(|a| a["id"] == id).unwrap();
+        assert_eq!(alert["state"], "ok", "{alert}");
+        assert!(alert["since_unix_ms"].is_u64(), "{alert}");
     }
     assert_eq!(
         upstream.metrics_hits.load(Ordering::SeqCst),
@@ -882,7 +882,10 @@ async fn degraded_upstream_fires_alerts_and_records_transitions() {
         .iter()
         .find(|a| a["id"] == "RataHQDatabaseUnhealthy")
         .unwrap();
-    assert_eq!(database_alert["state"], "firing");
+    assert_eq!(
+        database_alert["state"], "pending",
+        "for: 1m has not elapsed"
+    );
     assert_eq!(database_alert["severity"], "page");
     assert!(database_alert["since_unix_ms"].as_u64().unwrap() >= before_since);
     let edge_alert = list
@@ -892,7 +895,7 @@ async fn degraded_upstream_fires_alerts_and_records_transitions() {
     assert_eq!(edge_alert["state"], "firing");
     assert_eq!(list[0]["state"], "firing");
     assert_eq!(list[0]["severity"], "page");
-    assert_eq!(list[1]["state"], "firing");
+    assert_eq!(list[1]["state"], "pending");
 
     let events = activity_events(&shell).await;
     let has = |predicate: &dyn Fn(&serde_json::Value) -> bool| events.iter().any(predicate);
@@ -915,8 +918,8 @@ async fn degraded_upstream_fires_alerts_and_records_transitions() {
         has(&|e| e["kind"] == "alert"
             && e["alert"] == "RataHQDatabaseUnhealthy"
             && e["from"] == "ok"
-            && e["to"] == "firing"
-            && e["level"] == "error"),
+            && e["to"] == "pending"
+            && e["level"] == "warn"),
         "{events:?}"
     );
     for event in &events {
@@ -958,7 +961,11 @@ async fn unreachable_management_reports_target_down_and_unknown_gauges() {
             .unwrap()
             .to_owned()
     };
-    assert_eq!(state("RataHQTargetDown"), "firing");
+    assert_eq!(
+        state("RataHQTargetDown"),
+        "pending",
+        "for: 1m has not elapsed"
+    );
     assert_eq!(list[0]["id"], "RataHQTargetDown");
     for id in [
         "RataHQNotAccepting",
@@ -966,7 +973,10 @@ async fn unreachable_management_reports_target_down_and_unknown_gauges() {
         "RataHQServicePoisoned",
         "RataHQClockStepped",
         "RataHQClockDrifting",
-    ] {
+    ]
+    .into_iter()
+    .chain(WINDOWED_RULES)
+    {
         assert_eq!(state(id), "unknown", "{id}");
     }
     assert_eq!(state("ShellEdgeNotReady"), "ok");
@@ -974,11 +984,50 @@ async fn unreachable_management_reports_target_down_and_unknown_gauges() {
     let events = activity_events(&shell).await;
     assert!(events.iter().any(|e| e["kind"] == "alert"
         && e["alert"] == "RataHQTargetDown"
-        && e["to"] == "firing"
-        && e["level"] == "error"));
+        && e["to"] == "pending"
+        && e["level"] == "warn"));
     assert!(events.iter().any(|e| e["kind"] == "readiness"
         && e["target"] == "management"
         && e["to"] == "unreachable"));
+}
+
+/// The background sampler builds window history with no console read: an increase between two
+/// background samples fires, where a first read-time observation would only baseline it.
+#[tokio::test]
+async fn background_sampler_builds_alert_history_without_console_reads() {
+    let upstream = Upstream::default();
+    let origin = spawn_upstream(upstream.clone()).await;
+    let (shell, state) = spawn_shell_with(origin.clone(), Some(origin), DemoRoutes::Disabled).await;
+    let sampler = state
+        .spawn_alert_sampler(Duration::from_millis(100))
+        .unwrap();
+    let wait_for_hits = |at_least: usize| {
+        let hits = Arc::clone(&upstream.metrics_hits);
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while hits.load(Ordering::SeqCst) < at_least {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("background sampler did not scrape");
+        }
+    };
+    wait_for_hits(1).await;
+    *upstream.extra_metrics.lock().unwrap() =
+        "ratahq_http_problems_total{code=\"idempotency-conflict\"} 1\n".to_owned();
+    wait_for_hits(2).await;
+
+    let (status, alerts) = get_json(&shell, "/operator/alerts").await;
+    assert_eq!(status, 200, "{alerts}");
+    let conflicts = alerts["alerts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "RataHQIdempotencyConflicts")
+        .unwrap();
+    assert_eq!(conflicts["state"], "firing", "{alerts}");
+    sampler.abort();
 }
 
 #[tokio::test]
@@ -1674,7 +1723,10 @@ async fn oversized_metrics_body_is_refused_without_panic() {
         .iter()
         .find(|a| a["id"] == "RataHQTargetDown")
         .unwrap();
-    assert_eq!(target_down["state"], "firing");
+    assert_eq!(
+        target_down["state"], "pending",
+        "a failed scrape is target-down, gated by for: 1m"
+    );
 }
 
 /// Streamed (no content-length) oversized metrics hit the read cap rather than the header check.

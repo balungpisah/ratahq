@@ -2593,7 +2593,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn business_history_append_preserves_backfill_coverage_revision() {
+    async fn business_history_append_preserves_explicit_coverage_revision() {
         let store = InMemoryStore::new();
         let principal = operator("operator-history-coverage");
         let scope = HistoryScope::Tenant {
@@ -2616,9 +2616,46 @@ mod tests {
             .unwrap()
         {
             Some(stored) => stored,
-            None => panic!("backfill history row is missing"),
+            None => panic!("history row is missing"),
         };
         assert_eq!(stored.coverage_revision, 77);
+    }
+
+    #[test]
+    fn provenance_validators_reject_retired_backfill_rows() {
+        let scope = HistoryScope::Tenant {
+            tenant_id: "tenant-provenance".to_owned(),
+        };
+        let mut event = history_event("event-provenance", scope, 200, "idem-provenance");
+        crate::check_business_history_event(&event).unwrap();
+        event.provenance = "sealed-state-backfill".to_owned();
+        assert!(matches!(
+            crate::check_business_history_event(&event),
+            Err(StoreError::RecordRefused { .. })
+        ));
+
+        let mut archive = RegistrationArchiveRecord {
+            operator_principal: "operator-provenance".to_owned(),
+            scope_tenant_id: Some("tenant-provenance".to_owned()),
+            request_id: "request-provenance".to_owned(),
+            application_id: "application-provenance".to_owned(),
+            key_id: "key-provenance".to_owned(),
+            verifying_key: [7_u8; 32],
+            contact: "applicant@example.test".to_owned(),
+            subjects: vec!["subject-provenance".to_owned()],
+            filed_at_unix_seconds: 200,
+            pending_expires_at_unix_seconds: 400,
+            retention_deadline_unix_seconds: 1_200,
+            provenance: "atomic-operation".to_owned(),
+            coverage_revision: 0,
+            decision: None,
+        };
+        crate::check_registration_archive(&archive).unwrap();
+        archive.provenance = "sealed-state-backfill".to_owned();
+        assert!(matches!(
+            crate::check_registration_archive(&archive),
+            Err(StoreError::RecordRefused { .. })
+        ));
     }
 
     #[tokio::test]

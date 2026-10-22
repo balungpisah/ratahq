@@ -453,26 +453,16 @@ mod tests {
     }
 
     fn test_service_config() -> ratahq_service::ServiceConfig {
-        use ratahq_authn::{
-            AssuranceCatalog, AssuranceProfile, AssuranceProfileId, FactorClass,
-            ProviderNamespaceId, ProviderRouteRegistry, StepUpBoundary,
-        };
         use ratahq_engine::OperatorPrincipal;
         use ratahq_identity::HandleDerivationKey;
         use ratahq_service::{
             LocalGenesisApproval, ServiceConfig, custody::CustodyMaterial, service::InstanceId,
         };
-        use std::collections::{BTreeMap, BTreeSet};
 
         let plan = test_genesis_plan();
-        let profile = AssuranceProfileId::new("assurance.passkey.v1").unwrap();
         ServiceConfig {
             operator: OperatorPrincipal::new("operator-seed-test").unwrap(),
             instance_id: InstanceId::new("instance-seed-test").unwrap(),
-            control_scope: (
-                ratahq_authz::TenantId::new("tenant-alpha").unwrap(),
-                ratahq_authz::ApplicationId::new("app-control").unwrap(),
-            ),
             local_genesis_approval: Some(
                 LocalGenesisApproval::new(
                     ratahq_tenancy::domain::AttemptId::new("attempt-seed-1").unwrap(),
@@ -483,37 +473,12 @@ mod tests {
             handle_key: HandleDerivationKey::new("10".repeat(32)).unwrap(),
             custody: CustodyMaterial {
                 identity_snapshot: [11; 32],
-                authn_snapshot: [12; 32],
-                authz_snapshot: [13; 32],
-                session_signing: [14; 32],
-                directory_snapshot: [15; 32],
+                history_cursor_secret: [14; 32],
+                state_binding: [15; 32],
                 registry_snapshot: [16; 32],
-                session_signing_key_id: "session-seed-key".to_owned(),
                 evidence: ratahq_service::EvidenceCustodyMaterial::default(),
             },
             contextual_evidence: ratahq_service::ContextualEvidenceCatalog::default(),
-            assurance_catalog: AssuranceCatalog::new(
-                BTreeMap::from([(
-                    profile.clone(),
-                    AssuranceProfile {
-                        profile: profile.clone(),
-                        factor_class: FactorClass::Passkey,
-                        permitted_provider_namespaces: BTreeSet::from([ProviderNamespaceId::new(
-                            "namespace.seed",
-                        )
-                        .unwrap()]),
-                        requires_user_verification: true,
-                        absolute_session_lifetime_seconds: 3_600,
-                        idle_session_lifetime_seconds: 900,
-                        rank: 10,
-                        step_up_boundaries: BTreeSet::from([StepUpBoundary::Export]),
-                    },
-                )]),
-                profile,
-            )
-            .unwrap(),
-            max_authentication_fact_age_seconds: 300,
-            provider_routes: ProviderRouteRegistry::new(),
         }
     }
 

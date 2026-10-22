@@ -254,7 +254,7 @@ async fn panic_is_observed_and_immediately_closes_admissions() {
             .await
             .is_err()
     );
-    assert!(state.lock_for_authorized_now().await.is_err());
+    assert!(state.read_for_authorized_now().is_err());
     state.drain_mutations().await; // Reaps and observes the JoinError, not a detached panic.
 }
 
@@ -294,11 +294,12 @@ impl<T> Drop for DropProbe<T> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn staging_failure_is_fenced_before_queued_read_or_write_can_acquire_owner() {
+async fn unsettled_write_serves_last_publication_then_failed_owner_fences_reads() {
     for panic in [false, true] {
         let state = state()
             .await
             .with_mutation_timeout(Duration::from_millis(100));
+        let before_revision = state.read_for_authorized_now().unwrap().0.revision();
         let dropping = Arc::new(Notify::new());
         let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let caller = tokio::spawn({
@@ -324,19 +325,17 @@ async fn staging_failure_is_fenced_before_queued_read_or_write_can_acquire_owner
         dropping.notified().await;
         // The inner future is being destroyed but has no power to release ownership.
         let owner_still_held = state.shared_service().try_lock().is_err();
-        let mut read = Box::pin(state.lock_for_authorized_now());
-        let read_pending =
-            std::future::poll_fn(|cx| std::task::Poll::Ready(read.as_mut().poll(cx).is_pending()))
-                .await;
+        let observed_revision = state.read_for_authorized_now().unwrap().0.revision();
         let mut write = Box::pin(state.run_mutation(|_, _| Box::pin(async { Ok(()) })));
         let write_pending =
             std::future::poll_fn(|cx| std::task::Poll::Ready(write.as_mut().poll(cx).is_pending()))
                 .await;
         *release.0.lock().unwrap() = true;
         release.1.notify_all();
-        assert!(owner_still_held && read_pending && write_pending);
+        assert!(owner_still_held && write_pending);
+        assert_eq!(observed_revision, before_revision);
         assert!(caller.await.unwrap().is_err());
-        assert!(read.await.is_err());
+        assert!(state.read_for_authorized_now().is_err());
         assert!(write.await.is_err());
         assert!(!state.mutations_healthy());
         assert!(

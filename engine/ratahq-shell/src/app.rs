@@ -4,7 +4,11 @@
 //! responses carry `default-src 'none'`; the workbench document permits only
 //! its same-origin script, style, form submissions, and BFF connections.
 
-use std::{net::SocketAddr, sync::Arc, time::Instant};
+use std::{
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use axum::{
     Json,
@@ -16,7 +20,10 @@ use axum::{
     routing::{get, post},
 };
 use ratahq_consumer_client::{AssertionBearer, ConsumerClient, load_edge_roots};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::MissedTickBehavior,
+};
 
 use crate::{
     client_ip::{TrustedProxies, client_key},
@@ -34,7 +41,7 @@ use crate::{
 const MAX_DEMO_BODY_BYTES: usize = 1024 * 1024;
 const DEMO_RATE_PER_SECOND: f64 = 10.0;
 const DEMO_RATE_BURST: u32 = 20;
-const MAX_UPSTREAM_BLOCKING_CALLS: usize = 32;
+const MAX_UPSTREAM_CALLS: usize = 32;
 const API_CSP: &str = "default-src 'none'; frame-ancestors 'none'";
 const DOC_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
@@ -65,7 +72,7 @@ struct StateInner {
     assertion_bearer: Arc<AssertionBearer>,
     management_client: Option<Arc<ConsumerClient>>,
     operator_token: Option<Vec<u8>>,
-    readiness_client: reqwest::blocking::Client,
+    readiness_client: reqwest::Client,
     readiness_url: Arc<str>,
     readiness_permit: Arc<Semaphore>,
     upstream_permits: Arc<Semaphore>,
@@ -146,7 +153,7 @@ impl ShellState {
                 readiness_client,
                 readiness_url,
                 readiness_permit: Arc::new(Semaphore::new(1)),
-                upstream_permits: Arc::new(Semaphore::new(MAX_UPSTREAM_BLOCKING_CALLS)),
+                upstream_permits: Arc::new(Semaphore::new(MAX_UPSTREAM_CALLS)),
                 rate_limiter: RateLimiter::new(DEMO_RATE_PER_SECOND, DEMO_RATE_BURST),
                 login_limiter: RateLimiter::new(LOGIN_REFILL_PER_SECOND, LOGIN_BURST),
                 join_limiter: RateLimiter::new(
@@ -227,6 +234,21 @@ impl ShellState {
         let targets = self.inner.sample_targets.as_ref()?;
         Some(self.inner.console.sample(targets).await)
     }
+    /// Sample upstream every `period` so alert windows and `for:` durations accumulate without an
+    /// open console. Uses the console's single-flight sample; `None` when the operator role is
+    /// disabled.
+    pub fn spawn_alert_sampler(&self, period: Duration) -> Option<tokio::task::JoinHandle<()>> {
+        self.inner.sample_targets.as_ref()?;
+        let state = self.clone();
+        Some(tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(period);
+            ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                ticks.tick().await;
+                let _ = state.sample().await;
+            }
+        }))
+    }
     pub(crate) fn try_upstream_permit(&self) -> Result<OwnedSemaphorePermit, ()> {
         Arc::clone(&self.inner.upstream_permits)
             .try_acquire_owned()
@@ -239,7 +261,7 @@ impl ShellState {
             .map_err(|_| ())
     }
 
-    fn readiness_probe(&self) -> (reqwest::blocking::Client, Arc<str>) {
+    fn readiness_probe(&self) -> (reqwest::Client, Arc<str>) {
         (
             self.inner.readiness_client.clone(),
             Arc::clone(&self.inner.readiness_url),
@@ -263,10 +285,8 @@ fn client_refusal(error: ConfigError) -> &'static str {
 /// no redirects, no ambient HTTP(S)_PROXY/ALL_PROXY (a proxy could answer `/readyz` for the
 /// edge), and `RATAHQ_EDGE_ROOT` loaded as a bounded PEM bundle with at least one certificate
 /// that replaces the built-in roots.
-fn readiness_client(
-    timeout: std::time::Duration,
-) -> Result<reqwest::blocking::Client, &'static str> {
-    let mut builder = reqwest::blocking::Client::builder()
+fn readiness_client(timeout: std::time::Duration) -> Result<reqwest::Client, &'static str> {
+    let mut builder = reqwest::Client::builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy();
@@ -434,7 +454,7 @@ async fn health() -> impl IntoResponse {
 }
 
 async fn ready(State(state): State<ShellState>, request_id: RequestId) -> Response {
-    let Ok(permit) = state.try_readiness_permit() else {
+    let Ok(_permit) = state.try_readiness_permit() else {
         return problem_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "dependency-unavailable",
@@ -443,13 +463,13 @@ async fn ready(State(state): State<ShellState>, request_id: RequestId) -> Respon
         );
     };
     let (client, url) = state.readiness_probe();
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        client.get(&*url).send().map(|response| response.status())
-    })
-    .await;
+    let result = client
+        .get(&*url)
+        .send()
+        .await
+        .map(|response| response.status());
     match result {
-        Ok(Ok(status)) if status.is_success() => (
+        Ok(status) if status.is_success() => (
             StatusCode::OK,
             Json(serde_json::json!({"status": "ready", "upstream": "ready"})),
         )
@@ -857,11 +877,7 @@ mod tests {
         } else {
             DemoRoutes::Enabled
         };
-        let state =
-            tokio::task::spawn_blocking(move || ShellState::from_config_with(&config, demo_routes))
-                .await
-                .unwrap()
-                .unwrap();
+        let state = ShellState::from_config_with(&config, demo_routes).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let serve_state = state.clone();
@@ -1247,11 +1263,15 @@ mod tests {
             http_timeout: Duration::from_millis(250),
             oidc: None,
         };
-        let state = tokio::task::spawn_blocking(move || {
+        let state = if matches!(&trusted_proxy, TrustedProxy::Host(_)) {
+            tokio::task::spawn_blocking(move || {
+                ShellState::from_config_full(&config, DemoRoutes::Enabled, trusted_proxy)
+            })
+            .await
+            .unwrap()
+        } else {
             ShellState::from_config_full(&config, DemoRoutes::Enabled, trusted_proxy)
-        })
-        .await
-        .unwrap()
+        }
         .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1412,18 +1432,30 @@ mod tests {
         }
     }
 
-    #[test]
+    #[tokio::test]
     // Runs its body only as the isolated child of readiness_probe_ignores_environment_proxies; a
     // no-op otherwise. (Not #[ignore]: the process-journey gate refuses any ignored test.)
-    fn isolated_child_readiness_ignores_proxy() {
+    async fn isolated_child_readiness_ignores_proxy() {
         if !is_isolated_child() {
             return;
         }
         let client = readiness_client(Duration::from_secs(2)).unwrap();
         // Nothing listens on port 1: without a proxy the probe fails to connect. Through the
         // proxy it would have reached the parent's listener instead.
-        assert!(client.get("http://127.0.0.1:1/readyz").send().is_err());
-        assert!(client.get("http://example.test/readyz").send().is_err());
+        assert!(
+            client
+                .get("http://127.0.0.1:1/readyz")
+                .send()
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .get("http://example.test/readyz")
+                .send()
+                .await
+                .is_err()
+        );
     }
 
     /// RATAHQ_EDGE_ROOT is loaded exactly as the consumer client loads it: a PEM bundle with at
@@ -1541,5 +1573,176 @@ mod tests {
         ] {
             assert_eq!(recorded_method(&method), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn async_upstream_admission_releases_capacity_on_cancel() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use tower::ServiceExt as _;
+
+        let entered = Arc::new(tokio::sync::Semaphore::new(0));
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let dispute_hits = Arc::new(AtomicUsize::new(0));
+
+        let entered_for_server = Arc::clone(&entered);
+        let release_for_server = Arc::clone(&release);
+        let hits_for_server = Arc::clone(&dispute_hits);
+        let upstream_router = axum::Router::new()
+            .route(
+                "/api/v1/token",
+                post(|| async {
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs();
+                    Json(serde_json::json!({
+                        "access_token": "shell-test-token",
+                        "token_type": "Bearer",
+                        "expires_at": now + 600,
+                        "scope": ["trust-submit"],
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/contribution/claims/{claim_id}/dispute-state",
+                get(
+                    move |axum::extract::Path(claim_id): axum::extract::Path<String>| {
+                        let entered = Arc::clone(&entered_for_server);
+                        let release = Arc::clone(&release_for_server);
+                        let hits = Arc::clone(&hits_for_server);
+                        async move {
+                            let hit = hits.fetch_add(1, Ordering::SeqCst);
+                            if hit == 0 {
+                                entered.add_permits(1);
+                                let _ = release.acquire().await.unwrap();
+                            }
+                            Json(serde_json::json!({
+                                "claim_id": claim_id,
+                                "state": "active",
+                            }))
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/readyz",
+                get(|| async { Json(serde_json::json!({"status": "ready"})) }),
+            );
+
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, upstream_router).await;
+        });
+
+        let credential = Credential::generate("client-f03", "key-f03").unwrap();
+        let public = credential.public().unwrap();
+        let config = ShellConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            base_url: format!("http://{upstream_addr}"),
+            token_audience: "https://ratahq.internal/api/v1/token".to_owned(),
+            credential,
+            client_id: public.client_id,
+            key_id: public.key_id,
+            management_base_url: None,
+            operator_token: None,
+            http_timeout: Duration::from_secs(5),
+            oidc: None,
+        };
+        let state = ShellState::from_config_with(&config, DemoRoutes::Enabled).unwrap();
+
+        let held_permits: Vec<_> = (0..31)
+            .map(|_| state.try_upstream_permit().unwrap())
+            .collect();
+
+        let first_state = state.clone();
+        let first_task = tokio::spawn(async move {
+            build_router(first_state)
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri("/demo/contribution/claims/claim-f03/dispute-state")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+
+        let _ = tokio::time::timeout(Duration::from_secs(5), entered.acquire())
+            .await
+            .expect("first request did not enter upstream")
+            .unwrap();
+
+        let saturated_response = tokio::time::timeout(
+            Duration::from_secs(5),
+            build_router(state.clone()).oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/demo/contribution/claims/claim-f03/dispute-state")
+                    .body(Body::empty())
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("saturated request timed out")
+        .unwrap();
+        assert_eq!(saturated_response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let saturated_bytes = axum::body::to_bytes(saturated_response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let saturated_json: serde_json::Value = serde_json::from_slice(&saturated_bytes).unwrap();
+        assert_eq!(saturated_json["code"], "dependency-unavailable");
+        assert_eq!(dispute_hits.load(Ordering::SeqCst), 1);
+
+        let ready_response = tokio::time::timeout(
+            Duration::from_secs(5),
+            build_router(state.clone()).oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/readyz")
+                    .body(Body::empty())
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("readyz timed out")
+        .unwrap();
+        assert_eq!(ready_response.status(), StatusCode::OK);
+
+        first_task.abort();
+        let cancelled = tokio::time::timeout(Duration::from_secs(5), first_task)
+            .await
+            .expect("cancelled task did not finish");
+        assert!(cancelled.unwrap_err().is_cancelled());
+
+        let recovered_response = tokio::time::timeout(
+            Duration::from_secs(5),
+            build_router(state.clone()).oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/demo/contribution/claims/claim-f03/dispute-state")
+                    .body(Body::empty())
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("recovered request timed out")
+        .unwrap();
+        assert_eq!(recovered_response.status(), StatusCode::OK);
+        let recovered_bytes = axum::body::to_bytes(recovered_response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let recovered_json: serde_json::Value = serde_json::from_slice(&recovered_bytes).unwrap();
+        assert_eq!(
+            recovered_json,
+            serde_json::json!({"claim_id": "claim-f03", "state": "active"})
+        );
+
+        release.add_permits(1);
+        drop(held_permits);
+        upstream_task.abort();
+        let _ = upstream_task.await;
     }
 }

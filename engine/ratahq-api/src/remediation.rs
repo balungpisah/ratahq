@@ -19,8 +19,8 @@ use tower::ServiceExt;
 use crate::{
     consumer::{ConsumerAppState, SERVICE_LOCK_WAIT, consumer_router},
     test_support::{
-        HEX_OPERATION_ID, MANAGEMENT_CLIENT, PUBLIC_ISSUER, VALID_PASSPORT_QUERY, assertion,
-        command_request, exchange_token, initialized_service_at, request, send,
+        MANAGEMENT_CLIENT, PUBLIC_ISSUER, VALID_PASSPORT_QUERY, assertion, command_request,
+        exchange_token, initialized_service_at, request, send,
     },
 };
 
@@ -117,50 +117,6 @@ async fn remediation_sec_04_queued_expired_token_is_refused_on_write() {
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{response}");
     assert_eq!(response["code"], "invalid-token");
     assert!(response.get("result").is_none());
-}
-
-#[tokio::test]
-async fn remediation_sec_04_queued_expired_token_is_refused_on_read() {
-    let unix_now = clock(ORIGIN);
-    let (app, state) = app_with_clock(Arc::clone(&unix_now), SERVICE_LOCK_WAIT).await;
-    let token = exchange_token(&app, ORIGIN).await;
-    let (status, _, response) = dispatch_after_queued_clock_advance(
-        &state,
-        app,
-        request(
-            "GET",
-            "/api/v1/contribution/claims/claim-queued-expiry/dispute-state",
-            Body::empty(),
-            Some(&token),
-        ),
-        unix_now.as_ref(),
-        ORIGIN + 601,
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "{response}");
-    assert_eq!(response["code"], "invalid-token");
-}
-
-#[tokio::test]
-async fn remediation_sec_04_queued_expired_token_is_refused_on_operation_result() {
-    let unix_now = clock(ORIGIN);
-    let (app, state) = app_with_clock(Arc::clone(&unix_now), SERVICE_LOCK_WAIT).await;
-    let token = exchange_token(&app, ORIGIN).await;
-    let (status, _, response) = dispatch_after_queued_clock_advance(
-        &state,
-        app,
-        request(
-            "GET",
-            &format!("/api/v1/management/operations/{HEX_OPERATION_ID}"),
-            Body::empty(),
-            Some(&token),
-        ),
-        unix_now.as_ref(),
-        ORIGIN + 601,
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "{response}");
-    assert_eq!(response["code"], "invalid-token");
 }
 
 #[tokio::test]
@@ -486,10 +442,14 @@ async fn stalled_requests_end_at_the_request_timeout() {
         send(
             &app,
             request(
-                "GET",
-                "/api/v1/contribution/claims/claim-x/dispute-state",
-                Body::empty(),
-                Some("dummy-token-for-extractor-only"),
+                "POST",
+                "/api/v1/token",
+                json!({
+                    "client_id": MANAGEMENT_CLIENT,
+                    "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+                    "client_assertion": assertion(MANAGEMENT_CLIENT, "management-http-key", 11, ORIGIN, 120),
+                }).to_string(),
+                None,
             ),
         ),
     )
@@ -503,16 +463,6 @@ async fn stalled_requests_end_at_the_request_timeout() {
         state.in_flight_permits().available_permits(),
         crate::consumer::MAX_IN_FLIGHT_REQUESTS
     );
-}
-
-#[test]
-fn request_timeout_exceeds_the_slowest_healthy_path() {
-    use crate::consumer::{BODY_READ_TIMEOUT, MUTATION_TIMEOUT, REQUEST_TIMEOUT};
-    // Reads: two lock waits around one bounded fetch. Writes: body arrival, one
-    // lock wait, then an owned commit. The bound must exceed both stack-ups, so
-    // it fires only on genuinely stalled requests.
-    assert!(REQUEST_TIMEOUT > 2 * SERVICE_LOCK_WAIT);
-    assert!(REQUEST_TIMEOUT > BODY_READ_TIMEOUT + SERVICE_LOCK_WAIT + MUTATION_TIMEOUT);
 }
 
 /// A body that delivers one byte and then never completes, like a 1-byte-per-80-s sender.

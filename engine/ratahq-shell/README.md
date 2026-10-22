@@ -271,15 +271,28 @@ aborted.
   `latency[{route,count,mean_seconds,p95_upper_bound_seconds}]` (the p95 bound is the smallest
   finite histogram bucket covering 95% of requests, or `null`).
 - `GET /operator/alerts`: `{"observed_at_unix_ms","source":"shell-derived","alerts":[...]}`.
-  Instantaneous evaluation (no `for:` windows) of the gauge rules in
-  `deploy/observability/alerts.yaml` plus `ShellEdgeNotReady`; window-based rules are listed as
-  `not-evaluated`. `RataHQClockStepped` is the one windowed rule the shell evaluates: it fires only
-  when the shell saw `ratahq_clock_steps_total` increase in the last 10 minutes. On the first
-  observation of a process (shell boot, new process start time, or counter reset), a non-zero total
-  fires if `ratahq_process_start_time_seconds` is within the last 10 minutes; otherwise it is
-  `unknown` until the shell has watched the counter for 10 minutes without an increase, then `ok`. Each alert has `id`, `severity`, `state` (`firing`|`ok`|`unknown`|
-  `not-evaluated`), `summary`, `runbook`, and `since_unix_ms`. Ordered firing page, firing warn,
-  unknown, ok, not-evaluated.
+  Mirrors every rule in `deploy/observability/alerts.yaml` over the series `ratahq-api` exports,
+  plus `ShellEdgeNotReady`. The shell samples upstream every 15 seconds in the background (and on
+  reads, sharing one in-flight sample), so window history and `for:` timers accumulate without an
+  open console.
+  - Windowed rules (`increase`/`rate` over 5m or 15m, and `RataHQSlowRequests`' p99 over the
+    `le="1"` bucket) are measured against the newest observation at least one window old, within
+    one process incarnation (`ratahq_process_start_time_seconds`; a counter decrease also starts a
+    new history). Before the shell has watched a full window, counts present at its first
+    observation count only if the process started within the window; older counts are the
+    baseline and never fire. `rate` divides by the full window length. Windowed rules are `unknown`
+    on a failed scrape.
+  - `RataHQClockStepped` fires only when the shell saw `ratahq_clock_steps_total` increase in the
+    last 10 minutes. On the first observation of a process (shell boot, new process start time, or
+    counter reset), a non-zero total fires if `ratahq_process_start_time_seconds` is within the last
+    10 minutes; otherwise it is `unknown` until the shell has watched the counter for 10 minutes
+    without an increase, then `ok`.
+  - Each rule honors its YAML `for:` duration (`ShellEdgeNotReady`: none): a met condition is
+    `pending` until it has held on every sample for that long, then `firing`. Any other state, or a
+    new process start time, resets the timer.
+
+  Each alert has `id`, `severity`, `state` (`firing`|`pending`|`ok`|`unknown`), `summary`,
+  `runbook`, and `since_unix_ms`. Ordered firing page, firing warn, pending, unknown, ok.
 - `GET /operator/activity?after=<seq>&limit=<1..500>`: `{"events":[...], "latest_seq",
   "capacity":500, "since_unix_ms"}`, newest first, only `seq > after` (default limit 100). Unknown
   or malformed query parameters are `400 malformed-request`. Events are flat objects with `seq`,

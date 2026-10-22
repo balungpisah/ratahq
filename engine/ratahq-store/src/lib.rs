@@ -172,7 +172,7 @@ pub enum ContributionProjectionState {
     Ineligible,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct ContributionProjectionQuery {
     /// The authorized contribution scopes this read selects, ordered: the caller's own scope
     /// first, then each explicitly authorized source-application scope. Selection is the
@@ -797,12 +797,11 @@ pub struct BusinessHistoryEvent {
     pub recorded_at_unix_seconds: u64,
     pub result_state: String,
     pub summary: BusinessEventSummary,
-    /// `atomic-operation` is assigned to live writes; `sealed-state-backfill` identifies a
-    /// recoverable pre-migration operation reconstructed from durable state.
+    /// `atomic-operation` is assigned to live writes; it is the only accepted provenance.
     #[serde(default = "default_business_history_provenance")]
     pub provenance: String,
-    /// Snapshot revision whose durable state covered this row. Store adapters replace zero on
-    /// a live append with the committed revision; a backfill supplies its historical boundary.
+    /// Covered durable snapshot revision. Store adapters replace zero on a live append with
+    /// the committed revision.
     #[serde(default)]
     pub coverage_revision: u64,
     #[serde(default)]
@@ -830,9 +829,8 @@ pub struct RegistrationArchiveRecord {
     /// service, but are not a sufficient partition key when two authorities can see the same
     /// applicant identity.
     pub operator_principal: String,
-    /// The applicant workload's authoritative tenant at filing time.  This is optional only for
-    /// upgrade backfills whose old sealed queue did not retain the filing tenant; the operator
-    /// partition still remains mandatory and is the status lookup boundary.
+    /// The applicant workload's authoritative tenant, recorded when the live write supplies
+    /// it. The operator partition remains the status lookup boundary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_tenant_id: Option<String>,
     pub request_id: String,
@@ -844,10 +842,9 @@ pub struct RegistrationArchiveRecord {
     pub filed_at_unix_seconds: u64,
     pub pending_expires_at_unix_seconds: u64,
     pub retention_deadline_unix_seconds: u64,
-    /// `atomic-operation` for a normal write or `sealed-state-backfill` for an upgrade row.
+    /// `atomic-operation` for a live write; it is the only accepted provenance.
     pub provenance: String,
-    /// Revision whose sealed queue was covered by this archive.  Persistence fills this for a
-    /// normal operation; a backfill records the already durable revision explicitly.
+    /// Covered durable snapshot revision. Persistence fills this for a live operation.
     pub coverage_revision: u64,
     pub decision: Option<RegistrationArchiveDecision>,
 }
@@ -1209,6 +1206,15 @@ pub trait ServiceStateStore: Send + Sync {
         operator: &OperatorPrincipal,
     ) -> impl Future<Output = Result<Option<StoredServiceSnapshot>, StoreError>> + Send;
 
+    /// A handle that serves this store's read-only queries on the writer's own
+    /// connection capacity, when a backend has any. Only the single serialized
+    /// writer uses it, for the probes it performs while holding the commit
+    /// mutex: those reads must not queue behind unrelated serving traffic.
+    /// Stores without a separate writer pool return the same handle unchanged.
+    fn writer_routed(self: &std::sync::Arc<Self>) -> std::sync::Arc<Self> {
+        std::sync::Arc::clone(self)
+    }
+
     /// Atomically publish one complete service candidate and its immutable operation
     /// result. An exact existing operation returns its original bytes and leaves the
     /// service revision unchanged. `prune_before` is a service-proven horizon, not a
@@ -1286,9 +1292,9 @@ pub trait ServiceStateStore: Send + Sync {
         }
     }
 
-    /// Enumerate bounded pages of surviving operation receipts for the one-time upgrade history
-    /// backfill. Rows are ordered by `(created_at_unix_seconds, operation_id)`; the pair supplied
-    /// as `after` is an opaque service cursor and never caller authority.
+    /// Enumerate bounded pages of surviving operation receipts. Rows are ordered by
+    /// `(created_at_unix_seconds, operation_id)`; the pair supplied as `after` is an opaque
+    /// service cursor and never caller authority.
     fn list_operations_for_history_backfill(
         &self,
         operator: &OperatorPrincipal,
@@ -1880,10 +1886,7 @@ pub fn check_business_history_event(event: &BusinessHistoryEvent) -> Result<(), 
     if let Some(operation_id) = event.operation_id.as_deref() {
         check_key(operation_id, "business history operation id")?;
     }
-    if !matches!(
-        event.provenance.as_str(),
-        "atomic-operation" | "sealed-state-backfill"
-    ) {
+    if event.provenance.as_str() != "atomic-operation" {
         return refused("business history provenance is unsupported");
     }
     if event.recorded_at_unix_seconds == 0 || event.recorded_at_unix_seconds > i64::MAX as u64 {
@@ -1977,10 +1980,7 @@ pub fn check_registration_archive(record: &RegistrationArchiveRecord) -> Result<
     {
         return refused("registration archive timestamps are not ordered");
     }
-    if !matches!(
-        record.provenance.as_str(),
-        "atomic-operation" | "sealed-state-backfill"
-    ) {
+    if record.provenance.as_str() != "atomic-operation" {
         return refused("registration archive provenance is unsupported");
     }
     if let Some(decision) = &record.decision {

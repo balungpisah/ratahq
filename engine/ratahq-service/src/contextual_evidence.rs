@@ -98,6 +98,7 @@ impl ContextualEvidenceCatalog {
 pub struct ContextualEvidence {
     /// Signer/governor/attestation material for opening an authenticated ledger view.
     keys: EvidenceKeyRegistry,
+    cut_cache: crate::evidence_persistence::DerivationCutCache,
     /// Admitted parameter set per application.
     parameter_sets: BTreeMap<ApplicationId, PassportDerivationParameterSet>,
     /// Served rooms keyed by (application, room): wire plus admitted policy.
@@ -217,6 +218,7 @@ impl ContextualEvidence {
 
         Ok(Some(Self {
             keys,
+            cut_cache: Default::default(),
             parameter_sets,
             rooms,
             vocabulary_packs: catalog.vocabulary_packs.clone(),
@@ -306,6 +308,7 @@ impl ContextualEvidence {
             parameters,
             input,
             keys: self.keys.clone(),
+            cut_cache: self.cut_cache.clone(),
             governor,
         })
     }
@@ -371,6 +374,7 @@ impl ContextualEvidence {
             grouping,
             input,
             keys: self.keys.clone(),
+            cut_cache: self.cut_cache.clone(),
             governor,
         })
     }
@@ -382,6 +386,7 @@ pub(crate) struct DerivationServingParts {
     pub parameters: PassportDerivationParameterSet,
     pub input: ReliabilityDerivationInput,
     pub keys: EvidenceKeyRegistry,
+    pub cut_cache: crate::evidence_persistence::DerivationCutCache,
     pub governor: Arc<SigningKey>,
 }
 
@@ -394,6 +399,7 @@ pub(crate) struct RoomServingParts {
     pub grouping: RoomInfluenceGrouping,
     pub input: crate::room_moderation_projection::RoomModerationProjectionInput,
     pub keys: EvidenceKeyRegistry,
+    pub cut_cache: crate::evidence_persistence::DerivationCutCache,
     pub governor: Arc<SigningKey>,
 }
 

@@ -23,10 +23,6 @@ use std::{
 };
 
 use ed25519_dalek::{Signer, SigningKey};
-use ratahq_authn::{
-    AssuranceCatalog, AssuranceProfile, AssuranceProfileId, FactorClass, ProviderNamespaceId,
-    StepUpBoundary,
-};
 use ratahq_engine::{
     AdmissionPolicySet, AuthorityGroup, AuthorityGroupId, AuthorityPolicy, ControllerId,
     EvidenceEpochId, FirstPartyControlRoster, IssuerId, OperatorPrincipal, PolicyScopeId,
@@ -1372,38 +1368,14 @@ pub(crate) fn write_fixture_files(root: &Path, address: &str, names: &Names, now
     let custody_path = root.join("custody.json");
     let custody_bytes = serde_json::to_vec(&json!({
         "identity_snapshot": hex(&[1; 32]),
-        "authn_snapshot": hex(&[2; 32]),
-        "authz_snapshot": hex(&[3; 32]),
-        "session_signing": hex(&[4; 32]),
-        "directory_snapshot": hex(&[5; 32]),
+        "history_cursor_secret": hex(&[4; 32]),
+        "state_binding": hex(&[5; 32]),
         "registry_snapshot": hex(&[6; 32]),
-        "session_signing_key_id": "session-key.v1",
         "handle_derivation_key": format!("handle-key-fixture-{}", names.suffix),
     }))
     .unwrap();
     fs::write(&custody_path, &custody_bytes).unwrap();
 
-    let profile = AssuranceProfileId::new("assurance.passkey.v1").unwrap();
-    let catalog = AssuranceCatalog::new(
-        BTreeMap::from([(
-            profile.clone(),
-            AssuranceProfile {
-                profile: profile.clone(),
-                factor_class: FactorClass::Passkey,
-                permitted_provider_namespaces: BTreeSet::from([ProviderNamespaceId::new(
-                    "namespace.first-party",
-                )
-                .unwrap()]),
-                requires_user_verification: true,
-                absolute_session_lifetime_seconds: 3_600,
-                idle_session_lifetime_seconds: 900,
-                rank: 10,
-                step_up_boundaries: BTreeSet::from([StepUpBoundary::Export]),
-            },
-        )]),
-        profile,
-    )
-    .unwrap();
     let config_path = root.join("runtime.json");
     let config = json!({
         "config_version": 1,
@@ -1424,9 +1396,6 @@ pub(crate) fn write_fixture_files(root: &Path, address: &str, names: &Names, now
         },
         "max_request_bytes": 1_048_576,
         "shutdown_grace_seconds": 10,
-        "assurance_catalog": catalog,
-        "max_authentication_fact_age_seconds": 300,
-        "provider_routes": [],
     });
     fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
     config_path

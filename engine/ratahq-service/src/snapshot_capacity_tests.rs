@@ -25,36 +25,16 @@ async fn seeded() -> (PersistedService<InMemoryStore>, InMemoryStore) {
     (service, store)
 }
 
-/// Grow real registry, identity event history, policy state, and token/replay ledgers.
+/// Grow real registry, identity event history, and token/replay ledgers.
 /// No fabricated sealed bytes: every accepted fixture must survive production restore.
 fn grow(owner: &mut RataHqService, start: usize, count: usize) -> Result<(), ServiceError> {
-    // This fixture reaches `owner.pdp`, `owner.registry`, and `owner.identity` directly rather
-    // than through a tracked seam, so the checkpoint seal must not reuse anything.
+    // Preserve the fixture's all-component checkpoint backup before growing authority.
     owner.backup_all_for_test()?;
     use ratahq_tenancy::{domain as td, record, registry::RegisterApplication};
     let cap = owner.bootstrap.grant(
         ratahq_identity::event::IdentityActorRole::TenantAdministrator,
         ratahq_identity::domain::ActorRef::new("capacity-admin").unwrap(),
     );
-    use ratahq_authz as az;
-    if start == 0 {
-        owner.pdp.registry_mut().register_actor(
-            az::ActorId::new("capacity-actor").unwrap(),
-            az::IdentityCertainty::Canonical,
-        )?;
-        owner.pdp.registry_mut().register_resource(
-            az::ResourceClass::new("capacity-resource").unwrap(),
-            az::ResourceInstance::new("capacity-instance").unwrap(),
-        )?;
-        owner
-            .pdp
-            .registry_mut()
-            .register_action(az::ActionId::new("capacity-read").unwrap());
-        owner
-            .pdp
-            .registry_mut()
-            .register_purpose(az::PurposeId::new("capacity-test").unwrap());
-    }
     for index in start..start + count {
         let id = format!("capacity-application-{index:05}");
         let mut record: record::ApplicationRecordWire = plan().application().clone().into();
@@ -62,40 +42,21 @@ fn grow(owner: &mut RataHqService, start: usize, count: usize) -> Result<(), Ser
         let credential =
             td::CredentialReference::new(format!("capacity-credential-{index:05}")).unwrap();
         record.credential_references = std::collections::BTreeSet::from([credential.clone()]);
-        owner.registry.register_application(RegisterApplication {
-            record: record::ApplicationRecord::new(record)?,
-            attempt: td::AttemptId::new(format!("capacity-attempt-{index:05}")).unwrap(),
-            credential,
-            credential_expires_at: None,
-            now: td::UnixSeconds(NOW),
-            actor_role: td::RegistryRole::TenantApplicationAdministrator,
-        })?;
-        owner.identity.register_application(
+        owner
+            .touch_registry()
+            .register_application(RegisterApplication {
+                record: record::ApplicationRecord::new(record)?,
+                attempt: td::AttemptId::new(format!("capacity-attempt-{index:05}")).unwrap(),
+                credential,
+                credential_expires_at: None,
+                now: td::UnixSeconds(NOW),
+                actor_role: td::RegistryRole::TenantApplicationAdministrator,
+            })?;
+        owner.touch_identity().register_application(
             &cap,
             ratahq_identity::domain::ApplicationId::new(&id).unwrap(),
             ratahq_identity::domain::TenantId::new("tenant-management").unwrap(),
         )?;
-        let app = ratahq_authz::ApplicationId::new(&id).unwrap();
-        owner.pdp.registry_mut().register_application(
-            app.clone(),
-            ratahq_authz::TenantId::new("tenant-management").unwrap(),
-        )?;
-        owner.pdp.activate_policy(ratahq_authz::PolicySet::new(
-            ratahq_authz::PolicySetId::new(format!("capacity-policy-{index:05}")).unwrap(),
-            app.clone(),
-            ratahq_authz::PolicyVersion(1),
-            vec![az::PolicyRule {
-                rule: az::RuleId::new("capacity-deny").unwrap(),
-                effect: az::RuleEffect::Prohibit,
-                actor: az::ActorId::new("capacity-actor").unwrap(),
-                application: app,
-                resource_class: az::ResourceClass::new("capacity-resource").unwrap(),
-                resource_scope: az::ResourceScope::AnyInstance,
-                action: az::ActionId::new("capacity-read").unwrap(),
-                purpose: az::PurposeId::new("capacity-test").unwrap(),
-                obligations: std::collections::BTreeSet::new(),
-            }],
-        )?)?;
         if index < 400 {
             let jwt = assertion(
                 MANAGEMENT_CLIENT,
@@ -204,11 +165,11 @@ async fn ordinary_authority_and_grants_use_independent_budgets_through_commit_an
         }
         Ok(())
     }
-    // Both maps grow only in the staged candidate. Metering the restored live grant
-    // partition instead would charge these bytes against the ordinary budget.
+    // Both owner-grant maps grow only in the staged candidate. Metering the restored live
+    // owner component instead would charge these bytes to the wrong budget.
     service
         .commit(|owner| {
-            let prepared = owner.prepare_owner_presentation_grant(
+            let prepared = owner.core.prepare_owner_presentation_grant(
                 &consumer,
                 crate::RegisterOwnerPresentationGrantCommand {
                     idempotency_key: "mixed_capacity_key_000000".to_owned(),
@@ -227,7 +188,8 @@ async fn ordinary_authority_and_grants_use_independent_budgets_through_commit_an
             )?;
             owner.register_owner_presentation_grant(prepared, NOW)?;
             let template = owner
-                .client_auth
+                .core
+                .owner_grants()
                 .inspect_owner_presentation_grant(
                     "tenant-management",
                     CONSUMER_APPLICATION,
@@ -237,24 +199,27 @@ async fn ordinary_authority_and_grants_use_independent_budgets_through_commit_an
                 .0
                 .cloned()
                 .unwrap();
-            // Populate the authority partition inside this same staged candidate, without
+            // Populate the owner-grant component inside this same staged candidate, without
             // pretending one service command can publish multiple operation receipts.
             for index in 1..200 {
                 let mut grant = template.clone();
                 grant.grant_id = format!("mixed_capacity_grant_{index:06}");
                 owner
-                    .client_auth
+                    .owner_grants_mut()
                     .insert_owner_presentation_grant(grant, index)?;
             }
-            let partition = owner.client_auth.owner_grant_partition_bytes().unwrap();
+            let owner_bytes = owner.core.owner_grants().serialized_len();
+            // Identity + registry + client authority: the four-component total minus the
+            // owner component's exact length.
             let ordinary_bytes = |owner: &RataHqService| {
                 owner
+                    .core
                     .check_snapshot_capacity(
                         owner.registry(),
                         crate::snapshot_capacity::MAX_AUTHORITY_BYTES,
                     )
                     .unwrap()
-                    - partition
+                    - owner.core.owner_grants().serialized_len()
             };
             let before = ordinary_bytes(owner);
             add_members(owner, 0, 10)?;
@@ -264,8 +229,8 @@ async fn ordinary_authority_and_grants_use_independent_budgets_through_commit_an
             add_members(owner, 10, remaining / per_member)?;
             let ordinary = ordinary_bytes(owner);
             assert!(ordinary <= crate::snapshot_capacity::NORMAL_AUTHORITY_BYTES);
-            assert!(ordinary + partition > crate::snapshot_capacity::NORMAL_AUTHORITY_BYTES);
-            assert!(partition <= crate::snapshot_capacity::OWNER_GRANT_PARTITION_BYTES);
+            assert!(ordinary + owner_bytes > crate::snapshot_capacity::NORMAL_AUTHORITY_BYTES);
+            assert!(owner_bytes <= crate::snapshot_capacity::OWNER_GRANT_PARTITION_BYTES);
             Ok(())
         })
         .await
@@ -274,7 +239,8 @@ async fn ordinary_authority_and_grants_use_independent_budgets_through_commit_an
     let restored = PersistedService::start(config(), store).await.unwrap();
     let (grant, revision) = restored
         .service()
-        .client_authority()
+        .core
+        .owner_grants()
         .inspect_owner_presentation_grant(
             "tenant-management",
             CONSUMER_APPLICATION,
@@ -351,6 +317,7 @@ async fn recovery_reserve_remains_available_after_ordinary_admission_stops() {
     .await;
     let scope = service
         .service()
+        .core
         .client_authority()
         .grant(CONSUMER_CLIENT)
         .unwrap()
@@ -359,11 +326,12 @@ async fn recovery_reserve_remains_available_after_ordinary_admission_stops() {
     assert!(service.service().authorize(&consumer, &scope, NOW).is_ok());
     // The trusted recovery seam can cross the normal limit but not the hard one.
     service
-        .commit_recovery(|owner| grow(owner, 0, 1_700))
+        .commit_recovery(|owner| grow(owner, 0, 2_300))
         .await
         .unwrap();
     let bytes = service
         .service()
+        .core
         .check_snapshot_capacity(
             service.service().registry(),
             crate::snapshot_capacity::MAX_AUTHORITY_BYTES,
@@ -411,7 +379,7 @@ async fn recovery_reserve_remains_available_after_ordinary_admission_stops() {
     assert!(service.service().authorize(&consumer, &scope, NOW).is_err());
     let restarted = PersistedService::start(config(), store).await.unwrap();
     assert_eq!(restarted.revision(), service.revision());
-    assert_eq!(restarted.service().registry().application_count(), 1_702);
+    assert_eq!(restarted.service().registry().application_count(), 2_302);
     assert!(
         restarted
             .service()
@@ -443,6 +411,7 @@ async fn snapshot_capacity_profile() {
     );
     let size = service
         .service()
+        .core
         .check_snapshot_capacity(
             service.service().registry(),
             crate::snapshot_capacity::MAX_AUTHORITY_BYTES,

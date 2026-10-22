@@ -1563,6 +1563,7 @@ mod tests {
 
         let cut = AuthenticatedDerivationCut {
             tenant_id: TenantId::new("tenant-1").unwrap(),
+            tenant_evidence_revision: 0,
             records: Vec::new(),
             roster: Some(roster(&[
                 ("source-1", "control-1"),

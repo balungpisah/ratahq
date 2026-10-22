@@ -13,10 +13,6 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use ratahq_authn::{
-    AssuranceCatalog, AssuranceProfile, AssuranceProfileId, FactorClass, ProviderNamespaceId,
-    ProviderRouteRegistry, StepUpBoundary,
-};
 use ratahq_engine::{
     AdmissionPolicySet, AuthorityGroup, AuthorityGroupId, AuthorityPolicy, ControllerId,
     EvidenceEpochId, FirstPartyControlRoster, IssuerId, OperatorPrincipal, PolicyScopeId,
@@ -25,15 +21,14 @@ use ratahq_engine::{
 use ratahq_identity::domain::HandleDerivationKey;
 use ratahq_service::{
     AffectedParties, ApplicationActivationDecision, ApprovedConsumerPackage, ClientLifecycleAction,
-    ClientLifecycleCommand, ContributionClaimEnvelope, ContributionClaimState,
-    ContributionClaimType, ContributionEvidenceKind, ContributionLifecycleEvent,
-    ContributionLifecycleKind, ContributionOrigin, ContributionPeriod, ContributionPurpose,
-    ContributionSensitivity, IdentityMembershipProvisioning, InitialManagementAuthority,
-    LocalGenesisApproval, ManagementOnboardingCommand, OnboardingResult,
-    OwnerPresentedProjectionRequest, PersistedService, PersistenceStatus, RegistrationDecision,
-    RegistrationDecisionCommand, RegistrationFilingCommand, RetentionPolicy, ServiceConfig,
-    ServiceError, SubmitLifecycleEventCommand, SubmitTypedClaimCommand, TestimonyVantage,
-    TypedClaimResult, TypedContributionClaim,
+    ClientLifecycleCommand, ContributionClaimState, ContributionClaimType,
+    ContributionLifecycleEvent, ContributionLifecycleKind, ContributionOrigin, ContributionPeriod,
+    ContributionPurpose, ContributionSensitivity, IdentityMembershipProvisioning,
+    InitialManagementAuthority, LocalGenesisApproval, ManagementOnboardingCommand,
+    OnboardingResult, OwnerPresentedProjectionRequest, PersistedService, PersistenceStatus,
+    RegistrationDecision, RegistrationDecisionCommand, RegistrationFilingCommand, RetentionPolicy,
+    ServiceConfig, ServiceError, SubmitLifecycleEventCommand, SubmitTypedClaimCommand,
+    TestimonyVantage, TypedClaimResult, UnstampedContributionClaimEnvelope, UnstampedTypedClaim,
     client_auth::{
         CLIENT_ASSERTION_TYPE, ClientAssertionRequest, RegisteredWorkloadClient, TokenEntropy,
         WorkloadGrant,
@@ -87,12 +82,19 @@ struct SharedStore {
     fail_service_reads: Arc<AtomicBool>,
     get_operation_calls: Arc<AtomicUsize>,
     registration_archive_override: Arc<Mutex<ArchiveRead>>,
+    /// Registration archive scans/writes outside the atomic path fail; startup must not need them.
+    fail_archive_scans: Arc<AtomicBool>,
     contribution_read_calls: Arc<AtomicUsize>,
     fail_contribution_reads: Arc<AtomicBool>,
     contribution_records_override: Arc<Mutex<Option<Vec<StoredContributionRecord>>>>,
     contribution_page_override: Arc<Mutex<Option<ratahq_store::ContributionProjectionPage>>>,
     block_projection: Arc<AtomicBool>,
     projection_release: Arc<tokio::sync::Notify>,
+    /// Hold successful committed writes after the inner store commits and before the write
+    /// acknowledges, so the durable revision is ahead of the service's publication.
+    gate_acks: Arc<AtomicBool>,
+    writes_committed: Arc<tokio::sync::Semaphore>,
+    ack_release: Arc<tokio::sync::Semaphore>,
 }
 
 impl Default for SharedStore {
@@ -106,17 +108,37 @@ impl Default for SharedStore {
             fail_service_reads: Arc::new(AtomicBool::new(false)),
             get_operation_calls: Arc::new(AtomicUsize::new(0)),
             registration_archive_override: Arc::new(Mutex::new(ArchiveRead::Stored)),
+            fail_archive_scans: Arc::new(AtomicBool::new(false)),
             contribution_read_calls: Arc::new(AtomicUsize::new(0)),
             fail_contribution_reads: Arc::new(AtomicBool::new(false)),
             contribution_records_override: Arc::new(Mutex::new(None)),
             contribution_page_override: Arc::new(Mutex::new(None)),
             block_projection: Arc::new(AtomicBool::new(false)),
             projection_release: Arc::new(tokio::sync::Notify::new()),
+            gate_acks: Arc::new(AtomicBool::new(false)),
+            writes_committed: Arc::new(tokio::sync::Semaphore::new(0)),
+            ack_release: Arc::new(tokio::sync::Semaphore::new(0)),
         }
     }
 }
 
 impl SharedStore {
+    async fn hold_acknowledgement(&self, committed: bool) {
+        if committed && self.gate_acks.load(Ordering::SeqCst) {
+            self.writes_committed.add_permits(1);
+            self.ack_release.acquire().await.unwrap().forget();
+        }
+    }
+
+    fn archive_scan(&self) -> Result<(), StoreError> {
+        if self.fail_archive_scans.load(Ordering::SeqCst) {
+            return Err(StoreError::Backend {
+                reason: "injected unavailable registration archive scan".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
     fn contribution_read(&self) -> Result<(), StoreError> {
         self.contribution_read_calls.fetch_add(1, Ordering::SeqCst);
         if self.fail_contribution_reads.load(Ordering::SeqCst) {
@@ -211,6 +233,7 @@ impl ServiceStateStore for SharedStore {
             .inner
             .put_service_snapshot(operator, snapshot, expected)
             .await?;
+        self.hold_acknowledgement(true).await;
         if self.fail_after_service_put.swap(false, Ordering::SeqCst) {
             if self
                 .fail_reads_after_service_put
@@ -252,6 +275,11 @@ impl ServiceStateStore for SharedStore {
             .inner
             .put_service_snapshot_and_operation(operator, write)
             .await?;
+        self.hold_acknowledgement(matches!(
+            outcome,
+            AtomicServiceOperationOutcome::Committed { .. }
+        ))
+        .await;
         if self.fail_after_service_put.swap(false, Ordering::SeqCst) {
             if self
                 .fail_reads_after_service_put
@@ -284,6 +312,11 @@ impl ServiceStateStore for SharedStore {
             .inner
             .put_service_snapshot_and_operation_with_history(operator, write, history)
             .await?;
+        self.hold_acknowledgement(matches!(
+            outcome,
+            AtomicServiceOperationOutcome::Committed { .. }
+        ))
+        .await;
         if self.fail_after_service_put.swap(false, Ordering::SeqCst) {
             if self
                 .fail_reads_after_service_put
@@ -350,6 +383,7 @@ impl ServiceStateStore for SharedStore {
         key_id: &str,
         verifying_key: &[u8; 32],
     ) -> Result<Vec<ratahq_store::RegistrationArchiveRecord>, StoreError> {
+        self.archive_scan()?;
         self.inner
             .registration_archives(operator, application_id, key_id, verifying_key)
             .await
@@ -359,6 +393,7 @@ impl ServiceStateStore for SharedStore {
         operator: &OperatorPrincipal,
         archive: &ratahq_store::RegistrationArchiveRecord,
     ) -> Result<(), StoreError> {
+        self.archive_scan()?;
         self.inner.put_registration_archive(operator, archive).await
     }
 }
@@ -529,51 +564,21 @@ fn plan() -> GenesisRegistryPlan {
 }
 
 fn config() -> ServiceConfig {
-    let profile = AssuranceProfileId::new("assurance.passkey.v1").unwrap();
     ServiceConfig {
         operator: OperatorPrincipal::new(OPERATOR).unwrap(),
         instance_id: InstanceId::new("instance-complete-state").unwrap(),
-        control_scope: (
-            ratahq_authz::TenantId::new("tenant-control").unwrap(),
-            ratahq_authz::ApplicationId::new("application-control").unwrap(),
-        ),
         local_genesis_approval: Some(
             LocalGenesisApproval::new(AttemptId::new(ATTEMPT).unwrap(), &plan()).unwrap(),
         ),
         handle_key: HandleDerivationKey::new("complete-state-handle-key").unwrap(),
         custody: CustodyMaterial {
             identity_snapshot: [1; 32],
-            authn_snapshot: [2; 32],
-            authz_snapshot: [3; 32],
-            session_signing: [4; 32],
-            directory_snapshot: [5; 32],
+            history_cursor_secret: [4; 32],
+            state_binding: [5; 32],
             registry_snapshot: [6; 32],
-            session_signing_key_id: "session-key.v1".to_owned(),
             evidence: ratahq_service::EvidenceCustodyMaterial::default(),
         },
         contextual_evidence: ratahq_service::ContextualEvidenceCatalog::default(),
-        assurance_catalog: AssuranceCatalog::new(
-            BTreeMap::from([(
-                profile.clone(),
-                AssuranceProfile {
-                    profile: profile.clone(),
-                    factor_class: FactorClass::Passkey,
-                    permitted_provider_namespaces: BTreeSet::from([ProviderNamespaceId::new(
-                        "namespace.first-party",
-                    )
-                    .unwrap()]),
-                    requires_user_verification: true,
-                    absolute_session_lifetime_seconds: 3_600,
-                    idle_session_lifetime_seconds: 900,
-                    rank: 10,
-                    step_up_boundaries: BTreeSet::from([StepUpBoundary::Export]),
-                },
-            )]),
-            profile,
-        )
-        .unwrap(),
-        max_authentication_fact_age_seconds: 300,
-        provider_routes: ProviderRouteRegistry::default(),
     }
 }
 
@@ -816,19 +821,16 @@ async fn restart_token(
         .access_token
 }
 
-fn persist_02_claim() -> TypedContributionClaim {
-    TypedContributionClaim {
+fn persist_02_claim() -> UnstampedTypedClaim {
+    UnstampedTypedClaim {
         claim_id: "claim-poison-operation".to_owned(),
         signal_type: "test:affirmation/v1".to_owned(),
-        evidence_kind: ContributionEvidenceKind::HumanTestimony,
         category: ContributionClaimType::Affirmation,
         origin: ContributionOrigin::Human,
-        envelope: ContributionClaimEnvelope {
+        envelope: UnstampedContributionClaimEnvelope {
             actor: "actor".to_owned(),
             subject: subject_handle().to_owned(),
-            protected_origin_attribution: "origin".to_owned(),
             activity_context: "context".to_owned(),
-            witness_source: "source".to_owned(),
             vantage: Some(TestimonyVantage::Direct),
             authority: "authority".to_owned(),
             audience_purpose: ContributionPurpose::LivingRecord,
@@ -849,7 +851,6 @@ fn persist_02_claim() -> TypedContributionClaim {
             processing_basis: "basis".to_owned(),
             jurisdiction: "jurisdiction".to_owned(),
             affected_parties: AffectedParties::Available(vec![]),
-            accountable_operator: "operator".to_owned(),
         },
         domain: None,
         claim_text: None,
@@ -1010,6 +1011,7 @@ async fn assert_poisoned_business_reads(
     let calls = store.get_operation_calls.load(Ordering::SeqCst);
     let contribution_reads = store.contribution_read_calls.load(Ordering::SeqCst);
     let consumer_operation = service
+        .read_authority_handle()
         .get_consumer_operation::<TypedClaimResult>(
             consumer,
             claim_operation_id,
@@ -1018,6 +1020,7 @@ async fn assert_poisoned_business_reads(
         )
         .await;
     let manager_operation = service
+        .read_authority_handle()
         .get_consumer_operation::<OnboardingResult>(
             manager,
             onboard_operation_id,
@@ -1039,6 +1042,7 @@ async fn assert_poisoned_business_reads(
         "poisoned GET operation must not read the store"
     );
     let projection = service
+        .read_authority_handle()
         .owner_presented_passport_projection(consumer, projection_request(), || NOW)
         .await;
     assert!(
@@ -1046,6 +1050,7 @@ async fn assert_poisoned_business_reads(
         "{projection:?}"
     );
     let dispute = service
+        .read_authority_handle()
         .contribution_dispute_state(consumer, "claim-poison-operation", NOW)
         .await;
     assert!(
@@ -1228,18 +1233,18 @@ async fn restart_revalidates_complete_authority_and_refuses_bad_composites() {
     spliced.client_authority = before_client_authority.client_authority;
     assert!(matches!(
         PersistedService::restore_sealed_state(config(), &store, &spliced).await,
-        Err(ServiceError::DirectorySignatureInvalid { .. })
+        Err(ServiceError::StateBindingInvalid { .. })
     ));
 
     let mut corrupted_client = sealed.clone();
     corrupted_client.client_authority[0] ^= 1;
     assert!(matches!(
         PersistedService::restore_sealed_state(config(), &store, &corrupted_client).await,
-        Err(ServiceError::DirectorySignatureInvalid { .. })
+        Err(ServiceError::StateBindingInvalid { .. })
     ));
 
     let mut corrupted = sealed;
-    corrupted.directory.snapshot[0] ^= 1;
+    corrupted.registry.snapshot[0] ^= 1;
     assert!(
         PersistedService::restore_sealed_state(config(), &store, &corrupted)
             .await
@@ -1366,6 +1371,7 @@ async fn a_consumer_write_proven_not_committed_is_retryable_without_poisoning() 
     assert!(
         fixture
             .service
+            .read_authority_handle()
             .get_consumer_operation::<TypedClaimResult>(
                 &fixture.consumer,
                 &fixture.claim_operation_id,
@@ -1399,6 +1405,7 @@ async fn a_consumer_write_proven_not_committed_is_retryable_without_poisoning() 
     assert!(
         fixture
             .service
+            .read_authority_handle()
             .get_consumer_operation::<TypedClaimResult>(
                 &fixture.consumer,
                 &fixture.claim_operation_id,
@@ -1422,6 +1429,7 @@ async fn remediation_persist_02_unobservable_revocation_poisons_before_store_rea
     assert!(
         fixture
             .service
+            .read_authority_handle()
             .get_consumer_operation::<TypedClaimResult>(
                 &fixture.consumer,
                 &fixture.claim_operation_id,
@@ -1465,6 +1473,7 @@ async fn remediation_persist_02_unobservable_revocation_poisons_before_store_rea
     assert_eq!(restarted.health().status(), PersistenceStatus::Ready);
     assert!(
         restarted
+            .read_authority_handle()
             .get_consumer_operation::<OnboardingResult>(
                 &fixture.manager,
                 &fixture.onboard_operation_id,
@@ -1509,6 +1518,7 @@ async fn remediation_persist_02_cancellation_revocation_poisons_before_store_rea
     assert!(!restarted.is_poisoned());
     assert!(
         restarted
+            .read_authority_handle()
             .get_consumer_operation::<TypedClaimResult>(
                 &fixture.consumer,
                 &fixture.claim_operation_id,
@@ -1547,6 +1557,7 @@ async fn remediation_persist_02_clean_restart_restores_authoritative_access() {
     assert!(!restarted.is_poisoned());
     assert!(
         restarted
+            .read_authority_handle()
             .get_consumer_operation::<TypedClaimResult>(
                 &fixture.consumer,
                 &fixture.claim_operation_id,
@@ -1558,6 +1569,7 @@ async fn remediation_persist_02_clean_restart_restores_authoritative_access() {
             .is_some()
     );
     let projection = restarted
+        .read_authority_handle()
         .owner_presented_passport_projection(&fixture.consumer, projection_request(), || NOW)
         .await
         .unwrap();
@@ -1582,6 +1594,7 @@ async fn remediation_persist_02_clean_restart_restores_authoritative_access() {
         .unwrap();
     assert!(
         restarted
+            .read_authority_handle()
             .get_consumer_operation::<TypedClaimResult>(
                 &fixture.consumer,
                 &fixture.claim_operation_id,
@@ -1593,6 +1606,7 @@ async fn remediation_persist_02_clean_restart_restores_authoritative_access() {
     );
     assert!(
         restarted
+            .read_authority_handle()
             .get_consumer_operation::<OnboardingResult>(
                 &fixture.manager,
                 &fixture.onboard_operation_id,
@@ -1689,11 +1703,13 @@ async fn contribution_chain_refuses_changed_head_missing_or_extra_rows_without_w
         .unwrap();
     assert_eq!(
         restored
+            .read_authority_handle()
             .owner_presented_passport_projection(&fixture.consumer, projection_request(), || NOW)
             .await
             .unwrap(),
         fixture
             .service
+            .read_authority_handle()
             .owner_presented_passport_projection(&fixture.consumer, projection_request(), || NOW)
             .await
             .unwrap()
@@ -1811,6 +1827,7 @@ async fn corrupted_contribution_rows_refuse_reads_and_write_preflights_without_h
     for service in [&fixture.service, &restarted] {
         assert!(matches!(
             service
+                .read_authority_handle()
                 .owner_presented_passport_projection(
                     &fixture.consumer,
                     projection_request(),
@@ -1821,12 +1838,14 @@ async fn corrupted_contribution_rows_refuse_reads_and_write_preflights_without_h
         ));
         assert!(matches!(
             service
+                .read_authority_handle()
                 .contribution_dispute_state(&fixture.consumer, "claim-poison-operation", NOW,)
                 .await,
             Err(ServiceError::DurableStateUnreadable { .. })
         ));
         assert_eq!(
             service
+                .read_authority_handle()
                 .contribution_dispute_state(&fixture.consumer, "claim-healthy-head", NOW,)
                 .await
                 .unwrap()
@@ -1925,6 +1944,7 @@ async fn passport_decodes_only_the_cursor_bounded_page_and_its_lookahead() {
     request.limit = Some(1);
     let first = fixture
         .service
+        .read_authority_handle()
         .owner_presented_passport_projection(&fixture.consumer, request.clone(), || NOW)
         .await
         .unwrap();
@@ -1942,6 +1962,7 @@ async fn passport_decodes_only_the_cursor_bounded_page_and_its_lookahead() {
     *store.contribution_records_override.lock() = Some(rows);
     let page = fixture
         .service
+        .read_authority_handle()
         .owner_presented_passport_projection(&fixture.consumer, request.clone(), || NOW)
         .await
         .unwrap();
@@ -1963,6 +1984,7 @@ async fn passport_decodes_only_the_cursor_bounded_page_and_its_lookahead() {
     assert!(matches!(
         fixture
             .service
+            .read_authority_handle()
             .owner_presented_passport_projection(&fixture.consumer, request, || NOW)
             .await,
         Err(ServiceError::DurableStateUnreadable { .. })
@@ -1987,6 +2009,7 @@ async fn passport_and_dispute_reads_refuse_payload_projection_disagreement() {
         assert!(matches!(
             fixture
                 .service
+                .read_authority_handle()
                 .owner_presented_passport_projection(
                     &fixture.consumer,
                     projection_request(),
@@ -1998,10 +2021,107 @@ async fn passport_and_dispute_reads_refuse_payload_projection_disagreement() {
         assert!(matches!(
             fixture
                 .service
+                .read_authority_handle()
                 .contribution_dispute_state(&fixture.consumer, "claim-poison-operation", NOW)
                 .await,
             Err(ServiceError::DurableStateUnreadable { .. })
         ));
+    }
+}
+
+#[tokio::test]
+async fn stored_claim_semantics_and_provenance_are_revalidated() {
+    let store = SharedStore::default();
+    let fixture = poisoned_consumer_fixture(store.clone()).await;
+    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
+    let rows = store.list_contribution_records(&operator).await.unwrap();
+    let target = rows
+        .iter()
+        .position(|row| {
+            row.kind == ContributionRecordKind::Claim
+                && row.record_key.ends_with("\u{1f}claim-poison-operation")
+        })
+        .unwrap();
+    let original = String::from_utf8(rows[target].record_bytes.clone()).unwrap();
+    let authority = "tenant:tenant-management/application:application-consumer-restart";
+    let cases = [
+        (
+            "\"evidence_kind\":\"human-testimony\"".to_owned(),
+            "\"evidence_kind\":\"app-witnessed-activity\"".to_owned(),
+        ),
+        (
+            "\"evidence_kind\":\"human-testimony\",".to_owned(),
+            String::new(),
+        ),
+        (
+            format!("\"protected_origin_attribution\":\"{authority}\""),
+            "\"protected_origin_attribution\":\"forged\"".to_owned(),
+        ),
+        (
+            "\"witness_source\":\"application-consumer-restart\"".to_owned(),
+            "\"witness_source\":\"forged\"".to_owned(),
+        ),
+        (
+            format!("\"accountable_operator\":\"{authority}\""),
+            "\"accountable_operator\":\"forged\"".to_owned(),
+        ),
+    ];
+    let revision = fixture.service.revision();
+    for (stored, altered) in cases {
+        assert_eq!(original.matches(&stored).count(), 1, "{stored}");
+        let mut corrupted = rows.clone();
+        corrupted[target].record_bytes = original.replacen(&stored, &altered, 1).into_bytes();
+        corrupted[target].record_sha256 =
+            ratahq_store::contribution_record_sha256(&corrupted[target].record_bytes);
+        // The row is intact at the storage layer; only its claim semantics are wrong.
+        ratahq_store::check_stored_contribution_record(&corrupted[target]).unwrap();
+        *store.contribution_records_override.lock() = Some(corrupted);
+        assert!(
+            matches!(
+                fixture
+                    .service
+                    .read_authority_handle()
+                    .owner_presented_passport_projection(
+                        &fixture.consumer,
+                        projection_request(),
+                        || NOW
+                    )
+                    .await,
+                Err(ServiceError::DurableStateUnreadable { .. })
+            ),
+            "{altered}"
+        );
+        assert!(
+            matches!(
+                fixture
+                    .service
+                    .read_authority_handle()
+                    .contribution_dispute_state(&fixture.consumer, "claim-poison-operation", NOW)
+                    .await,
+                Err(ServiceError::DurableStateUnreadable { .. })
+            ),
+            "{altered}"
+        );
+        *store.contribution_records_override.lock() = Some(rows.clone());
+        let projection = fixture
+            .service
+            .read_authority_handle()
+            .owner_presented_passport_projection(&fixture.consumer, projection_request(), || NOW)
+            .await
+            .unwrap();
+        assert!(
+            projection
+                .signals
+                .iter()
+                .any(|signal| signal.claim.claim_id == "claim-poison-operation")
+        );
+        fixture
+            .service
+            .read_authority_handle()
+            .contribution_dispute_state(&fixture.consumer, "claim-poison-operation", NOW)
+            .await
+            .unwrap();
+        assert_eq!(fixture.service.revision(), revision);
     }
 }
 
@@ -2042,6 +2162,7 @@ async fn passport_refuses_foreign_scope_disordered_and_out_of_bound_store_pages(
     request.limit = Some(1);
     let first = fixture
         .service
+        .read_authority_handle()
         .owner_presented_passport_projection(&fixture.consumer, request.clone(), || NOW)
         .await
         .unwrap();
@@ -2074,6 +2195,7 @@ async fn passport_refuses_foreign_scope_disordered_and_out_of_bound_store_pages(
         assert!(matches!(
             fixture
                 .service
+                .read_authority_handle()
                 .owner_presented_passport_projection(&fixture.consumer, request.clone(), || NOW)
                 .await,
             Err(ServiceError::DurableStateUnreadable { .. })
@@ -2102,6 +2224,7 @@ async fn passport_preserves_count_width_boundaries_without_wrapping() {
         let request = projection_request();
         let result = fixture
             .service
+            .read_authority_handle()
             .owner_presented_passport_projection(&fixture.consumer, request, || NOW)
             .await;
         if overflows {
@@ -2142,6 +2265,7 @@ async fn unavailable_contribution_reads_refuse_queries_and_startup_without_mutat
     assert!(matches!(
         fixture
             .service
+            .read_authority_handle()
             .owner_presented_passport_projection(&fixture.consumer, projection_request(), || NOW)
             .await,
         Err(ServiceError::DurableStateUnreadable { .. })
@@ -2149,6 +2273,7 @@ async fn unavailable_contribution_reads_refuse_queries_and_startup_without_mutat
     assert!(matches!(
         fixture
             .service
+            .read_authority_handle()
             .contribution_dispute_state(&fixture.consumer, "claim-poison-operation", NOW,)
             .await,
         Err(ServiceError::DurableStateUnreadable { .. })
@@ -2243,6 +2368,7 @@ async fn ambiguous_contribution_success_preserves_replay_but_fences_stale_passpo
     );
     assert!(matches!(
         overlapping
+            .read_authority_handle()
             .owner_presented_passport_projection(&consumer, projection_request(), || NOW)
             .await,
         Err(ServiceError::DurableStateUnreadable { .. })
@@ -2256,6 +2382,7 @@ async fn ambiguous_contribution_success_preserves_replay_but_fences_stale_passpo
     for service in [&fixture.service, &restarted] {
         assert_eq!(
             service
+                .read_authority_handle()
                 .owner_presented_passport_projection(&consumer, projection_request(), || NOW)
                 .await
                 .unwrap()
@@ -2295,6 +2422,7 @@ async fn ambiguous_contribution_success_preserves_replay_but_fences_stale_passpo
         .unwrap();
     assert_eq!(
         overlapping
+            .read_authority_handle()
             .contribution_dispute_state(&consumer, "claim-after-lost-ack", NOW)
             .await
             .unwrap()
@@ -2303,12 +2431,14 @@ async fn ambiguous_contribution_success_preserves_replay_but_fences_stale_passpo
     );
     assert!(matches!(
         overlapping
+            .read_authority_handle()
             .owner_presented_passport_projection(&consumer, projection_request(), || NOW)
             .await,
         Err(ServiceError::DurableStateUnreadable { .. })
     ));
     let projection = fixture
         .service
+        .read_authority_handle()
         .owner_presented_passport_projection(&consumer, projection_request(), || NOW)
         .await
         .unwrap();
@@ -2438,6 +2568,7 @@ async fn subject_epochs_derive_from_first_admission_and_survive_withdrawal_and_r
             .unwrap();
         assert_eq!(admitted.result.participation_epoch, 7);
         let dispute = service
+            .read_authority_handle()
             .contribution_dispute_state(&consumer, &claim_id, NOW)
             .await
             .unwrap();
@@ -2447,12 +2578,14 @@ async fn subject_epochs_derive_from_first_admission_and_survive_withdrawal_and_r
     let mut request = projection_request();
     request.subject = derived_subject.clone();
     let projection = service
+        .read_authority_handle()
         .owner_presented_passport_projection(&consumer, request, || NOW)
         .await
         .unwrap();
     assert_eq!(projection.counts_by_type["test:affirmation/v1"].active, 2);
     assert_eq!(
         service
+            .read_authority_handle()
             .contribution_dispute_state(&consumer, "claim-first-derived-epoch", NOW)
             .await
             .unwrap()
@@ -2462,6 +2595,7 @@ async fn subject_epochs_derive_from_first_admission_and_survive_withdrawal_and_r
     // Another subject in the same workload keeps its independently established epoch.
     assert_eq!(
         service
+            .read_authority_handle()
             .contribution_dispute_state(&consumer, "claim-poison-operation", NOW)
             .await
             .unwrap()
@@ -2523,6 +2657,7 @@ async fn corrupt_event_preflight_refuses_without_hiding_a_committed_operation_re
     assert_eq!(
         fixture
             .service
+            .read_authority_handle()
             .contribution_dispute_state(&fixture.consumer, "claim-poison-operation", NOW,)
             .await
             .unwrap()
@@ -2555,6 +2690,7 @@ async fn passport_in_flight_lifecycle_read_keeps_its_coherent_old_snapshot() {
     store.block_projection.store(true, Ordering::SeqCst);
     let prepared = fixture
         .service
+        .read_authority()
         .prepare_passport_read(&fixture.consumer, projection_request(), NOW)
         .unwrap();
     let mut fetch = Box::pin(prepared.fetch());
@@ -2586,6 +2722,7 @@ async fn passport_in_flight_lifecycle_read_keeps_its_coherent_old_snapshot() {
     store.projection_release.notify_waiters();
     let old = fixture
         .service
+        .read_authority()
         .finalize_passport_read(fetch.await, NOW)
         .unwrap();
     assert_eq!(old.counts_by_type["test:affirmation/v1"].active, 1);
@@ -2594,6 +2731,7 @@ async fn passport_in_flight_lifecycle_read_keeps_its_coherent_old_snapshot() {
     store.block_projection.store(false, Ordering::SeqCst);
     let current = fixture
         .service
+        .read_authority_handle()
         .owner_presented_passport_projection(&fixture.consumer, projection_request(), || NOW)
         .await
         .unwrap();
@@ -2611,7 +2749,8 @@ async fn passport_public_read_resamples_expiry_before_releasing_success_or_store
             .fail_contribution_reads
             .store(failed_fetch, Ordering::SeqCst);
         let clock = AtomicU64::new(NOW);
-        let mut read = Box::pin(fixture.service.owner_presented_passport_projection(
+        let reads = fixture.service.read_authority_handle();
+        let mut read = Box::pin(reads.owner_presented_passport_projection(
             &fixture.consumer,
             projection_request(),
             || clock.load(Ordering::SeqCst),
@@ -2650,6 +2789,7 @@ async fn passport_revocation_during_fetch_refuses_success_and_decode_failure() {
         }
         let prepared = fixture
             .service
+            .read_authority()
             .prepare_passport_read(&fixture.consumer, projection_request(), NOW)
             .unwrap();
         let mut fetch = Box::pin(prepared.fetch());
@@ -2662,7 +2802,7 @@ async fn passport_revocation_during_fetch_refuses_success_and_decode_failure() {
             .unwrap();
         store.projection_release.notify_waiters();
         assert!(matches!(
-            fixture.service.finalize_passport_read(fetch.await, NOW),
+            fixture.service.read_authority().finalize_passport_read(fetch.await, NOW),
             Err(ServiceError::ClientAuth(error)) if error.code() == "workload_authority_revoked"
         ));
     }
@@ -2679,6 +2819,7 @@ async fn passport_poison_during_fetch_refuses_success_and_store_failure() {
             .store(failed_fetch, Ordering::SeqCst);
         let prepared = fixture
             .service
+            .read_authority()
             .prepare_passport_read(&fixture.consumer, projection_request(), NOW)
             .unwrap();
         let mut fetch = Box::pin(prepared.fetch());
@@ -2690,7 +2831,10 @@ async fn passport_poison_during_fetch_refuses_success_and_store_failure() {
         drop(write);
         store.projection_release.notify_waiters();
         assert!(matches!(
-            fixture.service.finalize_passport_read(fetch.await, NOW),
+            fixture
+                .service
+                .read_authority()
+                .finalize_passport_read(fetch.await, NOW),
             Err(ServiceError::Poisoned)
         ));
     }
@@ -2714,6 +2858,7 @@ async fn passport_refuses_missing_rolled_back_and_external_snapshot_revisions() 
         assert!(matches!(
             fixture
                 .service
+                .read_authority_handle()
                 .owner_presented_passport_projection(
                     &fixture.consumer,
                     projection_request(),
@@ -2732,16 +2877,18 @@ async fn passport_capability_cannot_cross_instances_even_with_identical_store_an
     let other = PersistedService::start(config(), store).await.unwrap();
     let prepared = fixture
         .service
+        .read_authority()
         .prepare_passport_read(&fixture.consumer, projection_request(), NOW)
         .unwrap();
     let fetched = prepared.fetch().await;
     assert!(matches!(
-        other.finalize_passport_read(fetched, NOW),
+        other.read_authority().finalize_passport_read(fetched, NOW),
         Err(ServiceError::DurableStateUnreadable { .. })
     ));
     assert_eq!(
         fixture
             .service
+            .read_authority_handle()
             .owner_presented_passport_projection(&fixture.consumer, projection_request(), || NOW,)
             .await
             .unwrap()
@@ -2774,10 +2921,55 @@ async fn registration_queue_survives_restart() {
         .await
         .unwrap();
     drop(first);
+    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
+    let durable = || async {
+        let archive = store
+            .inner
+            .get_registration_archive(&operator, &filed.result.request_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let history = store
+            .inner
+            .business_history(
+                &operator,
+                &ratahq_store::BusinessHistoryQuery {
+                    scope: ratahq_store::HistoryScope::Tenant {
+                        tenant_id: "tenant-management".to_owned(),
+                    },
+                    cursor_position: None,
+                    upper_revision: None,
+                    limit: 100,
+                    kind: None,
+                    state: None,
+                    from_unix_seconds: None,
+                    to_unix_seconds: None,
+                    identifier: None,
+                    retention_before_unix_seconds: 0,
+                },
+            )
+            .await
+            .unwrap();
+        (archive, history)
+    };
+    // Startup restores sealed state without scanning or rewriting the side tables that live
+    // operations already maintain atomically.
+    let filed_durable = durable().await;
+    assert!(
+        filed_durable
+            .1
+            .events
+            .iter()
+            .any(|event| event.provenance == "atomic-operation")
+    );
+    store.fail_archive_scans.store(true, Ordering::SeqCst);
     let mut second = PersistedService::start(config(), store.clone())
         .await
         .unwrap();
+    store.fail_archive_scans.store(false, Ordering::SeqCst);
+    assert_eq!(durable().await, filed_durable);
     let view = second
+        .read_authority()
         .registration_request(&fixture.manager, &filed.result.request_id, NOW)
         .await
         .unwrap();
@@ -2804,10 +2996,19 @@ async fn registration_queue_survives_restart() {
         Some("client-application-restart-applicant")
     );
     drop(second);
+    let decided_durable = durable().await;
+    assert_eq!(
+        decided_durable.0.decision.as_ref().unwrap().status,
+        "approved"
+    );
+    store.fail_archive_scans.store(true, Ordering::SeqCst);
     let third = PersistedService::start(config(), store.clone())
         .await
         .unwrap();
+    store.fail_archive_scans.store(false, Ordering::SeqCst);
+    assert_eq!(durable().await, decided_durable);
     let decided_view = third
+        .read_authority()
         .registration_request(&fixture.manager, &filed.result.request_id, NOW)
         .await
         .unwrap();
@@ -2861,6 +3062,7 @@ async fn pruned_registration_receipt_replay_requires_valid_archive_ownership() {
     let operator = OperatorPrincipal::new(OPERATOR).unwrap();
     assert!(matches!(
         service
+            .read_authority()
             .registration_request(&fixture.manager, &command.request_id, NOW + 2)
             .await,
         Err(ServiceError::ConsumerRefused {
@@ -3031,4 +3233,231 @@ async fn bootstrap_reinstall_accepts_registration_approved_clients_after_restart
         })
         .await
         .unwrap();
+}
+
+struct CountingWaker(AtomicUsize);
+
+impl std::task::Wake for CountingWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn counting_waker() -> (Arc<CountingWaker>, Waker) {
+    let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+    (Arc::clone(&counter), Waker::from(Arc::clone(&counter)))
+}
+
+fn wakes(counter: &CountingWaker) -> usize {
+    counter.0.load(Ordering::SeqCst)
+}
+
+fn poll_with<F: Future + ?Sized>(future: std::pin::Pin<&mut F>, waker: &Waker) -> Poll<F::Output> {
+    future.poll(&mut Context::from_waker(waker))
+}
+
+/// An unrelated provisioning write that changes the durable revision.
+fn unrelated_member(subject: &str) -> IdentityMembershipProvisioning {
+    IdentityMembershipProvisioning {
+        application: "application-consumer-restart".to_owned(),
+        tenant: "tenant-management".to_owned(),
+        subject: subject.to_owned(),
+        participation_epoch: "epoch-restart".to_owned(),
+        account_user: format!("user-{subject}"),
+    }
+}
+
+/// The diagnosed ordering through the public convenience read: the store holds revision N+1
+/// while publication is still N. The read fetches once, waits for that local commit, then
+/// finalizes with a trusted time sampled after the wait.
+#[tokio::test]
+async fn passport_convenience_waits_once_for_local_commit_publication() {
+    let store = SharedStore::default();
+    let mut fixture = poisoned_consumer_fixture(store.clone()).await;
+    let reads = fixture.service.read_authority_handle();
+    let published = fixture.service.revision();
+    store.gate_acks.store(true, Ordering::SeqCst);
+    let (_, writer_waker) = counting_waker();
+    let mut writer = Box::pin(fixture.service.commit(|service| {
+        service.provision_identity_membership(unrelated_member("subject-catch-up"))
+    }));
+    assert!(poll_with(writer.as_mut(), &writer_waker).is_pending());
+    assert_eq!(store.writes_committed.available_permits(), 1);
+
+    let released = Arc::new(AtomicBool::new(false));
+    let samples = Arc::new(Mutex::new(Vec::new()));
+    let calls = store.contribution_read_calls.load(Ordering::SeqCst);
+    let mut read = Box::pin(reads.owner_presented_passport_projection(
+        &fixture.consumer,
+        projection_request(),
+        {
+            let released = Arc::clone(&released);
+            let samples = Arc::clone(&samples);
+            move || {
+                samples.lock().push(released.load(Ordering::SeqCst));
+                NOW
+            }
+        },
+    ));
+    let (read_wakes, read_waker) = counting_waker();
+    assert!(
+        poll_with(read.as_mut(), &read_waker).is_pending(),
+        "the read finished before its snapshot's local commit was published"
+    );
+    assert_eq!(reads.read_authority().revision(), published);
+
+    released.store(true, Ordering::SeqCst);
+    store.ack_release.add_permits(1);
+    assert!(matches!(
+        poll_with(writer.as_mut(), &writer_waker),
+        Poll::Ready(Ok(_))
+    ));
+    drop(writer);
+    assert_eq!(wakes(&read_wakes), 1);
+    let Poll::Ready(projection) = poll_with(read.as_mut(), &read_waker) else {
+        panic!("publication did not complete the waiting read");
+    };
+    let projection = projection.unwrap();
+    assert_eq!(
+        projection
+            .signals
+            .iter()
+            .map(|signal| signal.claim.claim_id.as_str())
+            .collect::<Vec<_>>(),
+        ["claim-poison-operation"]
+    );
+    assert_eq!(projection.counts_by_type["test:affirmation/v1"].active, 1);
+    assert_eq!(
+        store.contribution_read_calls.load(Ordering::SeqCst) - calls,
+        1,
+        "catch-up repeated the fetch"
+    );
+    assert_eq!(*samples.lock(), [false, false, true]);
+}
+
+/// Committing alone authorizes nothing: only a fetched revision equal to the exact active
+/// local target waits; any other future revision refuses at once, without waiting.
+#[tokio::test]
+async fn passport_convenience_waits_only_for_the_exact_active_local_target() {
+    for (ahead, waits) in [(1, true), (2, false)] {
+        let store = SharedStore::default();
+        let mut fixture = poisoned_consumer_fixture(store.clone()).await;
+        let reads = fixture.service.read_authority_handle();
+        let published = fixture.service.revision().unwrap();
+        *store.contribution_page_override.lock() = Some(ratahq_store::ContributionProjectionPage {
+            snapshot_revision: Some(SnapshotRevision(published.0 + ahead)),
+            matched_grant: true,
+            ..Default::default()
+        });
+        store.gate_acks.store(true, Ordering::SeqCst);
+        let (_, writer_waker) = counting_waker();
+        let mut writer = Box::pin(fixture.service.commit(|service| {
+            service.provision_identity_membership(unrelated_member("subject-target"))
+        }));
+        assert!(poll_with(writer.as_mut(), &writer_waker).is_pending());
+        let mut read = Box::pin(reads.owner_presented_passport_projection(
+            &fixture.consumer,
+            projection_request(),
+            || NOW,
+        ));
+        let (_, read_waker) = counting_waker();
+        let first = poll_with(read.as_mut(), &read_waker);
+        if waits {
+            assert!(first.is_pending(), "the exact local target did not wait");
+        } else {
+            assert!(
+                matches!(
+                    first,
+                    Poll::Ready(Err(ServiceError::DurableStateUnreadable { .. }))
+                ),
+                "an unexplained future revision was not refused at once: {first:?}"
+            );
+        }
+        store.ack_release.add_permits(1);
+        assert!(matches!(
+            poll_with(writer.as_mut(), &writer_waker),
+            Poll::Ready(Ok(_))
+        ));
+        drop(writer);
+        if waits {
+            let Poll::Ready(projection) = poll_with(read.as_mut(), &read_waker) else {
+                panic!("publication of the exact target did not complete the read");
+            };
+            assert!(projection.unwrap().signals.is_empty());
+        }
+    }
+}
+
+/// Cancelling the commit a read waits for poisons the service and wakes the read, which then
+/// refuses on poison rather than releasing its fetched snapshot.
+#[tokio::test]
+async fn passport_convenience_wait_is_woken_by_a_cancelled_commit() {
+    let store = SharedStore::default();
+    let mut fixture = poisoned_consumer_fixture(store.clone()).await;
+    let reads = fixture.service.read_authority_handle();
+    store.gate_acks.store(true, Ordering::SeqCst);
+    let (_, writer_waker) = counting_waker();
+    let mut writer = Box::pin(fixture.service.commit(|service| {
+        service.provision_identity_membership(unrelated_member("subject-cancelled"))
+    }));
+    assert!(poll_with(writer.as_mut(), &writer_waker).is_pending());
+    let mut read = Box::pin(reads.owner_presented_passport_projection(
+        &fixture.consumer,
+        projection_request(),
+        || NOW,
+    ));
+    let (read_wakes, read_waker) = counting_waker();
+    assert!(poll_with(read.as_mut(), &read_waker).is_pending());
+    drop(writer);
+    assert_eq!(wakes(&read_wakes), 1);
+    assert!(matches!(
+        poll_with(read.as_mut(), &read_waker),
+        Poll::Ready(Err(ServiceError::Poisoned))
+    ));
+    assert_eq!(
+        fixture.service.health().status(),
+        PersistenceStatus::Poisoned
+    );
+}
+
+/// A cancelled reader unregisters; the writer and the surviving reader still complete, and
+/// only the surviving reader is woken.
+#[tokio::test]
+async fn passport_convenience_cancelled_reader_leaves_other_waiters_intact() {
+    let store = SharedStore::default();
+    let mut fixture = poisoned_consumer_fixture(store.clone()).await;
+    let reads = fixture.service.read_authority_handle();
+    store.gate_acks.store(true, Ordering::SeqCst);
+    let (_, writer_waker) = counting_waker();
+    let mut writer = Box::pin(fixture.service.commit(|service| {
+        service.provision_identity_membership(unrelated_member("subject-two-readers"))
+    }));
+    assert!(poll_with(writer.as_mut(), &writer_waker).is_pending());
+    let mut cancelled = Box::pin(reads.owner_presented_passport_projection(
+        &fixture.consumer,
+        projection_request(),
+        || NOW,
+    ));
+    let mut surviving = Box::pin(reads.owner_presented_passport_projection(
+        &fixture.consumer,
+        projection_request(),
+        || NOW,
+    ));
+    let (cancelled_wakes, cancelled_waker) = counting_waker();
+    let (surviving_wakes, surviving_waker) = counting_waker();
+    assert!(poll_with(cancelled.as_mut(), &cancelled_waker).is_pending());
+    assert!(poll_with(surviving.as_mut(), &surviving_waker).is_pending());
+    drop(cancelled);
+    store.ack_release.add_permits(1);
+    assert!(matches!(
+        poll_with(writer.as_mut(), &writer_waker),
+        Poll::Ready(Ok(_))
+    ));
+    drop(writer);
+    assert_eq!(wakes(&cancelled_wakes), 0);
+    assert_eq!(wakes(&surviving_wakes), 1);
+    assert!(matches!(
+        poll_with(surviving.as_mut(), &surviving_waker),
+        Poll::Ready(Ok(_))
+    ));
 }

@@ -7,7 +7,7 @@
 //! identifier. So the registry gets what the wave-one crates got: its own signing domain, its own
 //! key, and no public path that accepts unsigned bytes.
 //!
-//! The construction mirrors `ratahq_identity::snapshot` and `ratahq_service::directory_snapshot`
+//! The construction mirrors `ratahq_identity::snapshot` and `ratahq_service::state_binding`
 //! deliberately, down to the length-prefixed canonical message and `verify_strict`. A second,
 //! subtly different implementation of the same thing is a place for the two to disagree.
 //!
@@ -286,23 +286,22 @@ mod tests {
         }
     }
 
-    /// The registry snapshot domain against the four domains this crate can see without
-    /// inverting dependency direction: identity, and the two service domains. This is a LOCAL
-    /// check over exactly those four literals, not a workspace-wide one — `ratahq-identity`
+    /// The registry snapshot domain against the two other snapshot domains, using literals
+    /// to avoid inverting dependency direction: identity and service. This is a LOCAL
+    /// check over exactly those three literals, not a workspace-wide one — `ratahq-identity`
     /// (and authn/authz/engine) are not dependencies of this crate, and adding one for a string
     /// comparison would invert the dependency direction. The other domains are therefore
     /// compared as the literals they are declared as; if one of them is ever renamed, this test
     /// keeps asserting about a domain that no longer exists, which is the honest cost of not
     /// taking the dependency. The true workspace-wide comparison — against the real constants
     /// of every crate — lives in `ratahq-service`, which depends on all of them
-    /// (`every_signing_domain_in_the_workspace_is_distinct` in `directory_snapshot`).
+    /// (`every_signing_domain_in_the_workspace_is_distinct` in `state_binding`).
     #[test]
     fn the_snapshot_signing_domain_differs_from_the_other_snapshot_domains() {
         let domains = [
             REGISTRY_SNAPSHOT_SIGNING_DOMAIN,
             "ratahq:identity:register-snapshot:v1",
-            "ratahq:service:principal-directory:v1",
-            "ratahq:service:sealed-state-binding:v2",
+            "ratahq:service:sealed-state-binding:v7",
         ];
         for (index, domain) in domains.iter().enumerate() {
             for other in domains.iter().skip(index + 1) {

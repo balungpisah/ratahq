@@ -15,15 +15,14 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use ratahq_service::{
-    AffectedParties, ClientLifecycleAction, ClientLifecycleCommand, ContributionClaimEnvelope,
-    ContributionClaimType, ContributionDomain, ContributionEvidenceKind,
-    ContributionIncentiveContext, ContributionLifecycleEvent, ContributionOrigin,
-    ContributionPeriod, ContributionPurpose, ContributionSensitivity, ManagementOnboardingCommand,
-    NarrowOwnerPresentationGrantCommand, OwnerPresentedProjectionRequest,
-    RegisterOwnerPresentationGrantCommand, RegistrationDecision, RegistrationDecisionCommand,
-    RegistrationFilingCommand, SubmitLifecycleEventCommand, SubmitTypedClaimCommand,
-    SupersedeOwnerPresentationGrantCommand, TestimonyVantage, TypedContributionClaim,
-    WithdrawOwnerPresentationGrantCommand,
+    AffectedParties, ClientLifecycleAction, ClientLifecycleCommand, ContributionClaimType,
+    ContributionDomain, ContributionIncentiveContext, ContributionLifecycleEvent,
+    ContributionOrigin, ContributionPeriod, ContributionPurpose, ContributionSensitivity,
+    ManagementOnboardingCommand, NarrowOwnerPresentationGrantCommand,
+    OwnerPresentedProjectionRequest, RegisterOwnerPresentationGrantCommand, RegistrationDecision,
+    RegistrationDecisionCommand, RegistrationFilingCommand, SubmitLifecycleEventCommand,
+    SubmitTypedClaimCommand, SupersedeOwnerPresentationGrantCommand, TestimonyVantage,
+    UnstampedContributionClaimEnvelope, UnstampedTypedClaim, WithdrawOwnerPresentationGrantCommand,
 };
 
 /// History filters are deliberately separate from operation commands. A cursor is an opaque
@@ -438,43 +437,19 @@ impl SubmitTypedClaimRequest {
             SignalAuthority::App => ContributionOrigin::App,
             SignalAuthority::Human => ContributionOrigin::Human,
         };
-        let evidence_kind = match self.category {
-            ContributionClaimType::Participation
-            | ContributionClaimType::Role
-            | ContributionClaimType::Acknowledgment
-            | ContributionClaimType::TaskCompletion
-            | ContributionClaimType::Fulfilment
-            | ContributionClaimType::Observation => ContributionEvidenceKind::AppWitnessedActivity,
-            ContributionClaimType::Affirmation
-            | ContributionClaimType::Attestation
-            | ContributionClaimType::ExpertVoucher
-            | ContributionClaimType::Reaction => ContributionEvidenceKind::HumanTestimony,
-            ContributionClaimType::SafetyReport => ContributionEvidenceKind::HumanTestimonyReviewed,
-            ContributionClaimType::VoucherVerification | ContributionClaimType::ReviewedOutcome => {
-                ContributionEvidenceKind::ReviewedOutcome
-            }
-            ContributionClaimType::SelfDeclaration => ContributionEvidenceKind::SelfDeclared,
-            ContributionClaimType::Credential => ContributionEvidenceKind::PlatformIssuedCredential,
-            ContributionClaimType::Interpretation => {
-                ContributionEvidenceKind::DerivedInterpretation
-            }
-        };
         let consent_period = period.clone().unwrap_or(ContributionPeriod {
             starts_at_unix_seconds: recorded_at,
             ends_at_unix_seconds: claimed_at.max(observed_at),
         });
-        let claim = TypedContributionClaim {
+        let claim = UnstampedTypedClaim {
             claim_id: self.receipt.clone(),
             signal_type: self.signal_type,
-            evidence_kind,
             category: self.category,
             origin,
-            envelope: ContributionClaimEnvelope {
+            envelope: UnstampedContributionClaimEnvelope {
                 actor: self.actor,
                 subject: self.subject,
-                protected_origin_attribution: "service-stamped-at-admission".to_owned(),
                 activity_context: self.context_ref.clone(),
-                witness_source: "service-stamped-at-admission".to_owned(),
                 vantage: Some(self.vantage),
                 authority: self.entitlement,
                 audience_purpose: self.intended_use,
@@ -494,7 +469,6 @@ impl SubmitTypedClaimRequest {
                 affected_parties: AffectedParties::Unavailable {
                     unavailable: "not derived at echo time".to_owned(),
                 },
-                accountable_operator: "service-stamped-at-admission".to_owned(),
             },
             domain: self.domain,
             claim_text: self.claim,

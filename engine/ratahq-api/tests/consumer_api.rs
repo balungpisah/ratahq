@@ -17,10 +17,6 @@ use ratahq_api::dto::{
     ClientLifecycleRequest, ManagementOnboardingRequest, RegistrationDecisionRequest,
     RegistrationFilingRequest,
 };
-use ratahq_authn::{
-    AssuranceCatalog, AssuranceProfile, AssuranceProfileId, FactorClass, ProviderNamespaceId,
-    ProviderRouteRegistry, StepUpBoundary,
-};
 use ratahq_engine::{
     AdmissionPolicySet, AuthorityGroup, AuthorityGroupId, AuthorityPolicy, ControllerId,
     EvidenceEpochId, FirstPartyControlRoster, IssuerId, OperatorPrincipal, PolicyScopeId,
@@ -144,14 +140,9 @@ fn genesis_plan(at: u64) -> GenesisRegistryPlan {
 }
 
 fn config(at: u64) -> ServiceConfig {
-    let profile = AssuranceProfileId::new("assurance.passkey.v1").unwrap();
     ServiceConfig {
         operator: OperatorPrincipal::new(OPERATOR).unwrap(),
         instance_id: InstanceId::new("instance-http-consumer").unwrap(),
-        control_scope: (
-            ratahq_authz::TenantId::new("tenant-http-control").unwrap(),
-            ratahq_authz::ApplicationId::new("application-http-control").unwrap(),
-        ),
         local_genesis_approval: Some(
             LocalGenesisApproval::new(
                 AttemptId::new("attempt-http-consumer").unwrap(),
@@ -162,37 +153,12 @@ fn config(at: u64) -> ServiceConfig {
         handle_key: HandleDerivationKey::new("http-consumer-handle-key").unwrap(),
         custody: CustodyMaterial {
             identity_snapshot: [101; 32],
-            authn_snapshot: [102; 32],
-            authz_snapshot: [103; 32],
-            session_signing: [104; 32],
-            directory_snapshot: [105; 32],
+            history_cursor_secret: [104; 32],
+            state_binding: [105; 32],
             registry_snapshot: [106; 32],
-            session_signing_key_id: "http-session-key.v1".to_owned(),
             evidence: ratahq_service::EvidenceCustodyMaterial::default(),
         },
         contextual_evidence: ratahq_service::ContextualEvidenceCatalog::default(),
-        assurance_catalog: AssuranceCatalog::new(
-            BTreeMap::from([(
-                profile.clone(),
-                AssuranceProfile {
-                    profile: profile.clone(),
-                    factor_class: FactorClass::Passkey,
-                    permitted_provider_namespaces: BTreeSet::from([ProviderNamespaceId::new(
-                        "namespace.first-party",
-                    )
-                    .unwrap()]),
-                    requires_user_verification: true,
-                    absolute_session_lifetime_seconds: 3_600,
-                    idle_session_lifetime_seconds: 900,
-                    rank: 10,
-                    step_up_boundaries: BTreeSet::from([StepUpBoundary::Export]),
-                },
-            )]),
-            profile,
-        )
-        .unwrap(),
-        max_authentication_fact_age_seconds: 300,
-        provider_routes: ProviderRouteRegistry::default(),
     }
 }
 
