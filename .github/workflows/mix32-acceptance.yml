@@ -1,0 +1,74 @@
+name: mix32-acceptance
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [perf/mix32-coalesce-writer-route]
+
+jobs:
+  campaign:
+    runs-on: [self-hosted, Linux, X64, symbolic-heavy]
+    timeout-minutes: 360
+    env:
+      CARGO_TERM_COLOR: never
+      RUST_BACKTRACE: "1"
+    steps:
+      - name: docker available
+        run: docker version
+
+      - name: checkout before (a8803c0)
+        uses: actions/checkout@v4
+        with:
+          ref: a8803c0
+          path: before-src
+
+      - name: checkout after (candidate)
+        uses: actions/checkout@v4
+        with:
+          path: after-src
+
+      - name: rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97.1"
+
+      - name: cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: mix32-acceptance
+          shared-key: engine-release
+
+      - name: build before binary
+        working-directory: before-src/engine
+        run: |
+          cargo build --release -p ratahq-api
+          sha256sum target/release/ratahq-api | tee ../before.sha256
+
+      - name: build after binary
+        working-directory: after-src/engine
+        run: |
+          cargo build --release -p ratahq-api
+          sha256sum target/release/ratahq-api | tee ../after.sha256
+
+      - name: run unchanged 56-trial A/B campaign
+        working-directory: after-src
+        run: |
+          python3 scripts/production-consumer/benchmark-concurrency.py \
+            --before ../before-src/engine/target/release/ratahq-api \
+            --after ../after-src/engine/target/release/ratahq-api \
+            --requests 1000 \
+            --repetitions 4 \
+            --build-settings "ci-symbolic before=a8803c0 after=${{ github.sha }} rustc=1.97.1 release" \
+            --output ../ab-acceptance.json 2>&1 | tee ../ab-acceptance.log
+
+      - name: upload campaign artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mix32-acceptance-${{ github.run_number }}
+          path: |
+            ab-acceptance.json
+            ab-acceptance.log
+            before-src/before.sha256
+            after-src/after.sha256
+          if-no-files-found: warn
