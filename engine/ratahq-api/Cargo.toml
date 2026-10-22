@@ -15,9 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 ratahq-engine.workspace = true
-ratahq-authn.workspace = true
 ratahq-contract.workspace = true
-ratahq-authz.workspace = true
 ratahq-identity.workspace = true
 ratahq-service = { path = "../ratahq-service" }
 ratahq-store.workspace = true
@@ -41,7 +39,6 @@ tokio = { workspace = true, features = ["net", "signal", "sync", "time"] }
 
 [dev-dependencies]
 num-rational.workspace = true
-ratahq-authn.workspace = true
 ratahq-identity.workspace = true
 ratahq-tenancy.workspace = true
 tower.workspace = true

@@ -231,17 +231,14 @@ pub async fn verify(
             Ok(pair) => pair,
             Err(response) => return *response,
         };
-    let Ok(permit) = state.try_upstream_permit() else {
+    let Ok(_permit) = state.try_upstream_permit() else {
         return capacity_problem(&request_id);
     };
     let client = state.assertion_client();
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        client
-            .verify(&client_id, &assertion)
-            .map(|grant| serde_json::json!({"expires_at": grant.expires_at, "scope": grant.scope}))
-    })
-    .await;
+    let result = client
+        .verify(&client_id, &assertion)
+        .await
+        .map(|grant| serde_json::json!({"expires_at": grant.expires_at, "scope": grant.scope}));
     upstream_response(result, None, &request_id)
 }
 
@@ -267,14 +264,12 @@ pub async fn submit_claim(
         Ok(key) => key,
         Err(response) => return *response,
     };
-    let Ok(permit) = state.try_upstream_permit() else {
+    let Ok(_permit) = state.try_upstream_permit() else {
         return capacity_problem(&request_id);
     };
     let client = state.assertion_client();
-    let header_key = key.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        client.submit_typed_claim(
+    let result = client
+        .submit_typed_claim(
             &client_id,
             &assertion,
             &parsed.claim,
@@ -282,9 +277,8 @@ pub async fn submit_claim(
             &parsed.owner_presentation_grant_id,
             Some(key.as_str()),
         )
-    })
-    .await;
-    upstream_response(result, Some(header_key), &request_id)
+        .await;
+    upstream_response(result, Some(key), &request_id)
 }
 
 pub async fn submit_lifecycle_event(
@@ -309,23 +303,20 @@ pub async fn submit_lifecycle_event(
         Ok(key) => key,
         Err(response) => return *response,
     };
-    let Ok(permit) = state.try_upstream_permit() else {
+    let Ok(_permit) = state.try_upstream_permit() else {
         return capacity_problem(&request_id);
     };
     let client = state.assertion_client();
-    let header_key = key.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        client.submit_lifecycle_event(
+    let result = client
+        .submit_lifecycle_event(
             &client_id,
             &assertion,
             &parsed.event,
             parsed.expected_participation_epoch,
             Some(key.as_str()),
         )
-    })
-    .await;
-    upstream_response(result, Some(header_key), &request_id)
+        .await;
+    upstream_response(result, Some(key), &request_id)
 }
 
 pub async fn projection(
@@ -346,18 +337,17 @@ pub async fn projection(
             Ok(pair) => pair,
             Err(response) => return *response,
         };
-    let Ok(permit) = state.try_upstream_permit() else {
+    let Ok(_permit) = state.try_upstream_permit() else {
         return capacity_problem(&request_id);
     };
     let client = state.assertion_client();
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let source_refs = parsed
-            .sources
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
-        client.get_passport_projection(
+    let source_refs = parsed
+        .sources
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let result = client
+        .get_passport_projection(
             &client_id,
             &assertion,
             &PassportQuery {
@@ -372,8 +362,7 @@ pub async fn projection(
                 sources: &source_refs,
             },
         )
-    })
-    .await;
+        .await;
     upstream_response(result, None, &request_id)
 }
 
@@ -395,15 +384,13 @@ pub async fn dispute_state(
             Ok(pair) => pair,
             Err(response) => return *response,
         };
-    let Ok(permit) = state.try_upstream_permit() else {
+    let Ok(_permit) = state.try_upstream_permit() else {
         return capacity_problem(&request_id);
     };
     let client = state.assertion_client();
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        client.get_dispute_state(&client_id, &assertion, &parsed.claim_id)
-    })
-    .await;
+    let result = client
+        .get_dispute_state(&client_id, &assertion, &parsed.claim_id)
+        .await;
     upstream_response(result, None, &request_id)
 }
 
@@ -439,15 +426,13 @@ pub async fn history(
             Ok(pair) => pair,
             Err(response) => return *response,
         };
-    let Ok(permit) = state.try_upstream_permit() else {
+    let Ok(_permit) = state.try_upstream_permit() else {
         return capacity_problem(&request_id);
     };
     let client = state.assertion_client();
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        client.get_consumer_history(&client_id, &assertion, &query)
-    })
-    .await;
+    let result = client
+        .get_consumer_history(&client_id, &assertion, &query)
+        .await;
     upstream_response(result, None, &request_id)
 }
 
@@ -479,15 +464,12 @@ pub async fn history_detail(
             Ok(pair) => pair,
             Err(response) => return *response,
         };
-    let Ok(permit) = state.try_upstream_permit() else {
+    let Ok(_permit) = state.try_upstream_permit() else {
         return capacity_problem(&request_id);
     };
     let client = state.assertion_client();
-    let event_id = parsed.event_id;
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        client.get_consumer_history_detail(&client_id, &assertion, &event_id)
-    })
-    .await;
+    let result = client
+        .get_consumer_history_detail(&client_id, &assertion, &parsed.event_id)
+        .await;
     upstream_response(result, None, &request_id)
 }

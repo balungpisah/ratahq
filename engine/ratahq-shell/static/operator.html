@@ -122,7 +122,7 @@
               <span class="panel-meta" id="alerts-meta"></span>
             </header>
             <div id="alerts-body"></div>
-            <p class="panel-note">Evaluated by this shell from live gauges on each sample, without <code>for:</code> windows. Rate-based rules run in Prometheus only. Alertmanager routing and silences: not exposed by this build.</p>
+            <p class="panel-note">Evaluated by this shell every 15 seconds and on each read, honoring each rule's <code>for:</code> duration; pending rules have not yet held long enough to fire. Alertmanager routing and silences: not exposed by this build.</p>
           </section>
 
           <section id="traffic" class="panel" aria-labelledby="traffic-title" tabindex="-1">

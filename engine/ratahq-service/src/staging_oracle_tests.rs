@@ -7,7 +7,7 @@
 //! token entropy and clock), so after every step the two must agree exactly on the returned
 //! outcome, the durable snapshot bytes and revision, every operation receipt, every
 //! contribution row, the chain head, and the journal events — and on every live in-memory
-//! component, including the decision cache and event log that no seal covers. The fast
+//! component, including the event log that no seal covers. The fast
 //! service's cached checkpoint must also be byte-identical to its durable snapshot and decode
 //! to exactly its live state.
 
@@ -15,13 +15,6 @@
 
 use std::collections::BTreeSet;
 
-use ratahq_authz::{
-    decision::DecisionRequest,
-    domain::{
-        ActionId, ActorId, ApplicationId as AuthzApplicationId, ContextEpoch, IdentityCertainty,
-        PurposeId, ResourceClass, ResourceInstance, TenantId as AuthzTenantId,
-    },
-};
 use ratahq_store::{
     ContributionLedgerStore, EngineArtifactStore, InMemoryStore, MAX_JOURNAL_PAGE,
     ServiceStateStore,
@@ -34,13 +27,17 @@ use ratahq_tenancy::{
 use super::*;
 use crate::{
     ClientLifecycleAction, ClientLifecycleCommand, ContributionLifecycleEvent,
-    ContributionLifecycleKind, ManagementOnboardingCommand, RegistrationDecision,
-    RegistrationDecisionCommand, RegistrationFilingCommand, SubmitLifecycleEventCommand,
-    SubmitTypedClaimCommand,
+    ContributionLifecycleKind, ContributionPeriod, ContributionPurpose,
+    ManagementOnboardingCommand, NarrowOwnerPresentationGrantCommand, ProvisionedMembership,
+    RegisterOwnerPresentationGrantCommand, RegistrationDecision, RegistrationDecisionCommand,
+    RegistrationFilingCommand, SubmitLifecycleEventCommand, SubmitTypedClaimCommand,
+    SupersedeOwnerPresentationGrantCommand, WithdrawOwnerPresentationGrantCommand,
     client_auth::{CLIENT_ASSERTION_TYPE, ClientAssertionRequest, TokenEntropy},
-    service::MaintenanceToken,
+    owner_grants::{StoredGrantIdentityBinding, StoredOwnerPresentationGrant},
     test_fixtures::*,
 };
+
+const GRANT_TENANT: &str = "tenant-management";
 
 struct Pair {
     fast: PersistedService<InMemoryStore>,
@@ -291,21 +288,6 @@ fn request_id(outcome: &str) -> String {
     value[..end].to_owned()
 }
 
-fn decision_request(action: &str) -> DecisionRequest {
-    DecisionRequest {
-        actor: ActorId::new("oracle-actor").unwrap(),
-        actor_certainty: IdentityCertainty::Canonical,
-        tenant: AuthzTenantId::new("tenant-control").unwrap(),
-        application: AuthzApplicationId::new("application-control").unwrap(),
-        resource_class: ResourceClass::new("service-command").unwrap(),
-        resource_instance: ResourceInstance::new("oracle").unwrap(),
-        action: ActionId::new(action).unwrap(),
-        purpose: PurposeId::new("oracle-purpose").unwrap(),
-        context_epoch: ContextEpoch(1),
-        expected_policy_version: None,
-    }
-}
-
 fn oracle_tenant() -> TenantRecord {
     TenantRecord::new(TenantRecordWire {
         tenant: TenantId::new("tenant-oracle").unwrap(),
@@ -321,8 +303,78 @@ fn oracle_tenant() -> TenantRecord {
     .unwrap()
 }
 
-fn maintenance() -> MaintenanceToken {
-    RataHqService::start(config()).unwrap().1
+async fn provision(
+    service: &mut PersistedService<InMemoryStore>,
+    subject: &str,
+) -> ProvisionedMembership {
+    service
+        .commit(|owner| {
+            owner.provision_identity_membership(crate::IdentityMembershipProvisioning {
+                application: CONSUMER_APPLICATION.to_owned(),
+                tenant: GRANT_TENANT.to_owned(),
+                subject: subject.to_owned(),
+                participation_epoch: format!("epoch-{subject}"),
+                account_user: format!("account-{subject}"),
+            })
+        })
+        .await
+        .unwrap()
+}
+
+fn grant_period(starts_at: u64, ends_at: u64) -> ContributionPeriod {
+    ContributionPeriod {
+        starts_at_unix_seconds: starts_at,
+        ends_at_unix_seconds: ends_at,
+    }
+}
+
+fn register_grant(
+    key: &str,
+    grant_id: &str,
+    subject: &str,
+    expected_consent_revision: u64,
+) -> RegisterOwnerPresentationGrantCommand {
+    RegisterOwnerPresentationGrantCommand {
+        idempotency_key: format!("oracle-grant-{key:_<12}"),
+        created_at_unix_seconds: NOW,
+        owner_presentation_grant_id: grant_id.to_owned(),
+        subject: subject.to_owned(),
+        purpose: ContributionPurpose::LivingRecord,
+        recipient: "oracle-recipient".to_owned(),
+        period: grant_period(1, NOW),
+        expected_consent_revision,
+    }
+}
+
+fn narrow_grant(
+    key: &str,
+    grant_id: &str,
+    subject: &str,
+    expected_consent_revision: u64,
+) -> NarrowOwnerPresentationGrantCommand {
+    NarrowOwnerPresentationGrantCommand {
+        idempotency_key: format!("oracle-narrow-{key:_<12}"),
+        created_at_unix_seconds: NOW,
+        owner_presentation_grant_id: grant_id.to_owned(),
+        subject: subject.to_owned(),
+        period: grant_period(2, NOW - 1),
+        expected_consent_revision,
+    }
+}
+
+/// The live owner-grant view of one membership on one owner: the stored grant's debug form,
+/// if any, and the membership's current consent revision.
+fn live_grant(
+    service: &PersistedService<InMemoryStore>,
+    grant_id: &str,
+    subject: &str,
+) -> (Option<String>, u64) {
+    let (grant, revision) = service
+        .service()
+        .core
+        .owner_grants()
+        .inspect_owner_presentation_grant(GRANT_TENANT, CONSUMER_APPLICATION, grant_id, subject);
+    (grant.map(|grant| format!("{grant:?}")), revision)
 }
 
 #[tokio::test]
@@ -335,7 +387,6 @@ async fn checkpoint_staging_is_byte_identical_to_the_reference_path() {
         InMemoryStore::new_with_clock(NOW),
     )
     .await;
-    let token = maintenance();
 
     step!(pair, "genesis", |service| service
         .genesis(
@@ -427,20 +478,6 @@ async fn checkpoint_staging_is_byte_identical_to_the_reference_path() {
         .unwrap()
         .to_owned();
 
-    step!(pair, "trust submission", |service| service
-        .submit_trust_input(&consumer, submission("oracle-trust"), NOW)
-        .await);
-    step!(pair, "trust submission replay", |service| service
-        .submit_trust_input(&consumer, submission("oracle-trust"), NOW)
-        .await);
-    step!(pair, "trust idempotency conflict", |service| {
-        let mut conflicting = submission("oracle-trust");
-        conflicting.snapshot.observations[0].affirmative = 4;
-        service
-            .submit_trust_input(&consumer, conflicting, NOW)
-            .await
-    });
-
     for subject in [
         "subject-0",
         "subject-1",
@@ -462,6 +499,46 @@ async fn checkpoint_staging_is_byte_identical_to_the_reference_path() {
             .await
             .unwrap());
     }
+
+    step!(pair, "consumer claim submission", |service| service
+        .submit_typed_claim(
+            &consumer,
+            claim(
+                service,
+                "oracle-operation",
+                "claim-oracle-operation",
+                "subject-0",
+                1
+            ),
+            NOW
+        )
+        .await);
+    step!(pair, "consumer claim replay", |service| service
+        .submit_typed_claim(
+            &consumer,
+            claim(
+                service,
+                "oracle-operation",
+                "claim-oracle-operation",
+                "subject-0",
+                1
+            ),
+            NOW
+        )
+        .await);
+    step!(pair, "consumer claim conflict", |service| service
+        .submit_typed_claim(
+            &consumer,
+            claim(
+                service,
+                "oracle-operation",
+                "claim-oracle-operation-changed",
+                "subject-0",
+                1
+            ),
+            NOW
+        )
+        .await);
 
     for index in 0..24 {
         let label = format!("typed claim {index}");
@@ -605,18 +682,207 @@ async fn checkpoint_staging_is_byte_identical_to_the_reference_path() {
             .await
     });
 
+    // Owner-grant lifecycle on dedicated provisioned memberships: `cycled` walks register →
+    // replay → stale CAS → supersede → narrow → withdraw, `retained` keeps one grant across
+    // the restart below, and `reclaimed` loses its grant and revision entry to termination.
+    let mut receipts = Vec::new();
+    for subject in ["grant-cycled", "grant-retained", "grant-reclaimed"] {
+        let fast = provision(&mut pair.fast, subject).await;
+        let reference = provision(&mut pair.reference, subject).await;
+        assert_eq!(format!("{fast:?}"), format!("{reference:?}"));
+        pair.compare("provision grant membership", String::new(), String::new())
+            .await;
+        receipts.push(fast);
+    }
+    let (cycled, retained, reclaimed) = (&receipts[0], &receipts[1], &receipts[2]);
+    const CYCLED_GRANT: &str = "oracle-grant-cycled-0001";
+    const RETAINED_GRANT: &str = "oracle-grant-retained-01";
+    const RECLAIMED_GRANT: &str = "oracle-grant-reclaimed-1";
+    for (key, expected) in [("cycled", 1), ("cycled-replay", 1)] {
+        step!(pair, "owner grant registration", |service| service
+            .register_owner_presentation_grant(
+                &consumer,
+                register_grant(key, CYCLED_GRANT, &cycled.handle, 0),
+                NOW
+            )
+            .await
+            .unwrap());
+        assert_eq!(
+            live_grant(&pair.fast, CYCLED_GRANT, &cycled.handle).1,
+            expected
+        );
+    }
+    step!(pair, "stale owner grant narrowing refuses", |service| {
+        service
+            .narrow_owner_presentation_grant(
+                &consumer,
+                narrow_grant("cycled-stale", CYCLED_GRANT, &cycled.handle, 0),
+                NOW,
+            )
+            .await
+            .unwrap_err()
+    });
+    assert_eq!(live_grant(&pair.fast, CYCLED_GRANT, &cycled.handle).1, 1);
+    step!(pair, "owner grant supersession", |service| service
+        .supersede_owner_presentation_grant(
+            &consumer,
+            SupersedeOwnerPresentationGrantCommand {
+                idempotency_key: "oracle-supersede-cycled___".to_owned(),
+                created_at_unix_seconds: NOW,
+                owner_presentation_grant_id: CYCLED_GRANT.to_owned(),
+                subject: cycled.handle.clone(),
+                purpose: ContributionPurpose::LivingRecord,
+                recipient: "oracle-recipient-superseded".to_owned(),
+                period: grant_period(1, NOW),
+                expected_consent_revision: 1,
+            },
+            NOW
+        )
+        .await
+        .unwrap());
+    assert_eq!(live_grant(&pair.fast, CYCLED_GRANT, &cycled.handle).1, 2);
+    step!(pair, "owner grant narrowing", |service| service
+        .narrow_owner_presentation_grant(
+            &consumer,
+            narrow_grant("cycled", CYCLED_GRANT, &cycled.handle, 2),
+            NOW
+        )
+        .await
+        .unwrap());
+    assert_eq!(live_grant(&pair.fast, CYCLED_GRANT, &cycled.handle).1, 3);
+    step!(pair, "owner grant withdrawal", |service| service
+        .withdraw_owner_presentation_grant(
+            &consumer,
+            WithdrawOwnerPresentationGrantCommand {
+                idempotency_key: "oracle-withdraw-cycled___".to_owned(),
+                created_at_unix_seconds: NOW,
+                owner_presentation_grant_id: CYCLED_GRANT.to_owned(),
+                subject: cycled.handle.clone(),
+                expected_consent_revision: 3,
+            },
+            NOW
+        )
+        .await
+        .unwrap());
+    assert_eq!(
+        live_grant(&pair.fast, CYCLED_GRANT, &cycled.handle),
+        (None, 4)
+    );
+    step!(pair, "retained owner grant registration", |service| service
+        .register_owner_presentation_grant(
+            &consumer,
+            register_grant("retained", RETAINED_GRANT, &retained.handle, 0),
+            NOW
+        )
+        .await
+        .unwrap());
+    step!(pair, "reclaimed owner grant registration", |service| {
+        service
+            .register_owner_presentation_grant(
+                &consumer,
+                register_grant("reclaimed", RECLAIMED_GRANT, &reclaimed.handle, 0),
+                NOW,
+            )
+            .await
+            .unwrap()
+    });
+    assert_eq!(
+        live_grant(&pair.fast, RECLAIMED_GRANT, &reclaimed.handle).1,
+        1
+    );
+    for transition in [
+        ratahq_identity::MembershipTransition::Leave,
+        ratahq_identity::MembershipTransition::CloseTermination,
+    ] {
+        step!(pair, "grant membership transition", |service| service
+            .commit(|owner| owner.transition_identity_membership(
+                &reclaimed.membership,
+                transition,
+                "oracle"
+            ))
+            .await
+            .unwrap());
+    }
+    assert_eq!(
+        live_grant(&pair.fast, RECLAIMED_GRANT, &reclaimed.handle),
+        (None, 0)
+    );
+    assert!(
+        live_grant(&pair.fast, RETAINED_GRANT, &retained.handle)
+            .0
+            .is_some()
+    );
+
     step!(pair, "empty commit", |service| service
         .commit(|_| Ok(()))
         .await);
+    // A refused command leaks neither its client-authority mutation nor a bound grant it
+    // inserted: both owners must keep their own pre-command live and durable state, so equal
+    // leakage on both staging paths cannot pass the pairwise comparison alone.
+    let membership = pair
+        .fast
+        .service()
+        .identity()
+        .pair_reserving_membership(
+            &ratahq_engine::SubjectId::new("grant-retained").unwrap(),
+            &ratahq_identity::domain::ApplicationId::new(CONSUMER_APPLICATION).unwrap(),
+        )
+        .unwrap();
+    let leaked = StoredOwnerPresentationGrant {
+        grant_id: "oracle-grant-leaked-00001".to_owned(),
+        tenant_id: GRANT_TENANT.to_owned(),
+        application_id: CONSUMER_APPLICATION.to_owned(),
+        subject: retained.handle.clone(),
+        purpose: ContributionPurpose::LivingRecord,
+        recipient: "oracle-recipient".to_owned(),
+        period_start: 1,
+        period_end: NOW,
+        registered_at_unix_seconds: NOW,
+        identity: StoredGrantIdentityBinding {
+            membership_epoch: membership.membership_epoch,
+            binding_epoch: membership.binding_epoch,
+        },
+    };
+    let before_refusal = (
+        format!("{:?}", pair.fast.service().core.owner_grants()),
+        format!("{:?}", pair.reference.service().core.owner_grants()),
+        pair.fast
+            .checkpoint
+            .as_ref()
+            .map(|checkpoint| checkpoint.to_bytes().unwrap()),
+        pair.durable(&pair.fast_store).await,
+        pair.durable(&pair.reference_store).await,
+    );
     step!(pair, "command refusal after mutation", |service| service
         .commit(|owner| {
             owner.client_authority_mut().observe_service_time(NOW)?;
+            owner
+                .owner_grants_mut()
+                .insert_owner_presentation_grant(leaked.clone(), 1)?;
             Err::<(), _>(ServiceError::ConsumerRefused {
                 code: "oracle-refusal",
                 detail: "refused after mutating".to_owned(),
             })
         })
         .await);
+    assert_eq!(
+        (
+            format!("{:?}", pair.fast.service().core.owner_grants()),
+            format!("{:?}", pair.reference.service().core.owner_grants()),
+            pair.fast
+                .checkpoint
+                .as_ref()
+                .map(|checkpoint| checkpoint.to_bytes().unwrap()),
+            pair.durable(&pair.fast_store).await,
+            pair.durable(&pair.reference_store).await,
+        ),
+        before_refusal,
+        "a refused command leaked owner-grant state"
+    );
+    assert_eq!(
+        live_grant(&pair.fast, "oracle-grant-leaked-00001", &retained.handle),
+        (None, 1)
+    );
     step!(pair, "records without an operation refuse", |service| {
         service
             .commit(|owner| {
@@ -643,58 +909,11 @@ async fn checkpoint_staging_is_byte_identical_to_the_reference_path() {
             })
             .await
     });
-    step!(pair, "policy registry change", |service| service
-        .commit(|owner| {
-            owner
-                .policy_administration(&token)?
-                .registry_mut()
-                .register_actor(
-                    ActorId::new("oracle-actor").unwrap(),
-                    IdentityCertainty::Canonical,
-                )
-                .map_err(ServiceError::from)
-        })
-        .await);
-    step!(pair, "decision cache and log only", |service| service
-        .commit(|owner| {
-            let pdp = owner.policy_administration(&token)?;
-            let first = format!("{:?}", pdp.authorize(&decision_request("oracle-read")));
-            let second = format!("{:?}", pdp.authorize(&decision_request("oracle-read")));
-            Ok((first, second, pdp.cached_decision_count()))
-        })
-        .await);
-    step!(pair, "session authority change", |service| service
-        .commit(|owner| {
-            Ok(owner
-                .session_administration(&token)?
-                .revoke_application_family(
-                    &ratahq_authn::domain::ApplicationId::new("application-oracle").unwrap(),
-                    ratahq_authn::RevocationCause::CredentialCompromise,
-                    ratahq_authn::domain::UnixSeconds::new(NOW),
-                ))
-        })
-        .await);
     step!(pair, "registry change", |service| service
-        .commit(|owner| {
-            owner
-                .registry_administration(&token)?
-                .register_tenant(
-                    oracle_tenant(),
-                    ratahq_tenancy::domain::RegistryRole::TenantApplicationAdministrator,
-                )
-                .map_err(ServiceError::from)
-        })
+        .commit(|owner| owner.registry_consumer_tenant_registration(oracle_tenant()))
         .await);
     step!(pair, "duplicate tenant refuses", |service| service
-        .commit(|owner| {
-            owner
-                .registry_administration(&token)?
-                .register_tenant(
-                    oracle_tenant(),
-                    ratahq_tenancy::domain::RegistryRole::TenantApplicationAdministrator,
-                )
-                .map_err(ServiceError::from)
-        })
+        .commit(|owner| owner.registry_consumer_tenant_registration(oracle_tenant()))
         .await);
     step!(pair, "disable consumer authority", |service| service
         .manage_client_lifecycle(
@@ -740,6 +959,16 @@ async fn checkpoint_staging_is_byte_identical_to_the_reference_path() {
         .commit(|_| Ok(()))
         .await);
     step!(pair, "decided request survives restart", |service| service
+        .read_authority()
         .registration_request(&manager, &approved, NOW)
         .await);
+    // The retained grant survives the restart on both owners. The consumer is disabled, so
+    // inspect the restored owner-grant authority directly rather than through the API.
+    let retained_after_restart = live_grant(&pair.fast, RETAINED_GRANT, &retained.handle);
+    assert!(retained_after_restart.0.is_some());
+    assert_eq!(retained_after_restart.1, 1);
+    assert_eq!(
+        live_grant(&pair.reference, RETAINED_GRANT, &retained.handle),
+        retained_after_restart
+    );
 }

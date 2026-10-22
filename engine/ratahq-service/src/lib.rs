@@ -1,22 +1,18 @@
 //! The RataHQ owning service.
 //!
-//! The wave-one crates — `ratahq-identity`, `ratahq-authn`, `ratahq-authz` — each documented the
-//! same residual limitation: a library cannot defend itself against the program that calls it.
-//! Whoever constructed the register held the trust root for role minting. Whoever held a
-//! snapshot decided what could be rehydrated. Whoever built a request decided which actor it
-//! was about. Each crate closed what it could reach and named the rest.
-//!
-//! This crate is the party those notes pointed at. It exists to hold the things no library
-//! could hold for itself.
+//! This crate owns the identity register, tenant/application registry, confidential-workload
+//! authority and owner-presentation grants. The production consumer boundary authenticates
+//! signed workload assertions and authorizes scoped bearer operations through [`client_auth`];
+//! owner grants and their consent revisions live in [`owner_grants`].
 //!
 //! # What it owns
 //!
-//! [`service::RataHqService`] holds the only [`ratahq_identity::register::IdentityRegister`],
-//! [`ratahq_authn::session::SessionAuthority`] and
-//! [`ratahq_authz::pdp::PolicyDecisionPoint`] in the system, plus the
-//! [`ratahq_identity::capability::ConstitutionalBootstrap`] and every signing key. There is one
-//! constructor, [`service::RataHqService::start`], and no accessor returns the bootstrap or any
-//! signer.
+//! [`service::RataHqService`] owns the mutable identity register, application registry,
+//! client authority and owner grants through copy-on-write component Arcs, plus the
+//! [`ratahq_identity::capability::ConstitutionalBootstrap`] and service custody. Immutable
+//! [`persistence::ReadAuthority`] publications share those components, never the mutation
+//! seams. Its constructor returns only the service; no accessor returns the bootstrap or
+//! a signer.
 //!
 //! One precision, because the difference matters.
 //! [`ratahq_identity::capability::ConstitutionalBootstrap`] is a stateless token: nothing stops
@@ -25,23 +21,18 @@
 //! `&mut IdentityRegister`, and the service publishes its register only immutably. The
 //! guarantee rests on the absence of a mutable path, not on the token being scarce.
 //!
-//! # The three things this closes
+//! # Authority and restore boundaries
 //!
-//! **1. A caller can no longer name its own role.** Every privileged command runs through
-//! `admit`, which derives the actor and role from the verified
-//! session's subject binding by looking it up in the service's own
-//! [`directory::PrincipalDirectory`]. [`service::RequestedPermission`] — the only request shape
-//! a caller can build — has no field for an actor or a role, so there is nothing to forge.
-//! The [`ratahq_identity::capability::RoleCapability`] is minted from the held bootstrap
-//! *after* the permit is admitted, and never escapes the closure it is handed to.
+//! Consumer authority comes from authenticated workload registrations and scoped grants, never
+//! a caller-selected role. Identity provisioning remains an explicit operator operation.
 //!
-//! **2. A restore can no longer install unsigned state.** Every component of
-//! [`service::SealedServiceState`] carries a signature verified before installation, the
-//! principal directory included — see [`directory_snapshot`]. The verification keys come from
-//! the operator's configuration through [`custody::ServiceCustody`], never from the snapshot
-//! being restored, so a snapshot cannot nominate the key that authenticates it.
+//! Every component of [`service::SealedServiceState`] is authenticated before installation.
+//! Identity and registry have component signatures; [`state_binding`] binds those bytes and
+//! the raw client-authority and owner-grant bytes to one durable revision in a four-component
+//! binding. Verification keys come from operator configuration through
+//! [`custody::ServiceCustody`], never from the snapshot.
 //!
-//! **3. Signing keys are held, not passed.** [`custody::ServiceCustody`] refuses an all-zero
+//! Signing keys are held, not passed. [`custody::ServiceCustody`] refuses an all-zero
 //! secret and refuses one secret reused across two signing domains, then keeps every signer
 //! private. A caller that wants something signed asks the service to sign it.
 //!
@@ -56,54 +47,25 @@
 //!   the service and the party that holds the keys. Anything that can read this process's
 //!   memory can mint every artifact the service seals.
 //!
-//! - **No provider protocol is verified.** `ratahq-authn` verifies an adapter's ed25519
-//!   signature over an assertion; it verifies no OIDC token, no PKCE verifier, no
-//!   `state`/`nonce` challenge, and no WebAuthn attestation. This crate adds none of that. The
-//!   adapter remains a trusted component, and whoever holds its key can assert that any
-//!   ceremony happened. Closing this needs a real provider verifier against a real identity
-//!   provider.
+//! - **Workload authentication is not human authentication or consent.** The consumer boundary
+//!   verifies EdDSA workload assertions and scoped bearer authority. Identity provisioning is
+//!   operator-driven; this crate does not verify a human identity-provider ceremony.
 //!
-//! - **The genesis seam is real.** Enrolment requires an administrator session; no
-//!   administrator session can exist until someone is enrolled.
-//!   [`service::RataHqService::enrol_genesis_principal`] is that seam. It refuses once any
-//!   principal is enrolled, so it is not a back door after start-up — but whoever holds
-//!   `&mut RataHqService` at start-up appoints the first administrator, and nothing in this
-//!   process can check that they were entitled to.
-//!
-//! - **Policy, session AND registry administration are not routed through the pipeline.**
-//!   [`service::RataHqService::policy_administration`],
-//!   [`service::RataHqService::session_administration`] and
-//!   [`service::RataHqService::registry_administration`] hand out `&mut` access. Who may
-//!   activate a policy, withdraw a provider route, or seed the first tenant is a governance
-//!   question the authorization contract does not answer, and the service will not invent one.
-//!   All three now require a [`service::MaintenanceToken`], returned once by
-//!   [`service::RataHqService::start`], so the bypass is reachable only from the code that
-//!   started the service and every use of it is greppable — but a holder of that token
-//!   bypasses authorization completely. Durable initialization does not expose that token:
-//!   startup instead fixes one checked [`service::LocalGenesisApproval`] over an exact attempt
-//!   and complete-plan digest. [`persistence::PersistedService::genesis`] accepts a typed plan
-//!   and attempt only when they match that prior local approval. This is local operator
-//!   configuration, not a claim of external custody or independent governance.
-//!
-//!   The token binds to a digest over the custody's key authority AND an operator-supplied
-//!   [`service::InstanceId`], and the administration check compares against that
-//!   instance-bound value. What the code holds is exactly: DISTINCT instance ids over
-//!   identical custody secrets derive distinct tokens, because distinct inputs to the digest
-//!   cannot collide. What it does NOT hold is the uniqueness of the ids themselves: two
-//!   deployments handed the SAME id and the same secrets still share a token, and nothing in
-//!   this process can observe the collision. Instance-id uniqueness is deployment-held, not
-//!   code-enforced.
+//! - **Genesis requires local approval.** Startup fixes one checked
+//!   [`service::LocalGenesisApproval`] over an exact attempt and complete-plan digest.
+//!   [`persistence::PersistedService::genesis`] accepts only that approved plan and attempt.
+//!   This is local operator configuration, not external custody or independent governance.
 //!
 //! - **Complete authoritative state survives a restart.** [`persistence::PersistedService`]
-//!   writes one revision-bound composite containing registry, identity, session, directory,
-//!   policy and confidential-workload authority. Contribution claims and lifecycle events are
+//!   writes one revision-bound composite containing registry, identity, confidential-workload
+//!   and owner-grant authority. Contribution claims and lifecycle events are
 //!   append-only rows published in the same transaction; the client authority seals their chain
 //!   length and head digest instead of copying the ledger. Startup verifies every component and
-//!   the six-way binding, then checks the durable chain head against the sealed count and digest
+//!   the four-component binding, then checks the durable chain head against the sealed count and digest
 //!   in O(1), without replaying historical rows. Contribution reads query the store and verify
 //!   returned row bytes; startup head verification alone does not detect altered historical
 //!   bytes. Subject participation epochs are derived from the first admitted claim row, not
-//!   sealed per subject. The v8 composite encodes all component snapshots as base64 strings.
+//!   sealed per subject. The v10 composite encodes all four component snapshots as base64 strings.
 //!   Typed genesis publishes the complete state at revision 1; this snapshot is the sole durable
 //!   revision authority.
 //!   Idempotency receipts live only in the store's operation table, atomically published with
@@ -125,8 +87,6 @@
 //!   the registry write is fenced by a revision compare-and-set, so a second writer is refused
 //!   rather than silently winning — but nothing elects which writer should exist. Everything above is a statement about one address space.
 //!
-//! The first four are the honest successors to the wave-one `IN-PROCESS TRUST BOUNDARY` notes.
-//! They are smaller than what those notes described, and they are not gone.
 
 pub mod client_auth;
 pub mod consumer;
@@ -134,18 +94,25 @@ pub mod context_contracts;
 pub mod contextual_evidence;
 pub mod contextual_release;
 pub mod custody;
-pub mod directory;
-pub mod directory_snapshot;
 pub mod error;
 pub mod evidence_contracts;
 pub mod evidence_persistence;
+pub mod owner_grants;
 pub mod persistence;
 pub mod reliability_derivation;
 pub mod room_moderation_projection;
 mod sealed_bytes;
 pub mod service;
+pub mod state_binding;
 #[cfg(test)]
 mod test_fixtures;
+#[cfg(test)]
+pub(crate) use crate as service_api;
+#[cfg(test)]
+#[path = "../tests/common/registry_persistence_fixture.rs"]
+pub mod registry_persistence_fixture;
+#[cfg(test)]
+mod registry_persistence_tests;
 
 pub use client_auth::{
     MAX_CONSUMER_IDENTIFIER_BYTES, MAX_IDEMPOTENCY_KEY_BYTES, MIN_IDEMPOTENCY_KEY_BYTES,
@@ -217,28 +184,25 @@ pub use evidence_persistence::{
 pub use consumer::{
     AffectedParties, ApplicationActivationDecision, ApplicationRosterView, ApprovedConsumerPackage,
     BusinessHistoryPageView, BusinessHistoryRequest, ClientInventoryRow, ClientInventoryView,
-    ClientLifecycleAction, ClientLifecycleCommand, ClientLifecycleResult, ConfidenceBand,
-    ConsumerOperationResult, ConsumerSubmissionCommand, ContextualAbstentionReason,
-    ContextualOrientationChannel, ContextualOrientationContext, ContextualOrientationCoverage,
-    ContextualOrientationLimitation, ContextualOrientationLineage, ContextualOrientationMode,
-    ContextualOrientationOutcome, ContextualOrientationPurpose, ContributionClaimEnvelope,
-    ContributionClaimState, ContributionClaimType, ContributionCoverageState, ContributionDomain,
-    ContributionEvidenceKind, ContributionIncentiveContext, ContributionLifecycleEvent,
-    ContributionLifecycleKind, ContributionOrigin, ContributionPeriod, ContributionPurpose,
-    ContributionSensitivity, DEFAULT_PASSPORT_LIMIT, DisputeState, GraphEvidenceSufficiency,
-    InitialManagementAuthority, LifecycleEventResult, MANAGEMENT_SCOPE, MAX_PASSPORT_LIMIT,
-    ManagementOnboardingCommand, NarrowOwnerPresentationGrantCommand, OnboardingResult,
-    OperationView, OrientationBand, OwnerPresentationGrantNarrowedResult,
-    OwnerPresentationGrantResult, OwnerPresentationGrantStatus,
-    OwnerPresentationGrantSupersededResult, OwnerPresentationGrantTerms,
-    OwnerPresentationGrantWithdrawResult, OwnerPresentedProjectionRequest, PassportProjection,
-    PassportSignal, RegisterOwnerPresentationGrantCommand, RegistrationDecision,
-    RegistrationDecisionCommand, RegistrationDecisionResult, RegistrationFilingCommand,
-    RegistrationFilingResult, RegistrationRequestListView, RegistrationRequestView,
-    ReliabilityDerivationServingRequest, RoomModerationServingRequest, SUBMISSION_SCOPE,
-    SignalTypeCounts, SnapshotInput, SubjectContextualOrientation, SubmitLifecycleEventCommand,
-    SubmitTypedClaimCommand, SupersedeOwnerPresentationGrantCommand, TestimonyVantage, TrustResult,
-    TypedClaimResult, TypedContributionClaim, WithdrawOwnerPresentationGrantCommand,
+    ClientLifecycleAction, ClientLifecycleCommand, ClientLifecycleResult, ConsumerOperationResult,
+    ContributionClaimEnvelope, ContributionClaimState, ContributionClaimType,
+    ContributionCoverageState, ContributionDomain, ContributionEvidenceKind,
+    ContributionIncentiveContext, ContributionLifecycleEvent, ContributionLifecycleKind,
+    ContributionOrigin, ContributionPeriod, ContributionPurpose, ContributionSensitivity,
+    DEFAULT_PASSPORT_LIMIT, DisputeState, InitialManagementAuthority, LifecycleEventResult,
+    MANAGEMENT_SCOPE, MAX_PASSPORT_LIMIT, ManagementOnboardingCommand,
+    NarrowOwnerPresentationGrantCommand, OnboardingResult, OperationView,
+    OwnerPresentationGrantNarrowedResult, OwnerPresentationGrantResult,
+    OwnerPresentationGrantStatus, OwnerPresentationGrantSupersededResult,
+    OwnerPresentationGrantTerms, OwnerPresentationGrantWithdrawResult,
+    OwnerPresentedProjectionRequest, PassportProjection, PassportSignal,
+    RegisterOwnerPresentationGrantCommand, RegistrationDecision, RegistrationDecisionCommand,
+    RegistrationDecisionResult, RegistrationFilingCommand, RegistrationFilingResult,
+    RegistrationRequestListView, RegistrationRequestView, ReliabilityDerivationServingRequest,
+    RoomModerationServingRequest, SUBMISSION_SCOPE, SignalTypeCounts, StampedContributionClaim,
+    SubmitLifecycleEventCommand, SubmitTypedClaimCommand, SupersedeOwnerPresentationGrantCommand,
+    TestimonyVantage, TypedClaimResult, UnstampedContributionClaimEnvelope, UnstampedTypedClaim,
+    WithdrawOwnerPresentationGrantCommand,
 };
 pub use custody::{ConsumerHistoryCursorMac, EvidenceCustodyMaterial, GovernorSeedMaterial};
 pub use error::ServiceError;
@@ -252,7 +216,7 @@ pub use persistence::{
     FetchedOperationRead, FetchedPassportRead, FetchedReliabilityDerivation, FetchedRoomModeration,
     PersistedService, PersistenceHealth, PersistenceStatus, PreparedDisputeRead,
     PreparedHistoryDetailRead, PreparedHistoryRead, PreparedOperationRead, PreparedPassportRead,
-    PreparedReliabilityDerivation, PreparedRoomModeration,
+    PreparedReliabilityDerivation, PreparedRoomModeration, ReadAuthority, ReadAuthorityHandle,
 };
 pub use reliability_derivation::{
     AdverseMaterialSummary, BaselineMode, DerivationCaps, DerivedReliability, MappingLineage,
@@ -275,7 +239,7 @@ pub use room_moderation_projection::{
 };
 pub use service::{
     IdentityMembershipProvisioning, InstanceId, LocalGenesisApproval, ProvisionedMembership,
-    RataHqService, RequestedPermission, SealedServiceState, ServiceConfig,
+    RataHqService, SealedServiceState, ServiceConfig,
 };
 
 pub mod snapshot_capacity;

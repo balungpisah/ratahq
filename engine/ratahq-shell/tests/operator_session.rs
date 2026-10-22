@@ -34,12 +34,7 @@ async fn spawn_shell(management: Option<String>) -> String {
         http_timeout: Duration::from_secs(3),
         oidc: None,
     };
-    let state = tokio::task::spawn_blocking(move || {
-        ShellState::from_config_with(&config, DemoRoutes::Disabled)
-    })
-    .await
-    .unwrap()
-    .unwrap();
+    let state = ShellState::from_config_with(&config, DemoRoutes::Disabled).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
     tokio::spawn(async move {

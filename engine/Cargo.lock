@@ -1792,8 +1792,6 @@ dependencies = [
  "hyper",
  "hyper-util",
  "num-rational",
- "ratahq-authn",
- "ratahq-authz",
  "ratahq-contract",
  "ratahq-engine",
  "ratahq-identity",
@@ -1808,34 +1806,6 @@ dependencies = [
  "thiserror 2.0.20",
  "tokio",
  "tower",
-]
-
-[[package]]
-name = "ratahq-authn"
-version = "0.1.0"
-dependencies = [
- "ed25519-dalek 3.0.0",
- "hex",
- "pretty_assertions",
- "ratahq-engine",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "subtle",
- "thiserror 2.0.20",
-]
-
-[[package]]
-name = "ratahq-authz"
-version = "0.1.0"
-dependencies = [
- "ed25519-dalek 3.0.0",
- "hex",
- "pretty_assertions",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.20",
 ]
 
 [[package]]
@@ -1860,6 +1830,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.20",
+ "tokio",
  "url",
 ]
 
@@ -1910,8 +1881,6 @@ dependencies = [
  "hex",
  "parking_lot",
  "pretty_assertions",
- "ratahq-authn",
- "ratahq-authz",
  "ratahq-contract",
  "ratahq-engine",
  "ratahq-identity",
@@ -1984,7 +1953,6 @@ dependencies = [
  "ed25519-dalek 3.0.0",
  "hex",
  "pretty_assertions",
- "ratahq-authz",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2028,9 +1996,7 @@ checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
 dependencies = [
  "base64 0.22.1",
  "bytes",
- "futures-channel",
  "futures-core",
- "futures-util",
  "http",
  "http-body",
  "http-body-util",

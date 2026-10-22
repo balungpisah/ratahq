@@ -68,22 +68,19 @@ pub async fn submit(
         Ok(key) => key,
         Err(response) => return *response,
     };
-    let Ok(permit) = state.try_upstream_permit() else {
+    let Ok(_permit) = state.try_upstream_permit() else {
         return capacity_problem(&request_id);
     };
     let client = state.public_client();
-    let header_key = key.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        client.submit_typed_claim(
+    let result = client
+        .submit_typed_claim(
             &parsed.claim,
             parsed.expected_participation_epoch,
             &parsed.owner_presentation_grant_id,
             Some(key.as_str()),
         )
-    })
-    .await;
-    upstream_response(result, Some(header_key), &request_id)
+        .await;
+    upstream_response(result, Some(key), &request_id)
 }
 
 pub async fn submit_lifecycle_event(
@@ -100,21 +97,18 @@ pub async fn submit_lifecycle_event(
         Ok(key) => key,
         Err(response) => return *response,
     };
-    let Ok(permit) = state.try_upstream_permit() else {
+    let Ok(_permit) = state.try_upstream_permit() else {
         return capacity_problem(&request_id);
     };
     let client = state.public_client();
-    let header_key = key.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        client.submit_lifecycle_event(
+    let result = client
+        .submit_lifecycle_event(
             &parsed.event,
             parsed.expected_participation_epoch,
             Some(key.as_str()),
         )
-    })
-    .await;
-    upstream_response(result, Some(header_key), &request_id)
+        .await;
+    upstream_response(result, Some(key), &request_id)
 }
 
 pub async fn dispute_state(
@@ -122,15 +116,11 @@ pub async fn dispute_state(
     request_id: RequestId,
     ShellPath(claim_id): ShellPath<String>,
 ) -> Response {
-    let Ok(permit) = state.try_upstream_permit() else {
+    let Ok(_permit) = state.try_upstream_permit() else {
         return capacity_problem(&request_id);
     };
     let client = state.public_client();
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        client.get_dispute_state(&claim_id)
-    })
-    .await;
+    let result = client.get_dispute_state(&claim_id).await;
     upstream_response(result, None, &request_id)
 }
 
@@ -140,18 +130,17 @@ pub(crate) async fn passport_projection(
     ShellPath(subject): ShellPath<String>,
     ShellQuery(query): ShellQuery<PassportQueryParams>,
 ) -> Response {
-    let Ok(permit) = state.try_upstream_permit() else {
+    let Ok(_permit) = state.try_upstream_permit() else {
         return capacity_problem(&request_id);
     };
     let client = state.public_client();
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let sources = query
-            .sources
-            .as_deref()
-            .map(|value| value.split(',').collect::<Vec<_>>())
-            .unwrap_or_default();
-        client.get_passport_projection(&PassportQuery {
+    let sources = query
+        .sources
+        .as_deref()
+        .map(|value| value.split(',').collect::<Vec<_>>())
+        .unwrap_or_default();
+    let result = client
+        .get_passport_projection(&PassportQuery {
             subject: &subject,
             owner_presentation_grant_id: &query.owner_presentation_grant_id,
             purpose: &query.purpose,
@@ -162,8 +151,7 @@ pub(crate) async fn passport_projection(
             limit: query.limit,
             sources: sources.as_slice(),
         })
-    })
-    .await;
+        .await;
     upstream_response(result, None, &request_id)
 }
 
@@ -224,15 +212,12 @@ pub(crate) fn capacity_problem(request_id: &RequestId) -> Response {
 }
 
 pub(crate) fn upstream_response(
-    result: Result<
-        Result<serde_json::Value, ratahq_consumer_client::Error>,
-        tokio::task::JoinError,
-    >,
+    result: Result<serde_json::Value, ratahq_consumer_client::Error>,
     idempotency_key: Option<String>,
     request_id: &RequestId,
 ) -> Response {
     match result {
-        Ok(Ok(value)) => {
+        Ok(value) => {
             let mut response = (StatusCode::OK, Json(value)).into_response();
             if let Some(key) = idempotency_key
                 && let Ok(header_value) = key.parse()
@@ -243,13 +228,7 @@ pub(crate) fn upstream_response(
             }
             response
         }
-        Ok(Err(error)) => crate::error::client_error_response(error, request_id.as_str()),
-        Err(_) => problem_response(
-            StatusCode::BAD_GATEWAY,
-            "upstream-unavailable",
-            "upstream is unavailable".to_owned(),
-            request_id.as_str(),
-        ),
+        Err(error) => crate::error::client_error_response(error, request_id.as_str()),
     }
 }
 

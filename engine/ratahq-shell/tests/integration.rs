@@ -579,11 +579,7 @@ async fn fixture_named(problem_mode: bool, with_management: bool, name: &str) ->
     } else {
         DemoRoutes::Enabled
     };
-    let state =
-        tokio::task::spawn_blocking(move || ShellState::from_config_with(&config, demo_routes))
-            .await
-            .unwrap()
-            .unwrap();
+    let state = ShellState::from_config_with(&config, demo_routes).unwrap();
     let shell_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let shell_addr: SocketAddr = shell_listener.local_addr().unwrap();
     let shell_task = tokio::spawn(async move {

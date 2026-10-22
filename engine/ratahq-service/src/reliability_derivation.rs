@@ -4872,6 +4872,7 @@ mod tests {
         let (records, roster, input) = exact_cut();
         let cut = AuthenticatedDerivationCut {
             tenant_id: TenantId::new("tenant-1").unwrap(),
+            tenant_evidence_revision: 0,
             records: records.clone(),
             roster: Some(roster.clone()),
             manifest_digest: digest64('7'),

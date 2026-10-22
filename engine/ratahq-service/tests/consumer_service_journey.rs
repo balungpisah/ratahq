@@ -8,29 +8,23 @@ use std::sync::OnceLock;
 use base64::Engine as _;
 use common::{quota_with, signing_key};
 use ed25519_dalek::{Signer, VerifyingKey};
-use ratahq_authn::{
-    AssuranceCatalog, AssuranceProfile, AssuranceProfileId, FactorClass, ProviderNamespaceId,
-    ProviderRouteRegistry, StepUpBoundary,
-};
 use ratahq_engine::{
-    AdmissionPolicySet, AnchorDesignation, AssertedControl, AuthorityGroup, AuthorityGroupId,
-    AuthorityPolicy, ControlReceiptContent, ControllerId, DisplayAnnex, EvidenceEpochId,
-    FirstPartyControlRoster, IssuerId, Observation, OperatorPrincipal, PolicyScopeId,
-    RECEIPT_AUDIT_DIGEST_DOMAIN, Rational, ReceiptRejection, SignedControlReceipt,
-    SignedReceiptDisposition, SnapshotEpoch, SubjectId,
+    AdmissionPolicySet, AuthorityGroup, AuthorityGroupId, AuthorityPolicy, ControllerId,
+    EvidenceEpochId, FirstPartyControlRoster, IssuerId, OperatorPrincipal, PolicyScopeId,
+    SubjectId,
 };
 use ratahq_identity::HandleDerivationKey;
 use ratahq_service::{
     AffectedParties, ApplicationActivationDecision, ApprovedConsumerPackage,
-    BusinessHistoryRequest, ClientLifecycleAction, ClientLifecycleCommand,
-    ConsumerSubmissionCommand, ContributionClaimEnvelope, ContributionClaimState,
+    BusinessHistoryRequest, ClientLifecycleAction, ClientLifecycleCommand, ContributionClaimState,
     ContributionClaimType, ContributionEvidenceKind, ContributionLifecycleEvent,
     ContributionLifecycleKind, ContributionOrigin, ContributionPeriod, ContributionPurpose,
     ContributionSensitivity, IdentityMembershipProvisioning, InitialManagementAuthority,
     LocalGenesisApproval, ManagementOnboardingCommand, OwnerPresentedProjectionRequest,
     PersistedService, RegistrationDecision, RegistrationDecisionCommand, RegistrationFilingCommand,
-    RetentionPolicy, ServiceConfig, ServiceError, SnapshotInput, SubmitLifecycleEventCommand,
-    SubmitTypedClaimCommand, TestimonyVantage, TypedContributionClaim,
+    RetentionPolicy, ServiceConfig, ServiceError, SubmitLifecycleEventCommand,
+    SubmitTypedClaimCommand, TestimonyVantage, TypedClaimResult,
+    UnstampedContributionClaimEnvelope, UnstampedTypedClaim,
     client_auth::{
         CLIENT_ASSERTION_TYPE, ClientAssertionRequest, ClientAuthError, RegisteredWorkloadClient,
         TokenEntropy, WorkloadGrant,
@@ -137,14 +131,9 @@ fn plan_expiring(management_credential_expires_at: u64) -> GenesisRegistryPlan {
 }
 
 fn config() -> ServiceConfig {
-    let profile = AssuranceProfileId::new("assurance.passkey.v1").unwrap();
     ServiceConfig {
         operator: OperatorPrincipal::new(OPERATOR).unwrap(),
         instance_id: InstanceId::new("instance-consumer-path").unwrap(),
-        control_scope: (
-            ratahq_authz::TenantId::new("tenant-control").unwrap(),
-            ratahq_authz::ApplicationId::new("application-control").unwrap(),
-        ),
         local_genesis_approval: Some(
             LocalGenesisApproval::new(AttemptId::new("attempt-consumer-path").unwrap(), &plan())
                 .unwrap(),
@@ -152,37 +141,12 @@ fn config() -> ServiceConfig {
         handle_key: HandleDerivationKey::new("consumer-path-handle-key").unwrap(),
         custody: CustodyMaterial {
             identity_snapshot: [1; 32],
-            authn_snapshot: [2; 32],
-            authz_snapshot: [3; 32],
-            session_signing: [4; 32],
-            directory_snapshot: [5; 32],
+            history_cursor_secret: [4; 32],
+            state_binding: [5; 32],
             registry_snapshot: [6; 32],
-            session_signing_key_id: "session-key.v1".to_owned(),
             evidence: ratahq_service::EvidenceCustodyMaterial::default(),
         },
         contextual_evidence: ratahq_service::ContextualEvidenceCatalog::default(),
-        assurance_catalog: AssuranceCatalog::new(
-            BTreeMap::from([(
-                profile.clone(),
-                AssuranceProfile {
-                    profile: profile.clone(),
-                    factor_class: FactorClass::Passkey,
-                    permitted_provider_namespaces: BTreeSet::from([ProviderNamespaceId::new(
-                        "namespace.first-party",
-                    )
-                    .unwrap()]),
-                    requires_user_verification: true,
-                    absolute_session_lifetime_seconds: 3_600,
-                    idle_session_lifetime_seconds: 900,
-                    rank: 10,
-                    step_up_boundaries: BTreeSet::from([StepUpBoundary::Export]),
-                },
-            )]),
-            profile,
-        )
-        .unwrap(),
-        max_authentication_fact_age_seconds: 300,
-        provider_routes: ProviderRouteRegistry::default(),
     }
 }
 
@@ -526,76 +490,6 @@ async fn onboarded() -> (PersistedService<InMemoryStore>, String) {
     (service, consumer)
 }
 
-fn evidence(subject: &str) -> SignedControlReceipt {
-    let content = ControlReceiptContent {
-        issuer: IssuerId::new("issuer-control").unwrap(),
-        subject: SubjectId::new(subject).unwrap(),
-        evidence_epoch: EvidenceEpochId::new("evidence-v1").unwrap(),
-        policy_scope: PolicyScopeId::new("policy-v1").unwrap(),
-        asserted_control: AssertedControl::Independent,
-    };
-    let signature = signing_key(31).sign(&content.signing_message());
-    SignedControlReceipt {
-        content,
-        signature_hex: signature
-            .to_bytes()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
-    }
-}
-
-fn signed_receipt_digest(receipt: &SignedControlReceipt) -> String {
-    let asserted = match &receipt.content.asserted_control {
-        AssertedControl::Independent => ("independent", ""),
-        AssertedControl::CommonControl { controller } => ("common-control", controller.as_str()),
-    };
-    let fields = [
-        RECEIPT_AUDIT_DIGEST_DOMAIN,
-        receipt.content.issuer.as_str(),
-        receipt.content.subject.as_str(),
-        receipt.content.evidence_epoch.as_str(),
-        receipt.content.policy_scope.as_str(),
-        asserted.0,
-        asserted.1,
-        receipt.signature_hex.as_str(),
-    ];
-    let mut hasher = Sha256::new();
-    for field in fields {
-        hasher.update((field.len() as u64).to_be_bytes());
-        hasher.update(field.as_bytes());
-    }
-    format!("sha256:{:x}", hasher.finalize())
-}
-
-fn submission(key: &str) -> ConsumerSubmissionCommand {
-    ConsumerSubmissionCommand {
-        idempotency_key: format!("test_{key:_<22}"),
-        created_at_unix_seconds: NOW,
-        expected_grant_epoch: 1,
-        snapshot: SnapshotInput {
-            snapshot_epoch: SnapshotEpoch::new("snapshot-v1").unwrap(),
-            subjects: vec![
-                SubjectId::new("alice").unwrap(),
-                SubjectId::new("bob").unwrap(),
-            ],
-            anchors: vec![AnchorDesignation {
-                subject: SubjectId::new("alice").unwrap(),
-                raw_weight: Rational::new(1, 1),
-            }],
-            observations: vec![Observation {
-                source: SubjectId::new("alice").unwrap(),
-                target: SubjectId::new("bob").unwrap(),
-                dependency: ratahq_engine::DependencyId::new("dependency-one").unwrap(),
-                affirmative: 3,
-                adverse: 1,
-            }],
-            display: DisplayAnnex::default(),
-        },
-        evidence: vec![evidence("alice"), evidence("bob")],
-    }
-}
-
 #[tokio::test]
 async fn management_onboards_and_consumers_cannot_widen_authority() {
     let mut service = initialized().await;
@@ -667,174 +561,6 @@ async fn management_onboards_and_consumers_cannot_widen_authority() {
     assert!(serde_json::from_value::<ManagementOnboardingCommand>(forged).is_err());
 }
 
-#[tokio::test]
-async fn bounded_admission_and_service_derived_coordinates_fail_closed() {
-    let (mut service, consumer) = onboarded().await;
-    let mut oversized = submission("oversized");
-    oversized.evidence = vec![evidence("alice"); 4_097];
-    assert!(matches!(
-        service.submit_trust_input(&consumer, oversized, NOW).await,
-        Err(ServiceError::ConsumerRefused {
-            code: "input-bound-exceeded",
-            ..
-        })
-    ));
-    let accepted = service
-        .submit_trust_input(&consumer, submission("bounded"), NOW)
-        .await
-        .unwrap();
-    assert_eq!(
-        accepted.result.manifest.mechanism.consumer_id.as_str(),
-        CONSUMER_APPLICATION
-    );
-}
-
-#[tokio::test]
-async fn computation_separates_direct_evidence_from_contextual_abstention() {
-    let (mut service, consumer) = onboarded().await;
-    let first = service
-        .submit_trust_input(&consumer, submission("deterministic"), NOW)
-        .await
-        .unwrap();
-    let retry = service
-        .submit_trust_input(&consumer, submission("deterministic"), NOW)
-        .await
-        .unwrap();
-    assert_eq!(first.result_bytes, retry.result_bytes);
-    assert_eq!(
-        first.result.evidence_admission,
-        retry.result.evidence_admission
-    );
-    assert_eq!(
-        first.result.contextual_orientation.outcome,
-        ratahq_service::ContextualOrientationOutcome::Abstained {
-            reason: ratahq_service::ContextualAbstentionReason::PropagationNotAuthorized,
-            limitations: vec![
-                ratahq_service::ContextualOrientationLimitation::HiddenCommonControl,
-                ratahq_service::ContextualOrientationLimitation::RepresentativeValidityUnestablished,
-            ],
-        }
-    );
-    assert_eq!(
-        first
-            .result
-            .contextual_orientation
-            .lineage
-            .input_manifest_sha256,
-        first.result.manifest.mechanism_sha256
-    );
-    assert_eq!(
-        first
-            .result
-            .contextual_orientation
-            .coverage
-            .eligible_subject_count,
-        0
-    );
-    assert_eq!(
-        first
-            .result
-            .contextual_orientation
-            .coverage
-            .oriented_subject_count,
-        0
-    );
-    assert_eq!(
-        first.result.manifest.mechanism.execution_authorization,
-        ratahq_engine::ExecutionAuthorization::Withheld
-    );
-}
-
-#[tokio::test]
-async fn retry_conflict_stale_and_isolation_outcomes_are_typed() {
-    let (mut service, consumer) = onboarded().await;
-    let original = service
-        .submit_trust_input(&consumer, submission("retry"), NOW)
-        .await
-        .unwrap();
-    let retry = service
-        .submit_trust_input(&consumer, submission("retry"), NOW)
-        .await
-        .unwrap();
-    assert_eq!(original.result_bytes, retry.result_bytes);
-
-    let mut changed = submission("retry");
-    changed.snapshot.observations[0].affirmative = 4;
-    assert!(matches!(
-        service.submit_trust_input(&consumer, changed, NOW).await,
-        Err(ServiceError::ConsumerRefused {
-            code: "idempotency-conflict",
-            ..
-        })
-    ));
-    let mut stale = submission("stale");
-    stale.expected_grant_epoch = 9;
-    assert!(matches!(
-        service.submit_trust_input(&consumer, stale, NOW).await,
-        Err(ServiceError::ConsumerRefused {
-            code: "authority-stale",
-            ..
-        })
-    ));
-    assert!(
-        service
-            .get_consumer_operation::<ratahq_service::TrustResult>(
-                &consumer,
-                &original.result.operation_id,
-                "trust-submit",
-                NOW
-            )
-            .await
-            .unwrap()
-            .is_some()
-    );
-    let mut old_request = submission("old-window");
-    old_request.created_at_unix_seconds = NOW - 601;
-    assert!(matches!(
-        service.submit_trust_input(&consumer, old_request, NOW).await,
-        Err(ServiceError::ClientAuth(error)) if error.code() == "idempotency-window-stale"
-    ));
-    let mut future_request = submission("future-window");
-    future_request.created_at_unix_seconds = NOW + 11;
-    assert!(matches!(
-        service.submit_trust_input(&consumer, future_request, NOW).await,
-        Err(ServiceError::ClientAuth(error)) if error.code() == "idempotency-window-stale"
-    ));
-    assert!(matches!(
-        service.submit_trust_input("not-a-token", submission("malformed"), NOW).await,
-        Err(ServiceError::ClientAuth(error)) if error.code() == "access_token_invalid"
-    ));
-    let manager = token(
-        &mut service,
-        MANAGEMENT_CLIENT,
-        "management-key",
-        11,
-        "manager-cross",
-        61,
-    )
-    .await;
-    // A foreign workload cannot learn that the operation exists: the read collapses to absence
-    // rather than a context-mismatch refusal that would confirm the identifier.
-    assert!(
-        service
-            .get_consumer_operation::<ratahq_service::TrustResult>(
-                &manager,
-                &original.result.operation_id,
-                "management-onboard",
-                NOW
-            )
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(matches!(
-        service.get_consumer_operation::<ratahq_service::TrustResult>(
-            &consumer, &original.result.operation_id, "trust-submit", NOW - 1
-        ).await,
-        Err(ServiceError::ClientAuth(error)) if error.code() == "clock-rollback-refused"
-    ));
-}
-
 fn lifecycle_command(key: &str, action: ClientLifecycleAction) -> ClientLifecycleCommand {
     ClientLifecycleCommand {
         idempotency_key: format!("test_{key:_<22}"),
@@ -863,6 +589,7 @@ async fn management_lifecycle_rotates_and_revokes_durably() {
         .onboard_workload(&manager, onboarding("lifecycle-onboard"), NOW)
         .await
         .unwrap();
+    let subject = provision_member(&mut service, "subject", CONSUMER_APPLICATION, TENANT).await;
     let old_token = token(
         &mut service,
         CONSUMER_CLIENT,
@@ -890,7 +617,11 @@ async fn management_lifecycle_rotates_and_revokes_durably() {
     assert_eq!(rotated.result.key_epoch, 2);
     assert!(matches!(
         service
-            .submit_trust_input(&old_token, submission("old-token"), NOW)
+            .submit_typed_claim(
+                &old_token,
+                claim_command("old-token", "claim-old-token", &subject),
+                NOW
+            )
             .await,
         Err(ServiceError::ClientAuth(_))
     ));
@@ -923,10 +654,7 @@ async fn management_lifecycle_rotates_and_revokes_durably() {
         74,
     )
     .await;
-    service
-        .submit_trust_input(&new_token, submission("new-token"), NOW)
-        .await
-        .unwrap();
+    admit_claim_as(&mut service, &new_token, "claim-new-token", &subject).await;
 
     let mut disable =
         lifecycle_command("disable-consumer", ClientLifecycleAction::DisableAuthority);
@@ -942,7 +670,11 @@ async fn management_lifecycle_rotates_and_revokes_durably() {
     assert!(!disabled.result.enabled);
     assert!(matches!(
         service
-            .submit_trust_input(&new_token, submission("revoked-token"), NOW)
+            .submit_typed_claim(
+                &new_token,
+                claim_command("revoked-token", "claim-revoked-token", &subject),
+                NOW
+            )
             .await,
         Err(ServiceError::ClientAuth(_))
     ));
@@ -965,6 +697,7 @@ async fn lifecycle_retry_conflict_and_restart_are_exact() {
         .onboard_workload(&manager, onboarding("restart-lifecycle"), NOW)
         .await
         .unwrap();
+    let subject = provision_member(&mut service, "subject", CONSUMER_APPLICATION, TENANT).await;
     let command = lifecycle_command(
         "restart-rotation",
         ClientLifecycleAction::RotateKey {
@@ -1031,9 +764,13 @@ async fn lifecycle_retry_conflict_and_restart_are_exact() {
     assert_eq!(disabled.result_bytes, disabled_replay.result_bytes);
     assert!(matches!(
         after_disable
-            .submit_trust_input(
+            .submit_typed_claim(
                 &token_before_disable,
-                submission("disabled-after-restart"),
+                claim_command(
+                    "disabled-after-restart",
+                    "claim-disabled-after-restart",
+                    &subject
+                ),
                 NOW,
             )
             .await,
@@ -1250,143 +987,11 @@ async fn malformed_rotated_key_and_noncanonical_idempotency_refuse() {
 }
 
 #[tokio::test]
-async fn complete_admission_provenance_is_deterministic_and_durable() {
-    let store = InMemoryStore::new();
-    let mut service = initialized_with(store.clone(), initial_authority()).await;
-    let manager = token(
-        &mut service,
-        MANAGEMENT_CLIENT,
-        "management-key",
-        11,
-        "manager-provenance",
-        78,
-    )
-    .await;
-    service
-        .onboard_workload(&manager, onboarding("provenance-onboard"), NOW)
-        .await
-        .unwrap();
-    let consumer = token(
-        &mut service,
-        CONSUMER_CLIENT,
-        "consumer-key",
-        12,
-        "consumer-provenance",
-        79,
-    )
-    .await;
-    let mut command = submission("complete-provenance");
-    let mut rejected = evidence("alice");
-    rejected.signature_hex = "00".repeat(64);
-    let rejected_signed_digest = signed_receipt_digest(&rejected);
-    let rejected_content_digest = rejected.content.evidence_digest();
-    command.evidence.extend([rejected.clone(), rejected]);
-    let first = service
-        .submit_trust_input(&consumer, command.clone(), NOW)
-        .await
-        .unwrap();
-    assert_eq!(first.result.evidence_admission.admissions.len(), 2);
-    for (subject, admission) in &first.result.evidence_admission.admissions {
-        assert_eq!(admission.admitted_count(), 1);
-        assert_eq!(admission.authority_group_count(), 1);
-        let invalid_count = admission
-            .rejected_receipts
-            .get(&ratahq_engine::ReceiptRejection::SignatureInvalid);
-        if subject.as_str() == "alice" {
-            assert_eq!(invalid_count, Some(&2));
-        } else {
-            assert_eq!(invalid_count, None);
-        }
-        let digest = evidence(subject.as_str()).content.evidence_digest();
-        let receipt = admission.admitted.get(&digest).unwrap();
-        assert_eq!(receipt.issuer.as_str(), "issuer-control");
-        assert_eq!(receipt.authority_group.as_str(), "authority-one");
-        let control = first
-            .result
-            .evidence_admission
-            .controls
-            .subjects
-            .iter()
-            .find(|control| &control.subject == subject)
-            .unwrap();
-        assert_eq!(control.disposition, admission.disposition);
-    }
-    assert_eq!(first.result.evidence_admission.policies.len(), 2);
-    for policy in first.result.evidence_admission.policies.values() {
-        assert!(policy.policy_sha256.starts_with("sha256:"));
-        assert_eq!(policy.policy_sha256.len(), 71);
-        assert_eq!(policy.evidence_epoch.as_str(), "evidence-v1");
-        assert_eq!(policy.policy_scope.as_str(), "policy-v1");
-        assert_eq!(policy.required_distinct_authority_groups, 1);
-    }
-    assert_eq!(first.result.evidence_admission.signed_receipts.len(), 3);
-    assert_eq!(
-        first
-            .result
-            .evidence_admission
-            .signed_receipts
-            .iter()
-            .map(|receipt| receipt.occurrence_count)
-            .sum::<u64>(),
-        4
-    );
-    let rejected_audit = first
-        .result
-        .evidence_admission
-        .signed_receipts
-        .iter()
-        .find(|receipt| receipt.signed_receipt_sha256 == rejected_signed_digest)
-        .unwrap();
-    assert_eq!(rejected_audit.occurrence_count, 2);
-    assert_eq!(
-        rejected_audit.content_evidence_sha256,
-        rejected_content_digest
-    );
-    assert_eq!(rejected_audit.issuer.as_str(), "issuer-control");
-    assert_eq!(rejected_audit.subject.as_str(), "alice");
-    assert_eq!(
-        rejected_audit.disposition,
-        SignedReceiptDisposition::Rejected {
-            reason: ReceiptRejection::SignatureInvalid,
-        }
-    );
-    for admitted in first
-        .result
-        .evidence_admission
-        .signed_receipts
-        .iter()
-        .filter(|receipt| receipt.signed_receipt_sha256 != rejected_signed_digest)
-    {
-        assert_eq!(admitted.occurrence_count, 1);
-        assert_eq!(admitted.issuer.as_str(), "issuer-control");
-        assert_eq!(
-            admitted.disposition,
-            SignedReceiptDisposition::Admitted {
-                authority_group: AuthorityGroupId::new("authority-one").unwrap(),
-            }
-        );
-    }
-    assert!(
-        !String::from_utf8(first.result_bytes.clone())
-            .unwrap()
-            .contains(&"00".repeat(64))
-    );
-    drop(service);
-    let mut restarted = PersistedService::start(config(), store).await.unwrap();
-    let revision = restarted.revision();
-    let replay = restarted
-        .submit_trust_input(&consumer, command, NOW)
-        .await
-        .unwrap();
-    assert_eq!(first.result_bytes, replay.result_bytes);
-    assert_eq!(restarted.revision(), revision);
-}
-
-#[tokio::test]
 async fn two_live_tenants_are_mutually_isolated() {
     let mut authority = initial_authority();
     authority.approved_packages.push(second_tenant_package());
-    let mut service = initialized_with(InMemoryStore::new(), authority).await;
+    let store = InMemoryStore::new();
+    let mut service = initialized_with(store.clone(), authority).await;
     let manager = token(
         &mut service,
         MANAGEMENT_CLIENT,
@@ -1430,29 +1035,58 @@ async fn two_live_tenants_are_mutually_isolated() {
         83,
     )
     .await;
-    let command = submission("same-request-key");
+    let first_subject =
+        provision_member(&mut service, "subject", CONSUMER_APPLICATION, TENANT).await;
+    let second_subject = provision_member(
+        &mut service,
+        "subject",
+        "application-secondary",
+        "tenant-secondary",
+    )
+    .await;
     let first = service
-        .submit_trust_input(&first_token, command.clone(), NOW)
+        .submit_typed_claim(
+            &first_token,
+            claim_command("same-request-key", "claim-shared", &first_subject),
+            NOW,
+        )
         .await
         .unwrap();
     let second = service
-        .submit_trust_input(&second_token, command, NOW)
+        .submit_typed_claim(
+            &second_token,
+            claim_command("same-request-key", "claim-shared", &second_subject),
+            NOW,
+        )
         .await
         .unwrap();
     assert_ne!(first.result.operation_id, second.result.operation_id);
-    assert_eq!(first.result.tenant_id, TENANT);
-    assert_eq!(second.result.tenant_id, "tenant-secondary");
-    assert_eq!(
-        first.result.manifest.mechanism.consumer_id.as_str(),
-        CONSUMER_APPLICATION
-    );
-    assert_eq!(
-        second.result.manifest.mechanism.consumer_id.as_str(),
-        "application-secondary"
-    );
+    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
+    for (operation_id, tenant, application) in [
+        (&first.result.operation_id, TENANT, CONSUMER_APPLICATION),
+        (
+            &second.result.operation_id,
+            "tenant-secondary",
+            "application-secondary",
+        ),
+    ] {
+        let stored = store
+            .get_operation_by_id(&operator, operation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                stored.key.tenant_id.as_str(),
+                stored.key.application_id.as_str()
+            ),
+            (tenant, application)
+        );
+    }
     assert!(matches!(
         service
-            .get_consumer_operation::<ratahq_service::TrustResult>(
+            .read_authority_handle()
+            .get_consumer_operation::<TypedClaimResult>(
                 &second_token,
                 &first.result.operation_id,
                 "trust-submit",
@@ -1463,7 +1097,8 @@ async fn two_live_tenants_are_mutually_isolated() {
     ));
     assert!(matches!(
         service
-            .get_consumer_operation::<ratahq_service::TrustResult>(
+            .read_authority_handle()
+            .get_consumer_operation::<TypedClaimResult>(
                 &first_token,
                 &second.result.operation_id,
                 "trust-submit",
@@ -1625,21 +1260,32 @@ async fn cross_tenant_replay_and_management_refuse_without_mutation() {
         91,
     )
     .await;
-    let command = submission("shared-cross-replay");
+    let first_subject =
+        provision_member(&mut service, "subject", CONSUMER_APPLICATION, TENANT).await;
+    let second_subject = provision_member(
+        &mut service,
+        "subject",
+        "application-secondary",
+        "tenant-secondary",
+    )
+    .await;
+    let first_command = claim_command("shared-cross-replay", "claim-cross-shared", &first_subject);
+    let second_command =
+        claim_command("shared-cross-replay", "claim-cross-shared", &second_subject);
     let first = service
-        .submit_trust_input(&first_token, command.clone(), NOW)
+        .submit_typed_claim(&first_token, first_command.clone(), NOW)
         .await
         .unwrap();
     let second = service
-        .submit_trust_input(&second_token, command.clone(), NOW)
+        .submit_typed_claim(&second_token, second_command.clone(), NOW)
         .await
         .unwrap();
     let first_replay = service
-        .submit_trust_input(&first_token, command.clone(), NOW)
+        .submit_typed_claim(&first_token, first_command, NOW)
         .await
         .unwrap();
     let second_replay = service
-        .submit_trust_input(&second_token, command.clone(), NOW)
+        .submit_typed_claim(&second_token, second_command, NOW)
         .await
         .unwrap();
     assert_eq!(first.result_bytes, first_replay.result_bytes);
@@ -1651,7 +1297,8 @@ async fn cross_tenant_replay_and_management_refuse_without_mutation() {
     ] {
         assert!(matches!(
             service
-                .get_consumer_operation::<ratahq_service::TrustResult>(
+                .read_authority_handle()
+                .get_consumer_operation::<TypedClaimResult>(
                     foreign_token,
                     operation_id,
                     "trust-submit",
@@ -1661,6 +1308,42 @@ async fn cross_tenant_replay_and_management_refuse_without_mutation() {
             Ok(None)
         ));
     }
+    assert!(matches!(
+        service
+            .submit_typed_claim(
+                "not-a-token",
+                claim_command("cross-malformed", "claim-cross-malformed", &first_subject),
+                NOW,
+            )
+            .await,
+        Err(ServiceError::ClientAuth(error)) if error.code() == "access_token_invalid"
+    ));
+    // A foreign workload cannot learn that the operation exists: the read collapses to absence
+    // rather than a context-mismatch refusal that would confirm the identifier.
+    assert!(
+        service
+            .read_authority_handle()
+            .get_consumer_operation::<TypedClaimResult>(
+                &bootstrap,
+                &first.result.operation_id,
+                "management-onboard",
+                NOW
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        service
+            .read_authority_handle().get_consumer_operation::<TypedClaimResult>(
+                &first_token,
+                &first.result.operation_id,
+                "trust-submit",
+                NOW - 1
+            )
+            .await,
+        Err(ServiceError::ClientAuth(error)) if error.code() == "clock-rollback-refused"
+    ));
     let cross_target = ClientLifecycleCommand {
         idempotency_key: "cross-tenant-lifecycle-01".to_owned(),
         created_at_unix_seconds: NOW,
@@ -1682,10 +1365,13 @@ async fn cross_tenant_replay_and_management_refuse_without_mutation() {
                 if error.code() == "access_token_context_mismatch"
         ));
     }
-    service
-        .submit_trust_input(&second_token, submission("foreign-still-active"), NOW)
-        .await
-        .unwrap();
+    admit_claim_as(
+        &mut service,
+        &second_token,
+        "claim-foreign-still-active",
+        &second_subject,
+    )
+    .await;
 }
 
 fn share_policy(max_assertion_replays: usize, max_tokens: usize) -> RetentionPolicy {
@@ -1833,23 +1519,20 @@ fn contribution_period() -> ContributionPeriod {
     }
 }
 
-fn typed_claim(claim_id: &str) -> TypedContributionClaim {
+fn typed_claim(claim_id: &str) -> UnstampedTypedClaim {
     typed_claim_for(&subject_handle(), claim_id)
 }
 
-fn typed_claim_for(subject: &str, claim_id: &str) -> TypedContributionClaim {
-    TypedContributionClaim {
+fn typed_claim_for(subject: &str, claim_id: &str) -> UnstampedTypedClaim {
+    UnstampedTypedClaim {
         claim_id: claim_id.to_owned(),
         signal_type: "test:affirmation/v1".to_owned(),
-        evidence_kind: ContributionEvidenceKind::HumanTestimony,
         category: ContributionClaimType::Affirmation,
         origin: ContributionOrigin::Human,
-        envelope: ContributionClaimEnvelope {
+        envelope: UnstampedContributionClaimEnvelope {
             actor: "actor".to_owned(),
             subject: subject.to_owned(),
-            protected_origin_attribution: "origin".to_owned(),
             activity_context: "context".to_owned(),
-            witness_source: "source".to_owned(),
             vantage: Some(TestimonyVantage::Direct),
             authority: "authority".to_owned(),
             audience_purpose: ContributionPurpose::LivingRecord,
@@ -1867,7 +1550,6 @@ fn typed_claim_for(subject: &str, claim_id: &str) -> TypedContributionClaim {
             processing_basis: "basis".to_owned(),
             jurisdiction: "jurisdiction".to_owned(),
             affected_parties: AffectedParties::Available(vec![]),
-            accountable_operator: "operator".to_owned(),
         },
         domain: None,
         claim_text: None,
@@ -1915,6 +1597,7 @@ async fn affirmation_count_of(
     subject: &str,
 ) -> u32 {
     service
+        .read_authority_handle()
         .owner_presented_passport_projection(token, projection_request_for(subject), || NOW)
         .await
         .unwrap()
@@ -1977,6 +1660,15 @@ async fn admit_claim(service: &mut PersistedService<InMemoryStore>, token: &str,
     admit_claim_as(service, token, claim_id, &subject).await;
 }
 
+fn claim_command(key: &str, claim_id: &str, subject: &str) -> SubmitTypedClaimCommand {
+    SubmitTypedClaimCommand {
+        idempotency_key: command_key(key),
+        created_at_unix_seconds: NOW,
+        expected_participation_epoch: 1,
+        claim: typed_claim_for(subject, claim_id),
+    }
+}
+
 /// Admit a claim whose envelope subject is an explicit membership handle, for flows whose
 /// token belongs to a non-default application or tenant.
 async fn admit_claim_as(
@@ -1988,12 +1680,7 @@ async fn admit_claim_as(
     service
         .submit_typed_claim(
             token,
-            SubmitTypedClaimCommand {
-                idempotency_key: command_key(&format!("{claim_id}-admit")),
-                created_at_unix_seconds: NOW,
-                expected_participation_epoch: 1,
-                claim: typed_claim_for(subject, claim_id),
-            },
+            claim_command(&format!("{claim_id}-admit"), claim_id, subject),
             NOW,
         )
         .await
@@ -2129,6 +1816,7 @@ async fn passport_pages_keep_global_counts_and_latest_lifecycle_dispositions() {
         ("claim-中", ContributionClaimState::Active, false, false),
     ] {
         let page = service
+            .read_authority_handle()
             .owner_presented_passport_projection(&token, request.clone(), || NOW)
             .await
             .unwrap();
@@ -2151,6 +1839,7 @@ async fn passport_pages_keep_global_counts_and_latest_lifecycle_dispositions() {
         request.after_claim_id = Some(journey_cursor(claim_id));
     }
     let exhausted = service
+        .read_authority_handle()
         .owner_presented_passport_projection(&token, request, || NOW)
         .await
         .unwrap();
@@ -2198,6 +1887,7 @@ async fn passport_pages_split_large_claims_by_stored_bytes_without_loss() {
     let mut page_sizes = Vec::new();
     loop {
         let page = service
+            .read_authority_handle()
             .owner_presented_passport_projection(&token, request.clone(), || NOW)
             .await
             .unwrap();
@@ -2233,7 +1923,6 @@ async fn passport_keeps_purpose_confidentiality_and_empty_match_semantics() {
     standing.envelope.audience_purpose = ContributionPurpose::StandingEvidence;
     let mut safety = typed_claim("claim-safety");
     safety.category = ContributionClaimType::SafetyReport;
-    safety.evidence_kind = ContributionEvidenceKind::HumanTestimonyReviewed;
     safety.envelope.audience_purpose = ContributionPurpose::Safety;
     safety.envelope.sensitivity = ContributionSensitivity::Confidential;
     for claim in [confidential, standing, safety] {
@@ -2267,6 +1956,7 @@ async fn passport_keeps_purpose_confidentiality_and_empty_match_semantics() {
             ends_at_unix_seconds: NOW - 10,
         };
         let projection = service
+            .read_authority_handle()
             .owner_presented_passport_projection(&token, request, || NOW)
             .await
             .unwrap();
@@ -2299,6 +1989,7 @@ async fn passport_keeps_purpose_confidentiality_and_empty_match_semantics() {
         ends_at_unix_seconds: NOW + 100,
     };
     let empty = service
+        .read_authority_handle()
         .owner_presented_passport_projection(&token, request.clone(), || NOW)
         .await
         .unwrap();
@@ -2321,6 +2012,7 @@ async fn passport_keeps_purpose_confidentiality_and_empty_match_semantics() {
         }
         assert!(matches!(
             service
+                .read_authority_handle()
                 .owner_presented_passport_projection(&token, refused, || NOW)
                 .await,
             Err(ServiceError::ConsumerRefused {
@@ -2328,6 +2020,335 @@ async fn passport_keeps_purpose_confidentiality_and_empty_match_semantics() {
                 ..
             })
         ));
+    }
+}
+
+#[tokio::test]
+async fn typed_claim_admission_derives_evidence_and_provenance() {
+    use ContributionClaimType as Category;
+    use ContributionEvidenceKind as Kind;
+    use ContributionOrigin as Origin;
+    use TestimonyVantage as Vantage;
+    let (mut service, token) = onboarded().await;
+    let subject = member(&mut service).await;
+    let rows = [
+        (
+            "participation",
+            Category::Participation,
+            Origin::App,
+            Vantage::Witnessed,
+            Kind::AppWitnessedActivity,
+        ),
+        (
+            "role",
+            Category::Role,
+            Origin::App,
+            Vantage::Witnessed,
+            Kind::AppWitnessedActivity,
+        ),
+        (
+            "acknowledgment",
+            Category::Acknowledgment,
+            Origin::App,
+            Vantage::Witnessed,
+            Kind::AppWitnessedActivity,
+        ),
+        (
+            "task-completion",
+            Category::TaskCompletion,
+            Origin::App,
+            Vantage::Witnessed,
+            Kind::AppWitnessedActivity,
+        ),
+        (
+            "fulfilment",
+            Category::Fulfilment,
+            Origin::App,
+            Vantage::Witnessed,
+            Kind::AppWitnessedActivity,
+        ),
+        (
+            "observation",
+            Category::Observation,
+            Origin::App,
+            Vantage::Witnessed,
+            Kind::AppWitnessedActivity,
+        ),
+        (
+            "affirmation",
+            Category::Affirmation,
+            Origin::Human,
+            Vantage::Direct,
+            Kind::HumanTestimony,
+        ),
+        (
+            "attestation",
+            Category::Attestation,
+            Origin::Human,
+            Vantage::Direct,
+            Kind::HumanTestimony,
+        ),
+        (
+            "expert-voucher",
+            Category::ExpertVoucher,
+            Origin::Human,
+            Vantage::Direct,
+            Kind::HumanTestimony,
+        ),
+        (
+            "reaction",
+            Category::Reaction,
+            Origin::Human,
+            Vantage::Direct,
+            Kind::HumanTestimony,
+        ),
+        (
+            "safety-report",
+            Category::SafetyReport,
+            Origin::Human,
+            Vantage::Direct,
+            Kind::HumanTestimonyReviewed,
+        ),
+        (
+            "voucher-verification",
+            Category::VoucherVerification,
+            Origin::App,
+            Vantage::Witnessed,
+            Kind::ReviewedOutcome,
+        ),
+        (
+            "reviewed-outcome-human",
+            Category::ReviewedOutcome,
+            Origin::Human,
+            Vantage::Direct,
+            Kind::ReviewedOutcome,
+        ),
+        (
+            "reviewed-outcome-app",
+            Category::ReviewedOutcome,
+            Origin::App,
+            Vantage::Witnessed,
+            Kind::ReviewedOutcome,
+        ),
+        (
+            "self-declaration",
+            Category::SelfDeclaration,
+            Origin::Human,
+            Vantage::Direct,
+            Kind::SelfDeclared,
+        ),
+        (
+            "credential",
+            Category::Credential,
+            Origin::App,
+            Vantage::Witnessed,
+            Kind::PlatformIssuedCredential,
+        ),
+        (
+            "interpretation",
+            Category::Interpretation,
+            Origin::Human,
+            Vantage::Inferred,
+            Kind::DerivedInterpretation,
+        ),
+    ];
+    for (label, category, origin, vantage, _) in rows {
+        let mut claim = typed_claim_for(&subject, &format!("claim-derive-{label}"));
+        claim.category = category;
+        claim.origin = origin;
+        claim.envelope.vantage = Some(vantage);
+        match category {
+            Category::SelfDeclaration => claim.envelope.actor = subject.clone(),
+            Category::Attestation => {
+                claim.domain = Some(ratahq_service::ContributionDomain {
+                    id: "domain".to_owned(),
+                    version: "1".to_owned(),
+                });
+            }
+            Category::ExpertVoucher => {
+                claim.domain = Some(ratahq_service::ContributionDomain {
+                    id: "domain".to_owned(),
+                    version: "1".to_owned(),
+                });
+                claim.basis = Some("basis".to_owned());
+            }
+            Category::VoucherVerification => {
+                claim.basis = Some("basis".to_owned());
+                claim.outcome = Some("verified".to_owned());
+            }
+            Category::ReviewedOutcome => {
+                claim.claim_text = Some("reviewed".to_owned());
+                claim.outcome = Some("accepted".to_owned());
+                claim.criteria = Some("criteria".to_owned());
+            }
+            Category::Role => {
+                claim.role_label = Some("treasurer".to_owned());
+                claim.period = Some(contribution_period());
+            }
+            Category::Credential => claim.claim_text = Some("credential".to_owned()),
+            Category::Interpretation => {
+                claim.basis = Some("method".to_owned());
+                claim.criteria = Some("criteria".to_owned());
+            }
+            Category::SafetyReport => {
+                claim.envelope.audience_purpose = ContributionPurpose::Safety;
+                claim.envelope.sensitivity = ContributionSensitivity::Confidential;
+            }
+            _ => {}
+        }
+        service
+            .submit_typed_claim(
+                &token,
+                SubmitTypedClaimCommand {
+                    idempotency_key: command_key(&format!("derive-{label}")),
+                    created_at_unix_seconds: NOW,
+                    expected_participation_epoch: 1,
+                    claim,
+                },
+                NOW,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{label} admits: {error:?}"));
+    }
+    let mut signals = std::collections::BTreeMap::new();
+    for purpose in [
+        ContributionPurpose::LivingRecord,
+        ContributionPurpose::Safety,
+    ] {
+        let mut request = projection_request_for(&subject);
+        request.purpose = purpose;
+        request.limit = Some(ratahq_service::MAX_PASSPORT_LIMIT);
+        let projection = service
+            .read_authority_handle()
+            .owner_presented_passport_projection(&token, request, || NOW)
+            .await
+            .unwrap();
+        assert_eq!(projection.next_cursor, None);
+        for signal in projection.signals {
+            signals.insert(signal.claim.claim_id.clone(), signal.claim);
+        }
+    }
+    let platform_authority = format!("tenant:{TENANT}/application:{CONSUMER_APPLICATION}");
+    assert_eq!(signals.len(), rows.len());
+    for (label, category, origin, _, expected_kind) in rows {
+        let claim = &signals[&format!("claim-derive-{label}")];
+        assert_eq!(claim.category, category, "{label}");
+        assert_eq!(claim.origin, origin, "{label}");
+        assert_eq!(claim.evidence_kind, expected_kind, "{label}");
+        assert_eq!(
+            claim.envelope.protected_origin_attribution, platform_authority,
+            "{label}"
+        );
+        assert_eq!(
+            claim.envelope.witness_source, CONSUMER_APPLICATION,
+            "{label}"
+        );
+        assert_eq!(
+            claim.envelope.accountable_operator, platform_authority,
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn typed_claim_admission_keeps_origin_and_self_relation_refusals() {
+    let (mut service, token) = onboarded().await;
+    let subject = member(&mut service).await;
+    let mut app_affirmation = typed_claim_for(&subject, "claim-app-affirmation");
+    app_affirmation.origin = ContributionOrigin::App;
+    app_affirmation.envelope.vantage = Some(TestimonyVantage::Witnessed);
+    let mut other_actor = typed_claim_for(&subject, "claim-other-actor-self");
+    other_actor.category = ContributionClaimType::SelfDeclaration;
+    assert_ne!(other_actor.envelope.actor, subject);
+    for claim in [app_affirmation, other_actor] {
+        let revision = service.revision();
+        let label = claim.claim_id.clone();
+        let refused = service
+            .submit_typed_claim(
+                &token,
+                SubmitTypedClaimCommand {
+                    idempotency_key: command_key(&format!("refuse-{label}")),
+                    created_at_unix_seconds: NOW,
+                    expected_participation_epoch: 1,
+                    claim,
+                },
+                NOW,
+            )
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(ServiceError::ConsumerRefused {
+                    code: "typed-claim-invalid",
+                    ..
+                })
+            ),
+            "{label}: {refused:?}"
+        );
+        assert_eq!(service.revision(), revision, "{label}");
+    }
+}
+
+#[tokio::test]
+async fn typed_claim_bound_counts_service_stamps_before_semantic_validation() {
+    let (mut service, token) = onboarded().await;
+    let subject = member(&mut service).await;
+    let mut command = SubmitTypedClaimCommand {
+        idempotency_key: command_key("bound-stamped"),
+        created_at_unix_seconds: NOW,
+        expected_participation_epoch: 1,
+        claim: typed_claim_for(&subject, "claim-bound-stamped"),
+    };
+    command.claim.envelope.known_gaps = String::new();
+    let base = serde_json::to_vec(&command).unwrap().len();
+    command.claim.envelope.known_gaps = "x".repeat(1024 * 1024 - base);
+    assert_eq!(serde_json::to_vec(&command).unwrap().len(), 1024 * 1024);
+    let revision = service.revision();
+    let refused = service.submit_typed_claim(&token, command, NOW).await;
+    assert!(
+        matches!(
+            refused,
+            Err(ServiceError::ConsumerRefused {
+                code: "input-bound-exceeded",
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(service.revision(), revision);
+}
+
+#[tokio::test]
+async fn typed_claim_input_refuses_service_owned_fields() {
+    let (mut service, _token) = onboarded().await;
+    let subject = member(&mut service).await;
+    let valid = serde_json::to_value(SubmitTypedClaimCommand {
+        idempotency_key: command_key("service-owned-fields"),
+        created_at_unix_seconds: NOW,
+        expected_participation_epoch: 1,
+        claim: typed_claim_for(&subject, "claim-service-owned-fields"),
+    })
+    .unwrap();
+    serde_json::from_value::<SubmitTypedClaimCommand>(valid.clone()).unwrap();
+    let mut forged = vec![{
+        let mut command = valid.clone();
+        command["claim"]["evidence_kind"] = serde_json::json!("human-testimony");
+        ("evidence_kind", command)
+    }];
+    for field in [
+        "protected_origin_attribution",
+        "witness_source",
+        "accountable_operator",
+    ] {
+        let mut command = valid.clone();
+        command["claim"]["envelope"][field] = serde_json::json!("forged");
+        forged.push((field, command));
+    }
+    for (field, command) in forged {
+        assert!(
+            serde_json::from_value::<SubmitTypedClaimCommand>(command).is_err(),
+            "{field} is service-owned"
+        );
     }
 }
 
@@ -2378,6 +2399,7 @@ async fn remediation_persist_01_inactive_finality_keeps_projection_excluded() {
             "finalizing {expected_state:?} must not restore credit"
         );
         let dispute = service
+            .read_authority_handle()
             .contribution_dispute_state(&token, &claim_id, NOW)
             .await
             .unwrap();
@@ -2444,6 +2466,7 @@ async fn remediation_persist_01_active_finality_remains_eligible_and_terminal() 
     );
     assert_eq!(affirmation_count(&service, &token).await, 1);
     let dispute = service
+        .read_authority_handle()
         .contribution_dispute_state(&token, "claim-active-final", NOW)
         .await
         .unwrap();
@@ -2628,6 +2651,7 @@ async fn remediation_persist_01_restart_preserves_finality_disposition() {
         .unwrap();
     assert_eq!(affirmation_count(&restarted, &token).await, 1);
     let projection = restarted
+        .read_authority_handle()
         .owner_presented_passport_projection(&token, projection_request(), || NOW)
         .await
         .unwrap();
@@ -2641,6 +2665,7 @@ async fn remediation_persist_01_restart_preserves_finality_disposition() {
     assert!(disputed.finalized);
     assert_eq!(
         restarted
+            .read_authority_handle()
             .contribution_dispute_state(&token, "claim-revoked-restart", NOW)
             .await
             .unwrap()
@@ -2649,6 +2674,7 @@ async fn remediation_persist_01_restart_preserves_finality_disposition() {
     );
     assert_eq!(
         restarted
+            .read_authority_handle()
             .contribution_dispute_state(&token, "claim-active-restart", NOW)
             .await
             .unwrap()
@@ -2730,6 +2756,7 @@ async fn disclosed_state(
     claim_id: &str,
 ) -> (Option<ContributionClaimState>, u32, u32) {
     let projection = service
+        .read_authority_handle()
         .owner_presented_passport_projection(token, projection_request(), || NOW)
         .await
         .unwrap();
@@ -2795,6 +2822,7 @@ async fn remediation_persist_01_dispute_cannot_resurrect_ineligible_claims() {
             "a refused Dispute must not disclose or count {expected_state:?}"
         );
         let state = service
+            .read_authority_handle()
             .contribution_dispute_state(&token, &claim_id, NOW)
             .await
             .unwrap();
@@ -2853,6 +2881,7 @@ async fn remediation_persist_01_repeat_dispute_is_refused() {
         .await,
     );
     let state = service
+        .read_authority_handle()
         .contribution_dispute_state(&token, "claim-repeat-dispute", NOW)
         .await
         .unwrap();
@@ -2950,6 +2979,7 @@ async fn remediation_persist_01_supersession_requires_an_eligible_same_subject_r
     }
     assert_eq!(
         service
+            .read_authority_handle()
             .contribution_dispute_state(&token, "claim-target", NOW)
             .await
             .unwrap()
@@ -3037,6 +3067,7 @@ async fn lifecycle_history_per_claim_is_bounded() {
         "{refused:?}"
     );
     let state = service
+        .read_authority_handle()
         .contribution_dispute_state(&token, "claim-bounded-history", NOW)
         .await
         .unwrap();
@@ -3148,6 +3179,7 @@ async fn operation_read_through_another_kind_is_absent_not_unreadable() {
     let operation_id = &onboarded.result.operation_id;
     assert!(
         service
+            .read_authority_handle()
             .get_consumer_operation::<ratahq_service::OnboardingResult>(
                 &manager,
                 operation_id,
@@ -3159,6 +3191,7 @@ async fn operation_read_through_another_kind_is_absent_not_unreadable() {
             .is_some()
     );
     let wrong_kind = service
+        .read_authority_handle()
         .get_consumer_operation::<ratahq_service::ClientLifecycleResult>(
             &manager,
             operation_id,
@@ -3269,60 +3302,6 @@ fn applicant_decision(
     }
 }
 
-fn applicant_evidence(subject: &str) -> SignedControlReceipt {
-    let content = ControlReceiptContent {
-        issuer: IssuerId::new("issuer-application-applicant").unwrap(),
-        subject: SubjectId::new(subject).unwrap(),
-        evidence_epoch: EvidenceEpochId::new("evidence-application-applicant-v1").unwrap(),
-        policy_scope: PolicyScopeId::new("policy-application-applicant-v1").unwrap(),
-        asserted_control: AssertedControl::Independent,
-    };
-    let signature = signing_key(APPLICANT_SEED).sign(&content.signing_message());
-    SignedControlReceipt {
-        content,
-        signature_hex: signature
-            .to_bytes()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
-    }
-}
-
-fn applicant_submission(key: &str, subjects: &[&str], evidence: bool) -> ConsumerSubmissionCommand {
-    ConsumerSubmissionCommand {
-        idempotency_key: format!("test_{key:_<22}"),
-        created_at_unix_seconds: NOW,
-        expected_grant_epoch: 1,
-        snapshot: SnapshotInput {
-            snapshot_epoch: SnapshotEpoch::new("snapshot-applicant-v1").unwrap(),
-            subjects: subjects
-                .iter()
-                .map(|subject| SubjectId::new(*subject).unwrap())
-                .collect(),
-            anchors: vec![AnchorDesignation {
-                subject: SubjectId::new(subjects[0]).unwrap(),
-                raw_weight: Rational::new(1, 1),
-            }],
-            observations: vec![Observation {
-                source: SubjectId::new(subjects[0]).unwrap(),
-                target: SubjectId::new(subjects[subjects.len() - 1]).unwrap(),
-                dependency: ratahq_engine::DependencyId::new("dependency-one").unwrap(),
-                affirmative: 3,
-                adverse: 1,
-            }],
-            display: DisplayAnnex::default(),
-        },
-        evidence: if evidence {
-            subjects
-                .iter()
-                .map(|subject| applicant_evidence(subject))
-                .collect()
-        } else {
-            Vec::new()
-        },
-    }
-}
-
 async fn applicant_token(service: &mut PersistedService<InMemoryStore>, jti: &str) -> String {
     token(
         service,
@@ -3356,12 +3335,14 @@ async fn registration_file_approve_first_call() {
     assert_eq!(filed.result.request_id, filed.result.operation_id);
 
     let view = service
+        .read_authority()
         .registration_request(&manager, &filed.result.request_id, NOW)
         .await
         .unwrap();
     assert_eq!(view.status, "pending");
     assert_eq!(view.subjects, vec!["carol".to_owned(), "dave".to_owned()]);
     let pending = service
+        .read_authority()
         .registration_requests(&manager, "pending", NOW)
         .await
         .unwrap();
@@ -3401,23 +3382,31 @@ async fn registration_file_approve_first_call() {
         1
     );
 
-    // The seeded roster and applicant-key admission policy admit trust input for the
-    // requested subjects.
-    let trust = service
-        .submit_trust_input(
-            &applicant,
-            applicant_submission("trust-one", &["carol", "dave"], true),
-            NOW,
-        )
-        .await
-        .unwrap();
-    assert_eq!(trust.result.application_id, APPLICANT_APPLICATION);
+    // A second claim through the approved credential counts against the same membership.
+    admit_claim_as(
+        &mut service,
+        &applicant,
+        "claim-applicant-two",
+        &applicant_subject,
+    )
+    .await;
+    assert_eq!(
+        affirmation_count_of(&service, &applicant, &applicant_subject).await,
+        2
+    );
 
-    // Subjects outside the approved request fail closed.
+    // A real membership provisioned for another application in the same tenant is not
+    // admitted through the applicant's workload.
+    let consumer_subject =
+        provision_member(&mut service, "subject", CONSUMER_APPLICATION, TENANT).await;
     let refused = service
-        .submit_trust_input(
+        .submit_typed_claim(
             &applicant,
-            applicant_submission("trust-two", &["carol", "mallory"], true),
+            claim_command(
+                "applicant-foreign",
+                "claim-applicant-foreign",
+                &consumer_subject,
+            ),
             NOW,
         )
         .await
@@ -3425,7 +3414,7 @@ async fn registration_file_approve_first_call() {
     assert!(matches!(
         refused,
         ServiceError::ConsumerRefused {
-            code: "admission-policy-absent",
+            code: "membership-not-admitted",
             ..
         }
     ));
@@ -3544,6 +3533,7 @@ async fn registration_management_is_scoped_before_decisions_and_receipt_replay()
         ];
         assert!(matches!(
             service
+                .read_authority()
                 .registration_request(&manager, request_id, NOW)
                 .await,
             Err(ServiceError::ConsumerRefused {
@@ -3553,6 +3543,7 @@ async fn registration_management_is_scoped_before_decisions_and_receipt_replay()
         ));
         for status in ["pending", "approved", "refused", "all"] {
             let list = service
+                .read_authority()
                 .registration_requests(&manager, status, NOW)
                 .await
                 .unwrap();
@@ -3635,6 +3626,7 @@ async fn registration_management_is_scoped_before_decisions_and_receipt_replay()
         assert_eq!(service.revision(), revision);
         assert_eq!(
             service
+                .read_authority()
                 .registration_request(&secondary, request_id, NOW)
                 .await
                 .unwrap()
@@ -4109,12 +4101,14 @@ async fn registration_queue_capacity_frees_when_pending_requests_lapse() {
     .await;
     // Reads already hide lapsed requests before any write prunes them.
     let pending = service
+        .read_authority()
         .registration_requests(&manager, "pending", lapse)
         .await
         .unwrap();
     assert!(pending.requests.is_empty());
     assert!(matches!(
         service
+            .read_authority()
             .registration_request(&manager, &first_request_id, lapse)
             .await,
         Err(ServiceError::ConsumerRefused {
@@ -4140,6 +4134,7 @@ async fn registration_queue_capacity_frees_when_pending_requests_lapse() {
         .unwrap();
 
     let pending = service
+        .read_authority()
         .registration_requests(&manager, "all", lapse)
         .await
         .unwrap();
@@ -4182,10 +4177,12 @@ async fn registration_management_plane_requires_management_scope() {
     // A submission-scoped workload can file but cannot read or decide the queue.
     for outcome in [
         service
+            .read_authority()
             .registration_requests(&consumer, "pending", NOW)
             .await
             .map(|_| ()),
         service
+            .read_authority()
             .registration_request(&consumer, &filed.result.request_id, NOW)
             .await
             .map(|_| ()),
@@ -4220,6 +4217,7 @@ async fn registration_management_plane_requires_management_scope() {
     .await;
     assert!(matches!(
         service
+            .read_authority()
             .registration_request(&manager, "request-unknown-identifier", NOW)
             .await,
         Err(ServiceError::ConsumerRefused {
@@ -4254,7 +4252,7 @@ fn jwt_at(client: &str, kid: &str, seed: u8, jti: &str, issued_at: u64) -> Strin
 
 /// The store purges expired operations in amortized batches, so a row past the replay
 /// horizon can outlive it. The service serves such a row as absent: a read by id finds
-/// nothing, and an exact retry meets the staleness bound instead of replaying.
+/// nothing, and an exact retry is not replayed — the retained claim refuses it instead.
 #[tokio::test]
 async fn expired_operation_rows_are_absent_before_the_purge_reaches_them() {
     let store = InMemoryStore::new();
@@ -4281,8 +4279,13 @@ async fn expired_operation_rows_are_absent_before_the_purge_reaches_them() {
         44,
     )
     .await;
+    let subject = provision_member(&mut service, "subject", CONSUMER_APPLICATION, TENANT).await;
     let original = service
-        .submit_trust_input(&consumer, submission("expiry"), NOW)
+        .submit_typed_claim(
+            &consumer,
+            claim_command("expiry", "claim-expiry", &subject),
+            NOW,
+        )
         .await
         .unwrap();
 
@@ -4316,7 +4319,8 @@ async fn expired_operation_rows_are_absent_before_the_purge_reaches_them() {
     );
     assert!(
         service
-            .get_consumer_operation::<ratahq_service::TrustResult>(
+            .read_authority_handle()
+            .get_consumer_operation::<TypedClaimResult>(
                 &late,
                 &original.result.operation_id,
                 "trust-submit",
@@ -4326,23 +4330,37 @@ async fn expired_operation_rows_are_absent_before_the_purge_reaches_them() {
             .unwrap()
             .is_none()
     );
+    // The expired receipt no longer replays, but the claim it admitted is retained ledger
+    // state, so the exact resubmission refuses as a claim conflict rather than replaying.
     assert!(matches!(
-        service.submit_trust_input(&late, submission("expiry"), later).await,
-        Err(ServiceError::ClientAuth(error)) if error.code() == "idempotency-window-stale"
+        service
+            .submit_typed_claim(
+                &late,
+                claim_command("expiry", "claim-expiry", &subject),
+                later,
+            )
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "claim-conflict",
+            ..
+        })
     ));
-    // The receipt has expired, so this fresh timestamp is a new semantic generation under the
-    // same scoped key. Its operation/history identity must differ from the retained generation.
-    let mut reused = submission("expiry");
-    reused.created_at_unix_seconds = later;
+    // The receipt has expired, so new semantic content is a new generation under the same
+    // scoped key. Its operation/history identity must differ from the retained generation.
     let fresh = service
-        .submit_trust_input(&late, reused, later)
+        .submit_typed_claim(
+            &late,
+            claim_command("expiry", "claim-expiry-fresh", &subject),
+            later,
+        )
         .await
         .unwrap();
     assert_ne!(original.result.operation_id, fresh.result.operation_id);
     assert!(!service.is_poisoned());
     assert!(
         service
-            .get_consumer_operation::<ratahq_service::TrustResult>(
+            .read_authority_handle()
+            .get_consumer_operation::<TypedClaimResult>(
                 &late,
                 &fresh.result.operation_id,
                 "trust-submit",
@@ -4353,6 +4371,7 @@ async fn expired_operation_rows_are_absent_before_the_purge_reaches_them() {
             .is_some()
     );
     let history = service
+        .read_authority_handle()
         .consumer_business_history(
             &late,
             BusinessHistoryRequest {
@@ -4375,12 +4394,15 @@ async fn expired_operation_rows_are_absent_before_the_purge_reaches_them() {
 
     // The new receipt binds the reused key to this generation. A changed payload under that
     // retained receipt is a regular 409 and leaves the service ready for the next fresh key.
-    let mut changed = submission("expiry");
-    changed.created_at_unix_seconds = later;
-    changed.snapshot.observations[0].affirmative = 4;
     let revision_before_conflict = service.revision();
     assert!(matches!(
-        service.submit_trust_input(&late, changed, later).await,
+        service
+            .submit_typed_claim(
+                &late,
+                claim_command("expiry", "claim-expiry-changed", &subject),
+                later,
+            )
+            .await,
         Err(ServiceError::ConsumerRefused {
             code: "idempotency-conflict",
             ..
@@ -4389,10 +4411,12 @@ async fn expired_operation_rows_are_absent_before_the_purge_reaches_them() {
     assert_eq!(service.revision(), revision_before_conflict);
     assert!(!service.is_poisoned());
 
-    let mut unrelated = submission("after-expiry");
-    unrelated.created_at_unix_seconds = later;
     let unrelated_result = service
-        .submit_trust_input(&late, unrelated, later)
+        .submit_typed_claim(
+            &late,
+            claim_command("after-expiry", "claim-after-expiry", &subject),
+            later,
+        )
         .await
         .unwrap();
     assert!(!service.is_poisoned());
@@ -4474,11 +4498,15 @@ async fn management_dispute_lookup_selects_one_application_and_reauthorizes_rele
         ("application-secondary", ContributionClaimState::Disputed),
     ] {
         let fetched = service
+            .read_authority()
             .prepare_management_dispute_state_read(&manager, application, "same-local-claim", NOW)
             .unwrap()
             .fetch()
             .await;
-        let result = service.finalize_dispute_state_read(fetched, NOW).unwrap();
+        let result = service
+            .read_authority()
+            .finalize_dispute_state_read(fetched, NOW)
+            .unwrap();
         assert_eq!(result.claim_id, "same-local-claim");
         assert_eq!(result.state, expected);
     }
@@ -4490,6 +4518,7 @@ async fn management_dispute_lookup_selects_one_application_and_reauthorizes_rele
     )
     .await;
     let fetched = service
+        .read_authority()
         .prepare_management_dispute_state_read(
             &manager,
             CONSUMER_APPLICATION,
@@ -4500,34 +4529,41 @@ async fn management_dispute_lookup_selects_one_application_and_reauthorizes_rele
         .fetch()
         .await;
     assert!(matches!(
-        service.finalize_dispute_state_read(fetched, NOW),
+        service
+            .read_authority()
+            .finalize_dispute_state_read(fetched, NOW),
         Err(ServiceError::ConsumerRefused {
             code: "claim-not-found",
             ..
         })
     ));
     assert!(matches!(
-        service.prepare_management_dispute_state_read(
-            &manager,
-            "application-unregistered",
-            "same-local-claim",
-            NOW,
-        ),
+        service
+            .read_authority()
+            .prepare_management_dispute_state_read(
+                &manager,
+                "application-unregistered",
+                "same-local-claim",
+                NOW,
+            ),
         Err(ServiceError::ConsumerRefused {
             code: "claim-not-found",
             ..
         })
     ));
     assert!(matches!(
-        service.prepare_management_dispute_state_read(
-            &first,
-            CONSUMER_APPLICATION,
-            "same-local-claim",
-            NOW,
-        ),
+        service
+            .read_authority()
+            .prepare_management_dispute_state_read(
+                &first,
+                CONSUMER_APPLICATION,
+                "same-local-claim",
+                NOW,
+            ),
         Err(ServiceError::ClientAuth(_))
     ));
     let fetched = service
+        .read_authority()
         .prepare_management_dispute_state_read(
             &manager,
             CONSUMER_APPLICATION,
@@ -4538,7 +4574,9 @@ async fn management_dispute_lookup_selects_one_application_and_reauthorizes_rele
         .fetch()
         .await;
     assert!(matches!(
-        service.finalize_dispute_state_read(fetched, NOW + 3_601),
+        service
+            .read_authority()
+            .finalize_dispute_state_read(fetched, NOW + 3_601),
         Err(ServiceError::ClientAuth(_))
     ));
 }
@@ -4649,6 +4687,7 @@ async fn source_scope_match_never_authorizes_the_callers_own_scope() {
     request.sources = vec!["application-secondary".to_owned()];
     assert!(matches!(
         service
+            .read_authority_handle()
             .owner_presented_passport_projection(&caller, request, || NOW)
             .await,
         Err(ServiceError::ConsumerRefused {
@@ -4668,7 +4707,10 @@ async fn grant_arriving_during_fetch_refuses_the_fetched_snapshot() {
     const MID_FETCH_GRANT: &str = "grant-mid-fetch-registration";
     let mut request = projection_request();
     request.owner_presentation_grant_id = MID_FETCH_GRANT.to_owned();
-    let prepared = service.prepare_passport_read(&token, request, NOW).unwrap();
+    let prepared = service
+        .read_authority()
+        .prepare_passport_read(&token, request, NOW)
+        .unwrap();
     let fetched = prepared.fetch().await;
     service
         .register_owner_presentation_grant(
@@ -4688,7 +4730,9 @@ async fn grant_arriving_during_fetch_refuses_the_fetched_snapshot() {
         .await
         .unwrap();
     assert!(matches!(
-        service.finalize_passport_read(fetched, NOW),
+        service
+            .read_authority()
+            .finalize_passport_read(fetched, NOW),
         Err(ServiceError::ConsumerRefused {
             code: "owner-presentation-refused",
             ..
@@ -4772,6 +4816,7 @@ async fn owner_grant_mutation_enforces_consent_revision_cas() {
     ));
     // The stored grant is untouched by both refusals.
     let status = service
+        .read_authority()
         .inspect_owner_presentation_grant(&token, CAS_GRANT, &subject_handle(), NOW)
         .unwrap();
     assert_eq!(status.consent_revision, 1);
@@ -4796,6 +4841,7 @@ async fn owner_grant_mutation_enforces_consent_revision_cas() {
         .await
         .unwrap();
     let status = service
+        .read_authority()
         .inspect_owner_presentation_grant(&token, CAS_GRANT, &subject_handle(), NOW)
         .unwrap();
     assert_eq!(status.consent_revision, 2);
@@ -4817,6 +4863,7 @@ async fn owner_grant_mutation_enforces_consent_revision_cas() {
         .await
         .unwrap();
     let status = service
+        .read_authority()
         .inspect_owner_presentation_grant(&token, CAS_GRANT, &subject_handle(), NOW)
         .unwrap();
     assert_eq!(status.consent_revision, 3);
@@ -4885,6 +4932,7 @@ async fn owner_grant_suspend_reactivate_fences_prior_grants() {
     request.owner_presentation_grant_id = FENCED_GRANT.to_owned();
     // A read already fetched at the old generation refuses once the membership moves.
     let prepared = service
+        .read_authority()
         .prepare_passport_read(&token, request.clone(), NOW)
         .unwrap();
     let fetched = prepared.fetch().await;
@@ -4899,7 +4947,9 @@ async fn owner_grant_suspend_reactivate_fences_prior_grants() {
         .await
         .unwrap();
     assert!(matches!(
-        service.finalize_passport_read(fetched, NOW),
+        service
+            .read_authority()
+            .finalize_passport_read(fetched, NOW),
         Err(ServiceError::ConsumerRefused { .. })
     ));
     service
@@ -4915,6 +4965,7 @@ async fn owner_grant_suspend_reactivate_fences_prior_grants() {
     // The reactivated membership runs a new generation; the old grant no longer matches.
     assert!(matches!(
         service
+            .read_authority_handle()
             .owner_presented_passport_projection(&token, request.clone(), || NOW)
             .await,
         Err(ServiceError::ConsumerRefused {
@@ -4959,6 +5010,7 @@ async fn owner_grant_suspend_reactivate_fences_prior_grants() {
     let mut rebounded = request;
     rebounded.owner_presentation_grant_id = "grant-rebound-generation".to_owned();
     service
+        .read_authority_handle()
         .owner_presented_passport_projection(&token, rebounded, || NOW)
         .await
         .unwrap();
@@ -5022,7 +5074,12 @@ async fn terminal_membership_transition_reclaims_owner_grants() {
         .unwrap();
     // The terminated membership no longer admits — and so cannot be probed at all.
     assert!(matches!(
-        service.inspect_owner_presentation_grant(&token, DEPARTED_GRANT, &membership.handle, NOW),
+        service.read_authority().inspect_owner_presentation_grant(
+            &token,
+            DEPARTED_GRANT,
+            &membership.handle,
+            NOW
+        ),
         Err(ServiceError::ConsumerRefused {
             code: "membership-not-admitted",
             ..
@@ -5061,6 +5118,7 @@ async fn terminal_membership_transition_reclaims_owner_grants() {
         .await
         .unwrap();
     let status = service
+        .read_authority()
         .inspect_owner_presentation_grant(&token, DEPARTED_GRANT, &reprovisioned.handle, NOW)
         .unwrap();
     assert_eq!(status.consent_revision, 1);
@@ -5132,6 +5190,7 @@ async fn owner_grant_withdraw_survives_restart() {
         .await
         .unwrap();
     let status = restarted
+        .read_authority()
         .inspect_owner_presentation_grant(&consumer, RESTART_GRANT, &subject_handle(), NOW)
         .unwrap();
     assert!(status.grant.is_none());
@@ -5140,6 +5199,7 @@ async fn owner_grant_withdraw_survives_restart() {
     request.owner_presentation_grant_id = RESTART_GRANT.to_owned();
     assert!(matches!(
         restarted
+            .read_authority_handle()
             .owner_presented_passport_projection(&consumer, request, || NOW)
             .await,
         Err(ServiceError::ConsumerRefused {
@@ -5289,12 +5349,14 @@ async fn source_scope_union_paginates_colliding_claim_ids_exactly_once() {
     request.sources = vec!["application-secondary".to_owned()];
     request.limit = Some(1);
     let first = service
+        .read_authority_handle()
         .owner_presented_passport_projection(&caller, request.clone(), || NOW)
         .await
         .unwrap();
     assert_eq!(first.signals.len(), 1);
     let cursor = first.next_cursor.unwrap();
     let second = service
+        .read_authority_handle()
         .owner_presented_passport_projection(
             &caller,
             OwnerPresentedProjectionRequest {
@@ -5329,6 +5391,7 @@ async fn source_scope_union_paginates_colliding_claim_ids_exactly_once() {
     narrow.after_claim_id = Some(foreign_cursor);
     assert!(matches!(
         service
+            .read_authority_handle()
             .owner_presented_passport_projection(&caller, narrow, || NOW)
             .await,
         Err(ServiceError::ConsumerRefused {
@@ -5342,6 +5405,7 @@ async fn source_scope_union_paginates_colliding_claim_ids_exactly_once() {
     opaque.after_claim_id = Some("not-a-cursor".to_owned());
     assert!(matches!(
         service
+            .read_authority_handle()
             .owner_presented_passport_projection(&caller, opaque, || NOW)
             .await,
         Err(ServiceError::ConsumerRefused {
@@ -5375,6 +5439,7 @@ async fn source_scope_selection_fails_closed() {
     // No standalone grant in the source application yet: refused.
     assert!(matches!(
         service
+            .read_authority_handle()
             .owner_presented_passport_projection(&caller, request.clone(), || NOW)
             .await,
         Err(ServiceError::ConsumerRefused {
@@ -5392,6 +5457,7 @@ async fn source_scope_selection_fails_closed() {
     .await;
     // With the source grant the same request is admitted (the union may be empty).
     service
+        .read_authority_handle()
         .owner_presented_passport_projection(&caller, request.clone(), || NOW)
         .await
         .unwrap();
@@ -5399,6 +5465,7 @@ async fn source_scope_selection_fails_closed() {
     let mut self_named = request.clone();
     self_named.sources = vec![CONSUMER_APPLICATION.to_owned()];
     service
+        .read_authority_handle()
         .owner_presented_passport_projection(&caller, self_named, || NOW)
         .await
         .unwrap();
@@ -5407,6 +5474,7 @@ async fn source_scope_selection_fails_closed() {
     unknown.sources = vec!["application-never-joined".to_owned()];
     assert!(matches!(
         service
+            .read_authority_handle()
             .owner_presented_passport_projection(&caller, unknown, || NOW)
             .await,
         Err(ServiceError::ConsumerRefused {
@@ -5425,6 +5493,7 @@ async fn source_scope_selection_fails_closed() {
         refused.sources = sources;
         assert!(matches!(
             service
+                .read_authority_handle()
                 .owner_presented_passport_projection(&caller, refused, || NOW)
                 .await,
             Err(ServiceError::ConsumerRefused {
@@ -5469,6 +5538,7 @@ async fn source_membership_refusals_do_not_disclose_linkage() {
     // states may be exposed to the workload, even before its own disclosure gate.
     let unconsented = public_refusal(
         service
+            .read_authority_handle()
             .owner_presented_passport_projection(&caller, request.clone(), || NOW)
             .await
             .unwrap_err(),
@@ -5477,6 +5547,7 @@ async fn source_membership_refusals_do_not_disclose_linkage() {
     for application in ["application-never-joined", "application-other-tenant"] {
         request.sources = vec![application.to_owned()];
         let refused = service
+            .read_authority_handle()
             .owner_presented_passport_projection(&caller, request.clone(), || NOW)
             .await
             .unwrap_err();
@@ -5494,6 +5565,7 @@ async fn source_membership_refusals_do_not_disclose_linkage() {
         .unwrap();
     request.sources = vec!["application-secondary".to_owned()];
     let suspended = service
+        .read_authority_handle()
         .owner_presented_passport_projection(&caller, request, || NOW)
         .await
         .unwrap_err();
@@ -5525,6 +5597,7 @@ async fn membership_subject_boundary_is_opaque() {
         let request = projection_request_for(&subject);
         assert!(matches!(
             service
+                .read_authority_handle()
                 .owner_presented_passport_projection(&token, request, || NOW)
                 .await,
             Err(ServiceError::ConsumerRefused {
@@ -5554,6 +5627,7 @@ async fn membership_subject_boundary_is_opaque() {
     }
     // The real handle still admits both paths.
     service
+        .read_authority_handle()
         .owner_presented_passport_projection(&token, projection_request_for(&handle), || NOW)
         .await
         .unwrap();
@@ -5623,6 +5697,7 @@ async fn retained_grants_stay_inside_their_partition_through_seal_and_restart() 
     request.owner_presentation_grant_id = "grant-sealed-0000000000000000".to_owned();
     request.recipient = "recipient-0".to_owned();
     let projection = restarted
+        .read_authority_handle()
         .owner_presented_passport_projection(&consumer, request, || NOW)
         .await
         .unwrap();

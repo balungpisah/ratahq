@@ -2,10 +2,10 @@
 //!
 //! This module extends the Phase 2 admission boundary into authoritative persistence. It does
 //! not create a rival person-balance store, an API surface, a fixture, a parameter, or any
-//! production behavior: persistence runs through the existing [`ratahq_store::Store`] contract, admission
-//! rules stay exactly the Phase 2 ones, and production still returns direct evidence plus the
-//! typed `propagation-not-authorized` result. Nothing here authorizes a concealed evaluation,
-//! an external pilot, person-facing contextual output, or production activation.
+//! production behavior: persistence runs through the existing [`ratahq_store::Store`] contract, and admission
+//! rules stay exactly the Phase 2 ones. No consumer surface emits contextual-orientation or
+//! propagated-standing output. Nothing here authorizes a concealed evaluation, an external
+//! pilot, person-facing contextual output, or production activation.
 //!
 //! # What Phase 3 adds
 //!
@@ -924,9 +924,15 @@ pub(crate) struct DerivationLedgerRecord {
 #[derive(Clone, Debug)]
 pub(crate) struct AuthenticatedDerivationCut {
     pub(crate) tenant_id: TenantId,
+    pub(crate) tenant_evidence_revision: u64,
     pub(crate) records: Vec<DerivationLedgerRecord>,
     pub(crate) roster: Option<CanonicalContinuityRosterWire>,
     pub(crate) manifest_digest: String,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct DerivationCutCache {
+    entries: Arc<std::sync::Mutex<BTreeMap<TenantId, Arc<AuthenticatedDerivationCut>>>>,
 }
 
 /// One durable lifecycle transition as stored. Retention/erasure disposition is a record-level
@@ -3216,6 +3222,7 @@ where
         let manifest_digest = sha256_hex(&manifest_bytes);
         return Ok(AuthenticatedDerivationCut {
             tenant_id: tenant_id.clone(),
+            tenant_evidence_revision: coordinates.tenant_evidence_revision,
             records: derived,
             roster,
             manifest_digest,
@@ -3224,6 +3231,49 @@ where
     Err(corrupt(
         "evidence state changed throughout an authoritative derivation cut".to_owned(),
     ))
+}
+
+/// Reuse a tenant's authenticated cut only while its gapless journal revision is unchanged.
+pub(crate) async fn open_authenticated_derivation_cut_cached<S, F>(
+    store: &S,
+    cache: &DerivationCutCache,
+    keys: &EvidenceKeyRegistry,
+    tenant_id: &TenantId,
+    sign: F,
+) -> Result<Arc<AuthenticatedDerivationCut>, EvidencePersistenceError>
+where
+    S: EvidenceV2Store,
+    F: FnOnce(&[u8]) -> String,
+{
+    let high_water = store.tenant_journal_high_water(tenant_id.as_str()).await?;
+    {
+        let entries = cache
+            .entries
+            .lock()
+            .map_err(|_| corrupt("authenticated derivation cut cache lock poisoned".to_owned()))?;
+        if let Some(cached) = entries.get(tenant_id)
+            && cached.tenant_evidence_revision == high_water
+        {
+            return Ok(Arc::clone(cached));
+        }
+    }
+
+    let cut = Arc::new(open_authenticated_derivation_cut(store, keys, tenant_id, sign).await?);
+    let mut entries = cache
+        .entries
+        .lock()
+        .map_err(|_| corrupt("authenticated derivation cut cache lock poisoned".to_owned()))?;
+    match entries.get_mut(tenant_id) {
+        Some(cached) => {
+            if cached.tenant_evidence_revision <= cut.tenant_evidence_revision {
+                *cached = Arc::clone(&cut);
+            }
+        }
+        None => {
+            entries.insert(tenant_id.clone(), Arc::clone(&cut));
+        }
+    }
+    Ok(cut)
 }
 
 #[path = "evidence_continuity.rs"]
@@ -3667,6 +3717,9 @@ mod tests {
     #[derive(Clone)]
     struct FaultInjectedStore {
         inner: InMemoryStore,
+        list_calls: Arc<AtomicUsize>,
+        high_water_calls: Arc<AtomicUsize>,
+        fail_list_records: bool,
         fail_erasure: bool,
         stale_roster_read: bool,
         fail_transition_before_commit: bool,
@@ -3687,6 +3740,9 @@ mod tests {
         fn new(inner: InMemoryStore) -> Self {
             Self {
                 inner,
+                list_calls: Arc::new(AtomicUsize::new(0)),
+                high_water_calls: Arc::new(AtomicUsize::new(0)),
+                fail_list_records: false,
                 fail_erasure: false,
                 stale_roster_read: false,
                 fail_transition_before_commit: false,
@@ -3889,6 +3945,12 @@ mod tests {
             &self,
             tenant_id: &str,
         ) -> Result<Vec<StoredEvidenceRecord>, StoreError> {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_list_records {
+                return Err(StoreError::Backend {
+                    reason: "injected evidence list failure".to_owned(),
+                });
+            }
             if let Some(interleave) = &self.read_interleave
                 && interleave.active.load(Ordering::SeqCst)
                 && interleave.list_calls.fetch_add(1, Ordering::SeqCst) == 0
@@ -4063,6 +4125,7 @@ mod tests {
         }
 
         async fn tenant_journal_high_water(&self, tenant_id: &str) -> Result<u64, StoreError> {
+            self.high_water_calls.fetch_add(1, Ordering::SeqCst);
             // Tamper modes rewrite event content, never the sequence run, so the
             // inner high water is the tampered view's high water too.
             self.inner.tenant_journal_high_water(tenant_id).await
@@ -8075,5 +8138,442 @@ mod tests {
             .unwrap();
         assert_eq!(cut.manifest_digest, sha256_hex(&manifest_bytes));
         ledger.verify_state_manifest(&manifest_bytes).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn derivation_cut_cache_reuses_and_refreshes_tenant_history() {
+        let inner = InMemoryStore::new();
+        let store = FaultInjectedStore::new(inner.clone());
+        let cache = DerivationCutCache::default();
+        let signing = signing_key(1);
+        let governor = signing_key(9);
+        let mut keys = registry(&[("actor-1", &signing)]);
+        keys.establish_continuity_governor(tenant(), verifying(&governor))
+            .unwrap();
+        let (roster, signature) = signed_roster_wire(
+            1,
+            vec![roster_entry(
+                "actor-1",
+                "cg-1",
+                ContinuityDisposition::Established,
+            )],
+            &governor,
+        );
+        publish_continuity_roster(&inner, &keys, roster, &signature)
+            .await
+            .unwrap();
+        let mut ledger =
+            DurableEvidenceLedger::open(inner.clone(), keys.clone(), tenant(), clock_at(NOW))
+                .await
+                .unwrap();
+        let (wire, signature) =
+            signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        let original_digest = wire.content_digest.clone();
+        ledger
+            .admit(default_submission(wire, signature))
+            .await
+            .unwrap();
+        let sign = |bytes: &[u8]| encode_hex(&governor.sign(bytes).to_bytes());
+        let first =
+            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), sign)
+                .await
+                .unwrap();
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            first.tenant_evidence_revision,
+            inner
+                .tenant_journal_high_water(tenant().as_str())
+                .await
+                .unwrap()
+        );
+        assert_eq!(first.records[0].record.record_ref(), event_ref("event-1"));
+        let high_water_calls = store.high_water_calls.load(Ordering::SeqCst);
+        let hit =
+            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), |_| {
+                panic!("cache hit signed")
+            })
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &hit));
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store.high_water_calls.load(Ordering::SeqCst),
+            high_water_calls + 1
+        );
+
+        let (wire, signature) =
+            signed_event_wire("event-2", "actor-1", "idem-2", "fact-2", &signing);
+        ledger
+            .admit(default_submission(wire, signature))
+            .await
+            .unwrap();
+        let second =
+            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), sign)
+                .await
+                .unwrap();
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 2);
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(second.tenant_evidence_revision > first.tenant_evidence_revision);
+        assert!(
+            second
+                .records
+                .iter()
+                .any(|row| row.record.record_ref() == event_ref("event-2"))
+        );
+        let hit =
+            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), |_| {
+                panic!("cache hit signed")
+            })
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&second, &hit));
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 2);
+
+        let (wire, signature) = signed_transition_wire(
+            "withdraw-1",
+            "actor-1",
+            "idem-withdraw-1",
+            event_ref("event-1"),
+            TransitionKind::Withdrawal,
+            &original_digest,
+            &signing,
+        );
+        ledger
+            .submit_transition(transition_submission(wire, signature))
+            .await
+            .unwrap();
+        let withdrawn =
+            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), sign)
+                .await
+                .unwrap();
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            withdrawn
+                .records
+                .iter()
+                .find(|row| row.record.record_ref() == event_ref("event-1"))
+                .unwrap()
+                .status,
+            LifecycleStatus::Withdrawn
+        );
+        let hit =
+            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), |_| {
+                panic!("cache hit signed")
+            })
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&withdrawn, &hit));
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 3);
+
+        let (roster, signature) = signed_roster_wire(
+            2,
+            vec![roster_entry(
+                "actor-1",
+                "cg-1",
+                ContinuityDisposition::Contested,
+            )],
+            &governor,
+        );
+        publish_continuity_roster(&inner, &keys, roster.clone(), &signature)
+            .await
+            .unwrap();
+        let contested =
+            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), sign)
+                .await
+                .unwrap();
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(contested.roster, Some(roster));
+        let hit =
+            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), |_| {
+                panic!("cache hit signed")
+            })
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&contested, &hit));
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn derivation_cut_cache_isolates_tenants() {
+        let inner = InMemoryStore::new();
+        let store = FaultInjectedStore::new(inner.clone());
+        let cache = DerivationCutCache::default();
+        let signing = signing_key(1);
+        let governor = signing_key(9);
+        let foreign_signing = signing_key(2);
+        let foreign_governor = signing_key(10);
+        let foreign_tenant = TenantId::new("tenant-2").unwrap();
+        let mut keys = registry(&[("actor-1", &signing)]);
+        keys.establish_continuity_governor(tenant(), verifying(&governor))
+            .unwrap();
+        keys.establish_signer(
+            foreign_tenant.clone(),
+            MembershipHandle::new("actor-2").unwrap(),
+            verifying(&foreign_signing),
+        )
+        .unwrap();
+        keys.establish_continuity_governor(foreign_tenant.clone(), verifying(&foreign_governor))
+            .unwrap();
+        let (roster, signature) = signed_roster_wire(
+            1,
+            vec![roster_entry(
+                "actor-1",
+                "cg-1",
+                ContinuityDisposition::Established,
+            )],
+            &governor,
+        );
+        publish_continuity_roster(&inner, &keys, roster, &signature)
+            .await
+            .unwrap();
+        let mut ledger =
+            DurableEvidenceLedger::open(inner.clone(), keys.clone(), tenant(), clock_at(NOW))
+                .await
+                .unwrap();
+        let (wire, signature) =
+            signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        ledger
+            .admit(default_submission(wire, signature))
+            .await
+            .unwrap();
+        let first =
+            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), |bytes| {
+                encode_hex(&governor.sign(bytes).to_bytes())
+            })
+            .await
+            .unwrap();
+        let mut foreign_ledger = DurableEvidenceLedger::open(
+            inner.clone(),
+            keys.clone(),
+            foreign_tenant.clone(),
+            clock_at(NOW),
+        )
+        .await
+        .unwrap();
+        let mut foreign_envelope = envelope("actor-2", "idem-foreign");
+        foreign_envelope.tenant_id = foreign_tenant.clone();
+        let (wire, signature) = signed_event_wire_in(
+            foreign_envelope,
+            "event-foreign",
+            "fact-foreign",
+            &foreign_signing,
+        );
+        foreign_ledger
+            .admit(default_submission(wire, signature))
+            .await
+            .unwrap();
+        assert_eq!(
+            inner
+                .tenant_journal_high_water(tenant().as_str())
+                .await
+                .unwrap(),
+            first.tenant_evidence_revision
+        );
+        let hit =
+            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), |_| {
+                panic!("cache hit signed")
+            })
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &hit));
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 1);
+        let foreign = open_authenticated_derivation_cut_cached(
+            &store,
+            &cache,
+            &keys,
+            &foreign_tenant,
+            |bytes| encode_hex(&foreign_governor.sign(bytes).to_bytes()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(foreign.tenant_id, foreign_tenant);
+        assert_eq!(
+            foreign.records[0].record.record_ref(),
+            event_ref("event-foreign")
+        );
+        assert!(foreign.roster.is_none());
+        let hit =
+            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), |_| {
+                panic!("cache hit signed")
+            })
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &hit));
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn derivation_cut_cache_does_not_regress_on_late_publication() {
+        use std::time::Duration;
+
+        let inner = InMemoryStore::new();
+        let store = FaultInjectedStore::new(inner.clone());
+        let cache = DerivationCutCache::default();
+        let signing = signing_key(1);
+        let governor = signing_key(9);
+        let mut keys = registry(&[("actor-1", &signing)]);
+        keys.establish_continuity_governor(tenant(), verifying(&governor))
+            .unwrap();
+        let (roster, signature) = signed_roster_wire(
+            1,
+            vec![roster_entry(
+                "actor-1",
+                "cg-1",
+                ContinuityDisposition::Established,
+            )],
+            &governor,
+        );
+        publish_continuity_roster(&inner, &keys, roster, &signature)
+            .await
+            .unwrap();
+        let mut ledger =
+            DurableEvidenceLedger::open(inner.clone(), keys.clone(), tenant(), clock_at(NOW))
+                .await
+                .unwrap();
+        let (wire, signature) =
+            signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        ledger
+            .admit(default_submission(wire, signature))
+            .await
+            .unwrap();
+        let old_revision = inner
+            .tenant_journal_high_water(tenant().as_str())
+            .await
+            .unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let old = tokio::spawn({
+            let store = store.clone();
+            let cache = cache.clone();
+            let keys = keys.clone();
+            let governor = governor.clone();
+            async move {
+                open_authenticated_derivation_cut_cached(
+                    &store,
+                    &cache,
+                    &keys,
+                    &tenant(),
+                    move |bytes| {
+                        ready_tx.send(()).unwrap();
+                        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        encode_hex(&governor.sign(bytes).to_bytes())
+                    },
+                )
+                .await
+                .unwrap()
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), ready_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let (wire, signature) =
+            signed_event_wire("event-2", "actor-1", "idem-2", "fact-2", &signing);
+        ledger
+            .admit(default_submission(wire, signature))
+            .await
+            .unwrap();
+        let newer =
+            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), |bytes| {
+                encode_hex(&governor.sign(bytes).to_bytes())
+            })
+            .await
+            .unwrap();
+        assert!(newer.tenant_evidence_revision > old_revision);
+        release_tx.send(()).unwrap();
+        let older = tokio::time::timeout(Duration::from_secs(5), old)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(older.tenant_evidence_revision, old_revision);
+        let hit =
+            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), |_| {
+                panic!("cache hit signed")
+            })
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&newer, &hit));
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn derivation_cut_cache_refuses_failed_refresh_and_journal_gaps() {
+        let inner = InMemoryStore::new();
+        let store = FaultInjectedStore::new(inner.clone());
+        let cache = DerivationCutCache::default();
+        let signing = signing_key(1);
+        let governor = signing_key(9);
+        let mut keys = registry(&[("actor-1", &signing)]);
+        keys.establish_continuity_governor(tenant(), verifying(&governor))
+            .unwrap();
+        let (roster, signature) = signed_roster_wire(
+            1,
+            vec![roster_entry(
+                "actor-1",
+                "cg-1",
+                ContinuityDisposition::Established,
+            )],
+            &governor,
+        );
+        publish_continuity_roster(&inner, &keys, roster, &signature)
+            .await
+            .unwrap();
+        let mut ledger =
+            DurableEvidenceLedger::open(inner.clone(), keys.clone(), tenant(), clock_at(NOW))
+                .await
+                .unwrap();
+        let (wire, signature) =
+            signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        ledger
+            .admit(default_submission(wire, signature))
+            .await
+            .unwrap();
+        let sign = |bytes: &[u8]| encode_hex(&governor.sign(bytes).to_bytes());
+        let first =
+            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), sign)
+                .await
+                .unwrap();
+        let (wire, signature) =
+            signed_event_wire("event-2", "actor-1", "idem-2", "fact-2", &signing);
+        ledger
+            .admit(default_submission(wire, signature))
+            .await
+            .unwrap();
+        let faulty = FaultInjectedStore {
+            fail_list_records: true,
+            ..store.clone()
+        };
+        assert!(matches!(open_authenticated_derivation_cut_cached(
+            &faulty, &cache, &keys, &tenant(), |_| panic!("failed refresh signed"),
+        ).await, Err(EvidencePersistenceError::Store(StoreError::Backend { reason }))
+            if reason == "injected evidence list failure"));
+        assert!(Arc::ptr_eq(
+            cache.entries.lock().unwrap().get(&tenant()).unwrap(),
+            &first
+        ));
+        let refreshed =
+            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), sign)
+                .await
+                .unwrap();
+        assert!(refreshed.tenant_evidence_revision > first.tenant_evidence_revision);
+        assert!(!Arc::ptr_eq(&first, &refreshed));
+        let first_journal = inner
+            .tenant_journal(tenant().as_str(), 0, 100)
+            .await
+            .unwrap();
+        assert!(first_journal.len() > 1);
+        inner
+            .remove_journal_record_for_test(first_journal[0].record.sequence)
+            .unwrap();
+        let list_calls = store.list_calls.load(Ordering::SeqCst);
+        assert!(matches!(
+            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), |_| panic!(
+                "journal gap signed"
+            ),)
+            .await,
+            Err(EvidencePersistenceError::CorruptLedger { .. })
+        ));
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), list_calls);
     }
 }

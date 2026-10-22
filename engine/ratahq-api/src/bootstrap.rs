@@ -16,10 +16,6 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::SigningKey;
-use ratahq_authn::{
-    AssuranceCatalog, AssuranceProfile, AssuranceProfileId, FactorClass, ProviderNamespaceId,
-    StepUpBoundary,
-};
 use ratahq_engine::{
     AdmissionPolicySet, AuthorityGroup, AuthorityGroupId, AuthorityPolicy, ControllerId,
     EvidenceEpochId, FirstPartyControlRoster, IssuerId, OperatorPrincipal, PolicyScopeId,
@@ -308,23 +304,18 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
 
     let [
         identity_snapshot,
-        authn_snapshot,
-        authz_snapshot,
-        session_signing,
-        directory_snapshot,
+        history_cursor_secret,
+        state_binding,
         registry_snapshot,
         handle_derivation_key,
         evidence_attestation,
         evidence_governor_seed,
-    ] = random_distinct_secrets::<9>()?;
+    ] = random_distinct_secrets::<7>()?;
     let custody = CustodyBundle {
         identity_snapshot: hex::encode(&identity_snapshot),
-        authn_snapshot: hex::encode(&authn_snapshot),
-        authz_snapshot: hex::encode(&authz_snapshot),
-        session_signing: hex::encode(&session_signing),
-        directory_snapshot: hex::encode(&directory_snapshot),
+        history_cursor_secret: hex::encode(&history_cursor_secret),
+        state_binding: hex::encode(&state_binding),
         registry_snapshot: hex::encode(&registry_snapshot),
-        session_signing_key_id: format!("session-key-{suffix}"),
         handle_derivation_key: hex::encode(&handle_derivation_key),
         evidence: Some(crate::runtime_config::EvidenceCustodyBundle {
             attestation_secret: Some(hex::encode(&evidence_attestation)),
@@ -365,7 +356,6 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
             genesis_plan: GenesisReference::pinned(genesis_path, &genesis_bytes, attempt),
             management_bootstrap: FileReference::pinned(management_path, &management_bytes),
         },
-        assurance_catalog()?,
     );
     let runtime_bytes = json_bytes(&runtime)?;
     let summary = BootstrapSummary {
@@ -611,28 +601,6 @@ fn activation(
         reason: domain(TransitionReason::new("operator-local-bootstrap-activation"))?,
         effective_at,
     })
-}
-
-fn assurance_catalog() -> Result<AssuranceCatalog, BootstrapError> {
-    let profile = domain(AssuranceProfileId::new("assurance.local-passkey.v1"))?;
-    domain(AssuranceCatalog::new(
-        BTreeMap::from([(
-            profile.clone(),
-            AssuranceProfile {
-                profile: profile.clone(),
-                factor_class: FactorClass::Passkey,
-                permitted_provider_namespaces: BTreeSet::from([domain(ProviderNamespaceId::new(
-                    "namespace.local-first-party",
-                ))?]),
-                requires_user_verification: true,
-                absolute_session_lifetime_seconds: 3_600,
-                idle_session_lifetime_seconds: 900,
-                rank: 10,
-                step_up_boundaries: BTreeSet::from([StepUpBoundary::Export]),
-            },
-        )]),
-        profile,
-    ))
 }
 
 fn json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, BootstrapError> {

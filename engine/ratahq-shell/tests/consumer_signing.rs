@@ -49,12 +49,7 @@ async fn served_bundle() -> Vec<u8> {
         http_timeout: Duration::from_secs(5),
         oidc: None,
     };
-    let state = tokio::task::spawn_blocking(move || {
-        ShellState::from_config_with(&config, DemoRoutes::Enabled)
-    })
-    .await
-    .unwrap()
-    .unwrap();
+    let state = ShellState::from_config_with(&config, DemoRoutes::Enabled).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {

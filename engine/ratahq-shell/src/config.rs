@@ -610,8 +610,8 @@ fn build_oidc(
 /// Compare two secrets with `subtle::ConstantTimeEq`.
 ///
 /// Length mismatch returns false immediately (length is not a secret here). The selected
-/// stack forbids a hand-written comparison loop, so this shell uses the same maintained
-/// primitive as `ratahq-authn`. That is not a claim that a timing oracle was observed here.
+/// stack forbids a hand-written comparison loop, so this shell uses a maintained
+/// constant-time primitive. That is not a claim that a timing oracle was observed here.
 pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;

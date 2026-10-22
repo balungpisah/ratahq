@@ -441,7 +441,7 @@ function randomKey() {
 
 const PROBE_LABEL = { ready: "Ready", "not-ready": "Not ready", unreachable: "Unreachable" };
 const PROBE_TONE = { ready: "ok", "not-ready": "refused", unreachable: "refused" };
-const ALERT_TONE = { firing: null, ok: "ok", unknown: "degraded", "not-evaluated": "muted" };
+const ALERT_TONE = { firing: null, pending: "degraded", ok: "ok", unknown: "degraded" };
 
 function alertTone(alert) {
   if (alert.state === "firing") return alert.severity === "page" ? "refused" : "degraded";
@@ -573,6 +573,10 @@ function overallVerdict() {
   if (unknown.length > 0) {
     return { tone: "degraded", text: `Partly unknown · ${unknown.length} rule${unknown.length === 1 ? "" : "s"} cannot be evaluated`, pill: "Unknown inputs" };
   }
+  const pending = alerts.filter((a) => a.state === "pending");
+  if (pending.length > 0) {
+    return { tone: "degraded", text: `Watching · ${pending.length} rule${pending.length === 1 ? "" : "s"} pending`, pill: "Pending" };
+  }
   return { tone: "ok", text: "Healthy · nothing firing", pill: "Healthy" };
 }
 
@@ -586,7 +590,7 @@ function renderAttention() {
   el.attentionMeta.textContent = state.alerts ? `sampled ${utcTime(state.alerts.observed_at_unix_ms)}` : "";
 
   const alerts = state.alerts && Array.isArray(state.alerts.alerts) ? state.alerts.alerts : [];
-  const urgent = alerts.filter((a) => a.state === "firing" || a.state === "unknown");
+  const urgent = alerts.filter((a) => a.state === "firing" || a.state === "pending" || a.state === "unknown");
   // The list is a live region: rebuild it only when its content changes, so a steady state is
   // not re-announced on every poll.
   const signature = state.alerts ? urgent.map((a) => `${a.id}:${a.state}`).join("|") || "quiet" : "";
@@ -594,15 +598,14 @@ function renderAttention() {
   state.attentionSignature = signature;
   el.attentionItems.replaceChildren();
   if (state.alerts && urgent.length === 0) {
-    const evaluated = alerts.filter((a) => a.state !== "not-evaluated").length;
-    el.attentionItems.appendChild(node("li", { className: "attention-quiet", text: `${evaluated} rules evaluated, all ok. Nothing needs you right now.` }));
+    el.attentionItems.appendChild(node("li", { className: "attention-quiet", text: `${alerts.length} rules evaluated, all ok. Nothing needs you right now.` }));
   }
   for (const alert of urgent) {
     const tone = alertTone(alert);
     const item = node("li", { className: `is-${tone}` }, [
       dot(tone),
       node("strong", { text: alert.id }),
-      node("span", { text: alert.state === "unknown" ? "input unavailable" : alert.summary || "" }),
+      node("span", { text: alert.state === "unknown" ? "input unavailable" : alert.state === "pending" ? `pending: ${alert.summary || ""}` : alert.summary || "" }),
     ]);
     if (Number.isFinite(alert.since_unix_ms)) item.title = `Since ${utcStamp(alert.since_unix_ms)}`;
     el.attentionItems.appendChild(item);
@@ -713,8 +716,6 @@ function renderAlerts() {
     el.alertsBody.replaceChildren(node("p", { className: "panel-empty", text: "No alert rules are defined in this build." }));
     return;
   }
-  const evaluated = alerts.filter((a) => a.state !== "not-evaluated");
-  const prometheusOnly = alerts.filter((a) => a.state === "not-evaluated");
   const columns = [
     {
       label: "State",
@@ -739,15 +740,8 @@ function renderAlerts() {
       },
     },
   ];
-  const rowClass = (a) => (a.state === "firing" ? `is-${alertTone(a)}` : a.state === "not-evaluated" ? "is-muted" : undefined);
-  const blocks = [table(columns, evaluated, { rowClass })];
-  if (prometheusOnly.length > 0) {
-    blocks.push(node("details", {}, [
-      node("summary", { text: `${prometheusOnly.length} rate-window rules: evaluated in Prometheus only, not here` }),
-      table(columns, prometheusOnly, { rowClass }),
-    ]));
-  }
-  el.alertsBody.replaceChildren(...blocks);
+  const rowClass = (a) => (a.state === "firing" || a.state === "pending" ? `is-${alertTone(a)}` : undefined);
+  el.alertsBody.replaceChildren(table(columns, alerts, { rowClass }));
 }
 
 // ---------------------------------------------------------------- Traffic
