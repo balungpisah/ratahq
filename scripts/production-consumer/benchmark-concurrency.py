@@ -796,10 +796,23 @@ def trial(binary, after, container, endpoint, directory, bootstrap, port, number
                 (ROOT / "scripts/production-consumer/snapshot-capacity-preflight.sql").read_text()))
             require(record["snapshot_preflight"]["snapshot_rows"] == 1, "expected one service snapshot")
             if any(value for key, value in record["snapshot_preflight"].items() if key.endswith("refusals")):
-                # Schema-shape diagnostic only: top-level key names and JSON types, never values.
-                shape = sql(container, db, "SELECT jsonb_object_agg(key, jsonb_typeof(value)) "
-                                         "FROM service_snapshots, LATERAL jsonb_each("
-                                         "convert_from(snapshot_bytes,'UTF8')::jsonb)")
+                # Schema-shape diagnostic only: key names, JSON types, and the format
+                # version number — never authority bytes, signatures, or identifiers.
+                shape = sql(container, db,
+                    "SELECT jsonb_build_object("
+                    " 'shape', (SELECT jsonb_object_agg(key, jsonb_typeof(value)) FROM "
+                    "   service_snapshots, LATERAL jsonb_each(convert_from(snapshot_bytes,'UTF8')::jsonb)),"
+                    " 'format_version', (SELECT convert_from(snapshot_bytes,'UTF8')::jsonb -> 'format_version' FROM service_snapshots),"
+                    " 'probe_types', (SELECT jsonb_object_agg(n, jsonb_typeof(v)) FROM service_snapshots,"
+                    "   LATERAL (VALUES ('identity.snapshot', convert_from(snapshot_bytes,'UTF8')::jsonb #> '{identity,snapshot}'),"
+                    "   ('registry.snapshot', convert_from(snapshot_bytes,'UTF8')::jsonb #> '{registry,snapshot}'),"
+                    "   ('client_authority', convert_from(snapshot_bytes,'UTF8')::jsonb -> 'client_authority'),"
+                    "   ('owner_grants', convert_from(snapshot_bytes,'UTF8')::jsonb -> 'owner_grants')) p(n,v)),"
+                    " 'component_b64_lens', (SELECT jsonb_object_agg(n, length(v #>> '{}')) FROM service_snapshots,"
+                    "   LATERAL (VALUES ('identity', convert_from(snapshot_bytes,'UTF8')::jsonb #> '{identity,snapshot}'),"
+                    "   ('registry', convert_from(snapshot_bytes,'UTF8')::jsonb #> '{registry,snapshot}'),"
+                    "   ('client_authority', convert_from(snapshot_bytes,'UTF8')::jsonb -> 'client_authority'),"
+                    "   ('owner_grants', convert_from(snapshot_bytes,'UTF8')::jsonb -> 'owner_grants')) q(n,v)))")
                 raise RuntimeError(f"snapshot failed upgrade preflight: {record['snapshot_preflight']} "
                                    f"wire shape: {shape}")
             safe_checkpoint(checkpoint)
