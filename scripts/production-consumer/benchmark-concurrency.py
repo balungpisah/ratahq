@@ -799,6 +799,9 @@ def trial(binary, after, container, endpoint, directory, bootstrap, port, number
             # format-version number — never authority bytes, signatures, or identifiers.
             combined = sql(container, db,
                 "BEGIN ISOLATION LEVEL REPEATABLE READ;\n"
+                "SELECT jsonb_build_object('txid', txid_current(), 'iso',"
+                " current_setting('transaction_isolation'), 'snap',"
+                " pg_current_snapshot()::text) AS txn_meta_before;\n"
                 + (ROOT / "scripts/production-consumer/snapshot-capacity-preflight.sql")
                     .read_text()
                     .replace("BEGIN READ ONLY;", "")
@@ -822,11 +825,15 @@ def trial(binary, after, container, endpoint, directory, bootstrap, port, number
                 "   (wire -> 'client_authority'),(wire -> 'owner_grants')) r(v)),"
                 " 'grant_decoded_bytes', (SELECT octet_length(decode(wire ->> 'owner_grants','base64')) FROM w),"
                 " 'row_meta', (SELECT jsonb_build_object('ctid', ctid::text, 'xmin', xmin::text,"
-                "   'revision', revision) FROM service_snapshots));\n"
+                "   'revision', revision) FROM service_snapshots),"
+                " 'txn_meta_after', jsonb_build_object('txid', txid_current(), 'iso',"
+                "   current_setting('transaction_isolation'), 'snap', pg_current_snapshot()::text));\n"
                 "COMMIT;")
             rows = [line for line in combined.splitlines() if line.startswith("{")]
-            record["snapshot_preflight"] = json.loads(rows[0])
-            record["wire_shape_debug"] = json.loads(rows[1]) if len(rows) > 1 else None
+            record["snapshot_preflight"] = json.loads(rows[1])
+            record["wire_shape_debug"] = {"txn_meta_before": json.loads(rows[0]) if rows else None}
+            if len(rows) > 2:
+                record["wire_shape_debug"].update(json.loads(rows[2]))
             require(record["snapshot_preflight"]["snapshot_rows"] == 1, "expected one service snapshot")
             if any(value for key, value in record["snapshot_preflight"].items() if key.endswith("refusals")):
                 safe_checkpoint(checkpoint)
