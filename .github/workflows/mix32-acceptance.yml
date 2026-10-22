@@ -16,17 +16,15 @@ jobs:
       - name: docker available
         run: docker version
 
-      - name: checkout before (a8803c0)
-        uses: actions/checkout@v4
-        with:
-          ref: a8803c0
-          path: before-src
-          fetch-depth: 0
-
       - name: checkout after (candidate)
         uses: actions/checkout@v4
         with:
           path: after-src
+          fetch-depth: 0
+
+      - name: materialize before source (a8803c0)
+        working-directory: after-src
+        run: git worktree add ../before-src a8803c0
 
       - name: rust toolchain
         uses: dtolnay/rust-toolchain@master
