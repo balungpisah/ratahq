@@ -43,6 +43,9 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
       options: --privileged --cpus 4 --memory 13g --memory-swap 14g --pids-limit 8192
     timeout-minutes: 330
+    defaults:
+      run:
+        shell: bash
     env:
       CARGO_TERM_COLOR: never
       RUST_BACKTRACE: "1"
@@ -81,7 +84,9 @@ jobs:
       - name: run unchanged 56-trial A/B campaign
         working-directory: after-src
         run: |
-          python3 scripts/production-consumer/benchmark-concurrency.py \
+          python3 -m venv ../bench-venv
+          ../bench-venv/bin/pip install --quiet cryptography
+          ../bench-venv/bin/python3 scripts/production-consumer/benchmark-concurrency.py \
             --before ../before-src/engine/target/release/ratahq-api \
             --after ../after-src/engine/target/release/ratahq-api \
             --requests 1000 \
