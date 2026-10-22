@@ -93,7 +93,6 @@ pub(super) fn build_operation_history_event(
             tenant_id,
         }),
         AffectedHistoryScope::RegisteredClient { client_id } => service
-            .core
             .client_authority()
             .registration(&client_id)
             .map(|registration| ratahq_store::HistoryScope::Workload {

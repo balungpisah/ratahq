@@ -302,17 +302,18 @@ impl PostgresStore {
             })?;
         let upper_revision = match query.upper_revision {
             Some(value) => value,
-            None => sqlx::query_scalar::<_, Option<i64>>(
-                "SELECT revision FROM service_snapshots WHERE operator_principal = $1",
-            )
-            .bind(&operator_name)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(read_failed)?
-            .map(revision_from_row)
-            .transpose()?
-            .map(|revision| revision.0)
-            .unwrap_or(0),
+            None => {
+                let upper_probe_q = sqlx::query_scalar::<_, Option<i64>>(
+                    "SELECT revision FROM service_snapshots WHERE operator_principal = $1",
+                )
+                .bind(&operator_name);
+                crate::diag::rd_fetch!(self, "srv", "hrev", upper_probe_q, fetch_one)
+                    .map_err(read_failed)?
+                    .map(revision_from_row)
+                    .transpose()?
+                    .map(|revision| revision.0)
+                    .unwrap_or(0)
+            }
         };
         let after = query.cursor_position.unwrap_or(0);
         let kind = query.kind.map(|value| value.as_str());
@@ -378,7 +379,8 @@ impl PostgresStore {
             .bind(retention_before)
             .bind(identifier)
             .bind(i64::from(query.limit) + 1);
-        let rows = statement.fetch_all(&self.pool).await.map_err(read_failed)?;
+        let rows = crate::diag::rd_fetch!(self, "srv", "hpage", statement, fetch_all)
+            .map_err(read_failed)?;
         let mut events = Vec::with_capacity(query.limit as usize);
         for row in rows.into_iter().take(query.limit as usize + 1) {
             let position: u64 = u64::try_from(
@@ -452,7 +454,7 @@ impl PostgresStore {
                     .to_owned(),
             }
         })?;
-        let row = sqlx::query(
+        let hist_q = sqlx::query(
             "SELECT event_position, service_revision, recorded_at_unix_seconds, event
              FROM business_history
              WHERE operator_principal = $1 AND event_id = $2
@@ -460,10 +462,9 @@ impl PostgresStore {
         )
         .bind(operator.as_str())
         .bind(event_id)
-        .bind(retention_before)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(read_failed)?;
+        .bind(retention_before);
+        let row = crate::diag::rd_fetch!(self, "srv", "hist", hist_q, fetch_optional)
+            .map_err(read_failed)?;
         let Some(row) = row else {
             return Ok(None);
         };

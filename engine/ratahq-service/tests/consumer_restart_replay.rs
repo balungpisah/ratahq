@@ -90,11 +90,6 @@ struct SharedStore {
     contribution_page_override: Arc<Mutex<Option<ratahq_store::ContributionProjectionPage>>>,
     block_projection: Arc<AtomicBool>,
     projection_release: Arc<tokio::sync::Notify>,
-    /// Hold successful committed writes after the inner store commits and before the write
-    /// acknowledges, so the durable revision is ahead of the service's publication.
-    gate_acks: Arc<AtomicBool>,
-    writes_committed: Arc<tokio::sync::Semaphore>,
-    ack_release: Arc<tokio::sync::Semaphore>,
 }
 
 impl Default for SharedStore {
@@ -115,21 +110,11 @@ impl Default for SharedStore {
             contribution_page_override: Arc::new(Mutex::new(None)),
             block_projection: Arc::new(AtomicBool::new(false)),
             projection_release: Arc::new(tokio::sync::Notify::new()),
-            gate_acks: Arc::new(AtomicBool::new(false)),
-            writes_committed: Arc::new(tokio::sync::Semaphore::new(0)),
-            ack_release: Arc::new(tokio::sync::Semaphore::new(0)),
         }
     }
 }
 
 impl SharedStore {
-    async fn hold_acknowledgement(&self, committed: bool) {
-        if committed && self.gate_acks.load(Ordering::SeqCst) {
-            self.writes_committed.add_permits(1);
-            self.ack_release.acquire().await.unwrap().forget();
-        }
-    }
-
     fn archive_scan(&self) -> Result<(), StoreError> {
         if self.fail_archive_scans.load(Ordering::SeqCst) {
             return Err(StoreError::Backend {
@@ -233,7 +218,6 @@ impl ServiceStateStore for SharedStore {
             .inner
             .put_service_snapshot(operator, snapshot, expected)
             .await?;
-        self.hold_acknowledgement(true).await;
         if self.fail_after_service_put.swap(false, Ordering::SeqCst) {
             if self
                 .fail_reads_after_service_put
@@ -275,11 +259,6 @@ impl ServiceStateStore for SharedStore {
             .inner
             .put_service_snapshot_and_operation(operator, write)
             .await?;
-        self.hold_acknowledgement(matches!(
-            outcome,
-            AtomicServiceOperationOutcome::Committed { .. }
-        ))
-        .await;
         if self.fail_after_service_put.swap(false, Ordering::SeqCst) {
             if self
                 .fail_reads_after_service_put
@@ -312,11 +291,6 @@ impl ServiceStateStore for SharedStore {
             .inner
             .put_service_snapshot_and_operation_with_history(operator, write, history)
             .await?;
-        self.hold_acknowledgement(matches!(
-            outcome,
-            AtomicServiceOperationOutcome::Committed { .. }
-        ))
-        .await;
         if self.fail_after_service_put.swap(false, Ordering::SeqCst) {
             if self
                 .fail_reads_after_service_put
@@ -3233,231 +3207,4 @@ async fn bootstrap_reinstall_accepts_registration_approved_clients_after_restart
         })
         .await
         .unwrap();
-}
-
-struct CountingWaker(AtomicUsize);
-
-impl std::task::Wake for CountingWaker {
-    fn wake(self: Arc<Self>) {
-        self.0.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-fn counting_waker() -> (Arc<CountingWaker>, Waker) {
-    let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
-    (Arc::clone(&counter), Waker::from(Arc::clone(&counter)))
-}
-
-fn wakes(counter: &CountingWaker) -> usize {
-    counter.0.load(Ordering::SeqCst)
-}
-
-fn poll_with<F: Future + ?Sized>(future: std::pin::Pin<&mut F>, waker: &Waker) -> Poll<F::Output> {
-    future.poll(&mut Context::from_waker(waker))
-}
-
-/// An unrelated provisioning write that changes the durable revision.
-fn unrelated_member(subject: &str) -> IdentityMembershipProvisioning {
-    IdentityMembershipProvisioning {
-        application: "application-consumer-restart".to_owned(),
-        tenant: "tenant-management".to_owned(),
-        subject: subject.to_owned(),
-        participation_epoch: "epoch-restart".to_owned(),
-        account_user: format!("user-{subject}"),
-    }
-}
-
-/// The diagnosed ordering through the public convenience read: the store holds revision N+1
-/// while publication is still N. The read fetches once, waits for that local commit, then
-/// finalizes with a trusted time sampled after the wait.
-#[tokio::test]
-async fn passport_convenience_waits_once_for_local_commit_publication() {
-    let store = SharedStore::default();
-    let mut fixture = poisoned_consumer_fixture(store.clone()).await;
-    let reads = fixture.service.read_authority_handle();
-    let published = fixture.service.revision();
-    store.gate_acks.store(true, Ordering::SeqCst);
-    let (_, writer_waker) = counting_waker();
-    let mut writer = Box::pin(fixture.service.commit(|service| {
-        service.provision_identity_membership(unrelated_member("subject-catch-up"))
-    }));
-    assert!(poll_with(writer.as_mut(), &writer_waker).is_pending());
-    assert_eq!(store.writes_committed.available_permits(), 1);
-
-    let released = Arc::new(AtomicBool::new(false));
-    let samples = Arc::new(Mutex::new(Vec::new()));
-    let calls = store.contribution_read_calls.load(Ordering::SeqCst);
-    let mut read = Box::pin(reads.owner_presented_passport_projection(
-        &fixture.consumer,
-        projection_request(),
-        {
-            let released = Arc::clone(&released);
-            let samples = Arc::clone(&samples);
-            move || {
-                samples.lock().push(released.load(Ordering::SeqCst));
-                NOW
-            }
-        },
-    ));
-    let (read_wakes, read_waker) = counting_waker();
-    assert!(
-        poll_with(read.as_mut(), &read_waker).is_pending(),
-        "the read finished before its snapshot's local commit was published"
-    );
-    assert_eq!(reads.read_authority().revision(), published);
-
-    released.store(true, Ordering::SeqCst);
-    store.ack_release.add_permits(1);
-    assert!(matches!(
-        poll_with(writer.as_mut(), &writer_waker),
-        Poll::Ready(Ok(_))
-    ));
-    drop(writer);
-    assert_eq!(wakes(&read_wakes), 1);
-    let Poll::Ready(projection) = poll_with(read.as_mut(), &read_waker) else {
-        panic!("publication did not complete the waiting read");
-    };
-    let projection = projection.unwrap();
-    assert_eq!(
-        projection
-            .signals
-            .iter()
-            .map(|signal| signal.claim.claim_id.as_str())
-            .collect::<Vec<_>>(),
-        ["claim-poison-operation"]
-    );
-    assert_eq!(projection.counts_by_type["test:affirmation/v1"].active, 1);
-    assert_eq!(
-        store.contribution_read_calls.load(Ordering::SeqCst) - calls,
-        1,
-        "catch-up repeated the fetch"
-    );
-    assert_eq!(*samples.lock(), [false, false, true]);
-}
-
-/// Committing alone authorizes nothing: only a fetched revision equal to the exact active
-/// local target waits; any other future revision refuses at once, without waiting.
-#[tokio::test]
-async fn passport_convenience_waits_only_for_the_exact_active_local_target() {
-    for (ahead, waits) in [(1, true), (2, false)] {
-        let store = SharedStore::default();
-        let mut fixture = poisoned_consumer_fixture(store.clone()).await;
-        let reads = fixture.service.read_authority_handle();
-        let published = fixture.service.revision().unwrap();
-        *store.contribution_page_override.lock() = Some(ratahq_store::ContributionProjectionPage {
-            snapshot_revision: Some(SnapshotRevision(published.0 + ahead)),
-            matched_grant: true,
-            ..Default::default()
-        });
-        store.gate_acks.store(true, Ordering::SeqCst);
-        let (_, writer_waker) = counting_waker();
-        let mut writer = Box::pin(fixture.service.commit(|service| {
-            service.provision_identity_membership(unrelated_member("subject-target"))
-        }));
-        assert!(poll_with(writer.as_mut(), &writer_waker).is_pending());
-        let mut read = Box::pin(reads.owner_presented_passport_projection(
-            &fixture.consumer,
-            projection_request(),
-            || NOW,
-        ));
-        let (_, read_waker) = counting_waker();
-        let first = poll_with(read.as_mut(), &read_waker);
-        if waits {
-            assert!(first.is_pending(), "the exact local target did not wait");
-        } else {
-            assert!(
-                matches!(
-                    first,
-                    Poll::Ready(Err(ServiceError::DurableStateUnreadable { .. }))
-                ),
-                "an unexplained future revision was not refused at once: {first:?}"
-            );
-        }
-        store.ack_release.add_permits(1);
-        assert!(matches!(
-            poll_with(writer.as_mut(), &writer_waker),
-            Poll::Ready(Ok(_))
-        ));
-        drop(writer);
-        if waits {
-            let Poll::Ready(projection) = poll_with(read.as_mut(), &read_waker) else {
-                panic!("publication of the exact target did not complete the read");
-            };
-            assert!(projection.unwrap().signals.is_empty());
-        }
-    }
-}
-
-/// Cancelling the commit a read waits for poisons the service and wakes the read, which then
-/// refuses on poison rather than releasing its fetched snapshot.
-#[tokio::test]
-async fn passport_convenience_wait_is_woken_by_a_cancelled_commit() {
-    let store = SharedStore::default();
-    let mut fixture = poisoned_consumer_fixture(store.clone()).await;
-    let reads = fixture.service.read_authority_handle();
-    store.gate_acks.store(true, Ordering::SeqCst);
-    let (_, writer_waker) = counting_waker();
-    let mut writer = Box::pin(fixture.service.commit(|service| {
-        service.provision_identity_membership(unrelated_member("subject-cancelled"))
-    }));
-    assert!(poll_with(writer.as_mut(), &writer_waker).is_pending());
-    let mut read = Box::pin(reads.owner_presented_passport_projection(
-        &fixture.consumer,
-        projection_request(),
-        || NOW,
-    ));
-    let (read_wakes, read_waker) = counting_waker();
-    assert!(poll_with(read.as_mut(), &read_waker).is_pending());
-    drop(writer);
-    assert_eq!(wakes(&read_wakes), 1);
-    assert!(matches!(
-        poll_with(read.as_mut(), &read_waker),
-        Poll::Ready(Err(ServiceError::Poisoned))
-    ));
-    assert_eq!(
-        fixture.service.health().status(),
-        PersistenceStatus::Poisoned
-    );
-}
-
-/// A cancelled reader unregisters; the writer and the surviving reader still complete, and
-/// only the surviving reader is woken.
-#[tokio::test]
-async fn passport_convenience_cancelled_reader_leaves_other_waiters_intact() {
-    let store = SharedStore::default();
-    let mut fixture = poisoned_consumer_fixture(store.clone()).await;
-    let reads = fixture.service.read_authority_handle();
-    store.gate_acks.store(true, Ordering::SeqCst);
-    let (_, writer_waker) = counting_waker();
-    let mut writer = Box::pin(fixture.service.commit(|service| {
-        service.provision_identity_membership(unrelated_member("subject-two-readers"))
-    }));
-    assert!(poll_with(writer.as_mut(), &writer_waker).is_pending());
-    let mut cancelled = Box::pin(reads.owner_presented_passport_projection(
-        &fixture.consumer,
-        projection_request(),
-        || NOW,
-    ));
-    let mut surviving = Box::pin(reads.owner_presented_passport_projection(
-        &fixture.consumer,
-        projection_request(),
-        || NOW,
-    ));
-    let (cancelled_wakes, cancelled_waker) = counting_waker();
-    let (surviving_wakes, surviving_waker) = counting_waker();
-    assert!(poll_with(cancelled.as_mut(), &cancelled_waker).is_pending());
-    assert!(poll_with(surviving.as_mut(), &surviving_waker).is_pending());
-    drop(cancelled);
-    store.ack_release.add_permits(1);
-    assert!(matches!(
-        poll_with(writer.as_mut(), &writer_waker),
-        Poll::Ready(Ok(_))
-    ));
-    drop(writer);
-    assert_eq!(wakes(&cancelled_wakes), 0);
-    assert_eq!(wakes(&surviving_wakes), 1);
-    assert!(matches!(
-        poll_with(surviving.as_mut(), &surviving_waker),
-        Poll::Ready(Ok(_))
-    ));
 }

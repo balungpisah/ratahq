@@ -184,17 +184,16 @@ impl PostgresStore {
         &self,
         operator: &OperatorPrincipal,
     ) -> Result<Vec<StoredContributionRecord>, StoreError> {
-        let rows = sqlx::query(
+        let q = sqlx::query(
             "SELECT sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256, \
              projection_grant_id, projection_purpose, projection_recipient, \
              projection_consent_start::text, projection_consent_end::text, projection_activity_at::text, \
              projection_confidential, projection_signal_type, projection_state \
              FROM contribution_records WHERE operator_principal = $1 ORDER BY sequence",
         )
-        .bind(operator.as_str())
-        .fetch_all(&self.pool)
-        .await
-        .map_err(read_failed)?;
+        .bind(operator.as_str());
+        let rows = crate::diag::rd_fetch!(self, "srv", "clist", q, fetch_all)
+            .map_err(read_failed)?;
         let records = rows
             .iter()
             .map(contribution_row)
@@ -207,15 +206,16 @@ impl PostgresStore {
         &self,
         operator: &OperatorPrincipal,
     ) -> Result<Option<ContributionChainHead>, StoreError> {
-        let row = sqlx::query(
+        let q = sqlx::query(
             "SELECT sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256, \
              projection_grant_id, projection_purpose, projection_recipient, \
              projection_consent_start::text, projection_consent_end::text, projection_activity_at::text, \
              projection_confidential, projection_signal_type, projection_state \
              FROM contribution_records WHERE operator_principal = $1 ORDER BY sequence DESC LIMIT 1",
         )
-        .bind(operator.as_str())
-        .fetch_optional(&self.pool).await.map_err(read_failed)?;
+        .bind(operator.as_str());
+        let row = crate::diag::rd_fetch!(self, "srv", "chain", q, fetch_optional)
+            .map_err(read_failed)?;
         row.as_ref()
             .map(contribution_row)
             .transpose()
@@ -234,7 +234,7 @@ impl PostgresStore {
         record_key: &str,
     ) -> Result<Option<StoredContributionRecord>, StoreError> {
         check_contribution_record_key(record_key)?;
-        let row = sqlx::query(
+        let q = sqlx::query(
             "SELECT sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256, \
              projection_grant_id, projection_purpose, projection_recipient, \
              projection_consent_start::text, projection_consent_end::text, projection_activity_at::text, \
@@ -244,8 +244,9 @@ impl PostgresStore {
         )
         .bind(operator.as_str())
         .bind(contribution_kind_name(kind))
-        .bind(record_key)
-        .fetch_optional(&self.pool).await.map_err(read_failed)?;
+        .bind(record_key);
+        let row = crate::diag::rd_fetch!(self, "srv", "claim", q, fetch_optional)
+            .map_err(read_failed)?;
         row.as_ref().map(contribution_row).transpose()
     }
 
@@ -256,7 +257,7 @@ impl PostgresStore {
         scope_key: &str,
     ) -> Result<Option<StoredContributionRecord>, StoreError> {
         check_contribution_record_key(scope_key)?;
-        let row = sqlx::query(
+        let q = sqlx::query(
             "SELECT sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256, \
              projection_grant_id, projection_purpose, projection_recipient, \
              projection_consent_start::text, projection_consent_end::text, projection_activity_at::text, \
@@ -266,8 +267,9 @@ impl PostgresStore {
         )
         .bind(operator.as_str())
         .bind(contribution_kind_name(kind))
-        .bind(scope_key)
-        .fetch_optional(&self.pool).await.map_err(read_failed)?;
+        .bind(scope_key);
+        let row = crate::diag::rd_fetch!(self, "srv", "subj", q, fetch_optional)
+            .map_err(read_failed)?;
         row.as_ref().map(contribution_row).transpose()
     }
 
@@ -291,7 +293,7 @@ impl PostgresStore {
                 reason: "contribution projection page budget exceeds bigint".to_owned(),
             }
         })?;
-        let rows = sqlx::query(
+        let q = sqlx::query(
             r#"WITH partition AS MATERIALIZED (
                 SELECT matched.partition_id, matched.partition_no
                 FROM unnest($2::text[]) AS scopes(scope_key)
@@ -411,10 +413,9 @@ impl PostgresStore {
         .bind(i64::from(query.limit) + 1)
         .bind(&levels)
         .bind(&prefixes)
-        .bind(page_bytes)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(read_failed)?;
+        .bind(page_bytes);
+        let rows = crate::diag::rd_fetch!(self, "srv", "proj", q, fetch_all)
+            .map_err(read_failed)?;
         let mut page = ContributionProjectionPage::default();
         // Consume rows so each wire row is released once converted, instead of holding the
         // whole result set alongside its decoded copy.

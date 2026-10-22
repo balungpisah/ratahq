@@ -156,11 +156,10 @@ pub(super) fn store_view_with_summary<T: Serialize + ConsumerOperationResult>(
         },
         prune_before_unix_seconds,
         records: Vec::new(),
-        expected_record_count: service.core.client_authority().contribution_record_count(),
+        expected_record_count: service.client_authority().contribution_record_count(),
         history: ratahq_store::BusinessHistoryWrite {
             events: vec![event],
-            retention_before_unix_seconds: now
-                .saturating_sub(service.core.history_retention_seconds()),
+            retention_before_unix_seconds: now.saturating_sub(service.history_retention_seconds()),
             registration_archive: None,
         },
     })?;

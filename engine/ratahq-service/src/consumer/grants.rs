@@ -13,7 +13,7 @@ use super::{
 use crate::{
     error::ServiceError,
     owner_grants::{StoredGrantIdentityBinding, StoredOwnerPresentationGrant},
-    service::{RataHqService, ReadCore},
+    service::RataHqService,
 };
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -198,6 +198,45 @@ pub struct OwnerPresentationGrantStatus {
 }
 
 impl RataHqService {
+    pub(crate) fn prepare_owner_presentation_grant(
+        &self,
+        presented_token: &str,
+        command: RegisterOwnerPresentationGrantCommand,
+        now: u64,
+    ) -> Result<PreparedConsumerOperation<RegisterOwnerPresentationGrantCommand>, ServiceError>
+    {
+        check_command(&command.idempotency_key, &command)?;
+        validate_projection_request(&OwnerPresentedProjectionRequest {
+            subject: command.subject.clone(),
+            sources: Vec::new(),
+            owner_presentation_grant_id: command.owner_presentation_grant_id.clone(),
+            purpose: command.purpose,
+            recipient: command.recipient.clone(),
+            period: command.period.clone(),
+            after_claim_id: None,
+            limit: None,
+        })?;
+        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
+        let fingerprint = fingerprint(&(
+            &command.owner_presentation_grant_id,
+            &command.subject,
+            command.purpose,
+            &command.recipient,
+            &command.period,
+        ))?;
+        let intent = ConsumerOperationIntent::new(
+            workload,
+            OwnerPresentationGrantResult::OPERATION_KIND,
+            &command.idempotency_key,
+            fingerprint,
+        );
+        Ok(PreparedConsumerOperation {
+            command,
+            intent,
+            replay_fingerprint: None,
+        })
+    }
+
     pub(crate) fn register_owner_presentation_grant(
         &mut self,
         prepared: PreparedConsumerOperation<RegisterOwnerPresentationGrantCommand>,
@@ -211,9 +250,7 @@ impl RataHqService {
         // The stored subject is the caller's admitted membership handle, resolved under the
         // same staged command as the insert: the grant authorizes that application's own
         // membership scope, not a free-text subject other applications could reinterpret.
-        let admitted = self
-            .core
-            .admit_membership_subject(workload, &command.subject)?;
+        let admitted = self.admit_membership_subject(workload, &command.subject)?;
         let stored_subject = admitted.handle.as_str().to_owned();
         let consent_revision = self
             .owner_grants_mut()
@@ -261,6 +298,37 @@ impl RataHqService {
         )
     }
 
+    pub(crate) fn prepare_owner_presentation_grant_withdraw(
+        &self,
+        presented_token: &str,
+        command: WithdrawOwnerPresentationGrantCommand,
+        now: u64,
+    ) -> Result<PreparedConsumerOperation<WithdrawOwnerPresentationGrantCommand>, ServiceError>
+    {
+        check_command(&command.idempotency_key, &command)?;
+        validate_owner_grant_field(
+            "owner_presentation_grant_id",
+            &command.owner_presentation_grant_id,
+        )?;
+        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
+        let fingerprint = fingerprint(&(
+            &command.owner_presentation_grant_id,
+            &command.subject,
+            command.expected_consent_revision,
+        ))?;
+        let intent = ConsumerOperationIntent::new(
+            workload,
+            OwnerPresentationGrantWithdrawResult::OPERATION_KIND,
+            &command.idempotency_key,
+            fingerprint,
+        );
+        Ok(PreparedConsumerOperation {
+            command,
+            intent,
+            replay_fingerprint: None,
+        })
+    }
+
     pub(crate) fn withdraw_owner_presentation_grant(
         &mut self,
         prepared: PreparedConsumerOperation<WithdrawOwnerPresentationGrantCommand>,
@@ -275,7 +343,6 @@ impl RataHqService {
         // the stored subject — not admission — decides the membership scope. The consent
         // revision CAS still fences stale replays.
         let bindings = self
-            .core
             .owner_grants()
             .inspect_owner_presentation_grant(
                 &workload.tenant_id,
@@ -317,6 +384,46 @@ impl RataHqService {
         )
     }
 
+    pub(crate) fn prepare_owner_presentation_grant_supersede(
+        &self,
+        presented_token: &str,
+        command: SupersedeOwnerPresentationGrantCommand,
+        now: u64,
+    ) -> Result<PreparedConsumerOperation<SupersedeOwnerPresentationGrantCommand>, ServiceError>
+    {
+        check_command(&command.idempotency_key, &command)?;
+        validate_projection_request(&OwnerPresentedProjectionRequest {
+            subject: command.subject.clone(),
+            sources: Vec::new(),
+            owner_presentation_grant_id: command.owner_presentation_grant_id.clone(),
+            purpose: command.purpose,
+            recipient: command.recipient.clone(),
+            period: command.period.clone(),
+            after_claim_id: None,
+            limit: None,
+        })?;
+        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
+        let fingerprint = fingerprint(&(
+            &command.owner_presentation_grant_id,
+            &command.subject,
+            command.purpose,
+            &command.recipient,
+            &command.period,
+            command.expected_consent_revision,
+        ))?;
+        let intent = ConsumerOperationIntent::new(
+            workload,
+            OwnerPresentationGrantSupersededResult::OPERATION_KIND,
+            &command.idempotency_key,
+            fingerprint,
+        );
+        Ok(PreparedConsumerOperation {
+            command,
+            intent,
+            replay_fingerprint: None,
+        })
+    }
+
     pub(crate) fn supersede_owner_presentation_grant(
         &mut self,
         prepared: PreparedConsumerOperation<SupersedeOwnerPresentationGrantCommand>,
@@ -330,9 +437,7 @@ impl RataHqService {
         // Supersession rebinds the grant to the caller's currently admitted membership
         // epochs: a grant written under an older fence takes the new terms and the new
         // identity binding together.
-        let admitted = self
-            .core
-            .admit_membership_subject(workload, &command.subject)?;
+        let admitted = self.admit_membership_subject(workload, &command.subject)?;
         let stored_subject = admitted.handle.as_str().to_owned();
         let consent_revision = self
             .owner_grants_mut()
@@ -380,6 +485,37 @@ impl RataHqService {
         )
     }
 
+    pub(crate) fn prepare_owner_presentation_grant_narrow(
+        &self,
+        presented_token: &str,
+        command: NarrowOwnerPresentationGrantCommand,
+        now: u64,
+    ) -> Result<PreparedConsumerOperation<NarrowOwnerPresentationGrantCommand>, ServiceError> {
+        check_command(&command.idempotency_key, &command)?;
+        validate_owner_grant_field(
+            "owner_presentation_grant_id",
+            &command.owner_presentation_grant_id,
+        )?;
+        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
+        let fingerprint = fingerprint(&(
+            &command.owner_presentation_grant_id,
+            &command.subject,
+            &command.period,
+            command.expected_consent_revision,
+        ))?;
+        let intent = ConsumerOperationIntent::new(
+            workload,
+            OwnerPresentationGrantNarrowedResult::OPERATION_KIND,
+            &command.idempotency_key,
+            fingerprint,
+        );
+        Ok(PreparedConsumerOperation {
+            command,
+            intent,
+            replay_fingerprint: None,
+        })
+    }
+
     pub(crate) fn narrow_owner_presentation_grant(
         &mut self,
         prepared: PreparedConsumerOperation<NarrowOwnerPresentationGrantCommand>,
@@ -407,7 +543,7 @@ impl RataHqService {
                 command.expected_consent_revision,
             )
             .map_err(owner_grant_mutation_refusal)?;
-        let (stored, _) = self.core.owner_grants().inspect_owner_presentation_grant(
+        let (stored, _) = self.owner_grants().inspect_owner_presentation_grant(
             &workload.tenant_id,
             &workload.application_id,
             &command.owner_presentation_grant_id,
@@ -441,149 +577,6 @@ impl RataHqService {
                 recipient,
             }),
         )
-    }
-}
-
-impl ReadCore {
-    pub(crate) fn prepare_owner_presentation_grant(
-        &self,
-        presented_token: &str,
-        command: RegisterOwnerPresentationGrantCommand,
-        now: u64,
-    ) -> Result<PreparedConsumerOperation<RegisterOwnerPresentationGrantCommand>, ServiceError>
-    {
-        check_command(&command.idempotency_key, &command)?;
-        validate_projection_request(&OwnerPresentedProjectionRequest {
-            subject: command.subject.clone(),
-            sources: Vec::new(),
-            owner_presentation_grant_id: command.owner_presentation_grant_id.clone(),
-            purpose: command.purpose,
-            recipient: command.recipient.clone(),
-            period: command.period.clone(),
-            after_claim_id: None,
-            limit: None,
-        })?;
-        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
-        let fingerprint = fingerprint(&(
-            &command.owner_presentation_grant_id,
-            &command.subject,
-            command.purpose,
-            &command.recipient,
-            &command.period,
-        ))?;
-        let intent = ConsumerOperationIntent::new(
-            workload,
-            OwnerPresentationGrantResult::OPERATION_KIND,
-            &command.idempotency_key,
-            fingerprint,
-        );
-        Ok(PreparedConsumerOperation {
-            command,
-            intent,
-            replay_fingerprint: None,
-        })
-    }
-
-    pub(crate) fn prepare_owner_presentation_grant_withdraw(
-        &self,
-        presented_token: &str,
-        command: WithdrawOwnerPresentationGrantCommand,
-        now: u64,
-    ) -> Result<PreparedConsumerOperation<WithdrawOwnerPresentationGrantCommand>, ServiceError>
-    {
-        check_command(&command.idempotency_key, &command)?;
-        validate_owner_grant_field(
-            "owner_presentation_grant_id",
-            &command.owner_presentation_grant_id,
-        )?;
-        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
-        let fingerprint = fingerprint(&(
-            &command.owner_presentation_grant_id,
-            &command.subject,
-            command.expected_consent_revision,
-        ))?;
-        let intent = ConsumerOperationIntent::new(
-            workload,
-            OwnerPresentationGrantWithdrawResult::OPERATION_KIND,
-            &command.idempotency_key,
-            fingerprint,
-        );
-        Ok(PreparedConsumerOperation {
-            command,
-            intent,
-            replay_fingerprint: None,
-        })
-    }
-
-    pub(crate) fn prepare_owner_presentation_grant_supersede(
-        &self,
-        presented_token: &str,
-        command: SupersedeOwnerPresentationGrantCommand,
-        now: u64,
-    ) -> Result<PreparedConsumerOperation<SupersedeOwnerPresentationGrantCommand>, ServiceError>
-    {
-        check_command(&command.idempotency_key, &command)?;
-        validate_projection_request(&OwnerPresentedProjectionRequest {
-            subject: command.subject.clone(),
-            sources: Vec::new(),
-            owner_presentation_grant_id: command.owner_presentation_grant_id.clone(),
-            purpose: command.purpose,
-            recipient: command.recipient.clone(),
-            period: command.period.clone(),
-            after_claim_id: None,
-            limit: None,
-        })?;
-        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
-        let fingerprint = fingerprint(&(
-            &command.owner_presentation_grant_id,
-            &command.subject,
-            command.purpose,
-            &command.recipient,
-            &command.period,
-            command.expected_consent_revision,
-        ))?;
-        let intent = ConsumerOperationIntent::new(
-            workload,
-            OwnerPresentationGrantSupersededResult::OPERATION_KIND,
-            &command.idempotency_key,
-            fingerprint,
-        );
-        Ok(PreparedConsumerOperation {
-            command,
-            intent,
-            replay_fingerprint: None,
-        })
-    }
-
-    pub(crate) fn prepare_owner_presentation_grant_narrow(
-        &self,
-        presented_token: &str,
-        command: NarrowOwnerPresentationGrantCommand,
-        now: u64,
-    ) -> Result<PreparedConsumerOperation<NarrowOwnerPresentationGrantCommand>, ServiceError> {
-        check_command(&command.idempotency_key, &command)?;
-        validate_owner_grant_field(
-            "owner_presentation_grant_id",
-            &command.owner_presentation_grant_id,
-        )?;
-        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
-        let fingerprint = fingerprint(&(
-            &command.owner_presentation_grant_id,
-            &command.subject,
-            &command.period,
-            command.expected_consent_revision,
-        ))?;
-        let intent = ConsumerOperationIntent::new(
-            workload,
-            OwnerPresentationGrantNarrowedResult::OPERATION_KIND,
-            &command.idempotency_key,
-            fingerprint,
-        );
-        Ok(PreparedConsumerOperation {
-            command,
-            intent,
-            replay_fingerprint: None,
-        })
     }
 
     /// One membership's view of a grant id: the stored terms when the grant exists, and

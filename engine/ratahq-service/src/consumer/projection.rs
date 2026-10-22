@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     client_auth::AuthorizedWorkload, error::ServiceError,
-    owner_grants::OwnerPresentationGrantQuery, service::ReadCore,
+    owner_grants::OwnerPresentationGrantQuery, service::RataHqService,
 };
 use ratahq_engine::SubjectId;
 use ratahq_identity::{
@@ -66,7 +66,7 @@ pub struct RoomModerationServingRequest {
     pub input: crate::room_moderation_projection::RoomModerationProjectionInput,
 }
 
-/// Everything a detached reliability-derivation fetch needs, frozen against the immutable authority.
+/// Everything a detached reliability-derivation fetch needs, frozen under the service lock.
 /// The workload triple identifies the authorized scope; the plan carries governed material.
 pub(crate) struct ReliabilityDerivationPlan {
     pub workload: AuthorizedWorkload,
@@ -128,7 +128,7 @@ pub struct DisputeState {
     pub lifecycle_event_ids: Vec<String>,
 }
 
-impl ReadCore {
+impl RataHqService {
     /// Parse a presented membership handle and admit its membership for this workload's
     /// effects. Handles are the only application-visible subject coordinates: admission
     /// resolves the handle inside the workload's application, requires the membership to be
@@ -458,7 +458,7 @@ impl ReadCore {
     }
 
     /// Authorize one served reliability derivation and freeze every governed input under the
-    /// immutable authority. The request contributes only the key, declarations, and requested hops;
+    /// service lock. The request contributes only the key, declarations, and requested hops;
     /// workload tenant/application bind the parameter set, the ledger partition, and the
     /// governor that seals the manifest.
     pub(crate) fn prepare_reliability_derivation(
@@ -494,7 +494,7 @@ impl ReadCore {
         Ok(ReliabilityDerivationPlan { workload, parts })
     }
 
-    /// Authorize one served room-moderation projection against the immutable authority. The grouping's
+    /// Authorize one served room-moderation projection under the service lock. The grouping's
     /// declared tenant, application, and room must equal the authorized workload's own —
     /// checked here as an explicit refusal before any opaque engine check.
     pub(crate) fn prepare_room_moderation(
@@ -527,7 +527,7 @@ impl ReadCore {
     }
 
     /// Reauthorize after a detached fetch and prove the workload selection did not change
-    /// during the detached fetch. The governed plan is config-deterministic, so a
+    /// while the service lock was released. The governed plan is config-deterministic, so a
     /// matching workload triple plus a matching unconfigured state reproduces it exactly.
     pub(crate) fn finalize_reliability_derivation_authorization(
         &self,

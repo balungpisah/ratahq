@@ -38,6 +38,7 @@
 //!   digest — a tombstone is a disposition record, not a deletion of history.
 
 pub mod capacity;
+pub mod diagnostics;
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
 pub mod memory;
@@ -172,7 +173,7 @@ pub enum ContributionProjectionState {
     Ineligible,
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContributionProjectionQuery {
     /// The authorized contribution scopes this read selects, ordered: the caller's own scope
     /// first, then each explicitly authorized source-application scope. Selection is the
@@ -1205,15 +1206,6 @@ pub trait ServiceStateStore: Send + Sync {
         &self,
         operator: &OperatorPrincipal,
     ) -> impl Future<Output = Result<Option<StoredServiceSnapshot>, StoreError>> + Send;
-
-    /// A handle that serves this store's read-only queries on the writer's own
-    /// connection capacity, when a backend has any. Only the single serialized
-    /// writer uses it, for the probes it performs while holding the commit
-    /// mutex: those reads must not queue behind unrelated serving traffic.
-    /// Stores without a separate writer pool return the same handle unchanged.
-    fn writer_routed(self: &std::sync::Arc<Self>) -> std::sync::Arc<Self> {
-        std::sync::Arc::clone(self)
-    }
 
     /// Atomically publish one complete service candidate and its immutable operation
     /// result. An exact existing operation returns its original bytes and leaves the

@@ -10,11 +10,7 @@ use super::{
         store_view_with_summary,
     },
 };
-use crate::{
-    client_auth::AuthorizedWorkload,
-    error::ServiceError,
-    service::{RataHqService, ReadCore},
-};
+use crate::{client_auth::AuthorizedWorkload, error::ServiceError, service::RataHqService};
 
 /// Lifecycle events one claim may accumulate. Every event re-appends the whole claim row with its
 /// event-id list, so an unbounded history would grow each row towards the store's row cap.
@@ -436,6 +432,68 @@ pub(crate) struct LifecycleEventRows {
 }
 
 impl RataHqService {
+    pub(crate) fn prepare_typed_claim(
+        &self,
+        presented_token: &str,
+        command: SubmitTypedClaimCommand,
+        now: u64,
+    ) -> Result<PreparedConsumerOperation<AdmittedTypedClaimCommand>, ServiceError> {
+        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
+        let SubmitTypedClaimCommand {
+            idempotency_key,
+            created_at_unix_seconds,
+            expected_participation_epoch,
+            claim,
+        } = command;
+        let command = super::AdmittedTypedClaimCommand {
+            idempotency_key,
+            created_at_unix_seconds,
+            expected_participation_epoch,
+            claim: stamp_typed_claim(claim, &workload),
+        };
+        // The bound applies to the admitted shape, service stamps included.
+        check_command(&command.idempotency_key, &command)?;
+        // The envelope subject must name an admitted membership in this workload's
+        // application: unknown or stale identities never reach the ledger.
+        self.admit_membership_subject(&workload, &command.claim.envelope.subject)?;
+        validate_typed_claim(&command.claim)?;
+        // Receipt time is transport metadata; provenance and semantic claim content are bound.
+        let fingerprint = fingerprint(&(command.expected_participation_epoch, &command.claim))?;
+        let intent = ConsumerOperationIntent::new(
+            workload,
+            TypedClaimResult::OPERATION_KIND,
+            &command.idempotency_key,
+            fingerprint,
+        );
+        Ok(PreparedConsumerOperation {
+            command,
+            intent,
+            replay_fingerprint: None,
+        })
+    }
+
+    pub(crate) fn prepare_contribution_lifecycle_event(
+        &self,
+        presented_token: &str,
+        command: SubmitLifecycleEventCommand,
+        now: u64,
+    ) -> Result<PreparedConsumerOperation<SubmitLifecycleEventCommand>, ServiceError> {
+        check_command(&command.idempotency_key, &command)?;
+        validate_lifecycle_event(&command.event)?;
+        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
+        let intent = ConsumerOperationIntent::new(
+            workload,
+            LifecycleEventResult::OPERATION_KIND,
+            &command.idempotency_key,
+            lifecycle_fingerprint(&command)?,
+        );
+        Ok(PreparedConsumerOperation {
+            command,
+            intent,
+            replay_fingerprint: None,
+        })
+    }
+
     pub(crate) fn submit_typed_claim(
         &mut self,
         prepared: PreparedConsumerOperation<AdmittedTypedClaimCommand>,
@@ -448,8 +506,7 @@ impl RataHqService {
         self.client_authority_mut().observe_service_time(now)?;
         let operation_id = &intent.operation_id;
         // Re-admit at commit so a membership suspended after preparation never lands a claim.
-        self.core
-            .admit_membership_subject(&intent.workload, &command.claim.envelope.subject)?;
+        self.admit_membership_subject(&intent.workload, &command.claim.envelope.subject)?;
         let subject_epoch = rows
             .first_subject_claim
             .as_ref()
@@ -576,70 +633,6 @@ impl RataHqService {
             state: next_state,
         };
         store_view(self, intent, now, now, result)
-    }
-}
-
-impl ReadCore {
-    pub(crate) fn prepare_typed_claim(
-        &self,
-        presented_token: &str,
-        command: SubmitTypedClaimCommand,
-        now: u64,
-    ) -> Result<PreparedConsumerOperation<AdmittedTypedClaimCommand>, ServiceError> {
-        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
-        let SubmitTypedClaimCommand {
-            idempotency_key,
-            created_at_unix_seconds,
-            expected_participation_epoch,
-            claim,
-        } = command;
-        let command = super::AdmittedTypedClaimCommand {
-            idempotency_key,
-            created_at_unix_seconds,
-            expected_participation_epoch,
-            claim: stamp_typed_claim(claim, &workload),
-        };
-        // The bound applies to the admitted shape, service stamps included.
-        check_command(&command.idempotency_key, &command)?;
-        // The envelope subject must name an admitted membership in this workload's
-        // application: unknown or stale identities never reach the ledger.
-        self.admit_membership_subject(&workload, &command.claim.envelope.subject)?;
-        validate_typed_claim(&command.claim)?;
-        // Receipt time is transport metadata; provenance and semantic claim content are bound.
-        let fingerprint = fingerprint(&(command.expected_participation_epoch, &command.claim))?;
-        let intent = ConsumerOperationIntent::new(
-            workload,
-            TypedClaimResult::OPERATION_KIND,
-            &command.idempotency_key,
-            fingerprint,
-        );
-        Ok(PreparedConsumerOperation {
-            command,
-            intent,
-            replay_fingerprint: None,
-        })
-    }
-
-    pub(crate) fn prepare_contribution_lifecycle_event(
-        &self,
-        presented_token: &str,
-        command: SubmitLifecycleEventCommand,
-        now: u64,
-    ) -> Result<PreparedConsumerOperation<SubmitLifecycleEventCommand>, ServiceError> {
-        check_command(&command.idempotency_key, &command)?;
-        validate_lifecycle_event(&command.event)?;
-        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
-        let intent = ConsumerOperationIntent::new(
-            workload,
-            LifecycleEventResult::OPERATION_KIND,
-            &command.idempotency_key,
-            lifecycle_fingerprint(&command)?,
-        );
-        Ok(PreparedConsumerOperation {
-            command,
-            intent,
-            replay_fingerprint: None,
-        })
     }
 }
 

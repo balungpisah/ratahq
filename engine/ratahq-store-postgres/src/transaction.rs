@@ -97,7 +97,7 @@ impl PostgresStore {
         let mut attempts: u32 = 0;
         loop {
             attempts += 1;
-            match self.try_once(&mut attempt).await {
+            match self.try_once(&mut attempt, attempts).await {
                 Ok(value) => return Ok(value),
                 // A refusal is a decided outcome of the domain contract (conflict, refused
                 // record, serialization). Retrying it would only produce it again.
@@ -133,21 +133,93 @@ impl PostgresStore {
         }
     }
 
-    async fn try_once<T, F>(&self, attempt: &mut F) -> Result<T, AttemptError>
+    async fn try_once<T, F>(&self, attempt: &mut F, attempt_no: u32) -> Result<T, AttemptError>
     where
         F: FnMut(&mut PgConnection) -> AttemptFuture<'_, T> + Send,
         T: Send,
     {
+        let diag = ratahq_store::diagnostics::enabled();
+        let seq = ratahq_store::diagnostics::scope_seq()
+            .map(|s| s as i64)
+            .unwrap_or(-1);
         // The isolation level rides on BEGIN itself: one round trip, and the same guarantee as
         // a `SET TRANSACTION` issued as the transaction's first statement.
-        let mut transaction = self
+        let t_begin = std::time::Instant::now();
+        let begin_res = self
             .writer
             .begin_with("BEGIN ISOLATION LEVEL SERIALIZABLE")
-            .await?;
-        let value = attempt(&mut transaction).await?;
+            .await;
+        let begin_ms = ratahq_store::diagnostics::ms(t_begin);
+        let mut transaction = match begin_res {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                if diag {
+                    self.diag_txn(seq, attempt_no, begin_ms, -1.0, -1.0, "begin-err", sqlstate_of(&error));
+                }
+                return Err(error.into());
+            }
+        };
+        let t_body = std::time::Instant::now();
+        let value = match attempt(&mut transaction).await {
+            Ok(value) => value,
+            Err(error) => {
+                if diag {
+                    let (oc, st) = match &error {
+                        AttemptError::Refused(_) => ("refused", None),
+                        AttemptError::Sql(e) => ("body-err", sqlstate_of(e)),
+                        AttemptError::Commit(e) => ("commit-err", sqlstate_of(e)),
+                    };
+                    let body_ms = ratahq_store::diagnostics::ms(t_body);
+                    self.diag_txn(seq, attempt_no, begin_ms, body_ms, -1.0, oc, st);
+                }
+                return Err(error);
+            }
+        };
+        let body_ms = ratahq_store::diagnostics::ms(t_body);
         // Failure here is the ambiguous case documented at the crate root: the transaction
         // may or may not have committed. Everything above failed before COMMIT was sent.
-        transaction.commit().await.map_err(AttemptError::Commit)?;
+        let t_commit = std::time::Instant::now();
+        let commit_res = transaction.commit().await;
+        let commit_ms = ratahq_store::diagnostics::ms(t_commit);
+        match commit_res {
+            Ok(()) => {
+                if diag {
+                    self.diag_txn(seq, attempt_no, begin_ms, body_ms, commit_ms, "ok", None);
+                }
+            }
+            Err(error) => {
+                if diag {
+                    self.diag_txn(seq, attempt_no, begin_ms, body_ms, commit_ms, "commit-err", sqlstate_of(&error));
+                }
+                return Err(AttemptError::Commit(error));
+            }
+        }
         Ok(value)
+    }
+
+    fn diag_txn(
+        &self,
+        seq: i64,
+        attempt_no: u32,
+        begin_ms: f64,
+        body_ms: f64,
+        commit_ms: f64,
+        oc: &str,
+        st: Option<String>,
+    ) {
+        let bs = self.pool.size().saturating_sub(self.pool.num_idle() as u32);
+        let bw = self
+            .writer
+            .size()
+            .saturating_sub(self.writer.num_idle() as u32);
+        ratahq_store::diagnostics::emit_ev(
+            "txn",
+            format!(
+                "\"seq\":{seq},\"att\":{attempt_no},\"begin_ms\":{begin_ms:.3},\
+                 \"body_ms\":{body_ms:.3},\"cmt_ms\":{commit_ms:.3},\"oc\":\"{oc}\",\
+                 \"bs\":{bs},\"bw\":{bw}{}",
+                ratahq_store::diagnostics::qstr(st)
+            ),
+        );
     }
 }

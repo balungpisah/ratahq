@@ -7,12 +7,11 @@
 //!
 //! # What it owns
 //!
-//! [`service::RataHqService`] owns the mutable identity register, application registry,
-//! client authority and owner grants through copy-on-write component Arcs, plus the
-//! [`ratahq_identity::capability::ConstitutionalBootstrap`] and service custody. Immutable
-//! [`persistence::ReadAuthority`] publications share those components, never the mutation
-//! seams. Its constructor returns only the service; no accessor returns the bootstrap or
-//! a signer.
+//! [`service::RataHqService`] holds the only [`ratahq_identity::register::IdentityRegister`],
+//! application registry, client authority and owner-grant authority, plus the
+//! [`ratahq_identity::capability::ConstitutionalBootstrap`] and every signing key. Its constructor,
+//! [`service::RataHqService::start`], returns only the service; no accessor returns the bootstrap
+//! or a signer.
 //!
 //! One precision, because the difference matters.
 //! [`ratahq_identity::capability::ConstitutionalBootstrap`] is a stateless token: nothing stops
@@ -216,7 +215,7 @@ pub use persistence::{
     FetchedOperationRead, FetchedPassportRead, FetchedReliabilityDerivation, FetchedRoomModeration,
     PersistedService, PersistenceHealth, PersistenceStatus, PreparedDisputeRead,
     PreparedHistoryDetailRead, PreparedHistoryRead, PreparedOperationRead, PreparedPassportRead,
-    PreparedReliabilityDerivation, PreparedRoomModeration, ReadAuthority, ReadAuthorityHandle,
+    PreparedReliabilityDerivation, PreparedRoomModeration,
 };
 pub use reliability_derivation::{
     AdverseMaterialSummary, BaselineMode, DerivationCaps, DerivedReliability, MappingLineage,

@@ -71,14 +71,6 @@ struct ReadGate {
     /// Fail both claim-submission lookups with distinct reasons, proving error
     /// precedence and fail-closed retry.
     fail_submit_reads: AtomicBool,
-    /// Hold successful committed snapshot writes after the inner store commits and before
-    /// acknowledgement returns, independent of `gate_writes` and the projection gate.
-    gate_acks: AtomicBool,
-    writes_committed: Semaphore,
-    ack_release: Semaphore,
-    /// Panic once the held acknowledgement is released, as a committed-then-panicking writer.
-    panic_after_ack_gate: AtomicBool,
-    projection_calls: AtomicU64,
 }
 
 impl ReadGate {
@@ -95,11 +87,6 @@ impl ReadGate {
             submit_reads_in_flight: AtomicU64::new(0),
             submit_reads_peak: AtomicU64::new(0),
             fail_submit_reads: AtomicBool::new(false),
-            gate_acks: AtomicBool::new(false),
-            writes_committed: Semaphore::new(0),
-            ack_release: Semaphore::new(0),
-            panic_after_ack_gate: AtomicBool::new(false),
-            projection_calls: AtomicU64::new(0),
         }
     }
 
@@ -111,39 +98,12 @@ impl ReadGate {
             .forget();
     }
 
-    /// Wait until one gated write has committed in the store and is holding its acknowledgement.
-    async fn wait_for_commit(&self) {
-        tokio::time::timeout(DEADLINE, self.writes_committed.acquire())
-            .await
-            .expect("no write committed behind the acknowledgement gate")
-            .unwrap()
-            .forget();
-    }
-
     async fn hold_write(&self) {
         if self.gate_writes.load(Ordering::SeqCst) {
             self.entered.add_permits(1);
             self.release.acquire().await.unwrap().forget();
         }
         self.writes.fetch_add(1, Ordering::SeqCst);
-    }
-
-    /// After the inner store returned: hold a committed write's acknowledgement when armed,
-    /// then return the store's original result unchanged.
-    async fn acknowledge<T>(
-        &self,
-        committed: bool,
-        result: Result<T, StoreError>,
-    ) -> Result<T, StoreError> {
-        if committed && self.gate_acks.load(Ordering::SeqCst) {
-            self.writes_committed.add_permits(1);
-            self.ack_release.acquire().await.unwrap().forget();
-            assert!(
-                !self.panic_after_ack_gate.load(Ordering::SeqCst),
-                "injected writer panic after a committed write"
-            );
-        }
-        result
     }
 
     async fn hold_row_read(&self) {
@@ -181,11 +141,9 @@ impl ServiceStateStore for GatedStore {
         expected: Option<SnapshotRevision>,
     ) -> Result<SnapshotRevision, StoreError> {
         self.gate.hold_write().await;
-        let result = self
-            .inner
+        self.inner
             .put_service_snapshot(operator, snapshot, expected)
-            .await;
-        self.gate.acknowledge(result.is_ok(), result).await
+            .await
     }
     async fn get_service_snapshot(
         &self,
@@ -199,12 +157,9 @@ impl ServiceStateStore for GatedStore {
         write: ServiceOperationWrite<'_>,
     ) -> Result<AtomicServiceOperationOutcome, StoreError> {
         self.gate.hold_write().await;
-        let result = self
-            .inner
+        self.inner
             .put_service_snapshot_and_operation(operator, write)
-            .await;
-        let committed = matches!(result, Ok(AtomicServiceOperationOutcome::Committed { .. }));
-        self.gate.acknowledge(committed, result).await
+            .await
     }
     async fn put_service_snapshot_and_operation_with_history(
         &self,
@@ -213,12 +168,9 @@ impl ServiceStateStore for GatedStore {
         history: &ratahq_store::BusinessHistoryWrite,
     ) -> Result<AtomicServiceOperationOutcome, StoreError> {
         self.gate.hold_write().await;
-        let result = self
-            .inner
+        self.inner
             .put_service_snapshot_and_operation_with_history(operator, write, history)
-            .await;
-        let committed = matches!(result, Ok(AtomicServiceOperationOutcome::Committed { .. }));
-        self.gate.acknowledge(committed, result).await
+            .await
     }
     async fn get_operation(
         &self,
@@ -371,7 +323,6 @@ impl ContributionLedgerStore for GatedStore {
         operator: &OperatorPrincipal,
         query: &ContributionProjectionQuery,
     ) -> Result<ContributionProjectionPage, StoreError> {
-        self.gate.projection_calls.fetch_add(1, Ordering::SeqCst);
         let result = if self.gate.fail.load(Ordering::SeqCst) {
             Err(StoreError::Backend {
                 reason: "injected Passport read failure".to_owned(),
@@ -540,98 +491,13 @@ fn claim_with_id(claim_id: &str, subject: &str) -> UnstampedTypedClaim {
     }
 }
 
-fn read_future(
-    fixture: &Fixture,
-) -> std::pin::Pin<
-    Box<dyn Future<Output = (StatusCode, axum::http::HeaderMap, serde_json::Value)> + Send>,
-> {
-    let app = fixture.app.clone();
-    let token = fixture.token.clone();
-    let uri = read_path(&fixture.subject);
-    Box::pin(async move { send(&app, request("GET", &uri, Body::empty(), Some(&token))).await })
-}
-
 fn spawn_read(
     fixture: &Fixture,
 ) -> tokio::task::JoinHandle<(StatusCode, axum::http::HeaderMap, serde_json::Value)> {
-    tokio::spawn(read_future(fixture))
-}
-
-/// Poll a manually driven request once; it must still be pending at a known gate.
-fn assert_pending<T: std::fmt::Debug>(
-    future: &mut std::pin::Pin<Box<dyn Future<Output = T> + Send>>,
-    reason: &str,
-) {
-    if let Poll::Ready(output) = future
-        .as_mut()
-        .poll(&mut Context::from_waker(Waker::noop()))
-    {
-        panic!("{reason}: completed with {output:?}");
-    }
-}
-
-/// An ordinary, uncontended read through the projection gate.
-async fn control_read(fixture: &Fixture) -> serde_json::Value {
-    let read = spawn_read(fixture);
-    fixture.gate.wait_for_reads(1).await;
-    fixture.gate.release.add_permits(1);
-    let (status, _, body) = tokio::time::timeout(DEADLINE, read).await.unwrap().unwrap();
-    assert_eq!(status, StatusCode::OK, "{body}");
-    body
-}
-
-fn published_revision(fixture: &Fixture) -> Option<SnapshotRevision> {
-    fixture
-        .state
-        .read_for_authorized_now()
-        .unwrap()
-        .0
-        .revision()
-}
-
-fn disable_authority_request(fixture: &Fixture, key: &str) -> axum::http::Request<Body> {
-    command_request(
-        "/api/v1/management/clients/client-http-consumer/lifecycle",
-        json!({
-            "created_at_unix_seconds": NOW,
-            "expected_client_epoch": 1,
-            "expected_key_epoch": 1,
-            "expected_grant_epoch": 1,
-            "action": {"action": "disable-authority"},
-        }),
-        &fixture.manager,
-        key,
-    )
-}
-
-/// Start an unrelated real token exchange whose store commit holds its acknowledgement, and
-/// return once that revision is durable but not yet published.
-async fn commit_unacknowledged_token_exchange(
-    fixture: &Fixture,
-) -> tokio::task::JoinHandle<String> {
-    fixture.gate.gate_acks.store(true, Ordering::SeqCst);
     let app = fixture.app.clone();
-    let writer = tokio::spawn(async move { exchange_token(&app, NOW).await });
-    fixture.gate.wait_for_commit().await;
-    writer
-}
-
-/// Prepare at the old publication, then let the fetch observe the durable-but-unpublished
-/// revision; the read must then park in catch-up rather than complete.
-async fn read_parked_in_catch_up(
-    fixture: &Fixture,
-) -> std::pin::Pin<
-    Box<dyn Future<Output = (StatusCode, axum::http::HeaderMap, serde_json::Value)> + Send>,
-> {
-    let mut read = read_future(fixture);
-    assert_pending(&mut read, "the read did not reach its fetch");
-    fixture.gate.wait_for_reads(1).await;
-    fixture.gate.release.add_permits(1);
-    assert_pending(
-        &mut read,
-        "the read finished before its snapshot's local commit was published",
-    );
-    read
+    let token = fixture.token.clone();
+    let uri = read_path(&fixture.subject);
+    tokio::spawn(async move { send(&app, request("GET", &uri, Body::empty(), Some(&token))).await })
 }
 
 #[tokio::test]
@@ -774,201 +640,6 @@ async fn passport_http_finalize_authorizes_against_the_latest_publication() {
     assert!(body.get("signals").is_none());
 }
 
-/// The diagnosed ordering: prepare at publication N; the store commits N+1 and holds its
-/// acknowledgement; the fetch observes N+1. The read must wait for that local commit's
-/// publication — neither refusing nor refetching — and then finalize against it.
-#[tokio::test]
-async fn passport_http_waits_for_local_commit_publication_without_refetch() {
-    let fixture = fixture().await;
-    let control = control_read(&fixture).await;
-    let published = published_revision(&fixture);
-    let writer = commit_unacknowledged_token_exchange(&fixture).await;
-    let calls = fixture.gate.projection_calls.load(Ordering::SeqCst);
-    let read = read_parked_in_catch_up(&fixture).await;
-    assert_eq!(published_revision(&fixture), published);
-
-    fixture.gate.ack_release.add_permits(1);
-    tokio::time::timeout(DEADLINE, writer)
-        .await
-        .expect("the held token exchange never acknowledged")
-        .unwrap();
-    let (status, _, body) = tokio::time::timeout(DEADLINE, read)
-        .await
-        .expect("the read was not woken by its commit's publication");
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["signals"][0]["claim"]["claim_id"], "claim-concurrent");
-    assert_eq!(body["counts_by_type"]["test:affirmation/v1"]["active"], 1);
-    assert_eq!(body["signals"], control["signals"]);
-    assert_eq!(
-        fixture.gate.projection_calls.load(Ordering::SeqCst) - calls,
-        1,
-        "catch-up repeated the fetch"
-    );
-}
-
-/// A fetched snapshot already covered by committed authority never waits: it completes while
-/// a later commit holds both its acknowledgement and the writer's service mutex.
-#[tokio::test]
-async fn passport_http_covered_reads_finish_while_a_commit_is_unacknowledged() {
-    let fixture = fixture().await;
-    let inspect = format!(
-        "/api/v1/passport/grants/publish-test-grant-00000001?subject={}",
-        fixture.subject
-    );
-    let (status, _, before) = send(
-        &fixture.app,
-        request("GET", &inspect, Body::empty(), Some(&fixture.token)),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{before}");
-    let control = control_read(&fixture).await;
-    let published = published_revision(&fixture);
-
-    let mut read = read_future(&fixture);
-    assert_pending(&mut read, "the read did not reach its fetch");
-    fixture.gate.wait_for_reads(1).await;
-    let writer = commit_unacknowledged_token_exchange(&fixture).await;
-    fixture.gate.release.add_permits(1);
-    let (status, _, body) = tokio::time::timeout(DEADLINE, read)
-        .await
-        .expect("a covered read waited for an unrelated unacknowledged commit");
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["signals"], control["signals"]);
-    let (status, _, during) = tokio::time::timeout(
-        DEADLINE,
-        send(
-            &fixture.app,
-            request("GET", &inspect, Body::empty(), Some(&fixture.token)),
-        ),
-    )
-    .await
-    .expect("an unacknowledged commit blocked a published inspection");
-    assert_eq!(status, StatusCode::OK, "{during}");
-    assert_eq!(during, before);
-    assert_eq!(published_revision(&fixture), published);
-    assert_eq!(fixture.gate.ack_release.available_permits(), 0);
-
-    fixture.gate.ack_release.add_permits(1);
-    tokio::time::timeout(DEADLINE, writer)
-        .await
-        .unwrap()
-        .unwrap();
-}
-
-/// The commit a read waits for revokes the caller: final authorization against the new
-/// publication refuses rather than releasing the fetched page.
-#[tokio::test]
-async fn passport_http_catch_up_reauthorizes_a_revoking_publication() {
-    let fixture = fixture().await;
-    fixture.gate.gate_acks.store(true, Ordering::SeqCst);
-    let writer = tokio::spawn({
-        let app = fixture.app.clone();
-        let command = disable_authority_request(&fixture, "DisableCatchUpKey_00001");
-        async move { send(&app, command).await }
-    });
-    fixture.gate.wait_for_commit().await;
-    let read = read_parked_in_catch_up(&fixture).await;
-    fixture.gate.ack_release.add_permits(1);
-    let (status, _, body) = tokio::time::timeout(DEADLINE, writer)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, _, body) = tokio::time::timeout(DEADLINE, read).await.unwrap();
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["code"], "workload_authority_revoked");
-    assert!(body.get("signals").is_none());
-}
-
-/// Trusted time is resampled after the catch-up wait, not reused from before it.
-#[tokio::test]
-async fn passport_http_catch_up_resamples_trusted_time_after_publication() {
-    let fixture = fixture().await;
-    let writer = commit_unacknowledged_token_exchange(&fixture).await;
-    let read = read_parked_in_catch_up(&fixture).await;
-    fixture.clock.store(NOW + 600, Ordering::SeqCst);
-    fixture.gate.ack_release.add_permits(1);
-    tokio::time::timeout(DEADLINE, writer)
-        .await
-        .unwrap()
-        .unwrap();
-    let (status, _, body) = tokio::time::timeout(DEADLINE, read).await.unwrap();
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-    assert_eq!(body["code"], "invalid-token");
-    assert!(body.get("signals").is_none());
-}
-
-/// Closing supervision wakes a read parked in catch-up even though the commit it waits for
-/// is still unacknowledged, and the read returns its page slot and admission.
-#[tokio::test]
-async fn passport_http_closed_supervision_wakes_a_pending_catch_up() {
-    let fixture = fixture().await;
-    let writer = commit_unacknowledged_token_exchange(&fixture).await;
-    let read_capacity = fixture.state.read_capacity_permits().available_permits();
-    let read = read_parked_in_catch_up(&fixture).await;
-    fixture.state.close_mutations();
-    let (status, _, body) = tokio::time::timeout(DEADLINE, read)
-        .await
-        .expect("closing supervision did not wake the catch-up wait");
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(body["code"], "dependency-unavailable");
-    assert!(body.get("signals").is_none());
-    assert_eq!(fixture.gate.ack_release.available_permits(), 0);
-    assert_eq!(
-        fixture.state.passport_read_permits().available_permits(),
-        MAX_CONCURRENT_PASSPORT_READS
-    );
-    assert_eq!(
-        fixture.state.read_capacity_permits().available_permits(),
-        read_capacity
-    );
-    // The already-owned write may still settle after the fence.
-    fixture.gate.ack_release.add_permits(1);
-    tokio::time::timeout(DEADLINE, writer)
-        .await
-        .unwrap()
-        .unwrap();
-}
-
-/// A writer that panics after its store commit fails its owner: the waiting read is woken
-/// by supervision and refused without a payload, and its slots are restored.
-#[tokio::test]
-async fn passport_http_writer_panic_after_commit_fails_a_waiting_read_closed() {
-    let fixture = fixture().await;
-    fixture.gate.gate_acks.store(true, Ordering::SeqCst);
-    fixture
-        .gate
-        .panic_after_ack_gate
-        .store(true, Ordering::SeqCst);
-    let writer = tokio::spawn({
-        let app = fixture.app.clone();
-        let command = disable_authority_request(&fixture, "DisablePanicKey_0000001");
-        async move { send(&app, command).await }
-    });
-    fixture.gate.wait_for_commit().await;
-    let read_capacity = fixture.state.read_capacity_permits().available_permits();
-    let read = read_parked_in_catch_up(&fixture).await;
-    fixture.gate.ack_release.add_permits(1);
-    let (status, _, body) = tokio::time::timeout(DEADLINE, read).await.unwrap();
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(body["code"], "dependency-unavailable");
-    assert!(body.get("signals").is_none());
-    let (status, _, body) = tokio::time::timeout(DEADLINE, writer)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert!(!fixture.state.mutations_healthy());
-    assert_eq!(
-        fixture.state.passport_read_permits().available_permits(),
-        MAX_CONCURRENT_PASSPORT_READS
-    );
-    assert_eq!(
-        fixture.state.read_capacity_permits().available_permits(),
-        read_capacity
-    );
-}
-
 #[tokio::test]
 async fn passport_http_reads_overlap_and_completed_writes_do_not_restart_them() {
     let fixture = fixture().await;
@@ -1003,11 +674,9 @@ async fn passport_http_reads_queue_for_a_bounded_number_of_page_slots() {
         .gate
         .wait_for_reads(u32::try_from(MAX_CONCURRENT_PASSPORT_READS).unwrap())
         .await;
-    let mut queued = read_future(&fixture);
+    let queued = spawn_read(&fixture);
     // The queued read authorizes, but cannot reach the store while every page slot is held.
-    assert_pending(&mut queued, "a queued read bypassed the page-slot bound");
-    assert_eq!(fixture.state.passport_read_permits().available_permits(), 0);
-    let queued = tokio::spawn(queued);
+    tokio::time::sleep(Duration::from_millis(250)).await;
     assert_eq!(fixture.gate.entered.available_permits(), 0);
     assert!(!queued.is_finished());
     fixture.gate.release.add_permits(1);

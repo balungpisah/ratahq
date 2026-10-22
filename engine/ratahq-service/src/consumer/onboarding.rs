@@ -13,7 +13,7 @@ use super::{
 use crate::{
     client_auth::{LifecycleExpectation, RegisteredWorkloadClient, RetentionPolicy, WorkloadGrant},
     error::ServiceError,
-    service::{RataHqService, ReadCore},
+    service::RataHqService,
 };
 use ratahq_engine::{AdmissionPolicySet, FirstPartyControlRoster};
 use ratahq_tenancy::{
@@ -311,11 +311,7 @@ impl RataHqService {
         }
         let management_application =
             ApplicationId::new(initial.registration.application_id.clone())?;
-        match self
-            .core
-            .registry()
-            .lifecycle_state(&management_application)
-        {
+        match self.registry().lifecycle_state(&management_application) {
             Some(ApplicationLifecycleState::Proposed) => {
                 self.registry_consumer_transition(
                     ratahq_tenancy::registry::TransitionApplication {
@@ -427,6 +423,55 @@ impl RataHqService {
         Ok(())
     }
 
+    pub(crate) fn prepare_onboarding(
+        &self,
+        presented_token: &str,
+        command: ManagementOnboardingCommand,
+        now: u64,
+    ) -> Result<PreparedConsumerOperation<ManagementOnboardingCommand>, ServiceError> {
+        check_command(&command.idempotency_key, &command)?;
+        let manager = self.authorize(presented_token, MANAGEMENT_SCOPE, now)?;
+        let intent = ConsumerOperationIntent::new(
+            manager,
+            OnboardingResult::OPERATION_KIND,
+            &command.idempotency_key,
+            fingerprint(&command)?,
+        );
+        Ok(PreparedConsumerOperation {
+            command,
+            intent,
+            replay_fingerprint: None,
+        })
+    }
+
+    pub(crate) fn prepare_client_lifecycle(
+        &self,
+        presented_token: &str,
+        command: ClientLifecycleCommand,
+        now: u64,
+    ) -> Result<PreparedConsumerOperation<ClientLifecycleCommand>, ServiceError> {
+        check_command(&command.idempotency_key, &command)?;
+        crate::client_auth::validate_consumer_identifier(&command.client_id)?;
+        let manager = self.authorize(presented_token, MANAGEMENT_SCOPE, now)?;
+        if command.client_id == manager.client_id {
+            return consumer_refusal(
+                "client-lifecycle-self-refused",
+                "a bearer cannot rotate or revoke its own authority",
+            );
+        }
+        let intent = ConsumerOperationIntent::new(
+            manager,
+            ClientLifecycleResult::OPERATION_KIND,
+            &command.idempotency_key,
+            fingerprint(&command)?,
+        );
+        Ok(PreparedConsumerOperation {
+            command,
+            intent,
+            replay_fingerprint: None,
+        })
+    }
+
     pub(crate) fn onboard_workload(
         &mut self,
         prepared: PreparedConsumerOperation<ManagementOnboardingCommand>,
@@ -438,7 +483,6 @@ impl RataHqService {
         self.client_authority_mut().observe_service_time(now)?;
         let operation_key = &intent.operation_id;
         let authority_bytes = self
-            .core
             .client_authority()
             .onboarding_package(&command.application_id)
             .ok_or_else(|| ServiceError::ConsumerRefused {
@@ -487,7 +531,7 @@ impl RataHqService {
         }
         let tenant_record =
             ratahq_tenancy::record::TenantRecord::new(onboarding.tenant_template.clone())?;
-        match self.core.registry().tenant(tenant_record.tenant()) {
+        match self.registry().tenant(tenant_record.tenant()) {
             Some(existing) if existing == &tenant_record => {}
             Some(_) => {
                 return consumer_refusal(
@@ -578,6 +622,44 @@ impl RataHqService {
         Ok(ids)
     }
 
+    pub(crate) fn application_roster_view(
+        &self,
+        presented_token: &str,
+        application_id: &str,
+        now: u64,
+    ) -> Result<ApplicationRosterView, ServiceError> {
+        if crate::client_auth::validate_consumer_identifier(application_id).is_err() {
+            return consumer_refusal(
+                "application-context-invalid",
+                "application identifier is not canonical",
+            );
+        }
+        let manager = self.authorize(presented_token, MANAGEMENT_SCOPE, now)?;
+        let registered = self
+            .client_authority()
+            .registered_clients()
+            .find(|r| r.application_id == application_id && r.tenant_id == manager.tenant_id)
+            .ok_or_else(|| ServiceError::ConsumerRefused {
+                code: "application-not-active",
+                detail: "application is not registered in this tenant".to_owned(),
+            })?;
+        let authority_bytes = self
+            .client_authority()
+            .application_authority(&registered.application_id)
+            .ok_or_else(|| ServiceError::ConsumerRefused {
+                code: "application-not-active",
+                detail: "application has no computation authority".to_owned(),
+            })?;
+        let authority: ApplicationAuthority = decode(authority_bytes)?;
+        Ok(ApplicationRosterView {
+            application_id: registered.application_id.clone(),
+            tenant_id: registered.tenant_id.clone(),
+            operator_principal: authority.roster.operator_principal.to_string(),
+            roster: authority.roster,
+            admission_policies: authority.admission_policies,
+        })
+    }
+
     pub(crate) fn manage_client_lifecycle(
         &mut self,
         prepared: PreparedConsumerOperation<ClientLifecycleCommand>,
@@ -619,94 +701,5 @@ impl RataHqService {
             enabled,
         };
         store_view(self, intent, command.created_at_unix_seconds, now, result)
-    }
-}
-
-impl ReadCore {
-    pub(crate) fn prepare_onboarding(
-        &self,
-        presented_token: &str,
-        command: ManagementOnboardingCommand,
-        now: u64,
-    ) -> Result<PreparedConsumerOperation<ManagementOnboardingCommand>, ServiceError> {
-        check_command(&command.idempotency_key, &command)?;
-        let manager = self.authorize(presented_token, MANAGEMENT_SCOPE, now)?;
-        let intent = ConsumerOperationIntent::new(
-            manager,
-            OnboardingResult::OPERATION_KIND,
-            &command.idempotency_key,
-            fingerprint(&command)?,
-        );
-        Ok(PreparedConsumerOperation {
-            command,
-            intent,
-            replay_fingerprint: None,
-        })
-    }
-
-    pub(crate) fn prepare_client_lifecycle(
-        &self,
-        presented_token: &str,
-        command: ClientLifecycleCommand,
-        now: u64,
-    ) -> Result<PreparedConsumerOperation<ClientLifecycleCommand>, ServiceError> {
-        check_command(&command.idempotency_key, &command)?;
-        crate::client_auth::validate_consumer_identifier(&command.client_id)?;
-        let manager = self.authorize(presented_token, MANAGEMENT_SCOPE, now)?;
-        if command.client_id == manager.client_id {
-            return consumer_refusal(
-                "client-lifecycle-self-refused",
-                "a bearer cannot rotate or revoke its own authority",
-            );
-        }
-        let intent = ConsumerOperationIntent::new(
-            manager,
-            ClientLifecycleResult::OPERATION_KIND,
-            &command.idempotency_key,
-            fingerprint(&command)?,
-        );
-        Ok(PreparedConsumerOperation {
-            command,
-            intent,
-            replay_fingerprint: None,
-        })
-    }
-
-    pub(crate) fn application_roster_view(
-        &self,
-        presented_token: &str,
-        application_id: &str,
-        now: u64,
-    ) -> Result<ApplicationRosterView, ServiceError> {
-        if crate::client_auth::validate_consumer_identifier(application_id).is_err() {
-            return consumer_refusal(
-                "application-context-invalid",
-                "application identifier is not canonical",
-            );
-        }
-        let manager = self.authorize(presented_token, MANAGEMENT_SCOPE, now)?;
-        let registered = self
-            .client_authority()
-            .registered_clients()
-            .find(|r| r.application_id == application_id && r.tenant_id == manager.tenant_id)
-            .ok_or_else(|| ServiceError::ConsumerRefused {
-                code: "application-not-active",
-                detail: "application is not registered in this tenant".to_owned(),
-            })?;
-        let authority_bytes = self
-            .client_authority()
-            .application_authority(&registered.application_id)
-            .ok_or_else(|| ServiceError::ConsumerRefused {
-                code: "application-not-active",
-                detail: "application has no computation authority".to_owned(),
-            })?;
-        let authority: ApplicationAuthority = decode(authority_bytes)?;
-        Ok(ApplicationRosterView {
-            application_id: registered.application_id.clone(),
-            tenant_id: registered.tenant_id.clone(),
-            operator_principal: authority.roster.operator_principal.to_string(),
-            roster: authority.roster,
-            admission_policies: authority.admission_policies,
-        })
     }
 }

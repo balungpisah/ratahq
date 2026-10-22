@@ -416,10 +416,6 @@ impl ClientAuthAuthority {
         self.state.contribution_chain.length
     }
 
-    pub(crate) fn has_pending_records(&self) -> bool {
-        !self.pending_records.is_empty()
-    }
-
     pub(crate) fn take_pending(&mut self) -> Vec<ContributionRecordWrite> {
         std::mem::take(&mut self.pending_records)
     }

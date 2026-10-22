@@ -2,8 +2,6 @@
 //! authority. Operator provisioning and authenticated consumer commands mutate these components
 //! through tracked seams; sealed publication binds their exact bytes to one durable revision.
 
-use std::sync::Arc;
-
 use serde::{Deserialize, Serialize};
 
 use ratahq_engine::{OperatorPrincipal, SubjectId};
@@ -159,22 +157,13 @@ pub struct ProvisionedMembership {
     pub handle: String,
 }
 
-/// Immutable component owner shared by live writes and durable read publications.
-#[derive(Clone)]
-pub(crate) struct ReadCore {
-    identity: Arc<IdentityRegister>,
-    registry: Arc<ApplicationRegistry>,
-    client_auth: Arc<ClientAuthAuthority>,
-    owner_grants: Arc<OwnerGrantAuthority>,
-    custody: Arc<ServiceCustody>,
-    contextual_evidence: Option<Arc<crate::contextual_evidence::ContextualEvidence>>,
-    history_retention_seconds: u64,
-}
-
 /// The owning service.
 pub struct RataHqService {
-    pub(crate) core: ReadCore,
+    identity: IdentityRegister,
     bootstrap: ConstitutionalBootstrap,
+    registry: ApplicationRegistry,
+    client_auth: ClientAuthAuthority,
+    owner_grants: OwnerGrantAuthority,
     pending_operation: Option<PendingOperation>,
     /// Which sealed authority components have been mutated since the last staging reset.
     /// Checkpoint staging resets this before the command runs; every mutating seam sets
@@ -185,6 +174,12 @@ pub struct RataHqService {
     /// staging. Each mutating seam snapshots its component into this backup before the first
     /// mutation, so untouched components are neither cloned nor decoded from the checkpoint.
     staging_backup: Option<Box<StagingBackup>>,
+    custody: ServiceCustody,
+    /// The established governed catalog for the served derivation boundary; `None` when no
+    /// evidence custody or catalog is configured. Config-derived, never sealed — a restore
+    /// rebuilds it identically from `ServiceConfig`.
+    contextual_evidence: Option<crate::contextual_evidence::ContextualEvidence>,
+    history_retention_seconds: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -238,56 +233,6 @@ impl std::fmt::Debug for RataHqService {
 }
 
 impl RataHqService {
-    fn take_pending_contributions(&mut self) -> Vec<ratahq_store::ContributionRecordWrite> {
-        if self.core.client_auth.has_pending_records() {
-            self.touch_client_auth().take_pending()
-        } else {
-            Vec::new()
-        }
-    }
-
-    fn discard_pending_contributions(&mut self) {
-        if self.core.client_auth.has_pending_records() {
-            self.touch_client_auth().discard_pending();
-        }
-    }
-
-    /// The public verification halves of the service's keys, for an operator to record.
-    pub fn published_verification_keys(&self) -> crate::custody::PublishedVerificationKeys {
-        self.core.published_verification_keys()
-    }
-
-    /// Return the service-held MAC key for the consumer history cursor domain. The API adapter
-    /// uses this narrow seam to authenticate opaque cursors across router rebuilds and replicas;
-    /// the key is derived from stable operator custody and is never part of a wire response.
-    pub fn consumer_history_cursor_mac(&self) -> ConsumerHistoryCursorMac {
-        self.core.consumer_history_cursor_mac()
-    }
-
-    /// Read-only view of the identity register.
-    pub fn identity(&self) -> &IdentityRegister {
-        self.core.identity()
-    }
-
-    /// Read-only view of the tenant and application registry.
-    pub fn registry(&self) -> &ApplicationRegistry {
-        self.core.registry()
-    }
-
-    /// Seal all authoritative state under the service's own keys.
-    ///
-    /// Component signatures and a composite binding authenticate all authoritative bytes.
-    ///
-    /// `revision` is the durable store revision this state is anchored to — the one the caller
-    /// last read from or wrote to the store. It is a field of the signed binding, not metadata
-    /// beside it, so restore can refuse a sealed state whose revision is not current: the
-    /// signature proves the four components and this revision were sealed as one.
-    pub fn seal(
-        &self,
-        revision: ratahq_store::SnapshotRevision,
-    ) -> Result<SealedServiceState, ServiceError> {
-        self.core.seal(revision)
-    }
     /// Start the service.
     ///
     /// This is the only constructor. It takes the [`ConstitutionalBootstrap`] returned by
@@ -309,68 +254,84 @@ impl RataHqService {
         )?;
         let (identity, bootstrap) = IdentityRegister::new(config.operator, config.handle_key);
         Ok(Self {
-            core: ReadCore {
-                identity: Arc::new(identity),
-                registry: Arc::new(ApplicationRegistry::new()),
-                client_auth: Arc::new(ClientAuthAuthority::new()),
-                owner_grants: Arc::new(OwnerGrantAuthority::new()),
-                custody: Arc::new(custody),
-                contextual_evidence: contextual_evidence.map(Arc::new),
-                history_retention_seconds,
-            },
+            identity,
             bootstrap,
+            registry: ApplicationRegistry::new(),
+            client_auth: ClientAuthAuthority::new(),
+            owner_grants: OwnerGrantAuthority::new(),
             pending_operation: None,
             dirty: ComponentTracker::default(),
             staging_backup: None,
+            custody,
+            contextual_evidence,
+            history_retention_seconds,
         })
     }
 
+    /// The public verification halves of the service's keys, for an operator to record.
+    pub fn published_verification_keys(&self) -> crate::custody::PublishedVerificationKeys {
+        self.custody.published_verification_keys()
+    }
+
+    /// Return the service-held MAC key for the consumer history cursor domain. The API adapter
+    /// uses this narrow seam to authenticate opaque cursors across router rebuilds and replicas;
+    /// the key is derived from stable operator custody and is never part of a wire response.
+    pub fn consumer_history_cursor_mac(&self) -> ConsumerHistoryCursorMac {
+        self.custody.history_cursor_mac()
+    }
+
+    pub(crate) fn client_authority(&self) -> &ClientAuthAuthority {
+        &self.client_auth
+    }
+
     pub(crate) fn client_authority_mut(&mut self) -> &mut ClientAuthAuthority {
-        self.touch_client_auth()
+        self.touch_client_auth();
+        &mut self.client_auth
+    }
+
+    pub(crate) fn owner_grants(&self) -> &OwnerGrantAuthority {
+        &self.owner_grants
     }
 
     pub(crate) fn owner_grants_mut(&mut self) -> &mut OwnerGrantAuthority {
-        self.touch_owner_grants()
+        self.touch_owner_grants();
+        &mut self.owner_grants
     }
 
-    fn touch_identity(&mut self) -> &mut IdentityRegister {
+    fn touch_identity(&mut self) {
         if !self.dirty.identity {
             if let Some(backup) = self.staging_backup.as_deref_mut() {
-                backup.components.identity = Some(Arc::clone(&self.core.identity));
+                backup.components.identity = Some(self.identity.clone());
             }
             self.dirty.identity = true;
         }
-        Arc::make_mut(&mut self.core.identity)
     }
 
-    fn touch_registry(&mut self) -> &mut ApplicationRegistry {
+    fn touch_registry(&mut self) {
         if !self.dirty.registry {
             if let Some(backup) = self.staging_backup.as_deref_mut() {
-                backup.components.registry = Some(Arc::clone(&self.core.registry));
+                backup.components.registry = Some(self.registry.clone());
             }
             self.dirty.registry = true;
         }
-        Arc::make_mut(&mut self.core.registry)
     }
 
-    fn touch_client_auth(&mut self) -> &mut ClientAuthAuthority {
+    fn touch_client_auth(&mut self) {
         if !self.dirty.client_auth {
             if let Some(backup) = self.staging_backup.as_deref_mut() {
-                backup.components.client_auth = Some(Arc::clone(&self.core.client_auth));
+                backup.components.client_auth = Some(self.client_auth.clone());
             }
             self.dirty.client_auth = true;
         }
-        Arc::make_mut(&mut self.core.client_auth)
     }
 
-    fn touch_owner_grants(&mut self) -> &mut OwnerGrantAuthority {
+    fn touch_owner_grants(&mut self) {
         if !self.dirty.owner_grants {
             if let Some(backup) = self.staging_backup.as_deref_mut() {
-                backup.components.owner_grants = Some(Arc::clone(&self.core.owner_grants));
+                backup.components.owner_grants = Some(self.owner_grants.clone());
             }
             self.dirty.owner_grants = true;
         }
-        Arc::make_mut(&mut self.core.owner_grants)
     }
 
     /// Snapshot and mark every component dirty before a test fixture reaches component fields
@@ -382,6 +343,37 @@ impl RataHqService {
         self.touch_client_auth();
         self.touch_owner_grants();
         Ok(())
+    }
+
+    pub(crate) fn history_retention_seconds(&self) -> u64 {
+        self.history_retention_seconds
+    }
+
+    /// The held custody, so the derivation fetch can sign manifests under the per-tenant
+    /// governor and the catalog can build its key registry at prepare time.
+    pub(crate) fn custody(&self) -> &ServiceCustody {
+        &self.custody
+    }
+
+    /// The established governed derivation catalog, when evidence custody or catalog was
+    /// configured at start. `None` means the derivation boundary serves nothing.
+    pub(crate) fn contextual_evidence(
+        &self,
+    ) -> Option<&crate::contextual_evidence::ContextualEvidence> {
+        self.contextual_evidence.as_ref()
+    }
+
+    pub(crate) fn verify_contribution_chain_head(
+        &self,
+        head: Option<&ratahq_store::ContributionChainHead>,
+    ) -> Result<(), ServiceError> {
+        self.client_auth
+            .verify_contribution_chain_head(head)
+            .map_err(|error| ServiceError::StartRefused {
+                detail: format!(
+                    "the contribution ledger does not match its sealed authority: {error}"
+                ),
+            })
     }
 
     pub(crate) fn stage_pending_operation(
@@ -422,14 +414,16 @@ impl RataHqService {
         &mut self,
         request: ratahq_tenancy::registry::RegisterApplication,
     ) -> Result<ratahq_tenancy::domain::ApplicationId, ServiceError> {
-        Ok(self.touch_registry().register_application(request)?)
+        self.touch_registry();
+        Ok(self.registry.register_application(request)?)
     }
 
     pub(crate) fn registry_consumer_tenant_registration(
         &mut self,
         record: ratahq_tenancy::record::TenantRecord,
     ) -> Result<(), ServiceError> {
-        Ok(self.touch_registry().register_tenant(
+        self.touch_registry();
+        Ok(self.registry.register_tenant(
             record,
             ratahq_tenancy::domain::RegistryRole::TenantApplicationAdministrator,
         )?)
@@ -439,7 +433,13 @@ impl RataHqService {
         &mut self,
         request: ratahq_tenancy::registry::TransitionApplication,
     ) -> Result<(), ServiceError> {
-        Ok(self.touch_registry().transition(request)?)
+        self.touch_registry();
+        Ok(self.registry.transition(request)?)
+    }
+
+    /// Read-only view of the identity register.
+    pub fn identity(&self) -> &IdentityRegister {
+        &self.identity
     }
 
     /// Provision an active identity membership through the operator channel.
@@ -457,6 +457,7 @@ impl RataHqService {
         &mut self,
         provisioning: IdentityMembershipProvisioning,
     ) -> Result<ProvisionedMembership, ServiceError> {
+        self.touch_identity();
         let application =
             ratahq_identity::domain::ApplicationId::new(provisioning.application.clone())
                 .map_err(ServiceError::Identity)?;
@@ -483,16 +484,19 @@ impl RataHqService {
         let adjudicator = self
             .bootstrap
             .grant(IdentityActorRole::IdentityAdjudicator, operator);
-        let identity = self.touch_identity();
-        identity.register_application(&administrator, application.clone(), tenant)?;
-        if let Some(existing) = identity.pair_reserving_membership(&subject, &application) {
+        self.identity
+            .register_application(&administrator, application.clone(), tenant)?;
+        if let Some(existing) = self
+            .identity
+            .pair_reserving_membership(&subject, &application)
+        {
             return Ok(ProvisionedMembership {
                 membership: existing.membership_id.to_string(),
                 handle: existing.handle.as_str().to_owned(),
             });
         }
-        let membership_id = if identity.person(&subject).is_some() {
-            identity.join_application(
+        let membership_id = if self.identity.person(&subject).is_some() {
+            self.identity.join_application(
                 &controller,
                 &subject,
                 &application,
@@ -508,13 +512,13 @@ impl RataHqService {
                 ratahq_identity::domain::NamespaceVersion::new("v1")
                     .map_err(ServiceError::Identity)?,
             );
-            let authenticated = identity.authenticate_account_login(
+            let authenticated = self.identity.authenticate_account_login(
                 &controller,
                 account,
                 &application,
                 ratahq_identity::ProofClass::ApplicationCredential,
             )?;
-            let record = identity.create_or_bind(
+            let record = self.identity.create_or_bind(
                 &controller,
                 ratahq_identity::CreateOrBindRequest {
                     authenticated,
@@ -529,8 +533,9 @@ impl RataHqService {
                     },
                 },
             )?;
-            identity.activate_participation_epoch(&policy, &subject)?;
-            identity.canonicalize_person(&adjudicator, &subject)?;
+            self.identity
+                .activate_participation_epoch(&policy, &subject)?;
+            self.identity.canonicalize_person(&adjudicator, &subject)?;
             record
                 .membership
                 .clone()
@@ -541,26 +546,26 @@ impl RataHqService {
         };
         // A join under a fully canonical person already opens Active; only a provisional
         // membership needs the activation transition.
-        if identity
+        if self
+            .identity
             .membership(&membership_id)
             .is_some_and(|membership| {
                 membership.state == ratahq_identity::MembershipState::Provisional
             })
         {
-            identity.transition_membership(
+            self.identity.transition_membership(
                 &controller,
                 &membership_id,
                 ratahq_identity::MembershipTransition::Activate,
                 "provisioning-activated",
             )?;
         }
-        let membership =
-            identity
-                .membership(&membership_id)
-                .ok_or_else(|| ServiceError::ConsumerRefused {
-                    code: "identity-provisioning-refused",
-                    detail: "a provisioned membership is not in the register".to_owned(),
-                })?;
+        let membership = self.identity.membership(&membership_id).ok_or_else(|| {
+            ServiceError::ConsumerRefused {
+                code: "identity-provisioning-refused",
+                detail: "a provisioned membership is not in the register".to_owned(),
+            }
+        })?;
         Ok(ProvisionedMembership {
             membership: membership_id.to_string(),
             handle: membership.handle.as_str().to_owned(),
@@ -576,6 +581,7 @@ impl RataHqService {
         transition: ratahq_identity::MembershipTransition,
         reason_class: &str,
     ) -> Result<String, ServiceError> {
+        self.touch_identity();
         let membership_id = ratahq_identity::domain::MembershipId::new(membership)
             .map_err(ServiceError::Identity)?;
         let role = ratahq_identity::required_membership_roles(transition)[0];
@@ -586,18 +592,14 @@ impl RataHqService {
         // mutation: capture its consent scope before the transition so the ledger can be
         // drained by its own coordinates. The membership epochs already advanced past every
         // bound grant, so no read can ever observe the reclaimed authority again.
-        let consent_scope = self
-            .core
-            .identity
-            .membership(&membership_id)
-            .map(|membership| {
-                (
-                    membership.tenant.as_str().to_owned(),
-                    membership.application.as_str().to_owned(),
-                    membership.handle.as_str().to_owned(),
-                )
-            });
-        let after = self.touch_identity().transition_membership(
+        let consent_scope = self.identity.membership(&membership_id).map(|membership| {
+            (
+                membership.tenant.as_str().to_owned(),
+                membership.application.as_str().to_owned(),
+                membership.handle.as_str().to_owned(),
+            )
+        });
+        let after = self.identity.transition_membership(
             &capability,
             &membership_id,
             transition,
@@ -621,6 +623,7 @@ impl RataHqService {
         case: &str,
         decision: ratahq_identity::DuplicateRiskDecision,
     ) -> Result<(), ServiceError> {
+        self.touch_identity();
         let subject = SubjectId::new(subject).map_err(|error| ServiceError::ConsumerRefused {
             code: "identity-provisioning-refused",
             detail: format!("subject is not a canonical identifier: {error}"),
@@ -632,9 +635,109 @@ impl RataHqService {
         let adjudicator = self
             .bootstrap
             .grant(IdentityActorRole::IdentityAdjudicator, operator);
-        self.touch_identity()
+        self.identity
             .open_resolution_case(&adjudicator, &subject, case, decision)?;
         Ok(())
+    }
+
+    /// A detached registry copy for staging typed genesis without exposing pending state.
+    pub(crate) fn registry_checkpoint(&self) -> ApplicationRegistry {
+        self.registry.clone()
+    }
+
+    /// Seal all authoritative state under the service's own keys.
+    ///
+    /// Component signatures and a composite binding authenticate all authoritative bytes.
+    ///
+    /// `revision` is the durable store revision this state is anchored to — the one the caller
+    /// last read from or wrote to the store. It is a field of the signed binding, not metadata
+    /// beside it, so restore can refuse a sealed state whose revision is not current: the
+    /// signature proves the four components and this revision were sealed as one.
+    pub fn seal(
+        &self,
+        revision: ratahq_store::SnapshotRevision,
+    ) -> Result<SealedServiceState, ServiceError> {
+        self.seal_with_registry(&self.registry, revision)
+    }
+
+    /// Count canonical authority bytes without cloning the growing collections. Identity,
+    /// registry and client authority are metered together against `limit`; the owner-grant
+    /// component's exact length comes from its O(1) ledger and is bounded separately by
+    /// [`crate::snapshot_capacity::OWNER_GRANT_PARTITION_BYTES`], so neither budget can crowd
+    /// out the other. The returned total covers all four components — the exact raw payload
+    /// the seal would publish — and never exceeds the hard publication bound.
+    pub(crate) fn check_snapshot_capacity(
+        &self,
+        registry: &ApplicationRegistry,
+        limit: usize,
+    ) -> Result<usize, ServiceError> {
+        let mut budget = crate::snapshot_capacity::Budget::new(limit);
+        let result = (|| {
+            self.identity.write_snapshot(&mut budget)?;
+            registry.write_snapshot(&mut budget)?;
+            self.client_auth.write_snapshot(&mut budget)
+        })();
+        result.map_err(|_: serde_json::Error| crate::snapshot_capacity::refused(limit))?;
+        let owner_grants = self.owner_grants.serialized_len();
+        if owner_grants > crate::snapshot_capacity::OWNER_GRANT_PARTITION_BYTES {
+            return Err(crate::snapshot_capacity::refused(
+                crate::snapshot_capacity::OWNER_GRANT_PARTITION_BYTES,
+            ));
+        }
+        budget
+            .used()
+            .checked_add(owner_grants)
+            .filter(|total| *total <= crate::snapshot_capacity::MAX_AUTHORITY_BYTES)
+            .ok_or_else(|| {
+                crate::snapshot_capacity::refused(crate::snapshot_capacity::MAX_AUTHORITY_BYTES)
+            })
+    }
+
+    /// Seal a detached registry candidate together with every other authoritative component.
+    pub(crate) fn seal_with_registry(
+        &self,
+        registry: &ApplicationRegistry,
+        revision: ratahq_store::SnapshotRevision,
+    ) -> Result<SealedServiceState, ServiceError> {
+        self.check_snapshot_capacity(registry, crate::snapshot_capacity::MAX_AUTHORITY_BYTES)?;
+        let Self {
+            identity, custody, ..
+        } = self;
+
+        let identity_sealed = identity.seal(custody.identity_snapshot())?;
+        let registry_sealed = registry.seal(custody.registry_snapshot())?;
+        let mut client_authority = Vec::new();
+        self.client_auth
+            .write_snapshot(&mut client_authority)
+            .map_err(|error| ServiceError::StartRefused {
+                detail: format!("the client authority did not serialize: {error}"),
+            })?;
+        let mut owner_grants = Vec::with_capacity(self.owner_grants.serialized_len());
+        self.owner_grants
+            .write_snapshot(&mut owner_grants)
+            .map_err(|error| ServiceError::StartRefused {
+                detail: format!("the owner grants did not serialize: {error}"),
+            })?;
+
+        let binding_signature_hex =
+            custody
+                .state_binding_signer()
+                .sign_message(&composite_binding_message(
+                    &identity_sealed.snapshot,
+                    &registry_sealed.snapshot,
+                    &client_authority,
+                    &owner_grants,
+                    revision,
+                ));
+
+        Ok(SealedServiceState {
+            identity: identity_sealed,
+            registry: registry_sealed,
+            client_authority,
+            owner_grants,
+            binding_signature_hex,
+            revision,
+        })
     }
 
     /// Stage one arbitrary service command as a sealed candidate and restore the live checkpoint.
@@ -658,8 +761,8 @@ impl RataHqService {
     ) -> Result<(Outcome, SealedServiceState, Option<PendingOperation>), ServiceError> {
         let checkpoint = self.seal(current_revision)?;
         self.pending_operation = None;
-        let expected_record_count = self.core.client_auth.contribution_record_count();
-        let genesis_before = self.core.registry.genesis_disposition().cloned();
+        let expected_record_count = self.client_auth.contribution_record_count();
+        let genesis_before = self.registry.genesis_disposition().cloned();
 
         let outcome = match command(self) {
             Ok(outcome) => outcome,
@@ -669,7 +772,7 @@ impl RataHqService {
             }
         };
 
-        if self.core.registry.genesis_disposition() != genesis_before.as_ref() {
+        if self.registry.genesis_disposition() != genesis_before.as_ref() {
             self.reinstall_checkpoint(&checkpoint, current_revision)?;
             return Err(ServiceError::GenesisDispositionChanged);
         }
@@ -681,7 +784,7 @@ impl RataHqService {
                 return Err(error);
             }
         };
-        let records = self.take_pending_contributions();
+        let records = self.client_auth.take_pending();
         let pending_operation = match self.pending_operation.take() {
             Some(mut pending) => {
                 pending.records = records;
@@ -726,8 +829,8 @@ impl RataHqService {
         self.staging_backup = Some(Box::new(StagingBackup {
             components: LiveComponents::default(),
         }));
-        let expected_record_count = self.core.client_auth.contribution_record_count();
-        let genesis_before = self.core.registry.genesis_disposition().cloned();
+        let expected_record_count = self.client_auth.contribution_record_count();
+        let genesis_before = self.registry.genesis_disposition().cloned();
 
         let outcome = match command(self) {
             Ok(outcome) => outcome,
@@ -737,24 +840,21 @@ impl RataHqService {
             }
         };
 
-        if self.core.registry.genesis_disposition() != genesis_before.as_ref() {
+        if self.registry.genesis_disposition() != genesis_before.as_ref() {
             self.rollback_staging_backup();
             return Err(ServiceError::GenesisDispositionChanged);
         }
 
         let dirty = self.dirty;
         let (candidate, unchanged) =
-            match self
-                .core
-                .seal_from_checkpoint(checkpoint, dirty, candidate_revision)
-            {
+            match self.seal_from_checkpoint(checkpoint, dirty, candidate_revision) {
                 Ok(sealed) => sealed,
                 Err(error) => {
                     self.rollback_staging_backup();
                     return Err(error);
                 }
             };
-        let records = self.take_pending_contributions();
+        let records = self.client_auth.take_pending();
         let pending_operation = match self.pending_operation.take() {
             Some(mut pending) => {
                 pending.records = records;
@@ -785,6 +885,94 @@ impl RataHqService {
         ))
     }
 
+    /// Seal the live components as one candidate, reusing the checkpoint's signed bytes for
+    /// every component `dirty` proves was not touched by the command.
+    ///
+    /// A dirty component is sealed exactly as [`Self::seal_with_registry`] seals it; when the
+    /// result still equals the checkpoint's sealed component byte for byte, the mask records
+    /// it as unchanged so the install keeps the checkpoint's live component rather than
+    /// taking an equal-value replacement. The composite binding signature and the sealed
+    /// capacity check cover the whole candidate either way, so the emitted state is
+    /// byte-identical to what [`Self::seal`] would produce for the same live components.
+    fn seal_from_checkpoint(
+        &self,
+        checkpoint: &SealedServiceState,
+        dirty: ComponentTracker,
+        revision: ratahq_store::SnapshotRevision,
+    ) -> Result<(SealedServiceState, ComponentTracker), ServiceError> {
+        let Self {
+            identity, custody, ..
+        } = self;
+        let mut unchanged = ComponentTracker::default();
+
+        let identity = if dirty.identity {
+            let sealed = identity.seal(custody.identity_snapshot())?;
+            unchanged.identity = sealed == checkpoint.identity;
+            sealed
+        } else {
+            unchanged.identity = true;
+            checkpoint.identity.clone()
+        };
+        let registry = if dirty.registry {
+            let sealed = self.registry.seal(custody.registry_snapshot())?;
+            unchanged.registry = sealed == checkpoint.registry;
+            sealed
+        } else {
+            unchanged.registry = true;
+            checkpoint.registry.clone()
+        };
+        let client_authority = if dirty.client_auth {
+            let mut bytes = Vec::new();
+            self.client_auth
+                .write_snapshot(&mut bytes)
+                .map_err(|error| ServiceError::StartRefused {
+                    detail: format!("the client authority did not serialize: {error}"),
+                })?;
+            unchanged.client_auth = bytes == checkpoint.client_authority;
+            bytes
+        } else {
+            unchanged.client_auth = true;
+            checkpoint.client_authority.clone()
+        };
+        let owner_grants = if dirty.owner_grants {
+            let mut bytes = Vec::with_capacity(self.owner_grants.serialized_len());
+            self.owner_grants
+                .write_snapshot(&mut bytes)
+                .map_err(|error| ServiceError::StartRefused {
+                    detail: format!("the owner grants did not serialize: {error}"),
+                })?;
+            unchanged.owner_grants = bytes == checkpoint.owner_grants;
+            bytes
+        } else {
+            unchanged.owner_grants = true;
+            checkpoint.owner_grants.clone()
+        };
+
+        let binding_signature_hex =
+            custody
+                .state_binding_signer()
+                .sign_message(&composite_binding_message(
+                    &identity.snapshot,
+                    &registry.snapshot,
+                    &client_authority,
+                    &owner_grants,
+                    revision,
+                ));
+
+        let candidate = SealedServiceState {
+            identity,
+            registry,
+            client_authority,
+            owner_grants,
+            binding_signature_hex,
+            revision,
+        };
+        // O(1) length summation over already-sealed bytes — exactly the budget
+        // `seal_with_registry` enforces before serializing, without metering a second pass.
+        candidate.check_capacity(crate::snapshot_capacity::MAX_AUTHORITY_BYTES)?;
+        Ok((candidate, unchanged))
+    }
+
     /// Reinstate any checkpoint originals captured in [`Self::staging_backup`], discarding the
     /// mutated working copies together with any transaction-local pending records.
     fn rollback_staging_backup(&mut self) {
@@ -796,20 +984,20 @@ impl RataHqService {
                 owner_grants,
             } = backup.components;
             if let Some(identity) = identity {
-                self.core.identity = identity;
+                self.identity = identity;
             }
             if let Some(registry) = registry {
-                self.core.registry = registry;
+                self.registry = registry;
             }
+            self.client_auth.discard_pending();
             if let Some(client_auth) = client_auth {
-                self.core.client_auth = client_auth;
+                self.client_auth = client_auth;
             }
-            self.discard_pending_contributions();
             if let Some(owner_grants) = owner_grants {
-                self.core.owner_grants = owner_grants;
+                self.owner_grants = owner_grants;
             }
         } else {
-            self.discard_pending_contributions();
+            self.client_auth.discard_pending();
         }
         self.pending_operation = None;
         self.dirty = ComponentTracker::default();
@@ -829,18 +1017,18 @@ impl RataHqService {
             .map(|backup| Box::new(backup.components))
             .unwrap_or_default();
         if let Some(identity) = components.identity.as_mut() {
-            std::mem::swap(&mut self.core.identity, identity);
+            std::mem::swap(&mut self.identity, identity);
         }
         if let Some(registry) = components.registry.as_mut() {
-            std::mem::swap(&mut self.core.registry, registry);
+            std::mem::swap(&mut self.registry, registry);
         }
         if let Some(client_auth) = components.client_auth.as_mut() {
-            std::mem::swap(&mut self.core.client_auth, client_auth);
+            std::mem::swap(&mut self.client_auth, client_auth);
         }
         if let Some(owner_grants) = components.owner_grants.as_mut() {
-            std::mem::swap(&mut self.core.owner_grants, owner_grants);
+            std::mem::swap(&mut self.owner_grants, owner_grants);
         }
-        self.discard_pending_contributions();
+        self.client_auth.discard_pending();
         self.pending_operation = None;
         self.dirty = ComponentTracker::default();
         components
@@ -884,23 +1072,23 @@ impl RataHqService {
         if !unchanged.identity
             && let Some(identity) = identity
         {
-            self.core.identity = identity;
+            self.identity = identity;
         }
         if !unchanged.registry
             && let Some(registry) = registry
         {
-            self.core.registry = registry;
+            self.registry = registry;
         }
-        self.discard_pending_contributions();
+        self.client_auth.discard_pending();
         if !unchanged.client_auth
             && let Some(client_auth) = client_auth
         {
-            self.core.client_auth = client_auth;
+            self.client_auth = client_auth;
         }
         if !unchanged.owner_grants
             && let Some(owner_grants) = owner_grants
         {
-            self.core.owner_grants = owner_grants;
+            self.owner_grants = owner_grants;
         }
         self.pending_operation = None;
         self.dirty = ComponentTracker::default();
@@ -913,10 +1101,10 @@ impl RataHqService {
     pub(crate) fn debug_components(&self) -> String {
         format!(
             "{:?}\n{:?}\n{:?}\n{:?}\n{:?}",
-            *self.core.identity,
-            *self.core.registry,
-            *self.core.client_auth,
-            *self.core.owner_grants,
+            self.identity,
+            self.registry,
+            self.client_auth,
+            self.owner_grants,
             self.pending_operation
         )
     }
@@ -954,11 +1142,12 @@ impl RataHqService {
             });
         }
 
-        let verified = VerifiedComposite::decode(&self.core.custody, sealed)?;
-        self.core.identity = Arc::new(verified.identity);
-        self.core.registry = Arc::new(verified.registry);
-        self.core.client_auth = Arc::new(verified.client_auth);
-        self.core.owner_grants = Arc::new(verified.owner_grants);
+        let verified = VerifiedComposite::decode(&self.custody, sealed)?;
+        self.identity = verified.identity;
+        self.registry = verified.registry;
+        self.client_auth.discard_pending();
+        self.client_auth = verified.client_auth;
+        self.owner_grants = verified.owner_grants;
         // Pending operation bytes are transaction-local and are never sealed into authority.
         self.pending_operation = None;
         self.dirty = ComponentTracker::default();
@@ -994,7 +1183,7 @@ impl RataHqService {
         head: Option<ratahq_store::ContributionChainHead>,
     ) -> Result<Self, ServiceError> {
         let service = Self::restore_sealed(config, sealed, current_revision)?;
-        service.core.verify_contribution_chain_head(head.as_ref())?;
+        service.verify_contribution_chain_head(head.as_ref())?;
         Ok(service)
     }
 
@@ -1038,19 +1227,17 @@ impl RataHqService {
         let (_, bootstrap) = IdentityRegister::new(config.operator, config.handle_key);
 
         Ok(Self {
-            core: ReadCore {
-                identity: Arc::new(verified.identity),
-                registry: Arc::new(verified.registry),
-                client_auth: Arc::new(verified.client_auth),
-                owner_grants: Arc::new(verified.owner_grants),
-                custody: Arc::new(custody),
-                contextual_evidence: contextual_evidence.map(Arc::new),
-                history_retention_seconds,
-            },
+            identity: verified.identity,
             bootstrap,
+            registry: verified.registry,
+            client_auth: verified.client_auth,
+            owner_grants: verified.owner_grants,
             pending_operation: None,
             dirty: ComponentTracker::default(),
             staging_backup: None,
+            custody,
+            contextual_evidence,
+            history_retention_seconds,
         })
     }
 }
@@ -1118,10 +1305,10 @@ impl VerifiedComposite {
 /// Untouched components remain `None` so staging never clones or decodes them.
 #[derive(Default)]
 pub(crate) struct LiveComponents {
-    pub identity: Option<Arc<IdentityRegister>>,
-    pub registry: Option<Arc<ApplicationRegistry>>,
-    pub client_auth: Option<Arc<ClientAuthAuthority>>,
-    pub owner_grants: Option<Arc<OwnerGrantAuthority>>,
+    pub identity: Option<IdentityRegister>,
+    pub registry: Option<ApplicationRegistry>,
+    pub client_auth: Option<ClientAuthAuthority>,
+    pub owner_grants: Option<OwnerGrantAuthority>,
 }
 
 fn decode_identity(
@@ -1337,6 +1524,13 @@ impl SealedServiceState {
     }
 }
 
+impl RataHqService {
+    /// Read-only view of the tenant and application registry.
+    pub fn registry(&self) -> &ApplicationRegistry {
+        &self.registry
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -1419,11 +1613,8 @@ mod tests {
             service.seal(EARLIER).unwrap().to_bytes().unwrap(),
             checkpoint
         );
-        assert_eq!(
-            service.core.client_authority().contribution_record_count(),
-            0
-        );
-        assert!(service.take_pending_contributions().is_empty());
+        assert_eq!(service.client_authority().contribution_record_count(), 0);
+        assert!(service.client_authority_mut().take_pending().is_empty());
     }
 
     #[test]
@@ -1449,11 +1640,8 @@ mod tests {
             service.seal(EARLIER).unwrap().to_bytes().unwrap(),
             checkpoint
         );
-        assert_eq!(
-            service.core.client_authority().contribution_record_count(),
-            0
-        );
-        assert!(service.take_pending_contributions().is_empty());
+        assert_eq!(service.client_authority().contribution_record_count(), 0);
+        assert!(service.client_authority_mut().take_pending().is_empty());
     }
 
     #[test]
@@ -1479,7 +1667,7 @@ mod tests {
             binding_signature_hex: second.binding_signature_hex.clone(),
             revision: second.revision,
         };
-        let error = match VerifiedComposite::decode(&provisioned_service.core.custody, &spliced) {
+        let error = match VerifiedComposite::decode(&provisioned_service.custody, &spliced) {
             Ok(_) => panic!("a spliced composite must not decode"),
             Err(error) => error,
         };
@@ -1487,8 +1675,8 @@ mod tests {
             matches!(error, ServiceError::StateBindingInvalid { .. }),
             "a spliced composite must not decode: {error:?}"
         );
-        VerifiedComposite::decode(&empty.core.custody, &first).unwrap();
-        VerifiedComposite::decode(&provisioned_service.core.custody, &second).unwrap();
+        VerifiedComposite::decode(&empty.custody, &first).unwrap();
+        VerifiedComposite::decode(&provisioned_service.custody, &second).unwrap();
 
         // The owner-grant component is bound independently: swapping only its bytes between
         // two same-key, same-revision snapshots refuses in both directions.
@@ -1523,7 +1711,7 @@ mod tests {
             .unwrap();
         let granted = provisioned_service.seal(EARLIER).unwrap();
         assert_ne!(granted.owner_grants, second.owner_grants);
-        VerifiedComposite::decode(&provisioned_service.core.custody, &granted).unwrap();
+        VerifiedComposite::decode(&provisioned_service.custody, &granted).unwrap();
         for (base, owner_grants) in [
             (&second, granted.owner_grants.clone()),
             (&granted, second.owner_grants.clone()),
@@ -1534,7 +1722,7 @@ mod tests {
             };
             assert!(
                 matches!(
-                    VerifiedComposite::decode(&provisioned_service.core.custody, &spliced),
+                    VerifiedComposite::decode(&provisioned_service.custody, &spliced),
                     Err(ServiceError::StateBindingInvalid { .. })
                 ),
                 "a spliced owner-grant component must not decode"
@@ -1549,7 +1737,7 @@ mod tests {
         let service = started();
         let mut sealed = service.seal(EARLIER).unwrap();
         let foreign = RataHqService::start(config_with([8u8; 32])).unwrap();
-        let error = match VerifiedComposite::decode(&foreign.core.custody, &sealed) {
+        let error = match VerifiedComposite::decode(&foreign.custody, &sealed) {
             Ok(_) => panic!("a foreign state binding key must not decode"),
             Err(error) => error,
         };
@@ -1557,7 +1745,7 @@ mod tests {
             matches!(error, ServiceError::StateBindingInvalid { .. }),
             "{error:?}"
         );
-        VerifiedComposite::decode(&service.core.custody, &sealed).unwrap();
+        VerifiedComposite::decode(&service.custody, &sealed).unwrap();
 
         // Even the configured key cannot authenticate the new tuple under the old domain.
         let mut old_domain = composite_binding_message(
@@ -1575,7 +1763,7 @@ mod tests {
                 .to_bytes(),
         );
         assert!(matches!(
-            VerifiedComposite::decode(&service.core.custody, &sealed),
+            VerifiedComposite::decode(&service.custody, &sealed),
             Err(ServiceError::StateBindingInvalid { .. })
         ));
     }
@@ -1644,7 +1832,7 @@ mod tests {
     fn remediation_persist_10_decoder_does_not_absorb_restore_freshness() {
         let service = started();
         let sealed = service.seal(EARLIER).unwrap();
-        VerifiedComposite::decode(&service.core.custody, &sealed).unwrap();
+        VerifiedComposite::decode(&service.custody, &sealed).unwrap();
         let error = RataHqService::restore_sealed(config(), &sealed, LATER).unwrap_err();
         assert!(
             matches!(error, ServiceError::StaleSealedState { .. }),
@@ -1657,7 +1845,7 @@ mod tests {
     fn remediation_persist_10_install_still_binds_expected_revision() {
         let mut service = started();
         let sealed = service.seal(EARLIER).unwrap();
-        VerifiedComposite::decode(&service.core.custody, &sealed).unwrap();
+        VerifiedComposite::decode(&service.custody, &sealed).unwrap();
         let error = service
             .install_sealed_candidate(&sealed, LATER)
             .unwrap_err();
@@ -1672,254 +1860,3 @@ mod tests {
 #[cfg(test)]
 #[path = "snapshot_capacity_tests.rs"]
 mod snapshot_capacity_tests;
-
-impl ReadCore {
-    /// The public verification halves of the service's keys, for an operator to record.
-    pub fn published_verification_keys(&self) -> crate::custody::PublishedVerificationKeys {
-        self.custody.published_verification_keys()
-    }
-
-    /// Return the service-held MAC key for the consumer history cursor domain. The API adapter
-    /// uses this narrow seam to authenticate opaque cursors across router rebuilds and replicas;
-    /// the key is derived from stable operator custody and is never part of a wire response.
-    pub fn consumer_history_cursor_mac(&self) -> ConsumerHistoryCursorMac {
-        self.custody.history_cursor_mac()
-    }
-
-    pub(crate) fn client_authority(&self) -> &ClientAuthAuthority {
-        &self.client_auth
-    }
-
-    pub(crate) fn owner_grants(&self) -> &OwnerGrantAuthority {
-        &self.owner_grants
-    }
-
-    pub(crate) fn history_retention_seconds(&self) -> u64 {
-        self.history_retention_seconds
-    }
-
-    /// The held custody, so the derivation fetch can sign manifests under the per-tenant
-    /// governor and the catalog can build its key registry at prepare time.
-    pub(crate) fn custody(&self) -> &ServiceCustody {
-        &self.custody
-    }
-
-    /// The established governed derivation catalog, when evidence custody or catalog was
-    /// configured at start. `None` means the derivation boundary serves nothing.
-    pub(crate) fn contextual_evidence(
-        &self,
-    ) -> Option<&crate::contextual_evidence::ContextualEvidence> {
-        self.contextual_evidence.as_deref()
-    }
-
-    pub(crate) fn verify_contribution_chain_head(
-        &self,
-        head: Option<&ratahq_store::ContributionChainHead>,
-    ) -> Result<(), ServiceError> {
-        self.client_auth
-            .verify_contribution_chain_head(head)
-            .map_err(|error| ServiceError::StartRefused {
-                detail: format!(
-                    "the contribution ledger does not match its sealed authority: {error}"
-                ),
-            })
-    }
-
-    /// Read-only view of the identity register.
-    pub fn identity(&self) -> &IdentityRegister {
-        &self.identity
-    }
-
-    /// A detached registry copy for staging typed genesis without exposing pending state.
-    pub(crate) fn registry_checkpoint(&self) -> ApplicationRegistry {
-        self.registry.as_ref().clone()
-    }
-
-    /// Seal all authoritative state under the service's own keys.
-    ///
-    /// Component signatures and a composite binding authenticate all authoritative bytes.
-    ///
-    /// `revision` is the durable store revision this state is anchored to — the one the caller
-    /// last read from or wrote to the store. It is a field of the signed binding, not metadata
-    /// beside it, so restore can refuse a sealed state whose revision is not current: the
-    /// signature proves the four components and this revision were sealed as one.
-    pub fn seal(
-        &self,
-        revision: ratahq_store::SnapshotRevision,
-    ) -> Result<SealedServiceState, ServiceError> {
-        self.seal_with_registry(&self.registry, revision)
-    }
-
-    /// Count canonical authority bytes without cloning the growing collections. Identity,
-    /// registry and client authority are metered together against `limit`; the owner-grant
-    /// component's exact length comes from its O(1) ledger and is bounded separately by
-    /// [`crate::snapshot_capacity::OWNER_GRANT_PARTITION_BYTES`], so neither budget can crowd
-    /// out the other. The returned total covers all four components — the exact raw payload
-    /// the seal would publish — and never exceeds the hard publication bound.
-    pub(crate) fn check_snapshot_capacity(
-        &self,
-        registry: &ApplicationRegistry,
-        limit: usize,
-    ) -> Result<usize, ServiceError> {
-        let mut budget = crate::snapshot_capacity::Budget::new(limit);
-        let result = (|| {
-            self.identity.write_snapshot(&mut budget)?;
-            registry.write_snapshot(&mut budget)?;
-            self.client_auth.write_snapshot(&mut budget)
-        })();
-        result.map_err(|_: serde_json::Error| crate::snapshot_capacity::refused(limit))?;
-        let owner_grants = self.owner_grants.serialized_len();
-        if owner_grants > crate::snapshot_capacity::OWNER_GRANT_PARTITION_BYTES {
-            return Err(crate::snapshot_capacity::refused(
-                crate::snapshot_capacity::OWNER_GRANT_PARTITION_BYTES,
-            ));
-        }
-        budget
-            .used()
-            .checked_add(owner_grants)
-            .filter(|total| *total <= crate::snapshot_capacity::MAX_AUTHORITY_BYTES)
-            .ok_or_else(|| {
-                crate::snapshot_capacity::refused(crate::snapshot_capacity::MAX_AUTHORITY_BYTES)
-            })
-    }
-
-    /// Seal a detached registry candidate together with every other authoritative component.
-    pub(crate) fn seal_with_registry(
-        &self,
-        registry: &ApplicationRegistry,
-        revision: ratahq_store::SnapshotRevision,
-    ) -> Result<SealedServiceState, ServiceError> {
-        self.check_snapshot_capacity(registry, crate::snapshot_capacity::MAX_AUTHORITY_BYTES)?;
-        let Self {
-            identity, custody, ..
-        } = self;
-
-        let identity_sealed = identity.seal(custody.identity_snapshot())?;
-        let registry_sealed = registry.seal(custody.registry_snapshot())?;
-        let mut client_authority = Vec::new();
-        self.client_auth
-            .write_snapshot(&mut client_authority)
-            .map_err(|error| ServiceError::StartRefused {
-                detail: format!("the client authority did not serialize: {error}"),
-            })?;
-        let mut owner_grants = Vec::with_capacity(self.owner_grants.serialized_len());
-        self.owner_grants
-            .write_snapshot(&mut owner_grants)
-            .map_err(|error| ServiceError::StartRefused {
-                detail: format!("the owner grants did not serialize: {error}"),
-            })?;
-
-        let binding_signature_hex =
-            custody
-                .state_binding_signer()
-                .sign_message(&composite_binding_message(
-                    &identity_sealed.snapshot,
-                    &registry_sealed.snapshot,
-                    &client_authority,
-                    &owner_grants,
-                    revision,
-                ));
-
-        Ok(SealedServiceState {
-            identity: identity_sealed,
-            registry: registry_sealed,
-            client_authority,
-            owner_grants,
-            binding_signature_hex,
-            revision,
-        })
-    }
-
-    /// Seal the live components as one candidate, reusing the checkpoint's signed bytes for
-    /// every component `dirty` proves was not touched by the command.
-    ///
-    /// A dirty component is sealed exactly as [`Self::seal_with_registry`] seals it; when the
-    /// result still equals the checkpoint's sealed component byte for byte, the mask records
-    /// it as unchanged so the install keeps the checkpoint's live component rather than
-    /// taking an equal-value replacement. The composite binding signature and the sealed
-    /// capacity check cover the whole candidate either way, so the emitted state is
-    /// byte-identical to what [`Self::seal`] would produce for the same live components.
-    fn seal_from_checkpoint(
-        &self,
-        checkpoint: &SealedServiceState,
-        dirty: ComponentTracker,
-        revision: ratahq_store::SnapshotRevision,
-    ) -> Result<(SealedServiceState, ComponentTracker), ServiceError> {
-        let Self {
-            identity, custody, ..
-        } = self;
-        let mut unchanged = ComponentTracker::default();
-
-        let identity = if dirty.identity {
-            let sealed = identity.seal(custody.identity_snapshot())?;
-            unchanged.identity = sealed == checkpoint.identity;
-            sealed
-        } else {
-            unchanged.identity = true;
-            checkpoint.identity.clone()
-        };
-        let registry = if dirty.registry {
-            let sealed = self.registry.seal(custody.registry_snapshot())?;
-            unchanged.registry = sealed == checkpoint.registry;
-            sealed
-        } else {
-            unchanged.registry = true;
-            checkpoint.registry.clone()
-        };
-        let client_authority = if dirty.client_auth {
-            let mut bytes = Vec::new();
-            self.client_auth
-                .write_snapshot(&mut bytes)
-                .map_err(|error| ServiceError::StartRefused {
-                    detail: format!("the client authority did not serialize: {error}"),
-                })?;
-            unchanged.client_auth = bytes == checkpoint.client_authority;
-            bytes
-        } else {
-            unchanged.client_auth = true;
-            checkpoint.client_authority.clone()
-        };
-        let owner_grants = if dirty.owner_grants {
-            let mut bytes = Vec::with_capacity(self.owner_grants.serialized_len());
-            self.owner_grants
-                .write_snapshot(&mut bytes)
-                .map_err(|error| ServiceError::StartRefused {
-                    detail: format!("the owner grants did not serialize: {error}"),
-                })?;
-            unchanged.owner_grants = bytes == checkpoint.owner_grants;
-            bytes
-        } else {
-            unchanged.owner_grants = true;
-            checkpoint.owner_grants.clone()
-        };
-
-        let binding_signature_hex =
-            custody
-                .state_binding_signer()
-                .sign_message(&composite_binding_message(
-                    &identity.snapshot,
-                    &registry.snapshot,
-                    &client_authority,
-                    &owner_grants,
-                    revision,
-                ));
-
-        let candidate = SealedServiceState {
-            identity,
-            registry,
-            client_authority,
-            owner_grants,
-            binding_signature_hex,
-            revision,
-        };
-        // O(1) length summation over already-sealed bytes — exactly the budget
-        // `seal_with_registry` enforces before serializing, without metering a second pass.
-        candidate.check_capacity(crate::snapshot_capacity::MAX_AUTHORITY_BYTES)?;
-        Ok((candidate, unchanged))
-    }
-
-    /// Read-only view of the tenant and application registry.
-    pub fn registry(&self) -> &ApplicationRegistry {
-        &self.registry
-    }
-}

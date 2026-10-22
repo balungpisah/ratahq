@@ -553,15 +553,14 @@ impl PostgresStore {
     ) -> Result<Option<StoredServiceSnapshot>, StoreError> {
         // Writer pool: this is the single writer's start-up read and its exact readback after
         // an unacknowledged write, which must not queue behind concurrent Passport reads.
-        let row = sqlx::query(
+        let snap_q = sqlx::query(
             "SELECT CASE WHEN octet_length(snapshot_bytes) <= $2 THEN snapshot_bytes END AS snapshot_bytes, \
              snapshot_sha256, revision FROM service_snapshots WHERE operator_principal = $1",
         )
         .bind(operator.as_str())
-        .bind(ratahq_store::MAX_SERVICE_SNAPSHOT_BYTES as i64)
-        .fetch_optional(&self.writer)
-        .await
-        .map_err(read_failed)?;
+        .bind(ratahq_store::MAX_SERVICE_SNAPSHOT_BYTES as i64);
+        let row = crate::diag::rd_fetch!(self, "wr", "snap", snap_q, fetch_optional)
+            .map_err(read_failed)?;
         let Some(row) = row else {
             return Ok(None);
         };
@@ -757,7 +756,7 @@ impl PostgresStore {
                 })
             })
             .transpose()?;
-        let rows = sqlx::query(
+        let list_q = sqlx::query(
             "SELECT client_id, application_id, tenant_id, api_major, operation_kind,
                     idempotency_key, operation_id, semantic_fingerprint_sha256,
                     created_at_unix_seconds, result_bytes, result_sha256
@@ -771,10 +770,9 @@ impl PostgresStore {
         .bind(operator.as_str())
         .bind(after_created_at)
         .bind(after_operation_id)
-        .bind(i64::from(limit))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(read_failed)?;
+        .bind(i64::from(limit));
+        let rows = crate::diag::rd_fetch!(self, "srv", "olist", list_q, fetch_all)
+            .map_err(read_failed)?;
         rows.into_iter()
             .map(|row| {
                 let key = OperationKey {
@@ -798,7 +796,7 @@ impl PostgresStore {
         check_operation_key(key)?;
         // Writer pool: the idempotency pre-check and exact readback of the single writer.
         // Receipt reads by opaque id (`get_operation_by_id`) stay on the serving pool.
-        let row = sqlx::query(
+        let oprec_q = sqlx::query(
             "SELECT operation_id, semantic_fingerprint_sha256, created_at_unix_seconds, result_bytes, result_sha256 \
              FROM operations WHERE operator_principal = $1 AND client_id = $2 AND application_id = $3 AND tenant_id = $4 \
              AND api_major = $5 AND operation_kind = $6 AND idempotency_key = $7",
@@ -809,10 +807,9 @@ impl PostgresStore {
         .bind(&key.tenant_id)
         .bind(&key.api_major)
         .bind(&key.operation_kind)
-        .bind(&key.idempotency_key)
-        .fetch_optional(&self.writer)
-        .await
-        .map_err(read_failed)?;
+        .bind(&key.idempotency_key);
+        let row = crate::diag::rd_fetch!(self, "wr", "oprec", oprec_q, fetch_optional)
+            .map_err(read_failed)?;
         let Some(row) = row else {
             return Ok(None);
         };
@@ -825,16 +822,15 @@ impl PostgresStore {
         operation_id: &str,
     ) -> Result<Option<OperationRecord>, StoreError> {
         check_store_key(operation_id, "operation id")?;
-        let row = sqlx::query(
+        let rcpt_q = sqlx::query(
             "SELECT client_id, application_id, tenant_id, api_major, operation_kind, idempotency_key, \
              operation_id, semantic_fingerprint_sha256, created_at_unix_seconds, result_bytes, result_sha256 \
              FROM operations WHERE operator_principal = $1 AND operation_id = $2",
         )
         .bind(operator.as_str())
-        .bind(operation_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(read_failed)?;
+        .bind(operation_id);
+        let row = crate::diag::rd_fetch!(self, "srv", "rcpt", rcpt_q, fetch_optional)
+            .map_err(read_failed)?;
         let Some(row) = row else {
             return Ok(None);
         };

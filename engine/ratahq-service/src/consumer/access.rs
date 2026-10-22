@@ -2,7 +2,7 @@ use super::{SUBMISSION_SCOPE, operation::consumer_refusal};
 use crate::{
     client_auth::{AuthorizedWorkload, ClientAssertionRequest, TokenEntropy, TokenOutcome},
     error::ServiceError,
-    service::{RataHqService, ReadCore},
+    service::RataHqService,
 };
 use ratahq_tenancy::{
     domain::{CredentialReference, UnixSeconds},
@@ -10,46 +10,6 @@ use ratahq_tenancy::{
 };
 
 impl RataHqService {
-    /// Read-only preverification against the owning service's live authority.
-    pub fn preverify_client_assertion(
-        &self,
-        request: ClientAssertionRequest<'_>,
-        now: u64,
-    ) -> Result<(), ServiceError> {
-        self.core.preverify_client_assertion(request, now)
-    }
-
-    /// Authorize against the owning service's live authority.
-    pub fn authorize(
-        &self,
-        token: &str,
-        scope: &str,
-        now: u64,
-    ) -> Result<AuthorizedWorkload, ServiceError> {
-        self.core.authorize(token, scope, now)
-    }
-
-    /// Authenticate and issue a short-lived opaque token as one state transition. A caller must
-    /// run this through `PersistedService::commit` before returning the token.
-    pub fn exchange_client_assertion(
-        &mut self,
-        request: ClientAssertionRequest<'_>,
-        entropy: TokenEntropy,
-        now: u64,
-    ) -> Result<TokenOutcome, ServiceError> {
-        crate::client_auth::validate_consumer_identifier(request.client_id)?;
-        self.core
-            .require_serving_registration(request.client_id, now)?;
-        let authenticated = self
-            .client_authority_mut()
-            .authenticate_registered(request, now)?;
-        Ok(self
-            .client_authority_mut()
-            .issue_registered_token(&authenticated, entropy, now)?)
-    }
-}
-
-impl ReadCore {
     /// Read-only token-exchange filter: the same registration, serving, and assertion checks
     /// as `exchange_client_assertion` without replay capacity, mutation, or sealing. A caller
     /// may refuse early on its error; success authorizes nothing.
@@ -61,6 +21,24 @@ impl ReadCore {
         crate::client_auth::validate_consumer_identifier(request.client_id)?;
         self.require_serving_registration(request.client_id, now)?;
         Ok(self.client_authority().preverify_registered(request, now)?)
+    }
+
+    /// Authenticate and issue a short-lived opaque token as one state transition. A caller must
+    /// run this through `PersistedService::commit` before returning the token.
+    pub fn exchange_client_assertion(
+        &mut self,
+        request: ClientAssertionRequest<'_>,
+        entropy: TokenEntropy,
+        now: u64,
+    ) -> Result<TokenOutcome, ServiceError> {
+        crate::client_auth::validate_consumer_identifier(request.client_id)?;
+        self.require_serving_registration(request.client_id, now)?;
+        let authenticated = self
+            .client_authority_mut()
+            .authenticate_registered(request, now)?;
+        Ok(self
+            .client_authority_mut()
+            .issue_registered_token(&authenticated, entropy, now)?)
     }
 
     pub(super) fn check_frozen_workload(
@@ -98,11 +76,7 @@ impl ReadCore {
         Ok(registration_client)
     }
 
-    pub(crate) fn require_serving_registration(
-        &self,
-        client_id: &str,
-        now: u64,
-    ) -> Result<(), ServiceError> {
+    fn require_serving_registration(&self, client_id: &str, now: u64) -> Result<(), ServiceError> {
         let registration =
             self.client_authority()
                 .registration(client_id)

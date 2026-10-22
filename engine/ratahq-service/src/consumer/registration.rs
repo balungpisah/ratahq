@@ -21,7 +21,7 @@ use crate::{
         StoredRegistrationDecision, StoredRegistrationRequest, WorkloadGrant,
     },
     error::ServiceError,
-    service::{RataHqService, ReadCore},
+    service::RataHqService,
 };
 use ratahq_engine::{
     AdmissionPolicySet, AuthorityGroup, AuthorityGroupId, AuthorityPolicy, ControllerId,
@@ -195,6 +195,68 @@ pub struct RegistrationRequestListView {
 }
 
 impl RataHqService {
+    pub(crate) fn prepare_registration_filing(
+        &self,
+        presented_token: &str,
+        command: RegistrationFilingCommand,
+        now: u64,
+    ) -> Result<PreparedConsumerOperation<RegistrationFilingCommand>, ServiceError> {
+        check_command(&command.idempotency_key, &command)?;
+        validate_registration_application_id(&command.application_id)?;
+        if crate::client_auth::validate_consumer_identifier(&command.key_id).is_err() {
+            return consumer_refusal(
+                "registration-request-invalid",
+                "key identifier is not canonical",
+            );
+        }
+        if VerifyingKey::from_bytes(&command.verifying_key).is_err() {
+            return consumer_refusal(
+                "registration-request-invalid",
+                "verifying key is not a valid ed25519 point",
+            );
+        }
+        if !crate::client_auth::valid_registration_text(
+            &command.contact,
+            MAX_REGISTRATION_CONTACT_BYTES,
+        ) {
+            return consumer_refusal(
+                "registration-request-invalid",
+                "contact must be non-empty, bounded text without control characters",
+            );
+        }
+        if command.subjects.is_empty() || command.subjects.len() > MAX_REGISTRATION_SUBJECTS {
+            return consumer_refusal(
+                "registration-request-invalid",
+                "subjects must name one to eight entries",
+            );
+        }
+        {
+            let mut seen = BTreeSet::new();
+            for subject in &command.subjects {
+                if crate::client_auth::validate_consumer_identifier(subject).is_err()
+                    || !seen.insert(subject)
+                {
+                    return consumer_refusal(
+                        "registration-request-invalid",
+                        "subject identifiers must be canonical and unique",
+                    );
+                }
+            }
+        }
+        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
+        let intent = ConsumerOperationIntent::new(
+            workload,
+            RegistrationFilingResult::OPERATION_KIND,
+            &command.idempotency_key,
+            fingerprint(&command)?,
+        );
+        Ok(PreparedConsumerOperation {
+            command,
+            intent,
+            replay_fingerprint: Some(registration_filing_fingerprint_with_created_at),
+        })
+    }
+
     pub(crate) fn file_registration_request(
         &mut self,
         prepared: PreparedConsumerOperation<RegistrationFilingCommand>,
@@ -208,7 +270,6 @@ impl RataHqService {
         self.client_authority_mut()
             .prune_lapsed_registration_requests(now);
         if self
-            .core
             .client_authority()
             .application_registered(&command.application_id)
         {
@@ -218,7 +279,6 @@ impl RataHqService {
             );
         }
         if self
-            .core
             .client_authority()
             .pending_registration_request_for_application(&command.application_id)
         {
@@ -227,10 +287,7 @@ impl RataHqService {
                 "application identifier already has a pending request",
             );
         }
-        if self
-            .core
-            .client_authority()
-            .pending_registration_request_count()
+        if self.client_authority().pending_registration_request_count()
             >= MAX_PENDING_REGISTRATION_REQUESTS
         {
             return consumer_refusal(
@@ -276,8 +333,7 @@ impl RataHqService {
             filed_at_unix_seconds: now,
             pending_expires_at_unix_seconds: now
                 .saturating_add(PENDING_REGISTRATION_REQUEST_TTL_SECONDS),
-            retention_deadline_unix_seconds: now
-                .saturating_add(self.core.history_retention_seconds()),
+            retention_deadline_unix_seconds: now.saturating_add(self.history_retention_seconds()),
             provenance: "atomic-operation".to_owned(),
             coverage_revision: 0,
             decision: None,
@@ -285,6 +341,53 @@ impl RataHqService {
         let view = store_view(self, intent, command.created_at_unix_seconds, now, result)?;
         self.stage_registration_archive(archive)?;
         Ok(view)
+    }
+
+    pub(crate) fn prepare_registration_decision(
+        &self,
+        presented_token: &str,
+        command: RegistrationDecisionCommand,
+        now: u64,
+    ) -> Result<PreparedConsumerOperation<RegistrationDecisionCommand>, ServiceError> {
+        check_command(&command.idempotency_key, &command)?;
+        if crate::client_auth::validate_consumer_identifier(&command.request_id).is_err() {
+            return consumer_refusal(
+                "registration-decision-invalid",
+                "request identifier is not canonical",
+            );
+        }
+        if command.reason.as_ref().is_some_and(|reason| {
+            !crate::client_auth::valid_registration_text(reason, MAX_REGISTRATION_REASON_BYTES)
+        }) {
+            return consumer_refusal(
+                "registration-decision-invalid",
+                "decision reason must be non-empty, bounded text without control characters",
+            );
+        }
+        if command.decision == RegistrationDecision::Refuse && command.reason.is_none() {
+            return consumer_refusal(
+                "registration-decision-invalid",
+                "a refusal must record a reason",
+            );
+        }
+        if OperatorPrincipal::new(&command.operator_principal).is_err() {
+            return Err(ServiceError::StartRefused {
+                detail: "service operator principal is not configured".to_owned(),
+            });
+        }
+        let manager = self.authorize(presented_token, MANAGEMENT_SCOPE, now)?;
+        self.registration_request_for_tenant(&command.request_id, &manager.tenant_id, now)?;
+        let intent = ConsumerOperationIntent::new(
+            manager,
+            RegistrationDecisionResult::OPERATION_KIND,
+            &command.idempotency_key,
+            fingerprint(&command)?,
+        );
+        Ok(PreparedConsumerOperation {
+            command,
+            intent,
+            replay_fingerprint: Some(registration_decision_fingerprint_with_created_at),
+        })
     }
 
     pub(crate) fn decide_registration_request(
@@ -300,10 +403,9 @@ impl RataHqService {
         self.client_authority_mut()
             .prune_lapsed_registration_requests(now);
         let stored = self
-            .core
             .registration_request_for_tenant(&command.request_id, &intent.workload.tenant_id, now)?
             .cloned()
-            .ok_or_else(ReadCore::registration_request_not_found)?;
+            .ok_or_else(Self::registration_request_not_found)?;
         if let Some(previous) = stored.decision.as_ref() {
             let same = (previous.approved && command.decision == RegistrationDecision::Approve)
                 || (!previous.approved && command.decision == RegistrationDecision::Refuse);
@@ -347,7 +449,6 @@ impl RataHqService {
         let archive = ratahq_store::RegistrationArchiveRecord {
             operator_principal: String::new(),
             scope_tenant_id: self
-                .core
                 .client_authority()
                 .registration(&stored.filed_by_client_id)
                 .map(|registration| registration.tenant_id.clone()),
@@ -361,8 +462,7 @@ impl RataHqService {
             pending_expires_at_unix_seconds: stored
                 .filed_at_unix_seconds
                 .saturating_add(PENDING_REGISTRATION_REQUEST_TTL_SECONDS),
-            retention_deadline_unix_seconds: now
-                .saturating_add(self.core.history_retention_seconds()),
+            retention_deadline_unix_seconds: now.saturating_add(self.history_retention_seconds()),
             provenance: "atomic-operation".to_owned(),
             coverage_revision: 0,
             decision: Some(ratahq_store::RegistrationArchiveDecision {
@@ -409,7 +509,6 @@ impl RataHqService {
         let manager = &intent.workload;
         // Re-checked at decision time: a package onboarding may have landed after filing.
         if self
-            .core
             .client_authority()
             .application_registered(&stored.application_id)
         {
@@ -421,21 +520,15 @@ impl RataHqService {
         let client_id = format!("client-{}", stored.application_id);
         let workload_id = format!("workload-{}", stored.application_id);
         let credential_reference = format!("credential-{}", stored.application_id);
-        if self
-            .core
-            .client_authority()
-            .registration(&client_id)
-            .is_some()
-        {
+        if self.client_authority().registration(&client_id).is_some() {
             return consumer_refusal(
                 "client_registration_conflict",
                 "derived client identifier is already registered",
             );
         }
         // Approving past replay/token capacity would seal a state the next boot refuses.
-        let eligible = self.core.client_authority().eligible_client_count();
+        let eligible = self.client_authority().eligible_client_count();
         if self
-            .core
             .client_authority()
             .replay_token_capacity()
             .is_none_or(|capacity| eligible.saturating_add(1) > capacity)
@@ -446,7 +539,6 @@ impl RataHqService {
             );
         }
         let manager_registration = self
-            .core
             .client_authority()
             .registration(&manager.client_id)
             .cloned()
@@ -454,7 +546,6 @@ impl RataHqService {
                 detail: "approving manager registration is missing".to_owned(),
             })?;
         let manager_grant = self
-            .core
             .client_authority()
             .grant(&manager.client_id)
             .cloned()
@@ -478,7 +569,6 @@ impl RataHqService {
         let manager_application_id = ApplicationId::new(manager.application_id.clone())?;
         let (quota_ceilings, residency_profile, assurance_tier, effective_policy_version) = {
             let manager_application = self
-                .core
                 .registry()
                 .application(&manager_application_id)
                 .ok_or_else(|| ServiceError::StartRefused {
@@ -635,8 +725,7 @@ impl RataHqService {
         let archive = ratahq_store::RegistrationArchiveRecord {
             operator_principal: String::new(),
             scope_tenant_id: decision.tenant_id.clone().or_else(|| {
-                self.core
-                    .client_authority()
+                self.client_authority()
                     .registration(&stored.filed_by_client_id)
                     .map(|registration| registration.tenant_id.clone())
             }),
@@ -650,8 +739,7 @@ impl RataHqService {
             pending_expires_at_unix_seconds: stored
                 .filed_at_unix_seconds
                 .saturating_add(PENDING_REGISTRATION_REQUEST_TTL_SECONDS),
-            retention_deadline_unix_seconds: now
-                .saturating_add(self.core.history_retention_seconds()),
+            retention_deadline_unix_seconds: now.saturating_add(self.history_retention_seconds()),
             provenance: "atomic-operation".to_owned(),
             coverage_revision: 0,
             decision: Some(ratahq_store::RegistrationArchiveDecision {
@@ -682,117 +770,6 @@ impl RataHqService {
         let view = store_view(self, intent, command.created_at_unix_seconds, now, result)?;
         self.stage_registration_archive(archive)?;
         Ok(view)
-    }
-}
-
-impl ReadCore {
-    pub(crate) fn prepare_registration_filing(
-        &self,
-        presented_token: &str,
-        command: RegistrationFilingCommand,
-        now: u64,
-    ) -> Result<PreparedConsumerOperation<RegistrationFilingCommand>, ServiceError> {
-        check_command(&command.idempotency_key, &command)?;
-        validate_registration_application_id(&command.application_id)?;
-        if crate::client_auth::validate_consumer_identifier(&command.key_id).is_err() {
-            return consumer_refusal(
-                "registration-request-invalid",
-                "key identifier is not canonical",
-            );
-        }
-        if VerifyingKey::from_bytes(&command.verifying_key).is_err() {
-            return consumer_refusal(
-                "registration-request-invalid",
-                "verifying key is not a valid ed25519 point",
-            );
-        }
-        if !crate::client_auth::valid_registration_text(
-            &command.contact,
-            MAX_REGISTRATION_CONTACT_BYTES,
-        ) {
-            return consumer_refusal(
-                "registration-request-invalid",
-                "contact must be non-empty, bounded text without control characters",
-            );
-        }
-        if command.subjects.is_empty() || command.subjects.len() > MAX_REGISTRATION_SUBJECTS {
-            return consumer_refusal(
-                "registration-request-invalid",
-                "subjects must name one to eight entries",
-            );
-        }
-        {
-            let mut seen = BTreeSet::new();
-            for subject in &command.subjects {
-                if crate::client_auth::validate_consumer_identifier(subject).is_err()
-                    || !seen.insert(subject)
-                {
-                    return consumer_refusal(
-                        "registration-request-invalid",
-                        "subject identifiers must be canonical and unique",
-                    );
-                }
-            }
-        }
-        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
-        let intent = ConsumerOperationIntent::new(
-            workload,
-            RegistrationFilingResult::OPERATION_KIND,
-            &command.idempotency_key,
-            fingerprint(&command)?,
-        );
-        Ok(PreparedConsumerOperation {
-            command,
-            intent,
-            replay_fingerprint: Some(registration_filing_fingerprint_with_created_at),
-        })
-    }
-
-    pub(crate) fn prepare_registration_decision(
-        &self,
-        presented_token: &str,
-        command: RegistrationDecisionCommand,
-        now: u64,
-    ) -> Result<PreparedConsumerOperation<RegistrationDecisionCommand>, ServiceError> {
-        check_command(&command.idempotency_key, &command)?;
-        if crate::client_auth::validate_consumer_identifier(&command.request_id).is_err() {
-            return consumer_refusal(
-                "registration-decision-invalid",
-                "request identifier is not canonical",
-            );
-        }
-        if command.reason.as_ref().is_some_and(|reason| {
-            !crate::client_auth::valid_registration_text(reason, MAX_REGISTRATION_REASON_BYTES)
-        }) {
-            return consumer_refusal(
-                "registration-decision-invalid",
-                "decision reason must be non-empty, bounded text without control characters",
-            );
-        }
-        if command.decision == RegistrationDecision::Refuse && command.reason.is_none() {
-            return consumer_refusal(
-                "registration-decision-invalid",
-                "a refusal must record a reason",
-            );
-        }
-        if OperatorPrincipal::new(&command.operator_principal).is_err() {
-            return Err(ServiceError::StartRefused {
-                detail: "service operator principal is not configured".to_owned(),
-            });
-        }
-        let manager = self.authorize(presented_token, MANAGEMENT_SCOPE, now)?;
-        self.registration_request_for_tenant(&command.request_id, &manager.tenant_id, now)?;
-        let intent = ConsumerOperationIntent::new(
-            manager,
-            RegistrationDecisionResult::OPERATION_KIND,
-            &command.idempotency_key,
-            fingerprint(&command)?,
-        );
-        Ok(PreparedConsumerOperation {
-            command,
-            intent,
-            replay_fingerprint: Some(registration_decision_fingerprint_with_created_at),
-        })
     }
 
     fn registration_request_belongs_to_tenant(

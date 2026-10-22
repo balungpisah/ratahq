@@ -1,9 +1,8 @@
 //! Supported `/api/v1` consumer transport.
 //!
-//! Handlers decode bounded HTTP values and call exactly one authority operation. Writes and
-//! `/api/v1/token` acquire the one durable owning service under its mutex; ordinary reads
-//! clone the last durably installed published authority without it. They never reach the
-//! engine, store, custody material, maintenance token, or authority records directly.
+//! Handlers decode bounded HTTP values, acquire the one durable owning service, and call exactly
+//! one service operation. They never reach the engine, store, custody material, maintenance
+//! token, or authority records directly.
 
 use std::{
     sync::Arc,
@@ -20,8 +19,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ratahq_service::{
-    ConsumerHistoryCursorMac, PersistedService, ReadAuthority, ReadAuthorityHandle,
-    RegistrationDecision, ServiceError,
+    ConsumerHistoryCursorMac, PersistedService, RegistrationDecision, ServiceError,
     client_auth::{CLIENT_ASSERTION_TYPE, ClientAssertionRequest, ClientAuthError, TokenEntropy},
     consumer::{
         BusinessHistoryPageView, BusinessHistoryRequest as ServiceHistoryRequest, MANAGEMENT_SCOPE,
@@ -71,8 +69,6 @@ struct Mutations {
     closed: std::sync::atomic::AtomicBool,
     failed: std::sync::atomic::AtomicBool,
     tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
-    /// Wakes reads waiting on local publication once supervision becomes terminal.
-    terminal: tokio::sync::Notify,
 }
 
 impl Mutations {
@@ -82,32 +78,13 @@ impl Mutations {
                 .store(true, std::sync::atomic::Ordering::Release);
             self.closed
                 .store(true, std::sync::atomic::Ordering::Release);
-            self.terminal.notify_waiters();
             telemetry::log(telemetry::Level::Error, "mutation-task-failed", &[]);
         }
     }
-
-    fn is_terminal(&self) -> bool {
-        self.failed.load(std::sync::atomic::Ordering::Acquire)
-            || self.closed.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    /// Resolve once supervision has failed or closed. The waiter is registered before the
-    /// flags are checked, so a terminal transition between the two cannot be missed.
-    async fn terminated(&self) {
-        let notified = self.terminal.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if self.is_terminal() {
-            return;
-        }
-        notified.await;
-    }
 }
 
-// The callback only borrows the service. Ownership remains outside its timeout, so an
-// unsettled mutation publishes failed/closed before releasing the mutex to a queued writer.
-// Reads can serve the last publication until that shared supervisor fence is raised.
+// The callback only borrows the service. Ownership remains outside its timeout, so even a
+// staging panic/deadline/abort publishes failure BEFORE any queued reader/writer can acquire it.
 struct MutationOwner<S: Store> {
     supervisor: std::sync::Weak<Mutations>,
     service: tokio::sync::OwnedMutexGuard<PersistedService<S>>,
@@ -124,7 +101,6 @@ impl<S: Store> Drop for MutationOwner<S> {
                 supervisor
                     .failed
                     .store(true, std::sync::atomic::Ordering::Release);
-                supervisor.terminal.notify_waiters();
             }
             telemetry::log(telemetry::Level::Error, "mutation-task-unsettled", &[]);
         }
@@ -171,9 +147,8 @@ pub const MAX_TOKEN_BODY_BYTES: usize = 16 * 1024;
 /// envelope so a proof at that documented ceiling is not rejected before proof validation.
 pub const MAX_STATUS_BODY_BYTES: usize = 32 * 1024;
 pub const MAX_COMMAND_BODY_BYTES: usize = 1024 * 1024;
-/// Bound on waiting for the one owning-service mutex (writes and token exchanges) or a
-/// bounded read slot. Mutation authorization time is sampled only after the lock wait
-/// succeeds, so a queued writer cannot use a pre-wait clock.
+/// Bound on waiting for the one owning-service mutex. Authorization time is sampled only after
+/// this wait succeeds, so a queued request cannot use a pre-wait clock.
 pub const SERVICE_LOCK_WAIT: Duration = Duration::from_secs(30);
 /// Unauthenticated token exchanges admitted at once; each queues on the one owning-service mutex.
 /// Excess exchanges are refused immediately with the registered 429 issuance-capacity problem
@@ -198,13 +173,13 @@ pub const MAX_CONCURRENT_PASSPORT_READS: usize = 16;
 /// Upper bound on one consumer request, including reading its body. The slowest healthy
 /// write stacks all three constructed bounds: body arrival (`BODY_READ_TIMEOUT`, 15 s),
 /// one service-lock wait (`SERVICE_LOCK_WAIT`, 30 s), then an owned commit
-/// (`MUTATION_TIMEOUT`, 60 s) — 105 s before decode and telemetry overhead. Reads do not
-/// queue behind the writer mutex: a healthy read clones the last published authority and
-/// performs one bounded store fetch; a Passport read may also wait up to one
-/// `SERVICE_LOCK_WAIT` for a page slot. This bound exceeds both with margin, so it can only
-/// fire on a genuinely stalled request, never on a healthy slow one. Caller cancellation
-/// only abandons the response: an already owned mutation settles under `MUTATION_TIMEOUT`.
-/// Actual mutation cancellation remains fail-closed.
+/// (`MUTATION_TIMEOUT`, 60 s) — 105 s before decode and telemetry overhead. The slowest
+/// healthy read waits twice (2 x `SERVICE_LOCK_WAIT`) around one bounded store fetch; a
+/// Passport read may also wait up to one `SERVICE_LOCK_WAIT` for a page slot (90 s total).
+/// This bound exceeds both with margin, so it can only fire on a genuinely stalled
+/// request, never on a healthy slow one. Caller cancellation only abandons the response:
+/// an already owned mutation settles under `MUTATION_TIMEOUT`. Actual mutation
+/// cancellation remains fail-closed.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// Deadline, counted from admission, for receiving the whole request body (at most 1 MiB, 16 KiB
 /// for `/token`). Without it a slow-body client would hold an admission slot for the full
@@ -242,7 +217,6 @@ pub struct ConsumerAppState<S: Store> {
     history_cursor_mac: Arc<ConsumerHistoryCursorMac>,
     registration_status:
         ratahq_service::persistence::registration_status::RegistrationStatusAuthority<S>,
-    reads: ReadAuthorityHandle<S>,
     #[cfg(test)]
     test_unix_now: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
@@ -251,7 +225,6 @@ impl<S: Store> ConsumerAppState<S> {
     pub fn new(service: PersistedService<S>, public_issuer: &str) -> Result<Self, &'static str> {
         let history_cursor_mac = Arc::new(service.consumer_history_cursor_mac());
         let registration_status = service.registration_status_authority();
-        let reads = service.read_authority_handle();
         Ok(Self {
             service: Arc::new(Mutex::new(service)),
             problem_base: security::ProblemTypeBase::from_public_issuer(public_issuer)?,
@@ -268,7 +241,6 @@ impl<S: Store> ConsumerAppState<S> {
             write_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS / 2)),
             history_cursor_mac,
             registration_status,
-            reads,
             #[cfg(test)]
             test_unix_now: None,
         })
@@ -284,14 +256,13 @@ impl<S: Store> ConsumerAppState<S> {
         // service is not held by a request at this point; fail closed if a caller tries to
         // rebuild a router while a command still owns it rather than silently minting a second
         // cursor domain.
-        let (history_cursor_mac, registration_status, reads) = {
+        let (history_cursor_mac, registration_status) = {
             let service_guard = service
                 .try_lock()
                 .map_err(|_| "service lock unavailable while building consumer router")?;
             (
                 Arc::new(service_guard.consumer_history_cursor_mac()),
                 service_guard.registration_status_authority(),
-                service_guard.read_authority_handle(),
             )
         };
         Ok(Self {
@@ -310,7 +281,6 @@ impl<S: Store> ConsumerAppState<S> {
             write_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS / 2)),
             history_cursor_mac,
             registration_status,
-            reads,
             #[cfg(test)]
             test_unix_now: None,
         })
@@ -329,7 +299,6 @@ impl<S: Store> ConsumerAppState<S> {
     ) -> Result<Self, &'static str> {
         let history_cursor_mac = Arc::new(service.consumer_history_cursor_mac());
         let registration_status = service.registration_status_authority();
-        let reads = service.read_authority_handle();
         Ok(Self {
             service: Arc::new(Mutex::new(service)),
             problem_base: security::ProblemTypeBase::from_public_issuer(public_issuer)?,
@@ -346,7 +315,6 @@ impl<S: Store> ConsumerAppState<S> {
             write_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS / 2)),
             history_cursor_mac,
             registration_status,
-            reads,
             test_unix_now: Some(unix_now),
         })
     }
@@ -359,16 +327,6 @@ impl<S: Store> ConsumerAppState<S> {
     #[cfg(test)]
     pub(crate) fn in_flight_permits(&self) -> Arc<Semaphore> {
         Arc::clone(&self.in_flight)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn passport_read_permits(&self) -> Arc<Semaphore> {
-        Arc::clone(&self.passport_reads)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn read_capacity_permits(&self) -> Arc<Semaphore> {
-        Arc::clone(&self.read_capacity)
     }
 
     #[cfg(test)]
@@ -400,17 +358,30 @@ impl<S: Store> ConsumerAppState<S> {
         self
     }
 
-    /// Load the last durably installed published read authority, then sample the trusted
-    /// clock immediately before the read. Failed or closed mutation supervision fences the
-    /// read here; persistence health stays checked by each read method itself. Receipt
-    /// metadata that the domain already treats as client-supplied is not overwritten here.
-    pub(crate) fn read_for_authorized_now(&self) -> Result<(Arc<ReadAuthority<S>>, u64), ApiError> {
-        if self.mutations.is_terminal() {
+    /// Acquire the owning-service mutex, then sample the trusted clock immediately before the
+    /// protected operation. Receipt metadata that the domain already treats as client-supplied
+    /// is not overwritten here.
+    async fn lock_for_authorized_now(
+        &self,
+    ) -> Result<(tokio::sync::MutexGuard<'_, PersistedService<S>>, u64), ApiError> {
+        let wait = WorkTimer::start(telemetry::WorkPhase::ServiceLockWait);
+        let diag_t_lock = std::time::Instant::now();
+        let service = tokio::time::timeout(self.lock_wait, self.service.lock())
+            .await
+            .map_err(|_| ApiError::DependencyUnavailable)?;
+        drop(wait);
+        ratahq_store::diagnostics::emit_ev(
+            "rlock",
+            format!(
+                "\"wait_ms\":{:.3}",
+                ratahq_store::diagnostics::ms(diag_t_lock)
+            ),
+        );
+        if !self.mutations_healthy() {
             return Err(ApiError::DependencyUnavailable);
         }
-        let read = self.reads.read_authority();
         let now = self.trusted_unix_now()?;
-        Ok((read, now))
+        Ok((service, now))
     }
 
     /// Supervisor health for the process readiness/controlled-shutdown monitor.
@@ -431,7 +402,6 @@ impl<S: Store> ConsumerAppState<S> {
         self.mutations
             .closed
             .store(true, std::sync::atomic::Ordering::Release);
-        self.mutations.terminal.notify_waiters();
     }
 
     /// Cancellation drops the local JoinSet and aborts tracked writes; the fence remains set.
@@ -473,10 +443,13 @@ impl<S: Store> ConsumerAppState<S> {
         }
         // No task before request ownership: cancellation while queued cannot start a write.
         let wait = WorkTimer::start(telemetry::WorkPhase::ServiceLockWait);
+        let diag_t_lock = std::time::Instant::now();
         let service = tokio::time::timeout(self.lock_wait, Arc::clone(&self.service).lock_owned())
             .await
             .map_err(|_| ApiError::DependencyUnavailable)?;
         drop(wait);
+        let diag_lock_ms = ratahq_store::diagnostics::ms(diag_t_lock);
+        let diag_seq = ratahq_store::diagnostics::next_seq();
         let duration = WorkTimer::start(telemetry::WorkPhase::Mutation);
         let deadline = tokio::time::Instant::now() + self.mutation_timeout;
         #[cfg(test)]
@@ -506,7 +479,11 @@ impl<S: Store> ConsumerAppState<S> {
                 service,
                 settled: false,
             };
+            let diag_t_spawn = std::time::Instant::now();
             tasks.spawn(async move {
+                let diag_spawn_ms = ratahq_store::diagnostics::ms(diag_t_spawn);
+                ratahq_store::diagnostics::begin_scope(diag_seq);
+                let diag_t_own = std::time::Instant::now();
                 let _duration = duration;
                 let result = tokio::time::timeout_at(deadline, async {
                     // Sample after scheduling too: ownership was already acquired, but a busy
@@ -520,6 +497,15 @@ impl<S: Store> ConsumerAppState<S> {
                     mutation(&mut owner.service, now).await
                 })
                 .await;
+                ratahq_store::diagnostics::emit_ev(
+                    "api",
+                    format!(
+                        "\"seq\":{diag_seq},\"lock_ms\":{diag_lock_ms:.3},\
+                         \"spawn_ms\":{diag_spawn_ms:.3},\"own_ms\":{:.3},\"ok\":{}",
+                        ratahq_store::diagnostics::ms(diag_t_own),
+                        result.is_ok()
+                    ),
+                );
                 let result = match result {
                     Ok(result) => {
                         owner.settled = true;
@@ -564,7 +550,6 @@ impl<S: Store> Clone for ConsumerAppState<S> {
             write_capacity: Arc::clone(&self.write_capacity),
             history_cursor_mac: Arc::clone(&self.history_cursor_mac),
             registration_status: self.registration_status.clone(),
-            reads: self.reads.clone(),
             #[cfg(test)]
             test_unix_now: self.test_unix_now.clone(),
         }
@@ -1268,12 +1253,14 @@ async fn get_passport_projection<S: Store>(
     ApiQuery(query): ApiQuery<PassportProjectionQuery>,
 ) -> Result<Response, ApiError> {
     let prepared = {
-        let (read, now) = state.read_for_authorized_now()?;
-        read.prepare_passport_read(token.expose_to_service(), query.into_request(subject), now)
+        let (service, now) = state.lock_for_authorized_now().await?;
+        service
+            .prepare_passport_read(token.expose_to_service(), query.into_request(subject), now)
             .map_err(map_protected_error)?
     };
     // Only authorized reads take a page slot, and they hold it through serialization so the
     // `MAX_CONCURRENT_PASSPORT_READS` arithmetic covers every in-process copy of the page.
+    let diag_t_slot = std::time::Instant::now();
     let _page_slot = tokio::time::timeout(
         state.lock_wait,
         Arc::clone(&state.passport_reads).acquire_owned(),
@@ -1282,19 +1269,20 @@ async fn get_passport_projection<S: Store>(
     // Every slot stayed busy for the whole wait: a load signal, so tell the client when to retry.
     .map_err(|_| ApiError::DependencyRetryable)?
     .map_err(|_| ApiError::DependencyUnavailable)?;
+    let diag_slot_ms = ratahq_store::diagnostics::ms(diag_t_slot);
+    let diag_t_fetch = std::time::Instant::now();
     let fetched = prepared.fetch().await;
-    // A snapshot from this instance's in-flight commit waits for that commit's publication
-    // (never for the writer's service mutex). Terminal supervision abandons the wait: the
-    // fetched result and its registration are dropped, and the read is fenced.
-    let catch_up_now = state.trusted_unix_now()?;
-    let fetched = tokio::select! {
-        biased;
-        () = state.mutations.terminated() => return Err(ApiError::DependencyUnavailable),
-        fetched = state.reads.catch_up_passport_read(fetched, catch_up_now) => fetched,
-    };
+    let diag_fetch_ms = ratahq_store::diagnostics::ms(diag_t_fetch);
+    ratahq_store::diagnostics::emit_ev(
+        "rreq",
+        format!(
+            "\"slot_ms\":{diag_slot_ms:.3},\"fetch_ms\":{diag_fetch_ms:.3},\"catch_ms\":0.0"
+        ),
+    );
     let projection = {
-        let (read, now) = state.read_for_authorized_now()?;
-        read.finalize_passport_read(fetched, now)
+        let (service, now) = state.lock_for_authorized_now().await?;
+        service
+            .finalize_passport_read(fetched, now)
             .map_err(map_protected_error)?
     };
     Ok(Json(projection).into_response())
@@ -1356,8 +1344,9 @@ async fn inspect_owner_presentation_grant<S: Store>(
     ApiQuery(query): ApiQuery<OwnerPresentationGrantInspectQuery>,
 ) -> Result<Json<ratahq_service::OwnerPresentationGrantStatus>, ApiError> {
     validate_path_grant_id(&grant_id)?;
-    let (read, now) = state.read_for_authorized_now()?;
-    read.inspect_owner_presentation_grant(token.expose_to_service(), &grant_id, &query.subject, now)
+    let (service, now) = state.lock_for_authorized_now().await?;
+    service
+        .inspect_owner_presentation_grant(token.expose_to_service(), &grant_id, &query.subject, now)
         .map(Json)
         .map_err(map_protected_error)
 }
@@ -1454,8 +1443,9 @@ async fn get_application_roster<S: Store>(
     token: BearerToken,
     ApiPath(application_id): ApiPath<String>,
 ) -> Result<Json<ratahq_service::ApplicationRosterView>, ApiError> {
-    let (read, now) = state.read_for_authorized_now()?;
-    read.management_application_roster(token.expose_to_service(), &application_id, now)
+    let (service, now) = state.lock_for_authorized_now().await?;
+    service
+        .management_application_roster(token.expose_to_service(), &application_id, now)
         .map(Json)
         .map_err(map_protected_error)
 }
@@ -1484,13 +1474,15 @@ async fn derive_passport_reliability<S: Store + Clone>(
         mapping_hops: request.mapping_hops,
     };
     let prepared = {
-        let (read, now) = state.read_for_authorized_now()?;
-        read.prepare_passport_reliability_derivation(token.expose_to_service(), serving, now)
+        let (service, now) = state.lock_for_authorized_now().await?;
+        service
+            .prepare_passport_reliability_derivation(token.expose_to_service(), serving, now)
             .map_err(map_protected_error)?
     };
     let fetched = prepared.fetch().await;
-    let (read, now) = state.read_for_authorized_now()?;
-    read.finalize_passport_reliability_authorization(fetched, now)
+    let (service, now) = state.lock_for_authorized_now().await?;
+    service
+        .finalize_passport_reliability_authorization(fetched, now)
         .map(Json)
         .map_err(map_protected_error)
 }
@@ -1517,13 +1509,15 @@ async fn project_passport_room_moderation<S: Store + Clone>(
         input: request.input,
     };
     let prepared = {
-        let (read, now) = state.read_for_authorized_now()?;
-        read.prepare_room_moderation_projection(token.expose_to_service(), serving, now)
+        let (service, now) = state.lock_for_authorized_now().await?;
+        service
+            .prepare_room_moderation_projection(token.expose_to_service(), serving, now)
             .map_err(map_protected_error)?
     };
     let fetched = prepared.fetch().await;
-    let (read, now) = state.read_for_authorized_now()?;
-    read.finalize_room_moderation_authorization(fetched, now)
+    let (service, now) = state.lock_for_authorized_now().await?;
+    service
+        .finalize_room_moderation_authorization(fetched, now)
         .map(Json)
         .map_err(map_protected_error)
 }
@@ -1534,13 +1528,15 @@ async fn get_dispute_state<S: Store>(
     ApiPath(claim_id): ApiPath<String>,
 ) -> Result<Json<ratahq_service::DisputeState>, ApiError> {
     let prepared = {
-        let (read, now) = state.read_for_authorized_now()?;
-        read.prepare_dispute_state_read(token.expose_to_service(), &claim_id, now)
+        let (service, now) = state.lock_for_authorized_now().await?;
+        service
+            .prepare_dispute_state_read(token.expose_to_service(), &claim_id, now)
             .map_err(map_protected_error)?
     };
     let fetched = prepared.fetch().await;
-    let (read, now) = state.read_for_authorized_now()?;
-    read.finalize_dispute_state_read(fetched, now)
+    let (service, now) = state.lock_for_authorized_now().await?;
+    service
+        .finalize_dispute_state_read(fetched, now)
         .map(Json)
         .map_err(map_protected_error)
 }
@@ -1551,18 +1547,20 @@ async fn get_management_dispute_state<S: Store>(
     ApiPath((application_id, claim_id)): ApiPath<(String, String)>,
 ) -> Result<Json<ratahq_service::DisputeState>, ApiError> {
     let prepared = {
-        let (read, now) = state.read_for_authorized_now()?;
-        read.prepare_management_dispute_state_read(
-            token.expose_to_service(),
-            &application_id,
-            &claim_id,
-            now,
-        )
-        .map_err(map_protected_error)?
+        let (service, now) = state.lock_for_authorized_now().await?;
+        service
+            .prepare_management_dispute_state_read(
+                token.expose_to_service(),
+                &application_id,
+                &claim_id,
+                now,
+            )
+            .map_err(map_protected_error)?
     };
     let fetched = prepared.fetch().await;
-    let (read, now) = state.read_for_authorized_now()?;
-    read.finalize_dispute_state_read(fetched, now)
+    let (service, now) = state.lock_for_authorized_now().await?;
+    service
+        .finalize_dispute_state_read(fetched, now)
         .map(Json)
         .map_err(map_protected_error)
 }
@@ -1687,14 +1685,16 @@ async fn consumer_business_history<S: Store + 'static>(
     let filters = request.clone();
     let (request, cursor_binding) = history_request(request, &state.history_cursor_mac)?;
     let prepared = {
-        let (read, now) = state.read_for_authorized_now()?;
-        read.prepare_consumer_business_history(token.expose_to_service(), request, now)
+        let (service, now) = state.lock_for_authorized_now().await?;
+        service
+            .prepare_consumer_business_history(token.expose_to_service(), request, now)
             .map_err(map_protected_error)?
     };
     let fetched = prepared.fetch().await;
     let page = {
-        let (read, now) = state.read_for_authorized_now()?;
-        read.finalize_business_history_read(fetched, now)
+        let (service, now) = state.lock_for_authorized_now().await?;
+        service
+            .finalize_business_history_read(fetched, now)
             .map_err(map_protected_error)?
     };
     if let Some((cursor_scope_digest, cursor_retention_before)) = cursor_binding {
@@ -1790,18 +1790,20 @@ async fn consumer_business_history_detail<S: Store + 'static>(
 ) -> Result<Json<BusinessHistoryDetailResponse>, ApiError> {
     validate_history_event_id(&request.event_id)?;
     let prepared = {
-        let (read, now) = state.read_for_authorized_now()?;
-        read.prepare_consumer_business_history_detail(
-            token.expose_to_service(),
-            &request.event_id,
-            now,
-        )
-        .map_err(map_protected_error)?
+        let (service, now) = state.lock_for_authorized_now().await?;
+        service
+            .prepare_consumer_business_history_detail(
+                token.expose_to_service(),
+                &request.event_id,
+                now,
+            )
+            .map_err(map_protected_error)?
     };
     let fetched = prepared.fetch().await;
     let event = {
-        let (read, now) = state.read_for_authorized_now()?;
-        read.finalize_business_history_detail_read(fetched, now)
+        let (service, now) = state.lock_for_authorized_now().await?;
+        service
+            .finalize_business_history_detail_read(fetched, now)
             .map_err(map_protected_error)?
             .ok_or_else(history_not_found)?
     };
@@ -1819,14 +1821,16 @@ async fn management_business_history<S: Store + 'static>(
     let filters = query.clone();
     let (request, cursor_binding) = management_history_request(query, &state.history_cursor_mac)?;
     let prepared = {
-        let (read, now) = state.read_for_authorized_now()?;
-        read.prepare_management_business_history(token.expose_to_service(), request, now)
+        let (service, now) = state.lock_for_authorized_now().await?;
+        service
+            .prepare_management_business_history(token.expose_to_service(), request, now)
             .map_err(map_protected_error)?
     };
     let fetched = prepared.fetch().await;
     let page = {
-        let (read, now) = state.read_for_authorized_now()?;
-        read.finalize_business_history_read(fetched, now)
+        let (service, now) = state.lock_for_authorized_now().await?;
+        service
+            .finalize_business_history_read(fetched, now)
             .map_err(map_protected_error)?
     };
     if let Some((cursor_scope_digest, cursor_retention_before)) = cursor_binding {
@@ -1850,14 +1854,16 @@ async fn management_business_history_detail<S: Store + 'static>(
 ) -> Result<Json<BusinessHistoryDetailResponse>, ApiError> {
     validate_history_event_id(&event_id)?;
     let prepared = {
-        let (read, now) = state.read_for_authorized_now()?;
-        read.prepare_management_business_history_detail(token.expose_to_service(), &event_id, now)
+        let (service, now) = state.lock_for_authorized_now().await?;
+        service
+            .prepare_management_business_history_detail(token.expose_to_service(), &event_id, now)
             .map_err(map_protected_error)?
     };
     let fetched = prepared.fetch().await;
     let event = {
-        let (read, now) = state.read_for_authorized_now()?;
-        read.finalize_business_history_detail_read(fetched, now)
+        let (service, now) = state.lock_for_authorized_now().await?;
+        service
+            .finalize_business_history_detail_read(fetched, now)
             .map_err(map_protected_error)?
             .ok_or_else(history_not_found)?
     };
@@ -1871,8 +1877,8 @@ async fn management_clients<S: Store + 'static>(
     State(state): State<ConsumerAppState<S>>,
     token: BearerToken,
 ) -> Result<Json<ClientInventoryResponse>, ApiError> {
-    let (read, now) = state.read_for_authorized_now()?;
-    let inventory = read
+    let (service, now) = state.lock_for_authorized_now().await?;
+    let inventory = service
         .management_client_inventory(token.expose_to_service(), now)
         .map_err(map_protected_error)?;
     Ok(Json(ClientInventoryResponse {
@@ -1909,8 +1915,9 @@ async fn list_registration_requests<S: Store>(
             reason: "status must be pending, approved, refused or all".to_owned(),
         });
     }
-    let (read, now) = state.read_for_authorized_now()?;
-    read.registration_requests(token.expose_to_service(), status, now)
+    let (service, now) = state.lock_for_authorized_now().await?;
+    service
+        .registration_requests(token.expose_to_service(), status, now)
         .await
         .map(Json)
         .map_err(map_protected_error)
@@ -1921,8 +1928,9 @@ async fn get_registration_request<S: Store>(
     token: BearerToken,
     ApiPath(request_id): ApiPath<String>,
 ) -> Result<Json<ratahq_service::RegistrationRequestView>, ApiError> {
-    let (read, now) = state.read_for_authorized_now()?;
-    read.registration_request(token.expose_to_service(), &request_id, now)
+    let (service, now) = state.lock_for_authorized_now().await?;
+    service
+        .registration_request(token.expose_to_service(), &request_id, now)
         .await
         .map(Json)
         .map_err(map_protected_error)
@@ -1972,18 +1980,20 @@ async fn get_operation<S: Store, T: ratahq_service::ConsumerOperationResult>(
         });
     }
     let prepared = {
-        let (read, now) = state.read_for_authorized_now()?;
-        read.prepare_consumer_operation_read::<T>(
-            token.expose_to_service(),
-            operation_id,
-            required_scope,
-            now,
-        )
-        .map_err(map_protected_error)?
+        let (service, now) = state.lock_for_authorized_now().await?;
+        service
+            .prepare_consumer_operation_read::<T>(
+                token.expose_to_service(),
+                operation_id,
+                required_scope,
+                now,
+            )
+            .map_err(map_protected_error)?
     };
     let fetched = prepared.fetch().await;
-    let (read, now) = state.read_for_authorized_now()?;
-    read.finalize_consumer_operation_read(fetched, now)
+    let (service, now) = state.lock_for_authorized_now().await?;
+    service
+        .finalize_consumer_operation_read(fetched, now)
         .map_err(map_protected_error)?
         .map(CanonicalOperationResponse::from)
         .ok_or_else(operation_not_found)
