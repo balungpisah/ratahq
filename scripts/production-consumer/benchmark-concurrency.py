@@ -798,21 +798,32 @@ def trial(binary, after, container, endpoint, directory, bootstrap, port, number
             if any(value for key, value in record["snapshot_preflight"].items() if key.endswith("refusals")):
                 # Schema-shape diagnostic only: key names, JSON types, and the format
                 # version number — never authority bytes, signatures, or identifiers.
+                # Single statement = single snapshot: the aggregate gate fields are
+                # recomputed alongside the wire shape on the identical row version.
                 record["wire_shape_debug"] = json.loads(sql(container, db,
+                    "WITH w AS (SELECT convert_from(snapshot_bytes,'UTF8')::jsonb AS wire, "
+                    "           octet_length(snapshot_bytes) AS encoded_bytes FROM service_snapshots)"
                     "SELECT jsonb_build_object("
-                    " 'shape', (SELECT jsonb_object_agg(key, jsonb_typeof(value)) FROM "
-                    "   service_snapshots, LATERAL jsonb_each(convert_from(snapshot_bytes,'UTF8')::jsonb)),"
-                    " 'format_version', (SELECT convert_from(snapshot_bytes,'UTF8')::jsonb -> 'format_version' FROM service_snapshots),"
-                    " 'probe_types', (SELECT jsonb_object_agg(n, jsonb_typeof(v)) FROM service_snapshots,"
-                    "   LATERAL (VALUES ('identity.snapshot', convert_from(snapshot_bytes,'UTF8')::jsonb #> '{identity,snapshot}'),"
-                    "   ('registry.snapshot', convert_from(snapshot_bytes,'UTF8')::jsonb #> '{registry,snapshot}'),"
-                    "   ('client_authority', convert_from(snapshot_bytes,'UTF8')::jsonb -> 'client_authority'),"
-                    "   ('owner_grants', convert_from(snapshot_bytes,'UTF8')::jsonb -> 'owner_grants')) p(n,v)),"
-                    " 'component_b64_lens', (SELECT jsonb_object_agg(n, length(v #>> '{}')) FROM service_snapshots,"
-                    "   LATERAL (VALUES ('identity', convert_from(snapshot_bytes,'UTF8')::jsonb #> '{identity,snapshot}'),"
-                    "   ('registry', convert_from(snapshot_bytes,'UTF8')::jsonb #> '{registry,snapshot}'),"
-                    "   ('client_authority', convert_from(snapshot_bytes,'UTF8')::jsonb -> 'client_authority'),"
-                    "   ('owner_grants', convert_from(snapshot_bytes,'UTF8')::jsonb -> 'owner_grants')) q(n,v)))"))
+                    " 'format_version', (SELECT wire -> 'format_version' FROM w),"
+                    " 'shape', (SELECT jsonb_object_agg(key, jsonb_typeof(value)) FROM w, LATERAL jsonb_each(wire)),"
+                    " 'probe_types', (SELECT jsonb_object_agg(n, jsonb_typeof(v)) FROM w,"
+                    "   LATERAL (VALUES ('identity.snapshot', wire #> '{identity,snapshot}'),"
+                    "   ('registry.snapshot', wire #> '{registry,snapshot}'),"
+                    "   ('client_authority', wire -> 'client_authority'),"
+                    "   ('owner_grants', wire -> 'owner_grants')) p(n,v)),"
+                    " 'component_b64_lens', (SELECT jsonb_object_agg(n, length(v #>> '{}')) FROM w,"
+                    "   LATERAL (VALUES ('identity', wire #> '{identity,snapshot}'),"
+                    "   ('registry', wire #> '{registry,snapshot}'),"
+                    "   ('client_authority', wire -> 'client_authority'),"
+                    "   ('owner_grants', wire -> 'owner_grants')) q(n,v)),"
+                    " 'component_count', (SELECT count(*) FILTER (WHERE jsonb_typeof(v)='string') FROM w,"
+                    "   LATERAL (VALUES (wire #> '{identity,snapshot}'),(wire #> '{registry,snapshot}'),"
+                    "   (wire -> 'client_authority'),(wire -> 'owner_grants')) r(v)),"
+                    " 'grant_decoded_bytes', (SELECT octet_length(decode(wire ->> 'owner_grants','base64')) FROM w),"
+                    " 'format_refusal_eval', (SELECT (wire -> 'format_version') IS DISTINCT FROM '10'::jsonb"
+                    "   OR (SELECT count(*) FILTER (WHERE jsonb_typeof(v)='string') FROM w,"
+                    "   LATERAL (VALUES (wire #> '{identity,snapshot}'),(wire #> '{registry,snapshot}'),"
+                    "   (wire -> 'client_authority'),(wire -> 'owner_grants')) s(v)) <> 4 FROM w))"))
                 safe_checkpoint(checkpoint)
                 raise RuntimeError("snapshot failed upgrade preflight; see wire_shape_debug")
             safe_checkpoint(checkpoint)
