@@ -56,18 +56,16 @@ jobs:
       - name: Verify nested Docker
         run: ops/ci/verify-isolated-docker
 
+      - name: checkout before (mix32-before-snapshot)
+        uses: actions/checkout@v4
+        with:
+          ref: mix32-before-snapshot
+          path: before-src
+
       - name: checkout after (candidate)
         uses: actions/checkout@v4
         with:
           path: after-src
-          fetch-depth: 0
-
-      - name: materialize before source (a8803c0)
-        working-directory: after-src
-        run: |
-          rm -rf ../before-src
-          git worktree prune
-          git worktree add -f ../before-src a8803c0
 
       - name: build before binary
         working-directory: before-src/engine
