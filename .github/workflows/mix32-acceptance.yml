@@ -87,8 +87,8 @@ jobs:
           python3 -m venv ../bench-venv
           ../bench-venv/bin/pip install --quiet cryptography
           ../bench-venv/bin/python3 scripts/production-consumer/benchmark-concurrency.py \
-            --before ../before-src/engine/target/release/ratahq-api \
-            --after ../after-src/engine/target/release/ratahq-api \
+            --before "$PWD/../before-src/engine/target/release/ratahq-api" \
+            --after "$PWD/../after-src/engine/target/release/ratahq-api" \
             --requests 1000 \
             --repetitions 4 \
             --build-settings "ci-symbolic before=a8803c0 after=${{ github.sha }} rust-toolchain.toml release" \
