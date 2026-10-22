@@ -792,52 +792,24 @@ def trial(binary, after, container, endpoint, directory, bootstrap, port, number
             record["work_metrics_delta"] = {key: value - before_metrics.get(key, 0)
                                             for key, value in work_metrics(demo).items()}
             record["checks"] = verify(demo, bootstrap, 64 + writes, replay)
-            # The aggregate gate and the schema-shape probe share one REPEATABLE READ
-            # transaction so the probe describes the exact row the gate evaluated —
-            # the row can be rewritten by an asynchronous flush between two separate
-            # statements. Schema-shape only: key names, JSON types, lengths, and the
-            # format-version number — never authority bytes, signatures, or identifiers.
-            combined = sql(container, db,
-                "BEGIN ISOLATION LEVEL REPEATABLE READ;\n"
-                "SELECT jsonb_build_object('txid', txid_current(), 'iso',"
-                " current_setting('transaction_isolation'), 'snap',"
-                " pg_current_snapshot()::text) AS txn_meta_before;\n"
-                + (ROOT / "scripts/production-consumer/snapshot-capacity-preflight.sql")
-                    .read_text()
-                    .replace("BEGIN READ ONLY;", "")
-                    .replace("ROLLBACK;", "")
-                + "WITH w AS (SELECT convert_from(snapshot_bytes,'UTF8')::jsonb AS wire FROM service_snapshots)"
-                "SELECT jsonb_build_object("
-                " 'format_version', (SELECT wire -> 'format_version' FROM w),"
-                " 'shape', (SELECT jsonb_object_agg(key, jsonb_typeof(value)) FROM w, LATERAL jsonb_each(wire)),"
-                " 'probe_types', (SELECT jsonb_object_agg(n, jsonb_typeof(v)) FROM w,"
-                "   LATERAL (VALUES ('identity.snapshot', wire #> '{identity,snapshot}'),"
-                "   ('registry.snapshot', wire #> '{registry,snapshot}'),"
-                "   ('client_authority', wire -> 'client_authority'),"
-                "   ('owner_grants', wire -> 'owner_grants')) p(n,v)),"
-                " 'component_b64_lens', (SELECT jsonb_object_agg(n, length(v #>> '{}')) FROM w,"
-                "   LATERAL (VALUES ('identity', wire #> '{identity,snapshot}'),"
-                "   ('registry', wire #> '{registry,snapshot}'),"
-                "   ('client_authority', wire -> 'client_authority'),"
-                "   ('owner_grants', wire -> 'owner_grants')) q(n,v)),"
-                " 'component_count', (SELECT count(*) FILTER (WHERE jsonb_typeof(v)='string') FROM w,"
-                "   LATERAL (VALUES (wire #> '{identity,snapshot}'),(wire #> '{registry,snapshot}'),"
-                "   (wire -> 'client_authority'),(wire -> 'owner_grants')) r(v)),"
-                " 'grant_decoded_bytes', (SELECT octet_length(decode(wire ->> 'owner_grants','base64')) FROM w),"
-                " 'row_meta', (SELECT jsonb_build_object('ctid', ctid::text, 'xmin', xmin::text,"
-                "   'revision', revision) FROM service_snapshots),"
-                " 'txn_meta_after', jsonb_build_object('txid', txid_current(), 'iso',"
-                "   current_setting('transaction_isolation'), 'snap', pg_current_snapshot()::text));\n"
-                "COMMIT;")
-            rows = [line for line in combined.splitlines() if line.startswith("{")]
-            record["snapshot_preflight"] = json.loads(rows[1])
-            record["wire_shape_debug"] = {"txn_meta_before": json.loads(rows[0]) if rows else None}
-            if len(rows) > 2:
-                record["wire_shape_debug"].update(json.loads(rows[2]))
+            record["snapshot_preflight"] = json.loads(sql(container, db,
+                (ROOT / "scripts/production-consumer/snapshot-capacity-preflight.sql").read_text()))
             require(record["snapshot_preflight"]["snapshot_rows"] == 1, "expected one service snapshot")
             if any(value for key, value in record["snapshot_preflight"].items() if key.endswith("refusals")):
+                # Schema-shape diagnostic only: key names, JSON types, lengths, and the
+                # format-version number — never authority bytes, signatures, or identifiers.
+                record["wire_shape_debug"] = json.loads(sql(container, db,
+                    "WITH w AS (SELECT convert_from(snapshot_bytes,'UTF8')::jsonb AS wire FROM service_snapshots)"
+                    "SELECT jsonb_build_object("
+                    " 'format_version', (SELECT wire -> 'format_version' FROM w),"
+                    " 'shape', (SELECT jsonb_object_agg(key, jsonb_typeof(value)) FROM w, LATERAL jsonb_each(wire)),"
+                    " 'probe_types', (SELECT jsonb_object_agg(n, jsonb_typeof(v)) FROM w,"
+                    "   LATERAL (VALUES ('identity.snapshot', wire #> '{identity,snapshot}'),"
+                    "   ('registry.snapshot', wire #> '{registry,snapshot}'),"
+                    "   ('client_authority', wire -> 'client_authority'),"
+                    "   ('owner_grants', wire -> 'owner_grants')) p(n,v))"))
                 safe_checkpoint(checkpoint)
-                raise RuntimeError("snapshot failed upgrade preflight; see wire_shape_debug")
+                raise RuntimeError(f"snapshot failed upgrade preflight: {record['snapshot_preflight']}")
             safe_checkpoint(checkpoint)
             # Admission totals and the exact seeded retry must survive a real process restart.
             # Keep the issued bearer token: obtaining a fresh token would hide lost auth state.
