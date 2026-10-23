@@ -106,12 +106,28 @@ def check_workspace() -> int:
 
 
 def check_production_invariants() -> int:
-    consumer = (ENGINE / "ratahq-service" / "src" / "consumer.rs").read_text()
+    consumer_path = ENGINE / "ratahq-service" / "src" / "consumer.rs"
+    consumer_dir = consumer_path.with_suffix("")
+    if not consumer_dir.is_dir():
+        return fail("consumer submodule directory is missing: engine/ratahq-service/src/consumer")
+    consumer_sources = sorted(path for path in consumer_dir.glob("*.rs") if path.is_file())
+    if not consumer_sources:
+        return fail("consumer submodule directory contains no .rs files: engine/ratahq-service/src/consumer")
+    production_sources = [
+        consumer_path,
+        *consumer_sources,
+        *sorted(
+            path
+            for path in (ENGINE / "ratahq-api" / "src").rglob("*.rs")
+            if path.is_file()
+        ),
+    ]
+    orientation_identifier = "ContextualOrientation"
+    if any(orientation_identifier in path.read_text() for path in production_sources):
+        return fail("production consumer path exposes a contextual-orientation channel")
     projection = (
         ENGINE / "ratahq-service" / "src" / "room_moderation_projection.rs"
     ).read_text()
-    if "ContextualAbstentionReason::PropagationNotAuthorized" not in consumer:
-        return fail("production propagation-not-authorized branch is absent")
     if "verify_derivation_governor_artifact" not in projection:
         return fail("governor-authenticated influence grouping boundary is absent")
     if "current_vote" in projection.lower():

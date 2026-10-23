@@ -26,3 +26,7 @@ Scope: Commit one consumer transition and its exact result in one store transact
   CHECK: cd engine && test -n "$RATAHQ_TEST_DATABASE_URL" && cargo test --locked -p ratahq-service -p ratahq-store -p ratahq-store-postgres && cargo clippy --locked -p ratahq-service -p ratahq-store -p ratahq-store-postgres --all-targets --all-features -- -D warnings && cargo fmt --all -- --check && echo PCV1_AO5_OK
   EXPECT: PCV1_AO5_OK
   EVIDENCE: PASS — service/store/PostgreSQL scoped suites passed (including real PG 18/18), strict all-target/all-feature clippy and formatting passed; `PCV1_AO5_OK`.
+
+## Retired checks
+
+- AO3: RETIRED 2026-10-22 trust-input channel removed (remediation F-04, Step 11a); generic time-window, expired typed-claim receipt and bounded authority-capacity coverage remain; retention_tests coverage retained via cargo test --locked -p ratahq-service retention_tests; no successor for trust-input caller timestamp validation, time-window/high-water and capacity-limit persistence assertions across restart, or replay after physical operation-row pruning; SUCCESSOR: scripts/production-consumer/run-named-test.sh ratahq-service lib client_auth::retention_tests::operation_window_preserves_time_boundaries_without_retaining_receipts && scripts/production-consumer/run-named-test.sh ratahq-service test consumer_service_journey expired_operation_rows_are_absent_before_the_purge_reaches_them && scripts/production-consumer/run-named-test.sh ratahq-service test consumer_service_journey per_client_retention_shares_survive_restart_and_isolate_noisy_neighbors

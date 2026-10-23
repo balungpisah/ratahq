@@ -21,12 +21,16 @@ it unset.
 The version 1 JSON requires `listen_address`, HTTPS `public_issuer`, non-empty
 `public_audience`, governed `operator_id`, stable `instance_id`, `custody_bundle`,
 `genesis_plan`, `management_bootstrap`, `max_request_bytes`, and
-`shutdown_grace_seconds`. It also requires a validated nonempty `assurance_catalog`, positive
-`max_authentication_fact_age_seconds`, and at most 128 validated `provider_routes`; an empty
-route list is explicit and valid for workload-only v1. Each file reference is an absolute path plus a lowercase SHA-256
+`shutdown_grace_seconds`. The v1 config carries no human-authentication surface:
+there is no assurance catalog, authentication-fact age, or provider route list —
+workload EdDSA assertions and `rt1_` bearer tokens are the only authentication
+contract. Each file reference is an absolute path plus a lowercase SHA-256
 digest. `genesis_plan` also carries the canonical, bounded `AttemptId` string. The custody bundle contains
-the domain signing keys, session key identifier, and separate handle-derivation key defined by
-the owning service. Configured contextual evidence also requires its attestation secret and
+the domain signing keys for the three sealed components — `identity_snapshot`,
+`registry_snapshot`, and `state_binding` (the whole-state binding that replaces
+the retired per-directory and per-session snapshot keys) — plus the
+`history_cursor_secret` that MACs consumer history cursors and the separate
+handle-derivation key defined by the owning service. Configured contextual evidence also requires its attestation secret and
 tenant governor signing seeds. The management bootstrap file contains the initial
 management-client authority and between one and 256 exact approved consumer onboarding packages. Each
 package seals its tenant/application templates, client registration and grant, roster and
@@ -218,17 +222,22 @@ has already passed.
 
 The 512 MiB Kubernetes process has an **8 MiB encoded snapshot** limit. Ordinary
 commands may publish **4 MiB of canonical authority payloads**, counted across
-identity, sessions, policies, directory, registry and client authority **excluding
-standalone owner-presentation grants**. Grants have a separate **1 MiB global
-partition**, bounded further to **512 KiB per tenant** and **256 KiB per
-tenant/application pair**. Capacity exhaustion returns `owner-presentation-capacity`
-before mutation; it never evicts a live grant. Exact grant replay remains admissible.
+identity + registry + the complete client authority. The **owner grants v1
+component** holds standalone owner-presentation grants and consent revisions in a
+separate **1 MiB global** budget, bounded further to **512 KiB per tenant** and
+**256 KiB per tenant/application pair**. Its global budget counts the complete
+canonical component, including framing and separators; scope and tenant budgets
+count their grant and revision entries. Capacity exhaustion returns
+`owner-presentation-capacity` before mutation; it never evicts a live grant.
+Exact grant replay remains admissible.
 
 The combined hard payload ceiling is 6,288,381 bytes (the encoded budget minus its
-base64/envelope reserve). Full ordinary and grant partitions leave recovery space.
+base64/envelope reserve). Full ordinary and owner-grant budgets leave recovery space.
 Management token issuance and client revocation/key rotation can use that remaining
 space; normal registration and consumer issuance cannot. The trusted in-process
-`commit_recovery` seam uses the same combined hard limit. This reserve is finite.
+`commit_recovery` seam raises the ordinary-component ceiling, not the owner-grant
+budget, and all four components must still fit the combined hard limit. This reserve
+is finite.
 
 Capacity is checked before staging copies and before allocating candidate JSON or
 signing buffers. Refused growth keeps the prior revision and remains readable;
@@ -246,15 +255,15 @@ grant-partition refusal needs investigation before rollout. An empty database is
 about an existing installation. This is a size/format prerequisite; startup must still verify
 signatures, bindings, schema, configuration, and tenant/application grant quotas.
 Rows above 8 MiB are refused **before transfer to the process**.
-The composite snapshot wire format remains version 8; no bytes are truncated or discarded.
-Client authority uses version 11. Version 9 grants are rekeyed by
-tenant/application/grant on restore and checked against current quotas; version 8
-client authority containing grants is refused rather than silently importing
-unscoped authority. Version 10 grants restore without an identity binding: an
-unbound grant authorizes no read — restore never invents epoch authority for it —
-but keeps its bytes and stays withdrawable and supersedable, so an owner can still
-revoke or revise it. Legacy memberships start at consent revision 0 under the new
-per-membership ledger.
+The composite snapshot wire format is version 10: it seals `identity`, `registry`,
+`client_authority`, and `owner_grants` under one `state_binding` signature plus the
+durable `revision`. Identity and registry retain their component signatures; raw
+client-authority and owner-grant bytes are authenticated by the composite binding.
+Every owner grant requires a nonzero membership/binding-epoch identity binding.
+Restore accepts client authority v12 and owner grants v1 only; every other version
+is refused. Composite v10 is a **fresh-ledger cutover**, with no in-place migration
+or compatibility decoder: retire the old ledger, regenerate bootstrap and re-onboard
+consumers rather than attempting an upgrade in place.
 Do not upgrade an oversized installation without a governed capacity/migration plan;
 merely raising a storage constant does not establish a safe memory envelope.
 Review token/replay retention and approved package sizes before admitting growth.
@@ -356,14 +365,29 @@ Do not let multiple replicas race first genesis. The supplied manifest starts on
 with `Recreate`; change that only after process-level concurrency and deployment evidence
 supports it.
 
-Passport, dispute-state, and operation-receipt reads release the local service mutex during
-SQL and bounded payload decoding, then resample trusted time and reauthorize before returning.
+Ordinary reads clone the last acknowledged, installed authority publication without acquiring
+the writer's service mutex. Startup publishes verified restored state or empty pre-genesis
+authority; writes publish only after installation and revision/checkpoint updates. Prepare and
+finalize independently load publications and sample trusted time; finalize reauthorizes before
+releasing fetched successes or failures. Publication loading holds a short standard `RwLock`
+only to clone an `Arc` or register/capture a local commit generation; a waiting Passport read
+also uses a short settlement `Mutex`, and derivation-cache synchronization remains. These
+reads are free of the writer mutex, not synchronization-free.
+
 For Passport reads, counts and page data share one database snapshot, which may precede an
-overlapping local lifecycle write, and a snapshot newer than the instance's local authorization
-revision refuses instead of serving under stale authority. Dispute-state and operation-receipt
-reads fetch one row and carry no snapshot revision, so they have no such check: the row may
-precede or follow an overlapping local write. This is not automatic multi-replica state
-synchronization; a stale instance must restore current state before serving again.
+overlapping local lifecycle write. Its revision must satisfy
+`prepared_revision <= fetched_revision <= current_revision`. A snapshot already covered by
+committed authority proceeds immediately. A snapshot whose revision is exactly this
+instance's in-flight commit target (committed in the store, not yet acknowledged and
+published) waits for that commit generation to publish or settle, without refetching, and
+then reauthorizes against the latest authority with freshly sampled trusted time; revocation,
+expiry and poison observed then still refuse. A generation that ends unpublished refuses the
+snapshot. Any other store snapshot newer than the latest local publication (an external
+writer, an unexplained revision) refuses instead of serving under stale authority.
+Dispute-state and operation-receipt reads fetch one row and carry no snapshot revision, so
+they have no such check: the row may precede or follow an overlapping local write. This is not
+automatic multi-replica state synchronization; a stale instance must restore current state
+before serving again.
 
 Token exchange runs a read-only assertion pre-check under the service mutex before staging the
 exchange, so a forged or replayed assertion is refused (`invalid-client`) without sealing
@@ -383,7 +407,9 @@ connections longer than 10 seconds (Caddy's default is about 2 minutes) could se
 non-replayable POST on a connection the process is closing and return 502. The tradeoff is one
 TCP connect per request on the proxy-to-backend hop. Each `/api/v1` request is bounded to 120 seconds end to end (longer than the
 slowest healthy write: 15-second body arrival plus a 30-second service-lock wait plus a 60-second
-owned commit, and longer than two 30-second service-lock waits for reads) and at most 64 run at once,
+owned commit). Reads do not wait on the writer mutex; Passport may wait up to 30 seconds for a
+bounded page slot and, when its snapshot came from the local in-flight commit, for that
+commit's publication or terminal supervision within the same request bound. At most 64 requests run at once,
 partitioned into 32 GET/HEAD requests and 32 other requests. Exhausting either the global or class capacity returns 503
 `dependency-unavailable` without queueing. This reserves read capacity during write overload
 and write capacity during read overload; it is not per-tenant fairness. The request body must
@@ -402,8 +428,13 @@ same scoped idempotency key and operation receipt, never by assuming rollback.
 
 Readiness samples one atomic persistence lifecycle (`Ready`, `Committing`, `Poisoned`), so a
 successful commit cannot produce a false terminal-poison observation across separate flags.
-The single authoritative writer, serializable database transactions, revision fencing,
-atomic receipt publication and final read reauthorization remain unchanged.
+During `Committing`, ordinary reads serve the last durable publication, never staged state;
+only a Passport snapshot of the exact in-flight target waits for its publication.
+Poisoned persistence and failed/closed mutation supervision still refuse reads, and wake any
+such waiting read. Writes and
+token exchanges retain serialized owned execution. The single authoritative writer,
+serializable database transactions, revision fencing, atomic receipt publication and final
+read reauthorization remain unchanged.
 
 Before applying the supplied Kubernetes objects, the operator must create `ratahq-config`
 with key `production-consumer-v1.json`, `ratahq-genesis-plan` with key
@@ -438,8 +469,8 @@ observe the `ratahq-migrate` Job to successful completion before creating the De
 
 Monitor liveness and readiness separately, PostgreSQL connectivity and saturation, request
 size refusals, authentication refusals, authorization refusals, stale-authority refusals,
-cross-tenant refusals, idempotent replay hits, conflicting replay refusals, abstention reason
-counts, shutdown duration, restart recovery, and migration compatibility. Alerts must be
+cross-tenant refusals, idempotent replay hits, conflicting replay refusals, shutdown duration,
+restart recovery, and migration compatibility. Alerts must be
 bounded and redact authorization headers, client assertions, database URLs, request bodies,
 custody material, and bootstrap content.
 
@@ -478,9 +509,7 @@ token, custody value or database URL, and the gate
 readiness withdrawn, database unhealthy, service poisoned, clock stepped or drifting,
 authentication/authorization/stale-authority refusal surges, idempotency conflicts, capacity
 exhaustion, oversized requests, dependency failures, 5xx responses and p99 latency. Load them
-unchanged; extend them only with rules over exported series. The contextual-orientation
-abstention invariant cannot be read from counters alone: deploy a synthetic prober that reads a
-known operation and exports `ratahq_contextual_probe_abstained`, which the shipped rule requires.
+unchanged; extend them only with rules over exported series.
 
 ### Time health
 
@@ -565,13 +594,15 @@ Take PostgreSQL backups with a mechanism that yields one transactionally consist
 state and includes the SQLx migration table, sealed complete-service snapshot, assertions'
 replay records, opaque token verifiers, current authority epochs, exact operations, immutable
 contribution rows, and every transactionally maintained projection table (current metadata,
-partitions, counts and eligible memberships). For the submission flow, the authoritative record is the
-sealed complete-service state plus each exact durable operation result, which embeds the
-derived manifest and complete admission provenance. Raw HTTP request inputs and submitted
-evidence are not separately retained by this flow; pre-existing generic input, manifest, or
-journal tables are not proof that this path wrote them. Back up the database as a complete
-transactionally consistent unit, but describe and restore only the state the supported path
-actually owns. Encrypt backups under governed custody, restrict restore rights, record
+partitions, counts and eligible memberships). For the consumer path, the authoritative record is
+the sealed complete-service state plus each exact durable operation result and the durable
+typed-claim and lifecycle records it committed.
+Raw HTTP request inputs and submitted HTTP envelopes are not archived separately; admitted
+typed-claim payloads and lifecycle records are retained.
+The consumer path does not separately retain raw transport envelopes;
+pre-existing generic input, manifest, or journal tables are not proof that a consumer operation
+wrote them. Back up the database as a complete transactionally consistent unit, but describe and
+restore only the state the supported path actually owns. Encrypt backups under governed custody, restrict restore rights, record
 checksums and retention, and test restoration. Never export raw tokens or protected mounted
 files as application data; custody/bootstrap backup follows its recorded custody policy.
 
@@ -626,17 +657,16 @@ backup require reconciliation; they cannot be declared rolled back.
 
 ### Deferred contextual-orientation release authority
 
-Contextual orientation has no production activation path in v1. The service always emits
-`propagation-not-authorized`, zero coverage, the selected candidate identity, and null technical
-package, external authorization, method-release, and parameter-set lineage. Consumer input and a
-local synthetic pass cannot populate those slots or authorize representative validity.
+Production standing propagation remains `propagation-not-authorized`: no consumer surface emits
+propagated standing or contextual-orientation output. Consumer input and local synthetic results
+cannot authorize production propagation.
 
 A future release must authenticate both the byte-exact technical advancement package frozen
 before held-out access for `social-r1of2-d1-l4-trim2--confidence-n4-delta1of20` and separately
 supplied external production authorization bound to that package digest. The latter requires a
 current epoch, validity window, and active lifecycle. Absence, technical failure, digest drift,
 expiry/not-yet-valid time, stale epoch, monitoring rollback, unknown control, or a rolled-back,
-revoked, or deleted authorization must alert and remain abstained. Never repair these states by
+revoked, or deleted authorization must refuse activation. Never repair these states by
 editing a response, database row, fixture, mounted artifact, or consumer request.
 
 The first preregistered synthetic execution produced no technical advancement package: its one-use
@@ -646,13 +676,6 @@ runner repair was separately frozen and preregistered for one replacement execut
 completed but failed its frozen coverage, aggregate-harm, and worst-cell-harm requirements. It also
 cannot satisfy this release boundary. A different candidate requires independent new development,
 a new concealed campaign, and a passing package before external review can begin.
-
-Monitor contextual status/reason, coverage, all lineage slots, authority freshness/lifecycle,
-package digest, and direct-evidence receipt/result-byte replay equality. Alert on any `available`
-response before a separately reviewed activation release, nonzero coverage while abstained,
-populated authorization lineage while unauthorized, or direct-evidence change under contextual
-rollback. Rollback withdraws contextual authority and caches, leaves direct admission semantics
-and exact durable replay untouched, and requires a newer externally governed authorization.
 
 ## Readiness truth and release dependencies
 
@@ -685,12 +708,12 @@ owners must accept that or replace it with a custody-held signing key before the
 release. The workflow is release-integration evidence only once it has run for the exact
 candidate digest; its existence in the repository proves nothing.
 
-The approved computation boundary derives the deterministic manifest and provenance using
-repository-approved rules. Propagation remains production-unauthorized, so the supported
-result is the explicit typed abstention `propagation-not-authorized`, not an invented trust
-score or terminal attribution. Hidden control and collusion remain observationally
-indistinguishable under the available inputs. Neither limitation may be hidden by deployment
-configuration, documentation, or monitoring.
+The governed evidence, reliability-derivation and room-moderation boundaries apply
+repository-approved rules and are separate from standing propagation, which remains
+production-unauthorized as `propagation-not-authorized`: no consumer surface emits an invented
+trust score, terminal attribution, or propagated standing.
+Hidden control and collusion remain observationally indistinguishable under the available inputs.
+Neither limitation may be hidden by deployment configuration, documentation, or monitoring.
 
 The following are genuine external release-integration dependencies. Under the owner-delegated
 AI policy, external assurance is optional; local completion still requires evidence:
@@ -713,7 +736,7 @@ AI policy, external assurance is optional; local completion still requires evide
 5. Governed release admission by the owner's delegated AI reviewer using the complete evidence
    packet, with zero unresolved Blockers and Majors. External approval signatures are optional.
 6. A future repository-approved propagation algorithm if scored propagation is desired;
-   until then, abstention is the production behavior.
+   until then, no consumer surface emits propagated-standing output.
 
 Missing evidence for these requirements will prevent a claim of actual production admission.
 Locally passing engineering tests do not establish real deployment observations.

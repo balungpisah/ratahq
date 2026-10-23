@@ -65,6 +65,79 @@ PATH="$test_root/bin:$PATH" RATAHQ_TEST_TRACK_CONTAINER=mock-owned-container bas
 grep -Fx 'VERSION_COMPATIBILITY_SELF_TEST_OK' "$test_root/mock-success.log" >/dev/null
 ! grep -q '^inspect ' "$MOCK_DOCKER_CALLS"
 
+# Exercise the sealed-format comparison against synthetic base revisions. A git stub
+# materializes each base tree carrying FIXTURE_SEALED_FORMAT; no git objects are written.
+mkdir "$test_root/format-bin"
+cat >"$test_root/format-bin/docker" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+if [[ ${1:-} == info ]]; then exit 0; fi
+if [[ ${1:-} == image && ${2:-} == inspect ]]; then exit 0; fi
+if [[ ${1:-} == container && ${2:-} == ls ]]; then exit 0; fi
+if [[ ${1:-} == network && ${2:-} == ls ]]; then exit 0; fi
+if [[ ${1:-} == volume && ${2:-} == ls ]]; then exit 0; fi
+if [[ ${1:-} == image && ${2:-} == ls ]]; then exit 0; fi
+echo "unexpected mock docker call: $*" >&2
+exit 73
+EOF
+cat >"$test_root/format-bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+echo FIXTURE_FORMAT_GATE_PASSED >&2
+exit 75
+EOF
+chmod +x "$test_root/format-bin/docker" "$test_root/format-bin/cargo"
+
+real_git=$(type -P git)
+cat >"$test_root/format-bin/git" <<EOF
+#!/usr/bin/env bash
+# Dispatch stub: worktree add materializes a synthetic base tree carrying
+# FIXTURE_SEALED_FORMAT without touching git objects; worktree list and every other git
+# call delegate to the real binary.
+set -eu
+[[ \${1:-} == -C ]] || { echo "unexpected mock git call: \$*" >&2; exit 76; }
+repo_arg=\$2; shift 2
+if [[ \${1:-} == worktree && \${2:-} == add && \${3:-} == --detach ]]; then
+  dir=\$4
+  mkdir -p "\$dir/engine/ratahq-service/src" "\$dir/engine/ratahq-api/tests"
+  printf 'const SEALED_SERVICE_STATE_FORMAT_VERSION: u32 = %s;\n' "\$FIXTURE_SEALED_FORMAT" \\
+    >"\$dir/engine/ratahq-service/src/service.rs"
+  printf 'fn generate_synthetic_version_compatibility_fixture() {}\n' \\
+    >"\$dir/engine/ratahq-api/tests/production_consumer_process.rs"
+  exit 0
+fi
+exec "$real_git" -C "\$repo_arg" "\$@"
+EOF
+chmod +x "$test_root/format-bin/git"
+
+current_format=$(grep -oE 'SEALED_SERVICE_STATE_FORMAT_VERSION: u32 = [0-9]+' \
+  "$repo/engine/ratahq-service/src/service.rs" | grep -oE '[0-9]+$')
+
+# A base sealing any different format — the previous one (a 9 to 10 change) or a later one —
+# must be refused with the fresh-ledger guidance rather than rehearsed.
+for base_format in $((current_format - 1)) $((current_format + 1)); do
+  if PATH="$test_root/format-bin:$PATH" RATAHQ_VERSION_BASE=fixture-base FIXTURE_SEALED_FORMAT=$base_format \
+      bash "$subject" \
+      >"$test_root/format-mismatch-$base_format.log" 2>&1; then
+    echo "VERSION_COMPATIBILITY_TEST_REFUSED: format $base_format mismatch exited zero" >&2
+    exit 1
+  fi
+  grep -F "seals format $base_format but current seals $current_format" \
+    "$test_root/format-mismatch-$base_format.log" >/dev/null
+  grep -F 'fresh-ledger cutover (deploy/development/README.md)' \
+    "$test_root/format-mismatch-$base_format.log" >/dev/null
+  ! grep -F 'VERSION_COMPATIBILITY_OK' "$test_root/format-mismatch-$base_format.log" >/dev/null
+done
+
+# A base sealing the same format passes the comparison and proceeds into fixture generation.
+if PATH="$test_root/format-bin:$PATH" RATAHQ_VERSION_BASE=fixture-base FIXTURE_SEALED_FORMAT=$current_format \
+    bash "$subject" \
+    >"$test_root/format-match.log" 2>&1; then
+  echo 'VERSION_COMPATIBILITY_TEST_REFUSED: format match unexpectedly exited zero' >&2
+  exit 1
+fi
+! grep -F 'seals format' "$test_root/format-match.log" >/dev/null
+grep -F 'FIXTURE_FORMAT_GATE_PASSED' "$test_root/format-match.log" >/dev/null
+
 # Exercise the same inventory/removal/verification path against a real daemon when available.
 if docker info >/dev/null 2>&1 && docker image inspect postgres:18.6-bookworm >/dev/null 2>&1; then
   live_name=ratahq-version-contract-live-$$

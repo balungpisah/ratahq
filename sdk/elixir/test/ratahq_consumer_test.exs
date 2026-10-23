@@ -769,4 +769,465 @@ defmodule RatahqConsumerTest do
     assert {:error, %Error{reason: {:credential_file, :enoent}}} =
              Credentials.load(Path.join(System.tmp_dir!(), "no-such-credential.json"))
   end
+
+  # --- contextual passports, public registration status, canonical sources ---
+
+  defp bearer do
+    "Bearer " <> :json.decode(IO.iodata_to_binary(@token_body))["access_token"]
+  end
+
+  defp challenge_body do
+    %{
+      "application_id" => "app-1",
+      "key_id" => "key-1",
+      "verifying_key" => Credentials.verifying_key(credentials())
+    }
+  end
+
+  defp check_body, do: %{"challenge_id" => "ch_test", "proof" => "header.claims.signature"}
+
+  defp direct_client(transport) do
+    {:ok, client} =
+      Client.new(
+        origin: "https://ratahq.internal",
+        credentials: credentials(),
+        transport: transport,
+        now: fn -> 1_000_000 end
+      )
+
+    client
+  end
+
+  # Counts every dispatch (counter 1) and token exchanges (counter 2). Token
+  # requests run in the mint helper and are answered here; every other request
+  # is reported to the test process and answered by `respond`.
+  defp spy_transport(respond) do
+    test = self()
+    calls = :counters.new(2, [])
+
+    transport = fn {_method, url, _headers, _body} = request ->
+      :counters.add(calls, 1, 1)
+
+      if String.ends_with?(url, "/api/v1/token") do
+        :counters.add(calls, 2, 1)
+        {:ok, {200, [], @token_body}}
+      else
+        send(test, {:wire, request})
+        respond.(request)
+      end
+    end
+
+    {transport, calls}
+  end
+
+  defp status_response(
+         {:post, "https://ratahq.internal/api/v1/registration-status/challenge", _, _}
+       ),
+       do: {:ok, {200, [], ~s({"challenge_id":"ch_test"})}}
+
+  defp status_response({:post, "https://ratahq.internal/api/v1/registration-status", _, _}),
+    do: {:ok, {200, [], ~s({"status":"pending"})}}
+
+  defp assert_public_wire(path, body) do
+    url = "https://ratahq.internal" <> path
+    assert_received {:wire, {:post, ^url, headers, sent}}
+    refute Enum.any?(headers, fn {name, _} -> String.downcase(name) == "authorization" end)
+    assert {"content-type", "application/json"} in headers
+    assert :json.decode(sent) == body
+  end
+
+  test "contextual passport wrappers post the exact body with the workload bearer" do
+    {transport, calls} =
+      spy_transport(fn
+        {:post, "https://ratahq.internal/api/v1/passport/reliability-derivation", _, _} ->
+          {:ok, {200, [], ~s({"kind":"reliability"})}}
+
+        {:post, "https://ratahq.internal/api/v1/passport/room-moderation-projection", _, _} ->
+          {:ok, {200, [], ~s({"kind":"room-moderation"})}}
+      end)
+
+    session = session(transport: transport)
+    reliability = %{"key" => %{}, "declarations" => [], "mapping_hops" => []}
+    room = %{"room_id" => "room-1", "grouping" => %{}, "input" => %{}}
+
+    assert {:ok, %{"kind" => "reliability"}} = Session.derive_reliability(session, reliability)
+    assert {:ok, %{"kind" => "room-moderation"}} = Session.project_room_moderation(session, room)
+
+    for {path, body} <- [
+          {"reliability-derivation", reliability},
+          {"room-moderation-projection", room}
+        ] do
+      url = "https://ratahq.internal/api/v1/passport/" <> path
+      assert_received {:wire, {:post, ^url, headers, sent}}
+
+      assert [bearer()] ==
+               for({name, value} <- headers, String.downcase(name) == "authorization", do: value)
+
+      assert {"content-type", "application/json"} in headers
+      assert :json.decode(sent) == body
+    end
+
+    assert :counters.get(calls, 2) == 1
+    assert :counters.get(calls, 1) == 3
+  end
+
+  test "public registration-status wrappers never authenticate, whatever the receiver" do
+    {transport, calls} = spy_transport(&status_response/1)
+    session = session(transport: transport)
+    client = direct_client(transport)
+    key = challenge_body()["verifying_key"]
+    atom_challenge = %{application_id: "app-1", key_id: "key-1", verifying_key: key}
+    atom_check = %{challenge_id: "ch_test", proof: "header.claims.signature"}
+    mixed_challenge = %{:application_id => "app-1", "key_id" => "key-1", :verifying_key => key}
+    mixed_check = %{"challenge_id" => "ch_test", :proof => "header.claims.signature"}
+
+    run = fn receiver, challenge, check ->
+      assert {:ok, %{"challenge_id" => "ch_test"}} =
+               Session.issue_status_challenge(receiver, challenge)
+
+      assert {:ok, %{"status" => "pending"}} = Session.check_registration_status(receiver, check)
+      assert_public_wire("/api/v1/registration-status/challenge", challenge_body())
+      assert_public_wire("/api/v1/registration-status", check_body())
+    end
+
+    run.(session, challenge_body(), check_body())
+    run.(client, atom_challenge, atom_check)
+    run.(client, mixed_challenge, mixed_check)
+    assert :counters.get(calls, 2) == 0
+
+    assert {:ok, _token} = Session.token(session)
+    assert :counters.get(calls, 2) == 1
+    run.(session, atom_challenge, atom_check)
+    run.(session, mixed_challenge, mixed_check)
+    assert :counters.get(calls, 2) == 1
+  end
+
+  test "public wrappers accept a registered session name" do
+    {transport, calls} = spy_transport(&status_response/1)
+    session = session(transport: transport)
+    name = {__MODULE__, make_ref()}
+    :yes = :global.register_name(name, session)
+    on_exit(fn -> :global.unregister_name(name) end)
+
+    assert {:ok, %{"status" => "pending"}} =
+             Session.check_registration_status({:global, name}, check_body())
+
+    assert_public_wire("/api/v1/registration-status", check_body())
+    assert :counters.get(calls, 2) == 0
+  end
+
+  test "public wrapper failures stay typed and never trigger a workload retry" do
+    unauthorized = {:ok, {401, [], ~s({"code":"invalid-token","title":"unauthorized"})}}
+
+    capacity =
+      {:ok,
+       {429, [{"retry-after", "7"}],
+        ~s({"code":"registration-status-capacity-exhausted","title":"busy"})}}
+
+    for {response, expected} <- [
+          {unauthorized, &match?(%Error{status: 401, code: "invalid-token"}, &1)},
+          {capacity,
+           &match?(
+             %Error{
+               status: 429,
+               retry_after: 7,
+               code: "registration-status-capacity-exhausted"
+             },
+             &1
+           )},
+          {{:error, :closed}, &match?(%Error{reason: {:transport, :closed}}, &1)}
+        ],
+        kind <- [:fresh_session, :cached_session, :client],
+        call <- [
+          &Session.issue_status_challenge(&1, challenge_body()),
+          &Session.check_registration_status(&1, check_body())
+        ] do
+      {transport, calls} = spy_transport(fn _request -> response end)
+
+      receiver =
+        case kind do
+          :client ->
+            direct_client(transport)
+
+          :fresh_session ->
+            session(transport: transport)
+
+          :cached_session ->
+            session = session(transport: transport)
+            {:ok, _token} = Session.token(session)
+            session
+        end
+
+      tokens = if kind == :cached_session, do: 1, else: 0
+      assert {:error, error} = call.(receiver)
+      assert expected.(error), "unexpected #{inspect(error)} for #{kind}"
+      assert :counters.get(calls, 2) == tokens
+      assert :counters.get(calls, 1) == tokens + 1
+    end
+  end
+
+  test "malformed challenge bodies are refused before any dispatch" do
+    {transport, calls} = spy_transport(&status_response/1)
+    receivers = [session(transport: transport), direct_client(transport)]
+    valid = challenge_body()
+    key = valid["verifying_key"]
+
+    bad_ids = [
+      "",
+      "-bad",
+      "bad-",
+      ".bad",
+      "bad_",
+      "bad source!",
+      "é",
+      <<255>>,
+      String.duplicate("a", 129)
+    ]
+
+    bad_keys = [
+      binary_part(key, 0, 42),
+      key <> "A",
+      Base.url_encode64(@seed),
+      "+" <> binary_part(key, 1, 42),
+      "/" <> binary_part(key, 1, 42),
+      String.duplicate("A", 42) <> "B"
+    ]
+
+    fields = Map.keys(valid)
+
+    bodies =
+      Enum.map(fields, &Map.delete(valid, &1)) ++
+        for(field <- fields, value <- [nil, 1, :atom, ["x"]], do: Map.put(valid, field, value)) ++
+        [
+          Map.put(valid, "extra", "x"),
+          Map.put(valid, :extra, "x"),
+          Map.put(valid, {:application_id}, "app-1"),
+          Map.put(valid, :application_id, "app-1"),
+          Map.put(valid, :verifying_key, key)
+        ] ++
+        for(field <- ["application_id", "key_id"], id <- bad_ids, do: Map.put(valid, field, id)) ++
+        for(bad <- bad_keys, do: Map.put(valid, "verifying_key", bad))
+
+    for receiver <- receivers, body <- bodies do
+      assert {:error, %Error{reason: :invalid_registration_status_request}} =
+               Session.issue_status_challenge(receiver, body),
+             "accepted #{inspect(body)}"
+    end
+
+    assert :counters.get(calls, 1) == 0
+
+    accepted =
+      for id <- ["a", String.duplicate("a", 128), "a..b", "A-_.9"],
+          vk <- [key, String.duplicate("A", 43), "_" <> String.duplicate("w", 41) <> "8"] do
+        %{valid | "application_id" => id, "key_id" => id, "verifying_key" => vk}
+      end
+
+    for receiver <- receivers, body <- accepted do
+      assert {:ok, _} = Session.issue_status_challenge(receiver, body)
+      assert_public_wire("/api/v1/registration-status/challenge", body)
+    end
+
+    assert :counters.get(calls, 1) == 2 * length(accepted)
+  end
+
+  test "status-check bodies are bounded and refused before any dispatch" do
+    {transport, calls} = spy_transport(&status_response/1)
+    receivers = [session(transport: transport), direct_client(transport)]
+    valid = check_body()
+
+    controls = [<<0>>, "\n", <<127>>, "\u0085"]
+
+    bodies =
+      [
+        Map.delete(valid, "challenge_id"),
+        Map.delete(valid, "proof"),
+        Map.put(valid, "extra", "x"),
+        Map.put(valid, :extra, "x"),
+        Map.put(valid, :proof, "a.b.c"),
+        Map.put(valid, :challenge_id, "ch_test"),
+        Map.put(valid, "challenge_id", 7),
+        Map.put(valid, "challenge_id", nil),
+        Map.put(valid, "proof", nil),
+        Map.put(valid, "proof", :"a.b.c")
+      ] ++
+        for(
+          id <-
+            ["", String.duplicate("a", 257), String.duplicate("é", 129), <<255>>] ++
+              Enum.map(controls, &("ch" <> &1)),
+          do: Map.put(valid, "challenge_id", id)
+        ) ++
+        for(
+          proof <-
+            [
+              "",
+              String.duplicate("a", 16_381) <> ".b.c",
+              "no-dots",
+              "one.dot",
+              "a.b.c.d",
+              <<255, ".b.c">>
+            ] ++ Enum.map(controls, &("a" <> &1 <> ".b.c")),
+          do: Map.put(valid, "proof", proof)
+        )
+
+    for receiver <- receivers, body <- bodies do
+      assert {:error, %Error{reason: :invalid_registration_status_request}} =
+               Session.check_registration_status(receiver, body),
+             "accepted #{inspect(body)}"
+    end
+
+    assert :counters.get(calls, 1) == 0
+
+    accepted = [
+      %{valid | "challenge_id" => String.duplicate("a", 256)},
+      %{valid | "challenge_id" => String.duplicate("é", 128)},
+      %{valid | "proof" => String.duplicate("a", 16_380) <> ".b.c"},
+      %{valid | "proof" => ".."}
+    ]
+
+    for receiver <- receivers, body <- accepted do
+      assert {:ok, %{"status" => "pending"}} = Session.check_registration_status(receiver, body)
+      assert_public_wire("/api/v1/registration-status", body)
+    end
+
+    assert :counters.get(calls, 1) == 2 * length(accepted)
+  end
+
+  test "projection sources must be canonical application ids" do
+    bindings = [
+      owner_presentation_grant_id: "grant-1",
+      purpose: "living_record",
+      recipient: "example://room",
+      period_starts_at_unix_seconds: 10,
+      period_ends_at_unix_seconds: 20
+    ]
+
+    {transport, _calls} =
+      spy_transport(fn {:get, _url, _h, _b} -> {:ok, {200, [], ~s({"signals":[]})}} end)
+
+    session = session(transport: transport)
+
+    sent_query = fn ->
+      assert_received {:wire, {:get, url, _headers, _body}}
+      URI.decode_query(URI.parse(url).query)
+    end
+
+    for sources <- [
+          ["a"],
+          [String.duplicate("a", 128)],
+          ["a..b", "c--d__e"],
+          Enum.map(1..8, &"app-#{&1}")
+        ] do
+      assert {:ok, _page} = Session.projection(session, "subj", bindings, sources: sources)
+      assert sent_query.()["sources"] == Enum.join(sources, ",")
+    end
+
+    assert {:ok, _page} =
+             Session.projection(session, "subj", bindings, sources: ["app-1", "app.two_3"])
+
+    assert sent_query.()["sources"] == "app-1,app.two_3"
+
+    for sources <- [nil, []] do
+      assert {:ok, _page} = Session.projection(session, "subj", bindings, sources: sources)
+      refute Map.has_key?(sent_query.(), "sources")
+    end
+
+    {transport, calls} = spy_transport(fn request -> flunk("dispatched #{inspect(request)}") end)
+    fresh = session(transport: transport)
+
+    for sources <- [
+          ["-bad"],
+          ["bad source!"],
+          [String.duplicate("a", 129)],
+          ["bad-"],
+          ["bad."],
+          ["é"],
+          [<<255>>],
+          [""],
+          ["a,b"],
+          [:app],
+          [1],
+          "app-1",
+          Enum.map(1..9, &"app-#{&1}")
+        ] do
+      assert {:error, %Error{reason: {:invalid_sources, ^sources}}} =
+               Session.projection(fresh, "subj", bindings, sources: sources)
+    end
+
+    assert :counters.get(calls, 1) == 0
+  end
+
+  test "projection decodes next_cursor null as nil and omits after_claim_id on the next page" do
+    page = ~s({"signals":[],"counts_by_type":{},"next_cursor":null})
+
+    transport =
+      api_transport(fn {:get, url, _h, _b} ->
+        send(self(), {:wire, URI.parse(url).query})
+        {:ok, {200, [], page}}
+      end)
+
+    session = session(transport: transport)
+
+    bindings = [
+      owner_presentation_grant_id: "grant-1",
+      purpose: "living_record",
+      recipient: "example://room",
+      period_starts_at_unix_seconds: 10,
+      period_ends_at_unix_seconds: 20
+    ]
+
+    assert {:ok, %{"next_cursor" => nil} = page1} = Session.projection(session, "subj", bindings)
+
+    assert {:ok, %{"next_cursor" => nil}} =
+             Session.projection(session, "subj", bindings, after_claim_id: page1["next_cursor"])
+
+    assert_received {:wire, first_query}
+    assert_received {:wire, second_query}
+    refute URI.decode_query(first_query) |> Map.has_key?("after_claim_id")
+    refute URI.decode_query(second_query) |> Map.has_key?("after_claim_id")
+  end
+
+  test "history_detail decodes nested JSON nulls as nil" do
+    transport = fn
+      {:post, url, _h, _b} ->
+        if String.ends_with?(url, "/api/v1/token"),
+          do: {:ok, {200, [], @token_body}},
+          else: {:ok, {200, [], ~s({"event":{"operation_id":null}})}}
+    end
+
+    session = session(transport: transport)
+
+    assert {:ok, %{"event" => %{"operation_id" => nil}}} =
+             Session.history_detail(session, "ev-1")
+  end
+
+  test "successful responses that are not exactly one JSON object are refused" do
+    for body <- ["null", "{", ~s({"a":1} true)] do
+      transport = api_transport(fn _request -> {:ok, {200, [], body}} end)
+      session = session(transport: transport)
+
+      assert {:error, %Error{reason: :invalid_response_body}} =
+               Session.request(session, :get, "/api/v1/x")
+    end
+
+    transport = api_transport(fn _request -> {:ok, {200, [], ~s({"a":1} \n\t)}} end)
+    session = session(transport: transport)
+    assert {:ok, %{"a" => 1}} = Session.request(session, :get, "/api/v1/x")
+  end
+
+  test "problem responses decode JSON nulls to nil fields" do
+    body =
+      ~s({"title":null,"detail":"refused","code":null,"request_id":null,"retry_after":null})
+
+    transport = api_transport(fn _request -> {:ok, {422, [], body}} end)
+    session = session(transport: transport)
+
+    assert {:error,
+            %Error{
+              message: "refused",
+              status: 422,
+              code: nil,
+              request_id: nil,
+              retry_after: nil
+            }} = Session.request(session, :get, "/api/v1/x")
+  end
 end

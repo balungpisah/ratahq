@@ -563,8 +563,28 @@ file, so it is also a fresh-ledger cut.
 The 2026-09-26 move from PostgreSQL 17 to 18.6 changes no schema, but a PG 17 data directory does
 not start under 18, and the PG 18 image keeps PGDATA at `/var/lib/postgresql/18/docker` with the
 volume mounted at `/var/lib/postgresql`. It rolls as the same fresh-ledger cut.
+2026-10-22: the sealed composite moves from v8 to v9. The v9 seal carries three
+component snapshots — `identity`, `registry`, and `client_authority` — bound by one
+`state_binding` signature plus the durable `revision`. Custody uses independent
+identity, registry and state-binding signing seeds, plus `history_cursor_secret`
+for consumer history cursors and the configured evidence secrets. Retired pipeline
+configuration and custody fields are refused rather than accepted as aliases. This is another
+fresh-ledger cutover: a database, snapshot, runtime configuration, or custody bundle
+produced for v8 is refused, not migrated — move the old `runtime/` aside, regenerate
+bootstrap with `ratahq-api init`, and re-onboard every consumer package.
 No backfill, in-place migration or runtime
 compatibility decoder is provided.
+
+2026-10-22: the sealed composite moves from v9 to **v10**, a further fresh-ledger
+cutover. It now has four components — `identity`, `registry`, `client_authority`
+(v12), and `owner_grants` (v1) — with required identity-bound owner grants and
+their consent revisions owned only by the fourth component. The v7
+`state_binding` domain binds all four component digests plus the durable revision.
+A v9 database or snapshot cannot be upgraded in place: regenerate bootstrap with
+`ratahq-api init` and re-onboard consumers against a fresh ledger. Only client
+authority v12 and owner grants v1 restore; every other version is refused.
+No compatibility decoder or migration path is provided.
+
 `scripts/development/rehearse-version-compatibility.sh`
 proves that both directions fail closed whenever the base revision (`RATAHQ_VERSION_BASE`, default
 `294c4724`) carries the synthetic fixture generator; a base without it refuses the rehearsal by
@@ -683,8 +703,8 @@ waits for the group to flush, requires the alert active and no notification fail
 and prints the rehearsal id. The alert resolves itself after two minutes so the resolved message
 is exercised too. The receipt on the responder's phone is the part the script cannot collect;
 record the rehearsal id next to it. `severity=page` repeats every 4 h until resolved;
-`severity=warn` is delivered once a day, which is how the known missing contextual probe stays
-visible without paging. This development receiver still does not satisfy production admission:
+`severity=warn` is delivered once a day, so known gaps stay visible without paging. This
+development receiver still does not satisfy production admission:
 that needs the assigned, accepted responders in `operations/production-admission/operations.md`
 and the receipt retained in the evidence packet.
 

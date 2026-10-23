@@ -197,6 +197,45 @@ ALREADY_EXISTS_REFUSAL = Mutation(
     new="",
 )
 
+# The durable genesis one-shot is held by four lines and NO single one of them: the local
+# approval comparison, the tenancy seam that never reopens once a disposition exists, the
+# empty-aggregate check, and the early return that suppresses re-publication of a completed
+# disposition. The guarantee below lists all four as guards and repeats them as the break
+# set so the oracle disables the whole set — the same shape as
+# `tenant-immutability-after-suspension`, whose pair is likewise jointly held.
+BOOTSTRAP_APPROVAL = Mutation(
+    name="bootstrap-one-shot",
+    path="ratahq-service/src/persistence.rs",
+    old="        if approval.attempt() != attempt || approval.plan_digest() != plan_digest {",
+    new="        if false {",
+)
+
+# The tenancy seam: once a disposition exists, `stage_genesis_registry` refuses every
+# attempt that does not replay it exactly.
+GENESIS_COMPLETED_SEAM = Mutation(
+    name="genesis-completed-seam",
+    path="ratahq-tenancy/src/registry.rs",
+    old="        match &self.genesis {",
+    new="        match &GenesisRegistryState::NeverAttempted {",
+)
+
+# Genesis is also refused into any non-empty aggregate, disposition or not.
+GENESIS_INTO_EMPTY_ONLY = Mutation(
+    name="genesis-into-empty-only",
+    path="ratahq-tenancy/src/registry.rs",
+    old="        if !self.is_completely_empty() {",
+    new="        if false && !self.is_completely_empty() {",
+)
+
+# Even a staged candidate is not re-published: the completed disposition returns its
+# original receipt without touching the store.
+GENESIS_REPUBLICATION_SUPPRESSED = Mutation(
+    name="genesis-republication-suppressed",
+    path="ratahq-service/src/persistence.rs",
+    old="        if already_completed {",
+    new="        if false && already_completed {",
+)
+
 GUARANTEES: list[Guarantee] = [
     Guarantee(
         name="tenant-immutability",
@@ -312,30 +351,6 @@ GUARANTEES: list[Guarantee] = [
             ),
         ),
     ),
-    # The session-side half of suspension. `suspension-revokes-credential` above proves the
-    # tenancy registry revokes the credential epoch; this proves the service also advances the
-    # session authority's application-family epoch, so sessions issued before suspension lose
-    # verification, no new session mints from an unspent fact about the suspended application,
-    # and the refused attempts move no state. NOT claimed here: suspension via the maintenance
-    # door (`registry_administration`) does NOT carry this revocation — only the typed
-    # `transition_application` command does — and Decommissioning/Tombstoned deliberately do
-    # not revoke sessions (their contract settles in-flight work; only Suspended ends session
-    # capacity while the record lives).
-    Guarantee(
-        name="suspension-revokes-session-family",
-        kind="state",
-        crate="ratahq-service",
-        target=("--test", "owning_service_journey"),
-        probe="probe_a_suspended_application_retains_no_session_capacity",
-        guards=(
-            Mutation(
-                name="suspension-revokes-session-family",
-                path="ratahq-service/src/service.rs",
-                old="        if to == ApplicationLifecycleState::Suspended {",
-                new="        if false && to == ApplicationLifecycleState::Suspended {",
-            ),
-        ),
-    ),
     Guarantee(
         name="successor-same-tenant-after-tombstone",
         kind="state",
@@ -441,8 +456,13 @@ GUARANTEES: list[Guarantee] = [
             Mutation(
                 name="singleton-lifetime-record-at-seal",
                 path="ratahq-tenancy/src/registry.rs",
-                old="            singleton_ever_owned: self.singleton_ever_owned.clone(),",
-                new="            singleton_ever_owned: BTreeMap::new(),",
+                old="        let signature_hex = signer.sign_snapshot(&bytes);",
+                new=(
+                    "        let mut wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();\n"
+                    "        wire[\"singleton_ever_owned\"] = serde_json::json!({});\n"
+                    "        let bytes = serde_json::to_vec(&wire).unwrap();\n"
+                    "        let signature_hex = signer.sign_snapshot(&bytes);"
+                ),
             ),
             # The seal gate: no snapshot while a singleton tenant still awaits its application.
             Mutation(
@@ -506,8 +526,8 @@ GUARANTEES: list[Guarantee] = [
             Mutation(
                 name="restore-former-tenant-value",
                 path="ratahq-tenancy/src/registry.rs",
-                old="                Some(tenant) if !tenants.contains_key(tenant) => {",
-                new="                Some(tenant) if false && !tenants.contains_key(tenant) => {",
+                old="                Some(tenant) if !self.tenants.contains_key(tenant) => {",
+                new="                Some(tenant) if false && !self.tenants.contains_key(tenant) => {",
             ),
         ),
     ),
@@ -523,149 +543,16 @@ GUARANTEES: list[Guarantee] = [
                 path="ratahq-tenancy/src/registry.rs",
                 old=(
                     "            if record.lifecycle_state().serves_ordinary_traffic()\n"
-                    "                && credentials.active_epoch(id).is_none()"
+                    "                && self.credentials.active_epoch(id).is_none()"
                 ),
                 new=(
                     "            if false\n"
-                    "                && credentials.active_epoch(id).is_none()"
+                    "                && self.credentials.active_epoch(id).is_none()"
                 ),
             ),
         ),
     ),
-    Guarantee(
-        name="action-binding",
-        kind="state",
-        crate="ratahq-service",
-        target=("--test", "owning_service_journey"),
-        probe="probe_a_permit_for_another_action_moves_nothing_in_the_identity_register",
-        guards=(
-            Mutation(
-                name="action-binding",
-                path="ratahq-service/src/service.rs",
-                old="    if permission.action.as_str() == action {",
-                new="    if true || permission.action.as_str() == action {",
-            ),
-        ),
-    ),
-    Guarantee(
-        name="target-binding",
-        kind="state",
-        crate="ratahq-service",
-        target=("--test", "owning_service_journey"),
-        probe="probe_a_permit_for_another_application_registers_nothing",
-        guards=(
-            Mutation(
-                name="target-binding",
-                path="ratahq-service/src/service.rs",
-                old=(
-                    "    if permission.tenant.as_str() == tenant"
-                    " && permission.application.as_str() == application {"
-                ),
-                new=(
-                    "    if true || (permission.tenant.as_str() == tenant"
-                    " && permission.application.as_str() == application) {"
-                ),
-            ),
-        ),
-    ),
-    Guarantee(
-        name="register-tenant-target",
-        kind="state",
-        crate="ratahq-service",
-        target=("--test", "owning_service_journey"),
-        probe="probe_a_tenant_permit_for_another_tenant_registers_nothing",
-        guards=(
-            Mutation(
-                name="register-tenant-target",
-                path="ratahq-service/src/service.rs",
-                old="        if permission.tenant.as_str() != record.tenant().as_str() {",
-                new="        if false && permission.tenant.as_str() != record.tenant().as_str() {",
-            ),
-        ),
-    ),
-    Guarantee(
-        name="transition-target-tenant",
-        kind="state",
-        crate="ratahq-service",
-        target=("--test", "owning_service_journey"),
-        probe="probe_a_transition_permit_checks_the_registrys_own_tenant",
-        guards=(
-            Mutation(
-                name="transition-target-tenant",
-                path="ratahq-service/src/service.rs",
-                old=(
-                    "            &owning_tenant,\n"
-                    "            request.application.as_str(),\n"
-                    "        )?;"
-                ),
-                new=(
-                    "            &owning_tenant,\n"
-                    "            request.application.as_str(),\n"
-                    "        )\n"
-                    "        .ok();"
-                ),
-            ),
-        ),
-    ),
-    Guarantee(
-        name="registry-role-derivation",
-        kind="state",
-        crate="ratahq-service",
-        target=("--test", "owning_service_journey"),
-        probe="probe_a_forged_registry_role_registers_nothing",
-        # The line that discards the caller's claimed role. Deleting it left every other entry
-        # green, which is why this guarantee is here: the manifest is a list, and a guarantee
-        # absent from it is unverified however green the run looks.
-        guards=(
-            Mutation(
-                name="derived-role-overwrite",
-                path="ratahq-service/src/service.rs",
-                old="                request.actor_role = role;",
-                new="                let _ = role;",
-                occurrences=2,
-            ),
-        ),
-    ),
-    Guarantee(
-        name="directory-control-scope",
-        kind="state",
-        crate="ratahq-service",
-        target=("--test", "owning_service_journey"),
-        probe="probe_an_out_of_scope_enrolment_permit_enrols_nobody",
-        guards=(
-            Mutation(
-                name="directory-control-scope",
-                path="ratahq-service/src/service.rs",
-                old=(
-                    "            self.control_scope.0.as_str(),\n"
-                    "            self.control_scope.1.as_str(),\n"
-                    "        )?;"
-                ),
-                new=(
-                    "            self.control_scope.0.as_str(),\n"
-                    "            self.control_scope.1.as_str(),\n"
-                    "        )\n"
-                    "        .ok();"
-                ),
-            ),
-        ),
-    ),
-    Guarantee(
-        name="sealed-state-binding",
-        kind="state",
-        crate="ratahq-service",
-        target=("--test", "owning_service_journey"),
-        probe="probe_a_spliced_composite_never_becomes_a_service",
-        guards=(
-            Mutation(
-                name="sealed-state-binding",
-                path="ratahq-service/src/service.rs",
-                old="            &sealed.binding_signature_hex,\n        )?;",
-                new="            &sealed.binding_signature_hex,\n        )\n        .ok();",
-            ),
-        ),
-    ),
-    # The binding proves the five components AND the revision were sealed as one; restore
+    # The binding proves the three components AND the revision were sealed as one; restore
     # refuses a sealed revision that is not the store's current one. The claim this carries
     # is exactly: restores are fresh when the store is reachable and the revision is current.
     # Two guards, each load-bearing for one form of the attack: the comparison refuses an
@@ -675,8 +562,8 @@ GUARANTEES: list[Guarantee] = [
         name="sealed-state-freshness",
         kind="state",
         crate="ratahq-service",
-        target=("--test", "registry_persistence"),
-        probe="probe_an_older_sealed_state_never_resolves_over_the_newer_durable_state",
+        target=("--lib",),
+        probe="registry_persistence_tests::probe_an_older_sealed_state_never_resolves_over_the_newer_durable_state",
         guards=(
             Mutation(
                 name="sealed-revision-comparison",
@@ -686,108 +573,57 @@ GUARANTEES: list[Guarantee] = [
             ),
             Mutation(
                 name="sealed-revision-in-binding",
-                path="ratahq-service/src/directory_snapshot.rs",
+                path="ratahq-service/src/state_binding.rs",
                 old='    fields.push(format!("revision:{}", revision.0));',
                 new="    let _ = revision;",
             ),
         ),
     ),
+    # Each of the four lines disabled alone still sees the attack refused, so every guard
+    # reports BACKSTOPPED and the oracle disables the whole set at once — the guarantee is
+    # held JOINTLY, reported as such rather than as "a deeper line holds it". The probe
+    # cannot judge by tenant count alone — a same-plan overwrite would leave the count at
+    # one — so it attacks with a DISTINCT plan (a bypass installs a second tenant) and reads
+    # the durable revision and the disposition's attempt/digest directly.
     Guarantee(
         name="bootstrap-one-shot",
         kind="state",
         crate="ratahq-service",
         target=("--test", "registry_persistence"),
-        probe="probe_a_restart_leaves_no_bootstrap_bypass_to_spend",
+        probe="probe_a_restart_leaves_no_genesis_bypass_to_spend",
         guards=(
-            Mutation(
-                name="bootstrap-one-shot",
-                path="ratahq-service/src/persistence.rs",
-                # The one-shot property is enforced by `take()` itself, so there is no line to
-                # disable for the per-object half — removing it does not compile. What CAN be
-                # disabled is the durable-state check, which is exactly the half a restart
-                # exercises.
-                old=(
-                    "        if self.service.registry().tenant_count() > 0\n"
-                    "            || self.service.registry().application_count() > 0\n"
-                    "        {"
-                ),
-                new=(
-                    "        if false\n"
-                    "            || self.service.registry().application_count() > 99_999\n"
-                    "        {"
-                ),
-            ),
+            BOOTSTRAP_APPROVAL,
+            GENESIS_COMPLETED_SEAM,
+            GENESIS_INTO_EMPTY_ONLY,
+            GENESIS_REPUBLICATION_SUPPRESSED,
+        ),
+        # The oracle must run the identical set: with `breaks` unset the harness applies all
+        # guards anyway, but the JOINTLY-held classification requires the break set to name
+        # the same guards explicitly.
+        breaks=(
+            BOOTSTRAP_APPROVAL,
+            GENESIS_COMPLETED_SEAM,
+            GENESIS_INTO_EMPTY_ONLY,
+            GENESIS_REPUBLICATION_SUPPRESSED,
         ),
     ),
     Guarantee(
         name="refused-command-rollback",
         kind="state",
         crate="ratahq-service",
-        target=("--test", "registry_persistence"),
-        probe="probe_a_refused_commands_effects_never_become_durable",
+        target=("--lib",),
+        probe="registry_persistence_tests::probe_a_refused_commands_effects_never_become_durable",
         guards=(
             Mutation(
                 name="refused-command-rollback",
-                path="ratahq-service/src/persistence.rs",
-                old="                self.service.rollback_registry(checkpoint);",
-                new="                let _ = checkpoint;",
-            ),
-        ),
-    ),
-    Guarantee(
-        name="maintenance-token-authority",
-        kind="state",
-        crate="ratahq-service",
-        target=("--test", "registry_persistence"),
-        probe="probe_a_foreign_maintenance_token_changes_nothing",
-        guards=(
-            Mutation(
-                name="maintenance-token-authority",
-                path="ratahq-service/src/custody.rs",
-                old="        if token.binding() == self.instance_binding() {",
-                new="        if true || token.binding() == self.instance_binding() {",
-            ),
-        ),
-    ),
-    # Two services started from IDENTICAL custody secrets are the same key authority; they
-    # must still hold distinct maintenance tokens, because they are distinct running
-    # instances. The token binds to a digest over the authority AND the operator-supplied
-    # instance id. What the code holds is exactly: distinct instance ids derive distinct
-    # bindings (distinct derivation inputs cannot collide under the digest). The uniqueness
-    # of instance ids across deployments is NOT code-held — two instances handed the same id
-    # and the same secrets still share a token; that half is deployment-held.
-    Guarantee(
-        name="maintenance-token-instance-binding",
-        kind="state",
-        crate="ratahq-service",
-        target=("--test", "registry_persistence"),
-        probe="probe_identical_custody_with_distinct_instance_ids_does_not_share_a_token",
-        guards=(
-            # The digest must mix the instance id into the binding — content included — or
-            # identical custody secrets collide back to one shared token.
-            Mutation(
-                name="instance-binding-derivation",
-                path="ratahq-service/src/custody.rs",
-                old=(
-                    "    hasher.update((instance_id.len() as u64).to_be_bytes());\n"
-                    "    hasher.update(instance_id.as_bytes());"
-                ),
-                new="    let _ = instance_id;",
-            ),
-            # The token start() returns must carry the instance binding, not the bare
-            # authority digest, or every instance of one authority shares it again.
-            Mutation(
-                name="instance-binding-issuance",
                 path="ratahq-service/src/service.rs",
-                old="        let binding = custody.instance_binding().to_owned();",
-                new="        let binding = custody.authority_id();",
-            ),
-            # The administration check must compare against THIS instance's binding.
-            Mutation(
-                name="instance-binding-check",
-                path="ratahq-service/src/custody.rs",
-                old="        if token.binding() == self.instance_binding() {",
-                new="        if true || token.binding() == self.instance_binding() {",
+                old="self.rollback_staging_backup();",
+                new="self.pending_operation = None;",
+                # One call per staging refusal branch: command error, genesis disposition
+                # change, seal failure, and records without an operation. Each restores every
+                # captured component — identity, registry, client authority and owner grants —
+                # inside the single rollback, so adding a component adds no call site.
+                occurrences=4,
             ),
         ),
     ),
@@ -801,8 +637,18 @@ GUARANTEES: list[Guarantee] = [
             Mutation(
                 name="store-service-fence",
                 path="ratahq-store/src/memory.rs",
-                old="            if current != expected {",
-                new="            if false && current != expected {",
+                old=(
+                    "                .service_snapshots\n"
+                    "                .get(&operator)\n"
+                    "                .map(|stored| stored.revision);\n"
+                    "            if current != expected {"
+                ),
+                new=(
+                    "                .service_snapshots\n"
+                    "                .get(&operator)\n"
+                    "                .map(|stored| stored.revision);\n"
+                    "            if false && current != expected {"
+                ),
             ),
         ),
     ),

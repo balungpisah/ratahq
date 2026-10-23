@@ -14,9 +14,12 @@ Read [`engine/Cargo.toml`](../engine/Cargo.toml) for the member list, then
 each crate's `src/lib.rs` top comment for its contract. The load-bearing
 boundaries:
 
-- `ratahq-tenancy` / `ratahq-identity` — tenant resolution and the key
-  register; every authenticated fact flows through here
-- `ratahq-authn` — EdDSA assertion verification, token mint, session handling
+- `ratahq-tenancy` — owns `TenantId`, `ApplicationId`, and `PolicyVersion`, plus
+  the tenant/application registry every other crate consumes
+- `ratahq-identity` — the key register; every authenticated fact flows through
+  here
+- `ratahq-service` `client_auth` — workload EdDSA assertion verification and the
+  `rt1_` scoped bearer token it mints; there is no separate authentication crate
 - `ratahq-api` — HTTP surface, typed `problem+json`, idempotency + replay
   enforcement, persistence wiring
 - `ratahq-contract` — the dependency-light wire contract: the closed problem
@@ -42,10 +45,69 @@ boundaries:
   implement all four. Each method belongs to one domain trait; concrete adapter
   callers import the trait they use. Shared adapter conformance suites live in
   `ratahq_store::conformance`, compiled only under `cfg(test)` or the non-default
-  `conformance` feature.
+  `conformance` feature. The sealed service state is one composite (format 10)
+  of four raw components bound by a single length-prefixed signature over their
+  SHA-256 digests and the durable revision: identity, registry, client authority
+  (version 12) and owner grants (version 1). Identity and registry also carry
+  component signatures; client-authority and owner-grant bytes are authenticated
+  by that binding alone. Every owner-presentation grant carries a required
+  identity binding (membership and binding epochs), and owner grants plus their
+  consent revisions live only in the owner-grant component, budgeted apart from
+  the ordinary components. The sealed registration queue in client authority is
+  authoritative (at most 100 pending requests, a seven-day pending lifetime, 200
+  retained decisions); `registration_archives` is the durable applicant-facing
+  record of the same command, written atomically in the same serializable
+  transaction so status proofs need no service lock. Client authority also keeps
+  `registration_approved_clients`, because archives expire while an
+  approval-created client's origin must stay provable.
+  The owning service holds identity, registry, client authority and owner grants as four
+  copy-on-write `Arc` components. Writes and token exchanges remain serialized through the
+  owned mutation path. Ordinary reads clone an immutable publication of the last
+  acknowledged, installed authority without acquiring the writer's service mutex.
+  Startup publishes verified restored authority (or an empty pre-genesis authority);
+  successful writes publish only after candidate installation and revision/checkpoint
+  updates. Staged state is never published. Prepare and finalize load publications
+  independently and sample trusted time per phase; finalize reauthorizes against the latest
+  authority before releasing fetched successes or failures.
+  `Committing` serves the last durable publication without waiting, with one narrow
+  exception: a Passport fetch whose snapshot revision is exactly this instance's in-flight
+  commit target (its store commit landed, its acknowledgement and publication have not) waits
+  for that commit generation to publish or settle, without refetching and without the writer
+  mutex, then reauthorizes against the latest authority with freshly sampled trusted time. A
+  generation that settles unpublished (error, no-op, cancellation, panic) refuses the fetched
+  snapshot; a later publication cannot legalize it. Shared persistence poison and failed/closed
+  mutation supervision still fail closed and wake such waits. Reads are free of the writer
+  mutex, not synchronization-free: publication loading briefly takes a standard `RwLock` to
+  clone one `Arc` or register/capture a commit generation, waits use a short settlement
+  `Mutex`, and the derivation cut cache retains its own synchronization.
+  Passport requires `prepared_revision <= fetched_revision <= current_revision`; fetched
+  revisions ahead of publication that are not the exact local in-flight target (external
+  writers, unexplained revisions) still refuse.
+  Dispute and operation single-row reads retain no store-revision fence; their fetched row
+  may precede or follow an overlapping write, with current authority checked at release.
+- **Startup**: restore verifies the sealed snapshot and contribution chain head only.
+  Registration archives and business history are written atomically with each
+  live operation, never reconstructed at boot. Composite format 10 restores only
+  client authority version 12 and owner grants version 1; every other version is
+  refused, not migrated.
+  Business-history and registration-archive validators accept only
+  `atomic-operation` provenance; explicitly retired backfill rows are refused,
+  not relabeled.
 - **Evidence isolation**: memory and PostgreSQL key records and lifecycle
   transitions by tenant. Reads, erasure, continuity rosters, and ledger rebuilds
   retain that tenant boundary; equal local IDs in different tenants are distinct.
+- **Authenticated derivation cuts**: reliability derivation and room moderation
+  share one `Arc`-backed cut per tenant in the contextual configuration. Every
+  lookup probes the gapless tenant journal high water; a changed revision rebuilds
+  and authenticates the cut, including its roster, before publication. An older
+  concurrent completion cannot replace a newer cached revision. Admission and
+  finalize authorization still run per request.
+  Startup and sealed restore establish an empty cache; ordinary authority commits
+  retain it. Entries have no TTL or eviction and remain until configuration
+  replacement, while in-flight requests may retain older Arcs. Cooperative writes
+  must advance the journal: same-revision out-of-band payload or key tampering is
+  not reauthenticated on a cache hit. PostgreSQL still performs its tenant-scoped
+  `COUNT(*)`/`MAX(tenant_sequence)` gap check on every lookup.
 
 ## Design vocabulary
 

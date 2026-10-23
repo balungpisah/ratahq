@@ -28,8 +28,8 @@ def main():
             return result
 
         assert assert_refusals({})["snapshot_rows"] == 0
-        empty = {name: {"snapshot": ""} for name in ("identity", "sessions", "decisions", "directory", "registry")}
-        empty.update(format_version=8, client_authority="")
+        empty = {name: {"snapshot": ""} for name in ("identity", "registry")}
+        empty.update(format_version=10, client_authority="", owner_grants="")
         wire = json.dumps(empty)
         for size, expected in (
             (4194304, {}),
@@ -46,15 +46,17 @@ def main():
             assert result["largest_authority_bytes"] == size
             print(f"authority boundary {size}: passed")
 
-        # A full grant partition must not consume the ordinary authority budget.
+        # A full owner-grant component must not consume the ordinary authority budget.
+        # The owner component below is a byte-size-only fixture, not restore-valid authority.
         compact = lambda value: json.dumps(value, separators=(",", ":"))
-        client_view = compact({"version": 10})
-        grant_map = {"grant": {"recipient": ""}}
-        framing = len(',"owner_presentation_grants":') + len(compact(grant_map))
-        client_template = compact({
-            "version": 10,
-            "owner_presentation_grants": {"grant": {"recipient": "PAD"}},
+        client = compact({"version": 12})
+        owner_shape = lambda recipient: compact({
+            "version": 1,
+            "grants": {"grant": {"recipient": recipient}},
+            "consent_revisions": {},
         })
+        framing = len(owner_shape(""))
+        owner_template = owner_shape("PAD")
         for ordinary_bytes, grant_bytes, expected in (
             (4194304, 1048576, {}),
             (4194305, 1048576, {"ordinary_write_capacity_refusals": 1}),
@@ -62,16 +64,18 @@ def main():
         ):
             execute(f"""TRUNCATE service_snapshots;
                 WITH payload AS (
-                    SELECT replace('{client_template}', 'PAD',
-                        repeat('r', {grant_bytes - framing})) AS client
+                    SELECT replace('{owner_template}', 'PAD',
+                        repeat('r', {grant_bytes - framing})) AS owner
                 )
                 INSERT INTO service_snapshots
-                SELECT convert_to(jsonb_set(jsonb_set('{wire}'::jsonb,
+                SELECT convert_to(jsonb_set(jsonb_set(jsonb_set('{wire}'::jsonb,
                     '{{identity,snapshot}}', to_jsonb(replace(encode(
-                        decode(repeat('00', {ordinary_bytes - len(client_view)}), 'hex'),
+                        decode(repeat('00', {ordinary_bytes - len(client)}), 'hex'),
                         'base64'), E'\\n', ''))),
                     '{{client_authority}}', to_jsonb(replace(encode(
-                        convert_to(client, 'UTF8'), 'base64'), E'\\n', '')))::text, 'UTF8')
+                        convert_to('{client}', 'UTF8'), 'base64'), E'\\n', ''))),
+                    '{{owner_grants}}', to_jsonb(replace(encode(
+                        convert_to(owner, 'UTF8'), 'base64'), E'\\n', '')))::text, 'UTF8')
                 FROM payload;""")
             result = assert_refusals(expected)
             assert result["largest_ordinary_authority_bytes"] == ordinary_bytes
@@ -81,8 +85,17 @@ def main():
         # Invalid JSON above the encoded cap must never be parsed.
         execute("TRUNCATE service_snapshots; INSERT INTO service_snapshots SELECT decode(repeat('00', 8388609), 'hex');")
         assert_refusals({"encoded_limit_refusals": 1})
-        for value in ('{"format_version":7}', wire.replace('"format_version": 8', '"format_version": "8"'),
-                      wire.replace('"client_authority": ""', '"client_authority": null')):
+        def variant(**changes):
+            value = dict(empty)
+            for key, replacement in changes.items():
+                if replacement is ...:
+                    value.pop(key)
+                else:
+                    value[key] = replacement
+            return json.dumps(value)
+        for value in (variant(format_version=9), variant(format_version="10"),
+                      variant(owner_grants=...), variant(owner_grants=None),
+                      variant(client_authority=None)):
             execute(f"TRUNCATE service_snapshots; INSERT INTO service_snapshots VALUES (convert_to('{value}', 'UTF8'));")
             assert_refusals({"format_refusals": 1})
         for malformed in ('not-json', wire.replace('"snapshot": ""', '"snapshot": "%"', 1)):

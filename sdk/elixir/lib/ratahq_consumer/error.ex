@@ -55,8 +55,8 @@ defmodule RatahqConsumer.Error do
   end
 
   defp safe_decode(body) do
-    case :json.decode(body) do
-      decoded when is_map(decoded) -> decoded
+    case :json.decode(body, :ok, %{null: nil}) do
+      {decoded, :ok, ""} when is_map(decoded) -> decoded
       _ -> %{}
     end
   rescue

@@ -60,9 +60,6 @@ telemetry = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
 exported = set(re.findall(r"\b(ratahq_[a-z_]+)", telemetry))
 exported |= {name + suffix for name in exported for suffix in ("_bucket", "_sum", "_count")}
 referenced = set(re.findall(r"\b(ratahq_[a-z_]+)", alerts))
-# The contextual probe series are deliberately external: a synthetic prober exports them
-# (scripts/development/contextual-abstention-probe.sh), the binary never does.
-referenced = {name for name in referenced if not name.startswith("ratahq_contextual_probe_")}
 missing = sorted(referenced - exported)
 if missing:
     raise SystemExit(f"PRODUCTION_CONSUMER_OBSERVABILITY_REFUSED: alert rules reference unexported metrics: {missing}")
@@ -101,7 +98,7 @@ import pathlib, re, sys
 alerts = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 telemetry = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
 exported = set(re.findall(r"\b(ratahq_[a-z_]+)", telemetry))
-referenced = {name for name in re.findall(r"\b(ratahq_[a-z_]+)", alerts) if not name.startswith("ratahq_contextual_probe_")}
+referenced = set(re.findall(r"\b(ratahq_[a-z_]+)", alerts))
 raise SystemExit(0 if referenced <= exported else 1)
 PY
 

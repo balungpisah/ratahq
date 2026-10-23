@@ -15,7 +15,7 @@
     "recorded_at_unix_seconds": {"type": "integer", "minimum": 1},
     "result_state": {"type": "string", "minLength": 1, "maxLength": 128},
     "summary": {"$ref": "business-history-summary.schema.json"},
-    "provenance": {"enum": ["atomic-operation", "sealed-state-backfill"]},
+    "provenance": {"const": "atomic-operation"},
     "coverage_revision": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
     "service_revision": {"type": "integer", "minimum": 1},
     "event_position": {"type": "integer", "minimum": 1}

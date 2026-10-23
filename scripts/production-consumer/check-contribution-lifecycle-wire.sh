@@ -28,7 +28,7 @@ if set(example) != {"event"}:
 PY
 
 "$SCRIPT_DIR/run-named-test.sh" ratahq-service lib \
-    consumer::lifecycle_wire_tests::lifecycle_fingerprint_excludes_service_receipt_time
+    consumer::claims::lifecycle_wire_tests::lifecycle_fingerprint_excludes_service_receipt_time
 "$SCRIPT_DIR/run-named-test.sh" ratahq-api test contribution_contract wire_ceremony
 
 printf 'PRODUCTION_CONTRIBUTION_LIFECYCLE_WIRE_OK\n'
