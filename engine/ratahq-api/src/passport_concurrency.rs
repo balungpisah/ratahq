@@ -542,19 +542,27 @@ fn claim_with_id(claim_id: &str, subject: &str) -> UnstampedTypedClaim {
 
 fn read_future(
     fixture: &Fixture,
+    limit: Option<u16>,
 ) -> std::pin::Pin<
     Box<dyn Future<Output = (StatusCode, axum::http::HeaderMap, serde_json::Value)> + Send>,
 > {
     let app = fixture.app.clone();
     let token = fixture.token.clone();
-    let uri = read_path(&fixture.subject);
+    // A distinct `limit` gives a read its own single-flight key: identical
+    // concurrent queries share one store fetch, so store-level overlap can only
+    // be observed between reads whose keys differ.
+    let mut uri = read_path(&fixture.subject);
+    if let Some(limit) = limit {
+        uri.push_str(&format!("&limit={limit}"));
+    }
     Box::pin(async move { send(&app, request("GET", &uri, Body::empty(), Some(&token))).await })
 }
 
 fn spawn_read(
     fixture: &Fixture,
+    limit: Option<u16>,
 ) -> tokio::task::JoinHandle<(StatusCode, axum::http::HeaderMap, serde_json::Value)> {
-    tokio::spawn(read_future(fixture))
+    tokio::spawn(read_future(fixture, limit))
 }
 
 /// Poll a manually driven request once; it must still be pending at a known gate.
@@ -572,7 +580,7 @@ fn assert_pending<T: std::fmt::Debug>(
 
 /// An ordinary, uncontended read through the projection gate.
 async fn control_read(fixture: &Fixture) -> serde_json::Value {
-    let read = spawn_read(fixture);
+    let read = spawn_read(fixture, None);
     fixture.gate.wait_for_reads(1).await;
     fixture.gate.release.add_permits(1);
     let (status, _, body) = tokio::time::timeout(DEADLINE, read).await.unwrap().unwrap();
@@ -623,7 +631,7 @@ async fn read_parked_in_catch_up(
 ) -> std::pin::Pin<
     Box<dyn Future<Output = (StatusCode, axum::http::HeaderMap, serde_json::Value)> + Send>,
 > {
-    let mut read = read_future(fixture);
+    let mut read = read_future(fixture, None);
     assert_pending(&mut read, "the read did not reach its fetch");
     fixture.gate.wait_for_reads(1).await;
     fixture.gate.release.add_permits(1);
@@ -744,7 +752,7 @@ async fn published_reads_serve_last_acknowledged_state_until_the_commit_installs
 #[tokio::test]
 async fn passport_http_finalize_authorizes_against_the_latest_publication() {
     let fixture = fixture().await;
-    let read = spawn_read(&fixture);
+    let read = spawn_read(&fixture, None);
     fixture.gate.wait_for_reads(1).await;
     let (status, _, body) = tokio::time::timeout(
         DEADLINE,
@@ -824,7 +832,7 @@ async fn passport_http_covered_reads_finish_while_a_commit_is_unacknowledged() {
     let control = control_read(&fixture).await;
     let published = published_revision(&fixture);
 
-    let mut read = read_future(&fixture);
+    let mut read = read_future(&fixture, None);
     assert_pending(&mut read, "the read did not reach its fetch");
     fixture.gate.wait_for_reads(1).await;
     let writer = commit_unacknowledged_token_exchange(&fixture).await;
@@ -972,8 +980,8 @@ async fn passport_http_writer_panic_after_commit_fails_a_waiting_read_closed() {
 #[tokio::test]
 async fn passport_http_reads_overlap_and_completed_writes_do_not_restart_them() {
     let fixture = fixture().await;
-    let first = spawn_read(&fixture);
-    let second = spawn_read(&fixture);
+    let first = spawn_read(&fixture, Some(64));
+    let second = spawn_read(&fixture, Some(65));
     fixture.gate.wait_for_reads(2).await;
 
     // This real token exchange commits while both SQL snapshots are held in flight.
@@ -997,13 +1005,13 @@ async fn passport_http_reads_overlap_and_completed_writes_do_not_restart_them() 
 async fn passport_http_reads_queue_for_a_bounded_number_of_page_slots() {
     let fixture = fixture().await;
     let held = (0..MAX_CONCURRENT_PASSPORT_READS)
-        .map(|_| spawn_read(&fixture))
+        .map(|index| spawn_read(&fixture, Some(64 + u16::try_from(index).unwrap())))
         .collect::<Vec<_>>();
     fixture
         .gate
         .wait_for_reads(u32::try_from(MAX_CONCURRENT_PASSPORT_READS).unwrap())
         .await;
-    let mut queued = read_future(&fixture);
+    let mut queued = read_future(&fixture, Some(64 + MAX_CONCURRENT_PASSPORT_READS as u16));
     // The queued read authorizes, but cannot reach the store while every page slot is held.
     assert_pending(&mut queued, "a queued read bypassed the page-slot bound");
     assert_eq!(fixture.state.passport_read_permits().available_permits(), 0);
@@ -1030,7 +1038,7 @@ async fn passport_http_resamples_trusted_time_after_fetch_including_failures() {
     for failed_fetch in [false, true] {
         let fixture = fixture().await;
         fixture.gate.fail.store(failed_fetch, Ordering::SeqCst);
-        let read = spawn_read(&fixture);
+        let read = spawn_read(&fixture, None);
         fixture.gate.wait_for_reads(1).await;
         fixture.clock.store(NOW + 600, Ordering::SeqCst);
         fixture.gate.release.add_permits(1);

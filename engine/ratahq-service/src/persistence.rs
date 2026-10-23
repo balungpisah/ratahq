@@ -291,7 +291,8 @@ type SharedProjectionFetch =
 /// retried per waiter rather than shared.
 #[derive(Default)]
 struct ProjectionFetchCoalescer {
-    inflight: std::sync::Mutex<std::collections::HashMap<ProjectionFetchKey, SharedProjectionFetch>>,
+    inflight:
+        std::sync::Mutex<std::collections::HashMap<ProjectionFetchKey, SharedProjectionFetch>>,
 }
 
 impl ProjectionFetchCoalescer {
