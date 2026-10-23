@@ -1,0 +1,22 @@
+{
+  "candidate_source_commit": "f2ebef51e5e60448e9e1cbffc7e1fc3b4a1f2b97",
+  "integration_base": "0f7d515eb409e4a2d9e65e7c8e0851e038261d6d",
+  "hashes": {
+    "portable_baseline_macos": "1cd329e487e57fbb3dbfc44c41dcdcd31bea4dbfd3616b6da0991de9b098e59e",
+    "baseline_linux": "f074ef9e65c039276b9beb7bf6b106b5bf4563c2cc06c605f63ae6b56085fa7a",
+    "original_candidate_linux": "222b295e50a0f5580e48264f1f5897bcf631007f6c58878b5da636139d265b38",
+    "original_lockfile": "da973acd37e62baefbc0b39bc7e8878f7a511a247dc537e5597ef9d0d0f48165"
+  },
+  "build_settings": "Linux x86_64; Rust 1.97.1 (8bab26f4f), Cargo 1.97.1 (c980f4866); release/locked; CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP=none; no RUSTFLAGS/CARGO_ENCODED_RUSTFLAGS/CARGO_TARGET_DIR; identical Cargo.lock; separate targets; baseline portable reconstructed production graph; candidate f2ebef51e5e60448e9e1cbffc7e1fc3b4a1f2b97; no concurrent builds or tests",
+  "platform": "Linux-6.18.55-x86_64-with-glibc2.41",
+  "python": "3.12.14 (main, Aug 25 2026, 14:00:49) [Clang 22.1.3 ]",
+  "harness_sha256": "fcbf97fdcca7cb8c4d890426659c8f0cbabeb1c0ff34b9244e712f90fcc9169d",
+  "postgres_image_id": "sha256:57b23a0326ee442e83b3d3fa027c5a148be0a392d7c91d1ca4e1e70131ee859a",
+  "postgres_repo_digest": "postgres@sha256:898c60cb390d1085bc97bdd6a1ae968757421df394b071848b52b1c09c89d6a5",
+  "cpu_quota": "400000/100000 (4 CPUs)",
+  "memory_limit_bytes": 17179869184,
+  "raw_json_sha256": "07ee89982a80adf33c636de81a163bc72ded6471c6c1525a06dc300983b59f1e",
+  "archive_and_all_payload_checksums_verified": true,
+  "baseline_13_production_source_checksums_verified": true,
+  "no_competing_builds_or_tests": true
+}

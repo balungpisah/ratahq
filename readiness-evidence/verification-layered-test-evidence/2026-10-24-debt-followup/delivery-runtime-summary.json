@@ -1,0 +1,690 @@
+{
+  "source_sha256": "b0fd0f11e8738094926fbb6b8152b3333d6a7a906150463603e532fd15ec0934",
+  "platform": "Linux-6.18.55-x86_64-with-glibc2.41",
+  "binaries": {
+    "before": {
+      "path": "/workspace/scratch/ratahq-debt-candidate-20261024/engine/target/release/ratahq-api",
+      "sha256": "222b295e50a0f5580e48264f1f5897bcf631007f6c58878b5da636139d265b38"
+    },
+    "after": {
+      "path": "/workspace/ratahq/engine/target/release/ratahq-api",
+      "sha256": "04d94f5b467bcc533ed322988de4da0ea3bf3436a5ff4c7559fa2358c5cb68e3"
+    }
+  },
+  "settings": {
+    "requests": 1000,
+    "workers": [
+      8,
+      32
+    ],
+    "repetitions": 4,
+    "cases": [
+      [
+        "read",
+        8
+      ],
+      [
+        "read",
+        32
+      ],
+      [
+        "write",
+        8
+      ],
+      [
+        "write",
+        32
+      ],
+      [
+        "mix",
+        8
+      ],
+      [
+        "mix",
+        32
+      ],
+      [
+        "slow-body",
+        32
+      ]
+    ],
+    "seeds": 64,
+    "warmup_reads": 32,
+    "postgres": "postgres:18.6-alpine",
+    "transport": "loopback HTTP, no retries",
+    "latencies": "nearest-rank, all statuses, request through full response body",
+    "goodput": "HTTP 200 / wall seconds including worker completion",
+    "mix": "even index read, odd index write; equal-size write bodies",
+    "slow_body": "520 headers-only POSTs, Content-Length 4096; 64 GETs over 32 workers; <25s",
+    "expected_write_slots": null,
+    "order": "AB,BA alternating per scenario/concurrency",
+    "migration_binary": "after"
+  },
+  "trials": 56,
+  "timed_successful": 48512,
+  "groups": [
+    {
+      "scenario": "read",
+      "workers": 8,
+      "metrics": {
+        "goodput": {
+          "before_median": 883.444309953389,
+          "after_median": 882.6627282321149,
+          "median_change_percent": -0.088469834766991,
+          "before_min": 856.6391714218835,
+          "before_max": 915.6225533506507,
+          "after_min": 875.0003497817693,
+          "after_max": 915.571836774384,
+          "pairs": [
+            {
+              "repetition": 1,
+              "before": 915.6225533506507,
+              "after": 876.8677491314072,
+              "ratio": 0.9576738208583622
+            },
+            {
+              "repetition": 2,
+              "before": 886.2866418033889,
+              "after": 915.571836774384,
+              "ratio": 1.0330425774119831
+            },
+            {
+              "repetition": 3,
+              "before": 880.6019781033892,
+              "after": 888.4577073328227,
+              "ratio": 1.0089208625744321
+            },
+            {
+              "repetition": 4,
+              "before": 856.6391714218835,
+              "after": 875.0003497817693,
+              "ratio": 1.0214339700686454
+            }
+          ]
+        },
+        "read_p99_ms": {
+          "before_median": 14.500483499887196,
+          "after_median": 14.73664449986245,
+          "median_change_percent": 1.6286422447713056,
+          "before_min": 13.87835500008805,
+          "before_max": 15.748608999274438,
+          "after_min": 14.265790000536072,
+          "after_max": 15.425255000081961,
+          "pairs": [
+            {
+              "repetition": 1,
+              "before": 13.87835500008805,
+              "after": 14.540191999913077,
+              "ratio": 1.0476884328020741
+            },
+            {
+              "repetition": 2,
+              "before": 14.24956699975155,
+              "after": 14.265790000536072,
+              "ratio": 1.001138490789566
+            },
+            {
+              "repetition": 3,
+              "before": 14.75140000002284,
+              "after": 14.933096999811823,
+              "ratio": 1.0123172715666786
+            },
+            {
+              "repetition": 4,
+              "before": 15.748608999274438,
+              "after": 15.425255000081961,
+              "ratio": 0.9794677739978576
+            }
+          ]
+        }
+      }
+    },
+    {
+      "scenario": "read",
+      "workers": 32,
+      "metrics": {
+        "goodput": {
+          "before_median": 1372.0471030957287,
+          "after_median": 1386.221018648864,
+          "median_change_percent": 1.033048757666899,
+          "before_min": 1293.1735945815828,
+          "before_max": 1404.7542201202004,
+          "after_min": 1347.8025835047076,
+          "after_max": 1408.7468327304334,
+          "pairs": [
+            {
+              "repetition": 1,
+              "before": 1293.1735945815828,
+              "after": 1374.5220201055906,
+              "ratio": 1.0629060366410659
+            },
+            {
+              "repetition": 2,
+              "before": 1365.7035521269288,
+              "after": 1347.8025835047076,
+              "ratio": 0.986892493181011
+            },
+            {
+              "repetition": 3,
+              "before": 1404.7542201202004,
+              "after": 1397.9200171921373,
+              "ratio": 0.9951349475729082
+            },
+            {
+              "repetition": 4,
+              "before": 1378.3906540645287,
+              "after": 1408.7468327304334,
+              "ratio": 1.0220229138788717
+            }
+          ]
+        },
+        "read_p99_ms": {
+          "before_median": 33.43500299979496,
+          "after_median": 30.808542000158923,
+          "median_change_percent": -7.855423251052629,
+          "before_min": 31.414068000231055,
+          "before_max": 42.72543400020368,
+          "after_min": 30.26128800047445,
+          "after_max": 32.350072000554064,
+          "pairs": [
+            {
+              "repetition": 1,
+              "before": 42.72543400020368,
+              "after": 31.037325999932364,
+              "ratio": 0.7264367636332121
+            },
+            {
+              "repetition": 2,
+              "before": 31.42624399970373,
+              "after": 32.350072000554064,
+              "ratio": 1.0293967042596324
+            },
+            {
+              "repetition": 3,
+              "before": 31.414068000231055,
+              "after": 30.26128800047445,
+              "ratio": 0.963303702030946
+            },
+            {
+              "repetition": 4,
+              "before": 35.44376199988619,
+              "after": 30.579758000385482,
+              "ratio": 0.8627684047896403
+            }
+          ]
+        }
+      }
+    },
+    {
+      "scenario": "write",
+      "workers": 8,
+      "metrics": {
+        "goodput": {
+          "before_median": 116.74171399944225,
+          "after_median": 117.54671925816412,
+          "median_change_percent": 0.6895609385396906,
+          "before_min": 115.92778963894422,
+          "before_max": 119.76185806744864,
+          "after_min": 117.13633342652521,
+          "after_max": 128.28417108922022,
+          "pairs": [
+            {
+              "repetition": 1,
+              "before": 115.92778963894422,
+              "after": 117.13633342652521,
+              "ratio": 1.0104249705040094
+            },
+            {
+              "repetition": 2,
+              "before": 117.50904116442565,
+              "after": 117.3520210975459,
+              "ratio": 0.9986637618235686
+            },
+            {
+              "repetition": 3,
+              "before": 119.76185806744864,
+              "after": 117.74141741878233,
+              "ratio": 0.9831295148449649
+            },
+            {
+              "repetition": 4,
+              "before": 115.97438683445885,
+              "after": 128.28417108922022,
+              "ratio": 1.1061422663293083
+            }
+          ]
+        },
+        "write_p99_ms": {
+          "before_median": 88.87325100022281,
+          "after_median": 89.85804050053048,
+          "median_change_percent": 1.1080831287528792,
+          "before_min": 78.42959700064966,
+          "before_max": 102.43502800040005,
+          "after_min": 81.52460600013,
+          "after_max": 106.40893799973128,
+          "pairs": [
+            {
+              "repetition": 1,
+              "before": 98.34487100033584,
+              "after": 83.17502800036891,
+              "ratio": 0.8457485088376889
+            },
+            {
+              "repetition": 2,
+              "before": 78.42959700064966,
+              "after": 96.54105300069205,
+              "ratio": 1.2309262917657522
+            },
+            {
+              "repetition": 3,
+              "before": 102.43502800040005,
+              "after": 81.52460600013,
+              "ratio": 0.7958664881685942
+            },
+            {
+              "repetition": 4,
+              "before": 79.40163100010977,
+              "after": 106.40893799973128,
+              "ratio": 1.340135418623632
+            }
+          ]
+        }
+      },
+      "primary_threshold_test": {
+        "threshold_ratio": 0.97,
+        "above": 4,
+        "below": 0,
+        "ties": 0,
+        "two_sided_p": 0.125
+      }
+    },
+    {
+      "scenario": "write",
+      "workers": 32,
+      "metrics": {
+        "goodput": {
+          "before_median": 120.23743046992655,
+          "after_median": 116.99456401257001,
+          "median_change_percent": -2.6970523610512775,
+          "before_min": 114.29080418422672,
+          "before_max": 135.36770066810965,
+          "after_min": 115.8782020626539,
+          "after_max": 133.42329997070863,
+          "pairs": [
+            {
+              "repetition": 1,
+              "before": 135.36770066810965,
+              "after": 116.23432926839556,
+              "ratio": 0.8586563020182731
+            },
+            {
+              "repetition": 2,
+              "before": 124.32556985350058,
+              "after": 115.8782020626539,
+              "ratio": 0.9320544615174443
+            },
+            {
+              "repetition": 3,
+              "before": 114.29080418422672,
+              "after": 133.42329997070863,
+              "ratio": 1.167401882619025
+            },
+            {
+              "repetition": 4,
+              "before": 116.1492910863525,
+              "after": 117.75479875674448,
+              "ratio": 1.0138227935390354
+            }
+          ]
+        },
+        "write_p99_ms": {
+          "before_median": 312.10805350019655,
+          "after_median": 315.0417390002076,
+          "median_change_percent": 0.9399582827519737,
+          "before_min": 274.2465130004348,
+          "before_max": 359.60165500000585,
+          "after_min": 281.72344399990834,
+          "after_max": 315.19523699989804,
+          "pairs": [
+            {
+              "repetition": 1,
+              "before": 274.2465130004348,
+              "after": 315.0896659999489,
+              "ratio": 1.1489286137229733
+            },
+            {
+              "repetition": 2,
+              "before": 308.38702300025034,
+              "after": 314.9938120004663,
+              "ratio": 1.0214236933057024
+            },
+            {
+              "repetition": 3,
+              "before": 359.60165500000585,
+              "after": 281.72344399990834,
+              "ratio": 0.7834320006116317
+            },
+            {
+              "repetition": 4,
+              "before": 315.82908400014276,
+              "after": 315.19523699989804,
+              "ratio": 0.9979930695671954
+            }
+          ]
+        }
+      },
+      "primary_threshold_test": {
+        "threshold_ratio": 0.97,
+        "above": 2,
+        "below": 2,
+        "ties": 0,
+        "two_sided_p": 1.0
+      }
+    },
+    {
+      "scenario": "mix",
+      "workers": 8,
+      "metrics": {
+        "goodput": {
+          "before_median": 194.8747002215822,
+          "after_median": 194.85997952117413,
+          "median_change_percent": -0.007553931008663639,
+          "before_min": 190.09236950551573,
+          "before_max": 243.36598725996666,
+          "after_min": 194.81761296054276,
+          "after_max": 197.5071537807142,
+          "pairs": [
+            {
+              "repetition": 1,
+              "before": 190.09236950551573,
+              "after": 194.88882110478565,
+              "ratio": 1.025232215326406
+            },
+            {
+              "repetition": 2,
+              "before": 243.36598725996666,
+              "after": 194.81761296054276,
+              "ratio": 0.8005129030312527
+            },
+            {
+              "repetition": 3,
+              "before": 198.08693415208572,
+              "after": 197.5071537807142,
+              "ratio": 0.9970731013943283
+            },
+            {
+              "repetition": 4,
+              "before": 191.66246629107872,
+              "after": 194.83113793756257,
+              "ratio": 1.0165325622058499
+            }
+          ]
+        },
+        "read_p99_ms": {
+          "before_median": 62.46940699975312,
+          "after_median": 62.649365499964915,
+          "median_change_percent": 0.28807460940440954,
+          "before_min": 16.824717999952554,
+          "before_max": 69.00176199997077,
+          "after_min": 61.19424699954834,
+          "after_max": 63.428914000724035,
+          "pairs": [
+            {
+              "repetition": 1,
+              "before": 60.80897999981971,
+              "after": 62.88195100023586,
+              "ratio": 1.0340898827841265
+            },
+            {
+              "repetition": 2,
+              "before": 16.824717999952554,
+              "after": 61.19424699954834,
+              "ratio": 3.637163309347646
+            },
+            {
+              "repetition": 3,
+              "before": 69.00176199997077,
+              "after": 62.41677999969397,
+              "ratio": 0.9045679152326634
+            },
+            {
+              "repetition": 4,
+              "before": 64.12983399968653,
+              "after": 63.428914000724035,
+              "ratio": 0.9890702976251908
+            }
+          ]
+        },
+        "write_p99_ms": {
+          "before_median": 65.88257700013855,
+          "after_median": 67.8177679997134,
+          "median_change_percent": 2.937333491934857,
+          "before_min": 64.60539900035656,
+          "before_max": 83.05239699984668,
+          "after_min": 61.24407299921586,
+          "after_max": 73.86552599928109,
+          "pairs": [
+            {
+              "repetition": 1,
+              "before": 67.0432120004989,
+              "after": 72.60210200001893,
+              "ratio": 1.0829150309725415
+            },
+            {
+              "repetition": 2,
+              "before": 83.05239699984668,
+              "after": 73.86552599928109,
+              "ratio": 0.8893846375007991
+            },
+            {
+              "repetition": 3,
+              "before": 64.72194199977821,
+              "after": 61.24407299921586,
+              "ratio": 0.9462644523155027
+            },
+            {
+              "repetition": 4,
+              "before": 64.60539900035656,
+              "after": 63.03343399940786,
+              "ratio": 0.9756682100061015
+            }
+          ]
+        }
+      },
+      "primary_threshold_test": {
+        "threshold_ratio": 1.05,
+        "above": 1,
+        "below": 3,
+        "ties": 0,
+        "two_sided_p": 0.625
+      }
+    },
+    {
+      "scenario": "mix",
+      "workers": 32,
+      "metrics": {
+        "goodput": {
+          "before_median": 233.3101205726192,
+          "after_median": 231.05578891730983,
+          "median_change_percent": -0.9662382625222232,
+          "before_min": 230.2532614959448,
+          "before_max": 236.3308137347577,
+          "after_min": 228.8320541065204,
+          "after_max": 236.2789687508264,
+          "pairs": [
+            {
+              "repetition": 1,
+              "before": 233.8172548593837,
+              "after": 233.21208580242615,
+              "ratio": 0.9974117861518753
+            },
+            {
+              "repetition": 2,
+              "before": 232.80298628585473,
+              "after": 228.8320541065204,
+              "ratio": 0.9829429499909486
+            },
+            {
+              "repetition": 3,
+              "before": 236.3308137347577,
+              "after": 228.89949203219348,
+              "ratio": 0.9685554262471052
+            },
+            {
+              "repetition": 4,
+              "before": 230.2532614959448,
+              "after": 236.2789687508264,
+              "ratio": 1.0261699105399544
+            }
+          ]
+        },
+        "read_p99_ms": {
+          "before_median": 30.342283500431222,
+          "after_median": 29.311851000329625,
+          "median_change_percent": -3.396028186497413,
+          "before_min": 29.667789999621164,
+          "before_max": 31.657569999879343,
+          "after_min": 29.12956199998007,
+          "after_max": 29.530089999752818,
+          "pairs": [
+            {
+              "repetition": 1,
+              "before": 29.999750000570202,
+              "after": 29.218026000307873,
+              "ratio": 0.9739423161777191
+            },
+            {
+              "repetition": 2,
+              "before": 30.68481700029224,
+              "after": 29.405676000351377,
+              "ratio": 0.9583135529233013
+            },
+            {
+              "repetition": 3,
+              "before": 31.657569999879343,
+              "after": 29.530089999752818,
+              "ratio": 0.9327971161357416
+            },
+            {
+              "repetition": 4,
+              "before": 29.667789999621164,
+              "after": 29.12956199998007,
+              "ratio": 0.9818581701013804
+            }
+          ]
+        },
+        "write_p99_ms": {
+          "before_median": 285.04960000009305,
+          "after_median": 280.55686100060484,
+          "median_change_percent": -1.576125347829549,
+          "before_min": 264.0335320002123,
+          "before_max": 310.83969500014064,
+          "after_min": 278.57061400027305,
+          "after_max": 345.1399870000387,
+          "pairs": [
+            {
+              "repetition": 1,
+              "before": 274.25612100068975,
+              "after": 278.57061400027305,
+              "ratio": 1.0157316197131383
+            },
+            {
+              "repetition": 2,
+              "before": 264.0335320002123,
+              "after": 345.1399870000387,
+              "ratio": 1.3071824036341004
+            },
+            {
+              "repetition": 3,
+              "before": 295.84307899949636,
+              "after": 280.8814200006964,
+              "ratio": 0.9494270440620128
+            },
+            {
+              "repetition": 4,
+              "before": 310.83969500014064,
+              "after": 280.2323020005133,
+              "ratio": 0.9015331906061307
+            }
+          ]
+        }
+      }
+    },
+    {
+      "scenario": "slow-body",
+      "workers": 32,
+      "metrics": {
+        "goodput": {
+          "before_median": 1127.8822135390471,
+          "after_median": 1085.8888778563635,
+          "median_change_percent": -3.723202226136524,
+          "before_min": 1063.4669957942438,
+          "before_max": 1201.8307186756385,
+          "after_min": 857.7762253240825,
+          "after_max": 1338.820797186517,
+          "pairs": [
+            {
+              "repetition": 1,
+              "before": 1201.8307186756385,
+              "after": 1338.820797186517,
+              "ratio": 1.1139845041253689
+            },
+            {
+              "repetition": 2,
+              "before": 1128.7246237210484,
+              "after": 1085.5791194850292,
+              "ratio": 0.9617749951323096
+            },
+            {
+              "repetition": 3,
+              "before": 1063.4669957942438,
+              "after": 857.7762253240825,
+              "ratio": 0.8065847165134237
+            },
+            {
+              "repetition": 4,
+              "before": 1127.039803357046,
+              "after": 1086.1986362276978,
+              "ratio": 0.9637624447622019
+            }
+          ]
+        },
+        "read_p99_ms": {
+          "before_median": 30.47399349998159,
+          "after_median": 31.43452700032867,
+          "median_change_percent": 3.1519777686756623,
+          "before_min": 29.249277999952028,
+          "before_max": 34.31915300006949,
+          "after_min": 27.58728700064239,
+          "after_max": 37.70762800013472,
+          "pairs": [
+            {
+              "repetition": 1,
+              "before": 29.249277999952028,
+              "after": 27.58728700064239,
+              "ratio": 0.9431783923243383
+            },
+            {
+              "repetition": 2,
+              "before": 31.3201469998603,
+              "after": 31.197072000395565,
+              "ratio": 0.9960704207593507
+            },
+            {
+              "repetition": 3,
+              "before": 29.62784000010288,
+              "after": 37.70762800013472,
+              "ratio": 1.272709316642853
+            },
+            {
+              "repetition": 4,
+              "before": 34.31915300006949,
+              "after": 31.671982000261778,
+              "ratio": 0.9228660742355048
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

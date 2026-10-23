@@ -16,6 +16,9 @@ the authoritative file rather than duplicating it.
 | Tracing why a rule exists | [`knowledge/index.md`](../knowledge/index.md) (the OKF 0.2 bundle) |
 | Onboarding an AI agent | [`AGENTS.md`](../AGENTS.md) — canonical entry point |
 
+The [2026-10-24 delivery and performance assessment](../readiness-evidence/verification-layered-test-evidence/2026-10-24-debt-followup/assessment.md)
+records current local checks, complete comparative results, remote CI failures and deployment requirements.
+
 ## The repository map, once
 
 - [`engine/`](../engine/) — the Rust monolith (api, service, identity, tenancy, store,
