@@ -15,6 +15,7 @@ python3 - "$REPO_ROOT" "$GATES" <<'PY' || exit 1
 import pathlib
 import re
 import sys
+from datetime import date
 
 root = pathlib.Path(sys.argv[1])
 gates = pathlib.Path(sys.argv[2])
@@ -67,50 +68,149 @@ if not missing_milestones(mutated):
         "PRODUCTION_CONSUMER_CONTRACT_AUDIT_REFUSED: milestone mutation control did not fail"
     )
 
-checks = re.findall(r"^  CHECK: (.+)$", ledger, flags=re.MULTILINE)
-if not checks:
-    raise SystemExit("PRODUCTION_CONSUMER_CONTRACT_AUDIT_REFUSED: no executable CHECK commands")
-for check in checks:
-    if re.search(r"\bcargo test\b.*\s--\s+--exact(?:\s|$)", check):
-        raise SystemExit(
-            "PRODUCTION_CONSUMER_CONTRACT_AUDIT_REFUSED: direct filtered cargo test can pass "
-            "without executing a test; use run-named-test.sh"
-        )
-    for script in re.findall(r"scripts/production-consumer/[A-Za-z0-9._/-]+\.sh", check):
-        path = root / script
-        if not path.is_file() or not (path.stat().st_mode & 0o111):
-            raise SystemExit(
-                f"PRODUCTION_CONSUMER_CONTRACT_AUDIT_REFUSED: missing executable {script}"
-            )
-    for match in re.finditer(
-        r"run-named-test\.sh\s+([A-Za-z0-9_-]+)\s+(?:(test|bin)\s+([A-Za-z0-9_-]+)|(lib))\s+([A-Za-z0-9_:]+)",
-        check,
-    ):
+def refuse(message):
+    raise SystemExit("PRODUCTION_CONSUMER_CONTRACT_AUDIT_REFUSED: " + message)
+
+
+ITEM_HEADER = re.compile(r"^- \[(?:x| )\] (\S+):")
+CHECK_LINE = re.compile(r"^  CHECK: (.+)$")
+RETIRED_HEADING = "## Retired checks"
+H2_HEADING = re.compile(r"^##(?:\s|$)")
+RETIRED_MARKER = re.compile(r"^- \S+:\s+RETIRED\b")
+RETIRED_ENTRY = re.compile(r"^- (\S+): RETIRED (\d{4}-\d{2}-\d{2}) (\S.*)$")
+SUCCESSOR_MARKER = "; SUCCESSOR:"
+RUN_NAMED_TEST = re.compile(
+    r"run-named-test\.sh\s+([A-Za-z0-9_-]+)\s+(?:(test|bin)\s+([A-Za-z0-9_-]+)|(lib))\s+([A-Za-z0-9_:]+)"
+)
+LEGACY_NAMED_TEST = re.compile(r"--test ([A-Za-z0-9_-]+) ([A-Za-z0-9_:]+)")
+
+
+def parse_ledger(path):
+    """Return ordered (item_id, checks) plus validated retirements from the final section."""
+    name = path.name
+    items = []
+    header_counts = {}
+    retired = {}
+    current = None
+    in_retired = False
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if in_retired:
+            if H2_HEADING.match(line):
+                if line == RETIRED_HEADING:
+                    refuse(f"multiple Retired checks sections: {name}")
+                refuse(f"Retired checks must be the last ## section: {name}")
+            if not line.strip():
+                continue
+            entry = RETIRED_ENTRY.match(line)
+            if not entry:
+                refuse(
+                    "invalid retired entry (expected ID, date and nonempty reason): "
+                    f"{name}:{number}"
+                )
+            item_id, date_text, tail = entry.groups()
+            try:
+                date.fromisoformat(date_text)
+            except ValueError:
+                refuse(f"invalid retirement date: {name}:{number}: {date_text}")
+            reason, marker, successor = tail.partition(SUCCESSOR_MARKER)
+            if not reason.strip():
+                refuse(f"empty retirement reason: {name}:{number}")
+            if marker:
+                successor = successor.strip()
+                if not successor:
+                    refuse(f"empty retirement successor: {name}:{number}")
+            else:
+                successor = None
+            if item_id in retired:
+                refuse(f"duplicate retired ID: {name}: {item_id}")
+            retired[item_id] = (date_text, reason.strip(), successor)
+            continue
+        if line == RETIRED_HEADING:
+            in_retired = True
+            current = None
+            continue
+        if RETIRED_MARKER.match(line):
+            refuse(f"RETIRED entry outside Retired checks section: {name}:{number}")
+        header = ITEM_HEADER.match(line)
+        if header:
+            current = (header.group(1), [])
+            items.append(current)
+            header_counts[current[0]] = header_counts.get(current[0], 0) + 1
+            continue
+        check = CHECK_LINE.match(line)
+        if check:
+            if current is None:
+                refuse(f"CHECK outside ledger item: {name}:{number}")
+            current[1].append(check.group(1))
+            continue
+        if line.strip() and not line.startswith("  "):
+            current = None
+    for item_id in retired:
+        count = header_counts.get(item_id, 0)
+        if count == 0:
+            refuse(f"retired ID has no matching item header: {name}: {item_id}")
+        if count > 1:
+            refuse(f"retired ID matches multiple item headers: {name}: {item_id}")
+    return items, retired
+
+
+def defines_function(candidates, function_name):
+    pattern = rf"\bfn\s+{re.escape(function_name)}\b"
+    return any(re.search(pattern, path.read_text(encoding="utf-8")) for path in candidates)
+
+
+def resolve_named_tests(text):
+    """Return (label, exists) for every named test reference; callers choose the policy."""
+    resolved = []
+    for match in RUN_NAMED_TEST.finditer(text):
         package, test_kind, target, _, test = match.groups()
         if test_kind == "test":
             candidates = list((root / "engine").glob(f"{package}/tests/{target}.rs"))
-        elif test_kind == "bin":
-            candidates = list((root / "engine" / package / "src").rglob("*.rs"))
         else:
             candidates = list((root / "engine" / package / "src").rglob("*.rs"))
-        function_name = test.rsplit("::", 1)[-1]
-        if not candidates or not any(
-            re.search(rf"\bfn\s+{re.escape(function_name)}\b", path.read_text())
-            for path in candidates
-        ):
-            target_label = target if test_kind else "lib"
-            raise SystemExit(
-                "PRODUCTION_CONSUMER_CONTRACT_AUDIT_REFUSED: CHECK names absent test "
-                f"{package}::{target_label}::{test}"
-            )
-    legacy = re.search(r"--test ([A-Za-z0-9_-]+) ([A-Za-z0-9_:]+)", check)
-    if legacy:
-        target, test = legacy.groups()
+        target_label = target if test_kind else "lib"
+        resolved.append((
+            f"{package}::{target_label}::{test}",
+            defines_function(candidates, test.rsplit("::", 1)[-1]),
+        ))
+    for match in LEGACY_NAMED_TEST.finditer(text):
+        target, test = match.groups()
         candidates = list((root / "engine").glob(f"*/tests/{target}.rs"))
-        if not candidates or not any(re.search(rf"\bfn\s+{re.escape(test)}\b", p.read_text()) for p in candidates):
-            raise SystemExit(
-                f"PRODUCTION_CONSUMER_CONTRACT_AUDIT_REFUSED: CHECK names absent test {target}::{test}"
-            )
+        resolved.append((f"{target}::{test}", defines_function(candidates, test)))
+    return resolved
+
+
+def reject_direct_filtered_cargo(text):
+    if re.search(r"\bcargo test\b.*\s--\s+--exact(?:\s|$)", text):
+        refuse("direct filtered cargo test can pass without executing a test; use run-named-test.sh")
+
+
+parsed = [(name, *parse_ledger(gates / name)) for name in sorted(present)]
+if not any(checks for _, items, _ in parsed for _, checks in items):
+    refuse("no executable CHECK commands")
+for name, items, retired in parsed:
+    for item_id, item_checks in items:
+        is_retired = item_id in retired
+        for check in item_checks:
+            reject_direct_filtered_cargo(check)
+            for script in re.findall(r"scripts/production-consumer/[A-Za-z0-9._/-]+\.sh", check):
+                path = root / script
+                if not path.is_file() or not (path.stat().st_mode & 0o111):
+                    refuse(f"missing executable {script}")
+            for label, exists in resolve_named_tests(check):
+                if is_retired and exists:
+                    refuse(
+                        f"retired check names a test that still exists: {label} ({name}:{item_id})"
+                    )
+                if not is_retired and not exists:
+                    refuse(f"CHECK names absent test {label}")
+    for item_id, (_, _, successor) in retired.items():
+        if successor is None:
+            continue
+        reject_direct_filtered_cargo(successor)
+        for label, exists in resolve_named_tests(successor):
+            if not exists:
+                refuse(f"SUCCESSOR names absent test {label} ({name}:{item_id})")
 
 plan = (root / "PLAN.md").read_text(encoding="utf-8")
 runbook = (root / "operations/production-consumer-v1.md").read_text(encoding="utf-8")

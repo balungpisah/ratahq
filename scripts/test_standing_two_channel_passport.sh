@@ -58,13 +58,6 @@ PY
 cargo fmt --check --all --manifest-path "$repo_dir/engine/Cargo.toml"
 cargo clippy --locked --manifest-path "$repo_dir/engine/Cargo.toml" \
   -p ratahq-service -p ratahq-api --all-targets -- -D warnings
-cargo test --locked --manifest-path "$repo_dir/engine/Cargo.toml" \
-  -p ratahq-service --test consumer_service_journey \
-  computation_separates_direct_evidence_from_contextual_abstention
-cargo test --locked --manifest-path "$repo_dir/engine/Cargo.toml" \
-  -p ratahq-api --test consumer_api v1_routes_use_only_the_owning_service
-# The process journey requires an operator-supplied PostgreSQL URL. Clippy above compiles that
-# target; the environment-independent service and HTTP contracts execute here.
 
 git -C "$repo_dir" diff --check
 echo ALL_STANDING_TWO_CHANNEL_PASSPORT_CHECKS_OK

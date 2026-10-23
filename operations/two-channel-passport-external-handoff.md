@@ -5,8 +5,9 @@ review, representative-population finding, production authorization, or deployme
 
 ## Current internal disposition
 
-The frozen development candidate is
-`social-r1of2-d1-l4-trim2--confidence-n4-delta1of20`. Its two channels remain separate:
+The frozen experimental candidate is
+`social-r1of2-d1-l4-trim2--confidence-n4-delta1of20`. It is not the current consumer result. Its
+two channels remain separate in the experiment:
 
 - admitted direct evidence is authoritative and byte-preserved; and
 - contextual Common-standing orientation is a social-cold-start prior with context, graph-evidence
@@ -19,8 +20,8 @@ unchanged development evidence before access, completed exactly once, and produc
 technical `fail`. Direct preservation, positive-credit gating, anchor-count execution, and cohort
 non-harm passed. Coverage was 24/365 against a 28/371 floor; aggregate Brier harm was
 `255399/94514560` against zero; and worst-cell harm was `65/2048` against `1/40`. Replay refused and
-the concealed seed was destroyed. No technical advancement package exists, and production remains
-`propagation-not-authorized`.
+the concealed seed was destroyed. No technical advancement package exists. Production propagation
+remains `propagation-not-authorized`, and the consumer API emits no contextual-orientation channel.
 
 ## Inputs required before any external pilot discussion
 
@@ -55,5 +56,6 @@ Even a successful external pilot cannot self-authorize production. Production ad
 current external authorization bound to the exact technical package, method/parameter release,
 population and purpose scope, authority epoch, validity window, monitoring policy, and active
 lifecycle. Missing, stale, foreign, revoked, deleted, rolled-back, unknown-control, or monitoring-
-breached authority keeps the contextual channel abstained. Direct evidence remains usable and
+breached authority prevents activation: production propagation remains `propagation-not-authorized`
+and the consumer API emits no contextual-orientation channel. Direct evidence remains usable and
 unchanged throughout contextual refusal, shutdown, and rollback.

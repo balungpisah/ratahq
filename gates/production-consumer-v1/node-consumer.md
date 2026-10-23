@@ -36,3 +36,7 @@ Scope: Integrate the owning-service consumer operation and its versioned HTTP ad
   CHECK: node "$UNLAZY_GATE_CHECK" --status gates/production-consumer-v1/leaf-multitenant.md
   EXPECT: /ALL MET/
   EVIDENCE: 2026-08-31 leaf gate reported ALL MET.
+
+## Retired checks
+
+- N3: RETIRED 2026-10-22 trust-input channel removed (remediation F-04, Step 11a); no consumer surface emits propagated standing

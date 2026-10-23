@@ -10,6 +10,10 @@ defmodule RatahqConsumer.Session do
   own connection, so a slow read neither blocks
   the session nor delays a mint. A 401 drops the cached token so the
   next call mints a fresh one. Authentication stays inside this module.
+
+  HTTP response objects decode JSON `null` as `nil`, including nested values.
+  Non-object success bodies and trailing JSON values are refused; an empty
+  success body remains `%{}`.
   """
 
   use GenServer
@@ -69,6 +73,8 @@ defmodule RatahqConsumer.Session do
   def handle_call({:invalidate_sync, _stale}, _from, state) do
     {:reply, :ok, state}
   end
+
+  def handle_call(:client, _from, state), do: {:reply, state.client, state}
 
   @impl true
   def handle_cast({:invalidate, token}, %{token: token} = state) do
@@ -180,8 +186,8 @@ defmodule RatahqConsumer.Session do
         {:ok, %{}}
 
       binary ->
-        case :json.decode(binary) do
-          decoded when is_map(decoded) -> {:ok, decoded}
+        case :json.decode(binary, :ok, %{null: nil}) do
+          {decoded, :ok, ""} when is_map(decoded) -> {:ok, decoded}
           _ -> {:error, Error.local(:invalid_response_body)}
         end
     end
@@ -264,6 +270,146 @@ defmodule RatahqConsumer.Session do
   end
 
   defp valid_header?(_header), do: false
+
+  # Canonical consumer identifier (application id, key id): 1..128 ASCII bytes of
+  # `[A-Za-z0-9._-]`, starting and ending alphanumeric. Matched bytewise.
+  defp valid_consumer_identifier?(value) when is_binary(value) and byte_size(value) in 1..128 do
+    Regex.match?(~r/\A[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?\z/, value)
+  end
+
+  defp valid_consumer_identifier?(_value), do: false
+
+  @doc """
+  Public request escape hatch. Adds no authentication and performs no
+  workload token exchange: the request carries only `headers` and `body`.
+  Accepts a session (whose client configuration is used) or a `%Client{}`.
+  """
+  @spec public_request(
+          GenServer.server() | Client.t(),
+          atom(),
+          String.t(),
+          [{String.t(), String.t()}],
+          term()
+        ) ::
+          {:ok, map()} | {:error, Error.t()}
+  def public_request(session_or_client, method, path, headers \\ [], body \\ nil) do
+    encoded = encode_body(body)
+    headers = if encoded, do: [{"content-type", "application/json"} | headers], else: headers
+
+    with :ok <- check_path(path),
+         :ok <- check_headers(headers),
+         {:ok, status, resp_headers, resp_body} <-
+           dispatch(public_client(session_or_client), method, path, headers, encoded) do
+      decode_response(status, resp_body, resp_headers)
+    end
+  end
+
+  defp public_client(%Client{} = client), do: client
+  defp public_client(session), do: GenServer.call(session, :client, @token_call_timeout)
+
+  @doc """
+  Issues a registration-status challenge. Public: no workload authentication.
+  `body` carries exactly `application_id`, `key_id` (canonical identifiers), and
+  `verifying_key` (canonical unpadded base64url of 32 bytes); string or atom keys.
+  """
+  @spec issue_status_challenge(GenServer.server() | Client.t(), map()) ::
+          {:ok, map()} | {:error, Error.t()}
+  def issue_status_challenge(session_or_client, body) when is_map(body) do
+    with {:ok, normalized} <- validate_status_challenge_body(body) do
+      public_request(
+        session_or_client,
+        :post,
+        "/api/v1/registration-status/challenge",
+        [],
+        normalized
+      )
+    end
+  end
+
+  @doc """
+  Checks registration status with a caller-signed challenge proof. Public: no
+  workload authentication. `body` carries exactly `challenge_id` and `proof`
+  (a compact JWS string); string or atom keys.
+  """
+  @spec check_registration_status(GenServer.server() | Client.t(), map()) ::
+          {:ok, map()} | {:error, Error.t()}
+  def check_registration_status(session_or_client, body) when is_map(body) do
+    with {:ok, normalized} <- validate_status_check_body(body) do
+      public_request(session_or_client, :post, "/api/v1/registration-status", [], normalized)
+    end
+  end
+
+  defp validate_status_challenge_body(body) do
+    with {:ok, normalized} <-
+           normalize_status_body(body, ~w(application_id key_id verifying_key)),
+         true <-
+           valid_consumer_identifier?(normalized["application_id"]) and
+             valid_consumer_identifier?(normalized["key_id"]) and
+             valid_verifying_key?(normalized["verifying_key"]) do
+      {:ok, normalized}
+    else
+      _ -> {:error, Error.local(:invalid_registration_status_request)}
+    end
+  end
+
+  defp validate_status_check_body(body) do
+    with {:ok, %{"challenge_id" => challenge_id, "proof" => proof} = normalized} <-
+           normalize_status_body(body, ~w(challenge_id proof)),
+         true <-
+           valid_status_text?(challenge_id, 256) and valid_status_text?(proof, 16_384) and
+             length(:binary.matches(proof, ".")) == 2 do
+      {:ok, normalized}
+    else
+      _ -> {:error, Error.local(:invalid_registration_status_request)}
+    end
+  end
+
+  # Closed map: binary or atom keys, each allowed field exactly once, no
+  # atom/string aliases of one field, values untouched.
+  defp normalize_status_body(body, allowed_fields) do
+    normalized =
+      Enum.reduce_while(body, %{}, fn {key, value}, acc ->
+        name = status_field_name(key)
+
+        if name in allowed_fields and not Map.has_key?(acc, name) do
+          {:cont, Map.put(acc, name, value)}
+        else
+          {:halt, :invalid}
+        end
+      end)
+
+    if is_map(normalized) and map_size(normalized) == length(allowed_fields) do
+      {:ok, normalized}
+    else
+      {:error, Error.local(:invalid_registration_status_request)}
+    end
+  end
+
+  defp status_field_name(key) when is_binary(key), do: key
+  defp status_field_name(key) when is_atom(key), do: Atom.to_string(key)
+  defp status_field_name(_key), do: nil
+
+  # Canonical unpadded base64url of exactly 32 bytes; the round trip refuses
+  # encodings whose unused tail bits are set.
+  defp valid_verifying_key?(value) when is_binary(value) and byte_size(value) == 43 do
+    case Base.url_decode64(value, padding: false) do
+      {:ok, <<_::binary-size(32)>> = decoded} ->
+        Base.url_encode64(decoded, padding: false) == value
+
+      _ ->
+        false
+    end
+  end
+
+  defp valid_verifying_key?(_value), do: false
+
+  # Non-empty bounded UTF-8 without control characters (C0, DEL, C1).
+  defp valid_status_text?(value, max_bytes)
+       when is_binary(value) and byte_size(value) >= 1 and byte_size(value) <= max_bytes do
+    String.valid?(value) and not Regex.match?(~r/[\x00-\x1f\x7f-\x9f]/u, value)
+  end
+
+  defp valid_status_text?(_value, _max_bytes), do: false
 
   @doc """
   Submits a typed claim. The contract requires all three headers: an
@@ -413,13 +559,13 @@ defmodule RatahqConsumer.Session do
 
   defp check_after_claim_id(id), do: {:error, Error.local({:invalid_after_claim_id, id})}
 
-  # `:sources` names additional applications whose scopes are unioned into the read. On the
-  # wire they are one comma-separated parameter, so each entry must be a non-empty binary
-  # without a comma.
+  # `:sources` names additional applications whose scopes are unioned into the read. Each
+  # entry must be a canonical application id (1..128 ASCII bytes of `[A-Za-z0-9._-]`,
+  # starting and ending alphanumeric), which also keeps the comma-joined wire form unambiguous.
   defp check_sources(nil), do: :ok
 
   defp check_sources(sources) when is_list(sources) and length(sources) <= 8 do
-    if Enum.all?(sources, &(is_binary(&1) and &1 != "" and not String.contains?(&1, ","))) do
+    if Enum.all?(sources, &valid_consumer_identifier?/1) do
       :ok
     else
       {:error, Error.local({:invalid_sources, sources})}
@@ -560,6 +706,24 @@ defmodule RatahqConsumer.Session do
       ],
       body
     )
+  end
+
+  @doc """
+  Derives a contextual reliability passport. `body` is the contract's
+  reliability-derivation request; it is sent as-is with the workload bearer.
+  """
+  @spec derive_reliability(GenServer.server(), map()) :: {:ok, map()} | {:error, Error.t()}
+  def derive_reliability(session, body) when is_map(body) do
+    request(session, :post, "/api/v1/passport/reliability-derivation", [], body)
+  end
+
+  @doc """
+  Projects a contextual room-moderation passport. `body` is the contract's
+  room-moderation projection request; it is sent as-is with the workload bearer.
+  """
+  @spec project_room_moderation(GenServer.server(), map()) :: {:ok, map()} | {:error, Error.t()}
+  def project_room_moderation(session, body) when is_map(body) do
+    request(session, :post, "/api/v1/passport/room-moderation-projection", [], body)
   end
 
   # --- helpers ----------------------------------------------------------------

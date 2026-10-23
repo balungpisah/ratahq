@@ -18,9 +18,9 @@ validate_config() {
     jq -e '
       type == "object" and
       (keys | sort) == ([
-        "assurance_catalog", "config_version", "custody_bundle", "genesis_plan", "instance_id",
-        "listen_address", "management_bootstrap", "max_authentication_fact_age_seconds",
-        "max_request_bytes", "operator_id", "provider_routes", "public_audience",
+        "config_version", "custody_bundle", "genesis_plan", "instance_id",
+        "listen_address", "management_bootstrap",
+        "max_request_bytes", "operator_id", "public_audience",
         "public_issuer", "shutdown_grace_seconds"
       ] | sort) and
       .config_version == 1 and
@@ -33,11 +33,6 @@ validate_config() {
       (.instance_id | type == "string" and length >= 1 and length <= 256) and
       (.max_request_bytes | type == "number" and floor == . and . >= 1 and . <= 1048576) and
       (.shutdown_grace_seconds | type == "number" and floor == . and . >= 1 and . <= 120) and
-      (.max_authentication_fact_age_seconds | type == "number" and floor == . and . >= 1) and
-      (.provider_routes | type == "array" and length <= 128) and
-      (.assurance_catalog | type == "object" and
-        (.profiles | type == "object" and length >= 1) and
-        (.recovery_assurance_ceiling | type == "string" and length >= 1)) and
       (.custody_bundle | type == "object" and keys == ["path", "sha256"] and
         (.path | type == "string" and startswith("/")) and
         (.sha256 | type == "string" and test("^[0-9a-f]{64}$"))) and
@@ -70,8 +65,6 @@ for issuer_suffix in '/path' '?query=1' '#fragment'; do
     ! validate_config "$tmp_dir/bad-issuer.json" || \
         fail "public issuer mutation was accepted: $issuer_suffix"
 done
-jq '.assurance_catalog.profiles = {}' "$EXAMPLE" >"$tmp_dir/empty-assurance.json"
-! validate_config "$tmp_dir/empty-assurance.json" || fail 'empty assurance catalog mutation was accepted'
 jq '.database_url = "postgres://must-not-be-here"' "$EXAMPLE" >"$tmp_dir/embedded-secret.json"
 ! validate_config "$tmp_dir/embedded-secret.json" || fail 'unknown secret-bearing field was accepted'
 {
@@ -88,7 +81,8 @@ rg -q 'ProblemTypeBase::from_public_issuer' "$API_SRC/runtime_config.rs" || \
     fail 'runtime config does not use the governed strict issuer validator'
 for invalid_component in '/path' '?query=1' '#fragment'; do
     rg -Fq -- "https://api.ratahq.test${invalid_component}" \
-        "$REPO_ROOT/engine/ratahq-api/tests/production_consumer_process.rs" || \
+        "$REPO_ROOT/engine/ratahq-api/tests/production_consumer_process.rs" \
+        "$REPO_ROOT/engine/ratahq-api/tests/process_support" || \
         fail "process issuer refusal is missing: $invalid_component"
 done
 rg -q 'max_request_bytes' "$API_SRC" || fail 'binary does not wire request bound'

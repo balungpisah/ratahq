@@ -18,23 +18,6 @@
     "path": "/run/secrets/ratahq/management-bootstrap.json",
     "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
   },
-  "assurance_catalog": {
-    "profiles": {
-      "assurance.passkey.v1": {
-        "profile": "assurance.passkey.v1",
-        "factor_class": "passkey",
-        "permitted_provider_namespaces": ["namespace.first-party"],
-        "requires_user_verification": true,
-        "absolute_session_lifetime_seconds": 3600,
-        "idle_session_lifetime_seconds": 900,
-        "rank": 10,
-        "step_up_boundaries": ["export"]
-      }
-    },
-    "recovery_assurance_ceiling": "assurance.passkey.v1"
-  },
-  "max_authentication_fact_age_seconds": 300,
-  "provider_routes": [],
   "max_request_bytes": 1048576,
   "shutdown_grace_seconds": 30
 }

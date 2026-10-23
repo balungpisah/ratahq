@@ -8,6 +8,7 @@ GATE_REFUSAL_PREFIX=PRODUCTION_CONTRIBUTION_PROCESS_REFUSED
 legacy_targets=(
     "$REPO_ROOT/engine/ratahq-api/tests/consumer_boundary_process.rs"
     "$REPO_ROOT/engine/ratahq-api/tests/production_consumer_process.rs"
+    "$REPO_ROOT/engine/ratahq-api/tests/process_support"
     "$REPO_ROOT/engine/ratahq-consumer-client"
     "$REPO_ROOT/engine/ratahq-shell"
 )
@@ -24,7 +25,8 @@ for required in \
     '/api/v1/passport/subjects/'; do
     rg -Fq "$required" \
         "$REPO_ROOT/engine/ratahq-api/tests/consumer_boundary_process.rs" \
-        "$REPO_ROOT/engine/ratahq-api/tests/production_consumer_process.rs" || \
+        "$REPO_ROOT/engine/ratahq-api/tests/production_consumer_process.rs" \
+        "$REPO_ROOT/engine/ratahq-api/tests/process_support" || \
         fail "process coverage lacks $required"
 done
 

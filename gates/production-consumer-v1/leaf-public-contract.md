@@ -31,3 +31,7 @@ Scope: Prove the supported `/api/v1` transport is a thin adapter to an authorita
   CHECK: scripts/production-consumer/run-named-test.sh ratahq-api test consumer_api public_contract_golden_fixtures_match_wire_adapters && echo PCV1_K6_OK
   EXPECT: PCV1_K6_OK
   EVIDENCE: 2026-08-31 final golden/HTTP tests passed identifier, malformed-receipt, token-alphabet and long-display output parity.
+
+## Retired checks
+
+- K4: RETIRED 2026-10-22 historical named problem-code test is absent; HTTP problem envelopes, registered client mappings and private-code non-enumeration have focused coverage; no successor for HTTP rendering of every registered problem code; SUCCESSOR: scripts/production-consumer/run-named-test.sh ratahq-api test consumer_api problem_security_and_credential_redaction_are_stable && scripts/production-consumer/run-named-test.sh ratahq-api lib consumer::tests::every_client_auth_error_has_an_exact_safe_consumer_mapping && scripts/production-consumer/run-named-test.sh ratahq-api test consumer_api problem_vocabulary_keeps_private_client_reasons_opaque

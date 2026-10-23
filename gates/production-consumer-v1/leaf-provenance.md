@@ -21,3 +21,8 @@ Scope: Preserve the repository engine's complete bounded admission audit and exa
   CHECK: scripts/production-consumer/audit-contract.sh
   EXPECT: PRODUCTION_CONSUMER_CONTRACT_AUDIT_OK
   EVIDENCE: 2026-08-31 contract audit emitted `PRODUCTION_CONSUMER_CONTRACT_AUDIT_OK` after negative mutation checks.
+
+## Retired checks
+
+- V2: RETIRED 2026-10-22 trust-input channel removed (remediation F-04, Step 11a); no consumer surface emits propagated standing
+- V3: RETIRED 2026-10-22 historical named problem-code test is absent; current client-authority mappings, safe consumer refusals and service-error families have focused coverage; no successor for exhaustive engine-variant enumeration; SUCCESSOR: scripts/production-consumer/run-named-test.sh ratahq-api lib consumer::tests::every_client_auth_error_has_an_exact_safe_consumer_mapping && scripts/production-consumer/run-named-test.sh ratahq-api lib consumer::tests::consumer_refusal_codes_are_registered_or_collapse_fail_closed && scripts/production-consumer/run-named-test.sh ratahq-api lib consumer::tests::reachable_service_error_groups_have_exact_registered_mappings

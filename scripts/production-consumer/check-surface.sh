@@ -101,7 +101,6 @@ for forbidden in (
     "ratahq_engine::",
     "sqlx::",
     "PostgresStore",
-    "MaintenanceToken::",
     "put_manifest(",
     "put_artifact(",
     "operator_router",

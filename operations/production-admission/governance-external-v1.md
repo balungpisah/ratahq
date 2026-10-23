@@ -105,8 +105,10 @@ self-waive a trigger.
 ## 3. Bootstrap, manager, and custody-key ceremony
 
 Run a separately authorized ceremony for each key class: bootstrap authority, manager
-authority, and service custody keys (the six domain signing keys, session key, and separate
-handle-derivation key as applicable). One ceremony may share a session only if each class has
+authority, and service custody keys (the domain signing keys for the three sealed
+components — `identity_snapshot`, `registry_snapshot`, and `state_binding` — the
+`history_cursor_secret`, and the separate handle-derivation key as applicable).
+One ceremony may share a session only if each class has
 separate records, approvals, inventories, lifecycle outcomes, and abort decisions.
 
 Four roles are mandatory and role assignments must be declared before access:

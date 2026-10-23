@@ -84,20 +84,34 @@ For explicitly authorized cross-application selection, pass `sources: ["source-a
 alongside `limit` in the projection options. Every source application must first register its
 own standalone presentation grant for its membership handle and the same grant ID, purpose,
 recipient, and period. Identity linkage and source claim fields alone do not authorize access.
+Each source must be a canonical application ID (1–128 ASCII `[A-Za-z0-9._-]`, starting and
+ending alphanumeric), at most eight; anything else is refused locally as `{:invalid_sources, _}`.
 An absent or empty `sources` option is omitted from the request.
 
 Continue with `after_claim_id: page["next_cursor"]` until `next_cursor` is `nil`. The cursor is
 opaque and orders complete application/claim keys; do not replace it with a local claim ID.
 
-`Session.request/5` is the authenticated escape hatch for contract
-routes not yet wrapped. Tests inject `:transport` and `:now`, so the
-unit tests need no external service. Transport regressions use loopback TCP/TLS servers.
+`Session.derive_reliability/2` and `Session.project_room_moderation/2` post contextual passport
+requests with the workload bearer.
+
+`Session.issue_status_challenge/2` and `Session.check_registration_status/2` are public
+registration-status calls: they accept a session or a `%RatahqConsumer.Client{}`, send no
+`Authorization` header, and never exchange a workload token. Bodies are closed maps (string or
+atom keys) validated locally — canonical `application_id`/`key_id`, canonical unpadded base64url
+`verifying_key`, bounded control-free `challenge_id` and three-segment `proof` — and refused as
+`:invalid_registration_status_request` before anything is sent. The proof is caller-signed;
+the SDK does not sign or verify it.
+
+`Session.request/5` is the authenticated escape hatch for contract routes not yet wrapped;
+`Session.public_request/5` is its unauthenticated counterpart. Tests inject `:transport` and
+`:now`, so the unit tests need no external service. Transport regressions use loopback TCP/TLS
+servers.
 
 ## Status
 
-Supports the contribution, lifecycle, dispute-state, passport projection,
-grant (register / inspect / withdraw / supersede / narrow), history and
-history-detail, management-operation, and registration-request endpoints of
-the v1 contract. Credential bootstrap (`generate` / `verifying_key` / `save`)
-is pure Elixir — no Rust toolchain. Add routes through `Session.request/5`
-or extend the module as new consumers need them.
+Supports the contribution, lifecycle, dispute-state, passport projection, contextual passport
+(reliability derivation / room-moderation projection), grant (register / inspect / withdraw /
+supersede / narrow), history and history-detail, management-operation, registration-request, and
+public registration-status endpoints of the v1 contract. Credential bootstrap (`generate` /
+`verifying_key` / `save`) is pure Elixir — no Rust toolchain. Add routes through
+`Session.request/5` or extend the module as new consumers need them.

@@ -101,8 +101,8 @@ human consent. Example handles are illustrative, not registered identities.
 Reliability derivation and room moderation execute the governed computation against the
 authenticated tenant's persisted evidence and signed continuity material. Missing configured
 material refuses with `contextual-evidence-unconfigured`; requests do not select arbitrary
-parameter or policy documents. Computation does not authorize production standing propagation:
-the consumer contextual-orientation boundary retains `PropagationNotAuthorized`.
+parameter or policy documents. Computation does not authorize production standing propagation.
+The consumer contract exposes no contextual-orientation or propagation output.
 
 The checker requires Python `jsonschema` 4.26 or newer. It checks every schema under Draft
 2020-12, recursively rejects network, escaping, or missing references, validates positive and

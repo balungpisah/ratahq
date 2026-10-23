@@ -7,7 +7,7 @@
 # `https://api.telegram.org/bot<BOT_TOKEN>/getUpdates` after sending it one message.
 #
 # `severity=page` alerts page immediately and repeat every 4 h until resolved; `severity=warn`
-# alerts are delivered once a day so a known gap (such as the missing contextual probe) is visible
+# alerts are delivered once a day so a known gap is visible
 # without paging. Validate and rehearse with `scripts/development/check-paging.sh`.
 global:
   resolve_timeout: 5m
