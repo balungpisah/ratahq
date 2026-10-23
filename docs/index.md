@@ -20,6 +20,8 @@ The [2026-10-24 delivery and performance assessment](../readiness-evidence/verif
 records current local checks, complete comparative results, remote CI failures and deployment requirements.
 The [publication addendum](../readiness-evidence/verification-layered-test-evidence/2026-10-24-debt-publication/README.md)
 records subsequent authorization, PR publication and the CI host-security review.
+The [local verification addendum](../readiness-evidence/verification-layered-test-evidence/2026-10-24-debt-local-ci/README.md)
+records independent cloud-machine checks, the named-test gate fix and retained failed attempts.
 
 ## The repository map, once
 
