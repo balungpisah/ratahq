@@ -335,9 +335,11 @@ the configured operator's durable state absent.
 Serving sessions run with `statement_timeout=15s`, `lock_timeout=2s` and
 `idle_in_transaction_session_timeout=10s`; a timeout (SQLSTATE 57014, 55P03 or 25P03) is not
 retried and fails the operation closed. The runtime keeps two pools built from the same URL and
-session bounds: a 16-connection serving pool for reads and a 3-connection writer pool reserved
-for write transactions and the single writer's snapshot and receipt readback, so saturated
-Passport reads cannot make a write wait out the 5-second acquire bound.
+session bounds: a 16-connection serving pool for reads and a 3-connection writer pool for
+write transactions, mutation pre-read probes, snapshot/receipt readback, and public registration
+status writes. Saturated Passport reads cannot consume writer connections. Writer-side users
+still compete: supersession can issue four independent probes, so the three-connection pool
+may need a second round trip, bounded by the 5-second acquire timeout.
 
 A write that fails where the adapter can prove `COMMIT` was never sent (connection acquisition,
 `BEGIN`, a statement or session timeout inside the transaction, or exhausted serialization

@@ -83,6 +83,17 @@ boundaries:
   Passport requires `prepared_revision <= fetched_revision <= current_revision`; fetched
   revisions ahead of publication that are not the exact local in-flight target (external
   writers, unexplained revisions) still refuse.
+  Concurrent identical Passport selections under one publication share a single store
+  attempt through a Tokio watch channel. Current waiters receive the same terminal
+  success or failure, then independently finalize authorization. Cancelling the leader
+  removes its in-flight entry and closes the channel: followers fail closed without
+  retrying; a new request can start a new attempt. Cancelling a follower does not
+  cancel the leader. Entries are not retained after completion or leader cancellation.
+  The caller-scope probe for a multi-source projection is always a fresh query after
+  the main page; it cannot join an older single-scope attempt.
+  Mutation pre-read probes use the reserved writer pool, while ordinary projections
+  stay on the serving pool. Four supersession probes may queue through three writer
+  connections; this is bounded concurrency, not a one-round-trip guarantee.
   Dispute and operation single-row reads retain no store-revision fence; their fetched row
   may precede or follow an overlapping write, with current authority checked at release.
 - **Startup**: restore verifies the sealed snapshot and contribution chain head only.

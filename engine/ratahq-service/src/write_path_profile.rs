@@ -1,6 +1,7 @@
 //! Release-mode timing harness for the durable write path. Not part of any binary.
 //!
-//! Compiled only on request, so it never runs (or is ignored) in ordinary test suites:
+//! CI and the local static gate compile this opt-in configuration without running it.
+//! Execute explicitly with:
 //! `RUSTFLAGS="--cfg ratahq_write_path_profile" cargo test --release -p ratahq-service --lib \
 //!  write_path_profile -- --nocapture`
 //! Optional: `RATAHQ_PROFILE_TOKENS` (default 256) extra issued tokens and assertion replays in

@@ -588,6 +588,91 @@ async fn control_read(fixture: &Fixture) -> serde_json::Value {
     body
 }
 
+#[tokio::test]
+async fn passport_shared_fetch_failure_releases_all_waiters_without_retry() {
+    let fixture = fixture().await;
+    fixture.gate.fail.store(true, Ordering::SeqCst);
+    let mut reads: Vec<_> = (0..MAX_CONCURRENT_PASSPORT_READS)
+        .map(|_| read_future(&fixture, None))
+        .collect();
+    for read in &mut reads {
+        assert_pending(read, "shared failure must wait for the store");
+    }
+    assert_eq!(fixture.gate.projection_calls.load(Ordering::SeqCst), 1);
+    fixture.gate.wait_for_reads(1).await;
+    fixture.gate.release.add_permits(1);
+    for read in reads {
+        let (status, _, body) = tokio::time::timeout(DEADLINE, read).await.unwrap();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["code"], "dependency-unavailable");
+    }
+    assert_eq!(fixture.gate.projection_calls.load(Ordering::SeqCst), 1);
+    fixture.gate.fail.store(false, Ordering::SeqCst);
+    control_read(&fixture).await;
+    assert_eq!(fixture.gate.projection_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn passport_shared_fetch_leader_cancellation_settles_followers_and_recovers() {
+    let fixture = fixture().await;
+    let mut leader = read_future(&fixture, None);
+    let mut follower = read_future(&fixture, None);
+    assert_pending(&mut leader, "leader must reach the store");
+    assert_pending(&mut follower, "follower must join the store attempt");
+    fixture.gate.wait_for_reads(1).await;
+    drop(leader);
+    let (status, _, body) = tokio::time::timeout(DEADLINE, follower).await.unwrap();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(fixture.gate.projection_calls.load(Ordering::SeqCst), 1);
+    control_read(&fixture).await;
+    assert_eq!(fixture.gate.projection_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn passport_shared_fetch_follower_cancellation_preserves_leader_result() {
+    let fixture = fixture().await;
+    let mut leader = read_future(&fixture, None);
+    let mut cancelled = read_future(&fixture, None);
+    let mut follower = read_future(&fixture, None);
+    assert_pending(&mut leader, "leader must reach the store");
+    assert_pending(&mut cancelled, "cancelled follower must join");
+    assert_pending(&mut follower, "surviving follower must join");
+    fixture.gate.wait_for_reads(1).await;
+    drop(cancelled);
+    fixture.gate.release.add_permits(1);
+    let (status, _, page) = tokio::time::timeout(DEADLINE, leader).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let (status, _, shared) = tokio::time::timeout(DEADLINE, follower).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{shared}");
+    assert_eq!(shared, page);
+    assert_eq!(fixture.gate.projection_calls.load(Ordering::SeqCst), 1);
+    control_read(&fixture).await;
+    assert_eq!(fixture.gate.projection_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn passport_shared_fetch_reauthorizes_each_waiter_after_revocation() {
+    let fixture = fixture().await;
+    let mut leader = read_future(&fixture, None);
+    let mut follower = read_future(&fixture, None);
+    assert_pending(&mut leader, "leader must reach the store");
+    assert_pending(&mut follower, "follower must join");
+    fixture.gate.wait_for_reads(1).await;
+    let (status, _, body) = send(
+        &fixture.app,
+        disable_authority_request(&fixture, "shared-fetch-disable-authority"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    fixture.gate.release.add_permits(1);
+    for read in [leader, follower] {
+        let (status, _, body) = tokio::time::timeout(DEADLINE, read).await.unwrap();
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], "workload_authority_revoked");
+    }
+    assert_eq!(fixture.gate.projection_calls.load(Ordering::SeqCst), 1);
+}
+
 fn published_revision(fixture: &Fixture) -> Option<SnapshotRevision> {
     fixture
         .state

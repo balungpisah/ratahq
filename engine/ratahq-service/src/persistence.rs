@@ -281,14 +281,11 @@ struct ProjectionFetchKey {
     query: ratahq_store::ContributionProjectionQuery,
 }
 
-type SharedProjectionFetch =
-    Arc<tokio::sync::OnceCell<Arc<ratahq_store::ContributionProjectionPage>>>;
+type ProjectionFetchOutcome = Result<Arc<ratahq_store::ContributionProjectionPage>, StoreError>;
+type SharedProjectionFetch = Arc<tokio::sync::watch::Receiver<Option<ProjectionFetchOutcome>>>;
 
-/// Single-flight table for concurrent identical projection fetches under one published
-/// authority: readers that arrive while an identical fetch is in flight share its result
-/// instead of each paying a store round-trip. Entries are dropped when the fetch resolves —
-/// this bounds burst fan-in; it never caches a page across fetches, and a failed fetch is
-/// retried per waiter rather than shared.
+/// Single-flight table scoped to one published authority. Current waiters share a
+/// terminal success or failure; completed attempts are never cached for new callers.
 #[derive(Default)]
 struct ProjectionFetchCoalescer {
     inflight:
@@ -305,6 +302,27 @@ impl ProjectionFetchCoalescer {
         self.inflight
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Owns the one store attempt. Dropping it removes the entry and closes the channel,
+/// so cancellation/panic fails existing waiters rather than restarting their fetches.
+struct ProjectionFetchLeader<'a> {
+    coalescer: &'a ProjectionFetchCoalescer,
+    key: ProjectionFetchKey,
+    receiver: SharedProjectionFetch,
+    sender: tokio::sync::watch::Sender<Option<ProjectionFetchOutcome>>,
+}
+
+impl Drop for ProjectionFetchLeader<'_> {
+    fn drop(&mut self) {
+        let mut inflight = self.coalescer.lock();
+        if inflight
+            .get(&self.key)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.receiver))
+        {
+            inflight.remove(&self.key);
+        }
     }
 }
 
@@ -1490,10 +1508,8 @@ struct PassportFetchPage {
 }
 
 impl<S: Store> PreparedPassportRead<S> {
-    /// Fetch through the preparing authority's single-flight table: concurrent reads of the
-    /// same published authority with an identical selection share one store round-trip.
-    /// The entry is removed as soon as the fetch resolves — this bounds burst fan-in rather
-    /// than caching — and a failed fetch is retried by each waiter itself, never shared.
+    /// Share one terminal store outcome with callers already waiting on this selection.
+    /// A cancelled leader closes its channel; followers fail without retrying the query.
     async fn fetch_projection_shared(
         &self,
         query: &ratahq_store::ContributionProjectionQuery,
@@ -1502,39 +1518,43 @@ impl<S: Store> PreparedPassportRead<S> {
             revision: self.revision,
             query: query.clone(),
         };
-        let cell = {
+        let (mut receiver, leader) = {
             let mut inflight = self.projection_fetches.lock();
             match inflight.get(&key) {
-                Some(cell) => Arc::clone(cell),
+                Some(receiver) => ((**receiver).clone(), None),
                 None => {
-                    let cell = Arc::new(tokio::sync::OnceCell::new());
-                    inflight.insert(key.clone(), Arc::clone(&cell));
-                    cell
+                    let (sender, receiver) = tokio::sync::watch::channel(None);
+                    let shared = Arc::new(receiver.clone());
+                    inflight.insert(key.clone(), Arc::clone(&shared));
+                    let leader = ProjectionFetchLeader {
+                        coalescer: &self.projection_fetches,
+                        key,
+                        receiver: shared,
+                        sender,
+                    };
+                    (receiver, Some(leader))
                 }
             }
         };
-        let mut initialized = false;
-        let outcome = cell
-            .get_or_try_init(|| {
-                initialized = true;
-                async move {
-                    self.store
-                        .contribution_projection(&self.operator, query)
-                        .await
-                        .map(Arc::new)
-                }
-            })
-            .await;
-        if initialized {
-            let mut inflight = self.projection_fetches.lock();
-            if inflight
-                .get(&key)
-                .is_some_and(|current| Arc::ptr_eq(current, &cell))
-            {
-                inflight.remove(&key);
-            }
+        if let Some(leader) = leader {
+            let outcome = self
+                .store
+                .contribution_projection(&self.operator, query)
+                .await;
+            leader.sender.send_replace(Some(outcome.map(Arc::new)));
+            drop(leader);
         }
-        outcome.map(|page| (**page).clone())
+        let outcome = receiver
+            .wait_for(|outcome| outcome.is_some())
+            .await
+            .map_err(|_| StoreError::Backend {
+                reason: "shared projection fetch cancelled".to_owned(),
+            })?;
+        match outcome.as_ref() {
+            Some(Ok(page)) => Ok((**page).clone()),
+            Some(Err(error)) => Err(error.clone()),
+            None => unreachable!("wait_for requires a terminal projection outcome"),
+        }
     }
 
     /// Run the store query and decode at most limit + 1 payloads outside the service mutex.
@@ -1553,7 +1573,13 @@ impl<S: Store> PreparedPassportRead<S> {
                 {
                     let mut probe = self.query.clone();
                     probe.scope_keys = vec![self.query.scope_keys[0].clone()];
-                    match self.fetch_projection_shared(&probe).await {
+                    // This probe must observe a snapshot taken after the main page; joining
+                    // an older single-scope flight can incorrectly refuse a new caller row.
+                    match self
+                        .store
+                        .contribution_projection(&self.operator, &probe)
+                        .await
+                    {
                         Ok(probe_page) => probe_page.matched_grant,
                         Err(error) => {
                             return FetchedPassportRead {
@@ -2898,11 +2924,11 @@ impl<S: Store> PersistedService<S> {
                     .map(|replacement_id| contribution_key(prepared.workload(), replacement_id))
             })
             .flatten();
-        // Overlap the receipt lookup with the claim, event, and optional replacement-claim
-        // lookups so a lifecycle submission holds the single-writer service lock for one store
-        // round-trip instead of up to four. Sequential error precedence is preserved: receipt
-        // outcome first, then target claim, then event (only when claim exists), then
-        // replacement claim (only when claim exists and event is absent).
+        // Overlap independent probes while holding the single-writer service lock. A
+        // supersession issues four probes against the three-connection writer pool, so
+        // bounded queueing can require a second round trip. Error precedence remains:
+        // receipt, target claim, event (when claim exists), then replacement (when the
+        // claim exists and event is absent).
         let writer_reads = self.store.writer_routed();
         let (existing, (claim_outcome, (event_outcome, replacement_outcome))) = join_reads(
             self.existing_consumer_operation(&prepared, now),
@@ -3631,9 +3657,9 @@ impl<S: Store> PersistedService<S> {
 
 /// Poll two independent store reads concurrently and return both outcomes.
 ///
-/// This crate stays executor-agnostic (no tokio dependency outside tests), so the join
-/// is `std::pin` plus `std::future::poll_fn`: each inner future is polled every round
-/// until it completes, and the outer future stays pending until both have completed.
+/// This join uses `std::pin` and `std::future::poll_fn`: each inner future is polled
+/// every round until it completes, and the outer future stays pending until both have
+/// completed. Projection single-flight separately uses Tokio watch channels.
 /// Every pending round polls at least one incomplete inner future, which registers the
 /// waker, so no wake-up is lost and there is no busy loop. Completion order is
 /// irrelevant; callers map errors in sequential order to preserve precedence.
@@ -3795,5 +3821,189 @@ mod browser_history_compatibility_tests {
                 tenant_id: "tenant-history".to_owned(),
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod projection_flight_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Waker};
+
+    struct ProbeStore {
+        calls: AtomicUsize,
+        inner: ratahq_store::InMemoryStore,
+    }
+
+    impl ratahq_store::ServiceStateStore for ProbeStore {
+        fn put_service_snapshot(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            snapshot: &SealedServiceSnapshot,
+            expected: Option<SnapshotRevision>,
+        ) -> impl Future<Output = Result<SnapshotRevision, StoreError>> + Send {
+            self.inner
+                .put_service_snapshot(operator, snapshot, expected)
+        }
+
+        fn get_service_snapshot(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+        ) -> impl Future<Output = Result<Option<ratahq_store::StoredServiceSnapshot>, StoreError>> + Send
+        {
+            self.inner.get_service_snapshot(operator)
+        }
+
+        fn put_service_snapshot_and_operation(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            write: ServiceOperationWrite<'_>,
+        ) -> impl Future<Output = Result<AtomicServiceOperationOutcome, StoreError>> + Send
+        {
+            self.inner
+                .put_service_snapshot_and_operation(operator, write)
+        }
+
+        fn get_operation(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            key: &ratahq_store::OperationKey,
+        ) -> impl Future<Output = Result<Option<OperationRecord>, StoreError>> + Send {
+            self.inner.get_operation(operator, key)
+        }
+
+        fn get_operation_by_id(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            operation_id: &str,
+        ) -> impl Future<Output = Result<Option<OperationRecord>, StoreError>> + Send {
+            self.inner.get_operation_by_id(operator, operation_id)
+        }
+    }
+    impl ratahq_store::EvidenceV2Store for ProbeStore {}
+    impl ratahq_store::ContributionLedgerStore for ProbeStore {
+        async fn contribution_projection(
+            &self,
+            _: &ratahq_engine::OperatorPrincipal,
+            _: &ratahq_store::ContributionProjectionQuery,
+        ) -> Result<ratahq_store::ContributionProjectionPage, StoreError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                // A single-scope query started before a caller claim became visible.
+                std::future::pending::<()>().await;
+            }
+            Ok(ratahq_store::ContributionProjectionPage {
+                snapshot_revision: Some(SnapshotRevision(1)),
+                matched_grant: true,
+                ..Default::default()
+            })
+        }
+    }
+
+    fn prepared(
+        store: Arc<ProbeStore>,
+        flights: Arc<ProjectionFetchCoalescer>,
+        scopes: Vec<String>,
+    ) -> PreparedPassportRead<ProbeStore> {
+        PreparedPassportRead {
+            store,
+            operator: ratahq_engine::OperatorPrincipal::new("projection-flight-test").unwrap(),
+            presented_token: String::new(),
+            // This fixture exercises fetch only, not membership preparation/finalization.
+            request: crate::consumer::OwnerPresentedProjectionRequest {
+                subject: "fetch-only-subject".to_owned(),
+                sources: Vec::new(),
+                owner_presentation_grant_id: "grant".to_owned(),
+                purpose: crate::ContributionPurpose::LivingRecord,
+                recipient: "recipient".to_owned(),
+                period: crate::ContributionPeriod {
+                    starts_at_unix_seconds: 1,
+                    ends_at_unix_seconds: 2,
+                },
+                after_claim_id: None,
+                limit: None,
+            },
+            query: ratahq_store::ContributionProjectionQuery {
+                scope_keys: scopes,
+                grant_id: "grant".to_owned(),
+                purpose: "living_record".to_owned(),
+                recipient: "recipient".to_owned(),
+                period_start: 1,
+                period_end: 2,
+                after_record_key: None,
+                limit: 50,
+            },
+            caller_consent: crate::consumer::ConsentWitness {
+                membership_epoch: 1,
+                binding_epoch: 1,
+                consent_revision: 0,
+                standalone_matched: false,
+            },
+            source_scopes: Vec::new(),
+            revision: SnapshotRevision(1),
+            projection_fetches: flights,
+        }
+    }
+
+    #[tokio::test]
+    async fn caller_probe_does_not_join_an_older_single_scope_fetch() {
+        let store = Arc::new(ProbeStore {
+            calls: AtomicUsize::new(0),
+            inner: ratahq_store::InMemoryStore::new(),
+        });
+        let flights = Arc::new(ProjectionFetchCoalescer::default());
+        let single = prepared(store.clone(), flights.clone(), vec!["caller".to_owned()]);
+        let mut old = Box::pin(single.fetch());
+        assert!(matches!(
+            old.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Pending
+        ));
+        assert_eq!(flights.lock().len(), 1);
+        let union = prepared(
+            store.clone(),
+            flights.clone(),
+            vec!["caller".to_owned(), "source".to_owned()],
+        );
+        let fetched = tokio::time::timeout(std::time::Duration::from_secs(1), union.fetch())
+            .await
+            .unwrap();
+        assert!(fetched.outcome.unwrap().caller_row_matched);
+        assert_eq!(store.calls.load(Ordering::SeqCst), 3);
+        // Dropping the only remaining reader must not retain its abandoned selection.
+        drop(old);
+        assert!(flights.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn separate_publications_do_not_join_an_old_projection_attempt() {
+        let store = Arc::new(ProbeStore {
+            calls: AtomicUsize::new(0),
+            inner: ratahq_store::InMemoryStore::new(),
+        });
+        let old_flights = Arc::new(ProjectionFetchCoalescer::default());
+        let old = prepared(
+            store.clone(),
+            old_flights.clone(),
+            vec!["caller".to_owned()],
+        );
+        let mut old = Box::pin(old.fetch());
+        assert!(matches!(
+            old.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Pending
+        ));
+        let new_flights = Arc::new(ProjectionFetchCoalescer::default());
+        let new = prepared(
+            store.clone(),
+            new_flights.clone(),
+            vec!["caller".to_owned()],
+        );
+        let fetched = new.fetch().await;
+        assert!(fetched.outcome.unwrap().caller_row_matched);
+        assert_eq!(store.calls.load(Ordering::SeqCst), 2);
+        assert!(new_flights.lock().is_empty());
+        assert_eq!(old_flights.lock().len(), 1);
+        drop(old);
+        assert!(old_flights.lock().is_empty());
     }
 }
