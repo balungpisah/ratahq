@@ -1,0 +1,28 @@
+{
+  "observed_at": "2026-10-23T22:32:14.300Z",
+  "run_id": 40027785509,
+  "head_sha": "f9239fdd0ac14831a9cc24ad9c627352d24dcbda",
+  "workflow_conclusion": null,
+  "workflow_complete": false,
+  "jobs": [
+    {
+      "id": 120668212354,
+      "name": "Prepare disposable CI environment",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "id": 120677318045,
+      "name": "Isolated Docker (1)",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "id": 120677318152,
+      "name": "Isolated Docker (2)",
+      "status": "queued",
+      "conclusion": null
+    }
+  ],
+  "note": "Actual predecessor snapshot before publishing the gate-parser fix and local evidence. Dependent application jobs have not started. This run may be superseded by the new feature-branch head; no passing remote application verification is claimed."
+}

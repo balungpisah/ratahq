@@ -1,0 +1,69 @@
+{
+  "recorded_at": "2026-10-23T22:33:41.944736+00:00",
+  "execution": "local managed Linux x86_64 cloud machine, independent of Symbolic pool administration",
+  "full_application_checks_source": "f9239fdd0ac14831a9cc24ad9c627352d24dcbda",
+  "named_gate_fix_source": "4d5188bf6451b8ca23dcf17796d60d222c9cd7b5",
+  "runtime_inputs_unchanged_since": "33afae5fa89e2ec09e8abdc75f7889adb23f313a",
+  "checks": {
+    "static_and_documentation": "passed scripts/verify.sh, including full research-oracle release suite",
+    "audits": "both lockfiles passed; no vulnerabilities or warnings emitted",
+    "sdk_elixir": {
+      "passed": 51,
+      "failed": 0
+    },
+    "python_and_benchmark_helpers": "passed",
+    "readiness": {
+      "passed_gates": 3,
+      "layered_postgres_parity": "executed",
+      "requirement_map": "passed"
+    },
+    "contextual_passport": {
+      "workspace_passed": 1342,
+      "workspace_failed": 0,
+      "workspace_ignored": 0
+    },
+    "coverage": {
+      "lines_found": 73958,
+      "lines_hit": 61223,
+      "line_percent": 82.78076746261391,
+      "minimum_percent": 80,
+      "outcome": "passed"
+    },
+    "production_consumer": {
+      "passed_leaves": 13,
+      "see": "production-consumer-leaves.json"
+    },
+    "named_gate_regressions": {
+      "before_fix": "7 tests; 1 expected regression failure",
+      "after_fix": "7 passed"
+    },
+    "affected_real_named_gate_callers": "process, observability, contribution authority and contribution lifecycle all passed",
+    "local_docker_isolation": "passed 4 CPU/13 GiB/8192-process bounds, constrained child, real PostgreSQL and cgroup ownership",
+    "admitted_network_checks": "host and local CI-image container both APPLICATION_NETWORK_UNREACHABLE"
+  },
+  "retained_failed_attempts": [
+    "unresolved proxy DNS in initial CI-image build",
+    "session CA absent from fresh CI/application build containers",
+    "shared Cargo target cache lacked checkout target path expected by process gates",
+    "successful serial process test falsely refused by same-line named-test checks"
+  ],
+  "local_adaptations": [
+    "configured proxy hostname mapped to its resolved session address",
+    "configured public session CA installed only in temporary CI-image context",
+    "sudo preserves proxy variables only in disposable local isolation container",
+    "application builder receives read-only host CA bundle through a temporary Dockerfile and named context; runtime image unchanged",
+    "checkout engine/target symlink points to shared build cache; no tracked source change"
+  ],
+  "scope_limits": [
+    "no new performance campaign or performance-specific runtime fix",
+    "no successful remote application verification claimed",
+    "no deployment, signed application release or production-capacity evidence"
+  ],
+  "measured_linux_binaries_after_validation": {
+    "baseline": "f074ef9e65c039276b9beb7bf6b106b5bf4563c2cc06c605f63ae6b56085fa7a",
+    "original_f2ebef5": "222b295e50a0f5580e48264f1f5897bcf631007f6c58878b5da636139d265b38",
+    "delivery_33afae5": "04d94f5b467bcc533ed322988de4da0ea3bf3436a5ff4c7559fa2358c5cb68e3"
+  },
+  "cleanup": "only owned Cargo caches and explicitly identified task-created BuildKit cache records were removed; measured Linux executables were copied and checksummed before cleaning their build trees; no global Docker prune; no remaining ratahq-pcv1 containers",
+  "main_rechecked": "0f7d515eb409e4a2d9e65e7c8e0851e038261d6d"
+}

@@ -1,0 +1,84 @@
+{
+  "single_uninterrupted_all_run": false,
+  "leaves": [
+    {
+      "gate": "postgres",
+      "outcome": "passed",
+      "log": "production-consumer.log.gz",
+      "source_commit": "f9239fdd0ac14831a9cc24ad9c627352d24dcbda"
+    },
+    {
+      "gate": "contract",
+      "outcome": "passed",
+      "log": "production-consumer.log.gz",
+      "source_commit": "f9239fdd0ac14831a9cc24ad9c627352d24dcbda"
+    },
+    {
+      "gate": "public-contract",
+      "outcome": "passed",
+      "log": "production-consumer.log.gz",
+      "source_commit": "f9239fdd0ac14831a9cc24ad9c627352d24dcbda"
+    },
+    {
+      "gate": "surface",
+      "outcome": "passed",
+      "log": "production-consumer.log.gz",
+      "source_commit": "f9239fdd0ac14831a9cc24ad9c627352d24dcbda"
+    },
+    {
+      "gate": "config",
+      "outcome": "passed",
+      "log": "production-consumer.log.gz",
+      "source_commit": "f9239fdd0ac14831a9cc24ad9c627352d24dcbda"
+    },
+    {
+      "gate": "packaging",
+      "outcome": "passed",
+      "log": "production-consumer-resumed.log.gz",
+      "source_commit": "f9239fdd0ac14831a9cc24ad9c627352d24dcbda"
+    },
+    {
+      "gate": "runbook",
+      "outcome": "passed",
+      "log": "production-consumer-resumed.log.gz",
+      "source_commit": "f9239fdd0ac14831a9cc24ad9c627352d24dcbda"
+    },
+    {
+      "gate": "readiness",
+      "outcome": "passed",
+      "log": "production-consumer-resumed.log.gz",
+      "source_commit": "f9239fdd0ac14831a9cc24ad9c627352d24dcbda"
+    },
+    {
+      "gate": "reviews",
+      "outcome": "passed",
+      "log": "production-consumer-resumed.log.gz",
+      "source_commit": "f9239fdd0ac14831a9cc24ad9c627352d24dcbda"
+    },
+    {
+      "gate": "diff-hygiene",
+      "outcome": "passed",
+      "log": "production-consumer-resumed.log.gz",
+      "source_commit": "f9239fdd0ac14831a9cc24ad9c627352d24dcbda"
+    },
+    {
+      "gate": "process",
+      "outcome": "passed",
+      "log": "post-fix-process-contract-observability.log.gz",
+      "source_commit": "4d5188bf6451b8ca23dcf17796d60d222c9cd7b5"
+    },
+    {
+      "gate": "contract-audit",
+      "outcome": "passed",
+      "log": "post-fix-process-contract-observability.log.gz",
+      "source_commit": "4d5188bf6451b8ca23dcf17796d60d222c9cd7b5"
+    },
+    {
+      "gate": "observability",
+      "outcome": "passed",
+      "log": "post-fix-process-contract-observability.log.gz",
+      "source_commit": "4d5188bf6451b8ca23dcf17796d60d222c9cd7b5"
+    }
+  ],
+  "accounting": "The aggregate initially stopped at packaging; the corrected continuation later stopped at a demonstrated named-test parser false refusal. Completed leaves were retained. Only the affected/remaining leaves were rerun after concrete fixes; failed aggregate attempts remain in the result JSON and logs."
+}
