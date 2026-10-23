@@ -77,7 +77,7 @@ knowing which ones you need. This is that map.
 ### I am changing engine code
 
 1. `docs/architecture.md` then `engine/` — the Rust 2024 modular monolith
-   (api, authn, authz, identity, tenancy, store, shell BFF, consumer client,
+   (api, service, identity, tenancy, store, shell BFF, consumer client,
    shared wire contract).
 2. `engine/ratahq-shell/README.md` for the BFF/console surfaces.
 3. `scripts/verify.sh` is the gate entry point.

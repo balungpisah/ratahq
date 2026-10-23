@@ -6329,9 +6329,9 @@ async fn tenant_journal_streams_partition_fence_and_refuse_holes_against_postgre
 
 /// Writes and their reconciliation reads have a reserved pool. Saturate every serving-pool
 /// connection with reads parked behind another session's table lock (plus as many again
-/// queued for a connection); a fenced snapshot write and its exact readback still complete
-/// while every one of those reads is still pending. With a single shared pool the write could
-/// not even `BEGIN` until a read released its connection at the 2 s lock timeout.
+/// queued for a connection); mutation pre-reads, a fenced snapshot write and its exact
+/// readback still complete while those reads remain pending. Ordinary projections
+/// continue to wait for the serving pool, rather than borrowing writer capacity.
 #[tokio::test]
 async fn writes_and_readback_proceed_while_every_serving_connection_is_held_by_reads() {
     const SERVING_POOL_CONNECTIONS: i64 = 16;
@@ -6351,7 +6351,8 @@ async fn writes_and_readback_proceed_while_every_serving_connection_is_held_by_r
             .map(|_| {
                 let store = harness.store.clone();
                 let operator = operator.clone();
-                tokio::spawn(async move { store.list_contribution_records(&operator).await })
+                // Roster reads hold serving connections without locking mutation tables.
+                tokio::spawn(async move { store.get_roster(&operator).await })
             })
             .collect();
         for warmer in warmers {
@@ -6365,7 +6366,7 @@ async fn writes_and_readback_proceed_while_every_serving_connection_is_held_by_r
         .await
         .unwrap();
     sqlx::query(AssertSqlSafe(format!(
-        "LOCK TABLE \"{}\".contribution_records IN ACCESS EXCLUSIVE MODE",
+        "LOCK TABLE \"{}\".rosters IN ACCESS EXCLUSIVE MODE",
         harness.schema
     )))
     .execute(&mut *blocker)
@@ -6376,7 +6377,7 @@ async fn writes_and_readback_proceed_while_every_serving_connection_is_held_by_r
         .map(|_| {
             let store = harness.store.clone();
             let operator = operator.clone();
-            tokio::spawn(async move { store.list_contribution_records(&operator).await })
+            tokio::spawn(async move { store.get_roster(&operator).await })
         })
         .collect();
     let saturated_by = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
@@ -6403,6 +6404,45 @@ async fn writes_and_readback_proceed_while_every_serving_connection_is_held_by_r
     }
 
     let started = std::time::Instant::now();
+    let store = std::sync::Arc::new(harness.store.clone());
+    let writer_reads = store.writer_routed();
+    let mut projection = tokio::spawn({
+        let store = store.clone();
+        let operator = operator.clone();
+        async move {
+            store
+                .contribution_projection(&operator, &projection_query("pool-isolation-scope"))
+                .await
+        }
+    });
+    // Four independent probes queue safely through the three writer connections,
+    // while no serving connection is available.
+    let (claim, event, replacement, subject) = tokio::join!(
+        writer_reads.latest_contribution_record(
+            &operator,
+            ContributionRecordKind::Claim,
+            "pool-claim"
+        ),
+        writer_reads.latest_contribution_record(
+            &operator,
+            ContributionRecordKind::Event,
+            "pool-event"
+        ),
+        writer_reads.latest_contribution_record(
+            &operator,
+            ContributionRecordKind::Claim,
+            "pool-replacement"
+        ),
+        writer_reads.first_contribution_record_in_scope(
+            &operator,
+            ContributionRecordKind::Claim,
+            "pool-isolation-scope"
+        ),
+    );
+    assert_eq!(claim.unwrap(), None);
+    assert_eq!(event.unwrap(), None);
+    assert_eq!(replacement.unwrap(), None);
+    assert_eq!(subject.unwrap(), None);
     let revision = harness
         .store
         .put_service_snapshot(
@@ -6435,11 +6475,22 @@ async fn writes_and_readback_proceed_while_every_serving_connection_is_held_by_r
         elapsed < std::time::Duration::from_secs(1),
         "write and readback took {elapsed:?} under read saturation"
     );
+    // Keep polling the real query while the serving pool is held. A projection
+    // incorrectly borrowing writer capacity can complete and must fail this assertion.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut projection)
+            .await
+            .is_err(),
+        "projection bypassed the saturated serving pool",
+    );
 
     blocker.rollback().await.unwrap();
+    let page = projection.await.unwrap().unwrap();
+    assert_eq!(page.snapshot_revision, Some(SnapshotRevision(2)));
+    assert!(page.records.is_empty());
     for read in reads {
         match read.await.unwrap() {
-            Ok(rows) => assert!(rows.is_empty()),
+            Ok(roster) => assert!(roster.is_none()),
             // Reads parked past the 2 s lock bound fail closed; that is their bound, not ours.
             Err(StoreError::Backend { reason }) => assert!(reason.contains("55P03"), "{reason}"),
             Err(other) => panic!("unexpected read failure: {other:?}"),

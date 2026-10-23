@@ -390,12 +390,12 @@ const POOL_MAX_CONNECTIONS: u32 = 16;
 /// just enough that startup and the first burst never handshake inside a request.
 const POOL_MIN_WARM_CONNECTIONS: u32 = 4;
 
-/// Writer-pool ceiling. Writes serialize on the single owning-service mutex, so one
-/// transaction is active at a time, and its exact readback polls two independent reads
-/// concurrently. A failed transaction's connection does not come back at once: sqlx returns it
-/// through a background ping with no timeout, so on a black-holed socket it stays checked out.
-/// Three connections keep both readback reads served while that one is stuck, without
-/// contending with the serving pool.
+/// Writer-pool ceiling. Service mutations serialize, but their independent pre-read
+/// probes overlap (up to four for supersession), and public registration status writes
+/// also use this pool. Excess acquisitions queue within the acquire bound. Three
+/// connections also allow two reconciliation reads while a failed transaction's
+/// connection is still checked out for SQLx's background ping. Serving reads cannot
+/// consume these connections.
 const WRITER_POOL_MAX_CONNECTIONS: u32 = 3;
 
 /// Writer-pool connections opened eagerly at build, so the first write does not handshake.
@@ -407,7 +407,7 @@ const WRITER_POOL_MIN_WARM_CONNECTIONS: u32 = 1;
 /// defaults; only connection acquisition is bounded.
 ///
 /// `Writer` pools carry exactly the serving session bounds and acquire timeout; they differ
-/// only in size, and are reserved for mutations and their reconciliation reads.
+/// only in size, and serve mutations, their pre-read probes and reconciliation reads.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PoolPurpose {
     Serving,

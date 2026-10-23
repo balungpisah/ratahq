@@ -18,8 +18,8 @@ the authoritative file rather than duplicating it.
 
 ## The repository map, once
 
-- [`engine/`](../engine/) — the Rust monolith (api, authn, authz, identity, tenancy, store,
-  shell BFF, consumer client). All runtime behavior.
+- [`engine/`](../engine/) — the Rust monolith (api, service, identity, tenancy, store,
+  shell BFF, consumer client, shared wire contract). All runtime behavior.
 - [`api/`](../api/) — the versioned public contract: OpenAPI, schemas, fixtures, problem
   registry. The single source of truth for integrators.
 - [`sdk/`](../sdk/) — consumer client libraries (`elixir/` is the first-party Elixir client;

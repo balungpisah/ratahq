@@ -102,7 +102,13 @@ cargo test --locked --manifest-path "$experiment_manifest" \
 # Only real source directories are searched, never target/, so a stale build
 # artifact can never satisfy the check.
 # ---------------------------------------------------------------------------
-source_trees="engine/ratahq-engine/src engine/ratahq-store/src engine/ratahq-store-postgres/src engine/ratahq-store-postgres/tests engine/ratahq-api/src engine/ratahq-api/tests engine/ratahq-cli/src engine/ratahq-cli/tests engine/ratahq-shell/src engine/ratahq-shell/tests experiments/standing-propagation-oracle/src experiments/standing-propagation-oracle/tests"
+source_trees=""
+for source_tree in engine/*/src engine/*/tests \
+  experiments/standing-propagation-oracle/src experiments/standing-propagation-oracle/tests; do
+  if [ -d "$source_tree" ]; then
+    source_trees="$source_trees $source_tree"
+  fi
+done
 echo "--- requirement-test map integrity ---"
 
 map_dir=$(mktemp -d)

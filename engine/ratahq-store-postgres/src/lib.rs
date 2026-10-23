@@ -111,8 +111,9 @@
 //! transaction it is raised before `COMMIT` and so is [`StoreError::NotCommitted`].
 //!
 //! A runtime store holds two pools built from the same options: a serving pool for concurrent
-//! reads and a small writer pool reserved for mutating transactions and the single writer's
-//! snapshot/receipt reads, so read saturation cannot starve a write or its readback.
+//! reads and a small writer pool for mutating transactions, mutation pre-read probes,
+//! snapshot/receipt readback, and public registration status writes. Serving-pool
+//! saturation cannot consume writer connections; writer-side users still compete.
 //!
 //! # Internal layout
 //!
@@ -168,11 +169,11 @@ pub const MAX_TRANSACTION_ATTEMPTS: u32 = 5;
 /// PostgreSQL-backed implementation of [`Store`](ratahq_store::Store).
 ///
 /// Two pools share one set of connect options (same server, role, TLS and session bounds):
-/// `pool` serves concurrent lock-free reads, and `writer` is reserved for mutating
-/// transactions and the reads a single writer needs to reconcile them (service snapshot and
-/// operation-receipt readback). Up to 256 concurrent Passport reads can hold every serving
-/// connection; without a reserved writer pool a write's `BEGIN` or its exact readback could
-/// wait out the acquire bound behind them.
+/// `pool` serves concurrent lock-free reads. `writer` serves mutating transactions,
+/// mutation pre-read probes, snapshot/receipt readback, and public registration status
+/// writes. A writer-routed handle shares these same connections and database identity,
+/// not a separate pool. Serving saturation cannot consume writer capacity, but writer
+/// users can still queue behind each other within the acquire timeout.
 #[derive(Clone, Debug)]
 pub struct PostgresStore {
     pool: PgPool,
