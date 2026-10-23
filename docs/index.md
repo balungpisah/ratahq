@@ -18,6 +18,8 @@ the authoritative file rather than duplicating it.
 
 The [2026-10-24 delivery and performance assessment](../readiness-evidence/verification-layered-test-evidence/2026-10-24-debt-followup/assessment.md)
 records current local checks, complete comparative results, remote CI failures and deployment requirements.
+The [publication addendum](../readiness-evidence/verification-layered-test-evidence/2026-10-24-debt-publication/README.md)
+records subsequent authorization, PR publication and the CI host-security review.
 
 ## The repository map, once
 
