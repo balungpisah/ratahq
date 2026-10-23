@@ -19,6 +19,10 @@ boundaries:
 - `ratahq-authn` — EdDSA assertion verification, token mint, session handling
 - `ratahq-api` — HTTP surface, typed `problem+json`, idempotency + replay
   enforcement, persistence wiring
+- `ratahq-contract` — the dependency-light wire contract: the closed problem
+  registry and the identifier/idempotency/history/verifying-key grammars that
+  the API, service, shell, and consumer client all enforce; the API depends on
+  it, never on the consumer client
 - `ratahq-shell` — browser-facing BFF; holds workload credentials, never the
   other way round; the operator console adds gated `/operator/*` reads
   ([its README](../engine/ratahq-shell/README.md))
@@ -32,10 +36,13 @@ boundaries:
 - **Operator**: the console runs in a second shell process sharing the API's
   network namespace; the public shell keeps no operator role (enforced by
   `scripts/development/check-compose-config.sh`).
-- **Persistence**: `Store` composes `EngineArtifactStore`, `ServiceStateStore`,
-  `ContributionLedgerStore`, and `EvidenceV2Store`; each method belongs to one
-  domain trait. Concrete adapter callers import the trait they use, rather than
-  relying on duplicate forwarding methods on `Store`.
+- **Persistence**: `Store` composes `ServiceStateStore`, `ContributionLedgerStore`,
+  and `EvidenceV2Store`; engine artifacts and the global journal are the separate
+  `EngineArtifactStore` capability, bounded explicitly where needed. Both adapters
+  implement all four. Each method belongs to one domain trait; concrete adapter
+  callers import the trait they use. Shared adapter conformance suites live in
+  `ratahq_store::conformance`, compiled only under `cfg(test)` or the non-default
+  `conformance` feature.
 - **Evidence isolation**: memory and PostgreSQL key records and lifecycle
   transitions by tenant. Reads, erasure, continuity rosters, and ledger rebuilds
   retain that tenant boundary; equal local IDs in different tenants are distinct.

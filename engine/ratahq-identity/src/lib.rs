@@ -108,9 +108,9 @@
 //!   `TenantAdministrator` or `IdentityAdjudicator` by constructing an actor record. They still
 //!   cannot be stopped from calling privileged methods if whoever holds
 //!   [`capability::ConstitutionalBootstrap`] from [`register::IdentityRegister::new`] grants
-//!   them a capability. That bootstrap holder is the in-process trust root for role minting
-//!   until an owning service binds capabilities to authenticated sessions (`ratahq-authn` /
-//!   `ratahq-authz`, not wired here).
+//!   them a capability. That bootstrap holder is the in-process trust root for role minting:
+//!   role capabilities are operator-managed grants, not bound to any authenticated session —
+//!   no human authentication protocol is implemented or claimed anywhere in this workspace.
 //!   Identity recovery methods are administrative ledger transitions: an adjudicator
 //!   capability is not evidence that a passkey or other authenticator was verified.
 //! - **Whoever holds the snapshot signing key is the trusted party for restore.** Public callers
@@ -171,9 +171,9 @@
 //!   still assert an arbitrary [`domain::ProviderSubject`] inside a registered namespace, and
 //!   a caller that can reach
 //!   [`register::IdentityRegister::authenticate_account_login`] can still assert an arbitrary
-//!   application account. Closing that requires a verifying authenticator (`ratahq-authn`) and
-//!   a receipt type only it can mint. That authenticator does not exist yet and this crate
-//!   claims nothing about it.
+//!   application account. Closing that requires a verifying human-authentication protocol and
+//!   a receipt type only it can mint; no such protocol exists in this workspace, and this
+//!   crate claims nothing about it.
 //! - **Concurrency and storage.** Every command here is a single-threaded mutation of an
 //!   in-memory aggregate. Serializable reservation under real concurrency, crash/retry, and
 //!   restore reconciliation are store-adapter obligations and are not evidenced.

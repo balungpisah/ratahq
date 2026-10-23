@@ -1,4 +1,4 @@
-//! Response hardening shared by the operator shell and the supported consumer router.
+//! Response hardening for the supported consumer router.
 
 use std::{
     collections::BTreeSet,
@@ -123,15 +123,6 @@ fn valid_https_authority(authority: &str) -> bool {
         })
 }
 
-/// Replace, rather than reflect, any caller-provided request-id value. The identifier is for
-/// local correlation only and intentionally carries no authentication or global-uniqueness claim.
-pub async fn harden_response(request: Request, next: Next) -> Response {
-    let request_id = next_request_id();
-    let mut response = next.run(request).await;
-    harden_headers(&mut response, &request_id);
-    response
-}
-
 /// Consumer response hardening also resolves the environment-governed HTTPS problem type. The
 /// error adapter emits `about:blank` internally so no invented deployment hostname can escape.
 pub async fn harden_consumer_response(
@@ -155,8 +146,6 @@ pub async fn harden_consumer_response(
                         let code = value["code"].as_str().unwrap_or("serialization");
                         value["type"] = serde_json::Value::String(problem_base.problem_type(code));
                         if let Some(object) = value.as_object_mut() {
-                            object.remove("error");
-                            object.remove("kind");
                             object.insert(
                                 "request_id".to_owned(),
                                 serde_json::Value::String(request_id.clone()),
@@ -192,7 +181,7 @@ fn valid_internal_problem(
         return false;
     };
     let keys = object.keys().map(String::as_str).collect::<BTreeSet<_>>();
-    let expected = BTreeSet::from(["type", "title", "status", "code", "detail", "error", "kind"]);
+    let expected = BTreeSet::from(["type", "title", "status", "code", "detail"]);
     let Some(code) = object.get("code").and_then(serde_json::Value::as_str) else {
         return false;
     };
@@ -203,12 +192,8 @@ fn valid_internal_problem(
             .is_some_and(serde_json::Value::is_string)
         && object.get("status").and_then(serde_json::Value::as_u64)
             == Some(u64::from(response_status.as_u16()))
-        && object.get("kind").and_then(serde_json::Value::as_str) == Some(code)
         && object
             .get("detail")
-            .is_some_and(serde_json::Value::is_string)
-        && object
-            .get("error")
             .is_some_and(serde_json::Value::is_string)
         && crate::consumer::consumer_problem_status(code) == Some(response_status)
 }
@@ -343,9 +328,13 @@ mod tests {
 
     #[tokio::test]
     async fn request_ids_are_random_not_a_traffic_counter() {
-        let app = Router::new()
-            .route("/", get(|| async { "ok" }))
-            .layer(middleware::from_fn(harden_response));
+        let app =
+            Router::new()
+                .route("/", get(|| async { "ok" }))
+                .layer(middleware::from_fn_with_state(
+                    ProblemTypeBase::from_public_issuer("https://api.ratahq.test").unwrap(),
+                    harden_consumer_response,
+                ));
         let mut ids = Vec::new();
         for _ in 0..16 {
             let response = app
@@ -389,33 +378,54 @@ mod tests {
     #[tokio::test]
     async fn malformed_internal_problem_fails_closed() {
         let base = ProblemTypeBase::from_public_issuer("https://api.ratahq.test").unwrap();
-        let app = Router::new()
-            .route(
-                "/",
-                get(|| async {
-                    (
-                        StatusCode::IM_A_TEAPOT,
-                        [(header::CONTENT_TYPE, "application/problem+json")],
-                        "{\"code\":\"not-registered\"}",
-                    )
-                }),
-            )
-            .layer(middleware::from_fn_with_state(
-                base,
-                harden_consumer_response,
-            ));
-        let response = app
-            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        let value: serde_json::Value =
-            serde_json::from_slice(&to_bytes(response.into_body(), 64 * 1024).await.unwrap())
+        let legacy_shape = serde_json::json!({
+            "type": "about:blank",
+            "title": "Bad Request",
+            "status": 400,
+            "code": "malformed-request",
+            "detail": "malformed request: bad",
+            "error": "malformed request: bad",
+            "kind": "malformed-request"
+        })
+        .to_string();
+        let cases = [
+            (
+                StatusCode::IM_A_TEAPOT,
+                "{\"code\":\"not-registered\"}".to_owned(),
+            ),
+            (StatusCode::BAD_REQUEST, legacy_shape),
+        ];
+        for (status, body) in cases {
+            let app = Router::new()
+                .route(
+                    "/",
+                    get(move || async move {
+                        (
+                            status,
+                            [(header::CONTENT_TYPE, "application/problem+json")],
+                            body,
+                        )
+                    }),
+                )
+                .layer(middleware::from_fn_with_state(
+                    base.clone(),
+                    harden_consumer_response,
+                ));
+            let response = app
+                .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+                .await
                 .unwrap();
-        assert_eq!(value["code"], "serialization");
-        assert_eq!(
-            value["type"],
-            "https://api.ratahq.test/problems/v1/serialization"
-        );
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let value: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 64 * 1024).await.unwrap())
+                    .unwrap();
+            assert_eq!(value["code"], "serialization");
+            assert_eq!(
+                value["type"],
+                "https://api.ratahq.test/problems/v1/serialization"
+            );
+            assert!(value.get("error").is_none());
+            assert!(value.get("kind").is_none());
+        }
     }
 }

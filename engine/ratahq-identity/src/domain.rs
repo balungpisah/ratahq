@@ -52,8 +52,8 @@
 //! a subject lands in and *who* decided that namespace; it does not, and cannot at this
 //! layer, establish that the provider ever said anything. A caller that can reach the
 //! register's authentication mints can still assert an arbitrary provider subject inside a
-//! registered namespace. Closing that requires a verifying authenticator (`ratahq-authn`) and
-//! a receipt type it alone can mint; that authenticator does not exist yet, and this crate
+//! registered namespace. Closing that requires a verifying human-authentication protocol and
+//! a receipt type only it can mint; no such protocol exists in this workspace, and this crate
 //! claims nothing about it.
 
 use std::fmt;

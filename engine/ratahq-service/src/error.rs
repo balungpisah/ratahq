@@ -1,11 +1,9 @@
 //! The service's refusal vocabulary.
 //!
 //! Every variant names a refusal the service makes on its own account. Refusals that belong to
-//! a wave-one library are carried through unchanged rather than re-worded, so an operator
+//! a domain library are carried through unchanged rather than re-worded, so an operator
 //! reading a service refusal can still find the library rule that produced it.
 
-use ratahq_authn::{error::AuthnError, session::SessionRejection};
-use ratahq_authz::{decision::PermitStaleness, error::AuthzError};
 use ratahq_identity::error::IdentityError;
 
 /// Why the service refused.
@@ -18,26 +16,6 @@ pub enum ServiceError {
     /// Startup refused for a reason other than custody.
     #[error("service start refused: {detail}")]
     StartRefused { detail: String },
-
-    /// The presented session did not verify. The library's rejection is carried verbatim.
-    #[error("session refused: {rejection:?}")]
-    SessionRefused { rejection: SessionRejection },
-
-    /// The session verified, but no principal is enrolled for its subject binding.
-    ///
-    /// A verified session proves who authenticated. It does not prove what they may do. A
-    /// subject binding with no enrolled principal has no role at all, and the service will not
-    /// invent one.
-    #[error("no principal is enrolled for the presented subject binding")]
-    PrincipalNotEnrolled,
-
-    /// A maintenance token minted by one running instance was presented to another.
-    ///
-    /// The token binds to a digest over the key authority AND the instance id it was minted
-    /// under, so this refusal covers two instances that share custody secrets but were
-    /// configured with distinct instance ids, as well as instances under different keys.
-    #[error("this maintenance token belongs to a different service instance")]
-    MaintenanceTokenForeign,
 
     /// Ordinary durable commands cannot create the registry's initial state. Genesis must be
     /// completed through the typed, plan-bound operation first.
@@ -70,67 +48,13 @@ pub enum ServiceError {
     #[error("an ordinary command attempted to change the immutable genesis disposition")]
     GenesisDispositionChanged,
 
-    /// The permission presented authorizes a different action than the command performs.
-    ///
-    /// Authorizing "view-status" and then registering a tenant is the substitution this
-    /// refuses: a decision is about one action, and the effect must be that action.
-    #[error("{action} requires a permission for that action, but {presented} was presented")]
-    ActionMismatch {
-        action: &'static str,
-        presented: String,
-    },
+    /// The sealed composite binding did not verify under the configured key.
+    #[error("the sealed state binding did not verify: {detail}")]
+    StateBindingInvalid { detail: String },
 
-    /// The permission authorizes one tenant and application; the command names another.
-    ///
-    /// The action string matched, which is what made this reachable: two different targets can
-    /// share one action name, so checking the action alone lets a permit for A change B.
-    #[error("{action} is authorized for {authorized} but was attempted against {attempted}")]
-    TargetMismatch {
-        action: &'static str,
-        authorized: String,
-        attempted: String,
-    },
-
-    /// The enrolled principal's role is not competent for the requested command.
-    #[error("the enrolled role {presented} is not competent for {action}")]
-    RoleNotCompetent {
-        action: &'static str,
-        presented: &'static str,
-    },
-
-    /// The policy decision point denied the request.
-    #[error("authorization denied for {action}: {reason}")]
-    AuthorizationDenied {
-        action: &'static str,
-        reason: String,
-    },
-
-    /// The permit went stale between the decision and the effect.
-    #[error("the permit for {action} went stale before the effect: {staleness:?}")]
-    PermitStale {
-        action: &'static str,
-        staleness: PermitStaleness,
-    },
-
-    /// A sealed directory snapshot did not verify under the configured key.
-    #[error("the sealed principal directory did not verify: {detail}")]
-    DirectorySignatureInvalid { detail: String },
-
-    /// Enrolment refused.
-    #[error("principal enrolment refused: {detail}")]
-    EnrolmentRefused { detail: String },
-
-    /// A wave-one library refused. Carried through unchanged.
+    /// The identity library refused. Carried through unchanged.
     #[error("identity refused: {0}")]
     Identity(#[from] IdentityError),
-
-    /// A wave-one library refused. Carried through unchanged.
-    #[error("authentication refused: {0}")]
-    Authn(#[from] AuthnError),
-
-    /// A wave-one library refused. Carried through unchanged.
-    #[error("authorization refused: {0}")]
-    Authz(#[from] AuthzError),
 
     /// Confidential workload authentication or authorization refused with its stable reason.
     #[error("client authority refused: {0}")]

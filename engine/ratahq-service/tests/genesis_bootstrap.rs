@@ -2,8 +2,9 @@
 
 mod common;
 
+use common::quota_with;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     future::pending,
     sync::{
         Arc, Mutex,
@@ -11,33 +12,25 @@ use std::{
     },
 };
 
-use common::quota_with;
-
-use ratahq_authn::{
-    AssuranceCatalog, AssuranceProfile, AssuranceProfileId, FactorClass, ProviderNamespaceId,
-    ProviderRouteRegistry, StepUpBoundary,
-};
-use ratahq_engine::{
-    ExecutionArtifact, FirstPartyControlRoster, MechanismManifest, ObservationSnapshot,
-    OperatorPrincipal,
-};
+use ratahq_engine::OperatorPrincipal;
 use ratahq_identity::domain::HandleDerivationKey;
 use ratahq_service::{
-    DurableGenesisReceipt, LocalGenesisApproval, PersistedService, ServiceConfig, ServiceError,
+    DurableGenesisReceipt, IdentityMembershipProvisioning, LocalGenesisApproval, PersistedService,
+    ServiceConfig, ServiceError,
     custody::CustodyMaterial,
     service::{InstanceId, RataHqService},
 };
 use ratahq_store::{
-    AtomicServiceOperationOutcome, ContributionLedgerStore, EngineArtifactStore, EvidenceV2Store,
-    InMemoryStore, JournalRecord, OperationKey, OperationRecord, SealedServiceSnapshot,
-    ServiceOperationWrite, ServiceStateStore, SnapshotRevision, StoreError, StoredServiceSnapshot,
+    AtomicServiceOperationOutcome, ContributionLedgerStore, EvidenceV2Store, InMemoryStore,
+    OperationKey, OperationRecord, SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore,
+    SnapshotRevision, StoreError, StoredServiceSnapshot,
 };
 use ratahq_tenancy::{
     GenesisDeploymentId, GenesisIdentity, GenesisRegistryPlan, ResolutionOutcome,
     domain::{
         ApplicationId, ApplicationLifecycleState, AssuranceTierId, AttemptId, ConsequenceClass,
         CredentialReference, Environment, IntegrationCapabilityId, OperatorReference,
-        PolicyVersion, RegistryRole, ResidencyProfileId, TenantId, TenantKind, UnixSeconds,
+        PolicyVersion, ResidencyProfileId, TenantId, TenantKind, UnixSeconds,
     },
     record::{
         ApplicationRecord, ApplicationRecordWire, DisplayMetadata, DisplayMetadataWire,
@@ -55,50 +48,19 @@ fn config() -> ServiceConfig {
 }
 
 fn config_approving(plan: &GenesisRegistryPlan, attempt: &AttemptId) -> ServiceConfig {
-    let profile = AssuranceProfileId::new("assurance.passkey.v1").unwrap();
-    let assurance_catalog = AssuranceCatalog::new(
-        BTreeMap::from([(
-            profile.clone(),
-            AssuranceProfile {
-                profile,
-                factor_class: FactorClass::Passkey,
-                permitted_provider_namespaces: BTreeSet::from([ProviderNamespaceId::new(
-                    "namespace.first-party",
-                )
-                .unwrap()]),
-                requires_user_verification: true,
-                absolute_session_lifetime_seconds: 3_600,
-                idle_session_lifetime_seconds: 900,
-                rank: 10,
-                step_up_boundaries: BTreeSet::from([StepUpBoundary::Export]),
-            },
-        )]),
-        AssuranceProfileId::new("assurance.passkey.v1").unwrap(),
-    )
-    .unwrap();
     ServiceConfig {
         operator: OperatorPrincipal::new(OPERATOR).unwrap(),
         instance_id: InstanceId::new("instance-genesis").unwrap(),
-        control_scope: (
-            ratahq_authz::TenantId::new("tenant-control").unwrap(),
-            ratahq_authz::ApplicationId::new("application-control").unwrap(),
-        ),
         local_genesis_approval: Some(LocalGenesisApproval::new(attempt.clone(), plan).unwrap()),
         handle_key: HandleDerivationKey::new("genesis-handle-key").unwrap(),
         custody: CustodyMaterial {
             identity_snapshot: [1; 32],
-            authn_snapshot: [2; 32],
-            authz_snapshot: [3; 32],
-            session_signing: [4; 32],
-            directory_snapshot: [5; 32],
+            history_cursor_secret: [4; 32],
+            state_binding: [5; 32],
             registry_snapshot: [6; 32],
-            session_signing_key_id: "session-key.v1".to_owned(),
             evidence: ratahq_service::EvidenceCustodyMaterial::default(),
         },
         contextual_evidence: ratahq_service::ContextualEvidenceCatalog::default(),
-        assurance_catalog,
-        max_authentication_fact_age_seconds: 300,
-        provider_routes: ProviderRouteRegistry::default(),
     }
 }
 
@@ -373,95 +335,11 @@ impl ServiceStateStore for TestStore {
 }
 
 impl ContributionLedgerStore for TestStore {
-    async fn list_contribution_records(
-        &self,
-        operator: &OperatorPrincipal,
-    ) -> Result<Vec<ratahq_store::StoredContributionRecord>, StoreError> {
-        self.inner.list_contribution_records(operator).await
-    }
     async fn contribution_chain_head(
         &self,
         operator: &OperatorPrincipal,
     ) -> Result<Option<ratahq_store::ContributionChainHead>, StoreError> {
         self.inner.contribution_chain_head(operator).await
-    }
-    async fn latest_contribution_record(
-        &self,
-        operator: &OperatorPrincipal,
-        kind: ratahq_store::ContributionRecordKind,
-        record_key: &str,
-    ) -> Result<Option<ratahq_store::StoredContributionRecord>, StoreError> {
-        self.inner
-            .latest_contribution_record(operator, kind, record_key)
-            .await
-    }
-    async fn first_contribution_record_in_scope(
-        &self,
-        operator: &OperatorPrincipal,
-        kind: ratahq_store::ContributionRecordKind,
-        scope_key: &str,
-    ) -> Result<Option<ratahq_store::StoredContributionRecord>, StoreError> {
-        self.inner
-            .first_contribution_record_in_scope(operator, kind, scope_key)
-            .await
-    }
-    async fn contribution_projection(
-        &self,
-        operator: &OperatorPrincipal,
-        query: &ratahq_store::ContributionProjectionQuery,
-    ) -> Result<ratahq_store::ContributionProjectionPage, StoreError> {
-        self.inner.contribution_projection(operator, query).await
-    }
-}
-
-impl EngineArtifactStore for TestStore {
-    async fn put_roster(&self, roster: &FirstPartyControlRoster) -> Result<(), StoreError> {
-        self.inner.put_roster(roster).await
-    }
-    async fn get_roster(
-        &self,
-        operator: &OperatorPrincipal,
-    ) -> Result<Option<FirstPartyControlRoster>, StoreError> {
-        self.inner.get_roster(operator).await
-    }
-    async fn put_snapshot(&self, snapshot: &ObservationSnapshot) -> Result<(), StoreError> {
-        self.inner.put_snapshot(snapshot).await
-    }
-    async fn get_snapshot(
-        &self,
-        consumer_id: &str,
-        snapshot_epoch: &str,
-    ) -> Result<Option<ObservationSnapshot>, StoreError> {
-        self.inner.get_snapshot(consumer_id, snapshot_epoch).await
-    }
-    async fn put_manifest(&self, manifest: &MechanismManifest) -> Result<(), StoreError> {
-        self.inner.put_manifest(manifest).await
-    }
-    async fn get_manifest(
-        &self,
-        mechanism_sha256: &str,
-    ) -> Result<Option<MechanismManifest>, StoreError> {
-        self.inner.get_manifest(mechanism_sha256).await
-    }
-    async fn put_artifact(&self, artifact: &ExecutionArtifact) -> Result<String, StoreError> {
-        self.inner.put_artifact(artifact).await
-    }
-    async fn get_artifact(
-        &self,
-        artifact_sha256: &str,
-    ) -> Result<Option<ExecutionArtifact>, StoreError> {
-        self.inner.get_artifact(artifact_sha256).await
-    }
-    async fn journal(
-        &self,
-        after_sequence: u64,
-        limit: usize,
-    ) -> Result<Vec<JournalRecord>, StoreError> {
-        self.inner.journal(after_sequence, limit).await
-    }
-
-    async fn journal_high_water(&self) -> Result<u64, StoreError> {
-        self.inner.journal_high_water().await
     }
 }
 
@@ -720,17 +598,20 @@ async fn committed_genesis_is_irreversible_across_restart() {
 #[tokio::test]
 async fn ordinary_commit_cannot_bypass_genesis() {
     let store = TestStore::default();
-    let (_same_binding, token) = RataHqService::start(config()).unwrap();
     let mut service = PersistedService::start(config(), store.clone())
         .await
         .unwrap();
     let result = service
         .commit(|service| {
-            service.registry_administration(&token)?.register_tenant(
-                plan().tenant().clone(),
-                RegistryRole::TenantApplicationAdministrator,
-            )?;
-            Ok(())
+            service
+                .provision_identity_membership(IdentityMembershipProvisioning {
+                    application: "application-ordinary".to_owned(),
+                    tenant: "tenant-ordinary".to_owned(),
+                    subject: "subject-ordinary".to_owned(),
+                    participation_epoch: "epoch-ordinary".to_owned(),
+                    account_user: "account-ordinary".to_owned(),
+                })
+                .map(|_| ())
         })
         .await;
     assert!(matches!(result, Err(ServiceError::GenesisRequired)));
@@ -738,8 +619,8 @@ async fn ordinary_commit_cannot_bypass_genesis() {
     assert!(service.service().registry().genesis_disposition().is_none());
     assert_unresolvable(&service, "");
 
-    // Once typed genesis completes, the same residual maintenance path may perform ordinary
-    // administration, but it cannot alter the immutable disposition.
+    // Once typed genesis completes, the same retained identity-provisioning path may perform
+    // ordinary writes, but it cannot alter the immutable disposition.
     genesis(&mut service).await.unwrap();
     let disposition = service
         .service()
@@ -749,11 +630,15 @@ async fn ordinary_commit_cannot_bypass_genesis() {
         .unwrap();
     service
         .commit(|service| {
-            service.registry_administration(&token)?.register_tenant(
-                plan_named("maintenance", 10_000, None).tenant().clone(),
-                RegistryRole::TenantApplicationAdministrator,
-            )?;
-            Ok(())
+            service
+                .provision_identity_membership(IdentityMembershipProvisioning {
+                    application: "application-ordinary".to_owned(),
+                    tenant: "tenant-ordinary".to_owned(),
+                    subject: "subject-ordinary".to_owned(),
+                    participation_epoch: "epoch-ordinary".to_owned(),
+                    account_user: "account-ordinary".to_owned(),
+                })
+                .map(|_| ())
         })
         .await
         .unwrap();
@@ -932,17 +817,15 @@ async fn genesis_time_boundaries_are_explicit() {
 #[tokio::test]
 async fn genesis_changes_only_registry_state() {
     let store = TestStore::default();
-    let (baseline, _) = RataHqService::start(config()).unwrap();
+    let baseline = RataHqService::start(config()).unwrap();
     let baseline = baseline.seal(SnapshotRevision(1)).unwrap();
     let mut service = PersistedService::start(config(), store).await.unwrap();
     genesis(&mut service).await.unwrap();
     let after = service.seal_state().unwrap();
 
     assert_eq!(after.identity, baseline.identity);
-    assert_eq!(after.sessions, baseline.sessions);
-    assert_eq!(after.decisions, baseline.decisions);
-    assert_eq!(after.directory, baseline.directory);
+    assert_eq!(after.client_authority, baseline.client_authority);
+    assert_eq!(after.owner_grants, baseline.owner_grants);
     assert_ne!(after.registry, baseline.registry);
-    assert!(service.service().directory().is_empty());
     assert!(service.service().identity().events().is_empty());
 }

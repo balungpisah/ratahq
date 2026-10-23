@@ -89,7 +89,7 @@ impl EvidenceStateManifest {
 /// Derive the current state coordinates of ONE tenant partition from the store. Every row's
 /// delivery binding must still resolve to its own witness digest; a row whose binding
 /// disagrees is a divergence and refuses the derivation rather than being counted.
-pub(super) async fn current_state_coordinates<S: EngineArtifactStore + EvidenceV2Store>(
+pub(super) async fn current_state_coordinates<S: EvidenceV2Store>(
     store: &S,
     tenant_id: &TenantId,
 ) -> Result<StateCoordinates, EvidencePersistenceError> {
@@ -111,22 +111,37 @@ pub(super) async fn current_state_coordinates<S: EngineArtifactStore + EvidenceV
     ))
 }
 
-async fn current_state_coordinates_at<S: EngineArtifactStore + EvidenceV2Store>(
+async fn current_state_coordinates_at<S: EvidenceV2Store>(
     store: &S,
     tenant_id: &TenantId,
     tenant_evidence_revision: u64,
 ) -> Result<StateCoordinates, EvidencePersistenceError> {
     let records = store.list_evidence_records(tenant_id.as_str()).await?;
     let transitions = store.list_evidence_transitions(tenant_id.as_str()).await?;
+    let deliveries = store.list_evidence_deliveries(tenant_id.as_str()).await?;
+    compute_state_coordinates(
+        tenant_evidence_revision,
+        &records,
+        &transitions,
+        &deliveries,
+    )
+}
+
+pub(super) fn compute_state_coordinates(
+    tenant_evidence_revision: u64,
+    records: &[ratahq_store::StoredEvidenceRecord],
+    transitions: &[ratahq_store::StoredEvidenceTransition],
+    deliveries: &BTreeMap<EvidenceDeliveryKey, String>,
+) -> Result<StateCoordinates, EvidencePersistenceError> {
     let mut record_coordinates: Vec<(String, String, String, u64, String, Option<String>)> =
         Vec::with_capacity(records.len());
     let mut transition_coordinates: Vec<(String, String)> = Vec::with_capacity(transitions.len());
     let mut delivery_coordinates: Vec<(String, u64, String, String)> =
         Vec::with_capacity(records.len() + transitions.len());
 
-    for row in &records {
-        let bound = store.get_evidence_delivery(&row.delivery).await?;
-        if bound.as_deref() != Some(row.record_sha256.as_str()) {
+    for row in records {
+        let bound = deliveries.get(&row.delivery).map(String::as_str);
+        if bound != Some(row.record_sha256.as_str()) {
             return Err(corrupt(format!(
                 "stored evidence record {}/{} delivery binding disagrees with its witness",
                 row.record_kind, row.record_id
@@ -151,9 +166,9 @@ async fn current_state_coordinates_at<S: EngineArtifactStore + EvidenceV2Store>(
             row.record_sha256.clone(),
         ));
     }
-    for row in &transitions {
-        let bound = store.get_evidence_delivery(&row.delivery).await?;
-        if bound.as_deref() != Some(row.transition_sha256.as_str()) {
+    for row in transitions {
+        let bound = deliveries.get(&row.delivery).map(String::as_str);
+        if bound != Some(row.transition_sha256.as_str()) {
             return Err(corrupt(format!(
                 "stored transition {} delivery binding disagrees with its witness",
                 row.transition_id

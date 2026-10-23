@@ -2,10 +2,10 @@
 //!
 //! This module extends the Phase 2 admission boundary into authoritative persistence. It does
 //! not create a rival person-balance store, an API surface, a fixture, a parameter, or any
-//! production behavior: persistence runs through the existing [`ratahq_store::Store`] contract, admission
-//! rules stay exactly the Phase 2 ones, and production still returns direct evidence plus the
-//! typed `propagation-not-authorized` result. Nothing here authorizes a concealed evaluation,
-//! an external pilot, person-facing contextual output, or production activation.
+//! production behavior: persistence runs through the existing [`ratahq_store::Store`] contract, and admission
+//! rules stay exactly the Phase 2 ones. No consumer surface emits contextual-orientation or
+//! propagated-standing output. Nothing here authorizes a concealed evaluation, an external
+//! pilot, person-facing contextual output, or production activation.
 //!
 //! # What Phase 3 adds
 //!
@@ -78,9 +78,9 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use ratahq_store::{
-    EngineArtifactStore, EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload,
-    EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceTransitionEnvelope, EvidenceV2Store,
-    SealedContinuityRoster, StoreError, StoreEvent, StoredContinuityRoster, bytes_sha256,
+    EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload, EvidencePutOutcome,
+    EvidenceRecordEnvelope, EvidenceTransitionEnvelope, EvidenceV2Store, SealedContinuityRoster,
+    StoreError, StoreEvent, StoredContinuityRoster, bytes_sha256,
 };
 use ratahq_tenancy::domain::{ApplicationId, TenantId};
 
@@ -438,7 +438,7 @@ impl EvidenceKeyRegistry {
     }
 
     /// Authenticate one continuity roster under the tenant's governor key.
-    fn verify_governor_signature(
+    pub(crate) fn verify_governor_signature(
         &self,
         tenant_id: &TenantId,
         content_bytes: &[u8],
@@ -918,6 +918,23 @@ pub(crate) struct DerivationLedgerRecord {
     pub(crate) status: LifecycleStatus,
 }
 
+/// One authenticated, journal-stable read-only derivation cut across a tenant's evidence
+/// stream: the non-erased derivation records, the continuity roster, and the governor-signed
+/// state manifest sealed at the same cut.
+#[derive(Clone, Debug)]
+pub(crate) struct AuthenticatedDerivationCut {
+    pub(crate) tenant_id: TenantId,
+    pub(crate) tenant_evidence_revision: u64,
+    pub(crate) records: Vec<DerivationLedgerRecord>,
+    pub(crate) roster: Option<CanonicalContinuityRosterWire>,
+    pub(crate) manifest_digest: String,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct DerivationCutCache {
+    entries: Arc<std::sync::Mutex<BTreeMap<TenantId, Arc<AuthenticatedDerivationCut>>>>,
+}
+
 /// One durable lifecycle transition as stored. Retention/erasure disposition is a record-level
 /// concept carried by [`PersistedEvidenceEntry`] and the tombstone; a transition does not carry
 /// its own copy, so there is no unread duplicate to drift out of agreement. The expected
@@ -1231,6 +1248,26 @@ async fn authenticate_transition_coordinates<S: EvidenceV2Store>(
     Ok(())
 }
 
+fn authenticate_transition_coordinates_in_map(
+    deliveries: &BTreeMap<EvidenceDeliveryKey, String>,
+    row: &ratahq_store::StoredEvidenceTransition,
+    entry: &PersistedTransitionEntry,
+) -> Result<(), EvidencePersistenceError> {
+    if entry.wire.content.transition_id.as_str() != row.transition_id
+        || record_kind_of(&entry.wire.content.target) != row.target_kind
+        || record_id_of(&entry.wire.content.target) != row.target_id
+        || entry.wire.content.key_epoch != row.delivery.key_epoch
+        || entry.wire.content.idempotency_key.as_str() != row.delivery.idempotency_key
+        || deliveries.get(&row.delivery).map(String::as_str) != Some(row.transition_sha256.as_str())
+    {
+        return Err(corrupt(format!(
+            "stored transition {} has unauthenticated identity, target, or delivery coordinates",
+            row.transition_id
+        )));
+    }
+    Ok(())
+}
+
 // --------------------------------------------------------------------------
 // The ledger clock
 // --------------------------------------------------------------------------
@@ -1266,7 +1303,7 @@ pub fn system_evidence_clock() -> EvidenceClock {
 /// another tenant are invisible to this ledger. This is not a production activation and not
 /// an API surface. It persists only what Phase 2 admission already accepts, refuses everything
 /// Phase 2 refuses, and adds refusals of its own; it never relaxes an existing rule.
-pub struct DurableEvidenceLedger<S: EngineArtifactStore + EvidenceV2Store> {
+pub struct DurableEvidenceLedger<S: EvidenceV2Store> {
     store: S,
     keys: EvidenceKeyRegistry,
     view: UnifiedEvidenceLedger,
@@ -1297,7 +1334,7 @@ fn delivery_key_of(envelope: &EvidenceEnvelope) -> EvidenceDeliveryKey {
     }
 }
 
-impl<S: EngineArtifactStore + EvidenceV2Store> DurableEvidenceLedger<S> {
+impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
     /// Open the ledger against a store by rebuilding the admission view from durable truth.
     /// An empty store opens an empty ledger; any inconsistency refuses the open entirely —
     /// a partially rebuilt ledger is never served. Rebuild re-verifies every stored signature
@@ -2056,36 +2093,31 @@ impl<S: EngineArtifactStore + EvidenceV2Store> DurableEvidenceLedger<S> {
                 .store
                 .tenant_journal_high_water(self.tenant_id.as_str())
                 .await?;
-            let (fresh_view, _) =
-                rebuild_fresh_read_only(&self.store, &self.keys, &self.tenant_id).await?;
-            let rows = self
+            let records = self
                 .store
                 .list_evidence_records(self.tenant_id.as_str())
                 .await?;
-            let mut derived = Vec::new();
-            for row in rows {
-                let EvidencePayload::Available { ref record_bytes } = row.payload else {
-                    continue;
-                };
-                let entry = decode_evidence_entry(record_bytes)?;
-                authenticate_available_entry(&self.keys, &row, &entry)?;
-                authenticate_record_coordinates(&self.store, &row, &entry).await?;
-                let reference = entry.record.record_ref();
-                let status = fresh_view
-                    .status(&reference)
-                    .ok_or(EvidencePersistenceError::LedgerViewDiverged)?;
-                if status == LifecycleStatus::Erased {
-                    continue;
-                }
-                derived.push(DerivationLedgerRecord {
-                    ingested_at_unix_seconds: entry.ingested_at_unix_seconds,
-                    provenance: entry.provenance,
-                    authority: entry.authority,
-                    protected_references: entry.protected_references,
-                    record: entry.record,
-                    status,
-                });
-            }
+            let transitions = self
+                .store
+                .list_evidence_transitions(self.tenant_id.as_str())
+                .await?;
+            let deliveries = self
+                .store
+                .list_evidence_deliveries(self.tenant_id.as_str())
+                .await?;
+            let witnesses = read_journal_witnesses(&self.store, &self.tenant_id).await?;
+            let mut fresh_view = UnifiedEvidenceLedger::new();
+            let (_, derived) = rebuild_read_only_from_loaded(
+                &self.store,
+                &self.keys,
+                &self.tenant_id,
+                &mut fresh_view,
+                records,
+                &transitions,
+                &deliveries,
+                witnesses,
+            )
+            .await?;
             if before
                 != self
                     .store
@@ -2094,7 +2126,6 @@ impl<S: EngineArtifactStore + EvidenceV2Store> DurableEvidenceLedger<S> {
             {
                 continue;
             }
-            derived.sort_by_key(|record| record.record.record_ref());
             return Ok(derived);
         }
         Err(corrupt(
@@ -2110,14 +2141,18 @@ impl<S: EngineArtifactStore + EvidenceV2Store> DurableEvidenceLedger<S> {
         &self,
     ) -> Result<BTreeSet<(&'static str, String)>, EvidencePersistenceError> {
         let mut erased = BTreeSet::new();
-        for row in self
+        let transitions = self
             .store
             .list_evidence_transitions(self.tenant_id.as_str())
-            .await?
-        {
+            .await?;
+        let deliveries = self
+            .store
+            .list_evidence_deliveries(self.tenant_id.as_str())
+            .await?;
+        for row in transitions {
             let entry = decode_transition_entry(&row.transition_bytes)?;
             authenticate_transition_entry(&self.keys, &row, &entry)?;
-            authenticate_transition_coordinates(&self.store, &row, &entry).await?;
+            authenticate_transition_coordinates_in_map(&deliveries, &row, &entry)?;
             if entry.wire.content.kind == TransitionKind::Erasure {
                 erased.insert((
                     record_kind_of(&entry.wire.content.target),
@@ -2292,7 +2327,7 @@ struct JournalWitnesses {
     erasure_witness: BTreeMap<(String, String), (String, String)>,
 }
 
-async fn read_journal_witnesses<S: EngineArtifactStore + EvidenceV2Store>(
+async fn read_journal_witnesses<S: EvidenceV2Store>(
     store: &S,
     tenant_id: &TenantId,
 ) -> Result<JournalWitnesses, EvidencePersistenceError> {
@@ -2414,7 +2449,7 @@ enum PendingErasureMode {
 /// its event, or a journaled event without its row all refuse the rebuild; nothing is validated
 /// away. Returns the greatest ingestion time durable in the store — the high water a reopened
 /// ledger's own clock must not regress behind.
-async fn rebuild<S: EngineArtifactStore + EvidenceV2Store>(
+async fn rebuild<S: EvidenceV2Store>(
     store: &S,
     keys: &EvidenceKeyRegistry,
     tenant_id: &TenantId,
@@ -2423,10 +2458,37 @@ async fn rebuild<S: EngineArtifactStore + EvidenceV2Store>(
 ) -> Result<u64, EvidencePersistenceError> {
     let records = store.list_evidence_records(tenant_id.as_str()).await?;
     let transitions = store.list_evidence_transitions(tenant_id.as_str()).await?;
+    let deliveries = store.list_evidence_deliveries(tenant_id.as_str()).await?;
+    let witnesses = read_journal_witnesses(store, tenant_id).await?;
+    let (max_ingested_at, _) = rebuild_from_loaded(
+        store,
+        keys,
+        tenant_id,
+        view,
+        pending_erasure_mode,
+        records,
+        &transitions,
+        &deliveries,
+        witnesses,
+    )
+    .await?;
+    Ok(max_ingested_at)
+}
 
-    // Read the gapless journal FIRST (C-A, W-F). Same-instant transitions replay in journal
+#[allow(clippy::too_many_arguments)]
+async fn rebuild_from_loaded<S: EvidenceV2Store>(
+    store: &S,
+    keys: &EvidenceKeyRegistry,
+    tenant_id: &TenantId,
+    view: &mut UnifiedEvidenceLedger,
+    pending_erasure_mode: PendingErasureMode,
+    records: Vec<ratahq_store::StoredEvidenceRecord>,
+    transitions: &[ratahq_store::StoredEvidenceTransition],
+    deliveries: &BTreeMap<EvidenceDeliveryKey, String>,
+    witnesses: JournalWitnesses,
+) -> Result<(u64, Vec<DerivationLedgerRecord>), EvidencePersistenceError> {
+    // The gapless journal was read up front (C-A, W-F). Same-instant transitions replay in journal
     // order, not by a caller-chosen identifier, and every cross-check below needs the journal;
-    // reading it once up front also means a journal hole refuses before any row is trusted.
     // The read streams pages into identity sets; the full event list is never retained.
     let JournalWitnesses {
         sequence_of: journal_sequence_of,
@@ -2436,7 +2498,7 @@ async fn rebuild<S: EngineArtifactStore + EvidenceV2Store>(
         record_witness: journal_record_witness,
         transition_witness: journal_transition_witness,
         erasure_witness: journal_erasure_witness,
-    } = read_journal_witnesses(store, tenant_id).await?;
+    } = witnesses;
 
     let mut max_ingested_at: u64 = 0;
 
@@ -2444,7 +2506,7 @@ async fn rebuild<S: EngineArtifactStore + EvidenceV2Store>(
     // available entries (signature + keyed metadata MAC) BEFORE comparing journal
     // witnesses: the test overwrite seam recomputes the unkeyed store digest, so a
     // metadata tamper must fail closed on attestation rather than only on the journal.
-    let mut available: Vec<(ratahq_store::StoredEvidenceRecord, PersistedEvidenceEntry)> =
+    let mut available: Vec<(&ratahq_store::StoredEvidenceRecord, PersistedEvidenceEntry)> =
         Vec::new();
     for row in &records {
         match &row.payload {
@@ -2472,7 +2534,7 @@ async fn rebuild<S: EngineArtifactStore + EvidenceV2Store>(
                 }
                 max_ingested_at = max_ingested_at.max(entry.ingested_at_unix_seconds);
                 authenticate_available_entry(keys, row, &entry)?;
-                available.push((row.clone(), entry));
+                available.push((row, entry));
             }
             EvidencePayload::Erased { tombstone_bytes } => {
                 let tombstone = decode_tombstone(tombstone_bytes, keys)?;
@@ -2563,7 +2625,7 @@ async fn rebuild<S: EngineArtifactStore + EvidenceV2Store>(
                 )));
             };
             let entry = decode_transition_entry(&candidate.transition_bytes)?;
-            authenticate_transition_coordinates(store, candidate, &entry).await?;
+            authenticate_transition_coordinates_in_map(deliveries, candidate, &entry)?;
             authenticate_transition_entry(keys, candidate, &entry)?;
             if row.tombstone_sha256.as_ref() != Some(digest)
                 || erasure_transition_id.as_str() != transition_id
@@ -2600,6 +2662,7 @@ async fn rebuild<S: EngineArtifactStore + EvidenceV2Store>(
                 &right.0.record_id,
             ))
     });
+    let mut admitted_entries: Vec<PersistedEvidenceEntry> = Vec::with_capacity(available.len());
     let mut pending = available;
     loop {
         if pending.is_empty() {
@@ -2651,7 +2714,9 @@ async fn rebuild<S: EngineArtifactStore + EvidenceV2Store>(
                 .record
                 .admit_into(view, entry.ingested_at_unix_seconds)
             {
-                Ok(DeliveryOutcome::Accepted) => {}
+                Ok(DeliveryOutcome::Accepted) => {
+                    admitted_entries.push(entry);
+                }
                 Ok(DeliveryOutcome::DuplicateDelivery) => {
                     return Err(corrupt(
                         "a stored evidence record replayed as a duplicate delivery".to_owned(),
@@ -2680,12 +2745,12 @@ async fn rebuild<S: EngineArtifactStore + EvidenceV2Store>(
     // need several passes when same-instant transitions replay out of their original order;
     // a pass without progress means the history is inconsistent and is refused.
     let mut transition_entries: Vec<(
-        ratahq_store::StoredEvidenceTransition,
+        &ratahq_store::StoredEvidenceTransition,
         PersistedTransitionEntry,
     )> = Vec::new();
-    for row in &transitions {
+    for row in transitions {
         let entry = decode_transition_entry(&row.transition_bytes)?;
-        authenticate_transition_coordinates(store, row, &entry).await?;
+        authenticate_transition_coordinates_in_map(deliveries, row, &entry)?;
         // C-A: refuse any stored transition with no journal event BEFORE replay. A transition
         // row the journal never recorded was injected, not admitted, and must not reorder or
         // mutate the rebuilt view.
@@ -2697,9 +2762,9 @@ async fn rebuild<S: EngineArtifactStore + EvidenceV2Store>(
         }
         authenticate_transition_entry(keys, row, &entry)?;
         max_ingested_at = max_ingested_at.max(entry.ingested_at_unix_seconds);
-        transition_entries.push((row.clone(), entry));
+        transition_entries.push((row, entry));
     }
-    for row in &transitions {
+    for row in transitions {
         match journal_transition_witness.get(&row.transition_id) {
             Some((target_kind, target_id, digest))
                 if target_kind == &row.target_kind
@@ -2908,7 +2973,7 @@ async fn rebuild<S: EngineArtifactStore + EvidenceV2Store>(
             )));
         }
     }
-    for row in &transitions {
+    for row in transitions {
         if !journaled_transitions.contains(&row.transition_id) {
             return Err(corrupt(format!(
                 "stored transition {} has no journal event",
@@ -2959,17 +3024,17 @@ async fn rebuild<S: EngineArtifactStore + EvidenceV2Store>(
     // delivery binding per record and transition, or the two have diverged and the rebuild is
     // refused rather than partially served.
     for row in &records {
-        let bound = store.get_evidence_delivery(&row.delivery).await?;
-        if bound.as_deref() != Some(row.record_sha256.as_str()) {
+        let bound = deliveries.get(&row.delivery).map(String::as_str);
+        if bound != Some(row.record_sha256.as_str()) {
             return Err(corrupt(format!(
                 "stored evidence record {}/{} delivery binding disagrees with its witness",
                 row.record_kind, row.record_id
             )));
         }
     }
-    for row in &transitions {
-        let bound = store.get_evidence_delivery(&row.delivery).await?;
-        if bound.as_deref() != Some(row.transition_sha256.as_str()) {
+    for row in transitions {
+        let bound = deliveries.get(&row.delivery).map(String::as_str);
+        if bound != Some(row.transition_sha256.as_str()) {
             return Err(corrupt(format!(
                 "stored transition {} delivery binding disagrees with its witness",
                 row.transition_id
@@ -2986,13 +3051,31 @@ async fn rebuild<S: EngineArtifactStore + EvidenceV2Store>(
             "rebuilt view holds a different number of delivery bindings than the store".to_owned(),
         ));
     }
-
-    Ok(max_ingested_at)
+    let mut derived = Vec::with_capacity(admitted_entries.len());
+    for entry in admitted_entries {
+        let reference = entry.record.record_ref();
+        let status = view
+            .status(&reference)
+            .ok_or(EvidencePersistenceError::LedgerViewDiverged)?;
+        if status == LifecycleStatus::Erased {
+            continue;
+        }
+        derived.push(DerivationLedgerRecord {
+            ingested_at_unix_seconds: entry.ingested_at_unix_seconds,
+            provenance: entry.provenance,
+            authority: entry.authority,
+            protected_references: entry.protected_references,
+            record: entry.record,
+            status,
+        });
+    }
+    derived.sort_by_key(|record| record.record.record_ref());
+    Ok((max_ingested_at, derived))
 }
 /// Rebuild only from a journal-stable cut. Store adapters make each transition row, delivery
 /// binding, record revision, and journal event atomic, while this sandwich prevents an opener
 /// from combining two separately observed committed cuts.
-async fn rebuild_fresh_stable_with_mode<S: EngineArtifactStore + EvidenceV2Store>(
+async fn rebuild_fresh_stable_with_mode<S: EvidenceV2Store>(
     store: &S,
     keys: &EvidenceKeyRegistry,
     tenant_id: &TenantId,
@@ -3019,7 +3102,7 @@ async fn rebuild_fresh_stable_with_mode<S: EngineArtifactStore + EvidenceV2Store
     ))
 }
 
-async fn rebuild_fresh_stable<S: EngineArtifactStore + EvidenceV2Store>(
+async fn rebuild_fresh_stable<S: EvidenceV2Store>(
     store: &S,
     keys: &EvidenceKeyRegistry,
     tenant_id: &TenantId,
@@ -3027,7 +3110,7 @@ async fn rebuild_fresh_stable<S: EngineArtifactStore + EvidenceV2Store>(
     rebuild_fresh_stable_with_mode(store, keys, tenant_id, PendingErasureMode::Complete).await
 }
 
-async fn rebuild_fresh_read_only_stable<S: EngineArtifactStore + EvidenceV2Store>(
+async fn rebuild_fresh_read_only_stable<S: EvidenceV2Store>(
     store: &S,
     keys: &EvidenceKeyRegistry,
     tenant_id: &TenantId,
@@ -3038,7 +3121,7 @@ async fn rebuild_fresh_read_only_stable<S: EngineArtifactStore + EvidenceV2Store
 /// Authenticate and replay durable truth without turning a read into erasure cleanup. Pending
 /// erasures remain represented as Erased in the fresh lifecycle view, while all replay, journal,
 /// witness, and delivery-binding cross-checks still run.
-async fn rebuild_fresh_read_only<S: EngineArtifactStore + EvidenceV2Store>(
+async fn rebuild_fresh_read_only<S: EvidenceV2Store>(
     store: &S,
     keys: &EvidenceKeyRegistry,
     tenant_id: &TenantId,
@@ -3055,6 +3138,144 @@ async fn rebuild_fresh_read_only<S: EngineArtifactStore + EvidenceV2Store>(
     Ok((view, max_ingested_at))
 }
 
+/// Authenticate and replay durable truth without turning a read into erasure cleanup. Pending
+/// erasures remain represented as Erased in the fresh lifecycle view, while all replay, journal,
+/// witness, and delivery-binding cross-checks still run.
+#[allow(clippy::too_many_arguments)]
+async fn rebuild_read_only_from_loaded<S: EvidenceV2Store>(
+    store: &S,
+    keys: &EvidenceKeyRegistry,
+    tenant_id: &TenantId,
+    view: &mut UnifiedEvidenceLedger,
+    records: Vec<ratahq_store::StoredEvidenceRecord>,
+    transitions: &[ratahq_store::StoredEvidenceTransition],
+    deliveries: &BTreeMap<EvidenceDeliveryKey, String>,
+    witnesses: JournalWitnesses,
+) -> Result<(u64, Vec<DerivationLedgerRecord>), EvidencePersistenceError> {
+    rebuild_from_loaded(
+        store,
+        keys,
+        tenant_id,
+        view,
+        PendingErasureMode::ReadOnly,
+        records,
+        transitions,
+        deliveries,
+        witnesses,
+    )
+    .await
+}
+
+/// Open one journal-stable, read-only authenticated derivation cut across `tenant_id`'s
+/// evidence stream: load records, transitions, deliveries, journal witnesses, and continuity
+/// roster in one stable cut, run full read-only rebuild validation over the loaded rows, and
+/// seal the state manifest from the same cut's coordinates.
+pub(crate) async fn open_authenticated_derivation_cut<S, F>(
+    store: &S,
+    keys: &EvidenceKeyRegistry,
+    tenant_id: &TenantId,
+    sign: F,
+) -> Result<AuthenticatedDerivationCut, EvidencePersistenceError>
+where
+    S: EvidenceV2Store,
+    F: FnOnce(&[u8]) -> String,
+{
+    for _ in 0..3 {
+        let before = store.tenant_journal_high_water(tenant_id.as_str()).await?;
+        let records = store.list_evidence_records(tenant_id.as_str()).await?;
+        let transitions = store.list_evidence_transitions(tenant_id.as_str()).await?;
+        let deliveries = store.list_evidence_deliveries(tenant_id.as_str()).await?;
+        let witnesses = read_journal_witnesses(store, tenant_id).await?;
+        let roster = open_continuity_roster(store, keys, tenant_id).await?;
+        let coordinates = compute_state_coordinates(before, &records, &transitions, &deliveries);
+        let mut view = UnifiedEvidenceLedger::new();
+        let rebuilt = rebuild_read_only_from_loaded(
+            store,
+            keys,
+            tenant_id,
+            &mut view,
+            records,
+            &transitions,
+            &deliveries,
+            witnesses,
+        )
+        .await;
+        let after = store.tenant_journal_high_water(tenant_id.as_str()).await?;
+        if before != after {
+            continue;
+        }
+        let (_, derived) = rebuilt?;
+        let coordinates = coordinates?;
+        let mut manifest = EvidenceStateManifest {
+            schema_version: EVIDENCE_STATE_MANIFEST_SCHEMA.to_owned(),
+            tenant_id: tenant_id.clone(),
+            tenant_evidence_revision: coordinates.tenant_evidence_revision,
+            record_count: coordinates.record_count,
+            transition_count: coordinates.transition_count,
+            delivery_count: coordinates.delivery_count,
+            state_digest: coordinates.state_digest,
+            signature_hex: String::new(),
+        };
+        let seal_bytes = manifest.seal_bytes()?;
+        manifest.signature_hex = sign(&seal_bytes);
+        let manifest_bytes = serde_json::to_vec(&manifest).map_err(serialization_error)?;
+        let manifest_digest = sha256_hex(&manifest_bytes);
+        return Ok(AuthenticatedDerivationCut {
+            tenant_id: tenant_id.clone(),
+            tenant_evidence_revision: coordinates.tenant_evidence_revision,
+            records: derived,
+            roster,
+            manifest_digest,
+        });
+    }
+    Err(corrupt(
+        "evidence state changed throughout an authoritative derivation cut".to_owned(),
+    ))
+}
+
+/// Reuse a tenant's authenticated cut only while its gapless journal revision is unchanged.
+pub(crate) async fn open_authenticated_derivation_cut_cached<S, F>(
+    store: &S,
+    cache: &DerivationCutCache,
+    keys: &EvidenceKeyRegistry,
+    tenant_id: &TenantId,
+    sign: F,
+) -> Result<Arc<AuthenticatedDerivationCut>, EvidencePersistenceError>
+where
+    S: EvidenceV2Store,
+    F: FnOnce(&[u8]) -> String,
+{
+    let high_water = store.tenant_journal_high_water(tenant_id.as_str()).await?;
+    {
+        let entries = cache
+            .entries
+            .lock()
+            .map_err(|_| corrupt("authenticated derivation cut cache lock poisoned".to_owned()))?;
+        if let Some(cached) = entries.get(tenant_id)
+            && cached.tenant_evidence_revision == high_water
+        {
+            return Ok(Arc::clone(cached));
+        }
+    }
+
+    let cut = Arc::new(open_authenticated_derivation_cut(store, keys, tenant_id, sign).await?);
+    let mut entries = cache
+        .entries
+        .lock()
+        .map_err(|_| corrupt("authenticated derivation cut cache lock poisoned".to_owned()))?;
+    match entries.get_mut(tenant_id) {
+        Some(cached) => {
+            if cached.tenant_evidence_revision <= cut.tenant_evidence_revision {
+                *cached = Arc::clone(&cut);
+            }
+        }
+        None => {
+            entries.insert(tenant_id.clone(), Arc::clone(&cut));
+        }
+    }
+    Ok(cut)
+}
+
 #[path = "evidence_continuity.rs"]
 mod continuity;
 pub(crate) use continuity::derivation_control_group_id;
@@ -3064,7 +3285,7 @@ pub use continuity::{
     ContinuityEntry, ControlBudgetView, ControlGroupId, EvidenceStateManifest, InspectionRequestor,
     publish_continuity_roster, shared_control_budget, verify_protected_content,
 };
-use continuity::{authorize_inspection, current_state_coordinates};
+use continuity::{authorize_inspection, compute_state_coordinates, current_state_coordinates};
 
 #[cfg(test)]
 mod tests {
@@ -3080,15 +3301,11 @@ mod tests {
         TypedInteractionEventContent,
     };
     use ed25519_dalek::{Signer, SigningKey};
-    use ratahq_engine::{
-        ExecutionArtifact, FirstPartyControlRoster, MechanismManifest, ObservationSnapshot,
-        OperatorPrincipal,
-    };
+    use ratahq_engine::OperatorPrincipal;
     use ratahq_store::{
-        AtomicServiceOperationOutcome, ContributionLedgerStore, InMemoryStore, JournalRecord,
-        OperationKey, OperationRecord, SealedServiceSnapshot, ServiceOperationWrite,
+        EngineArtifactStore, InMemoryStore, JournalRecord, SealedServiceSnapshot,
         ServiceStateStore, SnapshotRevision, StoredEvidenceRecord, StoredEvidenceTransition,
-        StoredServiceSnapshot, TenantJournalRecord,
+        TenantJournalRecord,
     };
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -3500,6 +3717,9 @@ mod tests {
     #[derive(Clone)]
     struct FaultInjectedStore {
         inner: InMemoryStore,
+        list_calls: Arc<AtomicUsize>,
+        high_water_calls: Arc<AtomicUsize>,
+        fail_list_records: bool,
         fail_erasure: bool,
         stale_roster_read: bool,
         fail_transition_before_commit: bool,
@@ -3520,6 +3740,9 @@ mod tests {
         fn new(inner: InMemoryStore) -> Self {
             Self {
                 inner,
+                list_calls: Arc::new(AtomicUsize::new(0)),
+                high_water_calls: Arc::new(AtomicUsize::new(0)),
+                fail_list_records: false,
                 fail_erasure: false,
                 stale_roster_read: false,
                 fail_transition_before_commit: false,
@@ -3537,10 +3760,7 @@ mod tests {
             }
         }
 
-        /// Apply every configured journal tamper to one record. Both journal surfaces —
-        /// the global `journal` and the tenant-scoped `tenant_journal` — run the same
-        /// per-record corruption so a tamper scenario behaves identically whichever
-        /// reader consumes the event.
+        /// Apply every configured journal tamper to one tenant-journal record.
         async fn tamper_journal_record(
             &self,
             record: &mut JournalRecord,
@@ -3681,162 +3901,6 @@ mod tests {
             Ok(())
         }
     }
-    impl EngineArtifactStore for FaultInjectedStore {
-        async fn put_roster(&self, roster: &FirstPartyControlRoster) -> Result<(), StoreError> {
-            self.inner.put_roster(roster).await
-        }
-
-        async fn get_roster(
-            &self,
-            operator: &OperatorPrincipal,
-        ) -> Result<Option<FirstPartyControlRoster>, StoreError> {
-            self.inner.get_roster(operator).await
-        }
-
-        async fn put_snapshot(&self, snapshot: &ObservationSnapshot) -> Result<(), StoreError> {
-            self.inner.put_snapshot(snapshot).await
-        }
-
-        async fn get_snapshot(
-            &self,
-            consumer_id: &str,
-            snapshot_epoch: &str,
-        ) -> Result<Option<ObservationSnapshot>, StoreError> {
-            self.inner.get_snapshot(consumer_id, snapshot_epoch).await
-        }
-
-        async fn put_manifest(&self, manifest: &MechanismManifest) -> Result<(), StoreError> {
-            self.inner.put_manifest(manifest).await
-        }
-
-        async fn get_manifest(
-            &self,
-            mechanism_sha256: &str,
-        ) -> Result<Option<MechanismManifest>, StoreError> {
-            self.inner.get_manifest(mechanism_sha256).await
-        }
-
-        async fn put_artifact(&self, artifact: &ExecutionArtifact) -> Result<String, StoreError> {
-            self.inner.put_artifact(artifact).await
-        }
-
-        async fn get_artifact(
-            &self,
-            artifact_sha256: &str,
-        ) -> Result<Option<ExecutionArtifact>, StoreError> {
-            self.inner.get_artifact(artifact_sha256).await
-        }
-
-        async fn journal_high_water(&self) -> Result<u64, StoreError> {
-            // Tamper modes rewrite event content, never the sequence run, so the
-            // inner high water is the tampered view's high water too.
-            self.inner.journal_high_water().await
-        }
-
-        async fn journal(
-            &self,
-            after_sequence: u64,
-            limit: usize,
-        ) -> Result<Vec<JournalRecord>, StoreError> {
-            let mut records = self.inner.journal(after_sequence, limit).await?;
-            for record in &mut records {
-                self.tamper_journal_record(record).await?;
-            }
-            Ok(records)
-        }
-    }
-
-    impl ServiceStateStore for FaultInjectedStore {
-        async fn put_service_snapshot(
-            &self,
-            operator: &OperatorPrincipal,
-            snapshot: &SealedServiceSnapshot,
-            expected: Option<SnapshotRevision>,
-        ) -> Result<SnapshotRevision, StoreError> {
-            self.inner
-                .put_service_snapshot(operator, snapshot, expected)
-                .await
-        }
-
-        async fn get_service_snapshot(
-            &self,
-            operator: &OperatorPrincipal,
-        ) -> Result<Option<StoredServiceSnapshot>, StoreError> {
-            self.inner.get_service_snapshot(operator).await
-        }
-
-        async fn put_service_snapshot_and_operation(
-            &self,
-            operator: &OperatorPrincipal,
-            write: ServiceOperationWrite<'_>,
-        ) -> Result<AtomicServiceOperationOutcome, StoreError> {
-            self.inner
-                .put_service_snapshot_and_operation(operator, write)
-                .await
-        }
-
-        async fn get_operation(
-            &self,
-            operator: &OperatorPrincipal,
-            key: &OperationKey,
-        ) -> Result<Option<OperationRecord>, StoreError> {
-            self.inner.get_operation(operator, key).await
-        }
-
-        async fn get_operation_by_id(
-            &self,
-            operator: &OperatorPrincipal,
-            operation_id: &str,
-        ) -> Result<Option<OperationRecord>, StoreError> {
-            self.inner.get_operation_by_id(operator, operation_id).await
-        }
-    }
-
-    impl ContributionLedgerStore for FaultInjectedStore {
-        async fn list_contribution_records(
-            &self,
-            operator: &OperatorPrincipal,
-        ) -> Result<Vec<ratahq_store::StoredContributionRecord>, StoreError> {
-            self.inner.list_contribution_records(operator).await
-        }
-
-        async fn contribution_chain_head(
-            &self,
-            operator: &OperatorPrincipal,
-        ) -> Result<Option<ratahq_store::ContributionChainHead>, StoreError> {
-            self.inner.contribution_chain_head(operator).await
-        }
-
-        async fn latest_contribution_record(
-            &self,
-            operator: &OperatorPrincipal,
-            kind: ratahq_store::ContributionRecordKind,
-            record_key: &str,
-        ) -> Result<Option<ratahq_store::StoredContributionRecord>, StoreError> {
-            self.inner
-                .latest_contribution_record(operator, kind, record_key)
-                .await
-        }
-
-        async fn first_contribution_record_in_scope(
-            &self,
-            operator: &OperatorPrincipal,
-            kind: ratahq_store::ContributionRecordKind,
-            scope_key: &str,
-        ) -> Result<Option<ratahq_store::StoredContributionRecord>, StoreError> {
-            self.inner
-                .first_contribution_record_in_scope(operator, kind, scope_key)
-                .await
-        }
-
-        async fn contribution_projection(
-            &self,
-            operator: &OperatorPrincipal,
-            query: &ratahq_store::ContributionProjectionQuery,
-        ) -> Result<ratahq_store::ContributionProjectionPage, StoreError> {
-            self.inner.contribution_projection(operator, query).await
-        }
-    }
 
     impl EvidenceV2Store for FaultInjectedStore {
         async fn put_evidence_record(
@@ -3881,6 +3945,12 @@ mod tests {
             &self,
             tenant_id: &str,
         ) -> Result<Vec<StoredEvidenceRecord>, StoreError> {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_list_records {
+                return Err(StoreError::Backend {
+                    reason: "injected evidence list failure".to_owned(),
+                });
+            }
             if let Some(interleave) = &self.read_interleave
                 && interleave.active.load(Ordering::SeqCst)
                 && interleave.list_calls.fetch_add(1, Ordering::SeqCst) == 0
@@ -4009,6 +4079,13 @@ mod tests {
             self.inner.get_evidence_delivery(delivery).await
         }
 
+        async fn list_evidence_deliveries(
+            &self,
+            tenant_id: &str,
+        ) -> Result<BTreeMap<EvidenceDeliveryKey, String>, StoreError> {
+            self.inner.list_evidence_deliveries(tenant_id).await
+        }
+
         async fn put_continuity_roster(
             &self,
             tenant_id: &str,
@@ -4048,6 +4125,7 @@ mod tests {
         }
 
         async fn tenant_journal_high_water(&self, tenant_id: &str) -> Result<u64, StoreError> {
+            self.high_water_calls.fetch_add(1, Ordering::SeqCst);
             // Tamper modes rewrite event content, never the sequence run, so the
             // inner high water is the tampered view's high water too.
             self.inner.tenant_journal_high_water(tenant_id).await
@@ -8013,5 +8091,489 @@ mod tests {
                 .any(|record| record.record.record_ref() == event_ref("event-2"))
         );
         assert!(interleave.list_calls.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test]
+    async fn open_authenticated_derivation_cut_matches_ledger_derivation_and_manifest() {
+        let store = InMemoryStore::new();
+        let signing = signing_key(1);
+        let governor = signing_key(9);
+        let mut keys = registry(&[("actor-1", &signing)]);
+        keys.establish_continuity_governor(tenant(), governor.verifying_key().to_bytes())
+            .unwrap();
+        let (roster_wire, roster_sig) = signed_roster_wire(
+            1,
+            vec![roster_entry(
+                "actor-1",
+                "cg-1",
+                ContinuityDisposition::Established,
+            )],
+            &governor,
+        );
+        publish_continuity_roster(&store, &keys, roster_wire.clone(), &roster_sig)
+            .await
+            .unwrap();
+        let mut ledger =
+            DurableEvidenceLedger::open(store.clone(), keys.clone(), tenant(), clock_at(NOW))
+                .await
+                .unwrap();
+        let (wire, sig) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        ledger.admit(default_submission(wire, sig)).await.unwrap();
+
+        let cut = open_authenticated_derivation_cut(&store, &keys, &tenant(), |bytes| {
+            encode_hex(&governor.sign(bytes).to_bytes())
+        })
+        .await
+        .unwrap();
+        let expected_records = ledger.derivation_records().await.unwrap();
+        assert_eq!(cut.records.len(), expected_records.len());
+        assert_eq!(
+            cut.records[0].record.record_ref(),
+            expected_records[0].record.record_ref()
+        );
+        assert_eq!(cut.roster, Some(roster_wire));
+        let manifest_bytes = ledger
+            .seal_state_manifest(|bytes| encode_hex(&governor.sign(bytes).to_bytes()))
+            .await
+            .unwrap();
+        assert_eq!(cut.manifest_digest, sha256_hex(&manifest_bytes));
+        ledger.verify_state_manifest(&manifest_bytes).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn derivation_cut_cache_reuses_and_refreshes_tenant_history() {
+        let inner = InMemoryStore::new();
+        let store = FaultInjectedStore::new(inner.clone());
+        let cache = DerivationCutCache::default();
+        let signing = signing_key(1);
+        let governor = signing_key(9);
+        let mut keys = registry(&[("actor-1", &signing)]);
+        keys.establish_continuity_governor(tenant(), verifying(&governor))
+            .unwrap();
+        let (roster, signature) = signed_roster_wire(
+            1,
+            vec![roster_entry(
+                "actor-1",
+                "cg-1",
+                ContinuityDisposition::Established,
+            )],
+            &governor,
+        );
+        publish_continuity_roster(&inner, &keys, roster, &signature)
+            .await
+            .unwrap();
+        let mut ledger =
+            DurableEvidenceLedger::open(inner.clone(), keys.clone(), tenant(), clock_at(NOW))
+                .await
+                .unwrap();
+        let (wire, signature) =
+            signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        let original_digest = wire.content_digest.clone();
+        ledger
+            .admit(default_submission(wire, signature))
+            .await
+            .unwrap();
+        let sign = |bytes: &[u8]| encode_hex(&governor.sign(bytes).to_bytes());
+        let first =
+            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), sign)
+                .await
+                .unwrap();
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            first.tenant_evidence_revision,
+            inner
+                .tenant_journal_high_water(tenant().as_str())
+                .await
+                .unwrap()
+        );
+        assert_eq!(first.records[0].record.record_ref(), event_ref("event-1"));
+        let high_water_calls = store.high_water_calls.load(Ordering::SeqCst);
+        let hit =
+            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), |_| {
+                panic!("cache hit signed")
+            })
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &hit));
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store.high_water_calls.load(Ordering::SeqCst),
+            high_water_calls + 1
+        );
+
+        let (wire, signature) =
+            signed_event_wire("event-2", "actor-1", "idem-2", "fact-2", &signing);
+        ledger
+            .admit(default_submission(wire, signature))
+            .await
+            .unwrap();
+        let second =
+            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), sign)
+                .await
+                .unwrap();
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 2);
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(second.tenant_evidence_revision > first.tenant_evidence_revision);
+        assert!(
+            second
+                .records
+                .iter()
+                .any(|row| row.record.record_ref() == event_ref("event-2"))
+        );
+        let hit =
+            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), |_| {
+                panic!("cache hit signed")
+            })
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&second, &hit));
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 2);
+
+        let (wire, signature) = signed_transition_wire(
+            "withdraw-1",
+            "actor-1",
+            "idem-withdraw-1",
+            event_ref("event-1"),
+            TransitionKind::Withdrawal,
+            &original_digest,
+            &signing,
+        );
+        ledger
+            .submit_transition(transition_submission(wire, signature))
+            .await
+            .unwrap();
+        let withdrawn =
+            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), sign)
+                .await
+                .unwrap();
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            withdrawn
+                .records
+                .iter()
+                .find(|row| row.record.record_ref() == event_ref("event-1"))
+                .unwrap()
+                .status,
+            LifecycleStatus::Withdrawn
+        );
+        let hit =
+            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), |_| {
+                panic!("cache hit signed")
+            })
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&withdrawn, &hit));
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 3);
+
+        let (roster, signature) = signed_roster_wire(
+            2,
+            vec![roster_entry(
+                "actor-1",
+                "cg-1",
+                ContinuityDisposition::Contested,
+            )],
+            &governor,
+        );
+        publish_continuity_roster(&inner, &keys, roster.clone(), &signature)
+            .await
+            .unwrap();
+        let contested =
+            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), sign)
+                .await
+                .unwrap();
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(contested.roster, Some(roster));
+        let hit =
+            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), |_| {
+                panic!("cache hit signed")
+            })
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&contested, &hit));
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn derivation_cut_cache_isolates_tenants() {
+        let inner = InMemoryStore::new();
+        let store = FaultInjectedStore::new(inner.clone());
+        let cache = DerivationCutCache::default();
+        let signing = signing_key(1);
+        let governor = signing_key(9);
+        let foreign_signing = signing_key(2);
+        let foreign_governor = signing_key(10);
+        let foreign_tenant = TenantId::new("tenant-2").unwrap();
+        let mut keys = registry(&[("actor-1", &signing)]);
+        keys.establish_continuity_governor(tenant(), verifying(&governor))
+            .unwrap();
+        keys.establish_signer(
+            foreign_tenant.clone(),
+            MembershipHandle::new("actor-2").unwrap(),
+            verifying(&foreign_signing),
+        )
+        .unwrap();
+        keys.establish_continuity_governor(foreign_tenant.clone(), verifying(&foreign_governor))
+            .unwrap();
+        let (roster, signature) = signed_roster_wire(
+            1,
+            vec![roster_entry(
+                "actor-1",
+                "cg-1",
+                ContinuityDisposition::Established,
+            )],
+            &governor,
+        );
+        publish_continuity_roster(&inner, &keys, roster, &signature)
+            .await
+            .unwrap();
+        let mut ledger =
+            DurableEvidenceLedger::open(inner.clone(), keys.clone(), tenant(), clock_at(NOW))
+                .await
+                .unwrap();
+        let (wire, signature) =
+            signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        ledger
+            .admit(default_submission(wire, signature))
+            .await
+            .unwrap();
+        let first =
+            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), |bytes| {
+                encode_hex(&governor.sign(bytes).to_bytes())
+            })
+            .await
+            .unwrap();
+        let mut foreign_ledger = DurableEvidenceLedger::open(
+            inner.clone(),
+            keys.clone(),
+            foreign_tenant.clone(),
+            clock_at(NOW),
+        )
+        .await
+        .unwrap();
+        let mut foreign_envelope = envelope("actor-2", "idem-foreign");
+        foreign_envelope.tenant_id = foreign_tenant.clone();
+        let (wire, signature) = signed_event_wire_in(
+            foreign_envelope,
+            "event-foreign",
+            "fact-foreign",
+            &foreign_signing,
+        );
+        foreign_ledger
+            .admit(default_submission(wire, signature))
+            .await
+            .unwrap();
+        assert_eq!(
+            inner
+                .tenant_journal_high_water(tenant().as_str())
+                .await
+                .unwrap(),
+            first.tenant_evidence_revision
+        );
+        let hit =
+            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), |_| {
+                panic!("cache hit signed")
+            })
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &hit));
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 1);
+        let foreign = open_authenticated_derivation_cut_cached(
+            &store,
+            &cache,
+            &keys,
+            &foreign_tenant,
+            |bytes| encode_hex(&foreign_governor.sign(bytes).to_bytes()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(foreign.tenant_id, foreign_tenant);
+        assert_eq!(
+            foreign.records[0].record.record_ref(),
+            event_ref("event-foreign")
+        );
+        assert!(foreign.roster.is_none());
+        let hit =
+            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), |_| {
+                panic!("cache hit signed")
+            })
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &hit));
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn derivation_cut_cache_does_not_regress_on_late_publication() {
+        use std::time::Duration;
+
+        let inner = InMemoryStore::new();
+        let store = FaultInjectedStore::new(inner.clone());
+        let cache = DerivationCutCache::default();
+        let signing = signing_key(1);
+        let governor = signing_key(9);
+        let mut keys = registry(&[("actor-1", &signing)]);
+        keys.establish_continuity_governor(tenant(), verifying(&governor))
+            .unwrap();
+        let (roster, signature) = signed_roster_wire(
+            1,
+            vec![roster_entry(
+                "actor-1",
+                "cg-1",
+                ContinuityDisposition::Established,
+            )],
+            &governor,
+        );
+        publish_continuity_roster(&inner, &keys, roster, &signature)
+            .await
+            .unwrap();
+        let mut ledger =
+            DurableEvidenceLedger::open(inner.clone(), keys.clone(), tenant(), clock_at(NOW))
+                .await
+                .unwrap();
+        let (wire, signature) =
+            signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        ledger
+            .admit(default_submission(wire, signature))
+            .await
+            .unwrap();
+        let old_revision = inner
+            .tenant_journal_high_water(tenant().as_str())
+            .await
+            .unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let old = tokio::spawn({
+            let store = store.clone();
+            let cache = cache.clone();
+            let keys = keys.clone();
+            let governor = governor.clone();
+            async move {
+                open_authenticated_derivation_cut_cached(
+                    &store,
+                    &cache,
+                    &keys,
+                    &tenant(),
+                    move |bytes| {
+                        ready_tx.send(()).unwrap();
+                        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        encode_hex(&governor.sign(bytes).to_bytes())
+                    },
+                )
+                .await
+                .unwrap()
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), ready_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let (wire, signature) =
+            signed_event_wire("event-2", "actor-1", "idem-2", "fact-2", &signing);
+        ledger
+            .admit(default_submission(wire, signature))
+            .await
+            .unwrap();
+        let newer =
+            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), |bytes| {
+                encode_hex(&governor.sign(bytes).to_bytes())
+            })
+            .await
+            .unwrap();
+        assert!(newer.tenant_evidence_revision > old_revision);
+        release_tx.send(()).unwrap();
+        let older = tokio::time::timeout(Duration::from_secs(5), old)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(older.tenant_evidence_revision, old_revision);
+        let hit =
+            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), |_| {
+                panic!("cache hit signed")
+            })
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&newer, &hit));
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn derivation_cut_cache_refuses_failed_refresh_and_journal_gaps() {
+        let inner = InMemoryStore::new();
+        let store = FaultInjectedStore::new(inner.clone());
+        let cache = DerivationCutCache::default();
+        let signing = signing_key(1);
+        let governor = signing_key(9);
+        let mut keys = registry(&[("actor-1", &signing)]);
+        keys.establish_continuity_governor(tenant(), verifying(&governor))
+            .unwrap();
+        let (roster, signature) = signed_roster_wire(
+            1,
+            vec![roster_entry(
+                "actor-1",
+                "cg-1",
+                ContinuityDisposition::Established,
+            )],
+            &governor,
+        );
+        publish_continuity_roster(&inner, &keys, roster, &signature)
+            .await
+            .unwrap();
+        let mut ledger =
+            DurableEvidenceLedger::open(inner.clone(), keys.clone(), tenant(), clock_at(NOW))
+                .await
+                .unwrap();
+        let (wire, signature) =
+            signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        ledger
+            .admit(default_submission(wire, signature))
+            .await
+            .unwrap();
+        let sign = |bytes: &[u8]| encode_hex(&governor.sign(bytes).to_bytes());
+        let first =
+            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), sign)
+                .await
+                .unwrap();
+        let (wire, signature) =
+            signed_event_wire("event-2", "actor-1", "idem-2", "fact-2", &signing);
+        ledger
+            .admit(default_submission(wire, signature))
+            .await
+            .unwrap();
+        let faulty = FaultInjectedStore {
+            fail_list_records: true,
+            ..store.clone()
+        };
+        assert!(matches!(open_authenticated_derivation_cut_cached(
+            &faulty, &cache, &keys, &tenant(), |_| panic!("failed refresh signed"),
+        ).await, Err(EvidencePersistenceError::Store(StoreError::Backend { reason }))
+            if reason == "injected evidence list failure"));
+        assert!(Arc::ptr_eq(
+            cache.entries.lock().unwrap().get(&tenant()).unwrap(),
+            &first
+        ));
+        let refreshed =
+            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), sign)
+                .await
+                .unwrap();
+        assert!(refreshed.tenant_evidence_revision > first.tenant_evidence_revision);
+        assert!(!Arc::ptr_eq(&first, &refreshed));
+        let first_journal = inner
+            .tenant_journal(tenant().as_str(), 0, 100)
+            .await
+            .unwrap();
+        assert!(first_journal.len() > 1);
+        inner
+            .remove_journal_record_for_test(first_journal[0].record.sequence)
+            .unwrap();
+        let list_calls = store.list_calls.load(Ordering::SeqCst);
+        assert!(matches!(
+            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), |_| panic!(
+                "journal gap signed"
+            ),)
+            .await,
+            Err(EvidencePersistenceError::CorruptLedger { .. })
+        ));
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), list_calls);
     }
 }

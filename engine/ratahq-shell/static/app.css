@@ -2667,10 +2667,6 @@ textarea[aria-invalid="true"] {
   box-shadow: inset 2px 0 0 var(--degraded);
 }
 
-.data-table tr.is-muted td {
-  color: var(--faint);
-}
-
 .state-cell {
   display: inline-flex;
   align-items: center;

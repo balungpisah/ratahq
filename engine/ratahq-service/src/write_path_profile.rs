@@ -91,6 +91,18 @@ pub(crate) async fn populated(tokens: u64) -> (PersistedService<InMemoryStore>, 
         )
         .await
         .unwrap();
+    service
+        .commit(|owner| {
+            owner.provision_identity_membership(crate::IdentityMembershipProvisioning {
+                application: CONSUMER_APPLICATION.to_owned(),
+                tenant: "tenant-management".to_owned(),
+                subject: "subject-profile".to_owned(),
+                participation_epoch: "epoch-subject-profile".to_owned(),
+                account_user: "account-subject-profile".to_owned(),
+            })
+        })
+        .await
+        .unwrap();
     let consumer = exchange(
         &mut service,
         CONSUMER_CLIENT,
@@ -130,15 +142,12 @@ impl Samples {
     }
 }
 
-fn claim_command(index: usize) -> SubmitTypedClaimCommand {
+fn claim_command(index: usize, subject_handle: &str) -> SubmitTypedClaimCommand {
     SubmitTypedClaimCommand {
         idempotency_key: format!("profile-claim-key-{index:08}"),
         created_at_unix_seconds: NOW,
         expected_participation_epoch: 1,
-        claim: typed_claim(
-            &format!("profile-claim-{index}"),
-            &format!("subject-{index}"),
-        ),
+        claim: typed_claim(&format!("profile-claim-{index}"), subject_handle),
     }
 }
 
@@ -146,8 +155,12 @@ fn run_claim(
     service: &mut RataHqService,
     token: &str,
     index: usize,
+    subject_handle: &str,
 ) -> Result<crate::consumer::OperationView<crate::TypedClaimResult>, ServiceError> {
-    let prepared = service.prepare_typed_claim(token, claim_command(index), NOW)?;
+    let prepared =
+        service
+            .core
+            .prepare_typed_claim(token, claim_command(index, subject_handle), NOW)?;
     let rows = TypedClaimRows {
         claim_key: contribution_key(prepared.workload(), &prepared.command().claim.claim_id),
         subject_key: contribution_key(
@@ -171,6 +184,17 @@ async fn write_path_profile() {
         .and_then(|value| value.parse().ok())
         .unwrap_or(300);
     let (mut persisted, consumer) = populated(tokens).await;
+    let subject_handle = persisted
+        .service()
+        .identity()
+        .pair_reserving_membership(
+            &ratahq_engine::SubjectId::new("subject-profile").unwrap(),
+            &ratahq_identity::domain::ApplicationId::new(CONSUMER_APPLICATION).unwrap(),
+        )
+        .unwrap()
+        .handle
+        .as_str()
+        .to_owned();
 
     // End-to-end persisted typed-claim writes against the in-memory store, alternating the
     // original staging path and the checkpoint-reusing path on the same growing state.
@@ -181,7 +205,11 @@ async fn write_path_profile() {
         persisted.set_reference_staging(reference);
         let started = Instant::now();
         persisted
-            .submit_typed_claim(&consumer, claim_command(1_000_000 + index), NOW)
+            .submit_typed_claim(
+                &consumer,
+                claim_command(1_000_000 + index, &subject_handle),
+                NOW,
+            )
             .await
             .unwrap();
         if reference {
@@ -201,15 +229,13 @@ async fn write_path_profile() {
         std::fs::write(path, &bytes).unwrap();
     }
     println!(
-        "state: tokens+replays filler={tokens}, snapshot_bytes={} identity={} sessions={} \
-         decisions={} directory={} registry={} client_authority={}",
+        "state: tokens+replays filler={tokens}, snapshot_bytes={} identity={} \
+         registry={} client_authority={} owner_grants={}",
         bytes.len(),
         sealed.identity.snapshot.len(),
-        sealed.sessions.snapshot.len(),
-        sealed.decisions.snapshot.len(),
-        sealed.directory.snapshot.len(),
         sealed.registry.snapshot.len(),
         sealed.client_authority.len(),
+        sealed.owner_grants.len(),
     );
 
     let (mut checkpoint_seal, mut command, mut candidate_seal, mut reinstall) = (
@@ -229,13 +255,13 @@ async fn write_path_profile() {
         service.pending_operation = None;
 
         let started = Instant::now();
-        run_claim(&mut service, &consumer, index).unwrap();
+        run_claim(&mut service, &consumer, index, &subject_handle).unwrap();
         command.push(started.elapsed());
 
         let started = Instant::now();
         let candidate = service.seal(candidate_revision).unwrap();
         candidate_seal.push(started.elapsed());
-        let records = service.client_auth.take_pending();
+        let records = service.take_pending_contributions();
         let _pending = service.pending_operation.take();
 
         let started = Instant::now();
@@ -271,18 +297,18 @@ async fn write_path_profile() {
     for index in iterations..2 * iterations {
         let candidate_revision = SnapshotRevision(revision.0 + 1);
         let started = Instant::now();
-        let (_, candidate, _) = service
-            .stage_command_on_checkpoint(&checkpoint, candidate_revision, |owner| {
-                run_claim(owner, &consumer, index)
+        let (_, staged_cmd, _) = service
+            .stage_command_on_checkpoint(&mut checkpoint, candidate_revision, |owner| {
+                run_claim(owner, &consumer, index, &subject_handle)
             })
             .unwrap();
         staged.push(started.elapsed());
         let started = Instant::now();
-        drop(candidate.to_bytes().unwrap());
+        drop(staged_cmd.candidate.to_bytes().unwrap());
         staged_to_bytes.push(started.elapsed());
         let started = Instant::now();
-        service
-            .install_staged_candidate(&checkpoint, &candidate, candidate_revision)
+        let candidate = service
+            .install_staged_candidate(staged_cmd, candidate_revision)
             .unwrap();
         staged_install.push(started.elapsed());
         revision = candidate_revision;
@@ -290,7 +316,7 @@ async fn write_path_profile() {
     }
 
     // Per-component seal and verified decode, on the final state.
-    let custody = &service.custody;
+    let custody = &service.core.custody;
     let component = |label: &str, seal: &mut dyn FnMut(), decode: &mut dyn FnMut()| {
         let (mut sealed_us, mut decoded_us) = (Samples::default(), Samples::default());
         for _ in 0..50 {
@@ -310,7 +336,15 @@ async fn write_path_profile() {
     let sealed = service.seal(revision).unwrap();
     component(
         "identity",
-        &mut || drop(service.identity.seal(custody.identity_snapshot()).unwrap()),
+        &mut || {
+            drop(
+                service
+                    .core
+                    .identity
+                    .seal(custody.identity_snapshot())
+                    .unwrap(),
+            )
+        },
         &mut || {
             drop(
                 IdentityRegister::restore_sealed(
@@ -325,40 +359,16 @@ async fn write_path_profile() {
         },
     );
     component(
-        "sessions",
-        &mut || drop(service.sessions.seal(custody.authn_snapshot()).unwrap()),
-        &mut || {
-            drop(
-                SessionAuthority::restore_sealed(
-                    &sealed.sessions,
-                    &ratahq_authn::authority_snapshot::AuthoritySnapshotVerifyingKey::from_configured_hex(
-                        &custody.authn_snapshot().verification_key_hex(),
-                    )
-                    .unwrap(),
-                )
-                .unwrap(),
-            )
-        },
-    );
-    component(
-        "decisions",
-        &mut || drop(service.pdp.seal(custody.authz_snapshot()).unwrap()),
-        &mut || {
-            drop(
-                PolicyDecisionPoint::restore_sealed(
-                    &sealed.decisions,
-                    &ratahq_authz::snapshot::SnapshotVerifyingKey::from_configured_hex(
-                        &custody.authz_snapshot().verification_key_hex(),
-                    )
-                    .unwrap(),
-                )
-                .unwrap(),
-            )
-        },
-    );
-    component(
         "registry",
-        &mut || drop(service.registry.seal(custody.registry_snapshot()).unwrap()),
+        &mut || {
+            drop(
+                service
+                    .core
+                    .registry
+                    .seal(custody.registry_snapshot())
+                    .unwrap(),
+            )
+        },
         &mut || {
             drop(
                 ApplicationRegistry::restore_sealed(
@@ -371,38 +381,47 @@ async fn write_path_profile() {
     );
     component(
         "client_authority",
-        &mut || drop(serde_json::to_vec(&service.client_auth.snapshot()).unwrap()),
+        &mut || drop(serde_json::to_vec(&service.core.client_auth.snapshot()).unwrap()),
         &mut || drop(restore_client_authority(&sealed.client_authority).unwrap()),
+    );
+    component(
+        "owner_grants",
+        &mut || {
+            let mut bytes = Vec::with_capacity(service.core.owner_grants.serialized_len());
+            service
+                .core
+                .owner_grants
+                .write_snapshot(&mut bytes)
+                .unwrap();
+            drop(bytes)
+        },
+        &mut || drop(restore_owner_grants(&sealed.owner_grants).unwrap()),
     );
     component(
         "composite binding",
         &mut || {
             drop(
                 custody
-                    .directory_snapshot()
+                    .state_binding_signer()
                     .sign_message(&composite_binding_message(
                         &sealed.identity.snapshot,
-                        &sealed.sessions.snapshot,
-                        &sealed.decisions.snapshot,
-                        &sealed.directory.snapshot,
                         &sealed.registry.snapshot,
                         &sealed.client_authority,
+                        &sealed.owner_grants,
                         revision,
                     )),
             )
         },
         &mut || {
             custody
-                .directory_verifying()
+                .state_binding_verifying_key()
                 .unwrap()
                 .verify_message(
                     &composite_binding_message(
                         &sealed.identity.snapshot,
-                        &sealed.sessions.snapshot,
-                        &sealed.decisions.snapshot,
-                        &sealed.directory.snapshot,
                         &sealed.registry.snapshot,
                         &sealed.client_authority,
+                        &sealed.owner_grants,
                         sealed.revision,
                     ),
                     &sealed.binding_signature_hex,

@@ -8,15 +8,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ed25519_dalek::{Signer, SigningKey};
-use ratahq_authn::{
-    AssuranceCatalog, AssuranceProfile, AssuranceProfileId, FactorClass, ProviderNamespaceId,
-    ProviderRouteRegistry, StepUpBoundary,
-};
 use ratahq_engine::{
-    AdmissionPolicySet, AnchorDesignation, AssertedControl, AuthorityGroup, AuthorityGroupId,
-    AuthorityPolicy, ControlReceiptContent, ControllerId, DisplayAnnex, EvidenceEpochId,
-    FirstPartyControlRoster, IssuerId, Observation, OperatorPrincipal, PolicyScopeId, Rational,
-    SignedControlReceipt, SnapshotEpoch, SubjectId,
+    AdmissionPolicySet, AuthorityGroup, AuthorityGroupId, AuthorityPolicy, ControllerId,
+    EvidenceEpochId, FirstPartyControlRoster, IssuerId, OperatorPrincipal, PolicyScopeId,
+    SubjectId,
 };
 use ratahq_identity::domain::HandleDerivationKey;
 use ratahq_tenancy::{
@@ -35,11 +30,10 @@ use ratahq_tenancy::{
 };
 
 use crate::{
-    AffectedParties, ApplicationActivationDecision, ApprovedConsumerPackage,
-    ConsumerSubmissionCommand, ContributionClaimEnvelope, ContributionClaimType,
-    ContributionEvidenceKind, ContributionOrigin, ContributionPeriod, ContributionPurpose,
-    ContributionSensitivity, InitialManagementAuthority, LocalGenesisApproval, RetentionPolicy,
-    ServiceConfig, SnapshotInput, TestimonyVantage, TypedContributionClaim,
+    AffectedParties, ApplicationActivationDecision, ApprovedConsumerPackage, ContributionClaimType,
+    ContributionOrigin, ContributionPeriod, ContributionPurpose, ContributionSensitivity,
+    InitialManagementAuthority, LocalGenesisApproval, RetentionPolicy, ServiceConfig,
+    TestimonyVantage, UnstampedContributionClaimEnvelope, UnstampedTypedClaim,
     client_auth::{RegisteredWorkloadClient, WorkloadGrant},
     custody::CustodyMaterial,
     service::InstanceId,
@@ -126,51 +120,21 @@ pub(crate) fn plan() -> GenesisRegistryPlan {
 }
 
 pub(crate) fn config() -> ServiceConfig {
-    let profile = AssuranceProfileId::new("assurance.passkey.v1").unwrap();
     ServiceConfig {
         operator: OperatorPrincipal::new(OPERATOR).unwrap(),
         instance_id: InstanceId::new("instance-write-path").unwrap(),
-        control_scope: (
-            ratahq_authz::TenantId::new("tenant-control").unwrap(),
-            ratahq_authz::ApplicationId::new("application-control").unwrap(),
-        ),
         local_genesis_approval: Some(
             LocalGenesisApproval::new(AttemptId::new(ATTEMPT).unwrap(), &plan()).unwrap(),
         ),
         handle_key: HandleDerivationKey::new("write-path-handle-key").unwrap(),
         custody: CustodyMaterial {
             identity_snapshot: [1; 32],
-            authn_snapshot: [2; 32],
-            authz_snapshot: [3; 32],
-            session_signing: [4; 32],
-            directory_snapshot: [5; 32],
+            history_cursor_secret: [4; 32],
+            state_binding: [5; 32],
             registry_snapshot: [6; 32],
-            session_signing_key_id: "session-key.v1".to_owned(),
             evidence: crate::EvidenceCustodyMaterial::default(),
         },
         contextual_evidence: crate::ContextualEvidenceCatalog::default(),
-        assurance_catalog: AssuranceCatalog::new(
-            BTreeMap::from([(
-                profile.clone(),
-                AssuranceProfile {
-                    profile: profile.clone(),
-                    factor_class: FactorClass::Passkey,
-                    permitted_provider_namespaces: BTreeSet::from([ProviderNamespaceId::new(
-                        "namespace.first-party",
-                    )
-                    .unwrap()]),
-                    requires_user_verification: true,
-                    absolute_session_lifetime_seconds: 3_600,
-                    idle_session_lifetime_seconds: 900,
-                    rank: 10,
-                    step_up_boundaries: BTreeSet::from([StepUpBoundary::Export]),
-                },
-            )]),
-            profile,
-        )
-        .unwrap(),
-        max_authentication_fact_age_seconds: 300,
-        provider_routes: ProviderRouteRegistry::default(),
     }
 }
 
@@ -207,51 +171,6 @@ fn admission_policies() -> AdmissionPolicySet {
         })
         .collect();
     AdmissionPolicySet::new(policies).unwrap()
-}
-
-/// A control receipt for `subject`, signed by the admission policies' issuer.
-pub(crate) fn evidence(subject: &str) -> SignedControlReceipt {
-    let content = ControlReceiptContent {
-        issuer: IssuerId::new("issuer-control").unwrap(),
-        subject: SubjectId::new(subject).unwrap(),
-        evidence_epoch: EvidenceEpochId::new("evidence-v1").unwrap(),
-        policy_scope: PolicyScopeId::new("policy-v1").unwrap(),
-        asserted_control: AssertedControl::Independent,
-    };
-    let signature = signing_key(31).sign(&content.signing_message());
-    SignedControlReceipt {
-        content,
-        signature_hex: hex(&signature.to_bytes()),
-    }
-}
-
-/// A two-subject trust submission with evidence for both subjects.
-pub(crate) fn submission(key: &str) -> ConsumerSubmissionCommand {
-    ConsumerSubmissionCommand {
-        idempotency_key: format!("test_{key:_<22}"),
-        created_at_unix_seconds: NOW,
-        expected_grant_epoch: 1,
-        snapshot: SnapshotInput {
-            snapshot_epoch: SnapshotEpoch::new("snapshot-v1").unwrap(),
-            subjects: vec![
-                SubjectId::new("alice").unwrap(),
-                SubjectId::new("bob").unwrap(),
-            ],
-            anchors: vec![AnchorDesignation {
-                subject: SubjectId::new("alice").unwrap(),
-                raw_weight: Rational::new(1, 1),
-            }],
-            observations: vec![Observation {
-                source: SubjectId::new("alice").unwrap(),
-                target: SubjectId::new("bob").unwrap(),
-                dependency: ratahq_engine::DependencyId::new("dependency-one").unwrap(),
-                affirmative: 3,
-                adverse: 1,
-            }],
-            display: DisplayAnnex::default(),
-        },
-        evidence: vec![evidence("alice"), evidence("bob")],
-    }
 }
 
 /// Production retention bounds (`ratahq-api` bootstrap): 10 000 assertion replays, 1 024 tokens.
@@ -424,19 +343,16 @@ pub(crate) fn assertion(client: &str, kid: &str, seed: u8, jti: &str) -> String 
     format!("{input}.{}", base64url(&signature.to_bytes()))
 }
 
-pub(crate) fn typed_claim(claim_id: &str, subject: &str) -> TypedContributionClaim {
-    TypedContributionClaim {
+pub(crate) fn typed_claim(claim_id: &str, subject: &str) -> UnstampedTypedClaim {
+    UnstampedTypedClaim {
         claim_id: claim_id.to_owned(),
         signal_type: "test:affirmation/v1".to_owned(),
-        evidence_kind: ContributionEvidenceKind::HumanTestimony,
         category: ContributionClaimType::Affirmation,
         origin: ContributionOrigin::Human,
-        envelope: ContributionClaimEnvelope {
+        envelope: UnstampedContributionClaimEnvelope {
             actor: "actor".to_owned(),
             subject: subject.to_owned(),
-            protected_origin_attribution: "origin".to_owned(),
             activity_context: "context".to_owned(),
-            witness_source: "source".to_owned(),
             vantage: Some(TestimonyVantage::Direct),
             authority: "authority".to_owned(),
             audience_purpose: ContributionPurpose::LivingRecord,
@@ -457,7 +373,6 @@ pub(crate) fn typed_claim(claim_id: &str, subject: &str) -> TypedContributionCla
             processing_basis: "basis".to_owned(),
             jurisdiction: "jurisdiction".to_owned(),
             affected_parties: AffectedParties::Available(vec![]),
-            accountable_operator: "operator".to_owned(),
         },
         domain: None,
         claim_text: None,

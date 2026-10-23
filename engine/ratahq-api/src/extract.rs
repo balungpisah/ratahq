@@ -1,23 +1,16 @@
-//! Extraction: the operator-token gate, and JSON/query decoding that reports failures in
-//! the same problem shape as everything else.
+//! Extraction: header metadata, and JSON/query/path decoding that reports failures in the same
+//! problem shape as everything else.
 
 use std::collections::BTreeSet;
 
 use axum::{
     Json,
     extract::{FromRequest, FromRequestParts, Path, Query, Request, rejection::JsonRejection},
-    http::{HeaderName, StatusCode, header, header::AUTHORIZATION, request::Parts},
+    http::{HeaderName, StatusCode, header, request::Parts},
 };
-use ratahq_store::Store;
 use serde::de::DeserializeOwned;
-use subtle::ConstantTimeEq;
 
-use crate::{AppState, error::ApiError};
-
-/// Proof that the caller presented the operator token. Constructed only by this extractor,
-/// so a handler that names it cannot be reached without the gate having run.
-#[derive(Clone, Copy, Debug)]
-pub struct OperatorAuth;
+use crate::error::ApiError;
 
 /// The one canonical consequential-request key. It is transport metadata rather than part of a
 /// domain-shaped JSON body, and duplicate header lines are refused rather than coalesced.
@@ -164,66 +157,6 @@ where
             });
         }
         Ok(Self(value.to_owned()))
-    }
-}
-
-/// Compare two byte strings with `subtle::ConstantTimeEq`.
-///
-/// Length mismatch returns false immediately: presented-token length is already visible at
-/// parse. The selected stack forbids a hand-written comparison loop, so this extractor uses
-/// the same maintained primitive as `ratahq-authn`. That is not a claim that a timing oracle
-/// was observed here.
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    left.ct_eq(right).into()
-}
-
-impl<S> FromRequestParts<AppState<S>> for OperatorAuth
-where
-    S: Store + 'static,
-{
-    type Rejection = ApiError;
-
-    async fn from_request_parts(
-        parts: &mut Parts,
-        state: &AppState<S>,
-    ) -> Result<Self, Self::Rejection> {
-        let presented = parts
-            .headers
-            .get(AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| {
-                // RFC 7235: the auth scheme is case-insensitive; the token is not.
-                let (scheme, token) = value.split_once(' ')?;
-                scheme.eq_ignore_ascii_case("Bearer").then_some(token)
-            })
-            .ok_or(ApiError::Unauthorized)?;
-        if constant_time_eq(presented.as_bytes(), state.operator_token().as_bytes()) {
-            Ok(Self)
-        } else {
-            Err(ApiError::Unauthorized)
-        }
-    }
-}
-
-/// `Json<T>` whose rejection is this crate's problem body rather than plain text.
-#[derive(Debug)]
-pub struct ApiJson<T>(pub T);
-
-impl<T, S> FromRequest<S> for ApiJson<T>
-where
-    T: DeserializeOwned,
-    S: Send + Sync,
-{
-    type Rejection = ApiError;
-
-    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
-        let Json(value) = Json::<T>::from_request(request, state)
-            .await
-            .map_err(map_json_rejection)?;
-        Ok(Self(value))
     }
 }
 
@@ -440,26 +373,6 @@ mod query_string_tests {
         assert!(validate_query_string(Some("purpose=%")).is_err());
         assert!(validate_query_string(Some("=missing-name")).is_err());
         assert!(validate_query_string(Some("purpose=living_record&")).is_err());
-    }
-}
-
-#[cfg(test)]
-mod operator_token_compare_tests {
-    use super::constant_time_eq;
-
-    #[test]
-    fn remediation_sec_risk_03_operator_token_compare_is_exact_equality() {
-        assert!(constant_time_eq(
-            b"secret-token-value",
-            b"secret-token-value"
-        ));
-        assert!(!constant_time_eq(
-            b"secret-token-value",
-            b"secret-token-valuf"
-        ));
-        assert!(!constant_time_eq(b"short", b"much-longer-value"));
-        assert!(constant_time_eq(&[], &[]));
-        assert!(!constant_time_eq(&[], b"x"));
     }
 }
 

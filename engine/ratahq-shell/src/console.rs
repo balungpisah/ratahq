@@ -8,7 +8,6 @@
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
-    io::Read as _,
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -20,6 +19,19 @@ pub const OPERATION_CAPACITY: usize = 100;
 pub const SAMPLE_TTL: Duration = Duration::from_secs(2);
 /// The `[10m]` window of `increase(ratahq_clock_steps_total[10m]) > 0` in `alerts.yaml`.
 pub const CLOCK_STEP_WINDOW: Duration = Duration::from_secs(600);
+/// Background sampling cadence: alert windows and `for:` durations accumulate without an open
+/// console.
+pub const ALERT_SAMPLE_PERIOD: Duration = Duration::from_secs(15);
+const WINDOW_5M: Duration = Duration::from_secs(300);
+const WINDOW_15M: Duration = Duration::from_secs(900);
+const MAX_ALERT_WINDOW: Duration = WINDOW_15M;
+/// A 900 s window holds at most ~451 observations at the [`SAMPLE_TTL`] floor; defensive only.
+const MAX_WINDOW_OBSERVATIONS: usize = 512;
+/// `abs(ratahq_clock_drift_seconds) > 0.5` in `alerts.yaml`.
+const CLOCK_DRIFT_SECONDS: f64 = 0.5;
+/// `RataHQSlowRequests` threshold; an exact `le="1"` boundary of `ratahq-api`'s
+/// `DURATION_BUCKETS`.
+pub const SLOW_REQUEST_SECONDS: f64 = 1.0;
 const MAX_METRICS_BYTES: u64 = 1024 * 1024;
 const MAX_SAMPLES: usize = 20_000;
 const MAX_LABELS: usize = 16;
@@ -211,7 +223,7 @@ pub fn extract_state(value: &serde_json::Value) -> Option<String> {
 /// Upstream endpoints the sampler reads, with the pinned-root readiness client.
 #[derive(Clone)]
 pub struct SampleTargets {
-    pub client: reqwest::blocking::Client,
+    pub client: reqwest::Client,
     pub edge_readyz: Arc<str>,
     pub management_readyz: Arc<str>,
     pub metrics: Arc<str>,
@@ -257,6 +269,10 @@ pub struct LatencyView {
     pub count: u64,
     pub mean_seconds: Option<f64>,
     pub p95_upper_bound_seconds: Option<f64>,
+    /// Cumulative count in the `le` bucket equal to `SLOW_REQUEST_SECONDS`, if exported. Not
+    /// serialized.
+    #[serde(skip)]
+    pub within_slow_threshold: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -307,6 +323,11 @@ struct SamplerState {
     component_states: BTreeMap<String, bool>,
     alert_states: HashMap<&'static str, (&'static str, u64)>,
     clock_steps: Option<ClockStepTrack>,
+    windows: Option<WindowHistory>,
+    /// When each rule's raw condition started holding, for `for:` gating.
+    pending_since: HashMap<&'static str, Instant>,
+    /// Process start the `for:` timers belong to; `None` until the first successful scrape.
+    gate_started_at: Option<Option<f64>>,
 }
 
 /// What the shell has seen of `ratahq_clock_steps_total` (backward + forward) for one process
@@ -393,6 +414,175 @@ fn clock_stepped_state(
         "unknown"
     } else {
         "ok"
+    }
+}
+
+/// Counters the windowed rules read at one observation.
+#[derive(Clone, Debug)]
+struct WindowObservation {
+    at: Instant,
+    /// Selector total per `RULES` index; 0 for rules without a counter selector.
+    counters: Vec<u64>,
+    /// `(route, count, within_slow_threshold)` for routes exporting that bucket, sorted by route.
+    latency: Vec<(String, u64, u64)>,
+}
+
+impl WindowObservation {
+    fn from_metrics(metrics: &ProcessMetrics, now: Instant) -> Self {
+        let counters = RULES
+            .iter()
+            .map(|rule| match rule.eval {
+                Eval::Increase { selector, .. } | Eval::Rate { selector, .. } => {
+                    selector.total(metrics)
+                }
+                _ => 0,
+            })
+            .collect();
+        let mut latency: Vec<(String, u64, u64)> = metrics
+            .latency
+            .iter()
+            .filter_map(|view| {
+                view.within_slow_threshold
+                    .map(|within| (view.route.clone(), view.count, within))
+            })
+            .collect();
+        latency.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        Self {
+            at: now,
+            counters,
+            latency,
+        }
+    }
+
+    /// `(count, within_slow_threshold)` for `route`, if this observation exported it.
+    fn route(&self, route: &str) -> Option<(u64, u64)> {
+        self.latency
+            .binary_search_by(|(candidate, _, _)| candidate.as_str().cmp(route))
+            .ok()
+            .map(|index| (self.latency[index].1, self.latency[index].2))
+    }
+
+    /// No counter, and no route exported by both observations, went backwards since `previous`.
+    fn continues(&self, previous: &Self) -> bool {
+        self.counters
+            .iter()
+            .zip(&previous.counters)
+            .all(|(now, before)| now >= before)
+            && self.latency.iter().all(|(route, count, within)| {
+                previous
+                    .route(route)
+                    .is_none_or(|(before_count, before_within)| {
+                        *count >= before_count && *within >= before_within
+                    })
+            })
+    }
+}
+
+/// Observations of one `ratahq-api` incarnation (`ratahq_process_start_time_seconds`).
+#[derive(Debug)]
+struct WindowHistory {
+    started_at_unix_seconds: Option<f64>,
+    first_seen_unix_ms: u64,
+    observations: VecDeque<WindowObservation>,
+}
+
+impl WindowHistory {
+    /// The observation a `window` ending at `now` is measured from; `None` is an all-zero baseline.
+    ///
+    /// Mirrors [`clock_stepped_state`]: an increase between observations is stamped at the later
+    /// one, and counts present at the first observation count only if the process started within
+    /// the window. Otherwise the first observation is the baseline, so counts the shell cannot
+    /// place in time never fire.
+    fn baseline(&self, window: Duration, now: Instant) -> Option<&WindowObservation> {
+        if let Some(observed) = self
+            .observations
+            .iter()
+            .rev()
+            .find(|observation| now.saturating_duration_since(observation.at) >= window)
+        {
+            return Some(observed);
+        }
+        let started_within = self.started_at_unix_seconds.is_some_and(|started| {
+            self.first_seen_unix_ms as f64 / 1000.0 - started <= window.as_secs_f64()
+        });
+        if started_within {
+            None
+        } else {
+            self.observations.front()
+        }
+    }
+}
+
+/// Append one successful scrape to the incarnation's history, or start a new history on a new
+/// process start time or any counter decrease (as [`ClockStepTrack`] does).
+fn observe_windows(
+    history: &mut Option<WindowHistory>,
+    metrics: &ProcessMetrics,
+    now: Instant,
+    now_unix_ms: u64,
+) {
+    let observation = WindowObservation::from_metrics(metrics, now);
+    if let Some(existing) = history.as_mut()
+        && existing.started_at_unix_seconds == metrics.started_at_unix_seconds
+        && existing
+            .observations
+            .back()
+            .is_some_and(|newest| observation.continues(newest))
+    {
+        let observations = &mut existing.observations;
+        observations.push_back(observation);
+        while observations.len() > 1
+            && now.saturating_duration_since(observations[1].at) >= MAX_ALERT_WINDOW
+        {
+            observations.pop_front();
+        }
+        while observations.len() > MAX_WINDOW_OBSERVATIONS {
+            observations.pop_front();
+        }
+        return;
+    }
+    *history = Some(WindowHistory {
+        started_at_unix_seconds: metrics.started_at_unix_seconds,
+        first_seen_unix_ms: now_unix_ms,
+        observations: VecDeque::from([observation]),
+    });
+}
+
+/// History-based state of the windowed rule at `RULES[index]`.
+///
+/// - `Increase`: the selector total grew since the window baseline.
+/// - `Rate`: growth over the full window length (never the elapsed time since the baseline)
+///   exceeds `per_second`.
+/// - `SlowRequests`: some route served fewer than `quantile` of its window requests within
+///   [`SLOW_REQUEST_SECONDS`]. Under Prometheus bucket interpolation that is exactly when the
+///   quantile exceeds the bucket boundary; routes without that bucket never fire.
+fn windowed_state(history: &WindowHistory, index: usize, eval: Eval, now: Instant) -> &'static str {
+    let Some(current) = history.observations.back() else {
+        return "unknown";
+    };
+    let counter_delta = |window: Duration| {
+        let base = history
+            .baseline(window, now)
+            .map_or(0, |baseline| baseline.counters[index]);
+        current.counters[index].saturating_sub(base)
+    };
+    match eval {
+        Eval::Increase { window, .. } => firing(counter_delta(window) > 0),
+        Eval::Rate {
+            window, per_second, ..
+        } => firing(counter_delta(window) as f64 / window.as_secs_f64() > per_second),
+        Eval::SlowRequests { window, quantile } => {
+            let baseline = history.baseline(window, now);
+            firing(current.latency.iter().any(|(route, count, within)| {
+                let (base_count, base_within) = baseline
+                    .and_then(|observation| observation.route(route))
+                    .unwrap_or((0, 0));
+                let requests = count.saturating_sub(base_count);
+                let fast = within.saturating_sub(base_within);
+                requests > 0 && (fast as f64) < quantile * requests as f64
+            }))
+        }
+        _ => "unknown",
     }
 }
 
@@ -579,6 +769,10 @@ impl Console {
 }
 
 /// Evaluate, record transitions, cache, and return one sample. Runs under the sampler lock.
+///
+/// Raw states come from `evaluate_alerts`; `RataHQClockStepped` and the windowed rules are then
+/// replaced with history-based states, and every rule is gated by its `for:` duration before
+/// transitions are recorded.
 fn finish_sample(
     state: &mut SamplerState,
     activity: &Activity,
@@ -590,19 +784,29 @@ fn finish_sample(
     let mut evaluated = evaluate_alerts(&probes, &process);
     let clock_stepped =
         clock_stepped_state(&mut state.clock_steps, &process, now, observed_at_unix_ms);
-    for (rule, alert_state) in &mut evaluated {
-        if matches!(rule.eval, Eval::ClockStepped) {
-            *alert_state = clock_stepped;
+    if let Ok(metrics) = &process {
+        observe_windows(&mut state.windows, metrics, now, observed_at_unix_ms);
+    }
+    let windows = state.windows.as_ref().filter(|_| process.is_ok());
+    // `evaluate_alerts` preserves `RULES` order, so the index addresses the window counters.
+    for (index, (rule, alert_state)) in evaluated.iter_mut().enumerate() {
+        match rule.eval {
+            Eval::ClockStepped => *alert_state = clock_stepped,
+            Eval::Increase { .. } | Eval::Rate { .. } | Eval::SlowRequests { .. } => {
+                if let Some(history) = windows {
+                    *alert_state = windowed_state(history, index, rule.eval, now);
+                }
+            }
+            _ => {}
         }
     }
+    apply_for_durations(state, &process, &mut evaluated, now);
     record_transitions(activity, state, &probes, &process, &evaluated);
     let alerts = order_alerts(
         evaluated
             .into_iter()
             .map(|(rule, alert_state)| {
-                let since_unix_ms = (alert_state != "not-evaluated")
-                    .then(|| state.alert_states.get(rule.id).map(|(_, since)| *since))
-                    .flatten();
+                let since_unix_ms = state.alert_states.get(rule.id).map(|(_, since)| *since);
                 AlertView {
                     id: rule.id,
                     severity: rule.severity,
@@ -622,6 +826,36 @@ fn finish_sample(
     });
     state.cached = Some((Instant::now(), Arc::clone(&sample)));
     sample
+}
+
+/// Prometheus `for:` semantics: a raw `firing` state is reported as `pending` until the condition
+/// has held for the rule's `for_duration` on every sample since it began. Any other raw state
+/// (including missing input) resets the timer, and so does a new process start time.
+fn apply_for_durations(
+    state: &mut SamplerState,
+    process: &Result<ProcessMetrics, ProcessError>,
+    evaluated: &mut [(&'static Rule, &'static str)],
+    now: Instant,
+) {
+    if let Ok(metrics) = process {
+        if state
+            .gate_started_at
+            .is_some_and(|previous| previous != metrics.started_at_unix_seconds)
+        {
+            state.pending_since.clear();
+        }
+        state.gate_started_at = Some(metrics.started_at_unix_seconds);
+    }
+    for (rule, alert_state) in evaluated {
+        if *alert_state == "firing" {
+            let since = *state.pending_since.entry(rule.id).or_insert(now);
+            if now.saturating_duration_since(since) < rule.for_duration {
+                *alert_state = "pending";
+            }
+        } else {
+            state.pending_since.remove(rule.id);
+        }
+    }
 }
 
 /// Only if the sampler task itself panicked: an uncached, all-unreachable view.
@@ -710,9 +944,6 @@ fn record_transitions(
     }
     let now = now_unix_ms();
     for (rule, alert_state) in alerts {
-        if *alert_state == "not-evaluated" {
-            continue;
-        }
         let previous = state.alert_states.get(rule.id).map(|(s, _)| *s);
         if previous == Some(*alert_state) {
             continue;
@@ -741,42 +972,17 @@ fn record_transitions(
 async fn collect(
     targets: &SampleTargets,
 ) -> (Vec<ProbeView>, Result<ProcessMetrics, ProcessError>) {
-    let edge = {
-        let client = targets.client.clone();
-        let url = Arc::clone(&targets.edge_readyz);
-        tokio::task::spawn_blocking(move || probe(&client, "edge", &url))
-    };
-    let management = {
-        let client = targets.client.clone();
-        let url = Arc::clone(&targets.management_readyz);
-        tokio::task::spawn_blocking(move || probe(&client, "management", &url))
-    };
-    let metrics = {
-        let client = targets.client.clone();
-        let url = Arc::clone(&targets.metrics);
-        tokio::task::spawn_blocking(move || scrape(&client, &url))
-    };
-    let (edge, management, metrics) = tokio::join!(edge, management, metrics);
-    let unreachable = |target| ProbeView {
-        target,
-        state: "unreachable",
-        http_status: None,
-        latency_ms: None,
-    };
-    let probes = vec![
-        edge.unwrap_or_else(|_| unreachable("edge")),
-        management.unwrap_or_else(|_| unreachable("management")),
-    ];
-    let process = metrics.unwrap_or(Err(ProcessError {
-        code: "unreachable",
-        http_status: None,
-    }));
-    (probes, process)
+    let (edge, management, metrics) = tokio::join!(
+        probe(&targets.client, "edge", &targets.edge_readyz),
+        probe(&targets.client, "management", &targets.management_readyz),
+        scrape(&targets.client, &targets.metrics)
+    );
+    (vec![edge, management], metrics)
 }
 
-fn probe(client: &reqwest::blocking::Client, target: &'static str, url: &str) -> ProbeView {
+async fn probe(client: &reqwest::Client, target: &'static str, url: &str) -> ProbeView {
     let started = Instant::now();
-    match client.get(url).send() {
+    match client.get(url).send().await {
         Ok(response) => {
             let status = response.status();
             ProbeView {
@@ -799,8 +1005,8 @@ fn probe(client: &reqwest::blocking::Client, target: &'static str, url: &str) ->
     }
 }
 
-fn scrape(client: &reqwest::blocking::Client, url: &str) -> Result<ProcessMetrics, ProcessError> {
-    let response = client.get(url).send().map_err(|_| ProcessError {
+async fn scrape(client: &reqwest::Client, url: &str) -> Result<ProcessMetrics, ProcessError> {
+    let mut response = client.get(url).send().await.map_err(|_| ProcessError {
         code: "unreachable",
         http_status: None,
     })?;
@@ -823,15 +1029,14 @@ fn scrape(client: &reqwest::blocking::Client, url: &str) -> Result<ProcessMetric
         return Err(unparseable);
     }
     let mut body = Vec::new();
-    response
-        .take(MAX_METRICS_BYTES + 1)
-        .read_to_end(&mut body)
-        .map_err(|_| ProcessError {
-            code: "unreachable",
-            http_status,
-        })?;
-    if body.len() as u64 > MAX_METRICS_BYTES {
-        return Err(unparseable);
+    while let Some(chunk) = response.chunk().await.map_err(|_| ProcessError {
+        code: "unreachable",
+        http_status,
+    })? {
+        if body.len() as u64 + chunk.len() as u64 > MAX_METRICS_BYTES {
+            return Err(unparseable);
+        }
+        body.extend_from_slice(&chunk);
     }
     let text = std::str::from_utf8(&body).map_err(|_| unparseable)?;
     process_metrics(&parse_prometheus(text)).ok_or(unparseable)
@@ -1120,6 +1325,11 @@ fn latency_view(route: String, mut acc: HistogramAcc) -> LatencyView {
         (Some(sum), n) if n > 0 => finite(sum / n as f64),
         _ => None,
     };
+    let within_slow_threshold = acc
+        .buckets
+        .iter()
+        .find(|(le, _)| *le == SLOW_REQUEST_SECONDS)
+        .map(|(_, cumulative)| count(*cumulative));
     acc.buckets.retain(|(le, _)| le.is_finite());
     acc.buckets.sort_by(|a, b| a.0.total_cmp(&b.0));
     let p95_upper_bound_seconds = if total_count == 0 {
@@ -1136,6 +1346,7 @@ fn latency_view(route: String, mut acc: HistogramAcc) -> LatencyView {
         count: total_count,
         mean_seconds,
         p95_upper_bound_seconds,
+        within_slow_threshold,
     }
 }
 
@@ -1144,13 +1355,62 @@ fn latency_view(route: String, mut acc: HistogramAcc) -> LatencyView {
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug)]
+enum CounterSelector {
+    /// `ratahq_http_problems_total{code="a"}` for one code, `{code=~"a|b"}` for several.
+    ProblemCodes(&'static [&'static str]),
+    /// `ratahq_http_problems_total{code=~".*<suffix>"}`; PromQL label regexes are fully anchored.
+    ProblemCodeSuffix(&'static str),
+    /// `ratahq_http_requests_total{status=~"5.."}`.
+    ServerErrorStatus,
+}
+
+impl CounterSelector {
+    /// Sum of the selected series; an absent series contributes 0.
+    fn total(self, metrics: &ProcessMetrics) -> u64 {
+        match self {
+            Self::ProblemCodes(codes) => metrics
+                .problems
+                .iter()
+                .filter(|problem| codes.contains(&problem.code.as_str()))
+                .fold(0, |sum, problem| sum.saturating_add(problem.count)),
+            Self::ProblemCodeSuffix(suffix) => metrics
+                .problems
+                .iter()
+                .filter(|problem| problem.code.ends_with(suffix))
+                .fold(0, |sum, problem| sum.saturating_add(problem.count)),
+            Self::ServerErrorStatus => metrics
+                .requests
+                .iter()
+                .filter(|request| (500..=599).contains(&request.status))
+                .fold(0, |sum, request| sum.saturating_add(request.count)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 enum Eval {
     TargetDown,
     Gauge(&'static str),
     ClockStepped,
     ClockDrifting,
     EdgeNotReady,
-    NotEvaluated,
+    /// `increase(<selector>[window]) > 0`
+    Increase {
+        selector: CounterSelector,
+        window: Duration,
+    },
+    /// `sum(rate(<selector>[window])) > per_second`, as window delta / full window seconds.
+    Rate {
+        selector: CounterSelector,
+        window: Duration,
+        per_second: f64,
+    },
+    /// `histogram_quantile(quantile, sum by (le, route)
+    /// (rate(ratahq_http_request_duration_seconds_bucket[window]))) > SLOW_REQUEST_SECONDS`
+    SlowRequests {
+        window: Duration,
+        quantile: f64,
+    },
 }
 
 #[derive(Debug)]
@@ -1159,6 +1419,8 @@ pub struct Rule {
     pub severity: &'static str,
     pub summary: &'static str,
     pub runbook: Option<&'static str>,
+    /// `for:` in `alerts.yaml`: how long the condition must hold before the rule fires.
+    pub for_duration: Duration,
     eval: Eval,
 }
 
@@ -1168,17 +1430,15 @@ const RUNBOOK_DATABASE: &str =
 const RUNBOOK_INCIDENT: &str =
     "operations/production-consumer-v1.md#conflict-poison-and-incident-response";
 const RUNBOOK_ROTATION: &str = "operations/production-consumer-v1.md#rotation-and-revocation";
-const RUNBOOK_CONTEXTUAL: &str =
-    "operations/production-consumer-v1.md#deferred-contextual-orientation-release-authority";
 
-/// Mirror of `deploy/observability/alerts.yaml` plus the shell-only edge rule. Rules that need
-/// `rate()`/`increase()`/`absent()` windows are listed as `not-evaluated`.
+/// Mirror of `deploy/observability/alerts.yaml` plus the shell-only edge rule.
 pub static RULES: &[Rule] = &[
     Rule {
         id: "RataHQTargetDown",
         severity: "page",
         summary: "RataHQ process is not scrapeable",
         runbook: Some(RUNBOOK_STEADY),
+        for_duration: Duration::from_secs(60),
         eval: Eval::TargetDown,
     },
     Rule {
@@ -1186,6 +1446,7 @@ pub static RULES: &[Rule] = &[
         severity: "page",
         summary: "RataHQ has withdrawn from readiness",
         runbook: Some(RUNBOOK_STEADY),
+        for_duration: Duration::from_secs(120),
         eval: Eval::Gauge("accepting"),
     },
     Rule {
@@ -1193,6 +1454,7 @@ pub static RULES: &[Rule] = &[
         severity: "page",
         summary: "RataHQ cannot verify its PostgreSQL runtime posture",
         runbook: Some(RUNBOOK_DATABASE),
+        for_duration: Duration::from_secs(60),
         eval: Eval::Gauge("database"),
     },
     Rule {
@@ -1200,6 +1462,7 @@ pub static RULES: &[Rule] = &[
         severity: "page",
         summary: "RataHQ owning service is poisoned; the process is exiting for supervisor restart",
         runbook: Some(RUNBOOK_INCIDENT),
+        for_duration: Duration::ZERO,
         eval: Eval::Gauge("service"),
     },
     Rule {
@@ -1207,6 +1470,7 @@ pub static RULES: &[Rule] = &[
         severity: "page",
         summary: "Host wall clock stepped beyond tolerance",
         runbook: Some(RUNBOOK_STEADY),
+        for_duration: Duration::ZERO,
         eval: Eval::ClockStepped,
     },
     Rule {
@@ -1214,6 +1478,7 @@ pub static RULES: &[Rule] = &[
         severity: "warn",
         summary: "Wall clock is drifting against the monotonic clock",
         runbook: None,
+        for_duration: Duration::from_secs(300),
         eval: Eval::ClockDrifting,
     },
     Rule {
@@ -1221,6 +1486,7 @@ pub static RULES: &[Rule] = &[
         severity: "page",
         summary: "The shell cannot reach a ready public API edge",
         runbook: None,
+        for_duration: Duration::ZERO,
         eval: Eval::EdgeNotReady,
     },
     Rule {
@@ -1228,84 +1494,115 @@ pub static RULES: &[Rule] = &[
         severity: "warn",
         summary: "Sustained client authentication refusals",
         runbook: Some(RUNBOOK_ROTATION),
-        eval: Eval::NotEvaluated,
+        for_duration: Duration::from_secs(600),
+        eval: Eval::Rate {
+            selector: CounterSelector::ProblemCodes(&["invalid-client", "invalid-token"]),
+            window: WINDOW_5M,
+            per_second: 1.0,
+        },
     },
     Rule {
         id: "RataHQAuthorizationOrIsolationRefusals",
         severity: "warn",
         summary: "Sustained authorization, revoked-authority or cross-tenant read refusals",
         runbook: Some(RUNBOOK_INCIDENT),
-        eval: Eval::NotEvaluated,
+        for_duration: Duration::from_secs(600),
+        eval: Eval::Rate {
+            selector: CounterSelector::ProblemCodes(&[
+                "access-denied",
+                "access_token_scope_insufficient",
+                "workload_authority_revoked",
+                "operation-not-found",
+            ]),
+            window: WINDOW_5M,
+            per_second: 0.2,
+        },
     },
     Rule {
         id: "RataHQStaleAuthorityRefusals",
         severity: "warn",
         summary: "Sustained stale-authority refusals; a caller is retrying with outdated epochs",
         runbook: Some(RUNBOOK_ROTATION),
-        eval: Eval::NotEvaluated,
+        for_duration: Duration::from_secs(600),
+        eval: Eval::Rate {
+            selector: CounterSelector::ProblemCodes(&[
+                "workload_authority_stale",
+                "client-lifecycle-stale",
+                "idempotency-window-stale",
+            ]),
+            window: WINDOW_5M,
+            per_second: 0.1,
+        },
     },
     Rule {
         id: "RataHQIdempotencyConflicts",
         severity: "warn",
         summary: "A caller reused an idempotency key with a different request",
         runbook: Some(RUNBOOK_INCIDENT),
-        eval: Eval::NotEvaluated,
+        for_duration: Duration::ZERO,
+        eval: Eval::Increase {
+            selector: CounterSelector::ProblemCodes(&["idempotency-conflict"]),
+            window: WINDOW_15M,
+        },
     },
     Rule {
         id: "RataHQCapacityExhausted",
         severity: "page",
         summary: "Retention-bounded capacity is exhausted",
         runbook: None,
-        eval: Eval::NotEvaluated,
+        for_duration: Duration::ZERO,
+        eval: Eval::Increase {
+            selector: CounterSelector::ProblemCodeSuffix("-capacity-exhausted"),
+            window: WINDOW_5M,
+        },
     },
     Rule {
         id: "RataHQRequestSizeRefusals",
         severity: "warn",
         summary: "Sustained oversized-request refusals",
         runbook: None,
-        eval: Eval::NotEvaluated,
+        for_duration: Duration::from_secs(600),
+        eval: Eval::Rate {
+            selector: CounterSelector::ProblemCodes(&["payload-too-large"]),
+            window: WINDOW_5M,
+            per_second: 0.5,
+        },
     },
     Rule {
         id: "RataHQDependencyUnavailable",
         severity: "page",
         summary: "Consumer requests are failing on a backend dependency",
         runbook: None,
-        eval: Eval::NotEvaluated,
+        for_duration: Duration::from_secs(120),
+        // `sum(rate(...)) > 0`: over the fixed window this is any increase.
+        eval: Eval::Rate {
+            selector: CounterSelector::ProblemCodes(&["dependency-unavailable"]),
+            window: WINDOW_5M,
+            per_second: 0.0,
+        },
     },
     Rule {
         id: "RataHQServerErrors",
         severity: "page",
         summary: "RataHQ is returning 5xx responses",
         runbook: None,
-        eval: Eval::NotEvaluated,
+        for_duration: Duration::from_secs(300),
+        eval: Eval::Rate {
+            selector: CounterSelector::ServerErrorStatus,
+            window: WINDOW_5M,
+            per_second: 0.0,
+        },
     },
     Rule {
         id: "RataHQSlowRequests",
         severity: "warn",
         summary: "p99 latency above one second on a route",
         runbook: None,
-        eval: Eval::NotEvaluated,
-    },
-    Rule {
-        id: "RataHQContextualProbeMissing",
-        severity: "warn",
-        summary: "No synthetic probe is asserting contextual-orientation abstention",
-        runbook: Some(RUNBOOK_CONTEXTUAL),
-        eval: Eval::NotEvaluated,
-    },
-    Rule {
-        id: "RataHQContextualProbeViolation",
-        severity: "page",
-        summary: "Synthetic probe observed a non-abstaining contextual orientation response",
-        runbook: Some(RUNBOOK_CONTEXTUAL),
-        eval: Eval::NotEvaluated,
-    },
-    Rule {
-        id: "RataHQContextualProbeStale",
-        severity: "warn",
-        summary: "Contextual abstention probe is stale",
-        runbook: Some(RUNBOOK_CONTEXTUAL),
-        eval: Eval::NotEvaluated,
+        for_duration: Duration::from_secs(600),
+        eval: Eval::SlowRequests {
+            window: WINDOW_5M,
+            quantile: 0.99,
+        },
     },
 ];
 
@@ -1313,9 +1610,10 @@ fn firing(condition: bool) -> &'static str {
     if condition { "firing" } else { "ok" }
 }
 
-/// Stateless evaluation of one observation. `RataHQClockStepped` here only reports whether any
-/// step has been counted since the process started; [`Console::sample`] replaces it with the
-/// windowed state from `clock_stepped_state` before anything reaches a caller.
+/// Stateless evaluation of one observation, without `for:` gating. `RataHQClockStepped` here only
+/// reports whether any step has been counted since the process started, and the windowed rules
+/// (`increase`/`rate`/`histogram_quantile`) are `unknown` because this path has no history;
+/// `finish_sample` replaces both with history-based states before anything reaches a caller.
 pub fn evaluate_alerts(
     probes: &[ProbeView],
     process: &Result<ProcessMetrics, ProcessError>,
@@ -1343,28 +1641,29 @@ pub fn evaluate_alerts(
                 },
                 Eval::ClockDrifting => metrics
                     .and_then(|m| m.clock_drift_seconds)
-                    .map_or("unknown", |drift| firing(drift.abs() > 0.5)),
+                    .map_or("unknown", |drift| firing(drift.abs() > CLOCK_DRIFT_SECONDS)),
                 Eval::EdgeNotReady => firing(
                     probes
                         .iter()
                         .find(|probe| probe.target == "edge")
                         .is_none_or(|probe| probe.state != "ready"),
                 ),
-                Eval::NotEvaluated => "not-evaluated",
+                Eval::Increase { .. } | Eval::Rate { .. } | Eval::SlowRequests { .. } => "unknown",
             };
             (rule, state)
         })
         .collect()
 }
 
-/// Firing page, firing warn, unknown, ok, not-evaluated; stable within each group.
+/// Firing page, firing warn, pending, unknown, ok; stable within each group.
 fn order_alerts(mut alerts: Vec<AlertView>) -> Vec<AlertView> {
     alerts.sort_by_key(|alert| match (alert.state, alert.severity) {
         ("firing", "page") => 0,
         ("firing", _) => 1,
-        ("unknown", _) => 2,
-        ("ok", _) => 3,
-        _ => 4,
+        ("pending", _) => 2,
+        ("unknown", _) => 3,
+        ("ok", _) => 4,
+        _ => 5,
     });
     alerts
 }
@@ -1483,7 +1782,10 @@ ratahq_http_request_duration_seconds_count{route="/slow"} 10
         assert_eq!(states["RataHQClockStepped"], "firing");
         assert_eq!(states["RataHQClockDrifting"], "ok");
         assert_eq!(states["ShellEdgeNotReady"], "ok");
-        assert_eq!(states["RataHQServerErrors"], "not-evaluated");
+        assert_eq!(
+            states["RataHQServerErrors"], "unknown",
+            "no window history here"
+        );
 
         let down: HashMap<_, _> = evaluate_alerts(
             &[],
@@ -1502,27 +1804,254 @@ ratahq_http_request_duration_seconds_count{route="/slow"} 10
         assert_eq!(down["ShellEdgeNotReady"], "firing");
     }
 
-    #[test]
-    fn alert_rule_table_covers_alerts_yaml() {
+    /// One `- alert:` block of `alerts.yaml`.
+    struct YamlRule<'a> {
+        id: &'a str,
+        expr: String,
+        severity: &'a str,
+        runbook: Option<&'a str>,
+        for_duration: Duration,
+    }
+
+    fn normalize_expr(expr: &str) -> String {
+        expr.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    fn parse_for(id: &str, value: &str) -> Duration {
+        let (number, unit) = value.split_at(value.len().saturating_sub(1));
+        let number: u64 = number
+            .parse()
+            .unwrap_or_else(|_| panic!("{id}: unsupported for: {value:?}"));
+        match unit {
+            "s" => Duration::from_secs(number),
+            "m" => Duration::from_secs(number * 60),
+            "h" => Duration::from_secs(number * 3600),
+            _ => panic!("{id}: unsupported for: {value:?}"),
+        }
+    }
+
+    fn parse_alerts_yaml(yaml: &str) -> Vec<YamlRule<'_>> {
+        let mut blocks: Vec<(&str, Vec<&str>)> = Vec::new();
+        for line in yaml.lines() {
+            if let Some(id) = line.trim().strip_prefix("- alert:") {
+                blocks.push((id.trim(), Vec::new()));
+            } else if let Some((_, body)) = blocks.last_mut() {
+                body.push(line);
+            }
+        }
+        let indent = |line: &str| line.len() - line.trim_start().len();
+        blocks
+            .into_iter()
+            .map(|(id, body)| {
+                let (mut expr, mut severity, mut runbook, mut for_duration) =
+                    (None, None, None, None);
+                let mut index = 0;
+                while index < body.len() {
+                    let line = body[index];
+                    let trimmed = line.trim();
+                    index += 1;
+                    if trimmed.starts_with('#') {
+                        continue;
+                    }
+                    if let Some(value) = trimmed.strip_prefix("expr:") {
+                        let value = value.trim();
+                        if matches!(value, "|" | "|-" | ">") {
+                            let mut parts = Vec::new();
+                            while index < body.len()
+                                && !body[index].trim().is_empty()
+                                && indent(body[index]) > indent(line)
+                            {
+                                parts.push(body[index].trim());
+                                index += 1;
+                            }
+                            expr = Some(normalize_expr(&parts.join(" ")));
+                        } else {
+                            expr = Some(normalize_expr(value));
+                        }
+                    } else if let Some(value) = trimmed.strip_prefix("severity:") {
+                        severity = Some(value.trim());
+                    } else if let Some(value) = trimmed.strip_prefix("runbook:") {
+                        runbook = Some(value.trim());
+                    } else if let Some(value) = trimmed.strip_prefix("for:") {
+                        for_duration = Some(parse_for(id, value.trim()));
+                    }
+                }
+                YamlRule {
+                    id,
+                    expr: expr.unwrap_or_else(|| panic!("{id}: no expr")),
+                    severity: severity.unwrap_or_else(|| panic!("{id}: no severity")),
+                    runbook,
+                    for_duration: for_duration.unwrap_or_else(|| panic!("{id}: no for")),
+                }
+            })
+            .collect()
+    }
+
+    fn promql_window(window: Duration) -> String {
+        let secs = window.as_secs();
+        assert_eq!(secs % 60, 0, "window {window:?} is not whole minutes");
+        format!("{}m", secs / 60)
+    }
+
+    fn promql_selector(selector: CounterSelector) -> String {
+        match selector {
+            CounterSelector::ProblemCodes([code]) => {
+                format!("ratahq_http_problems_total{{code=\"{code}\"}}")
+            }
+            CounterSelector::ProblemCodes(codes) => format!(
+                "ratahq_http_problems_total{{code=~\"{}\"}}",
+                codes.join("|")
+            ),
+            CounterSelector::ProblemCodeSuffix(suffix) => {
+                format!("ratahq_http_problems_total{{code=~\".*{suffix}\"}}")
+            }
+            CounterSelector::ServerErrorStatus => {
+                "ratahq_http_requests_total{status=~\"5..\"}".to_owned()
+            }
+        }
+    }
+
+    /// The PromQL a rule's evaluator implements, rendered from the evaluator's own constants.
+    fn promql(eval: Eval) -> Option<String> {
+        Some(match eval {
+            Eval::TargetDown => "up{job=\"ratahq\"} == 0".to_owned(),
+            Eval::Gauge(component) => format!("ratahq_readiness{{component=\"{component}\"}} == 0"),
+            Eval::ClockStepped => format!(
+                "increase(ratahq_clock_steps_total[{}]) > 0",
+                promql_window(CLOCK_STEP_WINDOW)
+            ),
+            Eval::ClockDrifting => {
+                format!("abs(ratahq_clock_drift_seconds) > {CLOCK_DRIFT_SECONDS}")
+            }
+            Eval::Increase { selector, window } => format!(
+                "increase({}[{}]) > 0",
+                promql_selector(selector),
+                promql_window(window)
+            ),
+            Eval::Rate {
+                selector,
+                window,
+                per_second,
+            } => format!(
+                "sum(rate({}[{}])) > {per_second}",
+                promql_selector(selector),
+                promql_window(window)
+            ),
+            Eval::SlowRequests { window, quantile } => format!(
+                "histogram_quantile({quantile}, sum by (le, route) \
+                 (rate(ratahq_http_request_duration_seconds_bucket[{}]))) > {SLOW_REQUEST_SECONDS}",
+                promql_window(window)
+            ),
+            Eval::EdgeNotReady => return None,
+        })
+    }
+
+    /// Every difference between `alerts.yaml` and `RULES`, one `"<alert id>: ..."` message each.
+    fn alerts_yaml_mismatches(yaml: &str) -> Vec<String> {
+        let parsed = parse_alerts_yaml(yaml);
+        assert!(!parsed.is_empty(), "no alerts parsed");
+        let mut mismatches = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for rule in &parsed {
+            if !seen.insert(rule.id) {
+                mismatches.push(format!("{}: duplicate alert id", rule.id));
+            }
+        }
+        for rule in RULES.iter().filter(|rule| !rule.id.starts_with("Shell")) {
+            if !seen.contains(rule.id) {
+                mismatches.push(format!("{}: in RULES but not alerts.yaml", rule.id));
+            }
+        }
+        for yaml_rule in &parsed {
+            let id = yaml_rule.id;
+            let Some(rule) = RULES.iter().find(|rule| rule.id == id) else {
+                mismatches.push(format!("{id}: in alerts.yaml but not RULES"));
+                continue;
+            };
+            if rule.severity != yaml_rule.severity {
+                mismatches.push(format!(
+                    "{id}: severity {} != {}",
+                    rule.severity, yaml_rule.severity
+                ));
+            }
+            if rule.runbook != yaml_rule.runbook {
+                mismatches.push(format!(
+                    "{id}: runbook {:?} != {:?}",
+                    rule.runbook, yaml_rule.runbook
+                ));
+            }
+            if rule.for_duration != yaml_rule.for_duration {
+                mismatches.push(format!(
+                    "{id}: for {:?} != {:?}",
+                    rule.for_duration, yaml_rule.for_duration
+                ));
+            }
+            match promql(rule.eval) {
+                Some(expr) if expr != yaml_rule.expr => {
+                    mismatches.push(format!("{id}: expr {expr:?} != {:?}", yaml_rule.expr));
+                }
+                Some(_) => {}
+                None => mismatches.push(format!(
+                    "{id}: no shell evaluator for YAML expression {:?}",
+                    yaml_rule.expr
+                )),
+            }
+        }
+        mismatches
+    }
+
+    fn alerts_yaml() -> String {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../deploy/observability/alerts.yaml");
-        let yaml = std::fs::read_to_string(path).unwrap();
-        let yaml_ids: Vec<&str> = yaml
-            .lines()
-            .filter_map(|line| line.trim().strip_prefix("- alert:"))
-            .map(str::trim)
-            .collect();
-        assert!(!yaml_ids.is_empty());
-        let table_ids: Vec<&str> = RULES
-            .iter()
-            .map(|rule| rule.id)
-            .filter(|id| !id.starts_with("Shell"))
-            .collect();
-        let mut sorted_yaml = yaml_ids.clone();
-        sorted_yaml.sort_unstable();
-        let mut sorted_table = table_ids.clone();
-        sorted_table.sort_unstable();
-        assert_eq!(sorted_table, sorted_yaml);
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    #[test]
+    fn alert_rule_table_covers_alerts_yaml() {
+        let mismatches = alerts_yaml_mismatches(&alerts_yaml());
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    #[test]
+    fn alerts_yaml_drift_is_detected() {
+        let yaml = alerts_yaml();
+        let capacity = yaml.find("- alert: RataHQCapacityExhausted").unwrap();
+        let (head, tail) = yaml.split_at(capacity);
+        let variants = [
+            (
+                yaml.replacen(
+                    r#"sum(rate(ratahq_http_requests_total{status=~"5.."}[5m])) > 0"#,
+                    r#"sum(rate(ratahq_http_requests_total{status=~"5.."}[5m])) > 1"#,
+                    1,
+                ),
+                "RataHQServerErrors",
+            ),
+            (
+                yaml.replacen(
+                    r#"increase(ratahq_http_problems_total{code="idempotency-conflict"}[15m])"#,
+                    r#"increase(ratahq_http_problems_total{code="idempotency-conflict"}[5m])"#,
+                    1,
+                ),
+                "RataHQIdempotencyConflicts",
+            ),
+            (
+                format!(
+                    "{head}{}",
+                    tail.replacen("severity: page", "severity: warn", 1)
+                ),
+                "RataHQCapacityExhausted",
+            ),
+        ];
+        for (variant, id) in variants {
+            assert_ne!(variant, yaml, "{id}: the variant must change the file");
+            let mismatches = alerts_yaml_mismatches(&variant);
+            assert!(
+                mismatches
+                    .iter()
+                    .any(|message| message.starts_with(&format!("{id}:"))),
+                "{id}: {mismatches:#?}"
+            );
+        }
     }
 
     #[test]
@@ -1793,6 +2322,450 @@ ratahq_http_request_duration_seconds_count{route="/slow"} 10
                 alert: "RataHQClockStepped",
                 from: "ok",
                 to: "firing"
+            }
+        )));
+    }
+
+    const WINDOWED: [&str; 9] = [
+        "RataHQAuthenticationRefusalSurge",
+        "RataHQAuthorizationOrIsolationRefusals",
+        "RataHQStaleAuthorityRefusals",
+        "RataHQIdempotencyConflicts",
+        "RataHQCapacityExhausted",
+        "RataHQRequestSizeRefusals",
+        "RataHQDependencyUnavailable",
+        "RataHQServerErrors",
+        "RataHQSlowRequests",
+    ];
+    const OLD_START: Option<f64> = Some(NOW_UNIX_S - 86_400.0);
+
+    /// Drives `finish_sample` on a simulated clock: `secs` after `t0` and after `NOW_UNIX_MS`.
+    struct Harness {
+        state: SamplerState,
+        activity: Activity,
+        t0: Instant,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            Self {
+                state: SamplerState::default(),
+                activity: Activity::default(),
+                t0: Instant::now(),
+            }
+        }
+
+        fn sample(
+            &mut self,
+            secs: u64,
+            process: Result<ProcessMetrics, ProcessError>,
+        ) -> HashMap<&'static str, &'static str> {
+            let probes = vec![ProbeView {
+                target: "edge",
+                state: "ready",
+                http_status: Some(200),
+                latency_ms: Some(1),
+            }];
+            let sample = finish_sample(
+                &mut self.state,
+                &self.activity,
+                probes,
+                process,
+                self.t0 + Duration::from_secs(secs),
+                NOW_UNIX_MS + secs * 1000,
+            );
+            sample
+                .alerts
+                .iter()
+                .map(|alert| (alert.id, alert.state))
+                .collect()
+        }
+
+        fn alert_states(
+            &mut self,
+            secs: u64,
+            metrics: ProcessMetrics,
+        ) -> HashMap<&'static str, &'static str> {
+            self.sample(secs, Ok(metrics))
+        }
+    }
+
+    /// Healthy gauges, the given problem counts, and `server_errors` 500 responses.
+    fn counters(
+        started: Option<f64>,
+        problems: &[(&str, u64)],
+        server_errors: u64,
+    ) -> ProcessMetrics {
+        ProcessMetrics {
+            started_at_unix_seconds: started,
+            components: ["accepting", "database", "service", "clock"]
+                .into_iter()
+                .map(|name| ComponentView {
+                    name: name.to_owned(),
+                    healthy: true,
+                })
+                .collect(),
+            requests: vec![RequestCount {
+                route: "/r".to_owned(),
+                method: "POST".to_owned(),
+                status: 500,
+                count: server_errors,
+            }],
+            problems: problems
+                .iter()
+                .map(|(code, count)| ProblemCount {
+                    code: (*code).to_owned(),
+                    count: *count,
+                })
+                .collect(),
+            ..ProcessMetrics::default()
+        }
+    }
+
+    #[test]
+    fn increase_rules_fire_on_an_observed_increase_and_clear_after_their_window() {
+        let metrics = |n: u64| {
+            counters(
+                OLD_START,
+                &[
+                    ("idempotency-conflict", 3 + n),
+                    ("access-token-capacity-exhausted", 2 + n),
+                    ("dependency-unavailable", 4 + n),
+                ],
+                7 + n,
+            )
+        };
+        let mut h = Harness::new();
+        let first = h.alert_states(0, metrics(0));
+        for id in [
+            "RataHQIdempotencyConflicts",
+            "RataHQCapacityExhausted",
+            "RataHQDependencyUnavailable",
+            "RataHQServerErrors",
+        ] {
+            assert_eq!(first[id], "ok", "{id}: counts before the first observation");
+        }
+        let mut server_errors = Vec::new();
+        for secs in (15..=915).step_by(15) {
+            let states = h.alert_states(secs, metrics(1));
+            server_errors.push(states["RataHQServerErrors"]);
+            match secs {
+                15 => {
+                    assert_eq!(states["RataHQIdempotencyConflicts"], "firing");
+                    assert_eq!(states["RataHQCapacityExhausted"], "firing");
+                    assert_eq!(states["RataHQDependencyUnavailable"], "pending");
+                    assert_eq!(states["RataHQServerErrors"], "pending");
+                }
+                120 => assert_eq!(states["RataHQDependencyUnavailable"], "pending"),
+                135 => {
+                    assert_eq!(states["RataHQDependencyUnavailable"], "firing", "held 2m");
+                    assert_eq!(states["RataHQServerErrors"], "pending");
+                }
+                300 => assert_eq!(states["RataHQCapacityExhausted"], "firing"),
+                315 => {
+                    assert_eq!(states["RataHQCapacityExhausted"], "ok");
+                    assert_eq!(states["RataHQDependencyUnavailable"], "ok");
+                    assert_eq!(states["RataHQServerErrors"], "ok");
+                    assert_eq!(states["RataHQIdempotencyConflicts"], "firing", "15m window");
+                }
+                900 => assert_eq!(states["RataHQIdempotencyConflicts"], "firing"),
+                915 => assert_eq!(states["RataHQIdempotencyConflicts"], "ok"),
+                _ => {}
+            }
+        }
+        assert!(
+            !server_errors.contains(&"firing"),
+            "one 5xx is shorter than RataHQServerErrors' for: 5m: {server_errors:?}"
+        );
+
+        let mut unselected = metrics(1);
+        unselected.problems.push(ProblemCount {
+            code: "unregistered".to_owned(),
+            count: 1000,
+        });
+        unselected.requests.push(RequestCount {
+            route: "/r".to_owned(),
+            method: "GET".to_owned(),
+            status: 404,
+            count: 1000,
+        });
+        let states = h.alert_states(930, unselected);
+        for id in WINDOWED {
+            assert_eq!(states[id], "ok", "{id}: series outside its selector");
+        }
+    }
+
+    const RATE_RULES: [&str; 4] = [
+        "RataHQAuthenticationRefusalSurge",
+        "RataHQAuthorizationOrIsolationRefusals",
+        "RataHQStaleAuthorityRefusals",
+        "RataHQRequestSizeRefusals",
+    ];
+
+    fn problem_metrics(counts: &BTreeMap<&str, u64>) -> ProcessMetrics {
+        let problems: Vec<(&str, u64)> = counts.iter().map(|(code, n)| (*code, *n)).collect();
+        counters(OLD_START, &problems, 0)
+    }
+
+    #[test]
+    fn rate_rules_fire_only_above_their_five_minute_budget_and_after_ten_minutes() {
+        let mut counts: BTreeMap<&'static str, u64> = BTreeMap::new();
+        let add = |counts: &mut BTreeMap<&'static str, u64>, adds: &[(&'static str, u64)]| {
+            for (code, n) in adds {
+                *counts.entry(*code).or_insert(0) += n;
+            }
+        };
+        let mut h = Harness::new();
+        h.alert_states(0, problem_metrics(&counts));
+        // Exactly each budget over 5m: 1/s, 0.2/s, 0.1/s, 0.5/s.
+        add(
+            &mut counts,
+            &[
+                ("invalid-client", 200),
+                ("invalid-token", 100),
+                ("access-denied", 60),
+                ("workload_authority_stale", 30),
+                ("payload-too-large", 150),
+            ],
+        );
+        let states = h.alert_states(15, problem_metrics(&counts));
+        for id in RATE_RULES {
+            assert_eq!(states[id], "ok", "{id}: at the budget is not above it");
+        }
+        add(
+            &mut counts,
+            &[
+                ("invalid-token", 1),
+                ("operation-not-found", 1),
+                ("workload_authority_stale", 1),
+                ("payload-too-large", 1),
+            ],
+        );
+        let states = h.alert_states(30, problem_metrics(&counts));
+        for id in RATE_RULES {
+            assert_eq!(states[id], "pending", "{id}: one over the budget");
+        }
+        // A spike that leaves the window before for: 10m elapses never fires.
+        for secs in (45..=900).step_by(15) {
+            let states = h.alert_states(secs, problem_metrics(&counts));
+            let expected = if secs <= 300 { "pending" } else { "ok" };
+            for id in RATE_RULES {
+                assert_eq!(states[id], expected, "{id} at {secs}s");
+            }
+        }
+
+        // Sustained above every budget: pending first, firing 10m later.
+        let mut counts: BTreeMap<&'static str, u64> = BTreeMap::new();
+        let mut h = Harness::new();
+        h.alert_states(0, problem_metrics(&counts));
+        let mut first_pending: HashMap<&str, u64> = HashMap::new();
+        let mut first_firing: HashMap<&str, u64> = HashMap::new();
+        for secs in (15..=1200).step_by(15) {
+            add(
+                &mut counts,
+                &[
+                    ("invalid-client", 16),
+                    ("workload_authority_revoked", 4),
+                    ("client-lifecycle-stale", 2),
+                    ("payload-too-large", 8),
+                ],
+            );
+            let states = h.alert_states(secs, problem_metrics(&counts));
+            for id in RATE_RULES {
+                match states[id] {
+                    "ok" => assert!(!first_pending.contains_key(id), "{id} at {secs}s"),
+                    "pending" => {
+                        assert!(!first_firing.contains_key(id), "{id} at {secs}s");
+                        first_pending.entry(id).or_insert(secs);
+                    }
+                    "firing" => {
+                        assert!(first_pending.contains_key(id), "{id} skipped pending");
+                        first_firing.entry(id).or_insert(secs);
+                    }
+                    other => panic!("{id} at {secs}s: {other}"),
+                }
+            }
+        }
+        for id in RATE_RULES {
+            assert!(
+                first_firing[id] >= first_pending[id] + 600,
+                "{id}: pending {} firing {}",
+                first_pending[id],
+                first_firing[id]
+            );
+        }
+        let states = h.alert_states(1200, problem_metrics(&counts));
+        for id in RATE_RULES {
+            assert_eq!(states[id], "firing", "{id}");
+        }
+    }
+
+    /// Exposition text for healthy gauges and per-route duration histograms
+    /// `(route, count, count within le="1")`; `None` omits the `le="1"` bucket.
+    fn latency_metrics(started: f64, routes: &[(&str, u64, Option<u64>)]) -> ProcessMetrics {
+        let mut text = format!("ratahq_process_start_time_seconds {started}\n");
+        for component in ["accepting", "database", "service", "clock"] {
+            text.push_str(&format!(
+                "ratahq_readiness{{component=\"{component}\"}} 1\n"
+            ));
+        }
+        for (route, count, within) in routes {
+            let bucket = |le: &str, value: u64| {
+                format!(
+                    "ratahq_http_request_duration_seconds_bucket{{route=\"{route}\",le=\"{le}\"}} {value}\n"
+                )
+            };
+            text.push_str(&bucket("0.5", within.unwrap_or(0)));
+            if let Some(within) = within {
+                text.push_str(&bucket("1", *within));
+            }
+            text.push_str(&bucket("+Inf", *count));
+            text.push_str(&format!(
+                "ratahq_http_request_duration_seconds_count{{route=\"{route}\"}} {count}\n"
+            ));
+        }
+        process_metrics(&parse_prometheus(&text)).unwrap()
+    }
+
+    #[test]
+    fn slow_requests_fire_when_more_than_one_percent_of_a_route_exceeds_one_second() {
+        let old = NOW_UNIX_S - 86_400.0;
+        let parsed = latency_metrics(old, &[("/slow", 100, Some(97))]);
+        assert_eq!(parsed.latency[0].within_slow_threshold, Some(97));
+        let json = serde_json::to_value(&parsed.latency[0]).unwrap();
+        assert!(json.get("within_slow_threshold").is_none(), "{json}");
+
+        let slow = |h: &mut Harness, secs: u64, count: u64, within: u64| {
+            let metrics = latency_metrics(
+                old,
+                &[("/fast", 50, Some(50)), ("/slow", count, Some(within))],
+            );
+            h.alert_states(secs, metrics)["RataHQSlowRequests"]
+        };
+        let mut h = Harness::new();
+        assert_eq!(slow(&mut h, 0, 100, 100), "ok");
+        assert_eq!(slow(&mut h, 15, 200, 199), "ok", "exactly 99% within 1s");
+        assert_eq!(
+            slow(&mut h, 30, 300, 297),
+            "pending",
+            "197 of 200 within 1s"
+        );
+        let mut first_firing = None;
+        for step in 1..=45 {
+            let secs = 30 + step * 15;
+            let state = slow(&mut h, secs, 300 + step * 100, 297 + step * 97);
+            if state == "firing" {
+                first_firing.get_or_insert(secs);
+            } else {
+                assert_eq!(state, "pending", "at {secs}s");
+            }
+        }
+        assert_eq!(
+            first_firing,
+            Some(630),
+            "10m after the first pending sample"
+        );
+
+        // No le="1" bucket: slow +Inf growth cannot be placed against the threshold.
+        let mut h = Harness::new();
+        let without = |count| latency_metrics(old, &[("/unbucketed", count, None)]);
+        assert_eq!(h.alert_states(0, without(10))["RataHQSlowRequests"], "ok");
+        assert_eq!(
+            h.alert_states(15, without(1000))["RataHQSlowRequests"],
+            "ok"
+        );
+
+        // Started within the window: its first observation's counts are all in the window.
+        let mut h = Harness::new();
+        let recent = latency_metrics(NOW_UNIX_S - 60.0, &[("/slow", 10, Some(5))]);
+        assert_eq!(h.alert_states(0, recent)["RataHQSlowRequests"], "pending");
+    }
+
+    #[test]
+    fn window_history_resets_on_restart_and_counter_decrease() {
+        let conflicts =
+            |started: Option<f64>, n: u64| counters(started, &[("idempotency-conflict", n)], 0);
+        let state = |h: &mut Harness, secs: u64, metrics: ProcessMetrics| {
+            h.alert_states(secs, metrics)["RataHQIdempotencyConflicts"]
+        };
+        let mut h = Harness::new();
+        assert_eq!(state(&mut h, 0, conflicts(OLD_START, 0)), "ok");
+        assert_eq!(state(&mut h, 15, conflicts(OLD_START, 1)), "firing");
+        // Restarted 30 s before this observation and already conflicted twice.
+        let restarted = Some(NOW_UNIX_S + 30.0 - 30.0);
+        assert_eq!(state(&mut h, 30, conflicts(restarted, 2)), "firing");
+        let again = Some(NOW_UNIX_S + 45.0 - 30.0);
+        assert_eq!(state(&mut h, 45, conflicts(again, 0)), "ok");
+
+        // Same start, lower count: a new history baselined at the old process's count.
+        let mut h = Harness::new();
+        assert_eq!(state(&mut h, 0, conflicts(OLD_START, 5)), "ok");
+        assert_eq!(state(&mut h, 15, conflicts(OLD_START, 1)), "ok");
+        assert_eq!(state(&mut h, 30, conflicts(OLD_START, 2)), "firing");
+
+        // A failed scrape is unknown for every windowed rule and keeps the history.
+        let down = || {
+            Err(ProcessError {
+                code: "unreachable",
+                http_status: None,
+            })
+        };
+        let mut h = Harness::new();
+        assert_eq!(state(&mut h, 0, conflicts(OLD_START, 3)), "ok");
+        let states = h.sample(15, down());
+        for id in WINDOWED {
+            assert_eq!(states[id], "unknown", "{id}");
+        }
+        assert_eq!(state(&mut h, 30, conflicts(OLD_START, 3)), "ok");
+        assert_eq!(state(&mut h, 45, conflicts(OLD_START, 4)), "firing");
+        h.sample(60, down());
+        assert_eq!(
+            state(&mut h, 75, conflicts(OLD_START, 4)),
+            "firing",
+            "the t=0 baseline survived the failed scrape"
+        );
+    }
+
+    #[test]
+    fn for_duration_gates_firing_and_restarts_on_new_process() {
+        let accepting = |started: Option<f64>, healthy: bool| {
+            let mut metrics = counters(started, &[], 0);
+            metrics
+                .components
+                .iter_mut()
+                .find(|component| component.name == "accepting")
+                .unwrap()
+                .healthy = healthy;
+            metrics
+        };
+        let state = |h: &mut Harness, secs: u64, started: Option<f64>, healthy: bool| {
+            h.alert_states(secs, accepting(started, healthy))["RataHQNotAccepting"]
+        };
+        let mut h = Harness::new();
+        assert_eq!(state(&mut h, 0, OLD_START, false), "pending");
+        assert_eq!(state(&mut h, 60, OLD_START, false), "pending");
+        assert_eq!(state(&mut h, 120, OLD_START, false), "firing", "for: 2m");
+        assert_eq!(state(&mut h, 135, OLD_START, true), "ok");
+        assert_eq!(
+            state(&mut h, 150, OLD_START, false),
+            "pending",
+            "recovery reset"
+        );
+        assert_eq!(state(&mut h, 250, OLD_START, false), "pending");
+        // A new process start resets the timer: without it, 150 + 120 s would fire at 270.
+        let restarted = Some(NOW_UNIX_S + 250.0);
+        assert_eq!(state(&mut h, 260, restarted, false), "pending");
+        assert_eq!(state(&mut h, 290, restarted, false), "pending");
+        assert_eq!(state(&mut h, 379, restarted, false), "pending");
+        assert_eq!(state(&mut h, 380, restarted, false), "firing");
+
+        let ring = lock(&h.activity.0);
+        assert!(ring.events.iter().any(|event| matches!(
+            event.body,
+            EventBody::Alert {
+                alert: "RataHQNotAccepting",
+                from: "ok",
+                to: "pending"
             }
         )));
     }

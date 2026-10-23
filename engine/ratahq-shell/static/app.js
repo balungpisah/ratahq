@@ -837,16 +837,46 @@ async function loadBindingsSummary(file) {
     if (elements.passportEndDate) elements.passportEndDate.value = unixSecondsToUTCDate(elements.passportEnd.value) || "";
   }
   // demo_subject is a display alias ("subject-demo-alex"), not the membership handle;
-  // only adopt it if provisioning emitted a real 32-hex handle.
-  if (/^[0-9a-f]{32}$/.test(summary.demo_subject || "")) {
-    setField(elements.captureSubject, summary.demo_subject, "membership handle");
-    setField(elements.passportSubject, summary.demo_subject, "membership handle");
+  // resolve the 32-hex handle from demo_subject_handle, seeded_memberships, or a
+  // legacy 32-hex demo_subject.
+  const seededHandle = (() => {
+    if (/^[0-9a-f]{32}$/.test(summary.demo_subject_handle || "")) {
+      return summary.demo_subject_handle;
+    }
+    if (Array.isArray(summary.seeded_memberships)) {
+      const hasAliasSubject =
+        typeof summary.demo_subject === "string"
+        && summary.demo_subject !== ""
+        && !/^[0-9a-f]{32}$/.test(summary.demo_subject);
+      const match = summary.seeded_memberships.find(
+        (entry) =>
+          entry
+          && typeof entry === "object"
+          && /^[0-9a-f]{32}$/.test(entry.handle || "")
+          && (!summary.demo_application_id || entry.application === summary.demo_application_id)
+          && (!summary.management_tenant_id || !entry.tenant || entry.tenant === summary.management_tenant_id)
+          && (!hasAliasSubject || entry.subject === summary.demo_subject),
+      );
+      if (match) return match.handle;
+    }
+    if (/^[0-9a-f]{32}$/.test(summary.demo_subject || "")) {
+      return summary.demo_subject;
+    }
+    return "";
+  })();
+  if (seededHandle !== "") {
+    setField(elements.captureSubject, seededHandle, "membership handle");
+    setField(elements.passportSubject, seededHandle, "membership handle");
   }
   const note = elements.captureBindingsNote;
   if (note) {
-    note.textContent = applied.length
-      ? `Loaded: ${applied.join(", ")}. The membership handle still comes from provisioning output.`
-      : "No recognized bindings found in this file.";
+    if (!applied.length) {
+      note.textContent = "No recognized bindings found in this file.";
+    } else if (applied.includes("membership handle")) {
+      note.textContent = `Loaded: ${applied.join(", ")}.`;
+    } else {
+      note.textContent = `Loaded: ${applied.join(", ")}. The membership handle still comes from provisioning output.`;
+    }
   }
   if (applied.length) markDone("demo.bindings");
 }

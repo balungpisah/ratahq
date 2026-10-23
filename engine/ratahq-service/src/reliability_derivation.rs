@@ -20,8 +20,9 @@ use crate::{
         ResolutionBearing, ResolutionId, ResolutionWire, UpstreamFactId,
     },
     evidence_persistence::{
-        CanonicalContinuityRosterWire, DerivationLedgerRecord, DurableEvidenceLedger,
-        EvidencePersistenceError, PersistedRecord, ProvenanceChannel, derivation_control_group_id,
+        AuthenticatedDerivationCut, CanonicalContinuityRosterWire, DerivationLedgerRecord,
+        DurableEvidenceLedger, EvidencePersistenceError, PersistedRecord, ProvenanceChannel,
+        derivation_control_group_id,
     },
 };
 
@@ -416,6 +417,28 @@ pub async fn derive_reliability_snapshot<S: Store>(
     // run stale rather than letting records from two durable cuts share one lineage claim.
     ledger.verify_state_manifest(manifest_bytes).await?;
     Ok(snapshot)
+}
+
+/// Derive an in-memory snapshot directly from an already-authenticated derivation cut.
+pub(crate) fn derive_reliability_snapshot_from_cut(
+    cut: &AuthenticatedDerivationCut,
+    application: &ApplicationId,
+    parameters: PassportDerivationParameterSet,
+    input: ReliabilityDerivationInput,
+) -> Result<ReliabilitySnapshot, ReliabilityDerivationError> {
+    let parameters = PassportDerivationParameterSet::admit(parameters)?;
+    let roster = cut
+        .roster
+        .as_ref()
+        .ok_or(ReliabilityDerivationError::MissingLineage)?;
+    derive_from_cut(
+        &cut.records,
+        roster,
+        cut.manifest_digest.clone(),
+        application,
+        parameters,
+        input,
+    )
 }
 
 /// Verify byte-for-byte replay from the snapshot's declared inputs under current durable truth.
@@ -4842,5 +4865,30 @@ mod tests {
             &parameters,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn derive_reliability_snapshot_from_cut_matches_derive_from_cut() {
+        let (records, roster, input) = exact_cut();
+        let cut = AuthenticatedDerivationCut {
+            tenant_id: TenantId::new("tenant-1").unwrap(),
+            tenant_evidence_revision: 0,
+            records: records.clone(),
+            roster: Some(roster.clone()),
+            manifest_digest: digest64('7'),
+        };
+        let expected = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input.clone(),
+        )
+        .unwrap();
+        let actual =
+            derive_reliability_snapshot_from_cut(&cut, &application(), parameters(), input)
+                .unwrap();
+        assert_eq!(actual, expected);
     }
 }

@@ -76,13 +76,17 @@ async fn run() -> Result<(), &'static str> {
     let listen = config.listen;
     let limits = ServeLimits::for_upstream_timeout(config.http_timeout);
     let management_enabled = config.management_base_url.is_some();
-    // `ConsumerClient` owns a blocking reqwest client, which spawns its own
-    // runtime on construction: build it on a blocking thread, never here.
-    let state = tokio::task::spawn_blocking(move || {
+    // A named trusted proxy uses initial `ToSocketAddrs` DNS resolution in
+    // `TrustedProxies::new`: run only that branch on a blocking thread.
+    let state = if matches!(&trusted_proxy, TrustedProxy::Host(_)) {
+        tokio::task::spawn_blocking(move || {
+            ShellState::from_config_full(&config, demo_routes, trusted_proxy)
+        })
+        .await
+        .map_err(|_| "trusted proxy resolution thread failed")?
+    } else {
         ShellState::from_config_full(&config, demo_routes, trusted_proxy)
-    })
-    .await
-    .map_err(|_| "upstream client thread failed")?
+    }
     .map_err(|error| {
         eprintln!("ratahq-shell startup refused: {error}");
         "startup is invalid"
@@ -100,6 +104,7 @@ async fn run() -> Result<(), &'static str> {
             ),
         ],
     );
+    let alert_sampler = state.spawn_alert_sampler(ratahq_shell::console::ALERT_SAMPLE_PERIOD);
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(listen)
         .await
@@ -110,9 +115,11 @@ async fn run() -> Result<(), &'static str> {
         &[("listen_address", Value::from(listen.to_string()))],
     );
     println!("ratahq-shell listening on {listen}");
-    let stopped = serve_bounded(listener, app, limits, shutdown_signal())
-        .await
-        .map_err(|_| "HTTP server failed")?;
+    let served = serve_bounded(listener, app, limits, shutdown_signal()).await;
+    if let Some(sampler) = &alert_sampler {
+        sampler.abort();
+    }
+    let stopped = served.map_err(|_| "HTTP server failed")?;
     let aborted = match stopped {
         Stopped::Drained => 0,
         Stopped::GraceExpired { aborted } => aborted,

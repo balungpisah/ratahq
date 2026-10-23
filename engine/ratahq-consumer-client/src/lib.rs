@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-pub mod problem;
+pub use ratahq_contract::problem;
 
 use std::{
     collections::BTreeMap,
@@ -10,24 +10,20 @@ use std::{
     io::{Read, Write},
     path::Path,
     sync::Mutex,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signer, SigningKey};
-pub const CLIENT_ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
-pub const MIN_IDEMPOTENCY_KEY_BYTES: usize = 22;
-pub const MAX_IDEMPOTENCY_KEY_BYTES: usize = 128;
-pub const MAX_CONSUMER_IDENTIFIER_BYTES: usize = 128;
+use ratahq_contract::HistoryQueryError;
+pub use ratahq_contract::{
+    CLIENT_ASSERTION_TYPE, MAX_CONSUMER_IDENTIFIER_BYTES, MAX_IDEMPOTENCY_KEY_BYTES,
+    MIN_IDEMPOTENCY_KEY_BYTES,
+};
 
 /// Canonical opaque consumer idempotency-key profile shared by transport and service.
 pub fn validate_idempotency_key(value: &str) -> Result<(), Error> {
-    if value.len() < MIN_IDEMPOTENCY_KEY_BYTES
-        || value.len() > MAX_IDEMPOTENCY_KEY_BYTES
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    {
+    if !ratahq_contract::valid_idempotency_key(value) {
         return Err(Error::InvalidIdempotencyKey);
     }
     Ok(())
@@ -35,24 +31,12 @@ pub fn validate_idempotency_key(value: &str) -> Result<(), Error> {
 
 /// Canonical configured/workload identifier profile.
 pub fn validate_consumer_identifier(value: &str) -> Result<(), Error> {
-    let bytes = value.as_bytes();
-    if bytes.is_empty()
-        || bytes.len() > MAX_CONSUMER_IDENTIFIER_BYTES
-        || !bytes.first().is_some_and(u8::is_ascii_alphanumeric)
-        || !bytes.last().is_some_and(u8::is_ascii_alphanumeric)
-        || !bytes
-            .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-    {
+    if !ratahq_contract::valid_consumer_identifier(value) {
         return Err(Error::InvalidClientId);
     }
     Ok(())
 }
-use reqwest::{
-    StatusCode,
-    blocking::{Client, Response},
-    redirect::Policy,
-};
+use reqwest::{Client, Response, StatusCode, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
@@ -621,7 +605,7 @@ pub struct ConsumerClient {
     http: Client,
     credential: Credential,
     token_cache: Mutex<TokenCache>,
-    token_refresh: Mutex<()>,
+    token_refresh: tokio::sync::Mutex<()>,
     /// Bound for waiting on `token_refresh`; equal to the HTTP timeout the client was built with.
     http_timeout: Duration,
     prepared_onboarding: Mutex<BTreeMap<(String, String), PreparedOnboarding>>,
@@ -691,7 +675,7 @@ impl AssertionBearer {
 
     /// Exchange for metadata only. Proves the assertion is live without
     /// disclosing anything bearer-shaped to the caller.
-    pub fn verify(&self, client_id: &str, assertion: &str) -> Result<AssertionGrant, Error> {
+    pub async fn verify(&self, client_id: &str, assertion: &str) -> Result<AssertionGrant, Error> {
         validate_consumer_identifier(client_id).map_err(|_| Error::InvalidCredential)?;
         validate_supplied_assertion(assertion)?;
         let current = now()?;
@@ -701,14 +685,15 @@ impl AssertionBearer {
             client_id,
             assertion,
             current,
-        )?;
+        )
+        .await?;
         Ok(AssertionGrant {
             expires_at: exchanged.expires_at,
             scope: exchanged.scope,
         })
     }
 
-    pub fn submit_typed_claim(
+    pub async fn submit_typed_claim(
         &self,
         client_id: &str,
         assertion: &str,
@@ -735,9 +720,10 @@ impl AssertionBearer {
             Some(expected_participation_epoch),
             Some(owner_presentation_grant_id),
         )
+        .await
     }
 
-    pub fn submit_lifecycle_event(
+    pub async fn submit_lifecycle_event(
         &self,
         client_id: &str,
         assertion: &str,
@@ -761,9 +747,10 @@ impl AssertionBearer {
             Some(expected_participation_epoch),
             None,
         )
+        .await
     }
 
-    pub fn get_dispute_state(
+    pub async fn get_dispute_state(
         &self,
         client_id: &str,
         assertion: &str,
@@ -779,10 +766,10 @@ impl AssertionBearer {
             .pop_if_empty()
             .push(claim_id)
             .push("dispute-state");
-        self.get_once(client_id, assertion, &url)
+        self.get_once(client_id, assertion, &url).await
     }
 
-    pub fn get_passport_projection(
+    pub async fn get_passport_projection(
         &self,
         client_id: &str,
         assertion: &str,
@@ -825,7 +812,7 @@ impl AssertionBearer {
                 pairs.append_pair("limit", &limit.to_string());
             }
         }
-        self.get_once(client_id, assertion, &url)
+        self.get_once(client_id, assertion, &url).await
     }
 
     /// Read the authenticated workload's committed business history. The browser bridge may
@@ -833,7 +820,7 @@ impl AssertionBearer {
     /// to the versioned API, so browser assertions and identifiers can never become API body
     /// fields. One supplied assertion is exchanged exactly once and the resulting bearer is
     /// used for exactly one history request.
-    pub fn get_consumer_history(
+    pub async fn get_consumer_history(
         &self,
         client_id: &str,
         assertion: &str,
@@ -845,10 +832,11 @@ impl AssertionBearer {
             .join("api/v1/history")
             .map_err(|_| Error::InvalidOrigin)?;
         self.post_once(client_id, assertion, &url, &body, None, None, None)
+            .await
     }
 
     /// Read one history event under the same workload authorization as its page query.
-    pub fn get_consumer_history_detail(
+    pub async fn get_consumer_history_detail(
         &self,
         client_id: &str,
         assertion: &str,
@@ -868,33 +856,34 @@ impl AssertionBearer {
             None,
             None,
         )
+        .await
     }
 
     /// Issue a public applicant status challenge. This deliberately bypasses token exchange:
     /// status proof is a separate capability domain and must never be converted into a workload
     /// bearer. The body is validated before it leaves the process.
-    pub fn issue_status_challenge(&self, body: &Value) -> Result<Value, Error> {
+    pub async fn issue_status_challenge(&self, body: &Value) -> Result<Value, Error> {
         validate_status_challenge_body(body)?;
         let url = self
             .origin
             .join("api/v1/registration-status/challenge")
             .map_err(|_| Error::InvalidOrigin)?;
-        send_public_post(&self.http, &url, body)
+        send_public_post(&self.http, &url, body).await
     }
 
     /// Consume a dedicated applicant status proof. No token exchange or workload credential is
     /// involved. The endpoint can only return the public registration status envelope.
-    pub fn check_registration_status(&self, body: &Value) -> Result<Value, Error> {
+    pub async fn check_registration_status(&self, body: &Value) -> Result<Value, Error> {
         validate_status_check_body(body)?;
         let url = self
             .origin
             .join("api/v1/registration-status")
             .map_err(|_| Error::InvalidOrigin)?;
-        send_public_post(&self.http, &url, body)
+        send_public_post(&self.http, &url, body).await
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn post_once(
+    async fn post_once(
         &self,
         client_id: &str,
         assertion: &str,
@@ -920,7 +909,8 @@ impl AssertionBearer {
             client_id,
             assertion,
             current,
-        )?;
+        )
+        .await?;
         send_post(
             &self.http,
             url,
@@ -930,9 +920,10 @@ impl AssertionBearer {
             owner_presentation_grant_id,
             &exchanged.access_token,
         )
+        .await
     }
 
-    fn get_once(&self, client_id: &str, assertion: &str, url: &Url) -> Result<Value, Error> {
+    async fn get_once(&self, client_id: &str, assertion: &str, url: &Url) -> Result<Value, Error> {
         validate_consumer_identifier(client_id).map_err(|_| Error::InvalidCredential)?;
         validate_supplied_assertion(assertion)?;
         let current = now()?;
@@ -942,8 +933,9 @@ impl AssertionBearer {
             client_id,
             assertion,
             current,
-        )?;
-        send_get(&self.http, url, &exchanged.access_token)
+        )
+        .await?;
+        send_get(&self.http, url, &exchanged.access_token).await
     }
 }
 
@@ -1000,7 +992,7 @@ pub fn validate_supplied_assertion(assertion: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn exchange_assertion(
+async fn exchange_assertion(
     http: &Client,
     token_url: &Url,
     client_id: &str,
@@ -1015,8 +1007,9 @@ fn exchange_assertion(
             "client_assertion": assertion
         }))
         .send()
+        .await
         .map_err(|_| Error::Transport)?;
-    let value = parse(response)?;
+    let value = parse(response).await?;
     let token: TokenResponse = serde_json::from_value(value).map_err(|_| Error::ResponseJson)?;
     if token.token_type != "Bearer"
         || token.access_token.is_empty()
@@ -1034,16 +1027,18 @@ fn exchange_assertion(
     })
 }
 
-fn send_get(http: &Client, url: &Url, token: &str) -> Result<Value, Error> {
+async fn send_get(http: &Client, url: &Url, token: &str) -> Result<Value, Error> {
     parse(
         http.get(url.clone())
             .bearer_auth(token)
             .send()
+            .await
             .map_err(|_| Error::Transport)?,
     )
+    .await
 }
 
-fn send_post(
+async fn send_post(
     http: &Client,
     url: &Url,
     body: &Value,
@@ -1062,16 +1057,25 @@ fn send_post(
     if let Some(grant_id) = owner_presentation_grant_id {
         request = request.header("Owner-Presentation-Grant-Id", grant_id);
     }
-    parse(request.json(body).send().map_err(|_| Error::Transport)?)
+    parse(
+        request
+            .json(body)
+            .send()
+            .await
+            .map_err(|_| Error::Transport)?,
+    )
+    .await
 }
 
-fn send_public_post(http: &Client, url: &Url, body: &Value) -> Result<Value, Error> {
+async fn send_public_post(http: &Client, url: &Url, body: &Value) -> Result<Value, Error> {
     parse(
         http.post(url.clone())
             .json(body)
             .send()
+            .await
             .map_err(|_| Error::Transport)?,
     )
+    .await
 }
 
 impl ConsumerClient {
@@ -1099,7 +1103,7 @@ impl ConsumerClient {
                 token: None,
                 last_generation: 0,
             }),
-            token_refresh: Mutex::new(()),
+            token_refresh: tokio::sync::Mutex::new(()),
             http_timeout: timeout,
             prepared_onboarding: Mutex::new(BTreeMap::new()),
         })
@@ -1111,10 +1115,15 @@ impl ConsumerClient {
     /// Retries after a lost response therefore keep the fingerprint the
     /// service hashes. The in-memory cache does not survive process restart;
     /// persist [`PreparedOnboarding`] and call [`Self::onboard_prepared`].
-    pub fn onboard(&self, application_id: &str, idempotency: Option<&str>) -> Result<Value, Error> {
+    pub async fn onboard(
+        &self,
+        application_id: &str,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
         self.onboard_prepared(&self.reuse_or_prepare_onboarding(application_id, idempotency)?)
+            .await
     }
-    pub fn onboard_prepared(&self, prepared: &PreparedOnboarding) -> Result<Value, Error> {
+    pub async fn onboard_prepared(&self, prepared: &PreparedOnboarding) -> Result<Value, Error> {
         prepared.validate()?;
         self.remember_prepared(prepared);
         self.post(
@@ -1122,6 +1131,7 @@ impl ConsumerClient {
             &prepared.http_body(),
             Some(prepared.idempotency_key()),
         )
+        .await
     }
     fn reuse_or_prepare_onboarding(
         &self,
@@ -1158,7 +1168,7 @@ impl ConsumerClient {
             prepared.clone(),
         );
     }
-    pub fn submit_typed_claim(
+    pub async fn submit_typed_claim(
         &self,
         body: &Value,
         expected_participation_epoch: u64,
@@ -1177,8 +1187,9 @@ impl ConsumerClient {
             Some(expected_participation_epoch),
             Some(owner_presentation_grant_id),
         )
+        .await
     }
-    pub fn submit_lifecycle_event(
+    pub async fn submit_lifecycle_event(
         &self,
         body: &Value,
         expected_participation_epoch: u64,
@@ -1194,8 +1205,9 @@ impl ConsumerClient {
             Some(expected_participation_epoch),
             None,
         )
+        .await
     }
-    pub fn get_dispute_state(&self, claim_id: &str) -> Result<Value, Error> {
+    pub async fn get_dispute_state(&self, claim_id: &str) -> Result<Value, Error> {
         validate_claim_identifier(claim_id)?;
         let mut url = self
             .origin
@@ -1206,10 +1218,10 @@ impl ConsumerClient {
             .pop_if_empty()
             .push(claim_id)
             .push("dispute-state");
-        self.get_with_retry(&url)
+        self.get_with_retry(&url).await
     }
     /// Read one application's claim dispute state within the manager's tenant.
-    pub fn get_management_dispute_state(
+    pub async fn get_management_dispute_state(
         &self,
         application_id: &str,
         claim_id: &str,
@@ -1227,10 +1239,10 @@ impl ConsumerClient {
             .push("claims")
             .push(claim_id)
             .push("dispute-state");
-        self.get_with_retry(&url)
+        self.get_with_retry(&url).await
     }
     /// Read one registered application's control roster and admission policies.
-    pub fn get_application_roster(&self, application_id: &str) -> Result<Value, Error> {
+    pub async fn get_application_roster(&self, application_id: &str) -> Result<Value, Error> {
         validate_consumer_identifier(application_id).map_err(|_| Error::InvalidApplicationId)?;
         let mut url = self
             .origin
@@ -1241,10 +1253,10 @@ impl ConsumerClient {
             .pop_if_empty()
             .push(application_id)
             .push("roster");
-        self.get_with_retry(&url)
+        self.get_with_retry(&url).await
     }
     /// Register a standalone owner presentation grant for passport projection reads.
-    pub fn register_owner_presentation_grant(
+    pub async fn register_owner_presentation_grant(
         &self,
         body: &Value,
         owner_presentation_grant_id: &str,
@@ -1259,10 +1271,11 @@ impl ConsumerClient {
             None,
             Some(owner_presentation_grant_id),
         )
+        .await
     }
     /// Read one grant id for a membership: the stored terms when the grant exists, and
     /// always the membership's current consent revision for compare-and-swap mutation.
-    pub fn inspect_owner_presentation_grant(
+    pub async fn inspect_owner_presentation_grant(
         &self,
         owner_presentation_grant_id: &str,
         subject: &str,
@@ -1281,54 +1294,59 @@ impl ConsumerClient {
             let mut pairs = url.query_pairs_mut();
             pairs.append_pair("subject", subject);
         }
-        self.get_with_retry(&url)
+        self.get_with_retry(&url).await
     }
     /// Withdraw one owner presentation grant. The body carries `{subject,
     /// expected_consent_revision}`; the path grant id is also echoed in the
     /// owner-presentation-grant-id header for binding.
-    pub fn withdraw_owner_presentation_grant(
+    pub async fn withdraw_owner_presentation_grant(
         &self,
         body: &Value,
         owner_presentation_grant_id: &str,
         idempotency: Option<&str>,
     ) -> Result<Value, Error> {
         self.post_owner_grant_lifecycle("withdraw", body, owner_presentation_grant_id, idempotency)
+            .await
     }
     /// Supersede one owner presentation grant with replacement terms. The body carries
     /// `{subject, purpose, recipient, period_starts_at_unix_seconds,
     /// period_ends_at_unix_seconds, expected_consent_revision}`.
-    pub fn supersede_owner_presentation_grant(
+    pub async fn supersede_owner_presentation_grant(
         &self,
         body: &Value,
         owner_presentation_grant_id: &str,
         idempotency: Option<&str>,
     ) -> Result<Value, Error> {
         self.post_owner_grant_lifecycle("supersede", body, owner_presentation_grant_id, idempotency)
+            .await
     }
     /// Narrow one owner presentation grant to a strictly contained period. The body
     /// carries `{subject, period_starts_at_unix_seconds, period_ends_at_unix_seconds,
     /// expected_consent_revision}`.
-    pub fn narrow_owner_presentation_grant(
+    pub async fn narrow_owner_presentation_grant(
         &self,
         body: &Value,
         owner_presentation_grant_id: &str,
         idempotency: Option<&str>,
     ) -> Result<Value, Error> {
         self.post_owner_grant_lifecycle("narrow", body, owner_presentation_grant_id, idempotency)
+            .await
     }
     /// Derive a Contextual Passport v2 reliability snapshot from governed evidence. The body
     /// names only `{key, declarations, mapping_hops}`; the parameter set, ledger keys, and
     /// manifest governor are service-held governed configuration.
-    pub fn derive_passport_reliability(&self, body: &Value) -> Result<Value, Error> {
+    pub async fn derive_passport_reliability(&self, body: &Value) -> Result<Value, Error> {
         self.post("api/v1/passport/reliability-derivation", body, None)
+            .await
     }
     /// Project Contextual Passport v2 room moderation. The body is
     /// `{room_id, grouping, input}`; the room declaration and moderation policy are
     /// catalog-owned, and the grouping must name the caller's own tenant/application/room.
-    pub fn project_passport_room_moderation(&self, body: &Value) -> Result<Value, Error> {
+    pub async fn project_passport_room_moderation(&self, body: &Value) -> Result<Value, Error> {
         self.post("api/v1/passport/room-moderation-projection", body, None)
+            .await
     }
-    pub fn get_passport_projection(&self, query: &PassportQuery<'_>) -> Result<Value, Error> {
+    pub async fn get_passport_projection(&self, query: &PassportQuery<'_>) -> Result<Value, Error> {
         query.validate()?;
         let mut url = self
             .origin
@@ -1366,14 +1384,14 @@ impl ConsumerClient {
                 pairs.append_pair("limit", &limit.to_string());
             }
         }
-        self.get_with_retry(&url)
+        self.get_with_retry(&url).await
     }
     /// Apply a key rotation or authority disable request to a managed client.
     ///
     /// The request body is passed through unchanged so the SDK cannot assign
     /// platform meaning to management extensions. Client identity and
     /// idempotency are validated before token exchange or request transport.
-    pub fn manage_client_lifecycle(
+    pub async fn manage_client_lifecycle(
         &self,
         client_id: &str,
         body: &Value,
@@ -1389,20 +1407,20 @@ impl ConsumerClient {
             .pop_if_empty()
             .push(client_id)
             .push("lifecycle");
-        self.post_url(&url, body, idempotency, None, None)
+        self.post_url(&url, body, idempotency, None, None).await
     }
     /// Read one management operation through the management origin. Same
     /// validation, bearer flow, cache, and single-401-retry as contribution reads.
-    pub fn get_management_operation(&self, operation_id: &str) -> Result<Value, Error> {
+    pub async fn get_management_operation(&self, operation_id: &str) -> Result<Value, Error> {
         validate_operation_id(operation_id)?;
         let url = self
             .origin
             .join(&format!("api/v1/management/operations/{operation_id}"))
             .map_err(|_| Error::InvalidOrigin)?;
-        self.get_with_retry(&url)
+        self.get_with_retry(&url).await
     }
     /// Read one client-lifecycle operation through the management origin.
-    pub fn get_client_lifecycle_operation(&self, operation_id: &str) -> Result<Value, Error> {
+    pub async fn get_client_lifecycle_operation(&self, operation_id: &str) -> Result<Value, Error> {
         validate_operation_id(operation_id)?;
         let url = self
             .origin
@@ -1410,13 +1428,13 @@ impl ConsumerClient {
                 "api/v1/management/client-lifecycle-operations/{operation_id}"
             ))
             .map_err(|_| Error::InvalidOrigin)?;
-        self.get_with_retry(&url)
+        self.get_with_retry(&url).await
     }
 
     /// Read the manager's tenant-scoped committed business history. The query is the raw
     /// percent-encoded query component supplied by the bridge; it is validated against the
     /// endpoint's allowlist before attaching it to the origin URL.
-    pub fn get_operator_history(&self, query: &str) -> Result<Value, Error> {
+    pub async fn get_operator_history(&self, query: &str) -> Result<Value, Error> {
         let query = validate_management_history_query(query)?;
         let mut url = self
             .origin
@@ -1425,11 +1443,11 @@ impl ConsumerClient {
         if !query.is_empty() {
             url.set_query(Some(&query));
         }
-        self.get_with_retry(&url)
+        self.get_with_retry(&url).await
     }
 
     /// Read one authorized tenant history event.
-    pub fn get_operator_history_detail(&self, event_id: &str) -> Result<Value, Error> {
+    pub async fn get_operator_history_detail(&self, event_id: &str) -> Result<Value, Error> {
         validate_event_id(event_id)?;
         let url = self
             .origin
@@ -1440,45 +1458,47 @@ impl ConsumerClient {
             .map_err(|_| Error::InvalidOrigin)?
             .pop_if_empty()
             .push(event_id);
-        self.get_with_retry(&url)
+        self.get_with_retry(&url).await
     }
 
     /// Read the authoritative live client inventory. This is sourced from service authority,
     /// including clients approved through registration, rather than reconstructed from console
     /// telemetry or business history.
-    pub fn get_operator_clients(&self) -> Result<Value, Error> {
+    pub async fn get_operator_clients(&self) -> Result<Value, Error> {
         let url = self
             .origin
             .join("api/v1/management/clients")
             .map_err(|_| Error::InvalidOrigin)?;
-        self.get_with_retry(&url)
+        self.get_with_retry(&url).await
     }
     /// Read the workload's own committed business history.
-    pub fn get_consumer_history(&self, query: &Value) -> Result<Value, Error> {
+    pub async fn get_consumer_history(&self, query: &Value) -> Result<Value, Error> {
         let body = history_query_body(query)?;
-        self.post("api/v1/history", &body, None)
+        self.post("api/v1/history", &body, None).await
     }
     /// Read one history event under the workload's own authorization.
-    pub fn get_consumer_history_detail(&self, event_id: &str) -> Result<Value, Error> {
+    pub async fn get_consumer_history_detail(&self, event_id: &str) -> Result<Value, Error> {
         validate_event_id(event_id)?;
         self.post(
             "api/v1/history/detail",
             &json!({"event_id": event_id}),
             None,
         )
+        .await
     }
     /// File a self-service registration request. The body carries public key material only;
     /// applicant secrets never leave the applicant. Any submission-scoped credential files.
-    pub fn file_registration_request(
+    pub async fn file_registration_request(
         &self,
         body: &Value,
         idempotency: Option<&str>,
     ) -> Result<Value, Error> {
         self.post("api/v1/registration-requests", body, idempotency)
+            .await
     }
     /// Record an approval or refusal on one pending request. Request identifiers are the
     /// filing operation digests, so they validate as operation ids.
-    pub fn decide_registration_request(
+    pub async fn decide_registration_request(
         &self,
         request_id: &str,
         approve: bool,
@@ -1493,10 +1513,10 @@ impl ConsumerClient {
                 "api/v1/management/registration-requests/{request_id}/{action}"
             ))
             .map_err(|_| Error::InvalidOrigin)?;
-        self.post_url(&url, body, idempotency, None, None)
+        self.post_url(&url, body, idempotency, None, None).await
     }
     /// List registration requests in filing order, filtered by decision state.
-    pub fn list_registration_requests(&self, status: &str) -> Result<Value, Error> {
+    pub async fn list_registration_requests(&self, status: &str) -> Result<Value, Error> {
         if !matches!(status, "pending" | "approved" | "refused" | "all") {
             return Err(Error::InvalidRegistrationStatus);
         }
@@ -1506,10 +1526,10 @@ impl ConsumerClient {
                 "api/v1/management/registration-requests?status={status}"
             ))
             .map_err(|_| Error::InvalidOrigin)?;
-        self.get_with_retry(&url)
+        self.get_with_retry(&url).await
     }
     /// Read one registration request and its decision, if any.
-    pub fn get_registration_request(&self, request_id: &str) -> Result<Value, Error> {
+    pub async fn get_registration_request(&self, request_id: &str) -> Result<Value, Error> {
         validate_operation_id(request_id)?;
         let url = self
             .origin
@@ -1517,19 +1537,19 @@ impl ConsumerClient {
                 "api/v1/management/registration-requests/{request_id}"
             ))
             .map_err(|_| Error::InvalidOrigin)?;
-        self.get_with_retry(&url)
+        self.get_with_retry(&url).await
     }
     /// GET with exactly one retry: on a 401 the cached token is dropped only
     /// if that request's generation is still current, then the request is sent
     /// once more with a fresh token. Any other outcome, including a second
     /// 401, is returned as-is. The token exchange itself is never retried.
-    fn get_with_retry(&self, url: &Url) -> Result<Value, Error> {
-        let issued = self.token()?;
-        match send_get(&self.http, url, &issued.access_token) {
+    async fn get_with_retry(&self, url: &Url) -> Result<Value, Error> {
+        let issued = self.token().await?;
+        match send_get(&self.http, url, &issued.access_token).await {
             Err(error) if is_unauthorized(&error) => {
                 self.invalidate_generation(issued.generation);
-                let issued = self.token()?;
-                send_get(&self.http, url, &issued.access_token)
+                let issued = self.token().await?;
+                send_get(&self.http, url, &issued.access_token).await
             }
             outcome => outcome,
         }
@@ -1537,35 +1557,23 @@ impl ConsumerClient {
     /// Wait for the single refresh slot, but never longer than the configured HTTP timeout.
     /// A refresh that is itself stuck on a slow token endpoint therefore delays a waiter by at
     /// most one timeout period; the waiter then fails typed instead of queueing indefinitely.
-    fn acquire_refresh_slot(&self) -> Result<std::sync::MutexGuard<'_, ()>, Error> {
-        let deadline = Instant::now() + self.http_timeout;
-        loop {
-            match self.token_refresh.try_lock() {
-                Ok(guard) => return Ok(guard),
-                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
-                    return Ok(poisoned.into_inner());
-                }
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    if Instant::now() >= deadline {
-                        return Err(Error::RefreshDeadline);
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-            }
-        }
+    async fn acquire_refresh_slot(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, Error> {
+        tokio::time::timeout(self.http_timeout, self.token_refresh.lock())
+            .await
+            .map_err(|_| Error::RefreshDeadline)
     }
 
-    fn token(&self) -> Result<IssuedToken, Error> {
+    async fn token(&self) -> Result<IssuedToken, Error> {
         let current = now()?;
         if let Some(issued) = self.cached_token(current) {
             return Ok(issued);
         }
-        let _refresh = self.acquire_refresh_slot()?;
+        let _refresh = self.acquire_refresh_slot().await?;
         let current = now()?;
         if let Some(issued) = self.cached_token(current) {
             return Ok(issued);
         }
-        self.exchange_and_store(current)
+        self.exchange_and_store(current).await
     }
     fn cached_token(&self, current: u64) -> Option<IssuedToken> {
         self.token_cache
@@ -1579,7 +1587,7 @@ impl ConsumerClient {
                 generation: cached.generation,
             })
     }
-    fn exchange_and_store(&self, current: u64) -> Result<IssuedToken, Error> {
+    async fn exchange_and_store(&self, current: u64) -> Result<IssuedToken, Error> {
         let url = self
             .origin
             .join("api/v1/token")
@@ -1593,7 +1601,8 @@ impl ConsumerClient {
             &self.credential.client_id,
             &assertion,
             current,
-        )?;
+        )
+        .await?;
         let access_token = exchanged.access_token.clone();
         let mut cache = self
             .token_cache
@@ -1624,11 +1633,11 @@ impl ConsumerClient {
             cache.token = None;
         }
     }
-    fn post(&self, path: &str, body: &Value, supplied: Option<&str>) -> Result<Value, Error> {
+    async fn post(&self, path: &str, body: &Value, supplied: Option<&str>) -> Result<Value, Error> {
         let url = self.origin.join(path).map_err(|_| Error::InvalidOrigin)?;
-        self.post_url(&url, body, supplied, None, None)
+        self.post_url(&url, body, supplied, None, None).await
     }
-    fn post_with_expected_epoch(
+    async fn post_with_expected_epoch(
         &self,
         path: &str,
         body: &Value,
@@ -1644,10 +1653,11 @@ impl ConsumerClient {
             expected_epoch,
             owner_presentation_grant_id,
         )
+        .await
     }
     /// Shared POST for the grant lifecycle routes: the grant id lives in the path segment
     /// and is echoed in the owner-presentation-grant-id header for binding.
-    fn post_owner_grant_lifecycle(
+    async fn post_owner_grant_lifecycle(
         &self,
         action: &str,
         body: &Value,
@@ -1672,8 +1682,9 @@ impl ConsumerClient {
             None,
             Some(owner_presentation_grant_id),
         )
+        .await
     }
-    fn post_url(
+    async fn post_url(
         &self,
         url: &Url,
         body: &Value,
@@ -1688,7 +1699,7 @@ impl ConsumerClient {
             }
             None => random_id()?,
         };
-        let issued = self.token()?;
+        let issued = self.token().await?;
         match send_post(
             &self.http,
             url,
@@ -1697,10 +1708,12 @@ impl ConsumerClient {
             expected_epoch,
             owner_presentation_grant_id,
             &issued.access_token,
-        ) {
+        )
+        .await
+        {
             Err(error) if is_unauthorized(&error) => {
                 self.invalidate_generation(issued.generation);
-                let issued = self.token()?;
+                let issued = self.token().await?;
                 send_post(
                     &self.http,
                     url,
@@ -1710,6 +1723,7 @@ impl ConsumerClient {
                     owner_presentation_grant_id,
                     &issued.access_token,
                 )
+                .await
             }
             outcome => outcome,
         }
@@ -1728,83 +1742,17 @@ fn validate_projection_cursor(value: &str) -> Result<(), Error> {
 }
 
 fn validate_event_id(value: &str) -> Result<(), Error> {
-    validate_contribution_reference(value, 256).map_err(|_| Error::InvalidHistoryCursor)
+    if !ratahq_contract::valid_history_event_id(value) {
+        return Err(Error::InvalidHistoryCursor);
+    }
+    Ok(())
 }
 
 fn validate_management_history_query(query: &str) -> Result<String, Error> {
-    let query = query.strip_prefix('?').unwrap_or(query);
-    if query.len() > 4096 || query.chars().any(char::is_control) {
-        return Err(Error::InvalidHistoryQuery);
-    }
-    if query.is_empty() {
-        return Ok(String::new());
-    }
-    let mut seen = std::collections::BTreeSet::new();
-    for pair in query.split('&') {
-        let (raw_name, raw_value) = pair.split_once('=').ok_or(Error::InvalidHistoryQuery)?;
-        if raw_name.is_empty() || raw_value.len() > 4096 || raw_value.contains('#') {
-            return Err(Error::InvalidHistoryQuery);
-        }
-        let mut decoded = url::form_urlencoded::parse(pair.as_bytes());
-        let (name, value) = decoded.next().ok_or(Error::InvalidHistoryQuery)?;
-        if decoded.next().is_some()
-            || !matches!(
-                name.as_ref(),
-                "cursor" | "limit" | "from" | "to" | "kind" | "state" | "query"
-            )
-            || !seen.insert(name.to_string())
-            || value.is_empty()
-            || value.chars().any(char::is_control)
-        {
-            return Err(Error::InvalidHistoryQuery);
-        }
-        match name.as_ref() {
-            "cursor" => {
-                if value.len() > 4096
-                    || value
-                        .bytes()
-                        .any(|byte| !(byte.is_ascii_alphanumeric() || b"-_".contains(&byte)))
-                {
-                    return Err(Error::InvalidHistoryCursor);
-                }
-            }
-            "limit" => {
-                let limit = value
-                    .parse::<u16>()
-                    .map_err(|_| Error::InvalidHistoryQuery)?;
-                if !(1..=200).contains(&limit) {
-                    return Err(Error::InvalidHistoryQuery);
-                }
-            }
-            "from" | "to" => {
-                value
-                    .parse::<u64>()
-                    .map_err(|_| Error::InvalidHistoryQuery)?;
-            }
-            "kind" => {
-                if !matches!(
-                    value.as_ref(),
-                    "claim-submitted"
-                        | "lifecycle-changed"
-                        | "client-onboarded"
-                        | "client-rotated"
-                        | "client-disabled"
-                        | "registration-filed"
-                        | "registration-approved"
-                        | "registration-refused"
-                ) {
-                    return Err(Error::InvalidHistoryQuery);
-                }
-            }
-            "state" | "query" => {
-                if value.len() > 512 {
-                    return Err(Error::InvalidHistoryQuery);
-                }
-            }
-            _ => unreachable!(),
-        }
-    }
-    Ok(query.to_owned())
+    ratahq_contract::validate_management_history_query(query).map_err(|error| match error {
+        HistoryQueryError::InvalidCursor => Error::InvalidHistoryCursor,
+        _ => Error::InvalidHistoryQuery,
+    })
 }
 
 /// Keep the browser-facing history envelope out of the versioned API body. The BFF is allowed
@@ -1834,19 +1782,14 @@ fn history_query_body(query: &Value) -> Result<Value, Error> {
             "cursor" => {
                 if !value.is_null() {
                     let cursor = value.as_str().ok_or(Error::InvalidHistoryCursor)?;
-                    if cursor.is_empty()
-                        || cursor.len() > 4096
-                        || cursor
-                            .bytes()
-                            .any(|byte| !(byte.is_ascii_alphanumeric() || b"-_".contains(&byte)))
-                    {
+                    if !ratahq_contract::valid_history_cursor(cursor) {
                         return Err(Error::InvalidHistoryCursor);
                     }
                 }
             }
             "limit" => {
                 let limit = value.as_u64().ok_or(Error::InvalidHistoryQuery)?;
-                if !(1..=200).contains(&limit) {
+                if !(1..=u64::from(ratahq_contract::MAX_HISTORY_LIMIT)).contains(&limit) {
                     return Err(Error::InvalidHistoryQuery);
                 }
             }
@@ -1857,17 +1800,7 @@ fn history_query_body(query: &Value) -> Result<Value, Error> {
             }
             "kind" => {
                 if let Some(kind) = value.as_str()
-                    && !matches!(
-                        kind,
-                        "claim-submitted"
-                            | "lifecycle-changed"
-                            | "client-onboarded"
-                            | "client-rotated"
-                            | "client-disabled"
-                            | "registration-filed"
-                            | "registration-approved"
-                            | "registration-refused"
-                    )
+                    && !ratahq_contract::valid_business_event_kind(kind)
                 {
                     return Err(Error::InvalidHistoryQuery);
                 }
@@ -1915,12 +1848,7 @@ fn validate_status_challenge_body(body: &Value) -> Result<(), Error> {
         .get("verifying_key")
         .and_then(Value::as_str)
         .ok_or(Error::InvalidRegistrationStatusRequest)?;
-    if encoded.len() != 43
-        || encoded.as_bytes()[42] == b'='
-        || URL_SAFE_NO_PAD
-            .decode(encoded)
-            .map_or(true, |bytes| bytes.len() != 32)
-    {
+    if !ratahq_contract::valid_verifying_key(encoded) {
         return Err(Error::InvalidRegistrationStatusRequest);
     }
     Ok(())
@@ -1967,11 +1895,7 @@ fn validate_subject_identifier(value: &str) -> Result<(), Error> {
 /// the embedded slashes as one HTTP path segment. The dot segments "." and ".." are the
 /// exception: `push` drops them (it resolves them against the path), so they are refused.
 fn validate_contribution_reference(value: &str, max_bytes: usize) -> Result<(), Error> {
-    if value.is_empty()
-        || value.len() > max_bytes
-        || value.chars().any(char::is_control)
-        || matches!(value, "." | "..")
-    {
+    if !ratahq_contract::valid_contribution_reference(value, max_bytes) {
         return Err(Error::InvalidContributionIdentifier);
     }
     Ok(())
@@ -1985,11 +1909,7 @@ fn validate_projection_binding(value: &str) -> Result<(), Error> {
 }
 
 fn validate_operation_id(operation_id: &str) -> Result<(), Error> {
-    if operation_id.len() != 64
-        || !operation_id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+    if !ratahq_contract::valid_operation_id(operation_id) {
         return Err(Error::InvalidOperationId);
     }
     Ok(())
@@ -2022,7 +1942,7 @@ fn is_loopback_host(url: &Url) -> bool {
 /// Canonical consumer-identifier grammar (client, key, and application ids), shared with
 /// the service so shells and CLIs fail fast on the same rule the API enforces.
 pub fn valid_consumer_identifier(value: &str) -> bool {
-    validate_consumer_identifier(value).is_ok()
+    ratahq_contract::valid_consumer_identifier(value)
 }
 
 /// Validate a RataHQ origin: `https://host[:port]`, or `http://` to a loopback host (a local
@@ -2096,7 +2016,7 @@ pub fn validate_token_audience_for(origin: &Url, input: &str) -> Result<String, 
     Ok(audience.into())
 }
 
-fn parse(response: Response) -> Result<Value, Error> {
+async fn parse(mut response: Response) -> Result<Value, Error> {
     let status = response.status();
     let retry_after = response
         .headers()
@@ -2110,12 +2030,11 @@ fn parse(response: Response) -> Result<Value, Error> {
         return Err(Error::ResponseTooLarge);
     }
     let mut bytes = Vec::new();
-    response
-        .take(MAX_RESPONSE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| Error::Transport)?;
-    if bytes.len() as u64 > MAX_RESPONSE_BYTES {
-        return Err(Error::ResponseTooLarge);
+    while let Some(chunk) = response.chunk().await.map_err(|_| Error::Transport)? {
+        if bytes.len() as u64 + chunk.len() as u64 > MAX_RESPONSE_BYTES {
+            return Err(Error::ResponseTooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
     }
     if status.is_success() {
         return serde_json::from_slice(&bytes).map_err(|_| Error::ResponseJson);
@@ -2155,11 +2074,11 @@ mod tests {
     use std::io::ErrorKind;
     use std::net::{TcpListener, TcpStream};
     use std::sync::{
-        Arc, Barrier,
+        Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc,
     };
     use std::thread;
+    use std::time::Instant;
 
     fn read_request(mut stream: &TcpStream) -> (String, Value) {
         stream
@@ -2279,10 +2198,10 @@ mod tests {
         );
     }
 
-    #[test]
+    #[tokio::test(flavor = "current_thread")]
     // Runs its body only as the isolated child of environment_proxy_never_receives_the_assertion_or_bearer; a no-op otherwise.
     // (Not #[ignore]: the process-journey gate refuses any ignored test.)
-    fn isolated_child_request_ignores_environment_proxy() {
+    async fn isolated_child_request_ignores_environment_proxy() {
         if !is_isolated_child() {
             return;
         }
@@ -2308,7 +2227,9 @@ mod tests {
             Duration::from_secs(2),
         )
         .unwrap();
-        let outcome = client.get_management_operation(&management_operation_id());
+        let outcome = client
+            .get_management_operation(&management_operation_id())
+            .await;
         stop.store(true, Ordering::SeqCst);
         server.join().unwrap();
         match outcome {
@@ -2322,8 +2243,8 @@ mod tests {
 
     /// Finding 2: guard for `redirect(Policy::none())`. A redirect from the token endpoint is
     /// a typed HTTP outcome; the assertion is never re-sent to the `Location`.
-    #[test]
-    fn token_endpoint_redirect_is_not_followed() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn token_endpoint_redirect_is_not_followed() {
         let elsewhere = TcpListener::bind("127.0.0.1:0").unwrap();
         elsewhere.set_nonblocking(true).unwrap();
         let location = format!("http://{}/api/v1/token", elsewhere.local_addr().unwrap());
@@ -2349,7 +2270,9 @@ mod tests {
             Duration::from_secs(2),
         )
         .unwrap();
-        let outcome = client.get_management_operation(&management_operation_id());
+        let outcome = client
+            .get_management_operation(&management_operation_id())
+            .await;
         stop.store(true, Ordering::SeqCst);
         server.join().unwrap();
         assert!(
@@ -2543,8 +2466,8 @@ mod tests {
 
     /// Finding 5: problem `code`/`detail` are server-controlled and reach the terminal through
     /// `Display`; control characters (ANSI escapes, newlines forging extra lines) are removed.
-    #[test]
-    fn problem_code_and_detail_are_stripped_of_control_characters() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn problem_code_and_detail_are_stripped_of_control_characters() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
@@ -2562,6 +2485,7 @@ mod tests {
         let client = cached_test_client(&address);
         let error = client
             .get_management_operation(&management_operation_id())
+            .await
             .unwrap_err();
         server.join().unwrap();
         let Error::Http { code, detail, .. } = &error else {
@@ -2572,8 +2496,8 @@ mod tests {
         assert!(!error.to_string().chars().any(char::is_control), "{error}");
     }
 
-    #[test]
-    fn upstream_retry_after_is_preserved_as_typed_metadata() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn upstream_retry_after_is_preserved_as_typed_metadata() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
@@ -2589,6 +2513,7 @@ mod tests {
         let client = cached_test_client(&address);
         let error = client
             .get_management_operation(&management_operation_id())
+            .await
             .unwrap_err();
         server.join().unwrap();
         assert!(matches!(
@@ -2751,8 +2676,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn local_input_refusals_name_the_input_not_the_credential() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn local_input_refusals_name_the_input_not_the_credential() {
         let client = ConsumerClient::new(
             "https://example.test",
             None,
@@ -2761,50 +2686,80 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            client.get_management_operation("not-an-operation"),
+            client.get_management_operation("not-an-operation").await,
             Err(Error::InvalidOperationId)
         ));
         assert!(matches!(
-            client.get_management_operation(&"A".repeat(64)),
+            client.get_management_operation(&"A".repeat(64)).await,
             Err(Error::InvalidOperationId)
         ));
         assert!(matches!(
-            client.get_client_lifecycle_operation("not-an-operation"),
+            client
+                .get_client_lifecycle_operation("not-an-operation")
+                .await,
             Err(Error::InvalidOperationId)
         ));
         assert!(matches!(
-            client.manage_client_lifecycle("-bad", &json!({}), None),
+            client
+                .manage_client_lifecycle("-bad", &json!({}), None)
+                .await,
             Err(Error::InvalidClientId)
         ));
         assert!(matches!(
-            client.onboard("", None),
+            client.onboard("", None).await,
             Err(Error::InvalidApplicationId)
         ));
         assert!(matches!(
-            client.submit_typed_claim(
-                &json!({}),
-                1,
-                "owner-grant-client-001",
-                Some("has whitespace"),
-            ),
+            client
+                .submit_typed_claim(
+                    &json!({}),
+                    1,
+                    "owner-grant-client-001",
+                    Some("has whitespace"),
+                )
+                .await,
             Err(Error::InvalidIdempotencyKey)
         ));
         assert!(matches!(
-            client.submit_typed_claim(&json!({}), 0, "owner-grant-client-001", None),
+            client
+                .submit_typed_claim(&json!({}), 0, "owner-grant-client-001", None)
+                .await,
             Err(Error::InvalidExpectedParticipationEpoch)
         ));
         // "." and ".." would be dropped by `path_segments_mut().push`, so claim ".." would
         // request /api/v1/contribution/claims/dispute-state.
         for claim_id in ["", "line\nbreak", ".", ".."] {
             assert!(matches!(
-                client.get_dispute_state(claim_id),
+                client.get_dispute_state(claim_id).await,
                 Err(Error::InvalidContributionIdentifier)
             ));
         }
         for subject in [".", ".."] {
             assert!(matches!(
-                client.get_passport_projection(&PassportQuery {
-                    subject,
+                client
+                    .get_passport_projection(&PassportQuery {
+                        subject,
+                        owner_presentation_grant_id: "owner-grant-client-001",
+                        purpose: "living_record",
+                        recipient: "community-room-one",
+                        period_starts_at_unix_seconds: 1,
+                        period_ends_at_unix_seconds: 2,
+                        after_claim_id: None,
+                        limit: None,
+                        sources: &[],
+                    })
+                    .await,
+                Err(Error::InvalidContributionIdentifier)
+            ));
+        }
+        assert!(matches!(
+            client.get_dispute_state(&"x".repeat(129)).await,
+            Err(Error::InvalidContributionIdentifier)
+        ));
+        assert!(matches!(
+            client
+                .get_passport_projection(&PassportQuery {
+                    subject: &"x".repeat(513),
                     owner_presentation_grant_id: "owner-grant-client-001",
                     purpose: "living_record",
                     recipient: "community-room-one",
@@ -2813,56 +2768,42 @@ mod tests {
                     after_claim_id: None,
                     limit: None,
                     sources: &[],
-                }),
-                Err(Error::InvalidContributionIdentifier)
-            ));
-        }
-        assert!(matches!(
-            client.get_dispute_state(&"x".repeat(129)),
-            Err(Error::InvalidContributionIdentifier)
-        ));
-        assert!(matches!(
-            client.get_passport_projection(&PassportQuery {
-                subject: &"x".repeat(513),
-                owner_presentation_grant_id: "owner-grant-client-001",
-                purpose: "living_record",
-                recipient: "community-room-one",
-                period_starts_at_unix_seconds: 1,
-                period_ends_at_unix_seconds: 2,
-                after_claim_id: None,
-                limit: None,
-                sources: &[],
-            }),
+                })
+                .await,
             Err(Error::InvalidContributionIdentifier)
         ));
         for limit in [0, 201] {
             assert!(matches!(
-                client.get_passport_projection(&PassportQuery {
+                client
+                    .get_passport_projection(&PassportQuery {
+                        subject: "member-one",
+                        owner_presentation_grant_id: "owner-grant-client-001",
+                        purpose: "living_record",
+                        recipient: "community-room-one",
+                        period_starts_at_unix_seconds: 1,
+                        period_ends_at_unix_seconds: 2,
+                        after_claim_id: None,
+                        limit: Some(limit),
+                        sources: &[],
+                    })
+                    .await,
+                Err(Error::InvalidPassportLimit)
+            ));
+        }
+        assert!(matches!(
+            client
+                .get_passport_projection(&PassportQuery {
                     subject: "member-one",
                     owner_presentation_grant_id: "owner-grant-client-001",
                     purpose: "living_record",
                     recipient: "community-room-one",
                     period_starts_at_unix_seconds: 1,
                     period_ends_at_unix_seconds: 2,
-                    after_claim_id: None,
-                    limit: Some(limit),
+                    after_claim_id: Some("line\nbreak"),
+                    limit: Some(50),
                     sources: &[],
-                }),
-                Err(Error::InvalidPassportLimit)
-            ));
-        }
-        assert!(matches!(
-            client.get_passport_projection(&PassportQuery {
-                subject: "member-one",
-                owner_presentation_grant_id: "owner-grant-client-001",
-                purpose: "living_record",
-                recipient: "community-room-one",
-                period_starts_at_unix_seconds: 1,
-                period_ends_at_unix_seconds: 2,
-                after_claim_id: Some("line\nbreak"),
-                limit: Some(50),
-                sources: &[],
-            }),
+                })
+                .await,
             Err(Error::InvalidContributionIdentifier)
         ));
         PassportQuery {
@@ -2878,6 +2819,24 @@ mod tests {
         }
         .validate()
         .unwrap();
+        let cursor_at_bound = "c".repeat(768);
+        let cursor_over_bound = "c".repeat(769);
+        let with_cursor = |after_claim_id| PassportQuery {
+            subject: "member-one",
+            owner_presentation_grant_id: "owner-grant-client-001",
+            purpose: "living_record",
+            recipient: "community-room-one",
+            period_starts_at_unix_seconds: 1,
+            period_ends_at_unix_seconds: 2,
+            after_claim_id: Some(after_claim_id),
+            limit: Some(200),
+            sources: &[],
+        };
+        with_cursor(&cursor_at_bound).validate().unwrap();
+        assert!(matches!(
+            with_cursor(&cursor_over_bound).validate(),
+            Err(Error::InvalidContributionIdentifier)
+        ));
         for query in [
             PassportQuery {
                 subject: "member-one",
@@ -2903,17 +2862,37 @@ mod tests {
             },
         ] {
             assert!(matches!(
-                client.get_passport_projection(&query),
+                client.get_passport_projection(&query).await,
                 Err(Error::InvalidProjectionBinding)
             ));
         }
         assert!(matches!(
-            client.get_operator_history("limit=0"),
+            client.get_operator_history("limit=0").await,
             Err(Error::InvalidHistoryQuery)
         ));
         assert!(matches!(
-            client.get_operator_history("query=ok&query=again"),
+            client.get_operator_history("query=ok&query=again").await,
             Err(Error::InvalidHistoryQuery)
+        ));
+        for reversed in ["from=2&to=1", "to=1&from=2"] {
+            assert!(matches!(
+                client.get_operator_history(reversed).await,
+                Err(Error::InvalidHistoryQuery)
+            ));
+        }
+        assert!(matches!(
+            client.get_operator_history("cursor=a%2Fb").await,
+            Err(Error::InvalidHistoryCursor)
+        ));
+        for malformed in ["cursor=", "cursor=%0A"] {
+            assert!(matches!(
+                client.get_operator_history(malformed).await,
+                Err(Error::InvalidHistoryQuery)
+            ));
+        }
+        assert!(matches!(
+            client.get_operator_history_detail(".").await,
+            Err(Error::InvalidHistoryCursor)
         ));
         let malformed_history = json!({
             "client_id": "client-one",
@@ -2922,36 +2901,39 @@ mod tests {
         });
         let bearer = AssertionBearer::new("https://example.test", Duration::from_secs(1)).unwrap();
         assert!(matches!(
-            bearer.get_consumer_history(
-                "client-one",
-                "header.payload.signature",
-                &malformed_history,
-            ),
+            bearer
+                .get_consumer_history("client-one", "header.payload.signature", &malformed_history,)
+                .await,
             Err(Error::InvalidHistoryQuery)
         ));
         assert!(matches!(
-            bearer.get_consumer_history_detail(
-                "client-one",
-                "header.payload.signature",
-                "line\nbreak",
-            ),
+            bearer
+                .get_consumer_history_detail(
+                    "client-one",
+                    "header.payload.signature",
+                    "line\nbreak",
+                )
+                .await,
             Err(Error::InvalidHistoryCursor)
         ));
         assert!(matches!(
             bearer
-                .issue_status_challenge(&json!({"application_id": "bad id", "key_id": "key-one"})),
+                .issue_status_challenge(&json!({"application_id": "bad id", "key_id": "key-one"}))
+                .await,
             Err(Error::InvalidRegistrationStatusRequest)
         ));
         assert!(matches!(
-            bearer.check_registration_status(
-                &json!({"challenge_id": "challenge-one", "proof": "short"})
-            ),
+            bearer
+                .check_registration_status(
+                    &json!({"challenge_id": "challenge-one", "proof": "short"})
+                )
+                .await,
             Err(Error::InvalidRegistrationStatusRequest)
         ));
     }
 
-    #[test]
-    fn public_status_methods_never_exchange_a_workload_token() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn public_status_methods_never_exchange_a_workload_token() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -2994,6 +2976,7 @@ mod tests {
                 "key_id": public.key_id,
                 "verifying_key": URL_SAFE_NO_PAD.encode(public.verifying_key),
             }))
+            .await
             .unwrap();
         assert_eq!(challenge["challenge_id"], "ch_test");
         let status = bearer
@@ -3001,6 +2984,7 @@ mod tests {
                 "challenge_id": "ch_test",
                 "proof": "header.claims.signature",
             }))
+            .await
             .unwrap();
         assert_eq!(status["status"], "pending");
         stop.store(true, Ordering::SeqCst);
@@ -3082,8 +3066,8 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
-    #[test]
-    fn real_http_journey_exchanges_assertion_and_submits_with_bearer_and_idempotency() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn real_http_journey_exchanges_assertion_and_submits_with_bearer_and_idempotency() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -3151,13 +3135,14 @@ mod tests {
                 "owner-grant-client-001",
                 Some("abcdefghijklmnopqrstuvwxyz123456"),
             )
+            .await
             .unwrap();
         assert_eq!(result["result"]["operation_id"], "test-operation");
         server.join().unwrap();
     }
 
-    #[test]
-    fn assertion_bearer_verify_exchanges_supplied_assertion_once() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn assertion_bearer_verify_exchanges_supplied_assertion_once() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -3178,14 +3163,15 @@ mod tests {
             AssertionBearer::new(&format!("http://{address}"), Duration::from_secs(5)).unwrap();
         let grant = bearer
             .verify("client-external", "header.claims.signature")
+            .await
             .unwrap();
         assert_eq!(grant.scope, vec!["trust-submit".to_owned()]);
         assert!(grant.expires_at > now().unwrap());
         server.join().unwrap();
     }
 
-    #[test]
-    fn assertion_bearer_submit_uses_fresh_bearer_without_retry() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn assertion_bearer_submit_uses_fresh_bearer_without_retry() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let hits = Arc::new(AtomicUsize::new(0));
@@ -3216,14 +3202,16 @@ mod tests {
 
         let bearer =
             AssertionBearer::new(&format!("http://{address}"), Duration::from_secs(5)).unwrap();
-        let outcome = bearer.submit_typed_claim(
-            "client-external",
-            "header.claims.signature",
-            &json!({"signal_type": "s", "category": "c"}),
-            3,
-            "owner-grant-external-001",
-            Some("abcdefghijklmnopqrstuvwxyz123456"),
-        );
+        let outcome = bearer
+            .submit_typed_claim(
+                "client-external",
+                "header.claims.signature",
+                &json!({"signal_type": "s", "category": "c"}),
+                3,
+                "owner-grant-external-001",
+                Some("abcdefghijklmnopqrstuvwxyz123456"),
+            )
+            .await;
         assert!(
             matches!(outcome, Err(Error::Http { status, .. }) if status == reqwest::StatusCode::UNAUTHORIZED),
             "{outcome:?}"
@@ -3234,8 +3222,8 @@ mod tests {
         server.join().unwrap();
     }
 
-    #[test]
-    fn assertion_bearer_rejects_malformed_assertion_off_wire() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn assertion_bearer_rejects_malformed_assertion_off_wire() {
         // Unroutable origin: any wire attempt would surface as Transport, so
         // InvalidCredential proves validation happened before the first byte.
         let bearer = AssertionBearer::new("http://127.0.0.1:1", Duration::from_secs(2)).unwrap();
@@ -3253,20 +3241,22 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    bearer.verify("client-external", bad),
+                    bearer.verify("client-external", bad).await,
                     Err(Error::InvalidCredential)
                 ),
                 "{bad:?}"
             );
         }
         assert!(matches!(
-            bearer.verify("not a client id!", "header.claims.signature"),
+            bearer
+                .verify("not a client id!", "header.claims.signature")
+                .await,
             Err(Error::InvalidCredential)
         ));
     }
 
-    #[test]
-    fn assertion_bearer_rejects_bad_token_shape() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn assertion_bearer_rejects_bad_token_shape() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -3287,7 +3277,9 @@ mod tests {
         let bearer =
             AssertionBearer::new(&format!("http://{address}"), Duration::from_secs(5)).unwrap();
         assert!(matches!(
-            bearer.verify("client-external", "header.claims.signature"),
+            bearer
+                .verify("client-external", "header.claims.signature")
+                .await,
             Err(Error::ResponseJson)
         ));
         server.join().unwrap();
@@ -3330,8 +3322,8 @@ mod tests {
         .unwrap()
     }
 
-    #[test]
-    fn second_submit_reuses_the_cached_token() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn second_submit_reuses_the_cached_token() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let token_hits = Arc::new(AtomicUsize::new(0));
@@ -3371,14 +3363,15 @@ mod tests {
                     "owner-grant-client-001",
                     Some(key),
                 )
+                .await
                 .unwrap();
         }
         assert_eq!(token_hits.load(Ordering::SeqCst), 1);
         server.join().unwrap();
     }
 
-    #[test]
-    fn token_inside_the_refresh_skew_is_not_reused() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn token_inside_the_refresh_skew_is_not_reused() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let token_hits = Arc::new(AtomicUsize::new(0));
@@ -3416,14 +3409,15 @@ mod tests {
                     "owner-grant-client-001",
                     Some(key),
                 )
+                .await
                 .unwrap();
         }
         assert_eq!(token_hits.load(Ordering::SeqCst), 2);
         server.join().unwrap();
     }
 
-    #[test]
-    fn unauthorized_clears_the_cache_and_retries_once() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn unauthorized_clears_the_cache_and_retries_once() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let token_hits = Arc::new(AtomicUsize::new(0));
@@ -3475,14 +3469,15 @@ mod tests {
                 "owner-grant-client-001",
                 Some("abcdefghijklmnopqrstuvwxyz123456"),
             )
+            .await
             .unwrap();
         assert_eq!(result["result"]["recovered"], true);
         assert_eq!(token_hits.load(Ordering::SeqCst), 2);
         server.join().unwrap();
     }
 
-    #[test]
-    fn forbidden_does_not_re_exchange_or_retry() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn forbidden_does_not_re_exchange_or_retry() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let token_hits = Arc::new(AtomicUsize::new(0));
@@ -3504,15 +3499,18 @@ mod tests {
         });
 
         let client = cached_test_client(&address);
-        match client.submit_typed_claim(
-            &json!({
-                "signal_type": "community:appreciation/v1",
-                "category": "affirmation"
-            }),
-            1,
-            "owner-grant-client-001",
-            Some("abcdefghijklmnopqrstuvwxyz123456"),
-        ) {
+        match client
+            .submit_typed_claim(
+                &json!({
+                    "signal_type": "community:appreciation/v1",
+                    "category": "affirmation"
+                }),
+                1,
+                "owner-grant-client-001",
+                Some("abcdefghijklmnopqrstuvwxyz123456"),
+            )
+            .await
+        {
             Err(Error::Http { status, code, .. }) => {
                 assert_eq!(status, StatusCode::FORBIDDEN);
                 assert_eq!(code.as_deref(), Some("access-denied"));
@@ -3523,8 +3521,8 @@ mod tests {
         server.join().unwrap();
     }
 
-    #[test]
-    fn lifecycle_and_scoped_reads_use_the_contribution_surface() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn lifecycle_and_scoped_reads_use_the_contribution_surface() {
         const CLAIM_ID: &str = "example://member/alex/event/3";
         const SUBJECT: &str = "example://member/alex";
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3575,11 +3573,12 @@ mod tests {
         assert_eq!(
             client
                 .submit_lifecycle_event(&event, 1, Some("abcdefghijklmnopqrstuvwxyz123456"))
+                .await
                 .unwrap()["result"]["state"],
             "disputed"
         );
         assert_eq!(
-            client.get_dispute_state(CLAIM_ID).unwrap()["claim_id"],
+            client.get_dispute_state(CLAIM_ID).await.unwrap()["claim_id"],
             CLAIM_ID
         );
         let query = PassportQuery {
@@ -3594,7 +3593,7 @@ mod tests {
             sources: &[],
         };
         assert_eq!(
-            client.get_passport_projection(&query).unwrap()["subject"],
+            client.get_passport_projection(&query).await.unwrap()["subject"],
             SUBJECT
         );
         server.join().unwrap();
@@ -3606,8 +3605,8 @@ mod tests {
         assert_send_sync::<ConsumerClient>();
     }
 
-    #[test]
-    fn management_lifecycle_and_operation_reads_use_the_management_surface() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn management_lifecycle_and_operation_reads_use_the_management_surface() {
         let onboarding_operation_id = "c".repeat(64);
         let lifecycle_operation_id = "d".repeat(64);
         let lifecycle_operation_id_for_server = lifecycle_operation_id.clone();
@@ -3686,14 +3685,17 @@ mod tests {
                 &body,
                 Some("lifecycle-management-key-001"),
             )
+            .await
             .unwrap();
         assert_eq!(managed["result"]["operation_id"], lifecycle_operation_id);
         let lifecycle = client
             .get_client_lifecycle_operation(&lifecycle_operation_id)
+            .await
             .unwrap();
         assert_eq!(lifecycle["result"]["operation_id"], "lifecycle-operation");
         let onboarding = client
             .get_management_operation(&onboarding_operation_id)
+            .await
             .unwrap();
         assert_eq!(onboarding["result"]["operation_id"], "onboard-operation");
         server.join().unwrap();
@@ -3808,18 +3810,6 @@ mod tests {
         })
     }
 
-    fn recv_timeout<T: Send + 'static>(
-        timeout: Duration,
-        work: impl FnOnce() -> T + Send + 'static,
-    ) -> T {
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            let _ = tx.send(work());
-        });
-        rx.recv_timeout(timeout)
-            .expect("client operation timed out")
-    }
-
     fn management_operation_id() -> String {
         "c".repeat(64)
     }
@@ -3832,8 +3822,8 @@ mod tests {
         )
     }
 
-    #[test]
-    fn remediation_sec_06_later_second_retry_returns_same_result() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn remediation_sec_06_later_second_retry_returns_same_result() {
         let time = ForcedTime::new(1_700_000_000);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -3863,10 +3853,12 @@ mod tests {
         let client = cached_test_client(&address);
         let first = client
             .onboard("application-one", Some(ONBOARD_KEY))
+            .await
             .unwrap();
         time.set(1_700_000_001);
         let second = client
             .onboard("application-one", Some(ONBOARD_KEY))
+            .await
             .unwrap();
         assert_eq!(first, second);
         assert_eq!(first["result"]["operation_id"], ONBOARD_RESULT);
@@ -3877,8 +3869,8 @@ mod tests {
         server.join().unwrap();
     }
 
-    #[test]
-    fn remediation_sec_06_lost_response_retry_reuses_prepared_body() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn remediation_sec_06_lost_response_retry_reuses_prepared_body() {
         let time = ForcedTime::new(1_700_000_100);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -3914,12 +3906,13 @@ mod tests {
 
         let client = cached_test_client(&address);
         assert!(matches!(
-            client.onboard("application-one", Some(ONBOARD_KEY)),
+            client.onboard("application-one", Some(ONBOARD_KEY)).await,
             Err(Error::Transport)
         ));
         time.set(1_700_000_101);
         let recovered = client
             .onboard("application-one", Some(ONBOARD_KEY))
+            .await
             .unwrap();
         assert_eq!(recovered["result"]["operation_id"], ONBOARD_RESULT);
         let recorded = seen.lock().unwrap().clone();
@@ -3928,8 +3921,8 @@ mod tests {
         server.join().unwrap();
     }
 
-    #[test]
-    fn remediation_sec_06_changed_semantic_request_conflicts() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn remediation_sec_06_changed_semantic_request_conflicts() {
         let _time = ForcedTime::new(1_700_000_200);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -3963,9 +3956,10 @@ mod tests {
         let client = cached_test_client(&address);
         let committed = client
             .onboard("application-one", Some(ONBOARD_KEY))
+            .await
             .unwrap();
         assert_eq!(committed["result"]["operation_id"], ONBOARD_RESULT);
-        match client.onboard("application-two", Some(ONBOARD_KEY)) {
+        match client.onboard("application-two", Some(ONBOARD_KEY)).await {
             Err(Error::Http { status, code, .. }) => {
                 assert_eq!(status, StatusCode::CONFLICT);
                 assert_eq!(code.as_deref(), Some("idempotency-fingerprint-mismatch"));
@@ -4002,8 +3996,8 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
-    #[test]
-    fn remediation_sec_06_restart_loads_identical_prepared_bytes() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn remediation_sec_06_restart_loads_identical_prepared_bytes() {
         let time = ForcedTime::new(1_700_000_400);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -4038,7 +4032,7 @@ mod tests {
             PreparedOnboarding::load_or_create(&path, "application-one", Some(ONBOARD_KEY))
                 .unwrap();
         let first_client = cached_test_client(&address);
-        let first = first_client.onboard_prepared(&prepared).unwrap();
+        let first = first_client.onboard_prepared(&prepared).await.unwrap();
         drop(first_client);
         time.set(1_700_000_401);
         let restored = PreparedOnboarding::load(&path).unwrap();
@@ -4047,7 +4041,7 @@ mod tests {
             restored.http_body_bytes().unwrap()
         );
         let second_client = cached_test_client(&address);
-        let second = second_client.onboard_prepared(&restored).unwrap();
+        let second = second_client.onboard_prepared(&restored).await.unwrap();
         assert_eq!(first, second);
         let recorded = seen.lock().unwrap().clone();
         assert_eq!(recorded.len(), 2);
@@ -4059,27 +4053,20 @@ mod tests {
     /// SEC-08 (independent review): waiting for the refresh slot is bounded by the client's
     /// timeout. A refresh stuck behind a slow token endpoint delays a waiter by at most one
     /// timeout period, after which the waiter fails typed instead of queueing without limit.
-    #[test]
-    fn remediation_sec_08_refresh_wait_is_bounded_by_the_timeout() {
-        let client = Arc::new(
-            ConsumerClient::new(
-                "http://127.0.0.1:9",
-                Some("https://public.example.test/api/v1/token"),
-                Credential::generate("client-deadline", "key-deadline").unwrap(),
-                Duration::from_millis(300),
-            )
-            .unwrap(),
-        );
-        let holder = {
-            let client = Arc::clone(&client);
-            thread::spawn(move || {
-                let _slot = client.token_refresh.lock().unwrap();
-                thread::sleep(Duration::from_millis(1_500));
-            })
-        };
-        thread::sleep(Duration::from_millis(50));
+    #[tokio::test(flavor = "current_thread")]
+    async fn remediation_sec_08_refresh_wait_is_bounded_by_the_timeout() {
+        let client = ConsumerClient::new(
+            "http://127.0.0.1:9",
+            Some("https://public.example.test/api/v1/token"),
+            Credential::generate("client-deadline", "key-deadline").unwrap(),
+            Duration::from_millis(300),
+        )
+        .unwrap();
+        let slot = client.token_refresh.lock().await;
         let started = Instant::now();
-        let outcome = client.get_management_operation(&management_operation_id());
+        let outcome = client
+            .get_management_operation(&management_operation_id())
+            .await;
         let waited = started.elapsed();
         assert!(
             matches!(outcome, Err(Error::RefreshDeadline)),
@@ -4089,17 +4076,19 @@ mod tests {
             waited >= Duration::from_millis(250) && waited < Duration::from_millis(1_200),
             "waiter must give up at about one timeout, waited {waited:?}"
         );
-        holder.join().unwrap();
+        drop(slot);
         // Once the slot is free the same client proceeds to a real exchange attempt (which
         // fails on transport here, proving the deadline did not poison the client).
-        assert!(!matches!(
-            client.get_management_operation(&management_operation_id()),
-            Err(Error::RefreshDeadline)
+        assert!(matches!(
+            client
+                .get_management_operation(&management_operation_id())
+                .await,
+            Err(Error::Transport)
         ));
     }
 
-    #[test]
-    fn remediation_sec_08_concurrent_cold_cache_one_exchange() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn remediation_sec_08_concurrent_cold_cache_one_exchange() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let token_hits = Arc::new(AtomicUsize::new(0));
@@ -4118,37 +4107,37 @@ mod tests {
 
         let client = Arc::new(cached_test_client(&address));
         let n = 8;
-        let barrier = Arc::new(Barrier::new(n));
+        let barrier = Arc::new(tokio::sync::Barrier::new(n));
         let operation_id = management_operation_id();
-        let (tx, rx) = mpsc::channel();
+        let mut tasks = tokio::task::JoinSet::new();
         for _ in 0..n {
             let client = Arc::clone(&client);
             let barrier = Arc::clone(&barrier);
             let operation_id = operation_id.clone();
-            let tx = tx.clone();
-            thread::spawn(move || {
-                barrier.wait();
-                let _ = tx.send(client.get_management_operation(&operation_id));
+            tasks.spawn(async move {
+                barrier.wait().await;
+                client.get_management_operation(&operation_id).await
             });
         }
-        drop(tx);
-        for _ in 0..n {
-            rx.recv_timeout(Duration::from_secs(8))
-                .expect("waiter timed out")
-                .unwrap();
-        }
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while let Some(joined) = tasks.join_next().await {
+                joined.unwrap().unwrap();
+            }
+        })
+        .await
+        .expect("waiter timed out");
         stop.store(true, Ordering::SeqCst);
         server.join().unwrap();
         assert_eq!(token_hits.load(Ordering::SeqCst), 1);
     }
 
-    #[test]
-    fn remediation_sec_08_delayed_post_401_cannot_erase_newer_token() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn remediation_sec_08_delayed_post_401_cannot_erase_newer_token() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let token_hits = Arc::new(AtomicUsize::new(0));
         let server_hits = Arc::clone(&token_hits);
-        let (held_tx, held_rx) = mpsc::channel();
+        let (held_tx, held_rx) = tokio::sync::oneshot::channel::<TcpStream>();
         let server = thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             let (headers, _) = read_http(&stream);
@@ -4217,20 +4206,24 @@ mod tests {
                 "owner-grant-client-001",
                 Some("warm-request-key-0000001"),
             )
+            .await
             .unwrap();
 
         let delayed = Arc::clone(&client);
         let delayed_body = body.clone();
-        let delayed_thread = thread::spawn(move || {
-            delayed.submit_typed_claim(
-                &delayed_body,
-                1,
-                "owner-grant-client-001",
-                Some("delayed-request-key-0001"),
-            )
+        let delayed_task = tokio::spawn(async move {
+            delayed
+                .submit_typed_claim(
+                    &delayed_body,
+                    1,
+                    "owner-grant-client-001",
+                    Some("delayed-request-key-0001"),
+                )
+                .await
         });
-        let held = held_rx
-            .recv_timeout(Duration::from_secs(5))
+        let held = tokio::time::timeout(Duration::from_secs(5), held_rx)
+            .await
+            .expect("held POST request timed out")
             .expect("held POST request");
 
         client
@@ -4240,14 +4233,22 @@ mod tests {
                 "owner-grant-client-001",
                 Some("refresh-request-key-0001"),
             )
+            .await
             .unwrap();
 
-        respond(
-            held,
-            "401 Unauthorized",
-            json!({"code": "invalid-token", "detail": "stale"}),
-        );
-        delayed_thread.join().unwrap().unwrap();
+        let writer = thread::spawn(move || {
+            respond(
+                held,
+                "401 Unauthorized",
+                json!({"code": "invalid-token", "detail": "stale"}),
+            );
+        });
+        tokio::time::timeout(Duration::from_secs(5), delayed_task)
+            .await
+            .expect("delayed submit timed out")
+            .unwrap()
+            .unwrap();
+        writer.join().unwrap();
         client
             .submit_typed_claim(
                 &body,
@@ -4255,13 +4256,14 @@ mod tests {
                 "owner-grant-client-001",
                 Some("final-request-key-000001"),
             )
+            .await
             .unwrap();
         server.join().unwrap();
         assert_eq!(token_hits.load(Ordering::SeqCst), 2);
     }
 
-    #[test]
-    fn remediation_sec_08_failed_refresh_releases_waiters() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn remediation_sec_08_failed_refresh_releases_waiters() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let allow = Arc::new(AtomicBool::new(false));
@@ -4288,38 +4290,38 @@ mod tests {
         let client = Arc::new(cached_test_client(&address));
         let operation_id = management_operation_id();
         let n = 4;
-        let barrier = Arc::new(Barrier::new(n));
-        let (tx, rx) = mpsc::channel();
+        let barrier = Arc::new(tokio::sync::Barrier::new(n));
+        let mut tasks = tokio::task::JoinSet::new();
         for _ in 0..n {
             let client = Arc::clone(&client);
             let barrier = Arc::clone(&barrier);
             let operation_id = operation_id.clone();
-            let tx = tx.clone();
-            thread::spawn(move || {
-                barrier.wait();
-                let _ = tx.send(client.get_management_operation(&operation_id));
+            tasks.spawn(async move {
+                barrier.wait().await;
+                client.get_management_operation(&operation_id).await
             });
         }
-        drop(tx);
-        for _ in 0..n {
-            assert!(
-                rx.recv_timeout(Duration::from_secs(8))
-                    .expect("failed waiter timed out")
-                    .is_err()
-            );
-        }
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while let Some(joined) = tasks.join_next().await {
+                assert!(joined.unwrap().is_err());
+            }
+        })
+        .await
+        .expect("failed waiter timed out");
         allow.store(true, Ordering::SeqCst);
-        recv_timeout(Duration::from_secs(8), {
-            let client = Arc::clone(&client);
-            let operation_id = operation_id.clone();
-            move || client.get_management_operation(&operation_id).unwrap()
-        });
+        tokio::time::timeout(
+            Duration::from_secs(8),
+            client.get_management_operation(&operation_id),
+        )
+        .await
+        .expect("recovery timed out")
+        .unwrap();
         stop.store(true, Ordering::SeqCst);
         server.join().unwrap();
     }
 
-    #[test]
-    fn remediation_sec_08_smallest_token_quota() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn remediation_sec_08_smallest_token_quota() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let token_hits = Arc::new(AtomicUsize::new(0));
@@ -4346,27 +4348,194 @@ mod tests {
 
         let client = Arc::new(cached_test_client(&address));
         let n = 8;
-        let barrier = Arc::new(Barrier::new(n));
+        let barrier = Arc::new(tokio::sync::Barrier::new(n));
         let operation_id = management_operation_id();
-        let (tx, rx) = mpsc::channel();
+        let mut tasks = tokio::task::JoinSet::new();
         for _ in 0..n {
             let client = Arc::clone(&client);
             let barrier = Arc::clone(&barrier);
             let operation_id = operation_id.clone();
-            let tx = tx.clone();
-            thread::spawn(move || {
-                barrier.wait();
-                let _ = tx.send(client.get_management_operation(&operation_id));
+            tasks.spawn(async move {
+                barrier.wait().await;
+                client.get_management_operation(&operation_id).await
             });
         }
-        drop(tx);
-        for _ in 0..n {
-            rx.recv_timeout(Duration::from_secs(8))
-                .expect("quota waiter timed out")
-                .unwrap();
-        }
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while let Some(joined) = tasks.join_next().await {
+                joined.unwrap().unwrap();
+            }
+        })
+        .await
+        .expect("quota waiter timed out");
         stop.store(true, Ordering::SeqCst);
         server.join().unwrap();
         assert_eq!(token_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn oversized_declared_response_is_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (token_stream, _) = listener.accept().unwrap();
+            let (headers, _) = read_http(&token_stream);
+            assert!(headers.starts_with("POST /api/v1/token HTTP/1.1"));
+            respond(token_stream, "200 OK", token_body("rt1_declared", 600));
+
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let (headers, _) = read_http(&stream);
+            assert!(headers.starts_with("GET /api/v1/management/operations/"));
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4194305\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            stream.flush().unwrap();
+            release_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("test did not release declared response stream");
+        });
+
+        let client = cached_test_client(&address);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.get_management_operation(&management_operation_id()),
+        )
+        .await;
+        let _ = release_tx.send(());
+        server.join().unwrap();
+        let outcome = outcome.expect("declared response check timed out");
+        assert!(
+            matches!(outcome, Err(Error::ResponseTooLarge)),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn oversized_chunked_body_is_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (token_stream, _) = listener.accept().unwrap();
+            let (headers, _) = read_http(&token_stream);
+            assert!(headers.starts_with("POST /api/v1/token HTTP/1.1"));
+            respond(token_stream, "200 OK", token_body("rt1_chunked", 600));
+
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let (headers, _) = read_http(&stream);
+            assert!(headers.starts_with("GET /api/v1/management/operations/"));
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let chunk = [b'x'; 65536];
+            let mut write_chunk = |bytes: &[u8]| -> std::io::Result<()> {
+                write!(stream, "{:x}\r\n", bytes.len())?;
+                stream.write_all(bytes)?;
+                stream.write_all(b"\r\n")?;
+                stream.flush()
+            };
+            for _ in 0..64 {
+                if let Err(error) = write_chunk(&chunk) {
+                    assert!(
+                        matches!(
+                            error.kind(),
+                            ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
+                        ),
+                        "unexpected write error: {error}"
+                    );
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                    return;
+                }
+            }
+            if let Err(error) = write_chunk(b"x") {
+                assert!(
+                    matches!(
+                        error.kind(),
+                        ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
+                    ),
+                    "unexpected write error on final byte: {error}"
+                );
+            }
+            release_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("test did not release chunked response stream");
+        });
+
+        let client = cached_test_client(&address);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.get_management_operation(&management_operation_id()),
+        )
+        .await;
+        let _ = release_tx.send(());
+        server.join().unwrap();
+        let outcome = outcome.expect("chunked response check timed out");
+        assert!(
+            matches!(outcome, Err(Error::ResponseTooLarge)),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn response_at_bound_is_accepted() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let padding_len = usize::try_from(MAX_RESPONSE_BYTES).unwrap() - 8;
+        let server = thread::spawn(move || {
+            let (token_stream, _) = listener.accept().unwrap();
+            let (headers, _) = read_http(&token_stream);
+            assert!(headers.starts_with("POST /api/v1/token HTTP/1.1"));
+            respond(token_stream, "200 OK", token_body("rt1_at_bound", 600));
+
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let (headers, _) = read_http(&stream);
+            assert!(headers.starts_with("GET /api/v1/management/operations/"));
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let mut write_chunk = |bytes: &[u8]| {
+                write!(stream, "{:x}\r\n", bytes.len()).unwrap();
+                stream.write_all(bytes).unwrap();
+                stream.write_all(b"\r\n").unwrap();
+            };
+            write_chunk(b"{\"p\":\"");
+            let chunk = [b'x'; 65536];
+            let mut remaining = padding_len;
+            while remaining > 0 {
+                let len = remaining.min(chunk.len());
+                write_chunk(&chunk[..len]);
+                remaining -= len;
+            }
+            write_chunk(b"\"}");
+            stream.write_all(b"0\r\n\r\n").unwrap();
+            stream.flush().unwrap();
+        });
+
+        let client = cached_test_client(&address);
+        let value = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.get_management_operation(&management_operation_id()),
+        )
+        .await
+        .expect("at-bound response timed out")
+        .unwrap();
+        server.join().unwrap();
+        let expected_padding = "x".repeat(padding_len);
+        assert_eq!(value["p"].as_str(), Some(expected_padding.as_str()));
     }
 }

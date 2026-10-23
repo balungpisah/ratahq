@@ -352,11 +352,15 @@ async fn spawn_shell_full(issuer: &str, oidc_enabled: bool, trusted_proxy: Trust
             proxy_url: None,
         }),
     };
-    let state = tokio::task::spawn_blocking(move || {
+    let state = if matches!(&trusted_proxy, TrustedProxy::Host(_)) {
+        tokio::task::spawn_blocking(move || {
+            ShellState::from_config_full(&config, DemoRoutes::Disabled, trusted_proxy)
+        })
+        .await
+        .unwrap()
+    } else {
         ShellState::from_config_full(&config, DemoRoutes::Disabled, trusted_proxy)
-    })
-    .await
-    .unwrap()
+    }
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
