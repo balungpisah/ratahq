@@ -61,7 +61,17 @@ fn run(args: &[String], stdin: &mut impl Read, out: &mut impl Write, err: &mut i
     if matches!(args, [value] if value == "--help" || value == "help") {
         return if write!(out, "{USAGE}").is_ok() { 0 } else { 1 };
     }
-    match dispatch(args, stdin) {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            let _ = writeln!(err, "error: runtime initialization failed: {error}");
+            return 1;
+        }
+    };
+    match runtime.block_on(dispatch(args, stdin)) {
         Ok(v) => match serde_json::to_writer_pretty(&mut *out, &v)
             .and_then(|_| writeln!(out).map_err(serde_json::Error::io))
         {
@@ -82,7 +92,7 @@ fn run(args: &[String], stdin: &mut impl Read, out: &mut impl Write, err: &mut i
         }
     }
 }
-fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, String> {
+async fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, String> {
     if args.is_empty() {
         return Err("usage: command required".into());
     }
@@ -122,6 +132,7 @@ fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, String> {
             .map_err(|e| e.to_string())?;
             consumer
                 .onboard_prepared(&prepared)
+                .await
                 .map_err(|e| e.to_string())
         }
         "manage-client-lifecycle" => {
@@ -139,6 +150,7 @@ fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, String> {
                     &body,
                     flags.get("idempotency-key").map(String::as_str),
                 )
+                .await
                 .map_err(|e| e.to_string())
         }
         "submit-typed-claim" | "submit-lifecycle-event" => {
@@ -152,6 +164,7 @@ fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, String> {
                         req(&flags, "owner-presentation-grant-id")?,
                         flags.get("idempotency-key").map(String::as_str),
                     )
+                    .await
                     .map_err(|e| e.to_string())
             } else {
                 client
@@ -160,17 +173,21 @@ fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, String> {
                         req_u64(&flags, "expected-participation-epoch")?,
                         flags.get("idempotency-key").map(String::as_str),
                     )
+                    .await
                     .map_err(|e| e.to_string())
             }
         }
         "get-dispute-state" => client(&flags, credential()?)?
             .get_dispute_state(req(&flags, "claim-id")?)
+            .await
             .map_err(|e| e.to_string()),
         "get-management-dispute-state" => client(&flags, credential()?)?
             .get_management_dispute_state(req(&flags, "application-id")?, req(&flags, "claim-id")?)
+            .await
             .map_err(|e| e.to_string()),
         "get-application-roster" => client(&flags, credential()?)?
             .get_application_roster(req(&flags, "application-id")?)
+            .await
             .map_err(|e| e.to_string()),
         "register-grant" => {
             let body = read_json_input(&flags, stdin)?;
@@ -180,6 +197,7 @@ fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, String> {
                     req(&flags, "owner-presentation-grant-id")?,
                     flags.get("idempotency-key").map(String::as_str),
                 )
+                .await
                 .map_err(|e| e.to_string())
         }
         "inspect-grant" => client(&flags, credential()?)?
@@ -187,6 +205,7 @@ fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, String> {
                 req(&flags, "owner-presentation-grant-id")?,
                 req(&flags, "subject")?,
             )
+            .await
             .map_err(|e| e.to_string()),
         "withdraw-grant" | "supersede-grant" | "narrow-grant" => {
             let body = read_json_input(&flags, stdin)?;
@@ -195,12 +214,20 @@ fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, String> {
             let idempotency = flags.get("idempotency-key").map(String::as_str);
             match command.as_str() {
                 "withdraw-grant" => {
-                    client.withdraw_owner_presentation_grant(&body, grant_id, idempotency)
+                    client
+                        .withdraw_owner_presentation_grant(&body, grant_id, idempotency)
+                        .await
                 }
                 "supersede-grant" => {
-                    client.supersede_owner_presentation_grant(&body, grant_id, idempotency)
+                    client
+                        .supersede_owner_presentation_grant(&body, grant_id, idempotency)
+                        .await
                 }
-                _ => client.narrow_owner_presentation_grant(&body, grant_id, idempotency),
+                _ => {
+                    client
+                        .narrow_owner_presentation_grant(&body, grant_id, idempotency)
+                        .await
+                }
             }
             .map_err(|e| e.to_string())
         }
@@ -208,9 +235,9 @@ fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, String> {
             let body = read_json_input(&flags, stdin)?;
             let client = client(&flags, credential()?)?;
             if command == "derive-reliability" {
-                client.derive_passport_reliability(&body)
+                client.derive_passport_reliability(&body).await
             } else {
-                client.project_passport_room_moderation(&body)
+                client.project_passport_room_moderation(&body).await
             }
             .map_err(|e| e.to_string())
         }
@@ -240,13 +267,16 @@ fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, String> {
             query.validate().map_err(|e| e.to_string())?;
             client(&flags, credential()?)?
                 .get_passport_projection(&query)
+                .await
                 .map_err(|e| e.to_string())
         }
         "get-management-operation" => client(&flags, credential()?)?
             .get_management_operation(req(&flags, "operation-id")?)
+            .await
             .map_err(|e| e.to_string()),
         "get-client-lifecycle-operation" => client(&flags, credential()?)?
             .get_client_lifecycle_operation(req(&flags, "operation-id")?)
+            .await
             .map_err(|e| e.to_string()),
         "get-history" => {
             let body = if flags.contains_key("input") {
@@ -256,15 +286,18 @@ fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, String> {
             };
             client(&flags, credential()?)?
                 .get_consumer_history(&body)
+                .await
                 .map_err(|e| e.to_string())
         }
         "get-history-detail" => client(&flags, credential()?)?
             .get_consumer_history_detail(req(&flags, "event-id")?)
+            .await
             .map_err(|e| e.to_string()),
         "file-registration-request" => {
             let body = read_json_input(&flags, stdin)?;
             client(&flags, credential()?)?
                 .file_registration_request(&body, flags.get("idempotency-key").map(String::as_str))
+                .await
                 .map_err(|e| e.to_string())
         }
         _ => Err(format!("usage: unknown command {command}")),

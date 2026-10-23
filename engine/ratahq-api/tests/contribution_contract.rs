@@ -487,6 +487,23 @@ async fn wire_ceremony() {
         .find(|signal| signal["claim"]["claim_id"] == "receipt-outcome-one")
         .expect("the overlapping reviewed-outcome signal remains visible");
     assert_eq!(outcome["state"], "active");
+    assert_eq!(outcome["claim"]["evidence_kind"], "reviewed-outcome");
+    let platform_authority = format!(
+        "tenant:{}/application:application-http-consumer",
+        support::TENANT
+    );
+    assert_eq!(
+        outcome["claim"]["envelope"]["protected_origin_attribution"],
+        platform_authority.as_str()
+    );
+    assert_eq!(
+        outcome["claim"]["envelope"]["witness_source"],
+        "application-http-consumer"
+    );
+    assert_eq!(
+        outcome["claim"]["envelope"]["accountable_operator"],
+        platform_authority.as_str()
+    );
     assert_eq!(remaining.len(), 1, "{projection_body}");
     assert_eq!(
         projection_body["counts_by_type"],
@@ -650,6 +667,22 @@ async fn platform_signals_are_lossless_and_paginate_by_stable_claim_id() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{malformed}");
     assert_eq!(malformed["code"], "malformed-request");
+    for field in [
+        "evidence_kind",
+        "protected_origin_attribution",
+        "witness_source",
+        "accountable_operator",
+    ] {
+        let mut forged = role_claim();
+        forged[field] = json!("forged");
+        let (status, _, malformed) = send(
+            &app,
+            claim_request(forged, &consumer, &format!("forged-{field}"), 1),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {malformed}");
+        assert_eq!(malformed["code"], "malformed-request", "{field}");
+    }
 
     let projection_query = format!(
         "/api/v1/passport/subjects/{}/projection?owner_presentation_grant_id=owner-grant-contract-0001&purpose=living_record&recipient=kegiatan-one&period_starts_at_unix_seconds=1767225600&period_ends_at_unix_seconds=1788480000",
@@ -813,6 +846,47 @@ async fn platform_signals_are_lossless_and_paginate_by_stable_claim_id() {
     );
     assert!(final_page["next_cursor"].is_null());
     assert_eq!(final_page["counts_by_type"], first["counts_by_type"]);
+    let platform_authority = format!(
+        "tenant:{}/application:application-http-consumer",
+        support::TENANT
+    );
+    let projected = [&first, &second, &final_page]
+        .into_iter()
+        .flat_map(|page| page["signals"].as_array().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(projected.len(), 5);
+    for (claim_id, origin, evidence_kind) in [
+        ("signal-01-observation", "app", "app-witnessed-activity"),
+        ("signal-02-reaction", "human", "human-testimony"),
+        ("signal-03-self", "human", "self-declared"),
+        ("signal-04-credential", "app", "platform-issued-credential"),
+        (
+            "signal-05-interpretation",
+            "human",
+            "derived-interpretation",
+        ),
+    ] {
+        let claim = &projected
+            .iter()
+            .find(|signal| signal["claim"]["claim_id"] == claim_id)
+            .unwrap_or_else(|| panic!("{claim_id} is projected"))["claim"];
+        assert_eq!(claim["origin"], origin, "{claim_id}");
+        assert_eq!(claim["evidence_kind"], evidence_kind, "{claim_id}");
+        assert_eq!(
+            claim["envelope"]["protected_origin_attribution"],
+            platform_authority.as_str(),
+            "{claim_id}"
+        );
+        assert_eq!(
+            claim["envelope"]["witness_source"], "application-http-consumer",
+            "{claim_id}"
+        );
+        assert_eq!(
+            claim["envelope"]["accountable_operator"],
+            platform_authority.as_str(),
+            "{claim_id}"
+        );
+    }
 }
 
 #[tokio::test]

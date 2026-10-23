@@ -32,8 +32,8 @@ use crate::{
     check_contribution_record_chain, check_contribution_record_key, check_evidence_delivery_key,
     check_evidence_erasure_request, check_evidence_record_envelope,
     check_evidence_transition_envelope, check_history_scope, check_operation, check_operation_key,
-    check_registration_archive, check_sealed_service_snapshot, check_status_challenge,
-    check_store_key, check_stored_contribution_record, content_sha256,
+    check_registration_archive, check_sealed_service_snapshot, check_sha256,
+    check_status_challenge, check_store_key, check_stored_contribution_record, content_sha256,
     contribution_chain_genesis_sha256, contribution_chain_step_sha256,
     contribution_projection_row_admitted, contribution_record_sha256,
 };
@@ -1951,6 +1951,31 @@ impl EvidenceV2Store for InMemoryStore {
         self.with_state(|state| Ok(state.evidence_deliveries.get(delivery).cloned()))?
     }
 
+    async fn list_evidence_deliveries(
+        &self,
+        tenant_id: &str,
+    ) -> Result<BTreeMap<EvidenceDeliveryKey, String>, StoreError> {
+        check_store_key(tenant_id, "evidence tenant id")?;
+        self.with_state(|state| {
+            let mut deliveries = BTreeMap::new();
+            for (key, bound) in &state.evidence_deliveries {
+                if key.tenant_id != tenant_id {
+                    continue;
+                }
+                check_evidence_delivery_key(key).map_err(|error| StoreError::Backend {
+                    reason: format!("stored evidence delivery key is corrupt: {error}"),
+                })?;
+                check_sha256(bound, "evidence delivery bound digest").map_err(|error| {
+                    StoreError::Backend {
+                        reason: format!("stored evidence delivery digest is corrupt: {error}"),
+                    }
+                })?;
+                deliveries.insert(key.clone(), bound.clone());
+            }
+            Ok(deliveries)
+        })?
+    }
+
     async fn put_continuity_roster(
         &self,
         tenant_id: &str,
@@ -2110,16 +2135,18 @@ mod tests {
 
     #[tokio::test]
     async fn contribution_projection_obeys_shared_store_contract() {
-        crate::check_contribution_projection_store_conformance(&InMemoryStore::new())
+        crate::conformance::check_contribution_projection_store_conformance(&InMemoryStore::new())
             .await
             .unwrap();
     }
 
     #[tokio::test]
     async fn contribution_projection_pages_are_bounded_by_stored_bytes() {
-        crate::check_contribution_projection_byte_budget_conformance(&InMemoryStore::new())
-            .await
-            .unwrap();
+        crate::conformance::check_contribution_projection_byte_budget_conformance(
+            &InMemoryStore::new(),
+        )
+        .await
+        .unwrap();
     }
 
     #[test]
@@ -2566,7 +2593,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn business_history_append_preserves_backfill_coverage_revision() {
+    async fn business_history_append_preserves_explicit_coverage_revision() {
         let store = InMemoryStore::new();
         let principal = operator("operator-history-coverage");
         let scope = HistoryScope::Tenant {
@@ -2589,9 +2616,46 @@ mod tests {
             .unwrap()
         {
             Some(stored) => stored,
-            None => panic!("backfill history row is missing"),
+            None => panic!("history row is missing"),
         };
         assert_eq!(stored.coverage_revision, 77);
+    }
+
+    #[test]
+    fn provenance_validators_reject_retired_backfill_rows() {
+        let scope = HistoryScope::Tenant {
+            tenant_id: "tenant-provenance".to_owned(),
+        };
+        let mut event = history_event("event-provenance", scope, 200, "idem-provenance");
+        crate::check_business_history_event(&event).unwrap();
+        event.provenance = "sealed-state-backfill".to_owned();
+        assert!(matches!(
+            crate::check_business_history_event(&event),
+            Err(StoreError::RecordRefused { .. })
+        ));
+
+        let mut archive = RegistrationArchiveRecord {
+            operator_principal: "operator-provenance".to_owned(),
+            scope_tenant_id: Some("tenant-provenance".to_owned()),
+            request_id: "request-provenance".to_owned(),
+            application_id: "application-provenance".to_owned(),
+            key_id: "key-provenance".to_owned(),
+            verifying_key: [7_u8; 32],
+            contact: "applicant@example.test".to_owned(),
+            subjects: vec!["subject-provenance".to_owned()],
+            filed_at_unix_seconds: 200,
+            pending_expires_at_unix_seconds: 400,
+            retention_deadline_unix_seconds: 1_200,
+            provenance: "atomic-operation".to_owned(),
+            coverage_revision: 0,
+            decision: None,
+        };
+        crate::check_registration_archive(&archive).unwrap();
+        archive.provenance = "sealed-state-backfill".to_owned();
+        assert!(matches!(
+            crate::check_registration_archive(&archive),
+            Err(StoreError::RecordRefused { .. })
+        ));
     }
 
     #[tokio::test]
@@ -4982,19 +5046,19 @@ mod tests {
 
     #[tokio::test]
     async fn remediation_math_01_memory_adapter_put_artifact_matrix() {
-        crate::check_artifact_binding_store_conformance(&InMemoryStore::new())
+        crate::conformance::check_artifact_binding_store_conformance(&InMemoryStore::new())
             .await
             .unwrap();
     }
 
     #[test]
     fn remediation_persist_06_validator_shape_table() {
-        crate::check_continuity_signature_shape_cases().unwrap();
+        crate::conformance::check_continuity_signature_shape_cases().unwrap();
     }
 
     #[tokio::test]
     async fn remediation_persist_06_memory_adapter_shape_cas_and_conflict() {
-        crate::check_continuity_signature_store_conformance(&InMemoryStore::new())
+        crate::conformance::check_continuity_signature_store_conformance(&InMemoryStore::new())
             .await
             .unwrap();
     }

@@ -1,0 +1,105 @@
+name: mix32-acceptance
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [perf/mix32-coalesce-writer-route]
+
+env:
+  POSTGRES_IMAGE: postgres:18.6-bookworm@sha256:3725f4e2499eef5134592b3b4ab79a543ed7f8e533b05b5b637af926630f6650
+
+# Runs the unchanged production-consumer A/B campaign inside the repository's
+# content-addressed CI environment (same image + nested Docker as
+# verification.yml) on the symbolic-heavy runner.
+
+jobs:
+  environment:
+    name: Prepare disposable CI environment
+    runs-on: [self-hosted, Linux, X64, symbolic-shared, symbolic-vm]
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.image.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build or reuse the content-addressed environment
+        id: image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ops/ci/build-environment
+
+  campaign:
+    name: Unchanged 56-trial A/B campaign
+    needs: [environment]
+    runs-on: [self-hosted, Linux, X64, symbolic-heavy]
+    container:
+      image: ${{ needs.environment.outputs.image }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      options: --privileged --cpus 4 --memory 13g --memory-swap 14g --pids-limit 8192
+    timeout-minutes: 330
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: never
+      RUST_BACKTRACE: "1"
+    steps:
+      - name: Start job-owned Docker
+        run: /usr/local/bin/start-isolated-docker
+
+      - name: Verify nested Docker
+        run: ops/ci/verify-isolated-docker
+
+      - name: checkout before (mix32-before-snapshot)
+        uses: actions/checkout@v4
+        with:
+          ref: mix32-before-snapshot
+          path: before-src
+
+      - name: checkout after (candidate)
+        uses: actions/checkout@v4
+        with:
+          path: after-src
+
+      - name: build before binary
+        working-directory: before-src/engine
+        run: |
+          cargo build --release -p ratahq-api
+          sha256sum target/release/ratahq-api | tee ../before.sha256
+
+      - name: build after binary
+        working-directory: after-src/engine
+        run: |
+          cargo build --release -p ratahq-api
+          sha256sum target/release/ratahq-api | tee ../after.sha256
+
+      - name: run unchanged 56-trial A/B campaign
+        working-directory: after-src
+        run: |
+          python3 -m venv ../bench-venv
+          ../bench-venv/bin/pip install --quiet cryptography
+          ../bench-venv/bin/python3 scripts/production-consumer/benchmark-concurrency.py \
+            --before "$PWD/../before-src/engine/target/release/ratahq-api" \
+            --after "$PWD/../after-src/engine/target/release/ratahq-api" \
+            --requests 1000 \
+            --repetitions 4 \
+            --build-settings "ci-symbolic before=a8803c0 after=${{ github.sha }} rust-toolchain.toml release" \
+            --output ../ab-acceptance.json 2>&1 | tee ../ab-acceptance.log
+
+      - name: upload campaign artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mix32-acceptance-${{ github.run_number }}
+          path: |
+            ab-acceptance.json
+            ab-acceptance.log
+            before-src/before.sha256
+            after-src/after.sha256
+          if-no-files-found: warn

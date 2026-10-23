@@ -9,16 +9,13 @@
 //! `HttpOnly` session cookie and sends the per-session CSRF token on mutations.
 //! A wrong CSRF token is 403 with the closed `access-denied` code.
 
-use std::collections::BTreeSet;
-
 use axum::{
     Json,
     extract::State,
     http::{HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use ratahq_consumer_client::valid_consumer_identifier;
+use ratahq_contract::{HistoryQueryError, valid_consumer_identifier};
 use serde::Deserialize;
 
 use crate::{
@@ -57,86 +54,26 @@ struct ActivityQuery {
     limit: Option<usize>,
 }
 
-const MAX_HISTORY_LIMIT: usize = 200;
-
 /// Validate the operator history filter before forwarding it. Scope is supplied
 /// exclusively by the authenticated management token; application/client and
 /// tenant selectors are intentionally not accepted from the browser.
 fn valid_history_query(uri: &Uri) -> Result<String, &'static str> {
-    let raw = uri.query().unwrap_or_default();
-    if raw.len() > MAX_QUERY_BYTES {
-        return Err("query exceeds the configured limit");
-    }
-    let mut seen = BTreeSet::new();
-    for (key, value) in url::form_urlencoded::parse(raw.as_bytes()) {
-        if !seen.insert(key.to_string()) {
-            return Err("history query parameters must not repeat");
-        }
-        match key.as_ref() {
-            "cursor"
-                if !value.is_empty()
-                    && value.len() <= 4096
-                    && value.bytes().all(|byte| {
-                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
-                    }) => {}
-            "limit" => {
-                let parsed = value
-                    .parse::<usize>()
-                    .map_err(|_| "history limit must be from 1 through 200")?;
-                if !(1..=MAX_HISTORY_LIMIT).contains(&parsed) {
-                    return Err("history limit must be from 1 through 200");
-                }
+    ratahq_contract::validate_management_history_query(uri.query().unwrap_or_default()).map_err(
+        |error| match error {
+            HistoryQueryError::QueryTooLong => "query exceeds the configured limit",
+            HistoryQueryError::DuplicateParameter => "history query parameters must not repeat",
+            HistoryQueryError::InvalidLimit => "history limit must be from 1 through 200",
+            HistoryQueryError::InvalidTimestamp => {
+                "history date must be an unsigned Unix timestamp"
             }
-            "from" | "to" => {
-                value
-                    .parse::<u64>()
-                    .map_err(|_| "history date must be an unsigned Unix timestamp")?;
+            HistoryQueryError::InvalidRange => "history start must not be after history end",
+            HistoryQueryError::InvalidQuery | HistoryQueryError::InvalidCursor => {
+                "history query is not the declared shape"
             }
-            "kind"
-                if matches!(
-                    value.as_ref(),
-                    "claim-submitted"
-                        | "lifecycle-changed"
-                        | "client-onboarded"
-                        | "client-rotated"
-                        | "client-disabled"
-                        | "registration-filed"
-                        | "registration-approved"
-                        | "registration-refused"
-                ) => {}
-            "state"
-                if !value.is_empty()
-                    && value.len() <= 512
-                    && value.chars().all(|character| !character.is_control()) => {}
-            "query"
-                if !value.is_empty()
-                    && value.len() <= 512
-                    && value.chars().all(|character| !character.is_control()) => {}
-            _ => return Err("history query is not the declared shape"),
-        }
-    }
-    let pairs = url::form_urlencoded::parse(raw.as_bytes())
-        .collect::<Vec<(std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>)>>();
-    let from = pairs
-        .iter()
-        .find(|(key, _)| key == "from")
-        .and_then(|(_, value)| value.parse::<u64>().ok());
-    let to = pairs
-        .iter()
-        .find(|(key, _)| key == "to")
-        .and_then(|(_, value)| value.parse::<u64>().ok());
-    if from.zip(to).is_some_and(|(from, to)| from > to) {
-        return Err("history start must not be after history end");
-    }
-    Ok(raw.to_owned())
+        },
+    )
 }
 
-fn valid_history_event_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 256
-        && !matches!(value, "." | "..")
-        && value.chars().all(|character| !character.is_control())
-}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegistrationListQuery {
@@ -170,17 +107,6 @@ struct LifecycleSubmission {
     key_id: Option<String>,
     verifying_key: Option<String>,
     idempotency_key: String,
-}
-
-/// Shape check only (43 unpadded base64url chars decoding to 32 bytes); the API
-/// judges tail-bit canonicity and refuses the rest with a closed code.
-fn valid_verifying_key(value: &str) -> bool {
-    if value.len() != 43 {
-        return false;
-    }
-    URL_SAFE_NO_PAD
-        .decode(value)
-        .is_ok_and(|bytes| bytes.len() == 32)
 }
 
 pub fn check_bearer(headers: &HeaderMap, expected: &[u8]) -> bool {
@@ -474,7 +400,7 @@ pub async fn history(
     let Some(mgmt) = state.management_client() else {
         return role_disabled(&request_id);
     };
-    let Ok(permit) = state.try_upstream_permit() else {
+    let Ok(_permit) = state.try_upstream_permit() else {
         return problem_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "dependency-unavailable",
@@ -482,20 +408,9 @@ pub async fn history(
             request_id.as_str(),
         );
     };
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        mgmt.get_operator_history(&query)
-    })
-    .await;
-    match result {
-        Ok(Ok(value)) => (StatusCode::OK, Json(value)).into_response(),
-        Ok(Err(error)) => client_error_response(error, request_id.as_str()),
-        Err(_) => problem_response(
-            StatusCode::BAD_GATEWAY,
-            "upstream-unavailable",
-            "upstream is unavailable".to_owned(),
-            request_id.as_str(),
-        ),
+    match mgmt.get_operator_history(&query).await {
+        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
+        Err(error) => client_error_response(error, request_id.as_str()),
     }
 }
 
@@ -510,7 +425,7 @@ pub async fn history_detail(
     if let Err(refusal) = gate(&state, &headers, &request_id) {
         return *refusal;
     }
-    if !valid_history_event_id(&event_id) {
+    if !ratahq_contract::valid_history_event_id(&event_id) {
         return problem_response(
             StatusCode::BAD_REQUEST,
             "malformed-request",
@@ -521,7 +436,7 @@ pub async fn history_detail(
     let Some(mgmt) = state.management_client() else {
         return role_disabled(&request_id);
     };
-    let Ok(permit) = state.try_upstream_permit() else {
+    let Ok(_permit) = state.try_upstream_permit() else {
         return problem_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "dependency-unavailable",
@@ -529,20 +444,9 @@ pub async fn history_detail(
             request_id.as_str(),
         );
     };
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        mgmt.get_operator_history_detail(&event_id)
-    })
-    .await;
-    match result {
-        Ok(Ok(value)) => (StatusCode::OK, Json(value)).into_response(),
-        Ok(Err(error)) => client_error_response(error, request_id.as_str()),
-        Err(_) => problem_response(
-            StatusCode::BAD_GATEWAY,
-            "upstream-unavailable",
-            "upstream is unavailable".to_owned(),
-            request_id.as_str(),
-        ),
+    match mgmt.get_operator_history_detail(&event_id).await {
+        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
+        Err(error) => client_error_response(error, request_id.as_str()),
     }
 }
 
@@ -559,7 +463,7 @@ pub async fn clients(
     let Some(mgmt) = state.management_client() else {
         return role_disabled(&request_id);
     };
-    let Ok(permit) = state.try_upstream_permit() else {
+    let Ok(_permit) = state.try_upstream_permit() else {
         return problem_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "dependency-unavailable",
@@ -567,20 +471,9 @@ pub async fn clients(
             request_id.as_str(),
         );
     };
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        mgmt.get_operator_clients()
-    })
-    .await;
-    match result {
-        Ok(Ok(value)) => (StatusCode::OK, Json(value)).into_response(),
-        Ok(Err(error)) => client_error_response(error, request_id.as_str()),
-        Err(_) => problem_response(
-            StatusCode::BAD_GATEWAY,
-            "upstream-unavailable",
-            "upstream is unavailable".to_owned(),
-            request_id.as_str(),
-        ),
+    match mgmt.get_operator_clients().await {
+        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
+        Err(error) => client_error_response(error, request_id.as_str()),
     }
 }
 
@@ -626,7 +519,7 @@ pub async fn onboard(
         );
         problem_response_with_retry(status, code, detail, request_id.as_str(), retry_after)
     };
-    let Ok(permit) = state.try_upstream_permit() else {
+    let Ok(_permit) = state.try_upstream_permit() else {
         return refuse(
             StatusCode::SERVICE_UNAVAILABLE,
             "dependency-unavailable",
@@ -634,13 +527,11 @@ pub async fn onboard(
             None,
         );
     };
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        mgmt.onboard(&parsed.application_id, Some(&parsed.idempotency_key))
-    })
-    .await;
-    match result {
-        Ok(Ok(value)) => {
+    match mgmt
+        .onboard(&parsed.application_id, Some(&parsed.idempotency_key))
+        .await
+    {
+        Ok(value) => {
             console.record_onboard(
                 &application_id,
                 StatusCode::OK.as_u16(),
@@ -651,16 +542,10 @@ pub async fn onboard(
             );
             (StatusCode::OK, Json(value)).into_response()
         }
-        Ok(Err(error)) => {
+        Err(error) => {
             let (status, code, detail, retry_after) = map_client_error_with_retry(error);
             refuse(status, &code, detail, retry_after)
         }
-        Err(_) => refuse(
-            StatusCode::BAD_GATEWAY,
-            "upstream-unavailable",
-            "upstream is unavailable".to_owned(),
-            None,
-        ),
     }
 }
 
@@ -684,7 +569,7 @@ pub async fn operation(
             request_id.as_str(),
         );
     }
-    let Ok(permit) = state.try_upstream_permit() else {
+    let Ok(_permit) = state.try_upstream_permit() else {
         return problem_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "dependency-unavailable",
@@ -692,26 +577,14 @@ pub async fn operation(
             request_id.as_str(),
         );
     };
-    let lookup_id = operation_id.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        mgmt.get_management_operation(&lookup_id)
-    })
-    .await;
-    match result {
-        Ok(Ok(value)) => {
+    match mgmt.get_management_operation(&operation_id).await {
+        Ok(value) => {
             state
                 .console()
                 .record_operation_check(&operation_id, extract_state(&value));
             (StatusCode::OK, Json(value)).into_response()
         }
-        Ok(Err(error)) => client_error_response(error, request_id.as_str()),
-        Err(_) => problem_response(
-            StatusCode::BAD_GATEWAY,
-            "upstream-unavailable",
-            "upstream is unavailable".to_owned(),
-            request_id.as_str(),
-        ),
+        Err(error) => client_error_response(error, request_id.as_str()),
     }
 }
 
@@ -766,7 +639,7 @@ pub async fn client_lifecycle(
             if !valid_consumer_identifier(&key_id) {
                 return malformed("key_id is not canonical");
             }
-            if !valid_verifying_key(&verifying_key) {
+            if !ratahq_contract::valid_verifying_key(&verifying_key) {
                 return malformed("verifying_key must be 43 unpadded base64url characters");
             }
             serde_json::json!({
@@ -814,7 +687,7 @@ pub async fn client_lifecycle(
         });
         problem_response_with_retry(status, code, detail, request_id.as_str(), retry_after)
     };
-    let Ok(permit) = state.try_upstream_permit() else {
+    let Ok(_permit) = state.try_upstream_permit() else {
         return refuse(
             StatusCode::SERVICE_UNAVAILABLE,
             "dependency-unavailable",
@@ -822,13 +695,11 @@ pub async fn client_lifecycle(
             None,
         );
     };
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        mgmt.manage_client_lifecycle(&client_id, &forward, Some(key.as_str()))
-    })
-    .await;
-    match result {
-        Ok(Ok(value)) => {
+    match mgmt
+        .manage_client_lifecycle(&client_id, &forward, Some(key.as_str()))
+        .await
+    {
+        Ok(value) => {
             console.record_management(ManagementRecord {
                 action: "client-lifecycle",
                 subject: &subject,
@@ -841,16 +712,10 @@ pub async fn client_lifecycle(
             });
             (StatusCode::OK, Json(value)).into_response()
         }
-        Ok(Err(error)) => {
+        Err(error) => {
             let (status, code, detail, retry_after) = map_client_error_with_retry(error);
             refuse(status, &code, detail, retry_after)
         }
-        Err(_) => refuse(
-            StatusCode::BAD_GATEWAY,
-            "upstream-unavailable",
-            "upstream is unavailable".to_owned(),
-            None,
-        ),
     }
 }
 
@@ -876,7 +741,7 @@ pub async fn lifecycle_operation(
             request_id.as_str(),
         );
     }
-    let Ok(permit) = state.try_upstream_permit() else {
+    let Ok(_permit) = state.try_upstream_permit() else {
         return problem_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "dependency-unavailable",
@@ -884,26 +749,14 @@ pub async fn lifecycle_operation(
             request_id.as_str(),
         );
     };
-    let lookup_id = operation_id.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        mgmt.get_client_lifecycle_operation(&lookup_id)
-    })
-    .await;
-    match result {
-        Ok(Ok(value)) => {
+    match mgmt.get_client_lifecycle_operation(&operation_id).await {
+        Ok(value) => {
             state
                 .console()
                 .record_operation_check(&operation_id, extract_state(&value));
             (StatusCode::OK, Json(value)).into_response()
         }
-        Ok(Err(error)) => client_error_response(error, request_id.as_str()),
-        Err(_) => problem_response(
-            StatusCode::BAD_GATEWAY,
-            "upstream-unavailable",
-            "upstream is unavailable".to_owned(),
-            request_id.as_str(),
-        ),
+        Err(error) => client_error_response(error, request_id.as_str()),
     }
 }
 
@@ -920,7 +773,7 @@ pub async fn dispute(
     let Some(mgmt) = state.management_client() else {
         return role_disabled(&request_id);
     };
-    let Ok(permit) = state.try_upstream_permit() else {
+    let Ok(_permit) = state.try_upstream_permit() else {
         return problem_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "dependency-unavailable",
@@ -928,20 +781,12 @@ pub async fn dispute(
             request_id.as_str(),
         );
     };
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        mgmt.get_management_dispute_state(&application_id, &claim_id)
-    })
-    .await;
-    match result {
-        Ok(Ok(value)) => (StatusCode::OK, Json(value)).into_response(),
-        Ok(Err(error)) => client_error_response(error, request_id.as_str()),
-        Err(_) => problem_response(
-            StatusCode::BAD_GATEWAY,
-            "upstream-unavailable",
-            "upstream is unavailable".to_owned(),
-            request_id.as_str(),
-        ),
+    match mgmt
+        .get_management_dispute_state(&application_id, &claim_id)
+        .await
+    {
+        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
+        Err(error) => client_error_response(error, request_id.as_str()),
     }
 }
 
@@ -959,7 +804,7 @@ pub async fn registration_requests(
         return role_disabled(&request_id);
     };
     let status = query.status.unwrap_or_else(|| "pending".to_owned());
-    let Ok(permit) = state.try_upstream_permit() else {
+    let Ok(_permit) = state.try_upstream_permit() else {
         return problem_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "dependency-unavailable",
@@ -967,20 +812,9 @@ pub async fn registration_requests(
             request_id.as_str(),
         );
     };
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        mgmt.list_registration_requests(&status)
-    })
-    .await;
-    match result {
-        Ok(Ok(value)) => (StatusCode::OK, Json(value)).into_response(),
-        Ok(Err(error)) => client_error_response(error, request_id.as_str()),
-        Err(_) => problem_response(
-            StatusCode::BAD_GATEWAY,
-            "upstream-unavailable",
-            "upstream is unavailable".to_owned(),
-            request_id.as_str(),
-        ),
+    match mgmt.list_registration_requests(&status).await {
+        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
+        Err(error) => client_error_response(error, request_id.as_str()),
     }
 }
 
@@ -997,7 +831,7 @@ pub async fn registration_request(
     let Some(mgmt) = state.management_client() else {
         return role_disabled(&request_id);
     };
-    let Ok(permit) = state.try_upstream_permit() else {
+    let Ok(_permit) = state.try_upstream_permit() else {
         return problem_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "dependency-unavailable",
@@ -1005,20 +839,9 @@ pub async fn registration_request(
             request_id.as_str(),
         );
     };
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        mgmt.get_registration_request(&request_id_param)
-    })
-    .await;
-    match result {
-        Ok(Ok(value)) => (StatusCode::OK, Json(value)).into_response(),
-        Ok(Err(error)) => client_error_response(error, request_id.as_str()),
-        Err(_) => problem_response(
-            StatusCode::BAD_GATEWAY,
-            "upstream-unavailable",
-            "upstream is unavailable".to_owned(),
-            request_id.as_str(),
-        ),
+    match mgmt.get_registration_request(&request_id_param).await {
+        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
+        Err(error) => client_error_response(error, request_id.as_str()),
     }
 }
 
@@ -1111,7 +934,7 @@ async fn decide_registration(
                 .and_then(|value| value["result"]["decision"].as_str().map(str::to_owned)),
         });
     };
-    let Ok(permit) = state.try_upstream_permit() else {
+    let Ok(_permit) = state.try_upstream_permit() else {
         journal(
             StatusCode::SERVICE_UNAVAILABLE,
             Some("dependency-unavailable".to_owned()),
@@ -1128,39 +951,23 @@ async fn decide_registration(
         "created_at_unix_seconds": crate::console::now_unix_ms() / 1000,
         "reason": parsed.reason,
     });
-    let request_id_owned = request_id_param.to_owned();
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        mgmt.decide_registration_request(
-            &request_id_owned,
+    match mgmt
+        .decide_registration_request(
+            request_id_param,
             approve,
             &upstream,
             Some(&parsed.idempotency_key),
         )
-    })
-    .await;
-    match result {
-        Ok(Ok(value)) => {
+        .await
+    {
+        Ok(value) => {
             journal(StatusCode::OK, None, Some(&value));
             (StatusCode::OK, Json(value)).into_response()
         }
-        Ok(Err(error)) => {
+        Err(error) => {
             let (status, code, detail, retry_after) = map_client_error_with_retry(error);
             journal(status, Some(code.clone()), None);
             problem_response_with_retry(status, &code, detail, request_id.as_str(), retry_after)
-        }
-        Err(_) => {
-            journal(
-                StatusCode::BAD_GATEWAY,
-                Some("upstream-unavailable".to_owned()),
-                None,
-            );
-            problem_response(
-                StatusCode::BAD_GATEWAY,
-                "upstream-unavailable",
-                "upstream is unavailable".to_owned(),
-                request_id.as_str(),
-            )
         }
     }
 }

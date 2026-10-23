@@ -11,8 +11,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use ratahq_consumer_client::valid_consumer_identifier;
+use ratahq_contract::{valid_consumer_identifier, valid_verifying_key};
 use serde::Deserialize;
 
 use crate::{
@@ -98,7 +97,7 @@ pub async fn file(
         "contact": parsed.contact,
         "subjects": parsed.subjects,
     });
-    let Ok(permit) = state.try_upstream_permit() else {
+    let Ok(_permit) = state.try_upstream_permit() else {
         return problem_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "dependency-unavailable",
@@ -107,29 +106,20 @@ pub async fn file(
         );
     };
     let public = state.public_client();
-    let upstream_key = key.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        public.file_registration_request(&upstream, Some(&upstream_key))
-    })
-    .await;
+    let result = public
+        .file_registration_request(&upstream, Some(&key))
+        .await;
     match result {
-        Ok(Ok(value)) => {
+        Ok(value) => {
             let mut response = (StatusCode::OK, Json(value)).into_response();
             insert_idempotency_echo(&mut response, &key);
             response
         }
-        Ok(Err(error)) => {
+        Err(error) => {
             let mut response = client_error_response(error, request_id.as_str());
             insert_idempotency_echo(&mut response, &key);
             response
         }
-        Err(_) => problem_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "dependency-unavailable",
-            "upstream request was interrupted".to_owned(),
-            request_id.as_str(),
-        ),
     }
 }
 
@@ -156,13 +146,9 @@ pub async fn status_challenge(
         Ok(parsed) => parsed,
         Err(response) => return *response,
     };
-    let valid_verifying_key = parsed.verifying_key.len() == 43
-        && URL_SAFE_NO_PAD
-            .decode(&parsed.verifying_key)
-            .is_ok_and(|bytes| bytes.len() == 32);
     if !valid_consumer_identifier(&parsed.application_id)
         || !valid_consumer_identifier(&parsed.key_id)
-        || !valid_verifying_key
+        || !valid_verifying_key(&parsed.verifying_key)
     {
         return problem_response(
             StatusCode::BAD_REQUEST,
@@ -177,14 +163,10 @@ pub async fn status_challenge(
         "verifying_key": parsed.verifying_key,
     });
     let client = state.assertion_client();
-    let Ok(permit) = state.try_upstream_permit() else {
+    let Ok(_permit) = state.try_upstream_permit() else {
         return crate::demo::capacity_problem(&request_id);
     };
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        client.issue_status_challenge(&request)
-    })
-    .await;
+    let result = client.issue_status_challenge(&request).await;
     crate::demo::upstream_response(result, None, &request_id)
 }
 
@@ -227,14 +209,10 @@ pub async fn status(
         "proof": parsed.proof,
     });
     let client = state.assertion_client();
-    let Ok(permit) = state.try_upstream_permit() else {
+    let Ok(_permit) = state.try_upstream_permit() else {
         return crate::demo::capacity_problem(&request_id);
     };
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        client.check_registration_status(&request)
-    })
-    .await;
+    let result = client.check_registration_status(&request).await;
     crate::demo::upstream_response(result, None, &request_id)
 }
 

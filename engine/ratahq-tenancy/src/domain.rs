@@ -4,20 +4,15 @@
 //! canonical thereafter — nonempty, at most 128 bytes, ASCII alphanumeric plus `-`, `_`, `.`,
 //! never starting or ending with a separator.
 //!
-//! [`TenantId`] and [`ApplicationId`] are re-exported from `ratahq-authz` rather than redefined.
-//! Two crates with two definitions of the same identifier is two places for them to disagree,
-//! and the authorization engine already decides about both. The dependency direction is
-//! inverted — the registry is the source of truth for tenants and applications, so those types
-//! belong in the base crate and should move to `ratahq-engine` when that refactor is taken.
-//! Recorded here rather than silently lived with.
+//! This crate owns [`TenantId`], [`ApplicationId`] and [`PolicyVersion`]. The registry
+//! establishes tenant/application identity and records the effective policy version;
+//! consumers share these canonical types rather than defining competing identifiers.
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::TenancyError;
-
-pub use ratahq_authz::domain::{ApplicationId, PolicyVersion, TenantId};
 
 pub const MAX_IDENTIFIER_BYTES: usize = 128;
 
@@ -55,6 +50,45 @@ macro_rules! canonical_identifier {
             }
         }
     };
+}
+
+canonical_identifier!(
+    /// The registry-owned tenant that owns an application.
+    TenantId,
+    "tenant_id"
+);
+canonical_identifier!(
+    /// One application inside exactly one tenant.
+    ApplicationId,
+    "application_id"
+);
+
+/// The effective policy version recorded for an application.
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[serde(transparent)]
+pub struct PolicyVersion(pub u64);
+
+impl PolicyVersion {
+    pub fn value(self) -> u64 {
+        self.0
+    }
+
+    /// Advance without wrapping onto a previously used version.
+    pub fn checked_next(self) -> Option<Self> {
+        self.0.checked_add(1).map(Self)
+    }
+
+    pub fn is_saturated(self) -> bool {
+        self.0 == u64::MAX
+    }
+}
+
+impl fmt::Display for PolicyVersion {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.0)
+    }
 }
 
 canonical_identifier!(

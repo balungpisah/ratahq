@@ -73,9 +73,10 @@ impl IdentityActorRole {
 /// This is an audit assertion derived from a minted [`crate::capability::RoleCapability`] at
 /// command time, not an input gate. The fields remain public and the type derives
 /// `Deserialize` so persisted event logs round-trip; privileged commands no longer accept this
-/// type as authority. Binding a role to a real caller needs an owning service that maps
-/// authenticated sessions to bootstrap-minted capabilities (`ratahq-authn` / `ratahq-authz`),
-/// which is not wired in — see the crate-level "THE IN-PROCESS TRUST BOUNDARY" section.
+/// type as authority. No human authentication protocol exists in this workspace, so nothing
+/// binds a minted capability to an authenticated session: role capabilities are operator-
+/// managed grants held by in-process callers — see the crate-level "THE IN-PROCESS TRUST
+/// BOUNDARY" section.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdentityActor {

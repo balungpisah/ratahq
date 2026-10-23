@@ -7,18 +7,13 @@ use std::{
 
 use axum::{Router, http::StatusCode};
 use ed25519_dalek::{Signer, SigningKey};
-use ratahq_engine::{
-    AnchorDesignation, AssertedControl, ControlReceiptContent, DependencyId, DisplayAnnex,
-    EvidenceEpochId, IssuerId, Observation, PolicyScopeId, Rational, SignedControlReceipt,
-    SnapshotEpoch, SubjectId,
-};
+use ratahq_engine::Rational;
 use ratahq_service::{
     ASSESSMENT_SCHEMA, AssessmentContent, AssessmentDirection, AssessmentId, AssessmentMeaning,
     AssessmentWire, CANONICAL_CONTINUITY_ROSTER_SCHEMA, CanonicalContinuityRosterContent,
-    CanonicalContinuityRosterWire, ConsumerSubmissionCommand, ContextDescriptorWire, ContextId,
-    ContextualAbstentionReason, ContextualOrientationLimitation, ContextualOrientationOutcome,
-    ContinuityDisposition, ContinuityEntry, ControlGroupId, DerivationCaps, DurableEvidenceLedger,
-    EvidenceClock, EvidenceContextRef, EvidenceEnvelope, EvidenceKeyRegistry, EvidenceProvenance,
+    CanonicalContinuityRosterWire, ContextDescriptorWire, ContextId, ContinuityDisposition,
+    ContinuityEntry, ControlGroupId, DerivationCaps, DurableEvidenceLedger, EvidenceClock,
+    EvidenceContextRef, EvidenceEnvelope, EvidenceKeyRegistry, EvidenceProvenance,
     EvidenceRetentionPolicy, EvidenceSubmission, GovernedMapping, IdempotencyKey,
     IdentityMembershipProvisioning, MAPPING_SET_SCHEMA, MappingId, MappingSetId, MappingSetWire,
     MappingUse, MembershipHandle, ModerationWorkflow, NoticeVersion, OUTCOME_SCHEMA,
@@ -30,17 +25,16 @@ use ratahq_service::{
     ResolutionBearing, ResolutionContent, ResolutionId, ResolutionWire, RoomContextDeclarationWire,
     RoomDeclarationId, RoomDiscoverability, RoomId, RoomInfluenceGrouping,
     RoomInfluenceGroupingContent, RoomInfluenceGroupingEntry, RoomModerationPolicy,
-    RoomModerationPolicyContent, SnapshotInput, StewardId, TrialEligibilityDeclaration,
+    RoomModerationPolicyContent, StewardId, TrialEligibilityDeclaration,
     TrialEligibilityDeclarationContent, TrustedEvidenceSigner, UpstreamFactId, VisibilityDefault,
     VocabularyConcept, VocabularyConceptId, VocabularyPackId, VocabularyPackKind,
     VocabularyPackWire, VocabularyRelationKind, publish_continuity_roster,
 };
-use ratahq_store::InMemoryStore;
+use ratahq_store::{EvidenceV2Store, InMemoryStore};
 use ratahq_tenancy::domain::{ApplicationId, TenantId};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
 
 use crate::{
     consumer::{ConsumerAppState, SERVICE_LOCK_WAIT, consumer_router},
@@ -596,12 +590,10 @@ fn declaration(source: &str) -> TrialEligibilityDeclaration {
 
 struct Fixture {
     app: Router,
+    store: InMemoryStore,
     token: String,
     /// Identity-derived handle for the provisioned member; the request and roster both carry it.
     member_handle: String,
-    /// Direct handle on the served instance for service-level operations (`submit_trust_input`
-    /// has no HTTP route by design).
-    service: Arc<Mutex<PersistedService<InMemoryStore>>>,
     /// The evidence-bound declaration for the seeded trial, when evidence custody is served.
     bound_declaration: Option<TrialEligibilityDeclaration>,
 }
@@ -671,11 +663,11 @@ async fn fixture_with_parameters(governed_parameters: PassportDerivationParamete
     let handle_of = |subject: &str| handles[subject].clone();
     let served = PersistedService::start(
         service_config_with_parameters(trusted_signers(handle_of), governed_parameters),
-        store,
+        store.clone(),
     )
     .await
     .unwrap();
-    finish_fixture(served, bound_declaration, member_handle).await
+    finish_fixture(served, bound_declaration, member_handle, store).await
 }
 
 /// Build the bare fixture: one provisioned membership and a roster, no evidence custody or
@@ -701,7 +693,7 @@ async fn fixture_with_config(service_config: ratahq_service::ServiceConfig) -> F
     publish_continuity_roster(&store, &seed_keys(), roster_wire, &roster_signature)
         .await
         .unwrap();
-    finish_fixture(provisioning, None, member_handle).await
+    finish_fixture(provisioning, None, member_handle, store).await
 }
 
 /// Mount the served service, onboard the consumer application, and exchange a bearer token.
@@ -709,12 +701,12 @@ async fn finish_fixture(
     served: PersistedService<InMemoryStore>,
     bound_declaration: Option<TrialEligibilityDeclaration>,
     member_handle: String,
+    store: InMemoryStore,
 ) -> Fixture {
     let clock = Arc::new(AtomicU64::new(NOW));
     let state =
         ConsumerAppState::for_test(served, PUBLIC_ISSUER, Arc::clone(&clock), SERVICE_LOCK_WAIT)
             .unwrap();
-    let service = Arc::clone(state.shared_service());
     let app = consumer_router(state);
     let manager = exchange_token(&app, NOW).await;
     let (status, _, body) = send(
@@ -746,9 +738,9 @@ async fn finish_fixture(
     assert_eq!(status, StatusCode::OK, "{body}");
     Fixture {
         app,
+        store,
         token: body["access_token"].as_str().unwrap().to_owned(),
         member_handle,
-        service,
         bound_declaration,
     }
 }
@@ -862,75 +854,6 @@ async fn unexplained_ledger_commitment_is_refused() {
 }
 
 #[tokio::test]
-async fn trust_input_abstains_without_propagation_authorization() {
-    let fixture = fixture().await;
-    // `submit_trust_input` is intentionally service-level only: repository evidence never
-    // authorizes the first-party propagation bridge, so the contextual channel always
-    // abstains with `PropagationNotAuthorized` until a governed authorization exists.
-    let issuer_key = SigningKey::from_bytes(&[31u8; 32]);
-    // The seeded authority authorizes exactly one issuer under one evidence epoch and policy
-    // scope; every requested subject must carry a verified receipt or admission refuses the
-    // whole run as unknown-or-unavailable.
-    let receipt_for = |subject: &str| {
-        let content = ControlReceiptContent {
-            issuer: IssuerId::new("issuer-http-control").unwrap(),
-            subject: SubjectId::new(subject).unwrap(),
-            evidence_epoch: EvidenceEpochId::new("evidence-http-v1").unwrap(),
-            policy_scope: PolicyScopeId::new("policy-http-v1").unwrap(),
-            asserted_control: AssertedControl::Independent,
-        };
-        let signature = issuer_key.sign(&content.signing_message());
-        SignedControlReceipt {
-            content,
-            signature_hex: hex(&signature.to_bytes()),
-        }
-    };
-    let command = ConsumerSubmissionCommand {
-        idempotency_key: format!("test_{:_<22}", "propagation"),
-        created_at_unix_seconds: NOW,
-        expected_grant_epoch: 1,
-        snapshot: SnapshotInput {
-            snapshot_epoch: SnapshotEpoch::new("snapshot-v1").unwrap(),
-            subjects: vec![
-                SubjectId::new("alice").unwrap(),
-                SubjectId::new("bob").unwrap(),
-            ],
-            anchors: vec![AnchorDesignation {
-                subject: SubjectId::new("alice").unwrap(),
-                raw_weight: Rational::new(1, 1),
-            }],
-            observations: vec![Observation {
-                source: SubjectId::new("alice").unwrap(),
-                target: SubjectId::new("bob").unwrap(),
-                dependency: DependencyId::new("dependency-one").unwrap(),
-                affirmative: 3,
-                adverse: 1,
-            }],
-            display: DisplayAnnex::default(),
-        },
-        evidence: vec![receipt_for("alice"), receipt_for("bob")],
-    };
-    let token = fixture.token.clone();
-    let submitted = fixture
-        .service
-        .lock()
-        .await
-        .submit_trust_input(&token, command, NOW)
-        .await
-        .unwrap();
-    assert_eq!(
-        submitted.result.contextual_orientation.outcome,
-        ContextualOrientationOutcome::Abstained {
-            reason: ContextualAbstentionReason::PropagationNotAuthorized,
-            limitations: vec![
-                ContextualOrientationLimitation::HiddenCommonControl,
-                ContextualOrientationLimitation::RepresentativeValidityUnestablished,
-            ],
-        }
-    );
-}
-
-#[tokio::test]
 async fn room_moderation_projection_accepts_governor_signed_grouping() {
     let fixture = fixture().await;
     let (status, snapshot) = post(
@@ -959,6 +882,81 @@ async fn room_moderation_projection_accepts_governor_signed_grouping() {
     let bonus: Rational = serde_json::from_value(influence["reliability_bonus"].clone()).unwrap();
     assert!(bonus > Rational::zero(), "{body}");
     assert_eq!(influence["basis"], "prior-reliability", "{body}");
+}
+
+#[tokio::test]
+async fn derivation_cache_refreshes_both_routes_after_roster_change() {
+    let fixture = fixture().await;
+    let derivation = derivation_body(&fixture.member_handle, bound(&fixture));
+    let (status, snapshot) = post(
+        &fixture.app,
+        RELIABILITY_PATH,
+        &fixture.token,
+        derivation.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{snapshot}");
+    assert_eq!(snapshot["content"]["reliability"]["state"], "published");
+    assert_eq!(snapshot["content"]["counts"]["raw_favorable"], 1);
+    let grouping = grouping(grouping_content(vec![grouping_entry(
+        &fixture.member_handle,
+    )]));
+    let room = room_body(
+        &grouping,
+        room_input(&fixture.member_handle, vec![snapshot]),
+    );
+    let (status, projection) = post(&fixture.app, ROOM_PATH, &fixture.token, room.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{projection}");
+    assert_eq!(
+        projection["content"]["participant_influence"][0]["basis"],
+        "prior-reliability"
+    );
+    let (status, snapshot) = post(
+        &fixture.app,
+        RELIABILITY_PATH,
+        &fixture.token,
+        derivation.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{snapshot}");
+    assert_eq!(snapshot["content"]["counts"]["raw_favorable"], 1);
+    let (status, projection) = post(&fixture.app, ROOM_PATH, &fixture.token, room.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{projection}");
+    assert_eq!(
+        projection["content"]["participant_influence"][0]["basis"],
+        "prior-reliability"
+    );
+
+    let stored = fixture
+        .store
+        .get_continuity_roster(TENANT)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut wire: CanonicalContinuityRosterWire =
+        serde_json::from_slice(&stored.roster.roster_bytes).unwrap();
+    wire.content.roster_version = 2;
+    wire.content
+        .entries
+        .iter_mut()
+        .find(|entry| entry.membership_handle.as_str() == fixture.member_handle)
+        .unwrap()
+        .disposition = ContinuityDisposition::Contested;
+    wire.content_digest = digest(&wire.content);
+    let signature = governor()
+        .sign(&serde_json::to_vec(&wire.content).unwrap())
+        .to_bytes();
+    wire.signature_sha256 = digest_bytes(&signature);
+    publish_continuity_roster(&fixture.store, &seed_keys(), wire, &hex(&signature))
+        .await
+        .unwrap();
+
+    let (status, body) = post(&fixture.app, ROOM_PATH, &fixture.token, room).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "projection-refused");
+    let (status, body) = post(&fixture.app, RELIABILITY_PATH, &fixture.token, derivation).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "derivation-refused");
 }
 
 #[tokio::test]

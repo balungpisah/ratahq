@@ -158,6 +158,7 @@ use ratahq_store::{
 };
 use sqlx::postgres::PgConnectOptions;
 use sqlx::postgres::PgPool;
+use std::collections::BTreeMap;
 use std::str::FromStr;
 
 /// Bounded number of attempts for one mutating operation. The first attempt is included, so
@@ -358,6 +359,15 @@ impl ServiceStateStore for PostgresStore {
         operator: &OperatorPrincipal,
     ) -> Result<Option<StoredServiceSnapshot>, StoreError> {
         self.get_service_snapshot_impl(operator).await
+    }
+
+    fn writer_routed(self: &std::sync::Arc<Self>) -> std::sync::Arc<Self> {
+        // The serialized writer's own probes borrow the writer pool: a serving
+        // read burst cannot then delay the commit-critical read it holds up.
+        std::sync::Arc::new(Self {
+            pool: self.writer.clone(),
+            writer: self.writer.clone(),
+        })
     }
 
     async fn put_service_snapshot_and_operation(
@@ -599,6 +609,13 @@ impl EvidenceV2Store for PostgresStore {
         delivery: &EvidenceDeliveryKey,
     ) -> Result<Option<String>, StoreError> {
         self.get_evidence_delivery_impl(delivery).await
+    }
+
+    async fn list_evidence_deliveries(
+        &self,
+        tenant_id: &str,
+    ) -> Result<BTreeMap<EvidenceDeliveryKey, String>, StoreError> {
+        self.list_evidence_deliveries_impl(tenant_id).await
     }
 
     async fn put_continuity_roster(

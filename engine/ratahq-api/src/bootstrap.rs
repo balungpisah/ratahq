@@ -14,11 +14,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use ratahq_authn::{
-    AssuranceCatalog, AssuranceProfile, AssuranceProfileId, FactorClass, ProviderNamespaceId,
-    StepUpBoundary,
-};
-use ratahq_consumer_client::Credential;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use ed25519_dalek::SigningKey;
 use ratahq_engine::{
     AdmissionPolicySet, AuthorityGroup, AuthorityGroupId, AuthorityPolicy, ControllerId,
     EvidenceEpochId, FirstPartyControlRoster, IssuerId, OperatorPrincipal, PolicyScopeId,
@@ -146,6 +143,37 @@ impl fmt::Display for BootstrapError {
 
 impl std::error::Error for BootstrapError {}
 
+/// The consumer credential file written for a bootstrap workload. Field order is the
+/// on-disk order the consumer client loads; the seed is a secret, so no `Debug`.
+#[derive(Serialize)]
+struct BootstrapCredential {
+    client_id: &'static str,
+    key_id: &'static str,
+    seed: String,
+}
+
+/// Generate a fresh workload credential and its Ed25519 verifying key.
+fn generate_bootstrap_credential(
+    client_id: &'static str,
+    key_id: &'static str,
+) -> Result<(BootstrapCredential, [u8; 32]), BootstrapError> {
+    let failed = || BootstrapError::new("credential generation failed");
+    if !ratahq_contract::valid_consumer_identifier(client_id)
+        || !ratahq_contract::valid_consumer_identifier(key_id)
+    {
+        return Err(failed());
+    }
+    let mut seed = [0_u8; 32];
+    getrandom::fill(&mut seed).map_err(|_| failed())?;
+    let verifying_key = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+    let credential = BootstrapCredential {
+        client_id,
+        key_id,
+        seed: URL_SAFE_NO_PAD.encode(seed),
+    };
+    Ok((credential, verifying_key))
+}
+
 pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, BootstrapError> {
     // All caller-controlled values and filesystem prerequisites are checked before randomness is
     // requested or a directory is created. Invalid invocations therefore cannot consume or write
@@ -179,18 +207,13 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
         .as_secs();
     let times = BootstrapTimes::new(now)?;
     let suffix = random_hex::<16>()?;
-    let manager_credential = Credential::generate(MANAGEMENT_CLIENT_ID, MANAGEMENT_KEY_ID)
-        .map_err(|_| BootstrapError::new("management credential generation failed"))?;
-    let manager_public = manager_credential
-        .public()
-        .map_err(|_| BootstrapError::new("management credential generation failed"))?;
+    let (manager_credential, manager_public) =
+        generate_bootstrap_credential(MANAGEMENT_CLIENT_ID, MANAGEMENT_KEY_ID)
+            .map_err(|_| BootstrapError::new("management credential generation failed"))?;
     let (demo_credential, demo_public) = loop {
-        let credential = Credential::generate(DEMO_CLIENT_ID, DEMO_KEY_ID)
+        let (credential, public) = generate_bootstrap_credential(DEMO_CLIENT_ID, DEMO_KEY_ID)
             .map_err(|_| BootstrapError::new("demo credential generation failed"))?;
-        let public = credential
-            .public()
-            .map_err(|_| BootstrapError::new("demo credential generation failed"))?;
-        if public.verifying_key != manager_public.verifying_key {
+        if public != manager_public {
             break (credential, public);
         }
     };
@@ -224,7 +247,7 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
     let management_registration = registration(
         MANAGEMENT_CLIENT_ID,
         MANAGEMENT_KEY_ID,
-        manager_public.verifying_key,
+        manager_public,
         MANAGEMENT_APPLICATION_ID,
         MANAGEMENT_CREDENTIAL_REFERENCE,
         &token_audience,
@@ -241,7 +264,7 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
     let demo_registration = registration(
         DEMO_CLIENT_ID,
         DEMO_KEY_ID,
-        demo_public.verifying_key,
+        demo_public,
         DEMO_APPLICATION_ID,
         DEMO_CREDENTIAL_REFERENCE,
         &token_audience,
@@ -264,7 +287,7 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
             registration: demo_registration,
             grant: demo_grant,
             roster: roster(&operator)?,
-            admission_policies: admission_policies(&operator, &demo_public.verifying_key)?,
+            admission_policies: admission_policies(&operator, &demo_public)?,
             activation: activation("demo", &suffix, times.activation_at)?,
             application_registration_at: times.application_registration_at,
             application_credential_expires_at: times.credential_expires_at,
@@ -281,23 +304,18 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
 
     let [
         identity_snapshot,
-        authn_snapshot,
-        authz_snapshot,
-        session_signing,
-        directory_snapshot,
+        history_cursor_secret,
+        state_binding,
         registry_snapshot,
         handle_derivation_key,
         evidence_attestation,
         evidence_governor_seed,
-    ] = random_distinct_secrets::<9>()?;
+    ] = random_distinct_secrets::<7>()?;
     let custody = CustodyBundle {
         identity_snapshot: hex::encode(&identity_snapshot),
-        authn_snapshot: hex::encode(&authn_snapshot),
-        authz_snapshot: hex::encode(&authz_snapshot),
-        session_signing: hex::encode(&session_signing),
-        directory_snapshot: hex::encode(&directory_snapshot),
+        history_cursor_secret: hex::encode(&history_cursor_secret),
+        state_binding: hex::encode(&state_binding),
         registry_snapshot: hex::encode(&registry_snapshot),
-        session_signing_key_id: format!("session-key-{suffix}"),
         handle_derivation_key: hex::encode(&handle_derivation_key),
         evidence: Some(crate::runtime_config::EvidenceCustodyBundle {
             attestation_secret: Some(hex::encode(&evidence_attestation)),
@@ -338,7 +356,6 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
             genesis_plan: GenesisReference::pinned(genesis_path, &genesis_bytes, attempt),
             management_bootstrap: FileReference::pinned(management_path, &management_bytes),
         },
-        assurance_catalog()?,
     );
     let runtime_bytes = json_bytes(&runtime)?;
     let summary = BootstrapSummary {
@@ -584,28 +601,6 @@ fn activation(
         reason: domain(TransitionReason::new("operator-local-bootstrap-activation"))?,
         effective_at,
     })
-}
-
-fn assurance_catalog() -> Result<AssuranceCatalog, BootstrapError> {
-    let profile = domain(AssuranceProfileId::new("assurance.local-passkey.v1"))?;
-    domain(AssuranceCatalog::new(
-        BTreeMap::from([(
-            profile.clone(),
-            AssuranceProfile {
-                profile: profile.clone(),
-                factor_class: FactorClass::Passkey,
-                permitted_provider_namespaces: BTreeSet::from([domain(ProviderNamespaceId::new(
-                    "namespace.local-first-party",
-                ))?]),
-                requires_user_verification: true,
-                absolute_session_lifetime_seconds: 3_600,
-                idle_session_lifetime_seconds: 900,
-                rank: 10,
-                step_up_boundaries: BTreeSet::from([StepUpBoundary::Export]),
-            },
-        )]),
-        profile,
-    ))
 }
 
 fn json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, BootstrapError> {

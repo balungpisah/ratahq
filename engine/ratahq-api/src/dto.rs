@@ -15,15 +15,14 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use ratahq_service::{
-    AffectedParties, ClientLifecycleAction, ClientLifecycleCommand, ContributionClaimEnvelope,
-    ContributionClaimType, ContributionDomain, ContributionEvidenceKind,
-    ContributionIncentiveContext, ContributionLifecycleEvent, ContributionOrigin,
-    ContributionPeriod, ContributionPurpose, ContributionSensitivity, ManagementOnboardingCommand,
-    NarrowOwnerPresentationGrantCommand, OwnerPresentedProjectionRequest,
-    RegisterOwnerPresentationGrantCommand, RegistrationDecision, RegistrationDecisionCommand,
-    RegistrationFilingCommand, SubmitLifecycleEventCommand, SubmitTypedClaimCommand,
-    SupersedeOwnerPresentationGrantCommand, TestimonyVantage, TypedContributionClaim,
-    WithdrawOwnerPresentationGrantCommand,
+    AffectedParties, ClientLifecycleAction, ClientLifecycleCommand, ContributionClaimType,
+    ContributionDomain, ContributionIncentiveContext, ContributionLifecycleEvent,
+    ContributionOrigin, ContributionPeriod, ContributionPurpose, ContributionSensitivity,
+    ManagementOnboardingCommand, NarrowOwnerPresentationGrantCommand,
+    OwnerPresentedProjectionRequest, RegisterOwnerPresentationGrantCommand, RegistrationDecision,
+    RegistrationDecisionCommand, RegistrationFilingCommand, SubmitLifecycleEventCommand,
+    SubmitTypedClaimCommand, SupersedeOwnerPresentationGrantCommand, TestimonyVantage,
+    UnstampedContributionClaimEnvelope, UnstampedTypedClaim, WithdrawOwnerPresentationGrantCommand,
 };
 
 /// History filters are deliberately separate from operation commands. A cursor is an opaque
@@ -277,7 +276,6 @@ mod consumer_identifier_list {
 }
 
 mod ed25519_public_key {
-    use base64::DecodeError;
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use serde::{Deserialize, Deserializer, Serializer, de::Error as _};
@@ -294,20 +292,7 @@ mod ed25519_public_key {
         D: Deserializer<'de>,
     {
         let encoded = String::deserialize(deserializer)?;
-        if encoded.len() != 43 || encoded.as_bytes()[42] == b'=' {
-            return Err(D::Error::custom(
-                "verifying_key must be 43 unpadded base64url characters",
-            ));
-        }
-        match URL_SAFE_NO_PAD.decode(&encoded) {
-            Ok(bytes) => <[u8; 32]>::try_from(bytes).map_err(|_| {
-                D::Error::custom("verifying_key must be 43 unpadded base64url characters")
-            }),
-            Err(DecodeError::InvalidLastSymbol(_, _)) => Err(D::Error::custom(
-                "verifying_key has noncanonical base64url tail bits",
-            )),
-            Err(_) => Err(D::Error::custom("verifying_key is not canonical base64url")),
-        }
+        ratahq_contract::decode_verifying_key_base64url(&encoded).map_err(D::Error::custom)
     }
 }
 
@@ -452,43 +437,19 @@ impl SubmitTypedClaimRequest {
             SignalAuthority::App => ContributionOrigin::App,
             SignalAuthority::Human => ContributionOrigin::Human,
         };
-        let evidence_kind = match self.category {
-            ContributionClaimType::Participation
-            | ContributionClaimType::Role
-            | ContributionClaimType::Acknowledgment
-            | ContributionClaimType::TaskCompletion
-            | ContributionClaimType::Fulfilment
-            | ContributionClaimType::Observation => ContributionEvidenceKind::AppWitnessedActivity,
-            ContributionClaimType::Affirmation
-            | ContributionClaimType::Attestation
-            | ContributionClaimType::ExpertVoucher
-            | ContributionClaimType::Reaction => ContributionEvidenceKind::HumanTestimony,
-            ContributionClaimType::SafetyReport => ContributionEvidenceKind::HumanTestimonyReviewed,
-            ContributionClaimType::VoucherVerification | ContributionClaimType::ReviewedOutcome => {
-                ContributionEvidenceKind::ReviewedOutcome
-            }
-            ContributionClaimType::SelfDeclaration => ContributionEvidenceKind::SelfDeclared,
-            ContributionClaimType::Credential => ContributionEvidenceKind::PlatformIssuedCredential,
-            ContributionClaimType::Interpretation => {
-                ContributionEvidenceKind::DerivedInterpretation
-            }
-        };
         let consent_period = period.clone().unwrap_or(ContributionPeriod {
             starts_at_unix_seconds: recorded_at,
             ends_at_unix_seconds: claimed_at.max(observed_at),
         });
-        let claim = TypedContributionClaim {
+        let claim = UnstampedTypedClaim {
             claim_id: self.receipt.clone(),
             signal_type: self.signal_type,
-            evidence_kind,
             category: self.category,
             origin,
-            envelope: ContributionClaimEnvelope {
+            envelope: UnstampedContributionClaimEnvelope {
                 actor: self.actor,
                 subject: self.subject,
-                protected_origin_attribution: "service-stamped-at-admission".to_owned(),
                 activity_context: self.context_ref.clone(),
-                witness_source: "service-stamped-at-admission".to_owned(),
                 vantage: Some(self.vantage),
                 authority: self.entitlement,
                 audience_purpose: self.intended_use,
@@ -508,7 +469,6 @@ impl SubmitTypedClaimRequest {
                 affected_parties: AffectedParties::Unavailable {
                     unavailable: "not derived at echo time".to_owned(),
                 },
-                accountable_operator: "service-stamped-at-admission".to_owned(),
             },
             domain: self.domain,
             claim_text: self.claim,
@@ -919,33 +879,17 @@ mod tests {
 
         let mut leftover = encoded.clone();
         leftover.replace_range(42.., "B");
-        let leftover_err =
-            serde_json::from_value::<ClientLifecycleActionRequest>(serde_json::json!({
-                "action": "rotate-key",
-                "key_id": "workload-key-7",
-                "verifying_key": leftover,
-            }))
-            .expect_err("noncanonical tail bits must refuse");
-        assert!(
-            leftover_err
-                .to_string()
-                .contains("noncanonical base64url tail bits"),
-            "{leftover_err}"
-        );
-
         let standard = STANDARD.encode(key);
-        let alphabet_err =
-            serde_json::from_value::<ClientLifecycleActionRequest>(serde_json::json!({
-                "action": "rotate-key",
-                "key_id": "workload-key-7",
-                "verifying_key": standard,
-            }))
-            .expect_err("padded standard base64 must refuse");
-        assert!(
-            alphabet_err
-                .to_string()
-                .contains("43 unpadded base64url characters"),
-            "{alphabet_err}"
-        );
+        for refused in [leftover, standard] {
+            assert!(
+                serde_json::from_value::<ClientLifecycleActionRequest>(serde_json::json!({
+                    "action": "rotate-key",
+                    "key_id": "workload-key-7",
+                    "verifying_key": refused,
+                }))
+                .is_err(),
+                "noncanonical tail bits and padded standard base64 must refuse: {refused}"
+            );
+        }
     }
 }

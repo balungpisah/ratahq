@@ -610,8 +610,8 @@ fn build_oidc(
 /// Compare two secrets with `subtle::ConstantTimeEq`.
 ///
 /// Length mismatch returns false immediately (length is not a secret here). The selected
-/// stack forbids a hand-written comparison loop, so this shell uses the same maintained
-/// primitive as `ratahq-authn`. That is not a claim that a timing oracle was observed here.
+/// stack forbids a hand-written comparison loop, so this shell uses a maintained
+/// constant-time primitive. That is not a claim that a timing oracle was observed here.
 pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
@@ -637,20 +637,12 @@ pub fn generate_idempotency_key() -> Option<String> {
 
 /// 64 lowercase hex operation id, same grammar as the consumer API.
 pub fn valid_operation_id(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    ratahq_contract::valid_operation_id(value)
 }
 
 /// Idempotency-key grammar shared with the service: 22..128 `[A-Za-z0-9-_]`.
 pub fn valid_idempotency_key(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() >= 22
-        && value.len() <= 128
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    ratahq_contract::valid_idempotency_key(value)
 }
 
 #[cfg(test)]

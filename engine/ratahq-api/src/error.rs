@@ -1,24 +1,20 @@
-//! One error type for the whole shell, and its single mapping onto HTTP.
+//! One error type for the HTTP adapter, and its single mapping onto HTTP.
 //!
-//! The shell decides no outcome: every failure it reports was produced by the engine, by
-//! the store, or by the transport itself (a body that is not the declared JSON, a path
-//! segment that is not a canonical identifier, a missing or wrong operator token). The
-//! refusal text from the engine and the store passes through **verbatim** — that vocabulary
-//! is the product's honest answer, and paraphrasing it here would invent a second one.
+//! The adapter decides no outcome: every failure it reports was produced by the owning service
+//! or by the transport itself (a body that is not the declared JSON, an unsupported media type, a
+//! missing or invalid bearer token). Service refusals arrive already mapped to their registered
+//! public code and bounded detail.
 
 use axum::{
     Json,
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use ratahq_engine::EngineError;
-use ratahq_store::StoreError;
 use serde::Serialize;
 use thiserror::Error;
 
-/// The JSON problem body every failure produces. `kind` and `error` retain the operator shell's
-/// original compatibility fields; `type`, `title`, `status`, `code` and `detail` form the stable
-/// RFC 9457-style consumer representation.
+/// The internal RFC 9457-style problem body every failure produces. The consumer middleware
+/// replaces the internal `about:blank` type with the governed public type and adds `request_id`.
 #[derive(Debug, Serialize)]
 pub struct ProblemBody {
     #[serde(rename = "type")]
@@ -27,16 +23,10 @@ pub struct ProblemBody {
     pub status: u16,
     pub code: &'static str,
     pub detail: String,
-    pub error: String,
-    pub kind: &'static str,
 }
 
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
 pub enum ApiError {
-    /// No `authorization: Bearer <token>` header, or one that does not match the operator
-    /// token this process was started with.
-    #[error("operator token missing or invalid")]
-    Unauthorized,
     #[error("method not allowed for this route")]
     MethodNotAllowed,
     /// A consumer bearer token is absent or is not the one bounded opaque credential shape.
@@ -66,30 +56,20 @@ pub enum ApiError {
     /// (`503 dependency-unavailable`, same detail) plus a `Retry-After` header.
     #[error("service dependency unavailable")]
     DependencyRetryable,
-    /// The requested record does not exist. Named so the operator knows which lookup missed.
+    /// The requested resource or route does not exist.
     #[error("{resource} not found")]
     NotFound { resource: String },
-    /// A path segment is not a canonical identifier, so no record could be named by it.
-    #[error("invalid path segment for {field}: {reason}")]
-    InvalidPath { field: &'static str, reason: String },
     /// The request body or query string is not the declared shape. This includes a value
     /// that fails an engine identifier's own deserialization guard: that refusal happens
     /// while decoding the transport payload, before any domain call exists.
     #[error("malformed request: {reason}")]
     MalformedRequest { reason: String },
-    /// The engine refused. Fail-closed by construction: every `EngineError` is a refusal.
-    #[error(transparent)]
-    Engine(#[from] EngineError),
-    /// The store refused, conflicted, or failed.
-    #[error(transparent)]
-    Store(#[from] StoreError),
 }
 
 impl ApiError {
-    /// The status this failure maps to, and the machine-readable kind reported with it.
-    pub fn status_and_kind(&self) -> (StatusCode, &'static str) {
+    /// The status this failure maps to, and the machine-readable problem code reported with it.
+    pub fn status_and_code(&self) -> (StatusCode, &'static str) {
         match self {
-            Self::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
             Self::MethodNotAllowed => (StatusCode::METHOD_NOT_ALLOWED, "method-not-allowed"),
             Self::InvalidAccessToken => (StatusCode::UNAUTHORIZED, "invalid-token"),
             Self::UnsupportedMediaType => {
@@ -101,66 +81,15 @@ impl ApiError {
                 (StatusCode::SERVICE_UNAVAILABLE, "dependency-unavailable")
             }
             Self::NotFound { .. } => (StatusCode::NOT_FOUND, "not-found"),
-            Self::InvalidPath { .. } | Self::MalformedRequest { .. } => {
-                (StatusCode::BAD_REQUEST, "malformed-request")
-            }
-            // Every engine failure is a refusal of the submitted content, never a transport
-            // fault: the content was well-formed and the domain declined it.
-            Self::Engine(_) => (StatusCode::UNPROCESSABLE_ENTITY, "refused"),
-            Self::Store(StoreError::RecordRefused { .. }) => {
-                (StatusCode::UNPROCESSABLE_ENTITY, "refused")
-            }
-            Self::Store(StoreError::ImmutableConflict { .. }) => {
-                (StatusCode::CONFLICT, "immutable-conflict")
-            }
-            Self::Store(StoreError::IdempotencyConflict { .. }) => {
-                (StatusCode::CONFLICT, "idempotency-conflict")
-            }
-            // Another writer advanced the row. The submitted content was fine and nothing was
-            // written, so this is a conflict to resolve by re-reading, not a refusal of content
-            // and not a backend fault.
-            Self::Store(StoreError::RevisionConflict { .. }) => {
-                (StatusCode::CONFLICT, "revision-conflict")
-            }
-            Self::Store(StoreError::Backend { .. } | StoreError::NotCommitted { .. }) => {
-                (StatusCode::SERVICE_UNAVAILABLE, "backend-unavailable")
-            }
-            Self::Store(StoreError::Serialization { .. }) => {
-                (StatusCode::INTERNAL_SERVER_ERROR, "serialization")
-            }
-            // A journal hole is tampered or corrupted durable truth, never a transient
-            // fault: fail closed without a retryable status. The counts it reports
-            // carry no infrastructure detail, so the text passes through.
-            Self::Store(StoreError::JournalNotGapless { .. }) => {
-                (StatusCode::INTERNAL_SERVER_ERROR, "journal-not-gapless")
-            }
+            Self::MalformedRequest { .. } => (StatusCode::BAD_REQUEST, "malformed-request"),
         }
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let (status, kind) = self.status_and_kind();
-        // Backend failures are infrastructure detail (driver text, hosts, relation
-        // names), not the operator's refusal vocabulary: log the detail server-side and
-        // return a generic body. Every other error passes its exact text through.
-        let retry_after = matches!(
-            self,
-            Self::DependencyRetryable | Self::Store(StoreError::NotCommitted { .. })
-        );
-        let error = if matches!(
-            self,
-            Self::Store(StoreError::Backend { .. } | StoreError::NotCommitted { .. })
-        ) {
-            crate::telemetry::log(
-                crate::telemetry::Level::Error,
-                "backend-failure",
-                &[("detail", serde_json::Value::from(self.to_string()))],
-            );
-            "storage backend unavailable".to_owned()
-        } else {
-            self.to_string()
-        };
+        let (status, code) = self.status_and_code();
+        let retry_after = matches!(self, Self::DependencyRetryable);
         let title = status.canonical_reason().unwrap_or("Request refused");
         // The supported consumer middleware replaces this with the configured public issuer.
         // Keeping the adapter hostname-free prevents an invented deployment identifier escaping.
@@ -171,10 +100,8 @@ impl IntoResponse for ApiError {
                 problem_type,
                 title,
                 status: status.as_u16(),
-                code: kind,
-                detail: error.clone(),
-                error,
-                kind,
+                code,
+                detail: self.to_string(),
             }),
         )
             .into_response();
@@ -197,3 +124,42 @@ impl IntoResponse for ApiError {
 /// serialization retries) are short-lived; clients retry the identical request, consumer
 /// commands through the same idempotency key.
 pub const RETRY_AFTER_SECONDS: &str = "1";
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::collections::BTreeSet;
+
+    use axum::body::to_bytes;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn problem_response_contains_only_canonical_fields() {
+        let response = ApiError::MalformedRequest {
+            reason: "invalid input".to_owned(),
+        }
+        .into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/problem+json"
+        );
+        let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let keys = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            keys,
+            BTreeSet::from(["type", "title", "status", "code", "detail"])
+        );
+        assert_eq!(value["type"], "about:blank");
+        assert_eq!(value["status"], 400);
+        assert_eq!(value["code"], "malformed-request");
+    }
+}

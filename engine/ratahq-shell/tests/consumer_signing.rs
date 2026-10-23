@@ -49,12 +49,7 @@ async fn served_bundle() -> Vec<u8> {
         http_timeout: Duration::from_secs(5),
         oidc: None,
     };
-    let state = tokio::task::spawn_blocking(move || {
-        ShellState::from_config_with(&config, DemoRoutes::Enabled)
-    })
-    .await
-    .unwrap()
-    .unwrap();
+    let state = ShellState::from_config_with(&config, DemoRoutes::Enabled).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
@@ -196,4 +191,195 @@ async fn page_signed_assertions_verify_with_exact_bytes() {
         "each action signs its own fresh proof"
     );
     let _ = std::fs::remove_file(&bundle_path);
+}
+
+#[test]
+fn workbench_bindings_loader_adopts_seeded_membership_handle() {
+    let script = r#"
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import vm from "node:vm";
+
+const staticDir = process.argv[1];
+const elements = new Map();
+function makeElement() {
+  return {
+    dataset: {},
+    disabled: false,
+    value: "",
+    files: [],
+    hidden: false,
+    className: "",
+    textContent: "",
+    classList: { toggle() {}, add() {} },
+    addEventListener() {},
+    dispatchEvent() {},
+    appendChild() {},
+    replaceChildren() {},
+    setAttribute() {},
+    removeAttribute() {},
+    querySelector() { return null; },
+    closest() { return null; },
+    scrollIntoView() {},
+    focus() {},
+  };
+}
+const documentStub = {
+  getElementById(id) {
+    if (!elements.has(id)) elements.set(id, makeElement());
+    return elements.get(id);
+  },
+  createElement() { return makeElement(); },
+  querySelectorAll() { return []; },
+};
+const cryptoStub = {
+  getRandomValues(arr) {
+    for (let i = 0; i < arr.length; i += 1) arr[i] = i & 0xff;
+    return arr;
+  },
+};
+const sandbox = {
+  console,
+  document: documentStub,
+  window: { confirm: () => true },
+  crypto: cryptoStub,
+  URL,
+  URLSearchParams,
+  Event: class { constructor(type) { this.type = type; } },
+};
+vm.createContext(sandbox);
+vm.runInContext(readFileSync(join(staticDir, "app.js"), "utf8"), sandbox, { filename: "app.js" });
+
+const handle = "bc1432c1d2cee0edfe4373a48d807a17";
+const baseSummary = {
+  management_tenant_id: "tenant-local-demo",
+  demo_application_id: "application-local-demo",
+  demo_subject: "subject-demo-alex",
+  demo_context_ref: "context-local-demo",
+  owner_presentation_grant_id: "owner-grant-local-demo",
+  expected_participation_epoch: 1,
+  demo_purpose: "living_record",
+  demo_recipient: "context-local-demo",
+  demo_period_starts_at_unix_seconds: 1700000000,
+  demo_period_ends_at_unix_seconds: 1731536000,
+};
+
+// Case 1: direct demo_subject_handle
+await sandbox.loadBindingsSummary({
+  text: async () => JSON.stringify({ ...baseSummary, demo_subject_handle: handle }),
+});
+const direct = {
+  captureSubject: documentStub.getElementById("capture-subject").value,
+  passportSubject: documentStub.getElementById("passport-subject").value,
+  note: documentStub.getElementById("capture-bindings-note").textContent,
+};
+
+// Case 2: seeded_memberships fallback without demo_subject_handle
+documentStub.getElementById("capture-subject").value = "";
+documentStub.getElementById("passport-subject").value = "";
+await sandbox.loadBindingsSummary({
+  text: async () => JSON.stringify({
+    ...baseSummary,
+    seeded_memberships: [
+      {
+        application: "application-other",
+        subject: "subject-demo-alex",
+        tenant: "tenant-local-demo",
+        membership: "mem-other",
+        handle: "11111111111111111111111111111111",
+      },
+      {
+        application: "application-local-demo",
+        subject: "subject-demo-alex",
+        tenant: "tenant-local-demo",
+        membership: "mem-1",
+        handle,
+      },
+    ],
+  }),
+});
+const fallback = {
+  captureSubject: documentStub.getElementById("capture-subject").value,
+  passportSubject: documentStub.getElementById("passport-subject").value,
+  note: documentStub.getElementById("capture-bindings-note").textContent,
+};
+
+// Case 3: foreign application/tenant memberships are never adopted
+documentStub.getElementById("capture-subject").value = "";
+documentStub.getElementById("passport-subject").value = "";
+await sandbox.loadBindingsSummary({
+  text: async () => JSON.stringify({
+    ...baseSummary,
+    seeded_memberships: [
+      {
+        application: "application-other",
+        subject: "subject-demo-alex",
+        tenant: "tenant-local-demo",
+        membership: "mem-other",
+        handle: "11111111111111111111111111111111",
+      },
+      {
+        application: "application-local-demo",
+        subject: "subject-demo-alex",
+        tenant: "tenant-foreign",
+        membership: "mem-foreign",
+        handle: "22222222222222222222222222222222",
+      },
+      {
+        application: "application-local-demo",
+        subject: "subject-other",
+        tenant: "tenant-local-demo",
+        membership: "mem-other-subject",
+        handle: "33333333333333333333333333333333",
+      },
+    ],
+  }),
+});
+const foreign = {
+  captureSubject: documentStub.getElementById("capture-subject").value,
+  passportSubject: documentStub.getElementById("passport-subject").value,
+  note: documentStub.getElementById("capture-bindings-note").textContent,
+};
+
+console.log(JSON.stringify({ direct, fallback, foreign }));
+"#;
+    let output = std::process::Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(script)
+        .arg(manifest_dir().join("static"))
+        .output()
+        .expect("node must be on PATH");
+    assert!(
+        output.status.success(),
+        "workbench harness failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    for case in ["direct", "fallback"] {
+        assert_eq!(
+            parsed[case]["captureSubject"].as_str(),
+            Some("bc1432c1d2cee0edfe4373a48d807a17"),
+            "{case}"
+        );
+        assert_eq!(
+            parsed[case]["passportSubject"].as_str(),
+            Some("bc1432c1d2cee0edfe4373a48d807a17"),
+            "{case}"
+        );
+        let note = parsed[case]["note"].as_str().unwrap();
+        assert!(note.contains("membership handle"), "{case}: {note}");
+        assert!(
+            !note.contains("still comes from provisioning output"),
+            "{case}: {note}"
+        );
+    }
+    assert_eq!(parsed["foreign"]["captureSubject"].as_str(), Some(""));
+    assert_eq!(parsed["foreign"]["passportSubject"].as_str(), Some(""));
+    assert!(
+        parsed["foreign"]["note"]
+            .as_str()
+            .unwrap()
+            .contains("still comes from provisioning output")
+    );
 }

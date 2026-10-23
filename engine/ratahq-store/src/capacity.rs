@@ -4,7 +4,7 @@
 //! restarted. This module derives publication budgets from the **real** encoding and backend:
 //!
 //! 1. PostgreSQL `bytea` cannot hold more than [`POSTGRES_BYTEA_MAX_BYTES`].
-//! 2. The public complete snapshot is compact JSON. All six component payloads are padded
+//! 2. The public complete snapshot is compact JSON. All three component payloads are padded
 //!    standard-base64 strings: four encoded bytes per three payload bytes, plus quotes.
 //!    Contribution records and retained operations live in their own tables, not in the seal.
 //! 3. Retained history (lifecycle transitions, credential epochs, identity events, authn
@@ -43,7 +43,7 @@ pub const fn json_base64_string_encoded_len(payload_len: u64) -> u64 {
     payload_len.div_ceil(3).saturating_mul(4).saturating_add(2)
 }
 
-/// JSON keys, `format_version`, revision, six signature strings, and empty component strings in
+/// JSON keys, `format_version`, revision, three signature strings, and empty component strings in
 /// the complete composite. Measured from [`minimal_complete_composite_envelope_bytes`] in tests;
 /// this reserve is strictly larger so the derived registry cap stays inside the publication
 /// budget even if field names grow slightly.
@@ -343,11 +343,9 @@ impl CapacityModel {
 struct CompleteCompositeWire<'a> {
     format_version: u32,
     identity: SealedComponentWire<'a>,
-    sessions: SealedComponentWire<'a>,
-    decisions: SealedComponentWire<'a>,
-    directory: SealedComponentWire<'a>,
     registry: SealedComponentWire<'a>,
     client_authority: String,
+    owner_grants: String,
     binding_signature_hex: &'a str,
     revision: u64,
 }
@@ -360,32 +358,20 @@ struct SealedComponentWire<'a> {
 
 const MODEL_SIGNATURE_HEX: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
-/// JSON bytes of a complete composite with the given component payloads and 128-hex signatures.
+/// JSON bytes of a complete composite with the given component payloads, the real component
+/// signature width, and the caller-supplied binding signature width.
 pub fn complete_composite_encoded_len(
     identity: &[u8],
-    sessions: &[u8],
-    decisions: &[u8],
-    directory: &[u8],
     registry: &[u8],
     client_authority: &[u8],
+    owner_grants: &[u8],
+    binding_signature_hex: &str,
     revision: u64,
 ) -> Result<usize, StoreError> {
     let wire = CompleteCompositeWire {
-        format_version: 8,
+        format_version: 10,
         identity: SealedComponentWire {
             snapshot: STANDARD.encode(identity),
-            signature_hex: MODEL_SIGNATURE_HEX,
-        },
-        sessions: SealedComponentWire {
-            snapshot: STANDARD.encode(sessions),
-            signature_hex: MODEL_SIGNATURE_HEX,
-        },
-        decisions: SealedComponentWire {
-            snapshot: STANDARD.encode(decisions),
-            signature_hex: MODEL_SIGNATURE_HEX,
-        },
-        directory: SealedComponentWire {
-            snapshot: STANDARD.encode(directory),
             signature_hex: MODEL_SIGNATURE_HEX,
         },
         registry: SealedComponentWire {
@@ -393,7 +379,8 @@ pub fn complete_composite_encoded_len(
             signature_hex: MODEL_SIGNATURE_HEX,
         },
         client_authority: STANDARD.encode(client_authority),
-        binding_signature_hex: MODEL_SIGNATURE_HEX,
+        owner_grants: STANDARD.encode(owner_grants),
+        binding_signature_hex,
         revision,
     };
     serde_json::to_vec(&wire)
@@ -405,7 +392,7 @@ pub fn complete_composite_encoded_len(
 
 /// Envelope size: empty component payloads, real signature width, and the current format.
 pub fn minimal_complete_composite_envelope_bytes() -> Result<usize, StoreError> {
-    complete_composite_encoded_len(b"", b"", b"", b"", b"", b"", 1)
+    complete_composite_encoded_len(b"", b"", b"", b"", MODEL_SIGNATURE_HEX, 1)
 }
 
 /// Publication fence used by snapshot gates. Parameterized so tests can prove the boundary
@@ -482,12 +469,18 @@ mod persist_07_tests {
         let empty = minimal_complete_composite_envelope_bytes().unwrap();
         for len in [0usize, 1, 2, 3, 4, 255, 256] {
             let bytes = vec![255; len];
-            let encoded =
-                complete_composite_encoded_len(&bytes, &bytes, &bytes, &bytes, &bytes, &bytes, 1)
-                    .unwrap();
+            let encoded = complete_composite_encoded_len(
+                &bytes,
+                &bytes,
+                &bytes,
+                &bytes,
+                MODEL_SIGNATURE_HEX,
+                1,
+            )
+            .unwrap();
             assert_eq!(
                 encoded as u64,
-                empty as u64 + 6 * (json_base64_string_encoded_len(len as u64) - 2),
+                empty as u64 + 4 * (json_base64_string_encoded_len(len as u64) - 2),
             );
         }
     }

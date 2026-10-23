@@ -14,7 +14,6 @@ use std::{
 };
 
 use ratahq_api::security::ProblemTypeBase;
-use ratahq_authn::{AssuranceCatalog, ProviderRoute, ProviderRouteRegistry};
 use ratahq_engine::{AdmissionPolicySet, FirstPartyControlRoster, OperatorPrincipal};
 use ratahq_identity::domain::HandleDerivationKey;
 use ratahq_service::{
@@ -38,7 +37,6 @@ const GENESIS_MAX_BYTES: u64 = 1024 * 1024;
 const BOOTSTRAP_MAX_BYTES: u64 = 1024 * 1024;
 const DATABASE_URL_MAX_BYTES: usize = 4096;
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
-const MAX_PROVIDER_ROUTES: usize = 128;
 const MAX_APPROVED_ONBOARDING_PACKAGES: usize = 256;
 const MAX_SHUTDOWN_SECONDS: u64 = 120;
 pub(crate) const PUBLIC_AUDIENCE: &str = "ratahq-consumer-api";
@@ -63,6 +61,7 @@ impl fmt::Display for RuntimeConfigError {
 impl std::error::Error for RuntimeConfigError {}
 
 pub(crate) struct LoadedRuntime {
+    pub config_path: PathBuf,
     pub listen_address: SocketAddr,
     pub public_issuer: String,
     pub max_request_bytes: usize,
@@ -88,9 +87,6 @@ pub(crate) struct RuntimeConfigFile {
     pub(crate) management_bootstrap: FileReference,
     pub(crate) max_request_bytes: usize,
     pub(crate) shutdown_grace_seconds: u64,
-    pub(crate) assurance_catalog: AssuranceCatalog,
-    pub(crate) max_authentication_fact_age_seconds: u64,
-    pub(crate) provider_routes: Vec<ProviderRoute>,
     /// The governed contextual-evidence serving catalog for the derivation routes. Absent
     /// or empty means those routes refuse as unconfigured; populated catalogs require the
     /// matching evidence custody below.
@@ -110,7 +106,6 @@ impl RuntimeConfigFile {
         operator_id: String,
         instance_id: String,
         references: BootstrapReferences,
-        assurance_catalog: AssuranceCatalog,
     ) -> Self {
         Self {
             config_version: 1,
@@ -124,9 +119,6 @@ impl RuntimeConfigFile {
             management_bootstrap: references.management_bootstrap,
             max_request_bytes: MAX_REQUEST_BYTES,
             shutdown_grace_seconds: 10,
-            assurance_catalog,
-            max_authentication_fact_age_seconds: 300,
-            provider_routes: Vec::new(),
             contextual_evidence: ratahq_service::ContextualEvidenceCatalog::default(),
         }
     }
@@ -170,12 +162,9 @@ impl GenesisReference {
 #[serde(deny_unknown_fields)]
 pub(crate) struct CustodyBundle {
     pub(crate) identity_snapshot: String,
-    pub(crate) authn_snapshot: String,
-    pub(crate) authz_snapshot: String,
-    pub(crate) session_signing: String,
-    pub(crate) directory_snapshot: String,
+    pub(crate) history_cursor_secret: String,
+    pub(crate) state_binding: String,
     pub(crate) registry_snapshot: String,
-    pub(crate) session_signing_key_id: String,
     pub(crate) handle_derivation_key: String,
     /// Optional evidence custody: the ledger attestation secret and per-tenant continuity
     /// governor seeds that seal derivation manifests. Absent disables the served boundary.
@@ -360,19 +349,6 @@ fn load(config_path: &Path, database_url: String) -> Result<LoadedRuntime, Runti
     let handle_key = HandleDerivationKey::new(custody.handle_derivation_key)
         .map_err(|_| RuntimeConfigError::new("custody handle derivation key is invalid"))?;
 
-    let control_tenant =
-        ratahq_authz::TenantId::new(genesis_plan.tenant().tenant().as_str().to_owned())
-            .map_err(|_| RuntimeConfigError::new("genesis control tenant is invalid"))?;
-    let control_application = ratahq_authz::ApplicationId::new(
-        genesis_plan.application().application().as_str().to_owned(),
-    )
-    .map_err(|_| RuntimeConfigError::new("genesis control application is invalid"))?;
-
-    let mut provider_routes = ProviderRouteRegistry::new();
-    for route in config.provider_routes {
-        provider_routes.register(route);
-    }
-
     let evidence_custody = match custody.evidence.as_ref() {
         Some(bundle) => {
             let attestation = bundle
@@ -442,6 +418,7 @@ fn load(config_path: &Path, database_url: String) -> Result<LoadedRuntime, Runti
     }
 
     Ok(LoadedRuntime {
+        config_path: config_path.to_path_buf(),
         listen_address: config
             .listen_address
             .parse()
@@ -453,26 +430,19 @@ fn load(config_path: &Path, database_url: String) -> Result<LoadedRuntime, Runti
         service_config: ServiceConfig {
             operator,
             instance_id,
-            control_scope: (control_tenant, control_application),
             local_genesis_approval: Some(approval),
             handle_key,
             custody: CustodyMaterial {
                 identity_snapshot: decode_secret(&custody.identity_snapshot, "identity snapshot")?,
-                authn_snapshot: decode_secret(&custody.authn_snapshot, "authn snapshot")?,
-                authz_snapshot: decode_secret(&custody.authz_snapshot, "authz snapshot")?,
-                session_signing: decode_secret(&custody.session_signing, "session signing")?,
-                directory_snapshot: decode_secret(
-                    &custody.directory_snapshot,
-                    "directory snapshot",
+                history_cursor_secret: decode_secret(
+                    &custody.history_cursor_secret,
+                    "history cursor secret",
                 )?,
+                state_binding: decode_secret(&custody.state_binding, "state binding")?,
                 registry_snapshot: decode_secret(&custody.registry_snapshot, "registry snapshot")?,
-                session_signing_key_id: custody.session_signing_key_id,
                 evidence: evidence_custody,
             },
             contextual_evidence: config.contextual_evidence,
-            assurance_catalog: config.assurance_catalog,
-            max_authentication_fact_age_seconds: config.max_authentication_fact_age_seconds,
-            provider_routes,
         },
         genesis_plan,
         genesis_attempt: config.genesis_plan.attempt,
@@ -489,14 +459,6 @@ fn validate_config(config: &RuntimeConfigFile) -> Result<(), RuntimeConfigError>
     }
     if config.shutdown_grace_seconds == 0 || config.shutdown_grace_seconds > MAX_SHUTDOWN_SECONDS {
         return Err(RuntimeConfigError::new("shutdown_grace_seconds is invalid"));
-    }
-    if config.max_authentication_fact_age_seconds == 0 {
-        return Err(RuntimeConfigError::new(
-            "max_authentication_fact_age_seconds is invalid",
-        ));
-    }
-    if config.provider_routes.len() > MAX_PROVIDER_ROUTES {
-        return Err(RuntimeConfigError::new("provider_routes is too large"));
     }
     ProblemTypeBase::from_public_issuer(&config.public_issuer)
         .map_err(|_| RuntimeConfigError::new("public_issuer is invalid"))?;

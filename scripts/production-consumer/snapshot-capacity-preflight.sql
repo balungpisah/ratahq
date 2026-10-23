@@ -12,32 +12,21 @@ WITH envelope AS MATERIALIZED (
 ), measured AS (
     SELECT encoded_bytes, wire -> 'format_version' AS format_version,
            sizes.authority_bytes, sizes.component_count,
-           (CASE WHEN json_typeof(authority.value -> 'owner_presentation_grants') = 'object'
-                 THEN octet_length(',"owner_presentation_grants":')
-                    + octet_length((authority.value -> 'owner_presentation_grants')::text)
-                 ELSE 0 END)
-           + (CASE WHEN json_typeof(authority.value -> 'owner_grant_consent_revisions') = 'object'
-                   THEN octet_length(',"owner_grant_consent_revisions":')
-                      + octet_length((authority.value -> 'owner_grant_consent_revisions')::text)
-                   ELSE 0 END) AS grant_partition_bytes
+           coalesce(sizes.grant_partition_bytes, 0) AS grant_partition_bytes
     FROM envelope
     CROSS JOIN LATERAL (
         SELECT sum(octet_length(decode(component #>> '{}', 'base64')))
                    FILTER (WHERE jsonb_typeof(component) = 'string') AS authority_bytes,
-               count(*) FILTER (WHERE jsonb_typeof(component) = 'string') AS component_count
-        FROM (VALUES (wire #> '{identity,snapshot}'),
-                     (wire #> '{sessions,snapshot}'),
-                     (wire #> '{decisions,snapshot}'),
-                     (wire #> '{directory,snapshot}'),
-                     (wire #> '{registry,snapshot}'),
-                     (wire -> 'client_authority')) AS parts(component)
+               count(*) FILTER (WHERE jsonb_typeof(component) = 'string') AS component_count,
+               -- The owner-grant component is budgeted separately from the ordinary three.
+               sum(octet_length(decode(component #>> '{}', 'base64')))
+                   FILTER (WHERE name = 'owner_grants' AND jsonb_typeof(component) = 'string')
+                   AS grant_partition_bytes
+        FROM (VALUES ('identity', wire #> '{identity,snapshot}'),
+                     ('registry', wire #> '{registry,snapshot}'),
+                     ('client_authority', wire -> 'client_authority'),
+                     ('owner_grants', wire -> 'owner_grants')) AS parts(name, component)
     ) AS sizes
-    CROSS JOIN LATERAL (
-        -- Keep JSON's original compact serialization: jsonb adds whitespace and
-        -- would overcharge the grant partition when subtracting it from authority.
-        SELECT nullif(convert_from(decode(wire ->> 'client_authority', 'base64'), 'UTF8'), '')
-                   ::json AS value
-    ) AS authority
 )
 SELECT json_build_object(
     'snapshot_rows', count(*),
@@ -47,7 +36,7 @@ SELECT json_build_object(
     'largest_grant_partition_bytes', coalesce(max(grant_partition_bytes), 0),
     'encoded_limit_refusals', count(*) FILTER (WHERE encoded_bytes > 8388608),
     'format_refusals', count(*) FILTER (WHERE encoded_bytes <= 8388608 AND
-        (format_version IS DISTINCT FROM '8'::jsonb OR component_count <> 6)),
+        (format_version IS DISTINCT FROM '10'::jsonb OR component_count <> 4)),
     'authority_limit_refusals', count(*) FILTER (WHERE authority_bytes > 6288381),
     'ordinary_write_capacity_refusals',
         count(*) FILTER (WHERE authority_bytes - grant_partition_bytes > 4194304),
