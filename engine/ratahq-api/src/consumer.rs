@@ -1290,17 +1290,20 @@ async fn get_passport_projection<S: Store>(
     profile.mark("prepare");
     // Only authorized reads take a page slot, and they hold it through serialization so the
     // `MAX_CONCURRENT_PASSPORT_READS` arithmetic covers every in-process copy of the page.
-    let _page_slot = tokio::time::timeout(
-        state.lock_wait,
-        Arc::clone(&state.passport_reads).acquire_owned(),
-    )
-    .await
-    // Every slot stayed busy for the whole wait: a load signal, so tell the client when to retry.
-    .map_err(|_| ApiError::DependencyRetryable)?
-    .map_err(|_| ApiError::DependencyUnavailable)?;
+    // A clone follows blocking computation through cancellation of this handler.
+    let page_slot = Arc::new(
+        tokio::time::timeout(
+            state.lock_wait,
+            Arc::clone(&state.passport_reads).acquire_owned(),
+        )
+        .await
+        // Every slot stayed busy for the whole wait: a load signal, so tell the client when to retry.
+        .map_err(|_| ApiError::DependencyRetryable)?
+        .map_err(|_| ApiError::DependencyUnavailable)?,
+    );
     #[cfg(ratahq_write_path_profile)]
     profile.mark("page-slot");
-    let fetched = prepared.fetch();
+    let fetched = prepared.fetch_with_guard(page_slot.clone());
     #[cfg(ratahq_write_path_profile)]
     let fetched = crate::profile::observe("passport-fetch", profile.trace, fetched);
     let fetched = fetched.await;

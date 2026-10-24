@@ -13,6 +13,18 @@ SPEC.loader.exec_module(P)
 
 
 class CollectorTests(unittest.TestCase):
+    def test_passport_compute_keeps_only_fixed_phases(self):
+        collector = P.ProfileEvents()
+        value = {"event": "write-profile", "kind": "passport-compute", "unix_seconds": 1,
+                 "duration_ms": 3, "phases": [["decode", 1], ["serialize", 2]],
+                 "payload": "never-retain-this-page"}
+        collector.record(json.dumps(value).encode(), "stderr", "initial")
+        result = collector.snapshot()
+        self.assertEqual(result["write_profiles"][0]["kind"], "passport-compute")
+        self.assertNotIn("never-retain-this-page", json.dumps(result))
+        collector.record(json.dumps({**value, "phases": [["page-secret", 1]]}).encode(), "stderr", "initial")
+        self.assertEqual(collector.snapshot()["write_profile_seen"], 1)
+
     def test_postgres_boundary_timings_keep_static_phases_only(self):
         collector = P.ProfileEvents()
         value = {"event": "write-profile", "kind": "pg-transaction", "unix_seconds": 1,

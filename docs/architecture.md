@@ -87,9 +87,12 @@ boundaries:
   attempt and pure projection validation/decode through a Tokio watch channel. The key
   also binds the rendered subject and prepared decode eligibility. Current waiters share
   immutable raw/decoded data or failure, then independently finalize authorization;
-  authorization witnesses are never shared. After final authorization, HTTP lazily encodes
-  one JSON byte allocation per shared result and gives each response shared ownership of
-  those immutable bytes. The encoding has the same lifetime as that result, with no cache
+  authorization witnesses are never shared. Shared decode and JSON encoding run on bounded
+  blocking work, outside Tokio's I/O workers: at most half the detected CPUs, capped at four
+  and with a minimum of one. The work retains its compute permit and the caller's page
+  admission through completion, including cancellation. After final authorization, HTTP
+  gives each response shared ownership of the encoded bytes. The encoding has the same
+  lifetime as that result, with no cache
   for later fetches; existing service callers can still request an owned projection.
   Cancelling the leader
   removes its in-flight entry and closes the channel: followers fail closed without
