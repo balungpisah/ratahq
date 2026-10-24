@@ -72,6 +72,11 @@ the end of the selection. Continue until `next_cursor` is null; pass the opaque 
 cursor unchanged as `after_claim_id`, not a local claim ID. Counts describe the complete
 authorized selection, not merely the current page, and are neither rankings nor a whole-person number.
 
+Business history (`POST /api/v1/history`, `POST /api/v1/management/history`) pages in committed
+position order. Each page examines a bounded window of the scope's history before its filters
+apply, so a selective filter can return a short or even empty page with `has_more: true`. Only a
+null `next_cursor` ends the selection; pass the opaque cursor back unchanged with the same filters.
+
 Typed-claim submission additionally requires `Owner-Presentation-Grant-Id`. This URL-safe opaque
 header identifies the owner's platform-declared consent grant. It is deliberately distinct from
 `entitlement`, which says why the source may make that claim and never authorizes disclosure.
