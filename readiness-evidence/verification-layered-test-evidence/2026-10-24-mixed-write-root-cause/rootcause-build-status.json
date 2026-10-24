@@ -1,0 +1,61 @@
+{
+  "started_at": "2026-10-24T02:34:39.543916+00:00",
+  "checks": [
+    {
+      "name": "api-clippy",
+      "started_at": "2026-10-24T02:34:39.543935+00:00",
+      "command": [
+        "cargo",
+        "clippy",
+        "--locked",
+        "-p",
+        "ratahq-api",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "state": "completed",
+      "pid": 252998,
+      "returncode": 0,
+      "finished_at": "2026-10-24T02:34:45.069556+00:00"
+    },
+    {
+      "name": "candidate-profile",
+      "started_at": "2026-10-24T02:34:45.069857+00:00",
+      "command": [
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "-p",
+        "ratahq-api"
+      ],
+      "state": "completed",
+      "pid": 253335,
+      "returncode": 0,
+      "finished_at": "2026-10-24T02:35:44.639724+00:00",
+      "binary": "/workspace/scratch/rootcause-binaries/candidate-profile",
+      "sha256": "90478c6fd4f4ec871d4d02eac28f7d55b1c35353443ec1865cdacfea7270a030"
+    },
+    {
+      "name": "baseline-profile",
+      "started_at": "2026-10-24T02:35:44.670650+00:00",
+      "command": [
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "-p",
+        "ratahq-api"
+      ],
+      "state": "completed",
+      "pid": 253495,
+      "returncode": 0,
+      "finished_at": "2026-10-24T02:36:43.996201+00:00",
+      "binary": "/workspace/scratch/rootcause-binaries/baseline-profile",
+      "sha256": "c6170c31ed7eb5aac97431465fec72feeaed4a2aba585d8a698993bf105258f4"
+    }
+  ],
+  "finished_at": "2026-10-24T02:36:44.033377+00:00"
+}

@@ -1,0 +1,45 @@
+"""Verify new staged payload before append-only publication."""
+import gzip, hashlib, json, re
+from pathlib import Path
+
+stage = Path('/workspace/scratch/rootcause-evidence-stage')
+digest = lambda data: hashlib.sha256(data).hexdigest()
+checked = 0
+for manifest in ('raw-provenance.json', 'log-provenance.json'):
+    for entry in json.loads((stage / manifest).read_text()):
+        raw = gzip.decompress((stage / entry['file']).read_bytes())
+        assert len(raw) == entry['raw_bytes'] and digest(raw) == entry['raw_sha256'], entry['file']
+        checked += 1
+for key, entry in json.loads((stage / 'git-source-identities.json').read_text()).items():
+    assert digest((stage / entry['archived_as']).read_bytes()) == key, entry
+for entry in json.loads((stage / 'local-source-identities.json').read_text()):
+    assert digest((stage / entry['file']).read_bytes()) == entry['sha256'], entry
+checks = json.loads((stage / 'rootcause-final-checks-status.json').read_text())
+assert checks.get('finished_at') and len(checks['checks']) == 5
+assert all(entry['returncode'] == 0 for entry in checks['checks'])
+identity = json.loads((stage / 'rootcause-rebuild-identity-observation.json').read_text())
+assert identity['final_binary_sha256'] == checks['ordinary_binary_sha256']
+assert identity['final_binary_smoke_passed']
+counts = json.loads((stage / 'campaign-totals.json').read_text())
+assert counts == {'complete_trials': 314, 'timed_successful': 297152}
+
+# Runtime payload only; sources intentionally include synthetic secret-marker tests.
+patterns = [rb'\bBearer\s+rt1_[A-Za-z0-9_-]+',
+            rb'-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----',
+            rb'"(?:seed|private_key|client_assertion|access_token)"\s*:\s*"[^"\s]{20,}"']
+runtime_files = 0
+for path in sorted(stage.iterdir()):
+    if not path.is_file() or path.suffix not in ('.gz', '.json', '.log', '.txt'):
+        continue
+    data = gzip.decompress(path.read_bytes()) if path.suffix == '.gz' else path.read_bytes()
+    assert not any(re.search(pattern, data) for pattern in patterns), 'secret-shaped runtime data in ' + path.name
+    runtime_files += 1
+
+result = {'compressed_payloads_verified': checked, 'source_digests_verified': True,
+          'all_final_affected_checks_pass': True, 'ordinary_binary_matches_20511': checks['matches_retained_current_20511'],
+          'actual_final_rebuild_smoke_passed': True,
+          'complete_trials': 314, 'timed_successful': 297152,
+          'runtime_secret_scan_files': runtime_files,
+          'runtime_secret_scan': 'No bearer rt1 token, private-key PEM or long quoted secret-value fields found; source tests excluded.'}
+(stage / 'payload-verification.json').write_text(json.dumps(result, indent=2) + '\n')
+print(json.dumps(result, indent=2))

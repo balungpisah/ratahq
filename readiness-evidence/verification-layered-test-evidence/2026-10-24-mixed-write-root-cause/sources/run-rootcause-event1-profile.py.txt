@@ -1,0 +1,40 @@
+import datetime,hashlib,json,os,subprocess,time
+from pathlib import Path
+root=Path('/workspace/ratahq');scratch=Path('/workspace/scratch')
+status={'started_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'pid':os.getpid(),'checks':[]}
+path=scratch/'rootcause-event1-profile-status.json';path.write_text(json.dumps(status,indent=2)+'\n')
+while True:
+ b=json.loads((scratch/'rootcause-event1-build-status.json').read_text())
+ if b.get('finished_at'):break
+ time.sleep(2)
+assert len(b['checks'])==2 and all(x['returncode']==0 for x in b['checks']), 'build prerequisite failed'
+# All task builds have stopped. Advise only task-owned Cargo artifacts, never remove files.
+recovery={'started_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),
+ 'memory_current_before':Path('/sys/fs/cgroup/memory.current').read_text().strip(),
+ 'action':'POSIX_FADV_DONTNEED on task Cargo outputs only; no files deleted', 'files':0,'bytes':0}
+for directory in [root/'engine/target',scratch/'ratahq-debt-profiler-target']:
+ for p in directory.rglob('*'):
+  if p.is_file():
+   try:
+    with p.open('rb') as f:os.posix_fadvise(f.fileno(),0,0,os.POSIX_FADV_DONTNEED)
+    recovery['files']+=1;recovery['bytes']+=p.stat().st_size
+   except OSError:pass
+recovery['memory_current_after']=Path('/sys/fs/cgroup/memory.current').read_text().strip()
+(scratch/'rootcause-event1-preflight-memory.json').write_text(json.dumps(recovery,indent=2)+'\n')
+python='/workspace/scratch/write-measurement-venv/bin/python';bins=scratch/'rootcause-binaries'
+command=[python,'scripts/production-consumer/profile-concurrency.py',
+ '--before',str(bins/'candidate-profile'),'--after',str(bins/'event1-profile'),
+ '--cases','write:32,mix:8,mix:32','--requests','1000','--repetitions','2',
+ '--stable-statistics','--seed-claims','256','--read-limit','64',
+ '--output',str(scratch/'rootcause-event1-profile.json'),
+ '--build-settings','Matched Linux Rust1.97.1 release locked build-override stripnone; identical current queue/wake profiling builds; only Tokio event_interval default61 versus1; worker and pool counts unchanged; analyzed256seed fixed64row; no competing builds; diagnostics separate from ordinary acceptance']
+entry={'name':'event1-queue-wake-intervention','started_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'command':command,'state':'running'};status['checks'].append(entry)
+status['source_commit']=subprocess.check_output(['git','rev-parse','HEAD'],cwd=root,text=True).strip()
+status['sources']={name:hashlib.sha256((root/name).read_bytes()).hexdigest() for name in ['engine/ratahq-api/src/profile.rs','scripts/production-consumer/profile-concurrency.py','scripts/production-consumer/benchmark-concurrency.py']}
+env=os.environ.copy()
+for k in ['DOCKER_HOST','DOCKER_CONTEXT','DOCKER_TLS','DOCKER_TLS_VERIFY','DOCKER_CERT_PATH']:env.pop(k,None)
+print('START event1-queue-wake-intervention',flush=True)
+with (scratch/'rootcause-event1-profile.log').open('w') as log:
+ p=subprocess.Popen(command,cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT);entry['pid']=p.pid;path.write_text(json.dumps(status,indent=2)+'\n');code=p.wait()
+entry.update(state='completed',returncode=code,finished_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
+status['finished_at']=datetime.datetime.now(datetime.timezone.utc).isoformat();path.write_text(json.dumps(status,indent=2)+'\n');print('END event1-queue-wake-intervention '+str(code),flush=True)

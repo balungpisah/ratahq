@@ -1,0 +1,54 @@
+{
+  "started_at": "2026-10-24T02:52:26.230717+00:00",
+  "source_commit": "0d3f0db364bc5c19223a8d1f47f4de44bcdd1436",
+  "checks": [
+    {
+      "name": "build",
+      "command": [
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "-p",
+        "ratahq-api"
+      ],
+      "started_at": "2026-10-24T02:52:26.233528+00:00",
+      "state": "completed",
+      "pid": 260765,
+      "returncode": 0,
+      "finished_at": "2026-10-24T02:53:38.026073+00:00",
+      "binary": "/workspace/scratch/rootcause-binaries/transaction-profile",
+      "sha256": "942730534e6ee6414227a7ed5d998a58fbdfead8c8bf315cf425c4fe556b7569"
+    },
+    {
+      "name": "profile",
+      "command": [
+        "/workspace/scratch/write-measurement-venv/bin/python",
+        "scripts/production-consumer/profile-concurrency.py",
+        "--candidate",
+        "/workspace/scratch/rootcause-binaries/transaction-profile",
+        "--cases",
+        "write:32,mix:8,mix:32",
+        "--requests",
+        "1000",
+        "--repetitions",
+        "2",
+        "--stable-statistics",
+        "--seed-claims",
+        "256",
+        "--read-limit",
+        "64",
+        "--output",
+        "/workspace/scratch/rootcause-transaction.json",
+        "--build-settings",
+        "Default61 cadence current Rust1.97.1 release locked write cfg plus API queue/wake and PG transaction phases; profiling acquire+borrowed-BEGIN qualification; analyzed256seed fixed64row; no competing builds"
+      ],
+      "started_at": "2026-10-24T02:53:38.217641+00:00",
+      "state": "completed",
+      "pid": 260897,
+      "returncode": 0,
+      "finished_at": "2026-10-24T02:55:05.654308+00:00"
+    }
+  ],
+  "finished_at": "2026-10-24T02:55:05.654717+00:00"
+}

@@ -1,0 +1,44 @@
+import datetime,hashlib,json,os,shutil,subprocess
+from pathlib import Path
+root=Path('/workspace/ratahq');scratch=Path('/workspace/scratch');path=root/'engine/ratahq-api/src/main.rs';original=path.read_bytes()
+needle=b'#[tokio::main]\nasync fn main() -> ExitCode {'
+replacement=b'''fn main() -> ExitCode {
+    match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .event_interval(1)
+        .build()
+    {
+        Ok(runtime) => runtime.block_on(runtime_main()),
+        Err(_) => {
+            telemetry::log(Level::Error, "process-refused", &[("reason", Value::from("async runtime initialization failed"))]);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn runtime_main() -> ExitCode {'''
+assert original.count(needle)==1;experimental=original.replace(needle,replacement)
+(scratch/'rootcause-event1-main.rs').write_bytes(experimental)
+env=os.environ.copy();env.pop('CARGO_ENCODED_RUSTFLAGS',None)
+env.update(PATH='/workspace/.ratahq-env/cargo/bin:'+env['PATH'],CARGO_HOME='/workspace/.ratahq-env/cargo',RUSTUP_HOME='/workspace/.ratahq-env/rustup',CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP='none',CARGO_BUILD_JOBS='2')
+status={'started_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'source_commit':subprocess.check_output(['git','rev-parse','HEAD'],cwd=root,text=True).strip(),
+ 'original_main_sha256':hashlib.sha256(original).hexdigest(),'experimental_main_sha256':hashlib.sha256(experimental).hexdigest(),'checks':[]}
+status_path=scratch/'rootcause-event1-build-status.json'
+path.write_bytes(experimental)
+try:
+ for name,flags,target in [('event1-profile','--cfg ratahq_write_path_profile',scratch/'ratahq-debt-profiler-target'),('event1-ordinary','',root/'engine/target')]:
+  env['CARGO_TARGET_DIR']=str(target)
+  if flags:env['RUSTFLAGS']=flags
+  else:env.pop('RUSTFLAGS',None)
+  entry={'name':name,'state':'running','started_at':datetime.datetime.now(datetime.timezone.utc).isoformat()};status['checks'].append(entry);status_path.write_text(json.dumps(status,indent=2)+'\n');print('START '+name,flush=True)
+  with (scratch/('rootcause-'+name+'-build.log')).open('w') as log:
+   p=subprocess.Popen(['cargo','build','--release','--locked','-p','ratahq-api'],cwd=root/'engine',env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT);entry['pid']=p.pid;status_path.write_text(json.dumps(status,indent=2)+'\n');code=p.wait()
+  entry.update(state='completed',returncode=code,finished_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
+  if code==0:
+   binary=scratch/'rootcause-binaries'/name;assert not binary.exists();shutil.copy2(target/'release/ratahq-api',binary);binary.chmod(0o500);entry.update(binary=str(binary),sha256=hashlib.sha256(binary.read_bytes()).hexdigest())
+  status_path.write_text(json.dumps(status,indent=2)+'\n');print('END '+name+' '+str(code),flush=True)
+  if code:break
+finally:
+ assert path.read_bytes()==experimental, 'concurrent source mutation; preserve it'
+ path.write_bytes(original)
+ status['source_restored']=True;status['finished_at']=datetime.datetime.now(datetime.timezone.utc).isoformat();status_path.write_text(json.dumps(status,indent=2)+'\n')

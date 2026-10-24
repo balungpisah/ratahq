@@ -1,0 +1,7 @@
+{
+  "observed_at": "2026-10-24T04:50:10.481893+00:00",
+  "failure": "Final reverted-source check could not create Rust temp dir: OS error 28; 32GiB overlay full. No test success claimed for failed attempt.",
+  "recovery": "Removed only this task checkout engine/target/debug/incremental rebuildable Cargo cache (about 4.7GiB). All source, measured binaries, fixtures and evidence retained.",
+  "timings_already_finished": true,
+  "subsequent_debug_checks": "CARGO_INCREMENTAL=0"
+}

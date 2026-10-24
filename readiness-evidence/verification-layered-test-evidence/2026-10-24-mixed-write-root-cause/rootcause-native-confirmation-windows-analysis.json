@@ -1,0 +1,2661 @@
+{
+  "qualification": "Writes grouped by start relative to final timed read completion. Requests can cross the boundary. Descriptive post hoc analysis of retained samples; no new runtime intervention or benchmark.",
+  "trials": [
+    {
+      "trial": 64,
+      "variant": "before",
+      "workers": 8,
+      "repetition": 1,
+      "read_cohort_end_offset_seconds": 0.7083096929999999,
+      "write_windows": {
+        "started_before_read_end": {
+          "n": 51,
+          "mean_ms": 56.36935709803922,
+          "p99_ms": 98.581733,
+          "maximum_ms": 98.581733
+        },
+        "started_after_read_end": {
+          "n": 449,
+          "mean_ms": 28.064818645879733,
+          "p99_ms": 31.980688,
+          "maximum_ms": 32.557235
+        }
+      },
+      "ten_slowest_writes": [
+        {
+          "index": 3,
+          "start_offset": 0.000187076,
+          "seconds": 0.098581733,
+          "request_id": "rqh-a01910e0f5f995e7"
+        },
+        {
+          "index": 15,
+          "start_offset": 0.031941566,
+          "seconds": 0.080877672,
+          "request_id": "rqh-41b526721f74bbb9"
+        },
+        {
+          "index": 13,
+          "start_offset": 0.049399544,
+          "seconds": 0.07606318,
+          "request_id": "rqh-0bfc025082c6d532"
+        },
+        {
+          "index": 1,
+          "start_offset": 4.4807e-05,
+          "seconds": 0.07596493,
+          "request_id": "rqh-9701001e57f29cdc"
+        },
+        {
+          "index": 21,
+          "start_offset": 0.125464874,
+          "seconds": 0.073930314,
+          "request_id": "rqh-7b051c92d78a2388"
+        },
+        {
+          "index": 17,
+          "start_offset": 0.1450229,
+          "seconds": 0.069210277,
+          "request_id": "rqh-c4840abe286340b0"
+        },
+        {
+          "index": 9,
+          "start_offset": 0.076012788,
+          "seconds": 0.069006723,
+          "request_id": "rqh-3c5e737b747a261e"
+        },
+        {
+          "index": 23,
+          "start_offset": 0.112821637,
+          "seconds": 0.068655062,
+          "request_id": "rqh-8fa6d2771f5bc075"
+        },
+        {
+          "index": 19,
+          "start_offset": 0.160252363,
+          "seconds": 0.067206378,
+          "request_id": "rqh-87010ffaeadba334"
+        },
+        {
+          "index": 51,
+          "start_offset": 0.380785944,
+          "seconds": 0.063813494,
+          "request_id": "rqh-5210b71a7de670a1"
+        }
+      ]
+    },
+    {
+      "trial": 65,
+      "variant": "after",
+      "workers": 8,
+      "repetition": 1,
+      "read_cohort_end_offset_seconds": 0.6271794860000001,
+      "write_windows": {
+        "started_before_read_end": {
+          "n": 49,
+          "mean_ms": 52.40268379591837,
+          "p99_ms": 86.53751899999999,
+          "maximum_ms": 86.53751899999999
+        },
+        "started_after_read_end": {
+          "n": 451,
+          "mean_ms": 27.885716082039913,
+          "p99_ms": 34.337635999999996,
+          "maximum_ms": 35.366147
+        }
+      },
+      "ten_slowest_writes": [
+        {
+          "index": 5,
+          "start_offset": 3.0192e-05,
+          "seconds": 0.086537519,
+          "request_id": "rqh-1b6b03b7a829e3d2"
+        },
+        {
+          "index": 3,
+          "start_offset": 0.000133124,
+          "seconds": 0.073156893,
+          "request_id": "rqh-19f29aa89d4a5864"
+        },
+        {
+          "index": 27,
+          "start_offset": 0.169404529,
+          "seconds": 0.06649373,
+          "request_id": "rqh-fadc81026a61ffcf"
+        },
+        {
+          "index": 39,
+          "start_offset": 0.19662104,
+          "seconds": 0.065254826,
+          "request_id": "rqh-03dc52e3e919649f"
+        },
+        {
+          "index": 29,
+          "start_offset": 0.185079125,
+          "seconds": 0.064612932,
+          "request_id": "rqh-4c2c84e07beabcbc"
+        },
+        {
+          "index": 15,
+          "start_offset": 0.032997361,
+          "seconds": 0.064394857,
+          "request_id": "rqh-b10653f3c28143af"
+        },
+        {
+          "index": 33,
+          "start_offset": 0.213968862,
+          "seconds": 0.060987525,
+          "request_id": "rqh-d8666249dca4d3c7"
+        },
+        {
+          "index": 1,
+          "start_offset": 3.0627e-05,
+          "seconds": 0.060209469,
+          "request_id": "rqh-fda1ba8357b1feb2"
+        },
+        {
+          "index": 47,
+          "start_offset": 0.261878078,
+          "seconds": 0.05900943,
+          "request_id": "rqh-8561e65d9d24238c"
+        },
+        {
+          "index": 41,
+          "start_offset": 0.274958809,
+          "seconds": 0.058290094,
+          "request_id": "rqh-c06201009abbbca1"
+        }
+      ]
+    },
+    {
+      "trial": 66,
+      "variant": "after",
+      "workers": 8,
+      "repetition": 2,
+      "read_cohort_end_offset_seconds": 0.619512807,
+      "write_windows": {
+        "started_before_read_end": {
+          "n": 47,
+          "mean_ms": 53.961135042553195,
+          "p99_ms": 83.22572000000001,
+          "maximum_ms": 83.22572000000001
+        },
+        "started_after_read_end": {
+          "n": 453,
+          "mean_ms": 27.85488481236203,
+          "p99_ms": 31.739028,
+          "maximum_ms": 33.404609
+        }
+      },
+      "ten_slowest_writes": [
+        {
+          "index": 15,
+          "start_offset": 0.062173663,
+          "seconds": 0.08322572,
+          "request_id": "rqh-90d4bcd8a5c972a4"
+        },
+        {
+          "index": 19,
+          "start_offset": 0.087338299,
+          "seconds": 0.073957486,
+          "request_id": "rqh-1e7ecb437ac5348e"
+        },
+        {
+          "index": 21,
+          "start_offset": 0.103805226,
+          "seconds": 0.072909289,
+          "request_id": "rqh-f9e18dabf3e34c20"
+        },
+        {
+          "index": 17,
+          "start_offset": 0.120633345,
+          "seconds": 0.07022308,
+          "request_id": "rqh-7e5cf3ea87b3edf0"
+        },
+        {
+          "index": 9,
+          "start_offset": 0.050758631,
+          "seconds": 0.069872651,
+          "request_id": "rqh-ab89383f31d62123"
+        },
+        {
+          "index": 13,
+          "start_offset": 0.035366797,
+          "seconds": 0.068435917,
+          "request_id": "rqh-fc163bd31c16fd7c"
+        },
+        {
+          "index": 7,
+          "start_offset": 0.000158684,
+          "seconds": 0.062012667,
+          "request_id": "rqh-3c6d5443b6778747"
+        },
+        {
+          "index": 23,
+          "start_offset": 0.145401994,
+          "seconds": 0.061590305,
+          "request_id": "rqh-b08b9d19ed6cc852"
+        },
+        {
+          "index": 11,
+          "start_offset": 0.025878021,
+          "seconds": 0.061457669,
+          "request_id": "rqh-52486042347841e6"
+        },
+        {
+          "index": 57,
+          "start_offset": 0.399462987,
+          "seconds": 0.060382803,
+          "request_id": "rqh-fcaf61fd42252b3c"
+        }
+      ]
+    },
+    {
+      "trial": 67,
+      "variant": "before",
+      "workers": 8,
+      "repetition": 2,
+      "read_cohort_end_offset_seconds": 0.6922503769999999,
+      "write_windows": {
+        "started_before_read_end": {
+          "n": 48,
+          "mean_ms": 58.99761216666667,
+          "p99_ms": 97.579166,
+          "maximum_ms": 97.579166
+        },
+        "started_after_read_end": {
+          "n": 452,
+          "mean_ms": 27.97896110176991,
+          "p99_ms": 31.896372,
+          "maximum_ms": 32.582974
+        }
+      },
+      "ten_slowest_writes": [
+        {
+          "index": 11,
+          "start_offset": 0.07282189,
+          "seconds": 0.097579166,
+          "request_id": "rqh-76676dce58021d85"
+        },
+        {
+          "index": 15,
+          "start_offset": 0.030371792,
+          "seconds": 0.094765825,
+          "request_id": "rqh-d5a992765807a42e"
+        },
+        {
+          "index": 9,
+          "start_offset": 0.058264699,
+          "seconds": 0.09405692,
+          "request_id": "rqh-bbdc033dc346e8b3"
+        },
+        {
+          "index": 13,
+          "start_offset": 0.092941023,
+          "seconds": 0.093815416,
+          "request_id": "rqh-a8627ea329ccbce2"
+        },
+        {
+          "index": 5,
+          "start_offset": 0.000156069,
+          "seconds": 0.092782214,
+          "request_id": "rqh-ca323bb702903e6b"
+        },
+        {
+          "index": 23,
+          "start_offset": 0.125140004,
+          "seconds": 0.080461558,
+          "request_id": "rqh-70388f10517a832b"
+        },
+        {
+          "index": 3,
+          "start_offset": 3.836e-05,
+          "seconds": 0.072781381,
+          "request_id": "rqh-e71eac34dde649e5"
+        },
+        {
+          "index": 17,
+          "start_offset": 0.152323937,
+          "seconds": 0.067495962,
+          "request_id": "rqh-f154ec5861707720"
+        },
+        {
+          "index": 65,
+          "start_offset": 0.496608925,
+          "seconds": 0.066497044,
+          "request_id": "rqh-7e9ae6730c6a6cac"
+        },
+        {
+          "index": 67,
+          "start_offset": 0.513020397,
+          "seconds": 0.065132985,
+          "request_id": "rqh-d53b97084df6d1ea"
+        }
+      ]
+    },
+    {
+      "trial": 68,
+      "variant": "before",
+      "workers": 8,
+      "repetition": 3,
+      "read_cohort_end_offset_seconds": 0.668891611,
+      "write_windows": {
+        "started_before_read_end": {
+          "n": 46,
+          "mean_ms": 59.68594502173913,
+          "p99_ms": 98.98815499999999,
+          "maximum_ms": 98.98815499999999
+        },
+        "started_after_read_end": {
+          "n": 454,
+          "mean_ms": 27.965967484581498,
+          "p99_ms": 34.347757,
+          "maximum_ms": 36.046486
+        }
+      },
+      "ten_slowest_writes": [
+        {
+          "index": 5,
+          "start_offset": 4.5827e-05,
+          "seconds": 0.098988155,
+          "request_id": "rqh-2461ab2bc4648288"
+        },
+        {
+          "index": 11,
+          "start_offset": 0.035530595,
+          "seconds": 0.092760908,
+          "request_id": "rqh-6181f6ea5b2a03bc"
+        },
+        {
+          "index": 9,
+          "start_offset": 0.054057772,
+          "seconds": 0.085226564,
+          "request_id": "rqh-25f66fddb2adcc2a"
+        },
+        {
+          "index": 77,
+          "start_offset": 0.558999519,
+          "seconds": 0.083413158,
+          "request_id": "rqh-754f9b0ac8112c72"
+        },
+        {
+          "index": 79,
+          "start_offset": 0.546838249,
+          "seconds": 0.080558961,
+          "request_id": "rqh-a1d5b6f3305d3630"
+        },
+        {
+          "index": 7,
+          "start_offset": 1.6973e-05,
+          "seconds": 0.079794151,
+          "request_id": "rqh-227ee70e5bf59c66"
+        },
+        {
+          "index": 83,
+          "start_offset": 0.580938183,
+          "seconds": 0.074560353,
+          "request_id": "rqh-df1cf9a44ac2260c"
+        },
+        {
+          "index": 15,
+          "start_offset": 0.079813753,
+          "seconds": 0.069661889,
+          "request_id": "rqh-0145eb9fea26f7c8"
+        },
+        {
+          "index": 31,
+          "start_offset": 0.199985892,
+          "seconds": 0.069232635,
+          "request_id": "rqh-df3e5a69bacdccc6"
+        },
+        {
+          "index": 25,
+          "start_offset": 0.18339668,
+          "seconds": 0.06709673,
+          "request_id": "rqh-d2d4e31406a93600"
+        }
+      ]
+    },
+    {
+      "trial": 69,
+      "variant": "after",
+      "workers": 8,
+      "repetition": 3,
+      "read_cohort_end_offset_seconds": 0.608907372,
+      "write_windows": {
+        "started_before_read_end": {
+          "n": 48,
+          "mean_ms": 52.145881,
+          "p99_ms": 92.229694,
+          "maximum_ms": 92.229694
+        },
+        "started_after_read_end": {
+          "n": 452,
+          "mean_ms": 39.3111639579646,
+          "p99_ms": 169.31359500000002,
+          "maximum_ms": 187.20826
+        }
+      },
+      "ten_slowest_writes": [
+        {
+          "index": 587,
+          "start_offset": 3.012888277,
+          "seconds": 0.18720826,
+          "request_id": "rqh-300b85cb8682810c"
+        },
+        {
+          "index": 591,
+          "start_offset": 3.005459075,
+          "seconds": 0.183645629,
+          "request_id": "rqh-4248f4f81d66af04"
+        },
+        {
+          "index": 585,
+          "start_offset": 2.996827466,
+          "seconds": 0.179991176,
+          "request_id": "rqh-99361457ece9d4c4"
+        },
+        {
+          "index": 581,
+          "start_offset": 2.987343958,
+          "seconds": 0.172116866,
+          "request_id": "rqh-581f470eb74f3e23"
+        },
+        {
+          "index": 597,
+          "start_offset": 3.207801649,
+          "seconds": 0.169313595,
+          "request_id": "rqh-54941f34ebc1ddf4"
+        },
+        {
+          "index": 599,
+          "start_offset": 3.189110845,
+          "seconds": 0.169208723,
+          "request_id": "rqh-f4d9b096dc12eb4f"
+        },
+        {
+          "index": 595,
+          "start_offset": 3.200102303,
+          "seconds": 0.169044013,
+          "request_id": "rqh-46ba35d2e42e29cc"
+        },
+        {
+          "index": 593,
+          "start_offset": 3.176827832,
+          "seconds": 0.165134371,
+          "request_id": "rqh-390087a80b361488"
+        },
+        {
+          "index": 5,
+          "start_offset": 0.000126361,
+          "seconds": 0.092229694,
+          "request_id": "rqh-961f1360e89f62e4"
+        },
+        {
+          "index": 507,
+          "start_offset": 2.416414124,
+          "seconds": 0.087805672,
+          "request_id": "rqh-044aff30a830c99e"
+        }
+      ]
+    },
+    {
+      "trial": 70,
+      "variant": "after",
+      "workers": 8,
+      "repetition": 4,
+      "read_cohort_end_offset_seconds": 0.639864247,
+      "write_windows": {
+        "started_before_read_end": {
+          "n": 46,
+          "mean_ms": 56.996395130434784,
+          "p99_ms": 96.46606100000001,
+          "maximum_ms": 96.46606100000001
+        },
+        "started_after_read_end": {
+          "n": 454,
+          "mean_ms": 37.83150377312775,
+          "p99_ms": 142.674666,
+          "maximum_ms": 198.01676700000002
+        }
+      },
+      "ten_slowest_writes": [
+        {
+          "index": 291,
+          "start_offset": 1.717718315,
+          "seconds": 0.198016767,
+          "request_id": "rqh-27de20f07a76e63a"
+        },
+        {
+          "index": 295,
+          "start_offset": 1.707812545,
+          "seconds": 0.193228476,
+          "request_id": "rqh-65ff4d40ce0b164a"
+        },
+        {
+          "index": 289,
+          "start_offset": 1.735987696,
+          "seconds": 0.191266448,
+          "request_id": "rqh-161f987450f3cdd3"
+        },
+        {
+          "index": 293,
+          "start_offset": 1.772750287,
+          "seconds": 0.163870917,
+          "request_id": "rqh-276aaf5ec5b74125"
+        },
+        {
+          "index": 309,
+          "start_offset": 1.979108913,
+          "seconds": 0.142674666,
+          "request_id": "rqh-c328cac40e8ec8f4"
+        },
+        {
+          "index": 305,
+          "start_offset": 1.968051051,
+          "seconds": 0.132012578,
+          "request_id": "rqh-cb2a2098fc354d59"
+        },
+        {
+          "index": 307,
+          "start_offset": 1.954107001,
+          "seconds": 0.128306912,
+          "request_id": "rqh-6f6723da3d4de016"
+        },
+        {
+          "index": 311,
+          "start_offset": 1.94357305,
+          "seconds": 0.117225146,
+          "request_id": "rqh-6e888ad139ecd62d"
+        },
+        {
+          "index": 275,
+          "start_offset": 1.53866522,
+          "seconds": 0.11392108,
+          "request_id": "rqh-19f13cfa9f594ea4"
+        },
+        {
+          "index": 273,
+          "start_offset": 1.564118713,
+          "seconds": 0.108220121,
+          "request_id": "rqh-2b8397605601bf5c"
+        }
+      ]
+    },
+    {
+      "trial": 71,
+      "variant": "before",
+      "workers": 8,
+      "repetition": 4,
+      "read_cohort_end_offset_seconds": 0.670107968,
+      "write_windows": {
+        "started_before_read_end": {
+          "n": 51,
+          "mean_ms": 53.59343352941177,
+          "p99_ms": 74.368949,
+          "maximum_ms": 74.368949
+        },
+        "started_after_read_end": {
+          "n": 449,
+          "mean_ms": 27.95258706013363,
+          "p99_ms": 35.242312999999996,
+          "maximum_ms": 49.483489
+        }
+      },
+      "ten_slowest_writes": [
+        {
+          "index": 5,
+          "start_offset": 2.7631e-05,
+          "seconds": 0.074368949,
+          "request_id": "rqh-0ad50df909ac7688"
+        },
+        {
+          "index": 31,
+          "start_offset": 0.161755357,
+          "seconds": 0.069018358,
+          "request_id": "rqh-fb1a468fae790ef0"
+        },
+        {
+          "index": 19,
+          "start_offset": 0.122547755,
+          "seconds": 0.065374599,
+          "request_id": "rqh-c5040040a60cd9ba"
+        },
+        {
+          "index": 9,
+          "start_offset": 0.024828107,
+          "seconds": 0.06519526,
+          "request_id": "rqh-1888f6299052bebe"
+        },
+        {
+          "index": 25,
+          "start_offset": 0.152503824,
+          "seconds": 0.064846531,
+          "request_id": "rqh-b887a1e4aa120a94"
+        },
+        {
+          "index": 21,
+          "start_offset": 0.137599187,
+          "seconds": 0.064797903,
+          "request_id": "rqh-2f6cc6ef1f554f32"
+        },
+        {
+          "index": 13,
+          "start_offset": 0.074399377,
+          "seconds": 0.063197144,
+          "request_id": "rqh-1cfdff0dda351d39"
+        },
+        {
+          "index": 59,
+          "start_offset": 0.394175254,
+          "seconds": 0.063163268,
+          "request_id": "rqh-074acda60f17706c"
+        },
+        {
+          "index": 11,
+          "start_offset": 0.059932443,
+          "seconds": 0.062613024,
+          "request_id": "rqh-934de4b9a94beb05"
+        },
+        {
+          "index": 17,
+          "start_offset": 0.090026122,
+          "seconds": 0.062475295,
+          "request_id": "rqh-ad9162c918b1f588"
+        }
+      ]
+    },
+    {
+      "trial": 72,
+      "variant": "before",
+      "workers": 8,
+      "repetition": 5,
+      "read_cohort_end_offset_seconds": 0.691739992,
+      "write_windows": {
+        "started_before_read_end": {
+          "n": 49,
+          "mean_ms": 57.40906591836735,
+          "p99_ms": 115.748574,
+          "maximum_ms": 115.748574
+        },
+        "started_after_read_end": {
+          "n": 451,
+          "mean_ms": 27.899705784922393,
+          "p99_ms": 31.958564000000003,
+          "maximum_ms": 33.048165999999995
+        }
+      },
+      "ten_slowest_writes": [
+        {
+          "index": 3,
+          "start_offset": 0.000155057,
+          "seconds": 0.115748574,
+          "request_id": "rqh-b6b79c08687f9f44"
+        },
+        {
+          "index": 13,
+          "start_offset": 0.036455203,
+          "seconds": 0.08894787,
+          "request_id": "rqh-152512dd2acb3cf6"
+        },
+        {
+          "index": 9,
+          "start_offset": 0.053570625,
+          "seconds": 0.083670132,
+          "request_id": "rqh-084bc64526808d06"
+        },
+        {
+          "index": 7,
+          "start_offset": 4.4694e-05,
+          "seconds": 0.080639323,
+          "request_id": "rqh-6d5c1e8789dfc446"
+        },
+        {
+          "index": 15,
+          "start_offset": 0.080686804,
+          "seconds": 0.072402014,
+          "request_id": "rqh-1b4e0df87492e412"
+        },
+        {
+          "index": 33,
+          "start_offset": 0.239278196,
+          "seconds": 0.069530151,
+          "request_id": "rqh-f1e9e977151473ef"
+        },
+        {
+          "index": 77,
+          "start_offset": 0.500107983,
+          "seconds": 0.069175904,
+          "request_id": "rqh-8a198a9df52c6a63"
+        },
+        {
+          "index": 73,
+          "start_offset": 0.516676908,
+          "seconds": 0.068819137,
+          "request_id": "rqh-f4701d63eb692bf5"
+        },
+        {
+          "index": 67,
+          "start_offset": 0.486884104,
+          "seconds": 0.065192094,
+          "request_id": "rqh-54ad78083225709a"
+        },
+        {
+          "index": 35,
+          "start_offset": 0.269201125,
+          "seconds": 0.064430804,
+          "request_id": "rqh-d67ff48398ab9d18"
+        }
+      ]
+    },
+    {
+      "trial": 73,
+      "variant": "after",
+      "workers": 8,
+      "repetition": 5,
+      "read_cohort_end_offset_seconds": 0.636090266,
+      "write_windows": {
+        "started_before_read_end": {
+          "n": 45,
+          "mean_ms": 57.76523802222222,
+          "p99_ms": 100.534994,
+          "maximum_ms": 100.534994
+        },
+        "started_after_read_end": {
+          "n": 455,
+          "mean_ms": 28.493534615384615,
+          "p99_ms": 35.350666000000004,
+          "maximum_ms": 36.372368
+        }
+      },
+      "ten_slowest_writes": [
+        {
+          "index": 7,
+          "start_offset": 0.000240358,
+          "seconds": 0.100534994,
+          "request_id": "rqh-dcf8c4aa4b41b961"
+        },
+        {
+          "index": 5,
+          "start_offset": 0.000229166,
+          "seconds": 0.08748916,
+          "request_id": "rqh-d5859b401e7a6d50"
+        },
+        {
+          "index": 9,
+          "start_offset": 0.039975593,
+          "seconds": 0.072799186,
+          "request_id": "rqh-21daab86321c2739"
+        },
+        {
+          "index": 63,
+          "start_offset": 0.444872559,
+          "seconds": 0.066545405,
+          "request_id": "rqh-c4282c8cc0bf0c97"
+        },
+        {
+          "index": 3,
+          "start_offset": 7.0147e-05,
+          "seconds": 0.065638268,
+          "request_id": "rqh-ac8d3598698adeea"
+        },
+        {
+          "index": 15,
+          "start_offset": 0.100778148,
+          "seconds": 0.064305056,
+          "request_id": "rqh-9a8b58bac19eadc1"
+        },
+        {
+          "index": 17,
+          "start_offset": 0.112776949,
+          "seconds": 0.064279948,
+          "request_id": "rqh-34953b124f094841"
+        },
+        {
+          "index": 19,
+          "start_offset": 0.127940926,
+          "seconds": 0.064261292,
+          "request_id": "rqh-8861bd7c320d8840"
+        },
+        {
+          "index": 65,
+          "start_offset": 0.458436984,
+          "seconds": 0.064227443,
+          "request_id": "rqh-94eaee73cf9841fb"
+        },
+        {
+          "index": 43,
+          "start_offset": 0.301599936,
+          "seconds": 0.064207209,
+          "request_id": "rqh-520e6be0995af53f"
+        }
+      ]
+    },
+    {
+      "trial": 74,
+      "variant": "after",
+      "workers": 8,
+      "repetition": 6,
+      "read_cohort_end_offset_seconds": 0.609169639,
+      "write_windows": {
+        "started_before_read_end": {
+          "n": 45,
+          "mean_ms": 55.46541246666667,
+          "p99_ms": 94.60661099999999,
+          "maximum_ms": 94.60661099999999
+        },
+        "started_after_read_end": {
+          "n": 455,
+          "mean_ms": 28.340126105494505,
+          "p99_ms": 33.268197,
+          "maximum_ms": 34.804389
+        }
+      },
+      "ten_slowest_writes": [
+        {
+          "index": 1,
+          "start_offset": 0.000128813,
+          "seconds": 0.094606611,
+          "request_id": "rqh-65e9270b86189c84"
+        },
+        {
+          "index": 7,
+          "start_offset": 0.000118115,
+          "seconds": 0.083471732,
+          "request_id": "rqh-a033b5648c4feb4c"
+        },
+        {
+          "index": 13,
+          "start_offset": 0.028045693,
+          "seconds": 0.077880903,
+          "request_id": "rqh-fdadd2397df54980"
+        },
+        {
+          "index": 47,
+          "start_offset": 0.305984672,
+          "seconds": 0.064783199,
+          "request_id": "rqh-7659502ccfe4e4f6"
+        },
+        {
+          "index": 11,
+          "start_offset": 0.059384875,
+          "seconds": 0.06402953,
+          "request_id": "rqh-4e4806f6dd7b8557"
+        },
+        {
+          "index": 41,
+          "start_offset": 0.322291576,
+          "seconds": 0.061143983,
+          "request_id": "rqh-b7098c7ba00c4c19"
+        },
+        {
+          "index": 21,
+          "start_offset": 0.105929435,
+          "seconds": 0.06097828,
+          "request_id": "rqh-6db977987dbe49c7"
+        },
+        {
+          "index": 25,
+          "start_offset": 0.206294207,
+          "seconds": 0.060226628,
+          "request_id": "rqh-e235da32aae61cb7"
+        },
+        {
+          "index": 31,
+          "start_offset": 0.192726451,
+          "seconds": 0.059574936,
+          "request_id": "rqh-609a6532145d11ee"
+        },
+        {
+          "index": 43,
+          "start_offset": 0.296822973,
+          "seconds": 0.059540446,
+          "request_id": "rqh-2408f4dba673fdd0"
+        }
+      ]
+    },
+    {
+      "trial": 75,
+      "variant": "before",
+      "workers": 8,
+      "repetition": 6,
+      "read_cohort_end_offset_seconds": 0.658748621,
+      "write_windows": {
+        "started_before_read_end": {
+          "n": 45,
+          "mean_ms": 59.96248748888889,
+          "p99_ms": 93.57867,
+          "maximum_ms": 93.57867
+        },
+        "started_after_read_end": {
+          "n": 455,
+          "mean_ms": 28.161538057142856,
+          "p99_ms": 32.994068,
+          "maximum_ms": 35.026254
+        }
+      },
+      "ten_slowest_writes": [
+        {
+          "index": 9,
+          "start_offset": 0.071805266,
+          "seconds": 0.09357867,
+          "request_id": "rqh-67e8f572ae6f1477"
+        },
+        {
+          "index": 13,
+          "start_offset": 0.033435969,
+          "seconds": 0.092247625,
+          "request_id": "rqh-8aa00f6f887d520b"
+        },
+        {
+          "index": 15,
+          "start_offset": 0.089689902,
+          "seconds": 0.08938815,
+          "request_id": "rqh-2be9fae8bcabc2a8"
+        },
+        {
+          "index": 7,
+          "start_offset": 0.000439248,
+          "seconds": 0.089249611,
+          "request_id": "rqh-5d2c15a4c1a26fa1"
+        },
+        {
+          "index": 11,
+          "start_offset": 0.061351268,
+          "seconds": 0.081788407,
+          "request_id": "rqh-aee94dc4655bff6c"
+        },
+        {
+          "index": 45,
+          "start_offset": 0.298971832,
+          "seconds": 0.071615437,
+          "request_id": "rqh-1c6e20e6a74e04b6"
+        },
+        {
+          "index": 1,
+          "start_offset": 0.000200372,
+          "seconds": 0.071601577,
+          "request_id": "rqh-2b6721a6cfa1fc3a"
+        },
+        {
+          "index": 43,
+          "start_offset": 0.313244426,
+          "seconds": 0.071536171,
+          "request_id": "rqh-cf892a36fba8b754"
+        },
+        {
+          "index": 41,
+          "start_offset": 0.331509585,
+          "seconds": 0.070219886,
+          "request_id": "rqh-a01073f7cd4183a2"
+        },
+        {
+          "index": 47,
+          "start_offset": 0.350666941,
+          "seconds": 0.065646561,
+          "request_id": "rqh-4bed384dd0196563"
+        }
+      ]
+    },
+    {
+      "trial": 76,
+      "variant": "before",
+      "workers": 8,
+      "repetition": 7,
+      "read_cohort_end_offset_seconds": 0.698244497,
+      "write_windows": {
+        "started_before_read_end": {
+          "n": 48,
+          "mean_ms": 59.163124395833336,
+          "p99_ms": 109.45326700000001,
+          "maximum_ms": 109.45326700000001
+        },
+        "started_after_read_end": {
+          "n": 452,
+          "mean_ms": 29.0521352079646,
+          "p99_ms": 33.310027999999996,
+          "maximum_ms": 34.239556
+        }
+      },
+      "ten_slowest_writes": [
+        {
+          "index": 3,
+          "start_offset": 0.001195529,
+          "seconds": 0.109453267,
+          "request_id": "rqh-57afcfa8d704d16e"
+        },
+        {
+          "index": 13,
+          "start_offset": 0.035970325,
+          "seconds": 0.092518542,
+          "request_id": "rqh-97920990e30b5533"
+        },
+        {
+          "index": 1,
+          "start_offset": 0.001684652,
+          "seconds": 0.082755144,
+          "request_id": "rqh-0d5808de0b919dba"
+        },
+        {
+          "index": 15,
+          "start_offset": 0.069208919,
+          "seconds": 0.074879179,
+          "request_id": "rqh-89c1fed5ebd793aa"
+        },
+        {
+          "index": 9,
+          "start_offset": 0.084442425,
+          "seconds": 0.07291928,
+          "request_id": "rqh-b828be2f194c85d1"
+        },
+        {
+          "index": 87,
+          "start_offset": 0.603242014,
+          "seconds": 0.070833811,
+          "request_id": "rqh-567eb1dd339c7842"
+        },
+        {
+          "index": 55,
+          "start_offset": 0.358673297,
+          "seconds": 0.068318621,
+          "request_id": "rqh-8caf74ae119eaac1"
+        },
+        {
+          "index": 45,
+          "start_offset": 0.279766364,
+          "seconds": 0.068023856,
+          "request_id": "rqh-ef44763208f19e4e"
+        },
+        {
+          "index": 59,
+          "start_offset": 0.455202975,
+          "seconds": 0.068011333,
+          "request_id": "rqh-047746a2035d2b90"
+        },
+        {
+          "index": 7,
+          "start_offset": 0.00165436,
+          "seconds": 0.067551672,
+          "request_id": "rqh-90d155ea3f4a7299"
+        }
+      ]
+    },
+    {
+      "trial": 77,
+      "variant": "after",
+      "workers": 8,
+      "repetition": 7,
+      "read_cohort_end_offset_seconds": 0.637837515,
+      "write_windows": {
+        "started_before_read_end": {
+          "n": 49,
+          "mean_ms": 53.11382453061225,
+          "p99_ms": 91.852167,
+          "maximum_ms": 91.852167
+        },
+        "started_after_read_end": {
+          "n": 451,
+          "mean_ms": 28.146092461197338,
+          "p99_ms": 32.941818999999995,
+          "maximum_ms": 37.097918
+        }
+      },
+      "ten_slowest_writes": [
+        {
+          "index": 5,
+          "start_offset": 0.000135908,
+          "seconds": 0.091852167,
+          "request_id": "rqh-cec56ae529ffa07f"
+        },
+        {
+          "index": 3,
+          "start_offset": 2.4166e-05,
+          "seconds": 0.077636756,
+          "request_id": "rqh-90174f1c138a069f"
+        },
+        {
+          "index": 15,
+          "start_offset": 0.035727206,
+          "seconds": 0.067575488,
+          "request_id": "rqh-c5952331e5a06ce0"
+        },
+        {
+          "index": 41,
+          "start_offset": 0.272273777,
+          "seconds": 0.059334034,
+          "request_id": "rqh-01d1be7964b05634"
+        },
+        {
+          "index": 75,
+          "start_offset": 0.496247647,
+          "seconds": 0.058348677,
+          "request_id": "rqh-7c401bad46046f73"
+        },
+        {
+          "index": 27,
+          "start_offset": 0.174020729,
+          "seconds": 0.057908615,
+          "request_id": "rqh-c996016d58bfe3bb"
+        },
+        {
+          "index": 31,
+          "start_offset": 0.150439155,
+          "seconds": 0.057804771,
+          "request_id": "rqh-bab974c95f8fb768"
+        },
+        {
+          "index": 47,
+          "start_offset": 0.25927793,
+          "seconds": 0.057727509,
+          "request_id": "rqh-b5425f94c52ef7a9"
+        },
+        {
+          "index": 1,
+          "start_offset": 2.4988e-05,
+          "seconds": 0.057703038,
+          "request_id": "rqh-a10e021d83b7f148"
+        },
+        {
+          "index": 37,
+          "start_offset": 0.246010127,
+          "seconds": 0.057645947,
+          "request_id": "rqh-3a2ed051c9ee8c75"
+        }
+      ]
+    },
+    {
+      "trial": 78,
+      "variant": "after",
+      "workers": 8,
+      "repetition": 8,
+      "read_cohort_end_offset_seconds": 0.629791603,
+      "write_windows": {
+        "started_before_read_end": {
+          "n": 51,
+          "mean_ms": 50.77615209803922,
+          "p99_ms": 91.159208,
+          "maximum_ms": 91.159208
+        },
+        "started_after_read_end": {
+          "n": 449,
+          "mean_ms": 29.150358868596882,
+          "p99_ms": 44.962616,
+          "maximum_ms": 47.401831
+        }
+      },
+      "ten_slowest_writes": [
+        {
+          "index": 1,
+          "start_offset": 3.7967e-05,
+          "seconds": 0.091159208,
+          "request_id": "rqh-d94c84a385c6c944"
+        },
+        {
+          "index": 15,
+          "start_offset": 0.026682675,
+          "seconds": 0.085415616,
+          "request_id": "rqh-970f95fc18fcab1b"
+        },
+        {
+          "index": 3,
+          "start_offset": 0.000262986,
+          "seconds": 0.076595187,
+          "request_id": "rqh-852e22b05df023cf"
+        },
+        {
+          "index": 13,
+          "start_offset": 0.053154378,
+          "seconds": 0.071508675,
+          "request_id": "rqh-6b77f9cc2ef32b18"
+        },
+        {
+          "index": 9,
+          "start_offset": 0.091199341,
+          "seconds": 0.064812474,
+          "request_id": "rqh-5957aa3c20fd72ce"
+        },
+        {
+          "index": 11,
+          "start_offset": 0.076860637,
+          "seconds": 0.0620119,
+          "request_id": "rqh-63ce1c932b7fcd9a"
+        },
+        {
+          "index": 23,
+          "start_offset": 0.112100817,
+          "seconds": 0.059646407,
+          "request_id": "rqh-7d79f0c88c5e6a85"
+        },
+        {
+          "index": 51,
+          "start_offset": 0.337506887,
+          "seconds": 0.059333145,
+          "request_id": "rqh-519151c013e71bbe"
+        },
+        {
+          "index": 19,
+          "start_offset": 0.138875227,
+          "seconds": 0.057808445,
+          "request_id": "rqh-ae1f42e56013a202"
+        },
+        {
+          "index": 21,
+          "start_offset": 0.124665616,
+          "seconds": 0.05715396,
+          "request_id": "rqh-e6b3534371d59462"
+        }
+      ]
+    },
+    {
+      "trial": 79,
+      "variant": "before",
+      "workers": 8,
+      "repetition": 8,
+      "read_cohort_end_offset_seconds": 0.688892116,
+      "write_windows": {
+        "started_before_read_end": {
+          "n": 50,
+          "mean_ms": 55.95194206,
+          "p99_ms": 77.364975,
+          "maximum_ms": 77.364975
+        },
+        "started_after_read_end": {
+          "n": 450,
+          "mean_ms": 28.18604258,
+          "p99_ms": 33.682363,
+          "maximum_ms": 35.979986
+        }
+      },
+      "ten_slowest_writes": [
+        {
+          "index": 7,
+          "start_offset": 3.7355e-05,
+          "seconds": 0.077364975,
+          "request_id": "rqh-bf4ae8c2f036d072"
+        },
+        {
+          "index": 75,
+          "start_offset": 0.502941438,
+          "seconds": 0.072473521,
+          "request_id": "rqh-8b47cc918b1f2dfd"
+        },
+        {
+          "index": 77,
+          "start_offset": 0.519353311,
+          "seconds": 0.070437643,
+          "request_id": "rqh-d1a4aadc278a5fa6"
+        },
+        {
+          "index": 5,
+          "start_offset": 4.3305e-05,
+          "seconds": 0.068490116,
+          "request_id": "rqh-0555ec2f37745604"
+        },
+        {
+          "index": 9,
+          "start_offset": 0.032266045,
+          "seconds": 0.06815035,
+          "request_id": "rqh-e61a31a5983277de"
+        },
+        {
+          "index": 79,
+          "start_offset": 0.535209409,
+          "seconds": 0.067704621,
+          "request_id": "rqh-f8fc9f543720c33f"
+        },
+        {
+          "index": 45,
+          "start_offset": 0.276425167,
+          "seconds": 0.066527406,
+          "request_id": "rqh-7d933544425bbb01"
+        },
+        {
+          "index": 61,
+          "start_offset": 0.394754233,
+          "seconds": 0.065976883,
+          "request_id": "rqh-a094a9f0229b8359"
+        },
+        {
+          "index": 47,
+          "start_offset": 0.289815693,
+          "seconds": 0.0654715,
+          "request_id": "rqh-fb3d73dde6318f1c"
+        },
+        {
+          "index": 57,
+          "start_offset": 0.367307035,
+          "seconds": 0.065439318,
+          "request_id": "rqh-ff3a76d26e681f4d"
+        }
+      ]
+    },
+    {
+      "trial": 80,
+      "variant": "before",
+      "workers": 32,
+      "repetition": 1,
+      "read_cohort_end_offset_seconds": 0.284162915,
+      "write_windows": {
+        "started_before_read_end": {
+          "n": 23,
+          "mean_ms": 239.85964595652175,
+          "p99_ms": 347.13121800000005,
+          "maximum_ms": 347.13121800000005
+        },
+        "started_after_read_end": {
+          "n": 477,
+          "mean_ms": 113.9713060461216,
+          "p99_ms": 134.072592,
+          "maximum_ms": 137.232004
+        }
+      },
+      "ten_slowest_writes": [
+        {
+          "index": 11,
+          "start_offset": 0.001826738,
+          "seconds": 0.347131218,
+          "request_id": "rqh-aa23d652b0baa82d"
+        },
+        {
+          "index": 27,
+          "start_offset": 0.000631224,
+          "seconds": 0.341551871,
+          "request_id": "rqh-966ed28de062fe2f"
+        },
+        {
+          "index": 25,
+          "start_offset": 0.000601274,
+          "seconds": 0.334580051,
+          "request_id": "rqh-c176185cf9931355"
+        },
+        {
+          "index": 17,
+          "start_offset": 0.000520751,
+          "seconds": 0.327511218,
+          "request_id": "rqh-a0817be4a4a1b28c"
+        },
+        {
+          "index": 31,
+          "start_offset": 0.000516598,
+          "seconds": 0.3210153,
+          "request_id": "rqh-07200c8be3ccd68b"
+        },
+        {
+          "index": 5,
+          "start_offset": 0.000463166,
+          "seconds": 0.313197425,
+          "request_id": "rqh-47c6563ea39f6e89"
+        },
+        {
+          "index": 19,
+          "start_offset": 0.000423393,
+          "seconds": 0.306059407,
+          "request_id": "rqh-a22092ae0bb985ca"
+        },
+        {
+          "index": 21,
+          "start_offset": 0.000383556,
+          "seconds": 0.299164822,
+          "request_id": "rqh-7ea09f3953e3a8f0"
+        },
+        {
+          "index": 29,
+          "start_offset": 0.00031638,
+          "seconds": 0.290910523,
+          "request_id": "rqh-1ffe46bc01586270"
+        },
+        {
+          "index": 47,
+          "start_offset": 0.065612939,
+          "seconds": 0.289511966,
+          "request_id": "rqh-e53d1bcf1c94ce41"
+        }
+      ]
+    },
+    {
+      "trial": 81,
+      "variant": "after",
+      "workers": 32,
+      "repetition": 1,
+      "read_cohort_end_offset_seconds": 0.224121979,
+      "write_windows": {
+        "started_before_read_end": {
+          "n": 25,
+          "mean_ms": 181.470641,
+          "p99_ms": 270.260764,
+          "maximum_ms": 270.260764
+        },
+        "started_after_read_end": {
+          "n": 475,
+          "mean_ms": 121.4239666231579,
+          "p99_ms": 157.903674,
+          "maximum_ms": 170.00510899999998
+        }
+      },
+      "ten_slowest_writes": [
+        {
+          "index": 11,
+          "start_offset": 0.002075688,
+          "seconds": 0.270260764,
+          "request_id": "rqh-6bbcf369667ffe2b"
+        },
+        {
+          "index": 9,
+          "start_offset": 0.001941348,
+          "seconds": 0.262837214,
+          "request_id": "rqh-e01dca08fdd70ac2"
+        },
+        {
+          "index": 27,
+          "start_offset": 0.000570482,
+          "seconds": 0.256457047,
+          "request_id": "rqh-fafb4fc5ec9687ef"
+        },
+        {
+          "index": 15,
+          "start_offset": 0.000471039,
+          "seconds": 0.250022714,
+          "request_id": "rqh-e4d0caceaad5267d"
+        },
+        {
+          "index": 61,
+          "start_offset": 0.032322072,
+          "seconds": 0.246671736,
+          "request_id": "rqh-2edc8400d047e89c"
+        },
+        {
+          "index": 5,
+          "start_offset": 0.000380902,
+          "seconds": 0.243174861,
+          "request_id": "rqh-04ede26b904ffc98"
+        },
+        {
+          "index": 19,
+          "start_offset": 0.000339135,
+          "seconds": 0.234377216,
+          "request_id": "rqh-7384746b9edc19ff"
+        },
+        {
+          "index": 33,
+          "start_offset": 0.058170187,
+          "seconds": 0.228081222,
+          "request_id": "rqh-8080d0a94a5a029f"
+        },
+        {
+          "index": 13,
+          "start_offset": 0.000303666,
+          "seconds": 0.226793094,
+          "request_id": "rqh-e7572373b599cb0f"
+        },
+        {
+          "index": 53,
+          "start_offset": 0.070677047,
+          "seconds": 0.226562784,
+          "request_id": "rqh-1fab7ac45bb8210b"
+        }
+      ]
+    },
+    {
+      "trial": 82,
+      "variant": "after",
+      "workers": 32,
+      "repetition": 2,
+      "read_cohort_end_offset_seconds": 0.225565977,
+      "write_windows": {
+        "started_before_read_end": {
+          "n": 26,
+          "mean_ms": 175.29637492307694,
+          "p99_ms": 264.498549,
+          "maximum_ms": 264.498549
+        },
+        "started_after_read_end": {
+          "n": 474,
+          "mean_ms": 114.40911067299578,
+          "p99_ms": 124.88687499999999,
+          "maximum_ms": 126.432917
+        }
+      },
+      "ten_slowest_writes": [
+        {
+          "index": 7,
+          "start_offset": 0.001668726,
+          "seconds": 0.264498549,
+          "request_id": "rqh-f2660090af1e98bd"
+        },
+        {
+          "index": 31,
+          "start_offset": 0.000284065,
+          "seconds": 0.259687112,
+          "request_id": "rqh-d9c4b30e78a6171b"
+        },
+        {
+          "index": 25,
+          "start_offset": 0.000296234,
+          "seconds": 0.250910114,
+          "request_id": "rqh-b0fa76beb02a26cc"
+        },
+        {
+          "index": 17,
+          "start_offset": 0.000375823,
+          "seconds": 0.243718994,
+          "request_id": "rqh-8cd24567498efd54"
+        },
+        {
+          "index": 1,
+          "start_offset": 0.000656978,
+          "seconds": 0.2363534,
+          "request_id": "rqh-0dee075b9fd803eb"
+        },
+        {
+          "index": 51,
+          "start_offset": 0.036221735,
+          "seconds": 0.236298067,
+          "request_id": "rqh-1847525f228bf266"
+        },
+        {
+          "index": 21,
+          "start_offset": 0.000221739,
+          "seconds": 0.22909382,
+          "request_id": "rqh-4db419e3b494d7b9"
+        },
+        {
+          "index": 11,
+          "start_offset": 0.000618192,
+          "seconds": 0.219309661,
+          "request_id": "rqh-dc008b291b136ccb"
+        },
+        {
+          "index": 23,
+          "start_offset": 0.000196145,
+          "seconds": 0.206606935,
+          "request_id": "rqh-b6498a67d6a751aa"
+        },
+        {
+          "index": 45,
+          "start_offset": 0.074572394,
+          "seconds": 0.205615632,
+          "request_id": "rqh-eec6b9448d996df0"
+        }
+      ]
+    },
+    {
+      "trial": 83,
+      "variant": "before",
+      "workers": 32,
+      "repetition": 2,
+      "read_cohort_end_offset_seconds": 0.416930515,
+      "write_windows": {
+        "started_before_read_end": {
+          "n": 27,
+          "mean_ms": 282.11198818518517,
+          "p99_ms": 447.224526,
+          "maximum_ms": 447.224526
+        },
+        "started_after_read_end": {
+          "n": 473,
+          "mean_ms": 118.20783073572939,
+          "p99_ms": 134.11388,
+          "maximum_ms": 136.39264300000002
+        }
+      },
+      "ten_slowest_writes": [
+        {
+          "index": 31,
+          "start_offset": 0.001970923,
+          "seconds": 0.447224526,
+          "request_id": "rqh-bbde7a2973279dbd"
+        },
+        {
+          "index": 5,
+          "start_offset": 0.000786948,
+          "seconds": 0.441583051,
+          "request_id": "rqh-75e61e0b759e5be7"
+        },
+        {
+          "index": 19,
+          "start_offset": 0.000194661,
+          "seconds": 0.435116084,
+          "request_id": "rqh-d26d4acecade5216"
+        },
+        {
+          "index": 11,
+          "start_offset": 0.000475126,
+          "seconds": 0.426036564,
+          "request_id": "rqh-6fd6696c51ee1438"
+        },
+        {
+          "index": 1,
+          "start_offset": 0.00061626,
+          "seconds": 0.419230731,
+          "request_id": "rqh-a443516eb31da87b"
+        },
+        {
+          "index": 27,
+          "start_offset": 0.000528898,
+          "seconds": 0.408405496,
+          "request_id": "rqh-ad0a36d30c88bf8d"
+        },
+        {
+          "index": 47,
+          "start_offset": 0.061177049,
+          "seconds": 0.39568907,
+          "request_id": "rqh-10ba687f86bbed09"
+        },
+        {
+          "index": 21,
+          "start_offset": 0.000541522,
+          "seconds": 0.390548262,
+          "request_id": "rqh-750b4342e7556b6a"
+        },
+        {
+          "index": 45,
+          "start_offset": 0.097615502,
+          "seconds": 0.366491945,
+          "request_id": "rqh-f3cbc07c0b22c386"
+        },
+        {
+          "index": 17,
+          "start_offset": 0.000194799,
+          "seconds": 0.360703736,
+          "request_id": "rqh-aa7174ba7f7480b3"
+        }
+      ]
+    },
+    {
+      "trial": 84,
+      "variant": "before",
+      "workers": 32,
+      "repetition": 3,
+      "read_cohort_end_offset_seconds": 0.281563417,
+      "write_windows": {
+        "started_before_read_end": {
+          "n": 24,
+          "mean_ms": 228.893273875,
+          "p99_ms": 339.81944699999997,
+          "maximum_ms": 339.81944699999997
+        },
+        "started_after_read_end": {
+          "n": 476,
+          "mean_ms": 114.84366644957983,
+          "p99_ms": 130.377826,
+          "maximum_ms": 132.069723
+        }
+      },
+      "ten_slowest_writes": [
+        {
+          "index": 3,
+          "start_offset": 5.7834e-05,
+          "seconds": 0.339819447,
+          "request_id": "rqh-be73e357be3a9f68"
+        },
+        {
+          "index": 17,
+          "start_offset": 0.002374786,
+          "seconds": 0.331168355,
+          "request_id": "rqh-a8957f29ffce76b1"
+        },
+        {
+          "index": 21,
+          "start_offset": 0.000774857,
+          "seconds": 0.326137543,
+          "request_id": "rqh-1be7524e26861575"
+        },
+        {
+          "index": 9,
+          "start_offset": 0.000855501,
+          "seconds": 0.317946292,
+          "request_id": "rqh-474a4fec560013c8"
+        },
+        {
+          "index": 25,
+          "start_offset": 0.000738859,
+          "seconds": 0.31096683,
+          "request_id": "rqh-3cd1e8988a48a930"
+        },
+        {
+          "index": 5,
+          "start_offset": 0.001174627,
+          "seconds": 0.302893891,
+          "request_id": "rqh-6b9386a99c7e4aa3"
+        },
+        {
+          "index": 55,
+          "start_offset": 0.048470859,
+          "seconds": 0.298900968,
+          "request_id": "rqh-e834a01fa07cedf0"
+        },
+        {
+          "index": 7,
+          "start_offset": 0.000747772,
+          "seconds": 0.294560743,
+          "request_id": "rqh-71fd117dd8858c44"
+        },
+        {
+          "index": 27,
+          "start_offset": 0.000548605,
+          "seconds": 0.287121476,
+          "request_id": "rqh-2102fdc1934479fd"
+        },
+        {
+          "index": 19,
+          "start_offset": 0.000710877,
+          "seconds": 0.276621682,
+          "request_id": "rqh-a0e862f1e2e8be31"
+        }
+      ]
+    },
+    {
+      "trial": 85,
+      "variant": "after",
+      "workers": 32,
+      "repetition": 3,
+      "read_cohort_end_offset_seconds": 0.222672175,
+      "write_windows": {
+        "started_before_read_end": {
+          "n": 27,
+          "mean_ms": 166.25792174074073,
+          "p99_ms": 253.203695,
+          "maximum_ms": 253.203695
+        },
+        "started_after_read_end": {
+          "n": 473,
+          "mean_ms": 115.24102294080338,
+          "p99_ms": 130.02861,
+          "maximum_ms": 133.15250600000002
+        }
+      },
+      "ten_slowest_writes": [
+        {
+          "index": 15,
+          "start_offset": 0.001692018,
+          "seconds": 0.253203695,
+          "request_id": "rqh-75aa830c95ef4ce4"
+        },
+        {
+          "index": 1,
+          "start_offset": 4.0892e-05,
+          "seconds": 0.247965422,
+          "request_id": "rqh-5fac02351eb8b4b3"
+        },
+        {
+          "index": 5,
+          "start_offset": 0.000541332,
+          "seconds": 0.23964941,
+          "request_id": "rqh-ef52ce9f66d2a34b"
+        },
+        {
+          "index": 25,
+          "start_offset": 0.000502909,
+          "seconds": 0.23326118,
+          "request_id": "rqh-d2e57bef77e559a7"
+        },
+        {
+          "index": 17,
+          "start_offset": 0.000468512,
+          "seconds": 0.226441641,
+          "request_id": "rqh-379965528cad0009"
+        },
+        {
+          "index": 51,
+          "start_offset": 0.041139596,
+          "seconds": 0.221152947,
+          "request_id": "rqh-0ee68cc648e9f77b"
+        },
+        {
+          "index": 31,
+          "start_offset": 0.000269609,
+          "seconds": 0.220579837,
+          "request_id": "rqh-abc156285bd6966a"
+        },
+        {
+          "index": 7,
+          "start_offset": 0.000395495,
+          "seconds": 0.207647994,
+          "request_id": "rqh-f10f117328a1fec5"
+        },
+        {
+          "index": 11,
+          "start_offset": 5.2055e-05,
+          "seconds": 0.192684603,
+          "request_id": "rqh-338e12b4459f7ffb"
+        },
+        {
+          "index": 35,
+          "start_offset": 0.076157483,
+          "seconds": 0.192544943,
+          "request_id": "rqh-edc46ce74c3cf8ff"
+        }
+      ]
+    },
+    {
+      "trial": 86,
+      "variant": "after",
+      "workers": 32,
+      "repetition": 4,
+      "read_cohort_end_offset_seconds": 0.2192136,
+      "write_windows": {
+        "started_before_read_end": {
+          "n": 25,
+          "mean_ms": 174.80100456,
+          "p99_ms": 264.061758,
+          "maximum_ms": 264.061758
+        },
+        "started_after_read_end": {
+          "n": 475,
+          "mean_ms": 111.95247891368422,
+          "p99_ms": 127.416681,
+          "maximum_ms": 128.402841
+        }
+      },
+      "ten_slowest_writes": [
+        {
+          "index": 1,
+          "start_offset": 4.5049e-05,
+          "seconds": 0.264061758,
+          "request_id": "rqh-7af11f93ed5f66e4"
+        },
+        {
+          "index": 9,
+          "start_offset": 0.001001395,
+          "seconds": 0.256540987,
+          "request_id": "rqh-193b5b388a8ee505"
+        },
+        {
+          "index": 13,
+          "start_offset": 0.000300175,
+          "seconds": 0.250813297,
+          "request_id": "rqh-33d83cc5b355ed50"
+        },
+        {
+          "index": 17,
+          "start_offset": 0.000226162,
+          "seconds": 0.24304336,
+          "request_id": "rqh-d04f90c08797ae04"
+        },
+        {
+          "index": 11,
+          "start_offset": 0.000199979,
+          "seconds": 0.236288328,
+          "request_id": "rqh-c9a38f9fe353832f"
+        },
+        {
+          "index": 35,
+          "start_offset": 0.03905763,
+          "seconds": 0.232431495,
+          "request_id": "rqh-ad350699189647f3"
+        },
+        {
+          "index": 25,
+          "start_offset": 9.0172e-05,
+          "seconds": 0.229214625,
+          "request_id": "rqh-3b2fb2aff6d27b4e"
+        },
+        {
+          "index": 23,
+          "start_offset": 0.000200349,
+          "seconds": 0.221170321,
+          "request_id": "rqh-24e3bd3ee599c694"
+        },
+        {
+          "index": 51,
+          "start_offset": 0.068912945,
+          "seconds": 0.208229265,
+          "request_id": "rqh-24aa266786f032a7"
+        },
+        {
+          "index": 5,
+          "start_offset": 0.000477905,
+          "seconds": 0.20363235,
+          "request_id": "rqh-e245799ff4085cc3"
+        }
+      ]
+    },
+    {
+      "trial": 87,
+      "variant": "before",
+      "workers": 32,
+      "repetition": 4,
+      "read_cohort_end_offset_seconds": 0.292759053,
+      "write_windows": {
+        "started_before_read_end": {
+          "n": 26,
+          "mean_ms": 215.8354828076923,
+          "p99_ms": 331.378691,
+          "maximum_ms": 331.378691
+        },
+        "started_after_read_end": {
+          "n": 474,
+          "mean_ms": 112.6383946350211,
+          "p99_ms": 125.96506499999998,
+          "maximum_ms": 128.454984
+        }
+      },
+      "ten_slowest_writes": [
+        {
+          "index": 15,
+          "start_offset": 0.001670909,
+          "seconds": 0.331378691,
+          "request_id": "rqh-7520e06cd3943078"
+        },
+        {
+          "index": 23,
+          "start_offset": 0.001608596,
+          "seconds": 0.323233449,
+          "request_id": "rqh-4b8885b8e8077a21"
+        },
+        {
+          "index": 17,
+          "start_offset": 0.001529453,
+          "seconds": 0.316201906,
+          "request_id": "rqh-0089d7b29c640f1c"
+        },
+        {
+          "index": 1,
+          "start_offset": 0.001378273,
+          "seconds": 0.309614078,
+          "request_id": "rqh-d5bc26cabd613830"
+        },
+        {
+          "index": 27,
+          "start_offset": 0.001325079,
+          "seconds": 0.301801189,
+          "request_id": "rqh-97ec6f58044db098"
+        },
+        {
+          "index": 7,
+          "start_offset": 0.000364226,
+          "seconds": 0.295433642,
+          "request_id": "rqh-127d396450c6c5d3"
+        },
+        {
+          "index": 35,
+          "start_offset": 0.045970331,
+          "seconds": 0.295312246,
+          "request_id": "rqh-c25951958ea437cc"
+        },
+        {
+          "index": 5,
+          "start_offset": 0.000719582,
+          "seconds": 0.286107037,
+          "request_id": "rqh-66e970e21ae2270c"
+        },
+        {
+          "index": 63,
+          "start_offset": 0.073867987,
+          "seconds": 0.2746567,
+          "request_id": "rqh-cab08ed2ce7f3953"
+        },
+        {
+          "index": 21,
+          "start_offset": 0.000627539,
+          "seconds": 0.260068873,
+          "request_id": "rqh-8d79789af0b00c30"
+        }
+      ]
+    },
+    {
+      "trial": 88,
+      "variant": "before",
+      "workers": 32,
+      "repetition": 5,
+      "read_cohort_end_offset_seconds": 0.283911391,
+      "write_windows": {
+        "started_before_read_end": {
+          "n": 23,
+          "mean_ms": 237.2652097826087,
+          "p99_ms": 344.41721800000005,
+          "maximum_ms": 344.41721800000005
+        },
+        "started_after_read_end": {
+          "n": 477,
+          "mean_ms": 111.35377147798742,
+          "p99_ms": 120.496053,
+          "maximum_ms": 124.272155
+        }
+      },
+      "ten_slowest_writes": [
+        {
+          "index": 25,
+          "start_offset": 0.001236239,
+          "seconds": 0.344417218,
+          "request_id": "rqh-afd45431cce3538e"
+        },
+        {
+          "index": 13,
+          "start_offset": 0.001851038,
+          "seconds": 0.336519912,
+          "request_id": "rqh-03df5549017d1100"
+        },
+        {
+          "index": 23,
+          "start_offset": 3.2499e-05,
+          "seconds": 0.331284638,
+          "request_id": "rqh-32f8c8cf424efbee"
+        },
+        {
+          "index": 7,
+          "start_offset": 0.000545805,
+          "seconds": 0.323787716,
+          "request_id": "rqh-bca1f3cc1acb1295"
+        },
+        {
+          "index": 19,
+          "start_offset": 0.000177371,
+          "seconds": 0.315099728,
+          "request_id": "rqh-115d19d164c58ddd"
+        },
+        {
+          "index": 49,
+          "start_offset": 0.039725661,
+          "seconds": 0.313775111,
+          "request_id": "rqh-76ce8f12a9a4d846"
+        },
+        {
+          "index": 9,
+          "start_offset": 1.8282e-05,
+          "seconds": 0.307558348,
+          "request_id": "rqh-32792935f46e44aa"
+        },
+        {
+          "index": 1,
+          "start_offset": 0.000173071,
+          "seconds": 0.300587415,
+          "request_id": "rqh-6299d84419cba66a"
+        },
+        {
+          "index": 3,
+          "start_offset": 0.000207483,
+          "seconds": 0.29318401,
+          "request_id": "rqh-529abca107f677ae"
+        },
+        {
+          "index": 29,
+          "start_offset": 7.6082e-05,
+          "seconds": 0.286165566,
+          "request_id": "rqh-0d232be6acab260c"
+        }
+      ]
+    },
+    {
+      "trial": 89,
+      "variant": "after",
+      "workers": 32,
+      "repetition": 5,
+      "read_cohort_end_offset_seconds": 0.225846399,
+      "write_windows": {
+        "started_before_read_end": {
+          "n": 25,
+          "mean_ms": 177.32857036,
+          "p99_ms": 265.98485,
+          "maximum_ms": 265.98485
+        },
+        "started_after_read_end": {
+          "n": 475,
+          "mean_ms": 113.63056833263158,
+          "p99_ms": 125.852622,
+          "maximum_ms": 126.682192
+        }
+      },
+      "ten_slowest_writes": [
+        {
+          "index": 29,
+          "start_offset": 0.000998833,
+          "seconds": 0.26598485,
+          "request_id": "rqh-30f6f4fc9655d21f"
+        },
+        {
+          "index": 15,
+          "start_offset": 0.000856227,
+          "seconds": 0.260079654,
+          "request_id": "rqh-bbce425bf56f86c3"
+        },
+        {
+          "index": 21,
+          "start_offset": 0.001525477,
+          "seconds": 0.252271721,
+          "request_id": "rqh-d95fb515a1b2cbf3"
+        },
+        {
+          "index": 31,
+          "start_offset": 0.001453014,
+          "seconds": 0.245673133,
+          "request_id": "rqh-295477b9ae3cdb94"
+        },
+        {
+          "index": 51,
+          "start_offset": 0.033066143,
+          "seconds": 0.240169227,
+          "request_id": "rqh-c8def5eeae4f3e97"
+        },
+        {
+          "index": 7,
+          "start_offset": 0.001370243,
+          "seconds": 0.239046582,
+          "request_id": "rqh-3bc46334b2396d53"
+        },
+        {
+          "index": 27,
+          "start_offset": 0.00076889,
+          "seconds": 0.23291424,
+          "request_id": "rqh-2325066308a36ec5"
+        },
+        {
+          "index": 17,
+          "start_offset": 0.000699975,
+          "seconds": 0.226124532,
+          "request_id": "rqh-91058d2689dedcf1"
+        },
+        {
+          "index": 43,
+          "start_offset": 0.061646227,
+          "seconds": 0.219701307,
+          "request_id": "rqh-18621b6ea117da16"
+        },
+        {
+          "index": 5,
+          "start_offset": 0.000179132,
+          "seconds": 0.213433998,
+          "request_id": "rqh-dae45df1724d6aaf"
+        }
+      ]
+    },
+    {
+      "trial": 90,
+      "variant": "after",
+      "workers": 32,
+      "repetition": 6,
+      "read_cohort_end_offset_seconds": 0.264346126,
+      "write_windows": {
+        "started_before_read_end": {
+          "n": 23,
+          "mean_ms": 241.85488147826086,
+          "p99_ms": 352.324676,
+          "maximum_ms": 352.324676
+        },
+        "started_after_read_end": {
+          "n": 477,
+          "mean_ms": 114.31275719077568,
+          "p99_ms": 123.160096,
+          "maximum_ms": 148.75556600000002
+        }
+      },
+      "ten_slowest_writes": [
+        {
+          "index": 1,
+          "start_offset": 0.00390688,
+          "seconds": 0.352324676,
+          "request_id": "rqh-d9159b57b1db5a14"
+        },
+        {
+          "index": 29,
+          "start_offset": 0.003663472,
+          "seconds": 0.345268944,
+          "request_id": "rqh-078a76194bd78944"
+        },
+        {
+          "index": 23,
+          "start_offset": 0.002749239,
+          "seconds": 0.339576445,
+          "request_id": "rqh-12b7f4e37cf7d2cd"
+        },
+        {
+          "index": 19,
+          "start_offset": 0.003549183,
+          "seconds": 0.330875484,
+          "request_id": "rqh-f2379c5d70ae598d"
+        },
+        {
+          "index": 27,
+          "start_offset": 0.003091074,
+          "seconds": 0.323274906,
+          "request_id": "rqh-6701e042c19019e6"
+        },
+        {
+          "index": 15,
+          "start_offset": 0.003009678,
+          "seconds": 0.314934319,
+          "request_id": "rqh-84177edcaa6c227b"
+        },
+        {
+          "index": 31,
+          "start_offset": 0.003009183,
+          "seconds": 0.305825401,
+          "request_id": "rqh-ee0c83a07dd83bef"
+        },
+        {
+          "index": 43,
+          "start_offset": 0.065155377,
+          "seconds": 0.298176264,
+          "request_id": "rqh-592476bbf4e87efd"
+        },
+        {
+          "index": 25,
+          "start_offset": 0.003355896,
+          "seconds": 0.281089903,
+          "request_id": "rqh-9fb18e0e3783bddb"
+        },
+        {
+          "index": 13,
+          "start_offset": 0.003213379,
+          "seconds": 0.269024871,
+          "request_id": "rqh-edcfec11d68310c4"
+        }
+      ]
+    },
+    {
+      "trial": 91,
+      "variant": "before",
+      "workers": 32,
+      "repetition": 6,
+      "read_cohort_end_offset_seconds": 0.31014081,
+      "write_windows": {
+        "started_before_read_end": {
+          "n": 27,
+          "mean_ms": 219.46016225925925,
+          "p99_ms": 343.45743699999997,
+          "maximum_ms": 343.45743699999997
+        },
+        "started_after_read_end": {
+          "n": 473,
+          "mean_ms": 114.45120032346723,
+          "p99_ms": 125.96237299999999,
+          "maximum_ms": 129.385394
+        }
+      },
+      "ten_slowest_writes": [
+        {
+          "index": 17,
+          "start_offset": 0.000807837,
+          "seconds": 0.343457437,
+          "request_id": "rqh-62aff974aa975fe2"
+        },
+        {
+          "index": 9,
+          "start_offset": 0.000903943,
+          "seconds": 0.335391877,
+          "request_id": "rqh-fac368314dd9c120"
+        },
+        {
+          "index": 23,
+          "start_offset": 0.000679978,
+          "seconds": 0.328391457,
+          "request_id": "rqh-5ef333800914c47c"
+        },
+        {
+          "index": 13,
+          "start_offset": 0.000399265,
+          "seconds": 0.32063635,
+          "request_id": "rqh-e2bcf358a108a66b"
+        },
+        {
+          "index": 15,
+          "start_offset": 0.000382322,
+          "seconds": 0.313423343,
+          "request_id": "rqh-0370a66f2d99a314"
+        },
+        {
+          "index": 39,
+          "start_offset": 0.041942513,
+          "seconds": 0.309311336,
+          "request_id": "rqh-0989b706de0a7f07"
+        },
+        {
+          "index": 1,
+          "start_offset": 0.000563275,
+          "seconds": 0.305599255,
+          "request_id": "rqh-0ee8b2beb4a972d2"
+        },
+        {
+          "index": 35,
+          "start_offset": 0.060906919,
+          "seconds": 0.299708199,
+          "request_id": "rqh-532da75be94a7198"
+        },
+        {
+          "index": 19,
+          "start_offset": 0.000480266,
+          "seconds": 0.285246642,
+          "request_id": "rqh-a0d83295953d6ac5"
+        },
+        {
+          "index": 59,
+          "start_offset": 0.09438302,
+          "seconds": 0.272595489,
+          "request_id": "rqh-2b3c58847a3a2e83"
+        }
+      ]
+    },
+    {
+      "trial": 92,
+      "variant": "before",
+      "workers": 32,
+      "repetition": 7,
+      "read_cohort_end_offset_seconds": 0.285171579,
+      "write_windows": {
+        "started_before_read_end": {
+          "n": 24,
+          "mean_ms": 226.14288725,
+          "p99_ms": 334.61535399999997,
+          "maximum_ms": 334.61535399999997
+        },
+        "started_after_read_end": {
+          "n": 476,
+          "mean_ms": 112.0118390420168,
+          "p99_ms": 120.89502200000001,
+          "maximum_ms": 121.68730699999999
+        }
+      },
+      "ten_slowest_writes": [
+        {
+          "index": 17,
+          "start_offset": 0.002478991,
+          "seconds": 0.334615354,
+          "request_id": "rqh-2ea414c841511e37"
+        },
+        {
+          "index": 9,
+          "start_offset": 0.002812012,
+          "seconds": 0.327457106,
+          "request_id": "rqh-8e09b490ce3abfc9"
+        },
+        {
+          "index": 15,
+          "start_offset": 0.002604763,
+          "seconds": 0.320026941,
+          "request_id": "rqh-7705feeca2de9376"
+        },
+        {
+          "index": 23,
+          "start_offset": 0.00104301,
+          "seconds": 0.314533582,
+          "request_id": "rqh-e86285ba44ed2695"
+        },
+        {
+          "index": 29,
+          "start_offset": 0.000967883,
+          "seconds": 0.307658485,
+          "request_id": "rqh-a78288c342399020"
+        },
+        {
+          "index": 57,
+          "start_offset": 0.038076277,
+          "seconds": 0.30659346,
+          "request_id": "rqh-3d092a8ec4bcab1f"
+        },
+        {
+          "index": 13,
+          "start_offset": 0.00078544,
+          "seconds": 0.301311814,
+          "request_id": "rqh-169a75c346a40437"
+        },
+        {
+          "index": 7,
+          "start_offset": 0.000753812,
+          "seconds": 0.294870804,
+          "request_id": "rqh-d6ad286a2a495fa5"
+        },
+        {
+          "index": 3,
+          "start_offset": 3.0469e-05,
+          "seconds": 0.288455888,
+          "request_id": "rqh-225b34acda19067f"
+        },
+        {
+          "index": 5,
+          "start_offset": 0.000516336,
+          "seconds": 0.276193588,
+          "request_id": "rqh-51488ea368852d29"
+        }
+      ]
+    },
+    {
+      "trial": 93,
+      "variant": "after",
+      "workers": 32,
+      "repetition": 7,
+      "read_cohort_end_offset_seconds": 0.217101567,
+      "write_windows": {
+        "started_before_read_end": {
+          "n": 25,
+          "mean_ms": 172.84219104,
+          "p99_ms": 258.80766900000003,
+          "maximum_ms": 258.80766900000003
+        },
+        "started_after_read_end": {
+          "n": 475,
+          "mean_ms": 113.25201475157894,
+          "p99_ms": 124.248026,
+          "maximum_ms": 125.540603
+        }
+      },
+      "ten_slowest_writes": [
+        {
+          "index": 5,
+          "start_offset": 0.001404872,
+          "seconds": 0.258807669,
+          "request_id": "rqh-bfb2a3dab3fc2ebf"
+        },
+        {
+          "index": 25,
+          "start_offset": 0.001342585,
+          "seconds": 0.252214922,
+          "request_id": "rqh-ce9d0a19b2637172"
+        },
+        {
+          "index": 3,
+          "start_offset": 0.001274614,
+          "seconds": 0.244437509,
+          "request_id": "rqh-4fcb66576f35d220"
+        },
+        {
+          "index": 29,
+          "start_offset": 0.001090389,
+          "seconds": 0.238227618,
+          "request_id": "rqh-e3927613a5b0b22e"
+        },
+        {
+          "index": 13,
+          "start_offset": 4.8042e-05,
+          "seconds": 0.232488489,
+          "request_id": "rqh-bfa9194b2f2d191a"
+        },
+        {
+          "index": 51,
+          "start_offset": 0.04184945,
+          "seconds": 0.224880973,
+          "request_id": "rqh-e2c40f31c0415cd0"
+        },
+        {
+          "index": 1,
+          "start_offset": 8.8051e-05,
+          "seconds": 0.224596645,
+          "request_id": "rqh-8a96cba212a71bb0"
+        },
+        {
+          "index": 11,
+          "start_offset": 0.000538088,
+          "seconds": 0.217657571,
+          "request_id": "rqh-b132f00f479ba43a"
+        },
+        {
+          "index": 17,
+          "start_offset": 0.000456963,
+          "seconds": 0.207055697,
+          "request_id": "rqh-a2d0c2fe6dfb4b33"
+        },
+        {
+          "index": 63,
+          "start_offset": 0.068635207,
+          "seconds": 0.204549953,
+          "request_id": "rqh-bf8d08363a388a12"
+        }
+      ]
+    },
+    {
+      "trial": 94,
+      "variant": "after",
+      "workers": 32,
+      "repetition": 8,
+      "read_cohort_end_offset_seconds": 0.21222377199999998,
+      "write_windows": {
+        "started_before_read_end": {
+          "n": 23,
+          "mean_ms": 187.1552853478261,
+          "p99_ms": 272.857443,
+          "maximum_ms": 272.857443
+        },
+        "started_after_read_end": {
+          "n": 477,
+          "mean_ms": 115.57300686163522,
+          "p99_ms": 123.088508,
+          "maximum_ms": 123.968416
+        }
+      },
+      "ten_slowest_writes": [
+        {
+          "index": 1,
+          "start_offset": 6.7854e-05,
+          "seconds": 0.272857443,
+          "request_id": "rqh-d37cd4b7a88e13a1"
+        },
+        {
+          "index": 13,
+          "start_offset": 8.6097e-05,
+          "seconds": 0.265937139,
+          "request_id": "rqh-fbaa795be431c0ef"
+        },
+        {
+          "index": 7,
+          "start_offset": 0.001407472,
+          "seconds": 0.257566046,
+          "request_id": "rqh-625b0573766d2ed7"
+        },
+        {
+          "index": 11,
+          "start_offset": 0.001336385,
+          "seconds": 0.250699028,
+          "request_id": "rqh-4665f18e9f1231cc"
+        },
+        {
+          "index": 29,
+          "start_offset": 0.001190486,
+          "seconds": 0.243732561,
+          "request_id": "rqh-386e12855c0dcb2e"
+        },
+        {
+          "index": 49,
+          "start_offset": 0.042366655,
+          "seconds": 0.237404788,
+          "request_id": "rqh-9bdebb7770b9cd8b"
+        },
+        {
+          "index": 25,
+          "start_offset": 0.00075454,
+          "seconds": 0.236985363,
+          "request_id": "rqh-a3d1e133d3caf6e0"
+        },
+        {
+          "index": 27,
+          "start_offset": 0.000553876,
+          "seconds": 0.227988796,
+          "request_id": "rqh-79b8ed1656a36b86"
+        },
+        {
+          "index": 31,
+          "start_offset": 0.000548484,
+          "seconds": 0.221348568,
+          "request_id": "rqh-28f8af861f3382e2"
+        },
+        {
+          "index": 35,
+          "start_offset": 0.072676519,
+          "seconds": 0.214412942,
+          "request_id": "rqh-b593f7c52e271442"
+        }
+      ]
+    },
+    {
+      "trial": 95,
+      "variant": "before",
+      "workers": 32,
+      "repetition": 8,
+      "read_cohort_end_offset_seconds": 0.293977137,
+      "write_windows": {
+        "started_before_read_end": {
+          "n": 24,
+          "mean_ms": 242.06925541666666,
+          "p99_ms": 359.086841,
+          "maximum_ms": 359.086841
+        },
+        "started_after_read_end": {
+          "n": 476,
+          "mean_ms": 119.24058337605042,
+          "p99_ms": 131.14056,
+          "maximum_ms": 133.120161
+        }
+      },
+      "ten_slowest_writes": [
+        {
+          "index": 23,
+          "start_offset": 0.001287194,
+          "seconds": 0.359086841,
+          "request_id": "rqh-98da02c4094cfe81"
+        },
+        {
+          "index": 13,
+          "start_offset": 0.001177522,
+          "seconds": 0.350959364,
+          "request_id": "rqh-22d22ff1007ef90e"
+        },
+        {
+          "index": 7,
+          "start_offset": 0.000679652,
+          "seconds": 0.343261303,
+          "request_id": "rqh-51915040818334c2"
+        },
+        {
+          "index": 1,
+          "start_offset": 0.00082297,
+          "seconds": 0.332933089,
+          "request_id": "rqh-bd735084a8a2f315"
+        },
+        {
+          "index": 3,
+          "start_offset": 0.000303492,
+          "seconds": 0.325853799,
+          "request_id": "rqh-2ca37ff49b780036"
+        },
+        {
+          "index": 9,
+          "start_offset": 0.000476736,
+          "seconds": 0.317622056,
+          "request_id": "rqh-1b693c10afb88ae5"
+        },
+        {
+          "index": 37,
+          "start_offset": 0.057812373,
+          "seconds": 0.310747545,
+          "request_id": "rqh-5c978443608b5aa4"
+        },
+        {
+          "index": 21,
+          "start_offset": 0.000203922,
+          "seconds": 0.309133324,
+          "request_id": "rqh-f21b9f84117cc513"
+        },
+        {
+          "index": 29,
+          "start_offset": 0.000195857,
+          "seconds": 0.300658548,
+          "request_id": "rqh-78aea8ee17ac0477"
+        },
+        {
+          "index": 15,
+          "start_offset": 4.1535e-05,
+          "seconds": 0.286230722,
+          "request_id": "rqh-3366c326da694000"
+        }
+      ]
+    }
+  ]
+}

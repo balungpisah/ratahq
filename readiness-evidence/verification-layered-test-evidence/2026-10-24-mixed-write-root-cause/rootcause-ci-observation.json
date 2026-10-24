@@ -1,0 +1,10 @@
+{
+  "observed_at": "2026-10-24T03:26:47.365753+00:00",
+  "earlier_head": "962a57a8cac64ac75f7170982f9ebd76069e6f0b",
+  "earlier_run": 40054854195,
+  "earlier_jobs_success": 10,
+  "candidate_head_prefix": "d353238",
+  "candidate_run": 40057833345,
+  "candidate_observed_status": "queued",
+  "note": "Earlier diagnostics success does not substitute for the shared-decode candidate head."
+}

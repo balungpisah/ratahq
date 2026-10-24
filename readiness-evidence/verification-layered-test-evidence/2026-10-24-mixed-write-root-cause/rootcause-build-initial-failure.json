@@ -1,0 +1,25 @@
+{
+  "started_at": "2026-10-24T02:32:37.579756+00:00",
+  "checks": [
+    {
+      "name": "api-clippy",
+      "started_at": "2026-10-24T02:32:37.579777+00:00",
+      "command": [
+        "cargo",
+        "clippy",
+        "--locked",
+        "-p",
+        "ratahq-api",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "state": "completed",
+      "pid": 250024,
+      "returncode": 101,
+      "finished_at": "2026-10-24T02:33:49.005011+00:00"
+    }
+  ],
+  "finished_at": "2026-10-24T02:33:49.005333+00:00"
+}

@@ -1,0 +1,10 @@
+import datetime,json,os,subprocess
+from pathlib import Path
+scratch=Path('/workspace/scratch');root=Path('/workspace/ratahq')
+command=['/workspace/scratch/write-measurement-venv/bin/python',str(scratch/'benchmark-log-drain.py'),'--candidate',str(scratch/'write-profile-binaries/current-3-ordinary'),'--cases','mix:8,mix:32','--requests','1000','--repetitions','4','--stable-statistics','--seed-claims','256','--read-limit','64','--output',str(scratch/'rootcause-log-drain.json'),'--build-settings','Same ordinary20511 API and PythonHTTP clients; only normal sanitized Python stderr collector vs independent cat to devnull; discard diagnostic losesstderr evidence explicitly; order normal/discard/discard/normal; analyzed256seed fixed64row; no builds']
+env=os.environ.copy()
+for k in ['DOCKER_HOST','DOCKER_CONTEXT','DOCKER_TLS','DOCKER_TLS_VERIFY','DOCKER_CERT_PATH']:env.pop(k,None)
+status={'started_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'command':command,'state':'running'};path=scratch/'rootcause-log-drain-status.json'
+with (scratch/'rootcause-log-drain.log').open('w') as log:
+ child=subprocess.Popen(command,cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT);status['pid']=child.pid;path.write_text(json.dumps(status,indent=2)+'\n');code=child.wait()
+status.update(returncode=code,state='completed',finished_at=datetime.datetime.now(datetime.timezone.utc).isoformat());path.write_text(json.dumps(status,indent=2)+'\n');print('Log-drain campaign '+str(code),flush=True)

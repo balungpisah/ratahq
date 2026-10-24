@@ -89,3 +89,25 @@ reproduction uses a separate observer connection and strips all plan conditions
 and output expressions. It does not inspect another backend's prepared statement.
 Use these diagnostics to test a mechanism, then verify any accepted runtime
 change independently with ordinary binaries and the relevant correctness gates.
+
+The same cfg also enables API writer-lock, mutation and Passport fetch/catch-up/
+finalization/serialization diagnostics. Future poll wall time, inactive pending
+time and first-wake-to-poll delay distinguish execution from waiting. Pending
+time includes reactor, network and database delays; it is not PostgreSQL
+execution time. An enclosing future can poll a child without that child waking;
+the diagnostic retains that case instead of inventing a ready timestamp.
+
+Transaction-boundary diagnostics separate writer connection acquisition, BEGIN,
+transaction work and COMMIT. Only the profiling cfg explicitly acquires a pooled
+connection and begins a borrowed transaction to expose these boundaries; ordinary
+builds keep the original pool-owned transaction path. These diagnostic timings
+cannot substitute for ordinary acceptance measurements.
+
+The [root-cause evidence guide](../readiness-evidence/verification-layered-test-evidence/2026-10-24-mixed-write-root-cause/README.md)
+also retains an optional native libcurl client and reproduction instructions.
+It consumes complete response bodies, blocks internal retries and joins each
+successful timed request to sanitized server telemetry by request ID. Its
+per-worker connection warmups differ from the Python client campaign, so keep
+the campaigns separate. Handler time ends before full network consumption and
+is rounded to milliseconds. Compare client and handler tails independently;
+subtracting their percentiles does not partition request latency.

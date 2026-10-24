@@ -1,0 +1,9 @@
+{
+  "recorded_at": "2026-10-24T02:48:53.547988+00:00",
+  "pending_ratio_32": 0.6584059083137218,
+  "mixed_p99_ratios": {
+    "8": 1.228318968744538,
+    "32": 0.8723270370588285
+  },
+  "prospective_hypothesis_gate_passed": false
+}

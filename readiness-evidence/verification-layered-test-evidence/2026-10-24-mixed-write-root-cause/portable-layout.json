@@ -1,0 +1,27 @@
+{
+  "archive_prefix": "ratahq-mixed-write-root-cause-evidence-20261024",
+  "evidence_path": "readiness-evidence/verification-layered-test-evidence/2026-10-24-mixed-write-root-cause",
+  "extra_repository_files": [
+    {
+      "path": "docs/performance-measurement.md",
+      "sha256": "af4c89b04b250691281377920436245ca2cae2d12cb45a13b49c394d1b8a63b4"
+    },
+    {
+      "path": "scripts/production-consumer/benchmark-concurrency.py",
+      "sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "path": "scripts/production-consumer/profile-concurrency.py",
+      "sha256": "1046bcdcde9ed80077b51b5ee05bc766e49f742951ce6a6b049537abdfc5520d"
+    },
+    {
+      "path": "scripts/production-consumer/test_profile_concurrency.py",
+      "sha256": "3b2d190da119b5586358f5d63fdf14258e74e9c95ae49ac0d65a2549392741ff"
+    },
+    {
+      "path": "scripts/requirements.txt",
+      "sha256": "0a8134a0d4499178948df6b875ea3cda868aee9b62a9aadc592798c0a007a510"
+    }
+  ],
+  "reproduction_dependencies": "Use the checked-out repository and previously verified portable original-baseline source bundle. Linked historical assessments are repository context and are not duplicated into this archive. No executable or credential fixture included."
+}

@@ -1,0 +1,34 @@
+[
+  {
+    "checkpoint": "rootcause-native-http-attempts.json",
+    "original_sha256": "00be230f3c27a99554364d83f74eb05526a9c64f6fa4baff94c6fcf5e0a35213",
+    "canonical_sha256": "e645cb0fe34d8683773d236632983ec3d184464bbc824e18fda20ba838d0addb",
+    "parent_report": "rootcause-native-http.json.gz",
+    "exact_data_reconstruction": "For trials with native_http: wall_seconds, cpu_seconds=native_http.client_cpu_seconds, rows sorted by (worker,index). Preserve trial order.",
+    "all_samples_present": true
+  },
+  {
+    "checkpoint": "rootcause-native-confirmation-native-attempts.json",
+    "original_sha256": "81ec0f9cf0e319e428d9959f06c3f13c322bdda625c9762ab2a0d735c9bfc196",
+    "canonical_sha256": "9bb3e06ce87b35a56b87624958a0a992861ff1eafbf13b6037d9ea7041d591ec",
+    "parent_report": "rootcause-native-confirmation.json.gz",
+    "exact_data_reconstruction": "For trials with native_http: wall_seconds, cpu_seconds=native_http.client_cpu_seconds, rows sorted by (worker,index). Preserve trial order.",
+    "all_samples_present": true
+  },
+  {
+    "checkpoint": "rootcause-native-original-comparison-native-attempts.json",
+    "original_sha256": "14c91c7027288fb0eb1fdbb2b9eca821a2a3154b4b781dba873cc1ec6c0105c2",
+    "canonical_sha256": "94ac7745ba69704ba302b38982e243473f41599c6b99292b5223b0896b5c21d6",
+    "parent_report": "rootcause-native-original-comparison.json.gz",
+    "exact_data_reconstruction": "For trials with native_http: wall_seconds, cpu_seconds=native_http.client_cpu_seconds, rows sorted by (worker,index). Preserve trial order.",
+    "all_samples_present": true
+  },
+  {
+    "checkpoint": "rootcause-native-probe-attempts.json",
+    "original_sha256": "3114d7be315ae89248cf6ee5a0d9ad49b990b778507cde55f0506912a3eaa756",
+    "canonical_sha256": "0f42cb0b3a9b652cfcc51e9ffe77a53f4b7669748e09e0e180882a3a77037192",
+    "parent_report": "rootcause-native.json.gz",
+    "exact_data_reconstruction": "Read attribution.native_sql_probe from each trial in order.",
+    "all_samples_present": true
+  }
+]

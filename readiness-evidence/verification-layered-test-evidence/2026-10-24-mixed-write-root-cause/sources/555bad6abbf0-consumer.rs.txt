@@ -1,0 +1,2695 @@
+//! Supported `/api/v1` consumer transport.
+//!
+//! Handlers decode bounded HTTP values and call exactly one authority operation. Writes and
+//! `/api/v1/token` acquire the one durable owning service under its mutex; ordinary reads
+//! clone the last durably installed published authority without it. They never reach the
+//! engine, store, custody material, maintenance token, or authority records directly.
+
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Request, State},
+    http::StatusCode,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use ratahq_service::{
+    ConsumerHistoryCursorMac, PersistedService, ReadAuthority, ReadAuthorityHandle,
+    RegistrationDecision, ServiceError,
+    client_auth::{CLIENT_ASSERTION_TYPE, ClientAssertionRequest, ClientAuthError, TokenEntropy},
+    consumer::{
+        BusinessHistoryPageView, BusinessHistoryRequest as ServiceHistoryRequest, MANAGEMENT_SCOPE,
+    },
+};
+use ratahq_store::Store;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use tokio::sync::{Mutex, Semaphore};
+
+#[cfg(test)]
+mod mutation_tests;
+
+fn system_unix_now() -> Result<u64, ApiError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .map_err(|_| ApiError::DependencyUnavailable)
+}
+
+/// Independent deadline for an owned mutation, not caller response patience.
+pub const MUTATION_TIMEOUT: Duration = Duration::from_secs(60);
+
+struct WorkTimer {
+    phase: telemetry::WorkPhase,
+    started: std::time::Instant,
+}
+
+impl WorkTimer {
+    fn start(phase: telemetry::WorkPhase) -> Self {
+        Self {
+            phase,
+            started: std::time::Instant::now(),
+        }
+    }
+}
+
+impl Drop for WorkTimer {
+    fn drop(&mut self) {
+        telemetry::metrics().record_work_duration(self.phase, self.started.elapsed());
+    }
+}
+
+#[derive(Debug, Default)]
+struct Mutations {
+    closed: std::sync::atomic::AtomicBool,
+    failed: std::sync::atomic::AtomicBool,
+    tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
+    /// Wakes reads waiting on local publication once supervision becomes terminal.
+    terminal: tokio::sync::Notify,
+}
+
+impl Mutations {
+    fn observe(&self, result: Result<(), tokio::task::JoinError>) {
+        if result.is_err() {
+            self.failed
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.closed
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.terminal.notify_waiters();
+            telemetry::log(telemetry::Level::Error, "mutation-task-failed", &[]);
+        }
+    }
+
+    fn is_terminal(&self) -> bool {
+        self.failed.load(std::sync::atomic::Ordering::Acquire)
+            || self.closed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Resolve once supervision has failed or closed. The waiter is registered before the
+    /// flags are checked, so a terminal transition between the two cannot be missed.
+    async fn terminated(&self) {
+        let notified = self.terminal.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_terminal() {
+            return;
+        }
+        notified.await;
+    }
+}
+
+// The callback only borrows the service. Ownership remains outside its timeout, so an
+// unsettled mutation publishes failed/closed before releasing the mutex to a queued writer.
+// Reads can serve the last publication until that shared supervisor fence is raised.
+struct MutationOwner<S: Store> {
+    supervisor: std::sync::Weak<Mutations>,
+    service: tokio::sync::OwnedMutexGuard<PersistedService<S>>,
+    settled: bool,
+}
+
+impl<S: Store> Drop for MutationOwner<S> {
+    fn drop(&mut self) {
+        if !self.settled {
+            if let Some(supervisor) = self.supervisor.upgrade() {
+                supervisor
+                    .closed
+                    .store(true, std::sync::atomic::Ordering::Release);
+                supervisor
+                    .failed
+                    .store(true, std::sync::atomic::Ordering::Release);
+                supervisor.terminal.notify_waiters();
+            }
+            telemetry::log(telemetry::Level::Error, "mutation-task-unsettled", &[]);
+        }
+        // The owned service guard is released only AFTER this Drop returns.
+    }
+}
+
+type MutationFuture<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, ApiError>> + Send + 'a>>;
+
+/// Shared permits survive a lost response until the owning mutation settles.
+#[derive(Clone)]
+struct Admission {
+    _permits: Arc<(
+        tokio::sync::OwnedSemaphorePermit,
+        tokio::sync::OwnedSemaphorePermit,
+    )>,
+}
+
+use crate::{
+    auth::BearerToken,
+    dto::{
+        BusinessHistoryDetailRequest, BusinessHistoryDetailResponse, BusinessHistoryRequest,
+        BusinessHistoryResponse, CanonicalOperationResponse, ClientInventoryResponse,
+        ManagementOnboardingRequest, NarrowOwnerPresentationGrantRequest,
+        OwnerPresentationGrantInspectQuery, PassportProjectionQuery,
+        RegisterOwnerPresentationGrantRequest, RegistrationDecisionRequest,
+        RegistrationFilingRequest, RegistrationListQuery, RegistrationStatusChallengeRequest,
+        RegistrationStatusChallengeResponse, RegistrationStatusRequest, RegistrationStatusResponse,
+        SubmitLifecycleEventRequest, SubmitTypedClaimRequest,
+        SupersedeOwnerPresentationGrantRequest, TokenRequest, TokenResponse,
+        WithdrawOwnerPresentationGrantRequest,
+    },
+    error::ApiError,
+    extract::{
+        ApiPath, ApiQuery, ExpectedParticipationEpoch, IdempotencyKey, OwnerPresentationGrantId,
+        StrictJson,
+    },
+    security, telemetry,
+};
+
+pub const MAX_TOKEN_BODY_BYTES: usize = 16 * 1024;
+/// Status proofs are individually bounded to 16 KiB by the service. Leave room for the JSON
+/// envelope so a proof at that documented ceiling is not rejected before proof validation.
+pub const MAX_STATUS_BODY_BYTES: usize = 32 * 1024;
+pub const MAX_COMMAND_BODY_BYTES: usize = 1024 * 1024;
+/// Bound on waiting for the one owning-service mutex (writes and token exchanges) or a
+/// bounded read slot. Mutation authorization time is sampled only after the lock wait
+/// succeeds, so a queued writer cannot use a pre-wait clock.
+pub const SERVICE_LOCK_WAIT: Duration = Duration::from_secs(30);
+/// Unauthenticated token exchanges admitted at once; each queues on the one owning-service mutex.
+/// Excess exchanges are refused immediately with the registered 429 issuance-capacity problem
+/// instead of queueing unbounded work ahead of authenticated requests.
+pub const MAX_CONCURRENT_TOKEN_EXCHANGES: usize = 16;
+/// Public status work (challenge issuance and proof checks) shares one small in-process cap so
+/// unauthenticated status traffic cannot consume all write admission slots.
+pub const MAX_CONCURRENT_STATUS_CHALLENGES: usize = 8;
+/// Authorized Passport reads that may fetch, decode and serialize a page at once. The general
+/// read class admits 32 requests, and a Passport page is the one read whose size scales with
+/// tenant-written payloads, so it gets its own bound. Worst case per read, with
+/// `MAX_CONTRIBUTION_PROJECTION_PAGE_BYTES` (1 MiB) and `MAX_CONTRIBUTION_RECORD_BYTES` (1 MiB):
+/// the store fetches at most 1 MiB + one 1 MiB lookahead = 2 MiB of payload; the Postgres
+/// adapter releases each wire row as it converts it, so wire rows plus stored copies peak near
+/// 2 x 2 MiB = 4 MiB; decoding the at most 1 MiB emitted prefix adds about 1 MiB while the
+/// stored page is alive, the decoded lookahead (at most 1 MiB) is validated and dropped, and
+/// serializing the page adds about 1 MiB more. Budgeting 8 MiB per read for
+/// allocator and wire overhead, 16 x 8 MiB = 128 MiB is the process worst case for Passport
+/// pages, against 32 x (2 MiB fetched x 4) = 256 MiB without this bound. Excess reads wait up to
+/// the service-lock wait for a slot, then fail as retryable 503 `dependency-unavailable`.
+pub const MAX_CONCURRENT_PASSPORT_READS: usize = 16;
+/// Upper bound on one consumer request, including reading its body. The slowest healthy
+/// write stacks all three constructed bounds: body arrival (`BODY_READ_TIMEOUT`, 15 s),
+/// one service-lock wait (`SERVICE_LOCK_WAIT`, 30 s), then an owned commit
+/// (`MUTATION_TIMEOUT`, 60 s) — 105 s before decode and telemetry overhead. Reads do not
+/// queue behind the writer mutex: a healthy read clones the last published authority and
+/// performs one bounded store fetch; a Passport read may also wait up to one
+/// `SERVICE_LOCK_WAIT` for a page slot. This bound exceeds both with margin, so it can only
+/// fire on a genuinely stalled request, never on a healthy slow one. Caller cancellation
+/// only abandons the response: an already owned mutation settles under `MUTATION_TIMEOUT`.
+/// Actual mutation cancellation remains fail-closed.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// Deadline, counted from admission, for receiving the whole request body (at most 1 MiB, 16 KiB
+/// for `/token`). Without it a slow-body client would hold an admission slot for the full
+/// `REQUEST_TIMEOUT`, so every admitted slow client could starve every caller. A body still arriving at the
+/// deadline fails as 503 `dependency-unavailable`, like the request timeout: the request was too
+/// slow, not malformed, so the answer stays retryable.
+pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// Consumer requests admitted at once. Each may buffer up to `MAX_COMMAND_BODY_BYTES`, so this
+/// also bounds buffered request bodies (64 MiB before decoding), leaving room for
+/// authority staging and bounded Passport pages in the 512 MiB deployment. Excess requests are shed immediately with
+/// 503 `dependency-unavailable` rather than queued. Probes are routed outside this bound.
+pub const MAX_IN_FLIGHT_REQUESTS: usize = 64;
+pub const DEFAULT_HISTORY_LIMIT: u16 = ratahq_store::DEFAULT_BUSINESS_HISTORY_PAGE;
+
+pub(crate) fn consumer_problem_status(code: &str) -> Option<StatusCode> {
+    ratahq_contract::problem::canonical_status(code)
+        .and_then(|status| StatusCode::from_u16(status).ok())
+}
+
+#[derive(Debug)]
+pub struct ConsumerAppState<S: Store> {
+    service: Arc<Mutex<PersistedService<S>>>,
+    problem_base: security::ProblemTypeBase,
+    lock_wait: Duration,
+    token_exchanges: Arc<Semaphore>,
+    status_challenges: Arc<Semaphore>,
+    passport_reads: Arc<Semaphore>,
+    in_flight: Arc<Semaphore>,
+    request_timeout: Duration,
+    body_read_timeout: Duration,
+    mutations: Arc<Mutations>,
+    mutation_timeout: Duration,
+    read_capacity: Arc<Semaphore>,
+    write_capacity: Arc<Semaphore>,
+    history_cursor_mac: Arc<ConsumerHistoryCursorMac>,
+    registration_status:
+        ratahq_service::persistence::registration_status::RegistrationStatusAuthority<S>,
+    reads: ReadAuthorityHandle<S>,
+    #[cfg(test)]
+    test_unix_now: Option<Arc<std::sync::atomic::AtomicU64>>,
+}
+
+impl<S: Store> ConsumerAppState<S> {
+    pub fn new(service: PersistedService<S>, public_issuer: &str) -> Result<Self, &'static str> {
+        let history_cursor_mac = Arc::new(service.consumer_history_cursor_mac());
+        let registration_status = service.registration_status_authority();
+        let reads = service.read_authority_handle();
+        Ok(Self {
+            service: Arc::new(Mutex::new(service)),
+            problem_base: security::ProblemTypeBase::from_public_issuer(public_issuer)?,
+            lock_wait: SERVICE_LOCK_WAIT,
+            token_exchanges: Arc::new(Semaphore::new(MAX_CONCURRENT_TOKEN_EXCHANGES)),
+            status_challenges: Arc::new(Semaphore::new(MAX_CONCURRENT_STATUS_CHALLENGES)),
+            passport_reads: Arc::new(Semaphore::new(MAX_CONCURRENT_PASSPORT_READS)),
+            in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
+            request_timeout: REQUEST_TIMEOUT,
+            body_read_timeout: BODY_READ_TIMEOUT,
+            mutations: Arc::new(Mutations::default()),
+            mutation_timeout: MUTATION_TIMEOUT,
+            read_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS / 2)),
+            write_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS / 2)),
+            history_cursor_mac,
+            registration_status,
+            reads,
+            #[cfg(test)]
+            test_unix_now: None,
+        })
+    }
+
+    /// The process driver may retain the same durable owner while assembling one combined
+    /// operator/consumer router. No maintenance capability is part of this value.
+    pub fn from_shared(
+        service: Arc<Mutex<PersistedService<S>>>,
+        public_issuer: &str,
+    ) -> Result<Self, &'static str> {
+        // `from_shared` is synchronous because it is used while the router is assembled. The
+        // service is not held by a request at this point; fail closed if a caller tries to
+        // rebuild a router while a command still owns it rather than silently minting a second
+        // cursor domain.
+        let (history_cursor_mac, registration_status, reads) = {
+            let service_guard = service
+                .try_lock()
+                .map_err(|_| "service lock unavailable while building consumer router")?;
+            (
+                Arc::new(service_guard.consumer_history_cursor_mac()),
+                service_guard.registration_status_authority(),
+                service_guard.read_authority_handle(),
+            )
+        };
+        Ok(Self {
+            service,
+            problem_base: security::ProblemTypeBase::from_public_issuer(public_issuer)?,
+            lock_wait: SERVICE_LOCK_WAIT,
+            token_exchanges: Arc::new(Semaphore::new(MAX_CONCURRENT_TOKEN_EXCHANGES)),
+            status_challenges: Arc::new(Semaphore::new(MAX_CONCURRENT_STATUS_CHALLENGES)),
+            passport_reads: Arc::new(Semaphore::new(MAX_CONCURRENT_PASSPORT_READS)),
+            in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
+            request_timeout: REQUEST_TIMEOUT,
+            body_read_timeout: BODY_READ_TIMEOUT,
+            mutations: Arc::new(Mutations::default()),
+            mutation_timeout: MUTATION_TIMEOUT,
+            read_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS / 2)),
+            write_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS / 2)),
+            history_cursor_mac,
+            registration_status,
+            reads,
+            #[cfg(test)]
+            test_unix_now: None,
+        })
+    }
+
+    pub fn shared_service(&self) -> &Arc<Mutex<PersistedService<S>>> {
+        &self.service
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        service: PersistedService<S>,
+        public_issuer: &str,
+        unix_now: Arc<std::sync::atomic::AtomicU64>,
+        lock_wait: Duration,
+    ) -> Result<Self, &'static str> {
+        let history_cursor_mac = Arc::new(service.consumer_history_cursor_mac());
+        let registration_status = service.registration_status_authority();
+        let reads = service.read_authority_handle();
+        Ok(Self {
+            service: Arc::new(Mutex::new(service)),
+            problem_base: security::ProblemTypeBase::from_public_issuer(public_issuer)?,
+            lock_wait,
+            token_exchanges: Arc::new(Semaphore::new(MAX_CONCURRENT_TOKEN_EXCHANGES)),
+            status_challenges: Arc::new(Semaphore::new(MAX_CONCURRENT_STATUS_CHALLENGES)),
+            passport_reads: Arc::new(Semaphore::new(MAX_CONCURRENT_PASSPORT_READS)),
+            in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
+            request_timeout: REQUEST_TIMEOUT,
+            body_read_timeout: BODY_READ_TIMEOUT,
+            mutations: Arc::new(Mutations::default()),
+            mutation_timeout: MUTATION_TIMEOUT,
+            read_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS / 2)),
+            write_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS / 2)),
+            history_cursor_mac,
+            registration_status,
+            reads,
+            test_unix_now: Some(unix_now),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn token_exchange_permits(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.token_exchanges)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_flight_permits(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.in_flight)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn passport_read_permits(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.passport_reads)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_capacity_permits(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.read_capacity)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_request_timeout(mut self, request_timeout: Duration) -> Self {
+        self.request_timeout = request_timeout;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_body_read_timeout(mut self, body_read_timeout: Duration) -> Self {
+        self.body_read_timeout = body_read_timeout;
+        self
+    }
+
+    /// Test-only admission sizing for small-scale overload tests. Production
+    /// constructors keep the repository constants; this only lets a test pin
+    /// shed/absorb behavior without production-scale concurrency. Tests choose coherent
+    /// values (class capacities within the global bound), as production does.
+    #[cfg(test)]
+    pub(crate) fn with_capacities(
+        mut self,
+        in_flight: usize,
+        read_capacity: usize,
+        write_capacity: usize,
+    ) -> Self {
+        self.in_flight = Arc::new(Semaphore::new(in_flight));
+        self.read_capacity = Arc::new(Semaphore::new(read_capacity));
+        self.write_capacity = Arc::new(Semaphore::new(write_capacity));
+        self
+    }
+
+    /// Load the last durably installed published read authority, then sample the trusted
+    /// clock immediately before the read. Failed or closed mutation supervision fences the
+    /// read here; persistence health stays checked by each read method itself. Receipt
+    /// metadata that the domain already treats as client-supplied is not overwritten here.
+    pub(crate) fn read_for_authorized_now(&self) -> Result<(Arc<ReadAuthority<S>>, u64), ApiError> {
+        if self.mutations.is_terminal() {
+            return Err(ApiError::DependencyUnavailable);
+        }
+        let read = self.reads.read_authority();
+        let now = self.trusted_unix_now()?;
+        Ok((read, now))
+    }
+
+    /// Supervisor health for the process readiness/controlled-shutdown monitor.
+    pub fn mutations_healthy(&self) -> bool {
+        !self
+            .mutations
+            .failed
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Permanently fence new writes across all clones. Existing owned writes may settle.
+    pub fn close_mutations(&self) {
+        let _tasks = self
+            .mutations
+            .tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.mutations
+            .closed
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.mutations.terminal.notify_waiters();
+    }
+
+    /// Cancellation drops the local JoinSet and aborts tracked writes; the fence remains set.
+    pub async fn drain_mutations(&self) {
+        self.close_mutations();
+        let mut tasks = {
+            let mut registry = self
+                .mutations
+                .tasks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *registry)
+        };
+        while let Some(result) = tasks.join_next().await {
+            self.mutations.observe(result);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_mutation_timeout(mut self, timeout: Duration) -> Self {
+        self.mutation_timeout = timeout;
+        self
+    }
+
+    async fn run_mutation<T, F>(&self, mutation: F) -> Result<T, ApiError>
+    where
+        S: 'static,
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a mut PersistedService<S>, u64) -> MutationFuture<'a, T>
+            + Send
+            + 'static,
+    {
+        #[cfg(ratahq_write_path_profile)]
+        let mut profile = crate::profile::Span::start("mutation-handler");
+        if self
+            .mutations
+            .closed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(ApiError::DependencyUnavailable);
+        }
+        // No task before request ownership: cancellation while queued cannot start a write.
+        let wait = WorkTimer::start(telemetry::WorkPhase::ServiceLockWait);
+        let service = tokio::time::timeout(self.lock_wait, Arc::clone(&self.service).lock_owned());
+        #[cfg(ratahq_write_path_profile)]
+        let service = crate::profile::observe("mutation-lock", profile.trace, service);
+        let service = service.await.map_err(|_| ApiError::DependencyUnavailable)?;
+        #[cfg(ratahq_write_path_profile)]
+        profile.mark("writer-lock");
+        #[cfg(ratahq_write_path_profile)]
+        let profile_trace = profile.trace;
+        drop(wait);
+        let duration = WorkTimer::start(telemetry::WorkPhase::Mutation);
+        let deadline = tokio::time::Instant::now() + self.mutation_timeout;
+        #[cfg(test)]
+        let test_clock = self.test_unix_now.clone();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        {
+            let mut tasks = self
+                .mutations
+                .tasks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            while let Some(result) = tasks.try_join_next() {
+                self.mutations.observe(result);
+            }
+            // Bounded independently of requests; completed entries are reaped on every transfer
+            // and at shutdown. The service mutex permits only one active owned write.
+            if self
+                .mutations
+                .closed
+                .load(std::sync::atomic::Ordering::Acquire)
+                || tasks.len() >= MAX_IN_FLIGHT_REQUESTS / 2
+            {
+                return Err(ApiError::DependencyUnavailable);
+            }
+            let mut owner = MutationOwner {
+                supervisor: Arc::downgrade(&self.mutations),
+                service,
+                settled: false,
+            };
+            tasks.spawn(async move {
+                let _duration = duration;
+                let result = tokio::time::timeout_at(deadline, async {
+                    // Sample after scheduling too: ownership was already acquired, but a busy
+                    // executor must not allow stale authorization time through a handoff.
+                    #[cfg(test)]
+                    let now = test_clock.as_ref().map_or_else(system_unix_now, |clock| {
+                        Ok(clock.load(std::sync::atomic::Ordering::SeqCst))
+                    })?;
+                    #[cfg(not(test))]
+                    let now = system_unix_now()?;
+                    let mutation = mutation(&mut owner.service, now);
+                    #[cfg(ratahq_write_path_profile)]
+                    let mutation =
+                        crate::profile::observe("mutation-execute", profile_trace, mutation);
+                    mutation.await
+                })
+                .await;
+                let result = match result {
+                    Ok(result) => {
+                        owner.settled = true;
+                        result
+                    }
+                    Err(_) => {
+                        telemetry::log(telemetry::Level::Error, "mutation-deadline-expired", &[]);
+                        Err(ApiError::DependencyUnavailable)
+                    }
+                };
+                drop(owner);
+                let _ = send.send(result);
+            });
+        }
+        receive.await.map_err(|_| ApiError::DependencyUnavailable)?
+    }
+
+    fn trusted_unix_now(&self) -> Result<u64, ApiError> {
+        #[cfg(test)]
+        if let Some(forced) = &self.test_unix_now {
+            return Ok(forced.load(std::sync::atomic::Ordering::SeqCst));
+        }
+        system_unix_now()
+    }
+}
+
+impl<S: Store> Clone for ConsumerAppState<S> {
+    fn clone(&self) -> Self {
+        Self {
+            service: Arc::clone(&self.service),
+            problem_base: self.problem_base.clone(),
+            lock_wait: self.lock_wait,
+            token_exchanges: Arc::clone(&self.token_exchanges),
+            status_challenges: Arc::clone(&self.status_challenges),
+            passport_reads: Arc::clone(&self.passport_reads),
+            in_flight: Arc::clone(&self.in_flight),
+            request_timeout: self.request_timeout,
+            body_read_timeout: self.body_read_timeout,
+            mutations: Arc::clone(&self.mutations),
+            mutation_timeout: self.mutation_timeout,
+            read_capacity: Arc::clone(&self.read_capacity),
+            write_capacity: Arc::clone(&self.write_capacity),
+            history_cursor_mac: Arc::clone(&self.history_cursor_mac),
+            registration_status: self.registration_status.clone(),
+            reads: self.reads.clone(),
+            #[cfg(test)]
+            test_unix_now: self.test_unix_now.clone(),
+        }
+    }
+}
+
+/// The supported consumer router. It contains no operator-shell routes and has no maintenance
+/// header or request field.
+pub fn consumer_router<S: Store + Clone + 'static>(state: ConsumerAppState<S>) -> Router {
+    build_consumer_router(state, MAX_COMMAND_BODY_BYTES)
+}
+
+/// Build the supported router under a deployment-configured total body ceiling. A runtime may
+/// lower the repository maximum but cannot raise it or disable it with zero.
+pub fn consumer_router_with_limit<S: Store + Clone + 'static>(
+    state: ConsumerAppState<S>,
+    max_request_bytes: usize,
+) -> Result<Router, &'static str> {
+    if max_request_bytes == 0 || max_request_bytes > MAX_COMMAND_BODY_BYTES {
+        return Err("consumer request limit must be between 1 byte and 1 MiB");
+    }
+    Ok(build_consumer_router(state, max_request_bytes))
+}
+
+fn build_consumer_router<S: Store + Clone + 'static>(
+    state: ConsumerAppState<S>,
+    max_request_bytes: usize,
+) -> Router {
+    let token = Router::new()
+        .route("/token", post(exchange_token::<S>))
+        .layer(DefaultBodyLimit::max(
+            max_request_bytes.min(MAX_TOKEN_BODY_BYTES),
+        ));
+    let protected = Router::new()
+        .route("/management/applications", post(onboard_application::<S>))
+        .route(
+            "/management/clients/{client_id}/lifecycle",
+            post(manage_client_lifecycle::<S>),
+        )
+        .route(
+            "/management/operations/{operation_id}",
+            get(get_onboarding_operation::<S>),
+        )
+        .route(
+            "/management/client-lifecycle-operations/{operation_id}",
+            get(get_client_lifecycle_operation::<S>),
+        )
+        .route("/history", post(consumer_business_history::<S>))
+        .route(
+            "/history/detail",
+            post(consumer_business_history_detail::<S>),
+        )
+        .route("/management/history", get(management_business_history::<S>))
+        .route(
+            "/management/history/{event_id}",
+            get(management_business_history_detail::<S>),
+        )
+        .route("/management/clients", get(management_clients::<S>))
+        .route(
+            "/management/registration-requests",
+            get(list_registration_requests::<S>),
+        )
+        // Filing is a workload-authenticated public write (submission scope via the
+        // applicant-facing credential), not a manager read: it lives outside the
+        // management prefix so the edge can forward it while management stays
+        // tunnel-only. Listing, reads, and decisions stay management-gated.
+        .route(
+            "/registration-requests",
+            post(file_registration_request::<S>),
+        )
+        .route(
+            "/management/registration-requests/{request_id}",
+            get(get_registration_request::<S>),
+        )
+        .route(
+            "/management/registration-requests/{request_id}/approve",
+            post(approve_registration_request::<S>),
+        )
+        .route(
+            "/management/registration-requests/{request_id}/refuse",
+            post(refuse_registration_request::<S>),
+        )
+        .route("/contribution/typed-claims", post(submit_typed_claim::<S>))
+        .route(
+            "/contribution/lifecycle-events",
+            post(submit_lifecycle_event::<S>),
+        )
+        .route(
+            "/passport/subjects/{subject}/projection",
+            get(get_passport_projection::<S>),
+        )
+        .route(
+            "/contribution/claims/{claim_id}/dispute-state",
+            get(get_dispute_state::<S>),
+        )
+        .route(
+            "/management/applications/{application_id}/claims/{claim_id}/dispute-state",
+            get(get_management_dispute_state::<S>),
+        )
+        .route(
+            "/passport/grants",
+            post(register_owner_presentation_grant::<S>),
+        )
+        .route(
+            "/passport/grants/{grant_id}",
+            get(inspect_owner_presentation_grant::<S>),
+        )
+        .route(
+            "/passport/grants/{grant_id}/withdraw",
+            post(withdraw_owner_presentation_grant::<S>),
+        )
+        .route(
+            "/passport/grants/{grant_id}/supersede",
+            post(supersede_owner_presentation_grant::<S>),
+        )
+        .route(
+            "/passport/grants/{grant_id}/narrow",
+            post(narrow_owner_presentation_grant::<S>),
+        )
+        .route(
+            "/management/applications/{application_id}/roster",
+            get(get_application_roster::<S>),
+        )
+        .route(
+            "/passport/reliability-derivation",
+            post(derive_passport_reliability::<S>),
+        )
+        .route(
+            "/passport/room-moderation-projection",
+            post(project_passport_room_moderation::<S>),
+        )
+        .layer(DefaultBodyLimit::max(max_request_bytes));
+    // Applicant status is authenticated by the dedicated proof domain, never by a workload
+    // bearer.  Keep these routes outside `protected` so a browser can obtain a challenge and
+    // submit one proof without accidentally entering token exchange or management scope.
+    let status = Router::new()
+        .route(
+            "/registration-status/challenge",
+            post(issue_registration_status_challenge::<S>),
+        )
+        .route("/registration-status", post(check_registration_status::<S>))
+        .layer(DefaultBodyLimit::max(
+            max_request_bytes.min(MAX_STATUS_BODY_BYTES),
+        ));
+
+    Router::new()
+        .nest("/api/v1", token.merge(protected).merge(status))
+        .fallback(|| async {
+            ApiError::NotFound {
+                resource: "route".to_owned(),
+            }
+        })
+        .method_not_allowed_fallback(|| async { ApiError::MethodNotAllowed })
+        // Inside hardening and telemetry, so a shed or timed-out request is still a registered,
+        // request-id-bearing, observed problem.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            admit_request::<S>,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.problem_base.clone(),
+            security::harden_consumer_response,
+        ))
+        // Outermost: observes the hardened response, so the recorded status, request id and
+        // problem code are exactly what the caller received.
+        .layer(middleware::from_fn(telemetry::observe_request))
+        .with_state(state)
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct ManagementHistoryQuery {
+    pub cursor: Option<String>,
+    pub limit: Option<u16>,
+    #[serde(rename = "from")]
+    pub from_unix_seconds: Option<u64>,
+    #[serde(rename = "to")]
+    pub to_unix_seconds: Option<u64>,
+    pub kind: Option<ratahq_store::BusinessEventKind>,
+    pub state: Option<String>,
+    #[serde(rename = "query")]
+    pub identifier: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryCursor {
+    position: u64,
+    upper_revision: u64,
+    retention_before_unix_seconds: u64,
+    filter_digest: String,
+    scope_digest: String,
+    tag: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct HistoryCursorMaterial<'a> {
+    position: u64,
+    upper_revision: u64,
+    retention_before_unix_seconds: u64,
+    filter_digest: &'a str,
+    scope_digest: &'a str,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct HistoryFilterBinding<'a> {
+    limit: Option<u16>,
+    kind: Option<ratahq_store::BusinessEventKind>,
+    state: Option<&'a str>,
+    from_unix_seconds: Option<u64>,
+    to_unix_seconds: Option<u64>,
+    identifier: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct HistoryFilters<'a> {
+    limit: Option<u16>,
+    kind: Option<ratahq_store::BusinessEventKind>,
+    state: Option<&'a str>,
+    from_unix_seconds: Option<u64>,
+    to_unix_seconds: Option<u64>,
+    identifier: Option<&'a str>,
+}
+
+type DecodedHistoryCursor = (Option<u64>, Option<u64>, Option<String>, Option<u64>);
+
+fn history_filter_digest(filters: &HistoryFilters<'_>) -> Result<String, ApiError> {
+    let binding = HistoryFilterBinding {
+        // The store treats an omitted limit as the default.  Bind the effective value so a
+        // cursor from `{}` remains usable when a bridge replays the same page as
+        // `{"limit":50}` (and vice versa).
+        limit: Some(filters.limit.unwrap_or(DEFAULT_HISTORY_LIMIT)),
+        kind: filters.kind,
+        state: filters.state,
+        from_unix_seconds: filters.from_unix_seconds,
+        to_unix_seconds: filters.to_unix_seconds,
+        identifier: filters.identifier,
+    };
+    let bytes = serde_json::to_vec(&binding).map_err(|_| ApiError::DependencyUnavailable)?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+fn history_scope_digest(scope: &ratahq_store::HistoryScope) -> Result<String, ApiError> {
+    let bytes = serde_json::to_vec(scope).map_err(|_| ApiError::DependencyUnavailable)?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+/// Validate the authority and retention binding carried by a cursor against the page that the
+/// service returned.  The service derives the cutoff from the request's current clock, so a later
+/// page naturally has a cutoff at or after the one that minted the cursor.  Advancing is safe:
+/// the service applies the current cutoff before returning rows.  A cutoff moving backwards can
+/// only mean a clock/policy inconsistency (or a cursor minted under a different policy), and is
+/// rejected so pagination never broadens its retention window.
+fn validate_history_cursor_binding(
+    cursor_scope_digest: &str,
+    cursor_retention_before: u64,
+    page: &BusinessHistoryPageView,
+) -> Result<(), ApiError> {
+    if cursor_scope_digest != history_scope_digest(&page.scope)? {
+        return Err(ApiError::MalformedRequest {
+            reason: "history cursor is bound to another authority scope".to_owned(),
+        });
+    }
+    if cursor_retention_before > page.retention_before_unix_seconds {
+        return Err(ApiError::MalformedRequest {
+            reason: "history cursor retention boundary is ahead of the current policy".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn cursor_tag(
+    mac: &ConsumerHistoryCursorMac,
+    material: &HistoryCursorMaterial<'_>,
+) -> Result<String, ApiError> {
+    let bytes = serde_json::to_vec(material).map_err(|_| ApiError::DependencyUnavailable)?;
+    Ok(URL_SAFE_NO_PAD.encode(mac.tag(&bytes)))
+}
+
+fn decode_history_cursor(
+    cursor: Option<&str>,
+    mac: &ConsumerHistoryCursorMac,
+    filters: &HistoryFilters<'_>,
+) -> Result<DecodedHistoryCursor, ApiError> {
+    let Some(cursor) = cursor else {
+        return Ok((None, None, None, None));
+    };
+    if !ratahq_contract::valid_history_cursor(cursor) {
+        return Err(ApiError::MalformedRequest {
+            reason: "history cursor is invalid".to_owned(),
+        });
+    }
+    let encoded = URL_SAFE_NO_PAD
+        .decode(cursor)
+        .map_err(|_| ApiError::MalformedRequest {
+            reason: "history cursor is invalid".to_owned(),
+        })?;
+    let parsed: HistoryCursor =
+        serde_json::from_slice(&encoded).map_err(|_| ApiError::MalformedRequest {
+            reason: "history cursor is invalid".to_owned(),
+        })?;
+    let filter_digest = history_filter_digest(filters)?;
+    let expected_tag = cursor_tag(
+        mac,
+        &HistoryCursorMaterial {
+            position: parsed.position,
+            upper_revision: parsed.upper_revision,
+            retention_before_unix_seconds: parsed.retention_before_unix_seconds,
+            filter_digest: &parsed.filter_digest,
+            scope_digest: &parsed.scope_digest,
+        },
+    )?;
+    let tag_bytes =
+        URL_SAFE_NO_PAD
+            .decode(&parsed.tag)
+            .map_err(|_| ApiError::MalformedRequest {
+                reason: "history cursor is invalid".to_owned(),
+            })?;
+    let expected_tag_bytes = URL_SAFE_NO_PAD
+        .decode(expected_tag)
+        .map_err(|_| ApiError::DependencyUnavailable)?;
+    if tag_bytes.len() != expected_tag_bytes.len()
+        || !bool::from(tag_bytes.ct_eq(&expected_tag_bytes))
+    {
+        return Err(ApiError::MalformedRequest {
+            reason: "history cursor authentication failed".to_owned(),
+        });
+    }
+    if parsed.position == 0
+        || parsed.upper_revision == 0
+        || parsed.retention_before_unix_seconds == 0
+        || parsed.filter_digest != filter_digest
+        || parsed.scope_digest.is_empty()
+    {
+        return Err(ApiError::MalformedRequest {
+            reason: "history cursor does not match its filters".to_owned(),
+        });
+    }
+    Ok((
+        Some(parsed.position),
+        Some(parsed.upper_revision),
+        Some(parsed.scope_digest),
+        Some(parsed.retention_before_unix_seconds),
+    ))
+}
+
+fn history_request(
+    request: BusinessHistoryRequest,
+    mac: &ConsumerHistoryCursorMac,
+) -> Result<(ServiceHistoryRequest, Option<(String, u64)>), ApiError> {
+    let filters = HistoryFilters {
+        limit: request.limit,
+        kind: request.kind,
+        state: request.state.as_deref(),
+        from_unix_seconds: request.from_unix_seconds,
+        to_unix_seconds: request.to_unix_seconds,
+        identifier: request.identifier.as_deref(),
+    };
+    let (cursor_position, upper_revision, scope_digest, retention_before_unix_seconds) =
+        decode_history_cursor(request.cursor.as_deref(), mac, &filters)?;
+    Ok((
+        ServiceHistoryRequest {
+            cursor_position,
+            upper_revision,
+            limit: request.limit,
+            kind: request.kind,
+            state: request.state,
+            from_unix_seconds: request.from_unix_seconds,
+            to_unix_seconds: request.to_unix_seconds,
+            identifier: request.identifier,
+        },
+        scope_digest.zip(retention_before_unix_seconds),
+    ))
+}
+
+fn management_history_request(
+    query: ManagementHistoryQuery,
+    mac: &ConsumerHistoryCursorMac,
+) -> Result<(ServiceHistoryRequest, Option<(String, u64)>), ApiError> {
+    history_request(
+        BusinessHistoryRequest {
+            cursor: query.cursor,
+            limit: query.limit,
+            from_unix_seconds: query.from_unix_seconds,
+            to_unix_seconds: query.to_unix_seconds,
+            kind: query.kind,
+            state: query.state,
+            identifier: query.identifier,
+        },
+        mac,
+    )
+}
+
+fn encode_history_cursor(
+    position: Option<u64>,
+    upper_revision: u64,
+    retention_before_unix_seconds: u64,
+    scope: &ratahq_store::HistoryScope,
+    mac: &ConsumerHistoryCursorMac,
+    filters: &HistoryFilters<'_>,
+) -> Result<Option<String>, ApiError> {
+    let Some(position) = position else {
+        return Ok(None);
+    };
+    if position == 0 || upper_revision == 0 || retention_before_unix_seconds == 0 {
+        return Err(ApiError::DependencyUnavailable);
+    }
+    let filter_digest = history_filter_digest(filters)?;
+    let scope_digest = history_scope_digest(scope)?;
+    let tag = cursor_tag(
+        mac,
+        &HistoryCursorMaterial {
+            position,
+            upper_revision,
+            retention_before_unix_seconds,
+            filter_digest: &filter_digest,
+            scope_digest: &scope_digest,
+        },
+    )?;
+    let cursor = HistoryCursor {
+        position,
+        upper_revision,
+        retention_before_unix_seconds,
+        filter_digest,
+        scope_digest,
+        tag,
+    };
+    let bytes = serde_json::to_vec(&cursor).map_err(|_| ApiError::DependencyUnavailable)?;
+    Ok(Some(URL_SAFE_NO_PAD.encode(bytes)))
+}
+
+fn history_response(
+    page: BusinessHistoryPageView,
+    mac: &ConsumerHistoryCursorMac,
+    filters: &HistoryFilters<'_>,
+) -> Result<Json<BusinessHistoryResponse>, ApiError> {
+    let next_cursor = encode_history_cursor(
+        page.next_cursor_position,
+        page.upper_revision,
+        page.retention_before_unix_seconds,
+        &page.scope,
+        mac,
+        filters,
+    )?;
+    Ok(Json(BusinessHistoryResponse {
+        events: page.events,
+        has_more: next_cursor.is_some(),
+        next_cursor,
+        upper_revision: page.upper_revision,
+    }))
+}
+
+/// Process-wide admission: shed beyond `MAX_IN_FLIGHT_REQUESTS` and bound each request by
+/// `REQUEST_TIMEOUT`, both as 503 `dependency-unavailable`. The body must also arrive within
+/// `BODY_READ_TIMEOUT` of admission, so a slow sender releases its slot early.
+async fn admit_request<S: Store>(
+    State(state): State<ConsumerAppState<S>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !state.mutations_healthy() {
+        return ApiError::DependencyUnavailable.into_response();
+    }
+    let Ok(_admitted) = Arc::clone(&state.in_flight).try_acquire_owned() else {
+        return ApiError::DependencyUnavailable.into_response();
+    };
+    // At most 32 reads and 32 writes, 64 total, including abandoned owned writes.
+    // Classification uses only the method and exact static read-query paths, never speculative
+    // tenant/body extraction.
+    let is_read = matches!(
+        *request.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) || (*request.method() == axum::http::Method::POST
+        && matches!(
+            request.uri().path(),
+            "/api/v1/history"
+                | "/api/v1/history/detail"
+                | "/api/v1/passport/reliability-derivation"
+                | "/api/v1/passport/room-moderation-projection"
+        ));
+    let capacity = if is_read {
+        &state.read_capacity
+    } else {
+        &state.write_capacity
+    };
+    let Ok(class) = Arc::clone(capacity).try_acquire_owned() else {
+        return ApiError::DependencyUnavailable.into_response();
+    };
+    let admission = Admission {
+        _permits: Arc::new((_admitted, class)),
+    };
+    let (mut parts, body) = request.into_parts();
+    parts.extensions.insert(admission.clone());
+    let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let body = axum::body::Body::new(DeadlineBody {
+        inner: body,
+        deadline: Box::pin(tokio::time::sleep(state.body_read_timeout)),
+        expired: Arc::clone(&expired),
+    });
+    let response = tokio::time::timeout(
+        state.request_timeout,
+        next.run(Request::from_parts(parts, body)),
+    )
+    .await
+    .unwrap_or_else(|_| ApiError::DependencyUnavailable.into_response());
+    // The extractor saw the deadline as an unreadable body; report it as the retryable
+    // slow-request refusal it is.
+    if expired.load(std::sync::atomic::Ordering::Acquire) {
+        return ApiError::DependencyUnavailable.into_response();
+    }
+    response
+}
+
+/// A request body that fails, instead of waiting, once its read deadline has passed, and records
+/// that it did so `admit_request` can answer 503 rather than the extractor's 400.
+struct DeadlineBody {
+    inner: axum::body::Body,
+    deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+    expired: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl http_body::Body for DeadlineBody {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        if let std::task::Poll::Ready(frame) =
+            std::pin::Pin::new(&mut self.inner).poll_frame(context)
+        {
+            return std::task::Poll::Ready(frame);
+        }
+        match self.deadline.as_mut().poll(context) {
+            std::task::Poll::Ready(()) => {
+                self.expired
+                    .store(true, std::sync::atomic::Ordering::Release);
+                std::task::Poll::Ready(Some(Err(axum::Error::new(
+                    "request body was not received before its read deadline",
+                ))))
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+async fn exchange_token<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    StrictJson(request): StrictJson<TokenRequest>,
+) -> Result<Json<TokenResponse>, ApiError> {
+    if request.client_assertion_type != CLIENT_ASSERTION_TYPE {
+        return Err(ApiError::TypedRefusal {
+            status: StatusCode::UNAUTHORIZED,
+            code: "invalid-client",
+            detail: "client authentication refused".to_owned(),
+        });
+    }
+    let _admitted = Arc::clone(&state.token_exchanges)
+        .try_acquire_owned()
+        .map_err(|_| ApiError::TypedRefusal {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: ClientAuthError::TokenCapacity.code(),
+            detail: "credential issuance capacity is exhausted".to_owned(),
+        })?;
+    let assertion_type = request.client_assertion_type;
+    let client_id = request.client_id;
+    let assertion = request.client_assertion;
+    let mut entropy = [0_u8; 32];
+    getrandom::fill(&mut entropy).map_err(|_| ApiError::DependencyUnavailable)?;
+    let entropy =
+        TokenEntropy::from_csprng(entropy).map_err(|_| ApiError::DependencyUnavailable)?;
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let _issuance = _admitted;
+                let outcome = service
+                    .exchange_client_assertion(
+                        ClientAssertionRequest {
+                            client_id: &client_id,
+                            client_assertion_type: &assertion_type,
+                            client_assertion: &assertion,
+                        },
+                        entropy,
+                        now,
+                    )
+                    .await
+                    .map_err(map_token_error)?;
+                Ok(Json(TokenResponse {
+                    access_token: outcome.access_token,
+                    token_type: outcome.token_type.to_owned(),
+                    expires_at: outcome.expires_at,
+                    scope: outcome.scope,
+                }))
+            })
+        })
+        .await
+}
+
+async fn onboard_application<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    idempotency_key: IdempotencyKey,
+    StrictJson(request): StrictJson<ManagementOnboardingRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    let command = request.into_command(idempotency_key.into_inner());
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                service
+                    .onboard_workload(token, command, now)
+                    .await
+                    .map(CanonicalOperationResponse::from)
+                    .map_err(map_protected_error)
+            })
+        })
+        .await
+}
+
+async fn submit_typed_claim<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    idempotency_key: IdempotencyKey,
+    expected_epoch: ExpectedParticipationEpoch,
+    owner_grant: OwnerPresentationGrantId,
+    StrictJson(request): StrictJson<SubmitTypedClaimRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                let command = request
+                    .try_into_command(
+                        idempotency_key.into_inner(),
+                        expected_epoch.into_inner(),
+                        owner_grant.into_inner(),
+                        now,
+                    )
+                    .map_err(|detail| ApiError::TypedRefusal {
+                        status: StatusCode::UNPROCESSABLE_ENTITY,
+                        code: "typed-claim-invalid",
+                        detail,
+                    })?;
+                service
+                    .submit_typed_claim(token, command, now)
+                    .await
+                    .map(CanonicalOperationResponse::from)
+                    .map_err(map_protected_error)
+            })
+        })
+        .await
+}
+
+async fn submit_lifecycle_event<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    idempotency_key: IdempotencyKey,
+    expected_epoch: ExpectedParticipationEpoch,
+    StrictJson(request): StrictJson<SubmitLifecycleEventRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                let command = request.into_command(
+                    idempotency_key.into_inner(),
+                    expected_epoch.into_inner(),
+                    now,
+                );
+                service
+                    .submit_contribution_lifecycle_event(token, command, now)
+                    .await
+                    .map(CanonicalOperationResponse::from)
+                    .map_err(map_protected_error)
+            })
+        })
+        .await
+}
+
+async fn get_passport_projection<S: Store>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    ApiPath(subject): ApiPath<String>,
+    ApiQuery(query): ApiQuery<PassportProjectionQuery>,
+) -> Result<Response, ApiError> {
+    #[cfg(ratahq_write_path_profile)]
+    let mut profile = crate::profile::Span::start("passport-handler");
+    let prepared = {
+        let (read, now) = state.read_for_authorized_now()?;
+        read.prepare_passport_read(token.expose_to_service(), query.into_request(subject), now)
+            .map_err(map_protected_error)?
+    };
+    #[cfg(ratahq_write_path_profile)]
+    profile.mark("prepare");
+    // Only authorized reads take a page slot, and they hold it through serialization so the
+    // `MAX_CONCURRENT_PASSPORT_READS` arithmetic covers every in-process copy of the page.
+    let _page_slot = tokio::time::timeout(
+        state.lock_wait,
+        Arc::clone(&state.passport_reads).acquire_owned(),
+    )
+    .await
+    // Every slot stayed busy for the whole wait: a load signal, so tell the client when to retry.
+    .map_err(|_| ApiError::DependencyRetryable)?
+    .map_err(|_| ApiError::DependencyUnavailable)?;
+    #[cfg(ratahq_write_path_profile)]
+    profile.mark("page-slot");
+    let fetched = prepared.fetch();
+    #[cfg(ratahq_write_path_profile)]
+    let fetched = crate::profile::observe("passport-fetch", profile.trace, fetched);
+    let fetched = fetched.await;
+    #[cfg(ratahq_write_path_profile)]
+    profile.mark("fetch");
+    // A snapshot from this instance's in-flight commit waits for that commit's publication
+    // (never for the writer's service mutex). Terminal supervision abandons the wait: the
+    // fetched result and its registration are dropped, and the read is fenced.
+    let catch_up_now = state.trusted_unix_now()?;
+    let fetched = tokio::select! {
+        biased;
+        () = state.mutations.terminated() => return Err(ApiError::DependencyUnavailable),
+        fetched = state.reads.catch_up_passport_read(fetched, catch_up_now) => fetched,
+    };
+    #[cfg(ratahq_write_path_profile)]
+    profile.mark("catch-up");
+    let projection = {
+        let (read, now) = state.read_for_authorized_now()?;
+        read.finalize_shared_passport_read(fetched, now)
+            .map_err(map_protected_error)?
+    };
+    #[cfg(ratahq_write_path_profile)]
+    profile.mark("finalize");
+    let response = Json(projection.as_ref()).into_response();
+    #[cfg(ratahq_write_path_profile)]
+    profile.mark("serialize");
+    Ok(response)
+}
+
+async fn register_owner_presentation_grant<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    idempotency_key: IdempotencyKey,
+    owner_grant: OwnerPresentationGrantId,
+    StrictJson(request): StrictJson<RegisterOwnerPresentationGrantRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                let command = request.into_command(
+                    idempotency_key.into_inner(),
+                    owner_grant.into_inner(),
+                    now,
+                );
+                service
+                    .register_owner_presentation_grant(token, command, now)
+                    .await
+                    .map(CanonicalOperationResponse::from)
+                    .map_err(map_protected_error)
+            })
+        })
+        .await
+}
+
+/// The path segment is the binding coordinate for the lifecycle routes. Validate it under
+/// the same opaque-grant grammar the register header enforces so a malformed id is refused
+/// at the edge with the same 400 profile.
+fn validate_path_grant_id(grant_id: &str) -> Result<(), ApiError> {
+    ratahq_service::validate_idempotency_key(grant_id).map_err(|_| ApiError::MalformedRequest {
+        reason: "grant id must be 22..128 URL-safe opaque characters".to_owned(),
+    })
+}
+
+/// The presented Owner-Presentation-Grant-Id header, when present on a lifecycle route,
+/// must name the same grant as the path: a divergence is a malformed request, not a
+/// silently preferred coordinate.
+fn bind_header_grant_id(header: OwnerPresentationGrantId, path: &str) -> Result<(), ApiError> {
+    if header.into_inner() != path {
+        return Err(ApiError::MalformedRequest {
+            reason: "Owner-Presentation-Grant-Id header must match the path grant id".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+async fn inspect_owner_presentation_grant<S: Store>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    ApiPath(grant_id): ApiPath<String>,
+    ApiQuery(query): ApiQuery<OwnerPresentationGrantInspectQuery>,
+) -> Result<Json<ratahq_service::OwnerPresentationGrantStatus>, ApiError> {
+    validate_path_grant_id(&grant_id)?;
+    let (read, now) = state.read_for_authorized_now()?;
+    read.inspect_owner_presentation_grant(token.expose_to_service(), &grant_id, &query.subject, now)
+        .map(Json)
+        .map_err(map_protected_error)
+}
+
+async fn withdraw_owner_presentation_grant<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    idempotency_key: IdempotencyKey,
+    owner_grant: Option<OwnerPresentationGrantId>,
+    ApiPath(grant_id): ApiPath<String>,
+    StrictJson(request): StrictJson<WithdrawOwnerPresentationGrantRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    validate_path_grant_id(&grant_id)?;
+    if let Some(header) = owner_grant {
+        bind_header_grant_id(header, &grant_id)?;
+    }
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                let command = request.into_command(idempotency_key.into_inner(), grant_id, now);
+                service
+                    .withdraw_owner_presentation_grant(token, command, now)
+                    .await
+                    .map(CanonicalOperationResponse::from)
+                    .map_err(map_protected_error)
+            })
+        })
+        .await
+}
+
+async fn supersede_owner_presentation_grant<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    idempotency_key: IdempotencyKey,
+    owner_grant: Option<OwnerPresentationGrantId>,
+    ApiPath(grant_id): ApiPath<String>,
+    StrictJson(request): StrictJson<SupersedeOwnerPresentationGrantRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    validate_path_grant_id(&grant_id)?;
+    if let Some(header) = owner_grant {
+        bind_header_grant_id(header, &grant_id)?;
+    }
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                let command = request.into_command(idempotency_key.into_inner(), grant_id, now);
+                service
+                    .supersede_owner_presentation_grant(token, command, now)
+                    .await
+                    .map(CanonicalOperationResponse::from)
+                    .map_err(map_protected_error)
+            })
+        })
+        .await
+}
+
+async fn narrow_owner_presentation_grant<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    idempotency_key: IdempotencyKey,
+    owner_grant: Option<OwnerPresentationGrantId>,
+    ApiPath(grant_id): ApiPath<String>,
+    StrictJson(request): StrictJson<NarrowOwnerPresentationGrantRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    validate_path_grant_id(&grant_id)?;
+    if let Some(header) = owner_grant {
+        bind_header_grant_id(header, &grant_id)?;
+    }
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                let command = request.into_command(idempotency_key.into_inner(), grant_id, now);
+                service
+                    .narrow_owner_presentation_grant(token, command, now)
+                    .await
+                    .map(CanonicalOperationResponse::from)
+                    .map_err(map_protected_error)
+            })
+        })
+        .await
+}
+
+async fn get_application_roster<S: Store>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    ApiPath(application_id): ApiPath<String>,
+) -> Result<Json<ratahq_service::ApplicationRosterView>, ApiError> {
+    let (read, now) = state.read_for_authorized_now()?;
+    read.management_application_roster(token.expose_to_service(), &application_id, now)
+        .map(Json)
+        .map_err(map_protected_error)
+}
+
+/// A served reliability-derivation request. The body names only the evidence key, the trial
+/// declarations, and the requested mapping hops: the parameter set, context digests, cutoff,
+/// ledger keys, and governor all come from governed configuration — the request can never
+/// select an authority.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReliabilityDerivationApiRequest {
+    pub key: ratahq_service::ReliabilityKey,
+    pub declarations: Vec<ratahq_service::TrialEligibilityDeclaration>,
+    #[serde(default)]
+    pub mapping_hops: usize,
+}
+
+async fn derive_passport_reliability<S: Store + Clone>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    StrictJson(request): StrictJson<ReliabilityDerivationApiRequest>,
+) -> Result<Json<ratahq_service::ReliabilitySnapshot>, ApiError> {
+    let serving = ratahq_service::ReliabilityDerivationServingRequest {
+        key: request.key,
+        declarations: request.declarations,
+        mapping_hops: request.mapping_hops,
+    };
+    let prepared = {
+        let (read, now) = state.read_for_authorized_now()?;
+        read.prepare_passport_reliability_derivation(token.expose_to_service(), serving, now)
+            .map_err(map_protected_error)?
+    };
+    let fetched = prepared.fetch().await;
+    let (read, now) = state.read_for_authorized_now()?;
+    read.finalize_passport_reliability_authorization(fetched, now)
+        .map(Json)
+        .map_err(map_protected_error)
+}
+
+/// A served room-moderation request. The caller supplies the governor-signed grouping and
+/// the projection input only; the room declaration and moderation policy are catalog-owned,
+/// and the grouping must name the authorized workload's own tenant, application, and room.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomModerationProjectionApiRequest {
+    pub room_id: ratahq_service::RoomId,
+    pub grouping: ratahq_service::RoomInfluenceGrouping,
+    pub input: ratahq_service::RoomModerationProjectionInput,
+}
+
+async fn project_passport_room_moderation<S: Store + Clone>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    StrictJson(request): StrictJson<RoomModerationProjectionApiRequest>,
+) -> Result<Json<ratahq_service::RoomModerationProjection>, ApiError> {
+    let serving = ratahq_service::RoomModerationServingRequest {
+        room_id: request.room_id,
+        grouping: request.grouping,
+        input: request.input,
+    };
+    let prepared = {
+        let (read, now) = state.read_for_authorized_now()?;
+        read.prepare_room_moderation_projection(token.expose_to_service(), serving, now)
+            .map_err(map_protected_error)?
+    };
+    let fetched = prepared.fetch().await;
+    let (read, now) = state.read_for_authorized_now()?;
+    read.finalize_room_moderation_authorization(fetched, now)
+        .map(Json)
+        .map_err(map_protected_error)
+}
+
+async fn get_dispute_state<S: Store>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    ApiPath(claim_id): ApiPath<String>,
+) -> Result<Json<ratahq_service::DisputeState>, ApiError> {
+    let prepared = {
+        let (read, now) = state.read_for_authorized_now()?;
+        read.prepare_dispute_state_read(token.expose_to_service(), &claim_id, now)
+            .map_err(map_protected_error)?
+    };
+    let fetched = prepared.fetch().await;
+    let (read, now) = state.read_for_authorized_now()?;
+    read.finalize_dispute_state_read(fetched, now)
+        .map(Json)
+        .map_err(map_protected_error)
+}
+
+async fn get_management_dispute_state<S: Store>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    ApiPath((application_id, claim_id)): ApiPath<(String, String)>,
+) -> Result<Json<ratahq_service::DisputeState>, ApiError> {
+    let prepared = {
+        let (read, now) = state.read_for_authorized_now()?;
+        read.prepare_management_dispute_state_read(
+            token.expose_to_service(),
+            &application_id,
+            &claim_id,
+            now,
+        )
+        .map_err(map_protected_error)?
+    };
+    let fetched = prepared.fetch().await;
+    let (read, now) = state.read_for_authorized_now()?;
+    read.finalize_dispute_state_read(fetched, now)
+        .map(Json)
+        .map_err(map_protected_error)
+}
+
+async fn manage_client_lifecycle<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    ApiPath(client_id): ApiPath<String>,
+    idempotency_key: IdempotencyKey,
+    StrictJson(request): StrictJson<crate::dto::ClientLifecycleRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    let command = request.into_command(idempotency_key.into_inner(), client_id);
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                service
+                    .manage_client_lifecycle(token, command, now)
+                    .await
+                    .map(CanonicalOperationResponse::from)
+                    .map_err(map_protected_error)
+            })
+        })
+        .await
+}
+
+async fn file_registration_request<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    idempotency_key: IdempotencyKey,
+    StrictJson(request): StrictJson<RegistrationFilingRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    let command = request.into_command(idempotency_key.into_inner());
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                service
+                    .file_registration_request(token, command, now)
+                    .await
+                    .map(CanonicalOperationResponse::from)
+                    .map_err(map_protected_error)
+            })
+        })
+        .await
+}
+
+async fn decide_registration_request<S: Store + 'static>(
+    state: &ConsumerAppState<S>,
+    admission: Admission,
+    token: BearerToken,
+    request_id: String,
+    decision: RegistrationDecision,
+    idempotency_key: IdempotencyKey,
+    request: RegistrationDecisionRequest,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    let command = request.into_command(idempotency_key.into_inner(), request_id, decision);
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                service
+                    .decide_registration_request(token, command, now)
+                    .await
+                    .map(CanonicalOperationResponse::from)
+                    .map_err(map_protected_error)
+            })
+        })
+        .await
+}
+
+async fn approve_registration_request<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    ApiPath(request_id): ApiPath<String>,
+    idempotency_key: IdempotencyKey,
+    StrictJson(request): StrictJson<RegistrationDecisionRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    decide_registration_request(
+        &state,
+        admission,
+        token,
+        request_id,
+        RegistrationDecision::Approve,
+        idempotency_key,
+        request,
+    )
+    .await
+}
+
+async fn refuse_registration_request<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    ApiPath(request_id): ApiPath<String>,
+    idempotency_key: IdempotencyKey,
+    StrictJson(request): StrictJson<RegistrationDecisionRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    decide_registration_request(
+        &state,
+        admission,
+        token,
+        request_id,
+        RegistrationDecision::Refuse,
+        idempotency_key,
+        request,
+    )
+    .await
+}
+
+async fn consumer_business_history<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    StrictJson(request): StrictJson<BusinessHistoryRequest>,
+) -> Result<Json<BusinessHistoryResponse>, ApiError> {
+    let filters = request.clone();
+    let (request, cursor_binding) = history_request(request, &state.history_cursor_mac)?;
+    let prepared = {
+        let (read, now) = state.read_for_authorized_now()?;
+        read.prepare_consumer_business_history(token.expose_to_service(), request, now)
+            .map_err(map_protected_error)?
+    };
+    let fetched = prepared.fetch().await;
+    let page = {
+        let (read, now) = state.read_for_authorized_now()?;
+        read.finalize_business_history_read(fetched, now)
+            .map_err(map_protected_error)?
+    };
+    if let Some((cursor_scope_digest, cursor_retention_before)) = cursor_binding {
+        validate_history_cursor_binding(&cursor_scope_digest, cursor_retention_before, &page)?;
+    }
+    let response_filters = HistoryFilters {
+        limit: filters.limit,
+        kind: filters.kind,
+        state: filters.state.as_deref(),
+        from_unix_seconds: filters.from_unix_seconds,
+        to_unix_seconds: filters.to_unix_seconds,
+        identifier: filters.identifier.as_deref(),
+    };
+    history_response(page, &state.history_cursor_mac, &response_filters)
+}
+
+async fn issue_registration_status_challenge<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    StrictJson(request): StrictJson<RegistrationStatusChallengeRequest>,
+) -> Result<Json<RegistrationStatusChallengeResponse>, ApiError> {
+    if !state.mutations_healthy()
+        || state
+            .mutations
+            .closed
+            .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Err(ApiError::DependencyUnavailable);
+    }
+    let _capacity = Arc::clone(&state.status_challenges)
+        .try_acquire_owned()
+        .map_err(|_| ApiError::TypedRefusal {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: "registration-status-capacity-exhausted",
+            detail: "status challenge capacity is exhausted".to_owned(),
+        })?;
+    let now = state.trusted_unix_now()?;
+    state
+        .registration_status
+        .issue_challenge(
+            &request.application_id,
+            &request.key_id,
+            request.verifying_key,
+            now,
+        )
+        .await
+        .map(Json)
+        .map_err(map_protected_error)
+}
+
+async fn check_registration_status<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    StrictJson(request): StrictJson<RegistrationStatusRequest>,
+) -> Result<Json<RegistrationStatusResponse>, ApiError> {
+    if !state.mutations_healthy()
+        || state
+            .mutations
+            .closed
+            .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Err(ApiError::DependencyUnavailable);
+    }
+    // Unauthenticated status checks share the same bounded slot pool as challenge
+    // issuance so public traffic cannot queue unbounded store work.
+    let _capacity = Arc::clone(&state.status_challenges)
+        .try_acquire_owned()
+        .map_err(|_| ApiError::TypedRefusal {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: "registration-status-capacity-exhausted",
+            detail: "status challenge capacity is exhausted".to_owned(),
+        })?;
+    let now = state.trusted_unix_now()?;
+    state
+        .registration_status
+        .check_status(&request.challenge_id, &request.proof, now)
+        .await
+        .map_err(map_protected_error)?
+        .ok_or_else(registration_status_not_found)
+        .map(Json)
+}
+
+fn registration_status_not_found() -> ApiError {
+    ApiError::TypedRefusal {
+        status: StatusCode::NOT_FOUND,
+        code: "registration-status-not-found",
+        detail: "registration status is unavailable in this authority context".to_owned(),
+    }
+}
+
+async fn consumer_business_history_detail<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    StrictJson(request): StrictJson<BusinessHistoryDetailRequest>,
+) -> Result<Json<BusinessHistoryDetailResponse>, ApiError> {
+    validate_history_event_id(&request.event_id)?;
+    let prepared = {
+        let (read, now) = state.read_for_authorized_now()?;
+        read.prepare_consumer_business_history_detail(
+            token.expose_to_service(),
+            &request.event_id,
+            now,
+        )
+        .map_err(map_protected_error)?
+    };
+    let fetched = prepared.fetch().await;
+    let event = {
+        let (read, now) = state.read_for_authorized_now()?;
+        read.finalize_business_history_detail_read(fetched, now)
+            .map_err(map_protected_error)?
+            .ok_or_else(history_not_found)?
+    };
+    Ok(Json(BusinessHistoryDetailResponse {
+        detail: event.summary.clone(),
+        event,
+    }))
+}
+
+async fn management_business_history<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    ApiQuery(query): ApiQuery<ManagementHistoryQuery>,
+) -> Result<Json<BusinessHistoryResponse>, ApiError> {
+    let filters = query.clone();
+    let (request, cursor_binding) = management_history_request(query, &state.history_cursor_mac)?;
+    let prepared = {
+        let (read, now) = state.read_for_authorized_now()?;
+        read.prepare_management_business_history(token.expose_to_service(), request, now)
+            .map_err(map_protected_error)?
+    };
+    let fetched = prepared.fetch().await;
+    let page = {
+        let (read, now) = state.read_for_authorized_now()?;
+        read.finalize_business_history_read(fetched, now)
+            .map_err(map_protected_error)?
+    };
+    if let Some((cursor_scope_digest, cursor_retention_before)) = cursor_binding {
+        validate_history_cursor_binding(&cursor_scope_digest, cursor_retention_before, &page)?;
+    }
+    let response_filters = HistoryFilters {
+        limit: filters.limit,
+        kind: filters.kind,
+        state: filters.state.as_deref(),
+        from_unix_seconds: filters.from_unix_seconds,
+        to_unix_seconds: filters.to_unix_seconds,
+        identifier: filters.identifier.as_deref(),
+    };
+    history_response(page, &state.history_cursor_mac, &response_filters)
+}
+
+async fn management_business_history_detail<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    ApiPath(event_id): ApiPath<String>,
+) -> Result<Json<BusinessHistoryDetailResponse>, ApiError> {
+    validate_history_event_id(&event_id)?;
+    let prepared = {
+        let (read, now) = state.read_for_authorized_now()?;
+        read.prepare_management_business_history_detail(token.expose_to_service(), &event_id, now)
+            .map_err(map_protected_error)?
+    };
+    let fetched = prepared.fetch().await;
+    let event = {
+        let (read, now) = state.read_for_authorized_now()?;
+        read.finalize_business_history_detail_read(fetched, now)
+            .map_err(map_protected_error)?
+            .ok_or_else(history_not_found)?
+    };
+    Ok(Json(BusinessHistoryDetailResponse {
+        detail: event.summary.clone(),
+        event,
+    }))
+}
+
+async fn management_clients<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+) -> Result<Json<ClientInventoryResponse>, ApiError> {
+    let (read, now) = state.read_for_authorized_now()?;
+    let inventory = read
+        .management_client_inventory(token.expose_to_service(), now)
+        .map_err(map_protected_error)?;
+    Ok(Json(ClientInventoryResponse {
+        clients: inventory.clients,
+        observed_at_unix_seconds: now,
+    }))
+}
+
+fn validate_history_event_id(event_id: &str) -> Result<(), ApiError> {
+    if !ratahq_contract::valid_history_event_id(event_id) {
+        return Err(ApiError::MalformedRequest {
+            reason: "event_id is invalid".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn history_not_found() -> ApiError {
+    ApiError::TypedRefusal {
+        status: StatusCode::NOT_FOUND,
+        code: "history-event-not-found",
+        detail: "history event is unavailable in this authority context".to_owned(),
+    }
+}
+
+async fn list_registration_requests<S: Store>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    ApiQuery(query): ApiQuery<RegistrationListQuery>,
+) -> Result<Json<ratahq_service::RegistrationRequestListView>, ApiError> {
+    let status = query.status.as_deref().unwrap_or("pending");
+    if !matches!(status, "pending" | "approved" | "refused" | "all") {
+        return Err(ApiError::MalformedRequest {
+            reason: "status must be pending, approved, refused or all".to_owned(),
+        });
+    }
+    let (read, now) = state.read_for_authorized_now()?;
+    read.registration_requests(token.expose_to_service(), status, now)
+        .await
+        .map(Json)
+        .map_err(map_protected_error)
+}
+
+async fn get_registration_request<S: Store>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    ApiPath(request_id): ApiPath<String>,
+) -> Result<Json<ratahq_service::RegistrationRequestView>, ApiError> {
+    let (read, now) = state.read_for_authorized_now()?;
+    read.registration_request(token.expose_to_service(), &request_id, now)
+        .await
+        .map(Json)
+        .map_err(map_protected_error)
+}
+
+async fn get_onboarding_operation<S: Store>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    ApiPath(operation_id): ApiPath<String>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    get_operation::<S, ratahq_service::OnboardingResult>(
+        &state,
+        &token,
+        &operation_id,
+        MANAGEMENT_SCOPE,
+    )
+    .await
+}
+
+async fn get_client_lifecycle_operation<S: Store>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    ApiPath(operation_id): ApiPath<String>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    get_operation::<S, ratahq_service::ClientLifecycleResult>(
+        &state,
+        &token,
+        &operation_id,
+        MANAGEMENT_SCOPE,
+    )
+    .await
+}
+
+async fn get_operation<S: Store, T: ratahq_service::ConsumerOperationResult>(
+    state: &ConsumerAppState<S>,
+    token: &BearerToken,
+    operation_id: &str,
+    required_scope: &str,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    if operation_id.len() != 64
+        || !operation_id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(ApiError::MalformedRequest {
+            reason: "operation_id must be 64 lowercase hexadecimal characters".to_owned(),
+        });
+    }
+    let prepared = {
+        let (read, now) = state.read_for_authorized_now()?;
+        read.prepare_consumer_operation_read::<T>(
+            token.expose_to_service(),
+            operation_id,
+            required_scope,
+            now,
+        )
+        .map_err(map_protected_error)?
+    };
+    let fetched = prepared.fetch().await;
+    let (read, now) = state.read_for_authorized_now()?;
+    read.finalize_consumer_operation_read(fetched, now)
+        .map_err(map_protected_error)?
+        .map(CanonicalOperationResponse::from)
+        .ok_or_else(operation_not_found)
+}
+
+fn operation_not_found() -> ApiError {
+    ApiError::TypedRefusal {
+        status: StatusCode::NOT_FOUND,
+        code: "operation-not-found",
+        detail: "operation is unavailable in this authority context".to_owned(),
+    }
+}
+
+fn map_token_error(error: ServiceError) -> ApiError {
+    match error {
+        ServiceError::ClientAuth(
+            ClientAuthError::InvalidEntropy
+            | ClientAuthError::EntropyCollision
+            | ClientAuthError::UnsupportedStateVersion
+            | ClientAuthError::InvalidOperation
+            | ClientAuthError::BootstrapMismatch
+            | ClientAuthError::RetentionPolicyMissing
+            | ClientAuthError::ClockRollback,
+        )
+        | ServiceError::PersistenceFailed { .. }
+        | ServiceError::PersistenceConflict { .. }
+        | ServiceError::PersistenceUnobservable { .. }
+        | ServiceError::Poisoned
+        | ServiceError::CheckpointReinstallFailed { .. }
+        | ServiceError::DurableStateUnreadable { .. } => ApiError::DependencyUnavailable,
+        ServiceError::PersistenceRetryable { .. } => ApiError::DependencyRetryable,
+        ServiceError::ClientAuth(reason @ ClientAuthError::OwnerGrantCapacity) => {
+            map_protected_client_error(reason)
+        }
+        ServiceError::ClientAuth(
+            reason @ (ClientAuthError::ReplayCapacity | ClientAuthError::TokenCapacity),
+        ) => ApiError::TypedRefusal {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: reason.code(),
+            detail: "credential issuance capacity is exhausted".to_owned(),
+        },
+        ServiceError::ClientAuth(
+            ClientAuthError::InvalidRegistration
+            | ClientAuthError::RegistrationConflict
+            | ClientAuthError::UnsupportedAssertionType
+            | ClientAuthError::UnknownClient
+            | ClientAuthError::ClientDisabled
+            | ClientAuthError::MalformedAssertion
+            | ClientAuthError::InvalidBase64
+            | ClientAuthError::InvalidHeader
+            | ClientAuthError::InvalidClaims
+            | ClientAuthError::AlgorithmMismatch
+            | ClientAuthError::KeyMismatch
+            | ClientAuthError::InvalidRegisteredKey
+            | ClientAuthError::InvalidSignature
+            | ClientAuthError::IssuerSubjectMismatch
+            | ClientAuthError::AudienceMismatch
+            | ClientAuthError::InvalidAssertionTime
+            | ClientAuthError::AssertionReplay
+            | ClientAuthError::StaleAuthentication
+            | ClientAuthError::InvalidGrant
+            | ClientAuthError::AuthorityRevoked
+            | ClientAuthError::StaleAuthority
+            | ClientAuthError::InvalidToken
+            | ClientAuthError::TokenRevoked
+            | ClientAuthError::TokenExpired
+            | ClientAuthError::ContextMismatch
+            | ClientAuthError::InsufficientScope
+            | ClientAuthError::OnboardingClosed
+            | ClientAuthError::OperationStale
+            | ClientAuthError::OwnerGrantStale
+            | ClientAuthError::LifecycleStale
+            | ClientAuthError::LifecycleEpochExhausted,
+        ) => ApiError::TypedRefusal {
+            status: StatusCode::UNAUTHORIZED,
+            code: "invalid-client",
+            detail: "client authentication refused".to_owned(),
+        },
+        ServiceError::ConsumerRefused { .. }
+        | ServiceError::GenesisRequired
+        | ServiceError::GenesisApprovalMissing
+        | ServiceError::GenesisApprovalMismatch
+        | ServiceError::GenesisCapabilityMismatch
+        | ServiceError::GenesisPublicationRevisionMismatch { .. }
+        | ServiceError::GenesisDispositionChanged
+        | ServiceError::Identity(_)
+        | ServiceError::Tenancy(_) => ApiError::TypedRefusal {
+            status: StatusCode::UNAUTHORIZED,
+            code: "invalid-client",
+            detail: "client authentication refused".to_owned(),
+        },
+        ServiceError::CustodyRefused { .. }
+        | ServiceError::StartRefused { .. }
+        | ServiceError::StateBindingInvalid { .. }
+        | ServiceError::StaleSealedState { .. } => ApiError::DependencyUnavailable,
+    }
+}
+
+fn map_protected_error(error: ServiceError) -> ApiError {
+    match error {
+        ServiceError::ClientAuth(reason) => map_protected_client_error(reason),
+        ServiceError::ConsumerRefused { code, detail } => match consumer_problem_status(code) {
+            Some(status) => ApiError::TypedRefusal {
+                status,
+                code,
+                detail,
+            },
+            None => ApiError::TypedRefusal {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                code: "request-refused",
+                detail: "request refused".to_owned(),
+            },
+        },
+        ServiceError::PersistenceFailed { .. }
+        | ServiceError::PersistenceConflict { .. }
+        | ServiceError::PersistenceUnobservable { .. }
+        | ServiceError::Poisoned
+        | ServiceError::CheckpointReinstallFailed { .. }
+        | ServiceError::DurableStateUnreadable { .. }
+        | ServiceError::StartRefused { .. } => ApiError::DependencyUnavailable,
+        ServiceError::PersistenceRetryable { .. } => ApiError::DependencyRetryable,
+        ServiceError::CustodyRefused { .. }
+        | ServiceError::StateBindingInvalid { .. }
+        | ServiceError::StaleSealedState { .. } => ApiError::DependencyUnavailable,
+        ServiceError::GenesisRequired
+        | ServiceError::GenesisApprovalMissing
+        | ServiceError::GenesisApprovalMismatch
+        | ServiceError::GenesisCapabilityMismatch
+        | ServiceError::GenesisPublicationRevisionMismatch { .. }
+        | ServiceError::GenesisDispositionChanged
+        | ServiceError::Identity(_)
+        | ServiceError::Tenancy(_) => ApiError::TypedRefusal {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: "request-refused",
+            detail: "request refused".to_owned(),
+        },
+    }
+}
+
+fn map_protected_client_error(reason: ClientAuthError) -> ApiError {
+    match reason {
+        ClientAuthError::InvalidToken
+        | ClientAuthError::TokenRevoked
+        | ClientAuthError::TokenExpired
+        | ClientAuthError::UnknownClient
+        | ClientAuthError::ClientDisabled => ApiError::InvalidAccessToken,
+        ClientAuthError::ContextMismatch => operation_not_found(),
+        ClientAuthError::OwnerGrantCapacity => ApiError::TypedRefusal {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: "owner-presentation-capacity",
+            detail: "the owner-presentation grant partition is full".to_owned(),
+        },
+        ClientAuthError::OwnerGrantStale => ApiError::TypedRefusal {
+            status: StatusCode::CONFLICT,
+            code: "owner-presentation-revision",
+            detail: "the consent revision the request expects is no longer current".to_owned(),
+        },
+        reason @ (ClientAuthError::InsufficientScope | ClientAuthError::AuthorityRevoked) => {
+            ApiError::TypedRefusal {
+                status: StatusCode::FORBIDDEN,
+                code: reason.code(),
+                detail: "operation is not authorized".to_owned(),
+            }
+        }
+        reason @ (ClientAuthError::StaleAuthority | ClientAuthError::LifecycleStale) => {
+            ApiError::TypedRefusal {
+                status: StatusCode::CONFLICT,
+                code: reason.code(),
+                detail: "workload authority is stale".to_owned(),
+            }
+        }
+        reason @ (ClientAuthError::OperationStale | ClientAuthError::RegistrationConflict) => {
+            ApiError::TypedRefusal {
+                status: StatusCode::CONFLICT,
+                code: reason.code(),
+                detail: "the request conflicts with durable authority or replay state".to_owned(),
+            }
+        }
+        reason @ (ClientAuthError::ReplayCapacity | ClientAuthError::TokenCapacity) => {
+            ApiError::TypedRefusal {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                code: reason.code(),
+                detail: "the bounded authority capacity is exhausted".to_owned(),
+            }
+        }
+        ClientAuthError::ClockRollback
+        | ClientAuthError::UnsupportedStateVersion
+        | ClientAuthError::BootstrapMismatch
+        | ClientAuthError::RetentionPolicyMissing
+        | ClientAuthError::InvalidEntropy
+        | ClientAuthError::EntropyCollision => ApiError::DependencyUnavailable,
+        reason @ (ClientAuthError::OnboardingClosed | ClientAuthError::LifecycleEpochExhausted) => {
+            ApiError::TypedRefusal {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                code: reason.code(),
+                detail: "request refused by current client authority".to_owned(),
+            }
+        }
+        ClientAuthError::InvalidRegistration
+        | ClientAuthError::UnsupportedAssertionType
+        | ClientAuthError::MalformedAssertion
+        | ClientAuthError::InvalidBase64
+        | ClientAuthError::InvalidHeader
+        | ClientAuthError::InvalidClaims
+        | ClientAuthError::AlgorithmMismatch
+        | ClientAuthError::KeyMismatch
+        | ClientAuthError::InvalidRegisteredKey
+        | ClientAuthError::InvalidSignature
+        | ClientAuthError::IssuerSubjectMismatch
+        | ClientAuthError::AudienceMismatch
+        | ClientAuthError::InvalidAssertionTime
+        | ClientAuthError::AssertionReplay
+        | ClientAuthError::InvalidGrant
+        | ClientAuthError::StaleAuthentication
+        | ClientAuthError::InvalidOperation => ApiError::TypedRefusal {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: "request-refused",
+            detail: "request refused".to_owned(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used)]
+
+    use super::*;
+
+    #[tokio::test]
+    async fn history_cursor_mac_is_stable_across_service_restarts_and_router_adapters() {
+        let first = crate::test_support::initialized_service_at(1_700_000_000).await;
+        let second = crate::test_support::initialized_service_at(1_700_000_001).await;
+        let first_mac = first.consumer_history_cursor_mac();
+        let second_mac = second.consumer_history_cursor_mac();
+        assert_eq!(
+            first_mac.tag(b"history-test"),
+            second_mac.tag(b"history-test")
+        );
+
+        let first_state = ConsumerAppState::for_test(
+            first,
+            crate::test_support::PUBLIC_ISSUER,
+            std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1_700_000_000)),
+            SERVICE_LOCK_WAIT,
+        )
+        .expect("first adapter");
+        let second_state = ConsumerAppState::for_test(
+            second,
+            crate::test_support::PUBLIC_ISSUER,
+            std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1_700_000_001)),
+            SERVICE_LOCK_WAIT,
+        )
+        .expect("second adapter");
+        assert_eq!(
+            first_state.history_cursor_mac.tag(b"adapter-test"),
+            second_state.history_cursor_mac.tag(b"adapter-test")
+        );
+
+        let scope = ratahq_store::HistoryScope::Tenant {
+            tenant_id: "tenant-http-management".to_owned(),
+        };
+        let cursor = encode_history_cursor(
+            Some(2),
+            3,
+            1_600_000_000,
+            &scope,
+            &first_state.history_cursor_mac,
+            &HistoryFilters {
+                limit: Some(DEFAULT_HISTORY_LIMIT),
+                ..HistoryFilters::default()
+            },
+        )
+        .expect("cursor encoding")
+        .expect("cursor boundary");
+        assert_eq!(
+            decode_history_cursor(
+                Some(&cursor),
+                &second_state.history_cursor_mac,
+                &HistoryFilters {
+                    limit: Some(DEFAULT_HISTORY_LIMIT),
+                    ..HistoryFilters::default()
+                },
+            )
+            .expect("cursor remains valid after restart")
+            .0,
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn history_cursor_accepts_natural_retention_advance_but_not_rollback() {
+        let scope = ratahq_store::HistoryScope::Tenant {
+            tenant_id: "tenant-http-management".to_owned(),
+        };
+        let page_at_mint = BusinessHistoryPageView {
+            events: Vec::new(),
+            next_cursor_position: Some(2),
+            upper_revision: 3,
+            retention_before_unix_seconds: 1_700_000_000,
+            scope: scope.clone(),
+        };
+        let page_one_second_later = BusinessHistoryPageView {
+            retention_before_unix_seconds: 1_700_000_001,
+            ..page_at_mint.clone()
+        };
+        let scope_digest = history_scope_digest(&scope).expect("scope digest");
+
+        validate_history_cursor_binding(
+            &scope_digest,
+            page_at_mint.retention_before_unix_seconds,
+            &page_one_second_later,
+        )
+        .expect("the current retention cutoff may advance between pages");
+
+        let page_with_older_cutoff = BusinessHistoryPageView {
+            retention_before_unix_seconds: 1_699_999_999,
+            ..page_at_mint
+        };
+        assert!(matches!(
+            validate_history_cursor_binding(&scope_digest, 1_700_000_000, &page_with_older_cutoff,),
+            Err(ApiError::MalformedRequest { .. })
+        ));
+    }
+
+    fn assert_client_mapping(
+        reason: ClientAuthError,
+        token: (StatusCode, &'static str),
+        protected: (StatusCode, &'static str),
+    ) {
+        assert_eq!(
+            map_token_error(ServiceError::ClientAuth(reason.clone())).status_and_code(),
+            token,
+            "token mapping for {}",
+            reason.code()
+        );
+        assert_eq!(
+            map_protected_error(ServiceError::ClientAuth(reason.clone())).status_and_code(),
+            protected,
+            "protected mapping for {}",
+            reason.code()
+        );
+        for (status, code) in [token, protected] {
+            assert_eq!(consumer_problem_status(code), Some(status));
+        }
+    }
+
+    #[test]
+    fn credential_existence_failures_collapse_to_non_enumerating_codes() {
+        for reason in [
+            ClientAuthError::UnknownClient,
+            ClientAuthError::ClientDisabled,
+            ClientAuthError::InvalidSignature,
+            ClientAuthError::AssertionReplay,
+        ] {
+            assert_eq!(
+                map_token_error(ServiceError::ClientAuth(reason)).status_and_code(),
+                (StatusCode::UNAUTHORIZED, "invalid-client")
+            );
+        }
+        assert_eq!(
+            map_token_error(ServiceError::ClientAuth(ClientAuthError::UnknownClient)),
+            map_token_error(ServiceError::ConsumerRefused {
+                code: "application-not-active",
+                detail: "must not reveal registered state".to_owned(),
+            })
+        );
+        for reason in [
+            ClientAuthError::InvalidToken,
+            ClientAuthError::TokenRevoked,
+            ClientAuthError::TokenExpired,
+        ] {
+            assert_eq!(
+                map_protected_error(ServiceError::ClientAuth(reason)).status_and_code(),
+                (StatusCode::UNAUTHORIZED, "invalid-token")
+            );
+        }
+    }
+
+    #[test]
+    fn every_client_auth_error_has_an_exact_safe_consumer_mapping() {
+        use ClientAuthError as C;
+        let invalid_client = (StatusCode::UNAUTHORIZED, "invalid-client");
+        let dependency = (StatusCode::SERVICE_UNAVAILABLE, "dependency-unavailable");
+        let invalid_token = (StatusCode::UNAUTHORIZED, "invalid-token");
+        let request_refused = (StatusCode::UNPROCESSABLE_ENTITY, "request-refused");
+        for reason in [
+            C::InvalidRegistration,
+            C::UnsupportedAssertionType,
+            C::MalformedAssertion,
+            C::InvalidBase64,
+            C::InvalidHeader,
+            C::InvalidClaims,
+            C::AlgorithmMismatch,
+            C::KeyMismatch,
+            C::InvalidRegisteredKey,
+            C::InvalidSignature,
+            C::IssuerSubjectMismatch,
+            C::AudienceMismatch,
+            C::InvalidAssertionTime,
+            C::AssertionReplay,
+            C::InvalidGrant,
+        ] {
+            assert_client_mapping(reason, invalid_client, request_refused);
+        }
+        for reason in [C::OnboardingClosed, C::LifecycleEpochExhausted] {
+            let protected = (StatusCode::UNPROCESSABLE_ENTITY, reason.code());
+            assert_client_mapping(reason, invalid_client, protected);
+        }
+        assert_client_mapping(C::InvalidOperation, dependency, request_refused);
+        assert_client_mapping(
+            C::RegistrationConflict,
+            invalid_client,
+            (StatusCode::CONFLICT, C::RegistrationConflict.code()),
+        );
+        for reason in [
+            C::UnknownClient,
+            C::ClientDisabled,
+            C::InvalidToken,
+            C::TokenRevoked,
+            C::TokenExpired,
+        ] {
+            assert_client_mapping(reason, invalid_client, invalid_token);
+        }
+        assert_client_mapping(
+            C::ContextMismatch,
+            invalid_client,
+            (StatusCode::NOT_FOUND, "operation-not-found"),
+        );
+        for reason in [C::InsufficientScope, C::AuthorityRevoked] {
+            let protected = (StatusCode::FORBIDDEN, reason.code());
+            assert_client_mapping(reason, invalid_client, protected);
+        }
+        assert_client_mapping(C::StaleAuthentication, invalid_client, request_refused);
+        for reason in [C::StaleAuthority, C::LifecycleStale] {
+            let protected = (StatusCode::CONFLICT, reason.code());
+            assert_client_mapping(reason, invalid_client, protected);
+        }
+        assert_client_mapping(
+            C::OperationStale,
+            invalid_client,
+            (StatusCode::CONFLICT, C::OperationStale.code()),
+        );
+        for reason in [C::ReplayCapacity, C::TokenCapacity] {
+            let capacity = (StatusCode::TOO_MANY_REQUESTS, reason.code());
+            assert_client_mapping(reason, capacity, capacity);
+        }
+        for reason in [
+            C::InvalidEntropy,
+            C::EntropyCollision,
+            C::UnsupportedStateVersion,
+            C::BootstrapMismatch,
+            C::RetentionPolicyMissing,
+            C::ClockRollback,
+        ] {
+            assert_client_mapping(reason, dependency, dependency);
+        }
+    }
+
+    #[test]
+    fn consumer_refusal_codes_are_registered_or_collapse_fail_closed() {
+        let exact = map_protected_error(ServiceError::ConsumerRefused {
+            code: "engine-empty-anchor-set",
+            detail: "specific safe detail".to_owned(),
+        });
+        assert_eq!(
+            exact.status_and_code(),
+            (StatusCode::UNPROCESSABLE_ENTITY, "engine-empty-anchor-set")
+        );
+        let unknown = map_protected_error(ServiceError::ConsumerRefused {
+            code: "future-unreviewed-code",
+            detail: "must not become public".to_owned(),
+        });
+        assert_eq!(
+            unknown.status_and_code(),
+            (StatusCode::UNPROCESSABLE_ENTITY, "request-refused")
+        );
+        assert!(!unknown.to_string().contains("must not become public"));
+    }
+
+    #[test]
+    fn reachable_service_error_groups_have_exact_registered_mappings() {
+        for error in [
+            ServiceError::PersistenceFailed {
+                detail: "x".to_owned(),
+            },
+            ServiceError::PersistenceConflict {
+                detail: "x".to_owned(),
+            },
+            ServiceError::PersistenceUnobservable {
+                detail: "x".to_owned(),
+            },
+            ServiceError::Poisoned,
+            ServiceError::DurableStateUnreadable {
+                detail: "x".to_owned(),
+            },
+            ServiceError::StartRefused {
+                detail: "x".to_owned(),
+            },
+            ServiceError::CustodyRefused {
+                detail: "x".to_owned(),
+            },
+            ServiceError::StateBindingInvalid {
+                detail: "x".to_owned(),
+            },
+            ServiceError::StaleSealedState {
+                detail: "x".to_owned(),
+            },
+        ] {
+            assert_eq!(
+                map_protected_error(error).status_and_code(),
+                (StatusCode::SERVICE_UNAVAILABLE, "dependency-unavailable")
+            );
+        }
+        for error in [
+            ServiceError::GenesisRequired,
+            ServiceError::GenesisApprovalMissing,
+            ServiceError::GenesisApprovalMismatch,
+            ServiceError::GenesisCapabilityMismatch,
+            ServiceError::GenesisDispositionChanged,
+        ] {
+            assert_eq!(
+                map_protected_error(error).status_and_code(),
+                (StatusCode::UNPROCESSABLE_ENTITY, "request-refused")
+            );
+        }
+    }
+
+    /// A write proven not to have taken effect keeps the registered public problem
+    /// (`503 dependency-unavailable`, same generic detail) and adds `Retry-After`; every other
+    /// dependency failure stays header-free, because it does not prove the effect is absent.
+    #[test]
+    fn proven_absent_writes_are_retryable_503_with_retry_after() {
+        for mapped in [
+            map_protected_error(ServiceError::PersistenceRetryable {
+                detail: "driver detail must not escape".to_owned(),
+            }),
+            map_token_error(ServiceError::PersistenceRetryable {
+                detail: "driver detail must not escape".to_owned(),
+            }),
+        ] {
+            assert!(matches!(mapped, ApiError::DependencyRetryable));
+            assert_eq!(
+                mapped.status_and_code(),
+                (StatusCode::SERVICE_UNAVAILABLE, "dependency-unavailable")
+            );
+            assert_eq!(
+                consumer_problem_status("dependency-unavailable"),
+                Some(StatusCode::SERVICE_UNAVAILABLE)
+            );
+            assert_eq!(
+                mapped.to_string(),
+                ApiError::DependencyUnavailable.to_string()
+            );
+            let response = mapped.into_response();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(axum::http::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok()),
+                Some(crate::error::RETRY_AFTER_SECONDS)
+            );
+        }
+        for ambiguous in [
+            ServiceError::PersistenceUnobservable {
+                detail: "x".to_owned(),
+            },
+            ServiceError::PersistenceConflict {
+                detail: "x".to_owned(),
+            },
+            ServiceError::Poisoned,
+        ] {
+            let response = map_protected_error(ambiguous).into_response();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(
+                response
+                    .headers()
+                    .get(axum::http::header::RETRY_AFTER)
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn history_cursor_is_opaque_and_filter_bound() {
+        let mac = crate::test_support::initialized_service_at(1_700_000_000)
+            .await
+            .consumer_history_cursor_mac();
+        let scope = ratahq_store::HistoryScope::Workload {
+            client_id: "client-test".to_owned(),
+            application_id: "application-test".to_owned(),
+            tenant_id: "tenant-test".to_owned(),
+        };
+        let filters = HistoryFilters {
+            limit: Some(50),
+            kind: Some(ratahq_store::BusinessEventKind::ClaimSubmitted),
+            state: Some("active"),
+            from_unix_seconds: Some(10),
+            to_unix_seconds: Some(20),
+            identifier: Some("claim-7"),
+        };
+        let cursor = encode_history_cursor(Some(7), 11, 1_700_000_000, &scope, &mac, &filters)
+            .expect("cursor encoding")
+            .expect("next page cursor");
+        assert!(!cursor.contains("claim-7"));
+        assert_eq!(
+            decode_history_cursor(Some(&cursor), &mac, &filters,).expect("matching filters"),
+            (
+                Some(7),
+                Some(11),
+                Some(history_scope_digest(&scope).expect("scope digest")),
+                Some(1_700_000_000),
+            )
+        );
+        assert!(matches!(
+            decode_history_cursor(
+                Some(&cursor),
+                &mac,
+                &HistoryFilters {
+                    state: Some("disputed"),
+                    ..filters
+                },
+            ),
+            Err(ApiError::MalformedRequest { .. })
+        ));
+        let mut forged = serde_json::from_slice::<serde_json::Value>(
+            &URL_SAFE_NO_PAD.decode(&cursor).expect("cursor bytes"),
+        )
+        .expect("cursor object");
+        forged["position"] = serde_json::json!(8);
+        let forged = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&forged).expect("cursor json"));
+        assert!(matches!(
+            decode_history_cursor(Some(&forged), &mac, &filters,),
+            Err(ApiError::MalformedRequest { .. })
+        ));
+        let mut stale = serde_json::from_slice::<serde_json::Value>(
+            &URL_SAFE_NO_PAD.decode(&cursor).expect("cursor bytes"),
+        )
+        .expect("cursor object");
+        stale["retention_before_unix_seconds"] = serde_json::json!(1_700_000_001);
+        let stale = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&stale).expect("cursor json"));
+        assert!(matches!(
+            decode_history_cursor(Some(&stale), &mac, &filters,),
+            Err(ApiError::MalformedRequest { .. })
+        ));
+        let decoded = decode_history_cursor(Some(&cursor), &mac, &filters).expect("decode cursor");
+        let other_scope = ratahq_store::HistoryScope::Workload {
+            client_id: "client-other".to_owned(),
+            application_id: "application-other".to_owned(),
+            tenant_id: "tenant-other".to_owned(),
+        };
+        assert_ne!(
+            decoded.2,
+            Some(history_scope_digest(&other_scope).expect("other scope digest"))
+        );
+    }
+
+    #[tokio::test]
+    async fn history_response_never_emits_a_cursor_without_a_page_boundary() {
+        let page = BusinessHistoryPageView {
+            events: Vec::new(),
+            next_cursor_position: None,
+            upper_revision: 0,
+            retention_before_unix_seconds: 1_700_000_000,
+            scope: ratahq_store::HistoryScope::Tenant {
+                tenant_id: "tenant-test".to_owned(),
+            },
+        };
+        let Json(response) = history_response(
+            page,
+            &crate::test_support::initialized_service_at(1_700_000_000)
+                .await
+                .consumer_history_cursor_mac(),
+            &HistoryFilters::default(),
+        )
+        .expect("empty history response");
+        assert_eq!(response.next_cursor, None);
+        assert!(!response.has_more);
+    }
+}

@@ -1,0 +1,95 @@
+{
+  "started_at": "2026-10-24T03:17:53.366195+00:00",
+  "source_commit": "d3532386a84e65029f84789bcdd7de33e1560792",
+  "checks": [
+    {
+      "name": "clippy",
+      "command": [
+        "cargo",
+        "clippy",
+        "--locked",
+        "-p",
+        "ratahq-service",
+        "-p",
+        "ratahq-api",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "state": "completed",
+      "started_at": "2026-10-24T03:17:53.368074+00:00",
+      "pid": 274230,
+      "returncode": 0,
+      "finished_at": "2026-10-24T03:19:01.065483+00:00"
+    },
+    {
+      "name": "shared-decode-ordinary",
+      "command": [
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "-p",
+        "ratahq-api"
+      ],
+      "state": "completed",
+      "started_at": "2026-10-24T03:19:01.065805+00:00",
+      "pid": 276150,
+      "returncode": 0,
+      "finished_at": "2026-10-24T03:20:46.704117+00:00",
+      "binary": "/workspace/scratch/rootcause-binaries/shared-decode-ordinary",
+      "sha256": "44dcef6ea7b82d1c7786112f36e73668834ffd8c0e8b51a2caf76cfa612d4eb0"
+    },
+    {
+      "name": "shared-decode-profile",
+      "command": [
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "-p",
+        "ratahq-api"
+      ],
+      "state": "completed",
+      "started_at": "2026-10-24T03:20:46.777825+00:00",
+      "pid": 276350,
+      "returncode": 0,
+      "finished_at": "2026-10-24T03:22:43.929143+00:00",
+      "binary": "/workspace/scratch/rootcause-binaries/shared-decode-profile",
+      "sha256": "884481b4bdfce2d0cef52d1bcc75beaf0dc80c96f13a403cd7150b4b9db1b0da"
+    },
+    {
+      "name": "ordinary-exploratory",
+      "command": [
+        "/workspace/scratch/write-measurement-venv/bin/python",
+        "scripts/production-consumer/benchmark-concurrency.py",
+        "--before",
+        "/workspace/scratch/write-profile-binaries/current-3-ordinary",
+        "--after",
+        "/workspace/scratch/rootcause-binaries/shared-decode-ordinary",
+        "--cases",
+        "read:8,read:32,write:32,mix:8,mix:32",
+        "--requests",
+        "1000",
+        "--repetitions",
+        "4",
+        "--stable-statistics",
+        "--seed-claims",
+        "256",
+        "--read-limit",
+        "64",
+        "--output",
+        "/workspace/scratch/rootcause-shared-decode-exploratory.json",
+        "--build-settings",
+        "Matched Rust1.97.1 release locked no flags stripnone; current20511 vs shared pure read-flight decode; default61 cadence default4workers writer3; analyzed256seed fixed64rows; fourABBApairs; no builds during timing"
+      ],
+      "state": "completed",
+      "started_at": "2026-10-24T03:22:44.921308+00:00",
+      "pid": 276521,
+      "returncode": 0,
+      "finished_at": "2026-10-24T03:28:27.506153+00:00"
+    }
+  ],
+  "finished_at": "2026-10-24T03:28:27.506628+00:00"
+}

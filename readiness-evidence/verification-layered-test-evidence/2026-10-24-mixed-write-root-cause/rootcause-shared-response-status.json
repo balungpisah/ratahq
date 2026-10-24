@@ -1,0 +1,140 @@
+{
+  "started_at": "2026-10-24T03:33:04.429687+00:00",
+  "checks": [
+    {
+      "name": "format",
+      "command": [
+        "cargo",
+        "fmt",
+        "--all"
+      ],
+      "state": "completed",
+      "started_at": "2026-10-24T03:33:04.429732+00:00",
+      "pid": 289433,
+      "returncode": 0,
+      "finished_at": "2026-10-24T03:33:05.674482+00:00"
+    },
+    {
+      "name": "tests",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "ratahq-service",
+        "-p",
+        "ratahq-api",
+        "--lib"
+      ],
+      "state": "completed",
+      "started_at": "2026-10-24T03:33:05.674931+00:00",
+      "pid": 289444,
+      "returncode": 0,
+      "finished_at": "2026-10-24T03:33:47.247055+00:00"
+    },
+    {
+      "name": "clippy",
+      "command": [
+        "cargo",
+        "clippy",
+        "--locked",
+        "-p",
+        "ratahq-service",
+        "-p",
+        "ratahq-api",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "state": "completed",
+      "started_at": "2026-10-24T03:33:47.247670+00:00",
+      "pid": 290603,
+      "returncode": 0,
+      "finished_at": "2026-10-24T03:33:58.417613+00:00"
+    },
+    {
+      "name": "commit",
+      "command": [
+        "git",
+        "commit",
+        "-m",
+        "perf(api): serialize authorized shared projections without deep copies"
+      ],
+      "state": "completed",
+      "started_at": "2026-10-24T03:33:58.426688+00:00",
+      "pid": 290705,
+      "returncode": 0,
+      "finished_at": "2026-10-24T03:33:58.441642+00:00"
+    },
+    {
+      "name": "shared-response-ordinary",
+      "command": [
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "-p",
+        "ratahq-api"
+      ],
+      "state": "completed",
+      "started_at": "2026-10-24T03:33:58.444263+00:00",
+      "pid": 290717,
+      "returncode": 0,
+      "finished_at": "2026-10-24T03:35:46.231394+00:00",
+      "binary": "/workspace/scratch/rootcause-binaries/shared-response-ordinary",
+      "sha256": "e2300b09cfd6577e68e1df93f6ec91ff5b0884b939bfba6df549999a9200477c"
+    },
+    {
+      "name": "shared-response-profile",
+      "command": [
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "-p",
+        "ratahq-api"
+      ],
+      "state": "completed",
+      "started_at": "2026-10-24T03:35:46.266175+00:00",
+      "pid": 290863,
+      "returncode": 0,
+      "finished_at": "2026-10-24T03:37:30.529648+00:00",
+      "binary": "/workspace/scratch/rootcause-binaries/shared-response-profile",
+      "sha256": "16dd60dc151be47666910d0c7a5f0f02069bd9348fc0407aa2215d06b1b7ee8d"
+    },
+    {
+      "name": "ordinary-exploratory",
+      "command": [
+        "/workspace/scratch/write-measurement-venv/bin/python",
+        "scripts/production-consumer/benchmark-concurrency.py",
+        "--before",
+        "/workspace/scratch/write-profile-binaries/current-3-ordinary",
+        "--after",
+        "/workspace/scratch/rootcause-binaries/shared-response-ordinary",
+        "--cases",
+        "read:8,read:32,write:32,mix:8,mix:32",
+        "--requests",
+        "1000",
+        "--repetitions",
+        "4",
+        "--stable-statistics",
+        "--seed-claims",
+        "256",
+        "--read-limit",
+        "64",
+        "--output",
+        "/workspace/scratch/rootcause-shared-response-exploratory.json",
+        "--build-settings",
+        "Matched Rust1.97.1 release locked no flags stripnone; current20511 vs perflight raw/puredecode plus shared HTTP release; default61 cadence worker4 writer3; analyzed256seed fixed64row; fourfreshABBApairs; no builds during timing"
+      ],
+      "state": "completed",
+      "started_at": "2026-10-24T03:37:31.409520+00:00",
+      "pid": 291014,
+      "returncode": 0,
+      "finished_at": "2026-10-24T03:43:36.800295+00:00"
+    }
+  ],
+  "source_commit": "26f5d3c10752914d7f8cb81b8eae823e73e425d0",
+  "finished_at": "2026-10-24T03:43:36.801194+00:00"
+}

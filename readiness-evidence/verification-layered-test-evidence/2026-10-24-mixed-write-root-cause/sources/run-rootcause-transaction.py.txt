@@ -1,0 +1,34 @@
+import datetime,hashlib,json,os,shutil,subprocess
+from pathlib import Path
+root=Path('/workspace/ratahq');scratch=Path('/workspace/scratch');binary=scratch/'rootcause-binaries/transaction-profile'
+env=os.environ.copy();env.pop('CARGO_ENCODED_RUSTFLAGS',None)
+env.update(PATH='/workspace/.ratahq-env/cargo/bin:'+env['PATH'],CARGO_HOME='/workspace/.ratahq-env/cargo',RUSTUP_HOME='/workspace/.ratahq-env/rustup',RUSTFLAGS='--cfg ratahq_write_path_profile',CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP='none',CARGO_BUILD_JOBS='2',CARGO_TARGET_DIR='/workspace/scratch/ratahq-debt-profiler-target')
+status={'started_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'source_commit':subprocess.check_output(['git','rev-parse','HEAD'],cwd=root,text=True).strip(),'checks':[]}
+path=scratch/'rootcause-transaction-status.json'
+commands=[('build',['cargo','build','--release','--locked','-p','ratahq-api'],root/'engine'),
+ ('profile',['/workspace/scratch/write-measurement-venv/bin/python','scripts/production-consumer/profile-concurrency.py','--candidate',str(binary),
+ '--cases','write:32,mix:8,mix:32','--requests','1000','--repetitions','2','--stable-statistics','--seed-claims','256','--read-limit','64','--output',str(scratch/'rootcause-transaction.json'),
+ '--build-settings','Default61 cadence current Rust1.97.1 release locked write cfg plus API queue/wake and PG transaction phases; profiling acquire+borrowed-BEGIN qualification; analyzed256seed fixed64row; no competing builds'],root)]
+for name,command,cwd in commands:
+ entry={'name':name,'command':command,'started_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'state':'running'};status['checks'].append(entry)
+ if name=='profile':
+  for k in ['DOCKER_HOST','DOCKER_CONTEXT','DOCKER_TLS','DOCKER_TLS_VERIFY','DOCKER_CERT_PATH']:env.pop(k,None)
+  env.pop('RUSTFLAGS',None)
+ print('START '+name,flush=True)
+ with (scratch/('rootcause-transaction-'+name+'.log')).open('w') as log:
+  child=subprocess.Popen(command,cwd=cwd,env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT);entry['pid']=child.pid;path.write_text(json.dumps(status,indent=2)+'\n');code=child.wait()
+ entry.update(returncode=code,state='completed',finished_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
+ if code==0 and name=='build':
+  assert not binary.exists();shutil.copy2(scratch/'ratahq-debt-profiler-target/release/ratahq-api',binary);binary.chmod(0o500);entry.update(binary=str(binary),sha256=hashlib.sha256(binary.read_bytes()).hexdigest())
+  with (scratch/'rootcause-transaction-memory-advice.json').open('w') as f:
+   advised=0
+   for p in (scratch/'ratahq-debt-profiler-target').rglob('*'):
+    if p.is_file():
+     try:
+      with p.open('rb') as artifact:os.posix_fadvise(artifact.fileno(),0,0,os.POSIX_FADV_DONTNEED)
+      advised+=p.stat().st_size
+     except OSError:pass
+   json.dump({'action':'Own Cargo file-cache advice only; no deletions','bytes_advised':advised,'memory_current':Path('/sys/fs/cgroup/memory.current').read_text().strip()},f,indent=2)
+ path.write_text(json.dumps(status,indent=2)+'\n');print('END '+name+' '+str(code),flush=True)
+ if code:break
+status['finished_at']=datetime.datetime.now(datetime.timezone.utc).isoformat();path.write_text(json.dumps(status,indent=2)+'\n')

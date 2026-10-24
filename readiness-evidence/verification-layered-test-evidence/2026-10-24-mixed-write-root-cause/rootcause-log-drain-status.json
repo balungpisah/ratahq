@@ -1,0 +1,28 @@
+{
+  "started_at": "2026-10-24T03:58:33.102126+00:00",
+  "command": [
+    "/workspace/scratch/write-measurement-venv/bin/python",
+    "/workspace/scratch/benchmark-log-drain.py",
+    "--candidate",
+    "/workspace/scratch/write-profile-binaries/current-3-ordinary",
+    "--cases",
+    "mix:8,mix:32",
+    "--requests",
+    "1000",
+    "--repetitions",
+    "4",
+    "--stable-statistics",
+    "--seed-claims",
+    "256",
+    "--read-limit",
+    "64",
+    "--output",
+    "/workspace/scratch/rootcause-log-drain.json",
+    "--build-settings",
+    "Same ordinary20511 API and PythonHTTP clients; only normal sanitized Python stderr collector vs independent cat to devnull; discard diagnostic losesstderr evidence explicitly; order normal/discard/discard/normal; analyzed256seed fixed64row; no builds"
+  ],
+  "state": "completed",
+  "pid": 300758,
+  "returncode": 0,
+  "finished_at": "2026-10-24T03:59:40.985898+00:00"
+}
