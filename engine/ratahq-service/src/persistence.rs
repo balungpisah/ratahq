@@ -1281,17 +1281,6 @@ impl<S: Store> ReadAuthority<S> {
         fetched: FetchedPassportRead<S>,
         now: u64,
     ) -> Result<crate::consumer::PassportProjection, ServiceError> {
-        self.finalize_shared_passport_read(fetched, now)
-            .map(Arc::unwrap_or_clone)
-    }
-
-    /// Reauthorize and release immutable data without a per-caller deep copy.
-    /// The owned-result method above retains its existing interface for service callers.
-    pub fn finalize_shared_passport_read(
-        &self,
-        fetched: FetchedPassportRead<S>,
-        now: u64,
-    ) -> Result<Arc<crate::consumer::PassportProjection>, ServiceError> {
         self.authorize_fetched_passport_read(&fetched, now)?;
         let FetchedPassportRead {
             prepared,
@@ -1321,9 +1310,8 @@ impl<S: Store> ReadAuthority<S> {
                 &prepared.query,
                 &raw.page,
                 true,
-            )
-            .map(Arc::new),
-            None => projection,
+            ),
+            None => projection.map(Arc::unwrap_or_clone),
         }
     }
 

@@ -1318,12 +1318,12 @@ async fn get_passport_projection<S: Store>(
     profile.mark("catch-up");
     let projection = {
         let (read, now) = state.read_for_authorized_now()?;
-        read.finalize_shared_passport_read(fetched, now)
+        read.finalize_passport_read(fetched, now)
             .map_err(map_protected_error)?
     };
     #[cfg(ratahq_write_path_profile)]
     profile.mark("finalize");
-    let response = Json(projection.as_ref()).into_response();
+    let response = Json(projection).into_response();
     #[cfg(ratahq_write_path_profile)]
     profile.mark("serialize");
     Ok(response)
