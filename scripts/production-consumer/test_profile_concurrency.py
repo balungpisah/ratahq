@@ -13,6 +13,15 @@ SPEC.loader.exec_module(P)
 
 
 class CollectorTests(unittest.TestCase):
+    def test_explain_conditions_and_outputs_are_never_retained(self):
+        source = {"Node Type": "Index Scan", "Relation Name": "operations", "Plan Rows": 1,
+                  "Index Cond": "secret-bindings", "Filter": "secret-filter", "Output": ["secret-output"],
+                  "Plans": [{"Node Type": "Result", "Plan Width": 8, "One-Time Filter": "secret-once"}]}
+        sanitized = P.sanitize_plan(source)
+        self.assertEqual(sanitized["Plan Rows"], 1)
+        self.assertEqual(sanitized["Plans"], [{"Node Type": "Result", "Plan Width": 8}])
+        self.assertNotIn("secret", json.dumps(sanitized))
+
     def test_cli_self_test_requires_no_disposable_database(self):
         result = subprocess.run([sys.executable, str(Path(__file__).with_name("profile-concurrency.py")),
                                  "--self-test"], capture_output=True, text=True, timeout=15)
