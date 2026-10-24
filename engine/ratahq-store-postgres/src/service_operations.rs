@@ -451,55 +451,24 @@ async fn journal_snapshot_replacement(
                 .iter()
                 .any(|(record, _)| record.projection.is_some()) =>
         {
-            let event_json = to_json(&event)?;
-            if records.len() == 1
-                && sqlx::query_scalar::<_, bool>(include_str!("fresh_projection.sql"))
-                    .bind(operator)
-                    .bind(first)
-                    .bind(recorded_at)
-                    .bind(&event_json)
-                    .bind(history_retention_before)
-                    .bind(
-                        i64::try_from(MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT).map_err(|_| {
-                            StoreError::Backend {
-                                reason:
-                                    "business history purge bound is not PostgreSQL-representable"
-                                        .to_owned(),
-                            }
-                        })?,
-                    )
-                    .fetch_one(&mut *connection)
-                    .await?
-            {
-                return Ok(());
-            }
-            sqlx::query(
-                r#"WITH purged_history AS (
-                    DELETE FROM business_history WHERE ctid IN (
-                        SELECT ctid FROM business_history WHERE operator_principal = $1
-                        AND recorded_at_unix_seconds < $6
-                        ORDER BY recorded_at_unix_seconds, event_position LIMIT $7)),
-                appended AS (
-                    INSERT INTO journal ("sequence", recorded_at_unix_seconds, event)
-                    SELECT COALESCE(MAX("sequence"), 0) + 1, $4, $5 FROM journal)
-                SELECT contribution_projection_apply($1, $2, $3)"#,
-            )
-            .bind(operator)
-            .bind(first)
-            .bind(last)
-            .bind(recorded_at)
-            .bind(event_json)
-            .bind(history_retention_before)
-            .bind(
-                i64::try_from(MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT).map_err(|_| {
-                    StoreError::Backend {
+            let update = ProjectionUpdate {
+                operator,
+                first: *first,
+                last: *last,
+                recorded_at,
+                event: to_json(&event)?,
+                history_retention_before,
+                purge_limit: i64::try_from(MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT).map_err(
+                    |_| StoreError::Backend {
                         reason: "business history purge bound is not PostgreSQL-representable"
                             .to_owned(),
-                    }
-                })?,
-            )
-            .execute(connection)
-            .await?;
+                    },
+                )?,
+            };
+            if records.len() == 1 && update.try_fresh(connection).await? {
+                return Ok(());
+            }
+            update.general(connection).await?;
             Ok(())
         }
         _ => {
@@ -528,6 +497,98 @@ async fn journal_snapshot_replacement(
             .await?;
             Ok(())
         }
+    }
+}
+
+struct ProjectionUpdate<'a> {
+    operator: &'a str,
+    first: i64,
+    last: i64,
+    recorded_at: i64,
+    event: serde_json::Value,
+    history_retention_before: Option<i64>,
+    purge_limit: i64,
+}
+
+impl ProjectionUpdate<'_> {
+    async fn fresh(&self, connection: &mut PgConnection) -> Result<bool, AttemptError> {
+        Ok(sqlx::query_scalar(include_str!("fresh_projection.sql"))
+            .bind(self.operator)
+            .bind(self.first)
+            .bind(self.recorded_at)
+            .bind(&self.event)
+            .bind(self.history_retention_before)
+            .bind(self.purge_limit)
+            .fetch_one(connection)
+            .await?)
+    }
+
+    async fn general(&self, connection: &mut PgConnection) -> Result<(), AttemptError> {
+        sqlx::query(
+            r#"WITH purged_history AS (
+                DELETE FROM business_history WHERE ctid IN (
+                    SELECT ctid FROM business_history WHERE operator_principal = $1
+                    AND recorded_at_unix_seconds < $6
+                    ORDER BY recorded_at_unix_seconds, event_position LIMIT $7)),
+            appended AS (
+                INSERT INTO journal ("sequence", recorded_at_unix_seconds, event)
+                SELECT COALESCE(MAX("sequence"), 0) + 1, $4, $5 FROM journal)
+            SELECT contribution_projection_apply($1, $2, $3)"#,
+        )
+        .bind(self.operator)
+        .bind(self.first)
+        .bind(self.last)
+        .bind(self.recorded_at)
+        .bind(&self.event)
+        .bind(self.history_retention_before)
+        .bind(self.purge_limit)
+        .execute(connection)
+        .await?;
+        Ok(())
+    }
+
+    #[cfg(not(ratahq_test_projection_parity))]
+    async fn try_fresh(&self, connection: &mut PgConnection) -> Result<bool, AttemptError> {
+        self.fresh(connection).await
+    }
+
+    #[cfg(ratahq_test_projection_parity)]
+    async fn try_fresh(&self, connection: &mut PgConnection) -> Result<bool, AttemptError> {
+        use sqlx::Connection;
+
+        // Both trials start from the same state; neither can publish a second journal entry.
+        let mut trial = connection.begin().await?;
+        if !self.fresh(&mut trial).await? {
+            trial.rollback().await?;
+            return Ok(false);
+        }
+        let fast = self.state(&mut trial).await?;
+        trial.rollback().await?;
+
+        let mut trial = connection.begin().await?;
+        self.general(&mut trial).await?;
+        let general = self.state(&mut trial).await?;
+        trial.rollback().await?;
+        if fast != general {
+            return Err(StoreError::Backend {
+                reason: "fresh projection drift: fast and general updater state differ".to_owned(),
+            }
+            .into());
+        }
+        self.fresh(connection).await
+    }
+
+    #[cfg(ratahq_test_projection_parity)]
+    async fn state(
+        &self,
+        connection: &mut PgConnection,
+    ) -> Result<serde_json::Value, AttemptError> {
+        Ok(
+            sqlx::query_scalar(include_str!("fresh_projection_state.sql"))
+                .bind(self.operator)
+                .fetch_one(connection)
+                .await?,
+        )
     }
 }
 
@@ -712,8 +773,8 @@ impl PostgresStore {
             let history_events = history_events.clone();
             let registration_archive = registration_archive.clone();
             Box::pin(async move {
-                #[cfg(ratahq_write_path_profile)]
-                let mut timing = crate::timing::PgTiming::start("pg-operation");
+
+                let mut timing = ratahq_telemetry::Timing::start("pg-operation");
                 let chain_head = match read_operation_disposition(
                     &mut *connection,
                     &operator,
@@ -727,7 +788,7 @@ impl PostgresStore {
                     OperationDisposition::Replay(outcome) => return Ok(outcome),
                     OperationDisposition::Fresh { chain_head } => chain_head,
                 };
-                #[cfg(ratahq_write_path_profile)]
+
                 timing.mark("disposition");
                 let next = SnapshotRevision(expected.0.checked_add(1).ok_or_else(|| {
                     StoreError::Backend {
@@ -747,7 +808,7 @@ impl PostgresStore {
                     },
                 )
                 .await?;
-                #[cfg(ratahq_write_path_profile)]
+
                 timing.mark("snapshot-replace");
                 let created_at =
                     i64::try_from(operation.created_at_unix_seconds).map_err(|_| {
@@ -767,7 +828,7 @@ impl PostgresStore {
                     &batch,
                 )
                 .await?;
-                #[cfg(ratahq_write_path_profile)]
+
                 timing.mark("insert-ledger");
                 append_commit_history(
                     &mut *connection,
@@ -777,7 +838,7 @@ impl PostgresStore {
                     next,
                 )
                 .await?;
-                #[cfg(ratahq_write_path_profile)]
+
                 timing.mark("append-history");
                 journal_snapshot_replacement(
                     &mut *connection,
@@ -793,7 +854,7 @@ impl PostgresStore {
                     },
                 )
                 .await?;
-                #[cfg(ratahq_write_path_profile)]
+
                 timing.mark("append-journal");
                 Ok(AtomicServiceOperationOutcome::Committed { revision: next })
             })

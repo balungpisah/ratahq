@@ -9,7 +9,8 @@
 
 #![allow(clippy::unwrap_used, clippy::print_stdout)]
 
-use std::time::{Duration, Instant};
+use ratahq_telemetry::Samples;
+use std::time::Instant;
 
 use ratahq_store::{InMemoryStore, SealedServiceSnapshot, SnapshotRevision};
 
@@ -125,22 +126,6 @@ pub(crate) async fn populated(tokens: u64) -> (PersistedService<InMemoryStore>, 
         .await;
     }
     (service, consumer)
-}
-
-#[derive(Default)]
-struct Samples(Vec<Duration>);
-
-impl Samples {
-    fn push(&mut self, value: Duration) {
-        self.0.push(value);
-    }
-    fn median_us(&self) -> f64 {
-        let mut values = self.0.clone();
-        values.sort();
-        values
-            .get(values.len() / 2)
-            .map_or(0.0, |value| value.as_secs_f64() * 1e6)
-    }
 }
 
 fn claim_command(index: usize, subject_handle: &str) -> SubmitTypedClaimCommand {

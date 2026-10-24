@@ -140,30 +140,25 @@ impl PostgresStore {
     {
         // The isolation level rides on BEGIN itself: one round trip, and the same guarantee as
         // a `SET TRANSACTION` issued as the transaction's first statement.
-        #[cfg(ratahq_write_path_profile)]
-        let mut timing = crate::timing::PgTiming::start("pg-transaction");
-        #[cfg(ratahq_write_path_profile)]
+
+        let mut timing = ratahq_telemetry::Timing::start("pg-transaction");
+
         let mut connection = self.writer.acquire().await?;
-        #[cfg(ratahq_write_path_profile)]
+
         timing.mark("acquire");
-        #[cfg(ratahq_write_path_profile)]
+
         let mut transaction =
             sqlx::Connection::begin_with(&mut *connection, "BEGIN ISOLATION LEVEL SERIALIZABLE")
                 .await?;
-        #[cfg(not(ratahq_write_path_profile))]
-        let mut transaction = self
-            .writer
-            .begin_with("BEGIN ISOLATION LEVEL SERIALIZABLE")
-            .await?;
-        #[cfg(ratahq_write_path_profile)]
+
         timing.mark("begin");
         let value = attempt(&mut transaction).await?;
-        #[cfg(ratahq_write_path_profile)]
+
         timing.mark("attempt");
         // Failure here is the ambiguous case documented at the crate root: the transaction
         // may or may not have committed. Everything above failed before COMMIT was sent.
         transaction.commit().await.map_err(AttemptError::Commit)?;
-        #[cfg(ratahq_write_path_profile)]
+
         timing.mark("commit");
         Ok(value)
     }

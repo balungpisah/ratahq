@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "ratahq-engine",
+    "ratahq-telemetry",
     "ratahq-identity",
     "ratahq-store",
     "ratahq-store-postgres",
@@ -20,14 +21,15 @@ publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
-# Opt-in release timing harness: ratahq-service/src/write_path_profile.rs.
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ratahq_write_path_profile)"] }
+# Opt-in profiling and projection-parity integration-test builds.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ratahq_write_path_profile)", "cfg(ratahq_test_projection_parity)"] }
 
 [workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
 
 [workspace.dependencies]
+ratahq-telemetry = { path = "ratahq-telemetry" }
 hex = "0.4.3"
 ratahq-engine = { path = "ratahq-engine" }
 ratahq-store = { path = "ratahq-store" }

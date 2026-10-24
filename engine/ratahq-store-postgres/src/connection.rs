@@ -71,6 +71,12 @@ const REQUIRED_TABLE_PRIVILEGES: &[(&str, &[&str])] = &[
 pub(crate) async fn audit_runtime_pool(pool: &PgPool) -> Result<(), StoreError> {
     verify_runtime_migrations(pool).await?;
     let mut transaction = pool.begin().await.map_err(readiness_error)?;
+    let server_version: i32 =
+        sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(readiness_error)?;
+    require_supported_postgres(server_version)?;
     let primary: bool = sqlx::query_scalar("SELECT NOT pg_is_in_recovery()")
         .fetch_one(&mut *transaction)
         .await
@@ -185,13 +191,7 @@ pub(crate) async fn audit_runtime_pool(pool: &PgPool) -> Result<(), StoreError> 
         });
     }
 
-    // PostgreSQL 17 added MAINTAIN (VACUUM, ANALYZE, REINDEX, REFRESH, CLUSTER, LOCK TABLE).
-    let server_version: i32 =
-        sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
-            .fetch_one(&mut *transaction)
-            .await
-            .map_err(readiness_error)?;
-    let mut table_privileges = vec![
+    const TABLE_PRIVILEGES: &[&str] = &[
         "SELECT",
         "INSERT",
         "UPDATE",
@@ -199,10 +199,8 @@ pub(crate) async fn audit_runtime_pool(pool: &PgPool) -> Result<(), StoreError> 
         "TRUNCATE",
         "REFERENCES",
         "TRIGGER",
+        "MAINTAIN",
     ];
-    if server_version >= 170_000 {
-        table_privileges.push("MAINTAIN");
-    }
     // Privileges PostgreSQL can also grant per column. `has_table_privilege` ignores column
     // grants, so `UPDATE (record_bytes)` on the ledger would otherwise pass the table check.
     const COLUMN_PRIVILEGES: &[&str] = &["SELECT", "INSERT", "UPDATE", "REFERENCES"];
@@ -232,7 +230,7 @@ pub(crate) async fn audit_runtime_pool(pool: &PgPool) -> Result<(), StoreError> 
                 reason: format!("runtime readiness refused: required table {table} is absent"),
             });
         }
-        for privilege in &table_privileges {
+        for privilege in TABLE_PRIVILEGES {
             let granted: bool =
                 sqlx::query_scalar("SELECT has_table_privilege(current_user, $1, $2)")
                     .bind(*table)
@@ -285,7 +283,7 @@ pub(crate) async fn audit_runtime_pool(pool: &PgPool) -> Result<(), StoreError> 
     .await
     .map_err(readiness_error)?;
     let mut migrations_extra = false;
-    for privilege in table_privileges
+    for privilege in TABLE_PRIVILEGES
         .iter()
         .copied()
         .filter(|privilege| *privilege != "SELECT")
@@ -522,4 +520,30 @@ pub(crate) async fn verify_runtime_migrations(pool: &PgPool) -> Result<(), Store
         }
     }
     Ok(())
+}
+
+fn require_supported_postgres(server_version: i32) -> Result<(), StoreError> {
+    if server_version < 180_000 {
+        return Err(StoreError::Backend {
+            reason: "runtime readiness refused: PostgreSQL 18 or newer required".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+    #[test]
+    fn runtime_version_floor_fails_closed() {
+        for version in [0, 160_000, 170_009, 179_999] {
+            assert!(
+                matches!(require_supported_postgres(version), Err(StoreError::Backend { reason })
+                if reason == "runtime readiness refused: PostgreSQL 18 or newer required")
+            );
+        }
+        for version in [180_000, 180_006, 190_000] {
+            assert!(require_supported_postgres(version).is_ok());
+        }
+    }
 }
