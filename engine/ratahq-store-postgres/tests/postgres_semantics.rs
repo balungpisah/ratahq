@@ -1085,11 +1085,6 @@ async fn runtime_readiness_refuses_definer_functions_ownership_and_maintain() {
     };
     ready(true, "exact least-privilege grants").await;
 
-    let server_version: i32 =
-        sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
-            .fetch_one(&admin)
-            .await
-            .unwrap();
     let cases: Vec<(&'static str, Vec<String>, Vec<String>)> = vec![
         // The definer functions are executable by this test's runtime role only, never PUBLIC:
         // readiness checks every function in the database, so a PUBLIC-executable one would
@@ -1157,32 +1152,26 @@ async fn runtime_readiness_refuses_definer_functions_ownership_and_maintain() {
             vec![format!("DROP SCHEMA \"{owned_schema}\" CASCADE")],
         ),
     ];
-    let maintain_cases: Vec<(&'static str, Vec<String>, Vec<String>)> = if server_version >= 170_000
-    {
-        vec![
-            (
-                "PostgreSQL 17 MAINTAIN on a ledger table",
-                vec![format!(
-                    "GRANT MAINTAIN ON \"{schema}\".journal TO \"{role}\""
-                )],
-                vec![format!(
-                    "REVOKE MAINTAIN ON \"{schema}\".journal FROM \"{role}\""
-                )],
-            ),
-            (
-                "PostgreSQL 17 MAINTAIN on the migration ledger",
-                vec![format!(
-                    "GRANT MAINTAIN ON \"{schema}\"._sqlx_migrations TO \"{role}\""
-                )],
-                vec![format!(
-                    "REVOKE MAINTAIN ON \"{schema}\"._sqlx_migrations FROM \"{role}\""
-                )],
-            ),
-        ]
-    } else {
-        eprintln!("MAINTAIN cases not applicable: server_version_num {server_version} < 170000");
-        Vec::new()
-    };
+    let maintain_cases: Vec<(&'static str, Vec<String>, Vec<String>)> = vec![
+        (
+            "MAINTAIN on a ledger table",
+            vec![format!(
+                "GRANT MAINTAIN ON \"{schema}\".journal TO \"{role}\""
+            )],
+            vec![format!(
+                "REVOKE MAINTAIN ON \"{schema}\".journal FROM \"{role}\""
+            )],
+        ),
+        (
+            "MAINTAIN on the migration ledger",
+            vec![format!(
+                "GRANT MAINTAIN ON \"{schema}\"._sqlx_migrations TO \"{role}\""
+            )],
+            vec![format!(
+                "REVOKE MAINTAIN ON \"{schema}\"._sqlx_migrations FROM \"{role}\""
+            )],
+        ),
+    ];
     let mut accepted = Vec::new();
     for (label, apply, revert) in cases.into_iter().chain(maintain_cases) {
         run(apply).await;
@@ -2735,13 +2724,16 @@ async fn fresh_projection_path_matches_reference_without_general_update() {
         append_projection_batch(&memory, &operator, count + 1, count, &[record]).await;
         count += 1;
     }
-    // A test-local sentinel proves the following commits take the fresh path;
-    // silently falling back to the general updater would make this test fail.
-    sqlx::query(AssertSqlSafe(format!(
-        "CREATE OR REPLACE FUNCTION \"{}\".contribution_projection_apply(operator_key TEXT, first_sequence BIGINT, last_sequence BIGINT) \
-         RETURNS VOID LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'general updater sentinel'; END $$",
-        harness.schema,
-    ))).execute(&harness.admin).await.unwrap();
+    let install_sentinel = || async {
+        sqlx::query(AssertSqlSafe(format!(
+            "CREATE OR REPLACE FUNCTION \"{}\".contribution_projection_apply(operator_key TEXT, first_sequence BIGINT, last_sequence BIGINT) \
+             RETURNS VOID LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'general updater sentinel'; END $$",
+            harness.schema,
+        ))).execute(&harness.admin).await.unwrap();
+    };
+    // Release must never call the general updater here. Debug intentionally runs it as an oracle.
+    #[cfg(not(debug_assertions))]
+    install_sentinel().await;
     for purpose in ["living_record", "standing_evidence", "safety"] {
         for state in [
             ContributionProjectionState::Active,
@@ -2793,6 +2785,7 @@ async fn fresh_projection_path_matches_reference_without_general_update() {
         .await
         .unwrap();
     let journal = harness.store.journal(0, 1000).await.unwrap();
+    install_sentinel().await;
     // Existing keys and missing partitions must reach the sentinel and roll back.
     for record in [
         projection_claim("seed-living_record", "scope", 200),
@@ -2841,6 +2834,123 @@ async fn fresh_projection_path_matches_reference_without_general_update() {
         assert_eq!(harness.store.journal(0, 1000).await.unwrap(), journal);
     }
     harness.teardown().await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn fresh_projection_guard_detects_counts_members_and_journal_drift() {
+    for mutation in [
+        "UPDATE contribution_projection_counts SET active = active + 1",
+        "DELETE FROM contribution_projection_members WHERE record_key = 'candidate'",
+        "DELETE FROM journal WHERE sequence = (SELECT MAX(sequence) FROM journal)",
+    ] {
+        let harness = required_harness().await;
+        let operator = OperatorPrincipal::new("fresh-projection-drift").unwrap();
+        harness
+            .store
+            .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+            .await
+            .unwrap();
+        append_projection_batch(
+            &harness.store,
+            &operator,
+            1,
+            0,
+            &[projection_claim("seed", "scope", 100)],
+        )
+        .await;
+        let snapshot = harness.store.get_service_snapshot(&operator).await.unwrap();
+        let ledger = harness
+            .store
+            .list_contribution_records(&operator)
+            .await
+            .unwrap();
+        let journal = harness.store.journal(0, 100).await.unwrap();
+        let projection = harness
+            .store
+            .contribution_projection(&operator, &projection_query("scope"))
+            .await
+            .unwrap();
+        // The oracle still succeeds, but its deliberately wrong logical state must refuse commit.
+        sqlx::query(AssertSqlSafe(format!(
+            "ALTER FUNCTION \"{}\".contribution_projection_apply(TEXT, BIGINT, BIGINT)
+             RENAME TO projection_reference",
+            harness.schema
+        )))
+        .execute(&harness.admin)
+        .await
+        .unwrap();
+        sqlx::query(AssertSqlSafe(format!(
+            "CREATE FUNCTION \"{}\".contribution_projection_apply(operator_key TEXT, first_sequence BIGINT, last_sequence BIGINT)
+             RETURNS VOID LANGUAGE plpgsql AS $$ BEGIN
+                 PERFORM projection_reference(operator_key, first_sequence, last_sequence);
+                 {mutation};
+             END $$", harness.schema
+        ))).execute(&harness.admin).await.unwrap();
+        let next = operation();
+        let result = harness
+            .store
+            .put_service_snapshot_and_operation(
+                &operator,
+                ServiceOperationWrite {
+                    snapshot: &service_snapshot(b"refused"),
+                    expected: SnapshotRevision(2),
+                    operation: &next,
+                    prune_before_unix_seconds: 0,
+                    records: &[projection_claim("candidate", "scope", 100)],
+                    expected_record_count: 1,
+                },
+            )
+            .await;
+        assert!(
+            matches!(result, Err(StoreError::Backend { reason })
+            if reason == "fresh projection drift: fast and general updater state differ"),
+            "{mutation}"
+        );
+        assert_eq!(
+            harness
+                .store
+                .get_operation(&operator, &next.key)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            harness.store.get_service_snapshot(&operator).await.unwrap(),
+            snapshot
+        );
+        assert_eq!(
+            harness
+                .store
+                .list_contribution_records(&operator)
+                .await
+                .unwrap(),
+            ledger
+        );
+        assert_eq!(harness.store.journal(0, 100).await.unwrap(), journal);
+        assert_eq!(
+            harness
+                .store
+                .contribution_projection(&operator, &projection_query("scope"))
+                .await
+                .unwrap(),
+            projection
+        );
+        let members: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT DISTINCT record_key FROM \"{}\".contribution_projection_members ORDER BY record_key",
+            harness.schema))).fetch_all(&harness.admin).await.unwrap();
+        assert_eq!(members, ["seed"]);
+        let counts: Vec<(i64, i64)> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT active, disputed FROM \"{}\".contribution_projection_counts",
+            harness.schema
+        )))
+        .fetch_all(&harness.admin)
+        .await
+        .unwrap();
+        assert_eq!(counts.len(), 17);
+        assert!(counts.iter().all(|count| *count == (1, 0)));
+        harness.teardown().await;
+    }
 }
 
 #[tokio::test]

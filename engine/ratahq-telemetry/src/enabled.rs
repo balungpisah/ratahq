@@ -1,4 +1,3 @@
-//! Opt-in queue and wake attribution; contains no request or authority data.
 #![allow(clippy::print_stderr)]
 
 use std::{
@@ -23,42 +22,76 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
-pub(crate) struct Span {
-    pub(crate) trace: u64,
+/// Shared event timing for service, PostgreSQL, and API phases.
+pub struct Timing {
+    event: &'static str,
+    trace: Option<u64>,
     kind: &'static str,
     started: Instant,
     last: Instant,
-    unix: f64,
+    unix_seconds: f64,
     phases: Vec<(&'static str, f64)>,
 }
-impl Span {
-    pub(crate) fn start(kind: &'static str) -> Self {
-        let now = Instant::now();
+impl Timing {
+    pub fn start(kind: &'static str) -> Self {
+        let started = Instant::now();
         Self {
-            trace: NEXT_TRACE.fetch_add(1, Ordering::Relaxed),
+            event: "write-profile",
+            trace: None,
             kind,
-            started: now,
-            last: now,
-            unix: unix_seconds(),
+            started,
+            last: started,
+            unix_seconds: unix_seconds(),
             phases: Vec::new(),
         }
     }
-    pub(crate) fn mark(&mut self, phase: &'static str) {
+    pub fn api(kind: &'static str) -> Self {
+        let mut timing = Self::start(kind);
+        timing.event = "api-profile";
+        timing.trace = Some(NEXT_TRACE.fetch_add(1, Ordering::Relaxed));
+        timing
+    }
+    pub fn mark(&mut self, phase: &'static str) {
         let now = Instant::now();
-        self.phases.push((phase, ms(now - self.last)));
+        self.phases.push((phase, ms(now.duration_since(self.last))));
         self.last = now;
     }
+    pub fn observer(&self) -> Observer {
+        Observer { trace: self.trace }
+    }
+    pub async fn observe<F: Future>(&mut self, phase: &'static str, future: F) -> F::Output {
+        let output = future.await;
+        self.mark(phase);
+        output
+    }
+    fn event(&self) -> serde_json::Value {
+        let mut value = serde_json::json!({
+            "event": self.event, "kind": self.kind,
+            "unix_seconds": self.unix_seconds,
+            "duration_ms": ms(self.started.elapsed()), "phases": self.phases,
+        });
+        if let Some(trace) = self.trace {
+            value["trace"] = trace.into();
+        }
+        value
+    }
 }
-impl Drop for Span {
+impl Drop for Timing {
     fn drop(&mut self) {
         self.mark("finish");
-        // Formatting Value directly streams JSON tokens to unbuffered stderr.
-        // Build the complete line before taking stderr's lock.
-        let line = serde_json::json!({"event":"api-profile","kind":self.kind,
-            "trace":self.trace,"unix_seconds":self.unix,
-            "duration_ms":ms(self.started.elapsed()),"phases":self.phases})
-        .to_string();
+        let line = self.event().to_string();
         eprintln!("{line}");
+    }
+}
+
+/// A copyable trace handle that can follow an owned mutation task.
+#[derive(Clone, Copy)]
+pub struct Observer {
+    trace: Option<u64>,
+}
+impl Observer {
+    pub async fn observe<F: Future>(self, kind: &'static str, future: F) -> F::Output {
+        observed(kind, self.trace.unwrap_or(0), future).await
     }
 }
 
@@ -173,14 +206,48 @@ fn observed<F: Future>(kind: &'static str, trace: u64, future: F) -> Observed<F>
         completed: false,
     }
 }
-pub(crate) async fn observe<F: Future>(kind: &'static str, trace: u64, future: F) -> F::Output {
-    observed(kind, trace, future).await
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn preserves_write_and_api_event_shapes() {
+        for api in [false, true] {
+            let mut timing = if api {
+                Timing::api("mutation-handler")
+            } else {
+                Timing::start("typed-claim")
+            };
+            timing.mark("prepare");
+            timing.mark("finish");
+            let event = timing.event();
+            let mut keys: Vec<_> = event
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort();
+            let mut expected = vec!["duration_ms", "event", "kind", "phases", "unix_seconds"];
+            if api {
+                expected.push("trace");
+            }
+            expected.sort();
+            assert_eq!(keys, expected);
+            assert_eq!(
+                event["event"],
+                if api { "api-profile" } else { "write-profile" }
+            );
+            assert_eq!(event["phases"][0][0], "prepare");
+            assert_eq!(event["phases"][1][0], "finish");
+            assert!(event["duration_ms"].as_f64().unwrap() >= 0.0);
+            assert!(event["unix_seconds"].as_f64().unwrap() > 0.0);
+            if api {
+                assert!(event["trace"].as_u64().unwrap() > 0);
+            }
+        }
+    }
 
     #[test]
     fn separates_inactive_wait_from_ready_queue_delay_and_accounts_elapsed_time() {
@@ -229,5 +296,20 @@ mod tests {
         assert!(Pin::new(&mut future).poll(&mut cx).is_pending());
         assert_eq!(future.counts.unnotified_polls, 1);
         assert_eq!(future.counts.ready, Duration::ZERO);
+    }
+}
+#[derive(Default)]
+pub struct Samples(Vec<Duration>);
+
+impl Samples {
+    pub fn push(&mut self, value: Duration) {
+        self.0.push(value);
+    }
+    pub fn median_us(&self) -> f64 {
+        let mut values = self.0.clone();
+        values.sort();
+        values
+            .get(values.len() / 2)
+            .map_or(0.0, |value| value.as_secs_f64() * 1e6)
     }
 }

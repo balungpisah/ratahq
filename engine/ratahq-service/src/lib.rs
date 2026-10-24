@@ -106,8 +106,6 @@ pub mod service;
 pub mod state_binding;
 #[cfg(test)]
 mod test_fixtures;
-#[cfg(ratahq_write_path_profile)]
-mod write_timing;
 #[cfg(test)]
 pub(crate) use crate as service_api;
 #[cfg(test)]
