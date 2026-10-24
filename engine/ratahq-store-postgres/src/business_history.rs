@@ -13,40 +13,45 @@ use ratahq_store::{
 use sqlx::PgConnection;
 use sqlx::Row;
 
-/// Reserve a range after the durable per-operator history cursor fence. It is separate from the
+/// Lock and return the durable per-operator history cursor fence.  It is separate from the
 /// payload table so retention can erase every visible event without allowing a later append to
 /// reuse an old cursor position.
-/// The caller's serializable transaction rolls the reservation back if any event fails.
-pub(crate) async fn reserve_business_history_positions(
+pub(crate) async fn lock_business_history_high_water(
     connection: &mut PgConnection,
     operator: &str,
-    count: usize,
 ) -> Result<i64, AttemptError> {
-    let count = i64::try_from(count).map_err(|_| StoreError::Backend {
-        reason: "business history position numbering is exhausted".to_owned(),
-    })?;
-    let last_start = i64::MAX - count;
-    sqlx::query_scalar(
+    sqlx::query(
         "INSERT INTO business_history_high_water (operator_principal, event_position)
-         SELECT $1, position + $2 FROM (
-             SELECT COALESCE(MAX(event_position), 0) AS position
-             FROM business_history WHERE operator_principal = $1) AS initial
-         WHERE position <= $3
-         ON CONFLICT (operator_principal) DO UPDATE
-         SET event_position = business_history_high_water.event_position + $2
-         WHERE business_history_high_water.event_position <= $3
-         RETURNING event_position - $2",
+         SELECT $1, COALESCE(MAX(event_position), 0)
+         FROM business_history WHERE operator_principal = $1
+         ON CONFLICT (operator_principal) DO NOTHING",
     )
     .bind(operator)
-    .bind(count)
-    .bind(last_start)
-    .fetch_optional(connection)
-    .await?
-    .ok_or_else(|| {
-        AttemptError::Refused(StoreError::Backend {
-            reason: "business history position numbering is exhausted".to_owned(),
-        })
-    })
+    .execute(&mut *connection)
+    .await?;
+    Ok(sqlx::query_scalar(
+        "SELECT event_position FROM business_history_high_water
+         WHERE operator_principal = $1 FOR UPDATE",
+    )
+    .bind(operator)
+    .fetch_one(&mut *connection)
+    .await?)
+}
+
+async fn update_business_history_high_water(
+    connection: &mut PgConnection,
+    operator: &str,
+    event_position: i64,
+) -> Result<(), AttemptError> {
+    sqlx::query(
+        "UPDATE business_history_high_water SET event_position = $2
+         WHERE operator_principal = $1",
+    )
+    .bind(operator)
+    .bind(event_position)
+    .execute(&mut *connection)
+    .await?;
+    Ok(())
 }
 
 async fn insert_business_history_row(
@@ -127,8 +132,8 @@ async fn insert_business_history_row(
     Ok(())
 }
 
-/// Insert `events` into the range reserved by [`reserve_business_history_positions`].
-/// The caller holds its row lock and must roll back the whole transaction on failure.
+/// Append `events` after the locked `high_water` position and advance the fence past them.
+/// The caller holds the fence from [`lock_business_history_high_water`].
 pub(crate) async fn insert_business_history_rows(
     connection: &mut PgConnection,
     operator: &str,
@@ -152,7 +157,7 @@ pub(crate) async fn insert_business_history_rows(
         )
         .await?;
     }
-    Ok(())
+    update_business_history_high_water(connection, operator, position).await
 }
 
 /// Bounded, oldest-first business-history retention: each transaction erases at most
@@ -257,7 +262,7 @@ impl PostgresStore {
             let events = events.to_vec();
             Box::pin(async move {
                 let high_water =
-                    reserve_business_history_positions(&mut *connection, &operator, events.len()).await?;
+                    lock_business_history_high_water(&mut *connection, &operator).await?;
                 let service_revision: i64 = sqlx::query_scalar(
                     "SELECT COALESCE(revision, 0) FROM service_snapshots WHERE operator_principal = $1",
                 )
