@@ -2740,6 +2740,60 @@ async fn passport_in_flight_lifecycle_read_keeps_its_coherent_old_snapshot() {
 }
 
 #[tokio::test]
+async fn shared_passport_json_reauthorizes_each_reader_after_encoding() {
+    let store = SharedStore::default();
+    let mut fixture = poisoned_consumer_fixture(store.clone()).await;
+    store.block_projection.store(true, Ordering::SeqCst);
+    let mut fetches = Vec::new();
+    for _ in 0..4 {
+        let prepared = fixture
+            .service
+            .read_authority()
+            .prepare_passport_read(&fixture.consumer, projection_request(), NOW)
+            .unwrap();
+        let mut fetch = Box::pin(prepared.fetch());
+        assert!(
+            fetch
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        fetches.push(fetch);
+    }
+    store.projection_release.notify_waiters();
+    let mut fetched = Vec::new();
+    for fetch in fetches {
+        fetched.push(fetch.await);
+    }
+    let first = fixture
+        .service
+        .read_authority()
+        .finalize_shared_passport_read(fetched.remove(0), NOW)
+        .unwrap();
+    let encoded = first.json_bytes().unwrap();
+    assert_eq!(encoded.as_ref(), serde_json::to_vec(&**first).unwrap());
+    let second = fixture
+        .service
+        .read_authority()
+        .finalize_shared_passport_read(fetched.remove(0), NOW)
+        .unwrap();
+    assert!(Arc::ptr_eq(&encoded, &second.json_bytes().unwrap()));
+    assert!(matches!(
+        fixture.service.read_authority().finalize_shared_passport_read(fetched.remove(0), NOW + 600),
+        Err(ServiceError::ClientAuth(error)) if error.code() == "access_token_expired"
+    ));
+    fixture
+        .service
+        .manage_client_lifecycle(&fixture.manager, disable_consumer(), NOW)
+        .await
+        .unwrap();
+    assert!(matches!(
+        fixture.service.read_authority().finalize_shared_passport_read(fetched.remove(0), NOW),
+        Err(ServiceError::ClientAuth(error)) if error.code() == "workload_authority_revoked"
+    ));
+}
+
+#[tokio::test]
 async fn passport_public_read_resamples_expiry_before_releasing_success_or_store_failure() {
     for failed_fetch in [false, true] {
         let store = SharedStore::default();

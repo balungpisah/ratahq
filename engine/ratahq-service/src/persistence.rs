@@ -272,16 +272,57 @@ pub struct ReadAuthority<S: Store> {
     projection_fetches: Arc<ProjectionFetchCoalescer>,
 }
 
-/// The (published revision, exact selection) pair one shared projection fetch covers.
+/// The publication, exact selection, rendered subject and decode eligibility one flight covers.
 /// Reads prepared under different authorities never share a fetch, so a follower can only
 /// receive a page at least as fresh as the authority it prepared against.
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct ProjectionFetchKey {
     revision: SnapshotRevision,
     query: ratahq_store::ContributionProjectionQuery,
+    subject: String,
+    decode_authorized: bool,
 }
 
-type ProjectionFetchOutcome = Result<Arc<ratahq_store::ContributionProjectionPage>, StoreError>;
+/// A finalized immutable projection and its lazily encoded JSON representation.
+/// The encoding lives only as long as this shared result; new fetches never reuse it.
+/// Each caller receives this handle only after its own final authorization checks.
+#[derive(Debug)]
+pub struct SharedPassportProjection {
+    projection: crate::consumer::PassportProjection,
+    json: std::sync::OnceLock<Result<Arc<[u8]>, serde_json::Error>>,
+}
+
+impl SharedPassportProjection {
+    fn new(projection: crate::consumer::PassportProjection) -> Arc<Self> {
+        Arc::new(Self {
+            projection,
+            json: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// Encode once for readers of this exact result, with no cross-flight response cache.
+    pub fn json_bytes(&self) -> Result<Arc<[u8]>, &serde_json::Error> {
+        self.json
+            .get_or_init(|| serde_json::to_vec(&self.projection).map(Arc::from))
+            .as_ref()
+            .map(Arc::clone)
+    }
+}
+
+impl std::ops::Deref for SharedPassportProjection {
+    type Target = crate::consumer::PassportProjection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.projection
+    }
+}
+
+struct SharedProjectionPage {
+    page: ratahq_store::ContributionProjectionPage,
+    projection: Option<Result<Arc<SharedPassportProjection>, ServiceError>>,
+}
+
+type ProjectionFetchOutcome = Result<Arc<SharedProjectionPage>, StoreError>;
 type SharedProjectionFetch = Arc<tokio::sync::watch::Receiver<Option<ProjectionFetchOutcome>>>;
 
 /// Single-flight table scoped to one published authority. Current waiters share a
@@ -1274,6 +1315,20 @@ impl<S: Store> ReadAuthority<S> {
         fetched: FetchedPassportRead<S>,
         now: u64,
     ) -> Result<crate::consumer::PassportProjection, ServiceError> {
+        self.finalize_shared_passport_read(fetched, now)
+            .map(|shared| match Arc::try_unwrap(shared) {
+                Ok(shared) => shared.projection,
+                Err(shared) => shared.projection.clone(),
+            })
+    }
+
+    /// Reauthorize and release immutable data without a per-caller deep copy.
+    /// The owned-result method above retains its existing interface for service callers.
+    pub fn finalize_shared_passport_read(
+        &self,
+        fetched: FetchedPassportRead<S>,
+        now: u64,
+    ) -> Result<Arc<SharedPassportProjection>, ServiceError> {
         self.authorize_fetched_passport_read(&fetched, now)?;
         let FetchedPassportRead {
             prepared,
@@ -1298,10 +1353,13 @@ impl<S: Store> ReadAuthority<S> {
         // revalidation passed above, so decode that same fetched snapshot rather
         // than re-querying beyond the sealed revision window.
         match page {
-            Some(mut raw) => {
-                raw.matched_grant = true;
-                ReadCore::project_contribution_page(&prepared.request, &prepared.query, raw)
-            }
+            Some(raw) => ReadCore::project_contribution_page(
+                &prepared.request,
+                &prepared.query,
+                &raw.page,
+                true,
+            )
+            .map(SharedPassportProjection::new),
             None => projection,
         }
     }
@@ -1496,7 +1554,7 @@ pub struct FetchedPassportRead<S: Store> {
 
 struct PassportFetchPage {
     revision: Option<SnapshotRevision>,
-    projection: Result<crate::consumer::PassportProjection, ServiceError>,
+    projection: Result<Arc<SharedPassportProjection>, ServiceError>,
     /// Whether a claim row inside the *caller's own* scope matched the query tuple at
     /// fetch. The union `matched_grant` cannot prove this once source scopes widen the
     /// selection, so a multi-scope fetch probes the caller scope alone.
@@ -1504,19 +1562,24 @@ struct PassportFetchPage {
     /// The raw page when no authorization held at fetch: a grant registered during the
     /// await is legalized by finalize re-checking standalone state, so the already-fetched
     /// snapshot is decoded there instead of being re-queried.
-    page: Option<ratahq_store::ContributionProjectionPage>,
+    page: Option<Arc<SharedProjectionPage>>,
 }
 
 impl<S: Store> PreparedPassportRead<S> {
-    /// Share one terminal store outcome with callers already waiting on this selection.
+    /// Share the terminal store outcome and pure projection decode with current waiters.
+    /// Authorization witnesses and any fresh caller-scope probe remain per caller.
     /// A cancelled leader closes its channel; followers fail without retrying the query.
     async fn fetch_projection_shared(
         &self,
         query: &ratahq_store::ContributionProjectionQuery,
-    ) -> Result<ratahq_store::ContributionProjectionPage, StoreError> {
+    ) -> Result<Arc<SharedProjectionPage>, StoreError> {
+        let decode_authorized =
+            self.caller_consent.standalone_matched || !self.source_scopes.is_empty();
         let key = ProjectionFetchKey {
             revision: self.revision,
             query: query.clone(),
+            subject: self.request.subject.clone(),
+            decode_authorized,
         };
         let (mut receiver, leader) = {
             let mut inflight = self.projection_fetches.lock();
@@ -1541,7 +1604,23 @@ impl<S: Store> PreparedPassportRead<S> {
                 .store
                 .contribution_projection(&self.operator, query)
                 .await;
-            leader.sender.send_replace(Some(outcome.map(Arc::new)));
+            let outcome = outcome.map(|page| {
+                let projection = if page.matched_grant || decode_authorized {
+                    Some(
+                        ReadCore::project_contribution_page(
+                            &self.request,
+                            query,
+                            &page,
+                            decode_authorized,
+                        )
+                        .map(SharedPassportProjection::new),
+                    )
+                } else {
+                    None
+                };
+                Arc::new(SharedProjectionPage { page, projection })
+            });
+            leader.sender.send_replace(Some(outcome));
             drop(leader);
         }
         let outcome = receiver
@@ -1551,7 +1630,7 @@ impl<S: Store> PreparedPassportRead<S> {
                 reason: "shared projection fetch cancelled".to_owned(),
             })?;
         match outcome.as_ref() {
-            Some(Ok(page)) => Ok((**page).clone()),
+            Some(Ok(page)) => Ok(Arc::clone(page)),
             Some(Err(error)) => Err(error.clone()),
             None => unreachable!("wait_for requires a terminal projection outcome"),
         }
@@ -1561,7 +1640,8 @@ impl<S: Store> PreparedPassportRead<S> {
     /// Even failures remain opaque until final authorization has been checked.
     pub async fn fetch(self) -> FetchedPassportRead<S> {
         let outcome = match self.fetch_projection_shared(&self.query).await {
-            Ok(mut page) => {
+            Ok(shared) => {
+                let page = &shared.page;
                 let store_matched = page.matched_grant;
                 // Multi-scope selection makes `matched_grant` a union over scopes: when the
                 // union matched but the caller's standalone grant did not, only a caller-scope
@@ -1601,14 +1681,13 @@ impl<S: Store> PreparedPassportRead<S> {
                 let forced =
                     self.caller_consent.standalone_matched || !self.source_scopes.is_empty();
                 if store_matched || forced {
-                    page.matched_grant = true;
+                    let projection = match &shared.projection {
+                        Some(projection) => projection.clone(),
+                        None => unreachable!("authorized flight has a decoded projection"),
+                    };
                     Ok(PassportFetchPage {
                         revision: page.snapshot_revision,
-                        projection: ReadCore::project_contribution_page(
-                            &self.request,
-                            &self.query,
-                            page,
-                        ),
+                        projection,
                         caller_row_matched,
                         page: None,
                     })
@@ -1620,7 +1699,7 @@ impl<S: Store> PreparedPassportRead<S> {
                             detail: "no admitted claim binds this subject, purpose, recipient, period, and owner-presented grant".to_owned(),
                         }),
                         caller_row_matched: false,
-                        page: Some(page),
+                        page: Some(shared),
                     })
                 }
             }
@@ -3852,6 +3931,7 @@ mod projection_flight_tests {
     struct ProbeStore {
         calls: AtomicUsize,
         inner: ratahq_store::InMemoryStore,
+        first_ready: Option<Arc<tokio::sync::Notify>>,
     }
 
     impl ratahq_store::ServiceStateStore for ProbeStore {
@@ -3909,7 +3989,11 @@ mod projection_flight_tests {
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
             if call == 0 {
                 // A single-scope query started before a caller claim became visible.
-                std::future::pending::<()>().await;
+                if let Some(ready) = &self.first_ready {
+                    ready.notified().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
             }
             Ok(ratahq_store::ContributionProjectionPage {
                 snapshot_revision: Some(SnapshotRevision(1)),
@@ -3965,10 +4049,75 @@ mod projection_flight_tests {
     }
 
     #[tokio::test]
+    async fn concurrent_fetches_share_the_validated_projection_allocation() {
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let store = Arc::new(ProbeStore {
+            calls: AtomicUsize::new(0),
+            inner: ratahq_store::InMemoryStore::new(),
+            first_ready: Some(Arc::clone(&ready)),
+        });
+        let flights = Arc::new(ProjectionFetchCoalescer::default());
+        let mut first =
+            Box::pin(prepared(store.clone(), flights.clone(), vec!["caller".to_owned()]).fetch());
+        let mut second =
+            Box::pin(prepared(store.clone(), flights.clone(), vec!["caller".to_owned()]).fetch());
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(first.as_mut().poll(&mut context).is_pending());
+        assert!(second.as_mut().poll(&mut context).is_pending());
+        assert_eq!(store.calls.load(Ordering::SeqCst), 1);
+        ready.notify_one();
+        let first = first.await.outcome.unwrap().projection.unwrap();
+        let second = second.await.outcome.unwrap().projection.unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        let encoded = first.json_bytes().unwrap();
+        assert_eq!(encoded.as_ref(), serde_json::to_vec(&**first).unwrap());
+        assert!(Arc::ptr_eq(&encoded, &second.json_bytes().unwrap()));
+        assert_eq!(store.calls.load(Ordering::SeqCst), 1);
+        assert!(flights.lock().is_empty());
+        let next = prepared(store.clone(), flights, vec!["caller".to_owned()])
+            .fetch()
+            .await
+            .outcome
+            .unwrap()
+            .projection
+            .unwrap();
+        assert!(!Arc::ptr_eq(&encoded, &next.json_bytes().unwrap()));
+        assert_eq!(store.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn different_rendered_subjects_do_not_share_a_decoded_header() {
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let store = Arc::new(ProbeStore {
+            calls: AtomicUsize::new(0),
+            inner: ratahq_store::InMemoryStore::new(),
+            first_ready: Some(Arc::clone(&ready)),
+        });
+        let flights = Arc::new(ProjectionFetchCoalescer::default());
+        let mut first =
+            Box::pin(prepared(store.clone(), flights.clone(), vec!["caller".to_owned()]).fetch());
+        assert!(
+            first
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        let mut other = prepared(store.clone(), flights.clone(), vec!["caller".to_owned()]);
+        other.request.subject = "different-rendered-subject".to_owned();
+        let other = other.fetch().await.outcome.unwrap().projection.unwrap();
+        assert_eq!(other.subject, "different-rendered-subject");
+        ready.notify_one();
+        let first = first.await.outcome.unwrap().projection.unwrap();
+        assert_eq!(first.subject, "fetch-only-subject");
+        assert_eq!(store.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
     async fn caller_probe_does_not_join_an_older_single_scope_fetch() {
         let store = Arc::new(ProbeStore {
             calls: AtomicUsize::new(0),
             inner: ratahq_store::InMemoryStore::new(),
+            first_ready: None,
         });
         let flights = Arc::new(ProjectionFetchCoalescer::default());
         let single = prepared(store.clone(), flights.clone(), vec!["caller".to_owned()]);
@@ -3998,6 +4147,7 @@ mod projection_flight_tests {
         let store = Arc::new(ProbeStore {
             calls: AtomicUsize::new(0),
             inner: ratahq_store::InMemoryStore::new(),
+            first_ready: None,
         });
         let old_flights = Arc::new(ProjectionFetchCoalescer::default());
         let old = prepared(

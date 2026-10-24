@@ -219,6 +219,7 @@ pub use persistence::{
     PersistedService, PersistenceHealth, PersistenceStatus, PreparedDisputeRead,
     PreparedHistoryDetailRead, PreparedHistoryRead, PreparedOperationRead, PreparedPassportRead,
     PreparedReliabilityDerivation, PreparedRoomModeration, ReadAuthority, ReadAuthorityHandle,
+    SharedPassportProjection,
 };
 pub use reliability_derivation::{
     AdverseMaterialSummary, BaselineMode, DerivationCaps, DerivedReliability, MappingLineage,
