@@ -3289,16 +3289,20 @@ async fn bootstrap_reinstall_accepts_registration_approved_clients_after_restart
         .unwrap();
 }
 
-struct CountingWaker(AtomicUsize);
+struct CountingWaker(AtomicUsize, tokio::sync::Notify);
 
 impl std::task::Wake for CountingWaker {
     fn wake(self: Arc<Self>) {
         self.0.fetch_add(1, Ordering::SeqCst);
+        self.1.notify_one();
     }
 }
 
 fn counting_waker() -> (Arc<CountingWaker>, Waker) {
-    let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+    let counter = Arc::new(CountingWaker(
+        AtomicUsize::new(0),
+        tokio::sync::Notify::new(),
+    ));
     (Arc::clone(&counter), Waker::from(Arc::clone(&counter)))
 }
 
@@ -3308,6 +3312,28 @@ fn wakes(counter: &CountingWaker) -> usize {
 
 fn poll_with<F: Future + ?Sized>(future: std::pin::Pin<&mut F>, waker: &Waker) -> Poll<F::Output> {
     future.poll(&mut Context::from_waker(waker))
+}
+
+/// Fetch may await bounded CPU work. Reach the publication phase before measuring
+/// its wakes, so these tests keep proving settlement behavior rather than poll count.
+async fn poll_until_phase<F: Future + ?Sized>(
+    mut future: std::pin::Pin<&mut F>,
+    counter: &CountingWaker,
+    waker: &Waker,
+    reached: impl Fn() -> bool,
+) -> Poll<F::Output> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let result = poll_with(future.as_mut(), waker);
+            if result.is_ready() || reached() {
+                counter.0.store(0, Ordering::SeqCst);
+                return result;
+            }
+            counter.1.notified().await;
+        }
+    })
+    .await
+    .unwrap()
 }
 
 /// An unrelated provisioning write that changes the durable revision.
@@ -3355,7 +3381,12 @@ async fn passport_convenience_waits_once_for_local_commit_publication() {
     ));
     let (read_wakes, read_waker) = counting_waker();
     assert!(
-        poll_with(read.as_mut(), &read_waker).is_pending(),
+        poll_until_phase(read.as_mut(), &read_wakes, &read_waker, || samples
+            .lock()
+            .len()
+            >= 2)
+        .await
+        .is_pending(),
         "the read finished before its snapshot's local commit was published"
     );
     assert_eq!(reads.read_authority().revision(), published);
@@ -3390,7 +3421,8 @@ async fn passport_convenience_waits_once_for_local_commit_publication() {
 }
 
 /// Committing alone authorizes nothing: only a fetched revision equal to the exact active
-/// local target waits; any other future revision refuses at once, without waiting.
+/// local target waits; any other future revision refuses after fetch, without waiting
+/// for the unrelated commit.
 #[tokio::test]
 async fn passport_convenience_waits_only_for_the_exact_active_local_target() {
     for (ahead, waits) in [(1, true), (2, false)] {
@@ -3409,13 +3441,20 @@ async fn passport_convenience_waits_only_for_the_exact_active_local_target() {
             service.provision_identity_membership(unrelated_member("subject-target"))
         }));
         assert!(poll_with(writer.as_mut(), &writer_waker).is_pending());
+        let samples = AtomicUsize::new(0);
         let mut read = Box::pin(reads.owner_presented_passport_projection(
             &fixture.consumer,
             projection_request(),
-            || NOW,
+            || {
+                samples.fetch_add(1, Ordering::SeqCst);
+                NOW
+            },
         ));
-        let (_, read_waker) = counting_waker();
-        let first = poll_with(read.as_mut(), &read_waker);
+        let (read_wakes, read_waker) = counting_waker();
+        let first = poll_until_phase(read.as_mut(), &read_wakes, &read_waker, || {
+            samples.load(Ordering::SeqCst) >= 2
+        })
+        .await;
         if waits {
             assert!(first.is_pending(), "the exact local target did not wait");
         } else {
@@ -3455,13 +3494,23 @@ async fn passport_convenience_wait_is_woken_by_a_cancelled_commit() {
         service.provision_identity_membership(unrelated_member("subject-cancelled"))
     }));
     assert!(poll_with(writer.as_mut(), &writer_waker).is_pending());
+    let samples = AtomicUsize::new(0);
     let mut read = Box::pin(reads.owner_presented_passport_projection(
         &fixture.consumer,
         projection_request(),
-        || NOW,
+        || {
+            samples.fetch_add(1, Ordering::SeqCst);
+            NOW
+        },
     ));
     let (read_wakes, read_waker) = counting_waker();
-    assert!(poll_with(read.as_mut(), &read_waker).is_pending());
+    assert!(
+        poll_until_phase(read.as_mut(), &read_wakes, &read_waker, || samples
+            .load(Ordering::SeqCst)
+            >= 2)
+        .await
+        .is_pending()
+    );
     drop(writer);
     assert_eq!(wakes(&read_wakes), 1);
     assert!(matches!(
@@ -3487,20 +3536,46 @@ async fn passport_convenience_cancelled_reader_leaves_other_waiters_intact() {
         service.provision_identity_membership(unrelated_member("subject-two-readers"))
     }));
     assert!(poll_with(writer.as_mut(), &writer_waker).is_pending());
+    let cancelled_samples = AtomicUsize::new(0);
+    let surviving_samples = AtomicUsize::new(0);
     let mut cancelled = Box::pin(reads.owner_presented_passport_projection(
         &fixture.consumer,
         projection_request(),
-        || NOW,
+        || {
+            cancelled_samples.fetch_add(1, Ordering::SeqCst);
+            NOW
+        },
     ));
     let mut surviving = Box::pin(reads.owner_presented_passport_projection(
         &fixture.consumer,
         projection_request(),
-        || NOW,
+        || {
+            surviving_samples.fetch_add(1, Ordering::SeqCst);
+            NOW
+        },
     ));
     let (cancelled_wakes, cancelled_waker) = counting_waker();
     let (surviving_wakes, surviving_waker) = counting_waker();
-    assert!(poll_with(cancelled.as_mut(), &cancelled_waker).is_pending());
-    assert!(poll_with(surviving.as_mut(), &surviving_waker).is_pending());
+    assert!(
+        poll_until_phase(
+            cancelled.as_mut(),
+            &cancelled_wakes,
+            &cancelled_waker,
+            || cancelled_samples.load(Ordering::SeqCst) >= 2
+        )
+        .await
+        .is_pending()
+    );
+    assert!(
+        poll_until_phase(
+            surviving.as_mut(),
+            &surviving_wakes,
+            &surviving_waker,
+            || surviving_samples.load(Ordering::SeqCst) >= 2
+        )
+        .await
+        .is_pending()
+    );
     drop(cancelled);
     store.ack_release.add_permits(1);
     assert!(matches!(
