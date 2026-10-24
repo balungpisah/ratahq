@@ -387,11 +387,11 @@ def summarize(rows, wall):
             "goodput_successful_per_second": successful / wall, "per_kind": kinds, "raw": rows}
 
 
-def load(client, clients, count, scenario, bootstrap, template, arrival_rate=None):
+def load(client, clients, count, scenario, bootstrap, template, arrival_rate=None, read_limit=200):
     require(arrival_rate is None or (math.isfinite(arrival_rate) and arrival_rate > 0),
             "arrival rate must be finite and positive")
     barrier = threading.Barrier(len(clients) + 1, timeout=40)
-    path = STRESS.passport_path(bootstrap, bootstrap["demo_subject_handle"])
+    path = STRESS.passport_path(bootstrap, bootstrap["demo_subject_handle"], read_limit)
 
     def worker(index):
         c = clients[index]
@@ -406,11 +406,11 @@ def load(client, clients, count, scenario, bootstrap, template, arrival_rate=Non
             if write:
                 key = f"benchmark-write-{i:012d}"
                 body = dict(template, receipt=key, contest_path=f"demo://benchmark/{key}")
-                status, _, elapsed = c.request("POST", WRITE, body, STRESS.claim_headers(bootstrap, key))
+                status, data, elapsed = c.request("POST", WRITE, body, STRESS.claim_headers(bootstrap, key))
             else:
-                status, _, elapsed = c.request("GET", path)
+                status, data, elapsed = c.request("GET", path)
             rows.append({"index": i, "worker": index, "kind": "write" if write else "read",
-                         "status": status, "seconds": elapsed})
+                         "status": status, "seconds": elapsed, "response_bytes": len(data)})
             if arrival_rate is not None:
                 rows[-1].update(scheduled_seconds=i / arrival_rate,
                                 start_delay_seconds=max(0, issued - scheduled),
@@ -557,7 +557,7 @@ def executor_thread_index():
     return int(suffix) if suffix.isdigit() else None
 
 
-def slow_case(client, bootstrap, pid, expected_write_slots=None, partial=None):
+def slow_case(client, bootstrap, pid, expected_write_slots=None, partial=None, read_limit=200):
     # `partial` receives evidence as it is produced, so a failed check keeps it.
     partial = {} if partial is None else partial
     sockets = []
@@ -612,9 +612,9 @@ def slow_case(client, bootstrap, pid, expected_write_slots=None, partial=None):
                 c = object.__new__(Client)
                 c.conn, c.token = conn, client.token
                 try:
-                    status, _, elapsed = c.request("GET", STRESS.passport_path(bootstrap, bootstrap["demo_subject_handle"]))
+                    status, data, elapsed = c.request("GET", STRESS.passport_path(bootstrap, bootstrap["demo_subject_handle"], read_limit))
                     row = {"index": i, "kind": "read", "status": status, "seconds": elapsed,
-                           "executor_thread": executor_thread_index()}
+                           "executor_thread": executor_thread_index(), "response_bytes": len(data)}
                     return (row, c.diagnostic) if status != 200 else (row, None)
                 finally:
                     conn.close()
@@ -716,7 +716,7 @@ def spawn(binary, env, events, generation):
 
 def trial(binary, after, container, endpoint, directory, bootstrap, port, number, scenario, workers, count, template,
           expected_write_slots=None, record=None, checkpoint=lambda: None, arrival_rate=None,
-          stable_statistics=False, seed_claims=64):
+          stable_statistics=False, seed_claims=64, read_limit=200):
     record = {} if record is None else record
     events = ServerEvents()
 
@@ -799,13 +799,13 @@ def trial(binary, after, container, endpoint, directory, bootstrap, port, number
                 # role. Invalidate plans retained from empty bootstrap tables.
                 sql(container, db, "ANALYZE;")
             for _ in range(32):
-                status, _, _ = demo.request("GET", STRESS.passport_path(bootstrap, bootstrap["demo_subject_handle"]))
+                status, _, _ = demo.request("GET", STRESS.passport_path(bootstrap, bootstrap["demo_subject_handle"], read_limit))
                 require(status == 200, f"warmup status {status}")
             before_metrics = work_metrics(demo)
             safe_checkpoint(checkpoint)
             if scenario == "slow-body":
                 enter("timed-load")
-                record.update(slow_case(demo, bootstrap, processes[-1].pid, expected_write_slots, record))
+                record.update(slow_case(demo, bootstrap, processes[-1].pid, expected_write_slots, record, read_limit))
                 writes = 0
             else:
                 clients = [client("demo_credential") for _ in range(workers)]
@@ -814,7 +814,7 @@ def trial(binary, after, container, endpoint, directory, bootstrap, port, number
                     c.conn.connect()  # Independent connections prepared outside timing.
                 enter("timed-load")
                 with Monitor(processes[-1].pid) as monitor:
-                    record.update(load(demo, clients, count, scenario, bootstrap, template, arrival_rate))
+                    record.update(load(demo, clients, count, scenario, bootstrap, template, arrival_rate, read_limit))
                 record["resources"] = monitor.result
                 writes = sum(r["kind"] == "write" and r["status"] == 200 for r in record["raw"])
             safe_checkpoint(checkpoint)
@@ -874,6 +874,8 @@ def parser():
                    help="ANALYZE seeded fixture before warmup; disable autovacuum on disposable benchmark PostgreSQL")
     p.add_argument("--seed-claims", type=int, default=64,
                    help="claims installed before warmup/timing; increase explicitly for a warm-ledger comparison")
+    p.add_argument("--read-limit", type=int, default=200,
+                   help="Passport page size for timed and warmup reads; seed at least this many to hold page size constant")
     p.add_argument("--repetitions", type=int, default=4)
     p.add_argument("--workers", default="8,32")
     p.add_argument("--cases", help="optional ordered scenario:workers pairs, e.g. write:64,mix:8")
@@ -1084,6 +1086,7 @@ def main():
     require(args.requests > 0 and args.requests % 2 == 0 and args.repetitions > 0 and workers and min(workers) > 0,
             "positive counts and even requests required for exact 50:50 mix")
     require(args.seed_claims > 0, "at least one seed claim is required for replay verification")
+    require(1 <= args.read_limit <= 200, "read limit must be within the API bound 1..200")
     require(max(workers) <= args.requests, "workers must not exceed requests")
     scenarios = [(s, w) for s in ("read", "write", "mix") for w in workers] + [("slow-body", 32)]
     if args.cases:
@@ -1109,6 +1112,7 @@ def main():
                            "arrival_rate_per_second": args.arrival_rate,
                            "statistics": ("ANALYZE after seeds; autovacuum disabled on disposable server"
                                           if args.stable_statistics else "default autovacuum; no explicit ANALYZE"),
+                           "read_limit": args.read_limit,
                            "migration_binary": "candidate" if args.candidate else "after"}, "trials": []}
     require(args.candidate or report["binaries"]["before"]["sha256"] != report["binaries"]["after"]["sha256"],
             "before and after binaries have identical SHA256")
@@ -1141,7 +1145,7 @@ def main():
                         trial(binaries[variant], after, container, endpoint, directory, bootstrap, port,
                               record["trial"], scenario, concurrency, args.requests, template,
                               args.write_slots if args.candidate else None, record, checkpoint,
-                              args.arrival_rate, args.stable_statistics, args.seed_claims)
+                              args.arrival_rate, args.stable_statistics, args.seed_claims, args.read_limit)
                         record["complete"] = True
                         checkpoint()
                         require(record["healthy_ok"], "healthy workload returned non-200 responses")
