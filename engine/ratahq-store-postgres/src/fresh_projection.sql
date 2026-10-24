@@ -23,8 +23,8 @@ WITH fresh AS MATERIALIZED (
     SELECT partition_no, level::smallint AS node_level,
         div(projection_activity_at, power(16::numeric, level)) AS node_prefix,
         record_key, projection_signal_type AS signal_type,
-        (projection_state = 'active')::bigint AS active,
-        (projection_state = 'disputed')::bigint AS disputed
+        CASE WHEN projection_state = 'active' THEN 1::bigint ELSE 0::bigint END AS active,
+        CASE WHEN projection_state = 'disputed' THEN 1::bigint ELSE 0::bigint END AS disputed
     FROM fresh CROSS JOIN generate_series(0, 16) AS level
     WHERE projection_state IN ('active', 'disputed')
       AND (NOT projection_confidential OR projection_purpose = 'safety')
