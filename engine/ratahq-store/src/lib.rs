@@ -1731,9 +1731,10 @@ pub trait EvidenceV2Store: Send + Sync {
     /// that one tenant's stream, never by loading every event and never by scanning the
     /// store-global journal. The stream is append-only through every adapter, so two
     /// reads with equal high waters observed the identical tenant history: nothing can
-    /// change or vanish beneath the water mark. Seal, rebuild, and derivation guards
-    /// compare this instead of the global [`EngineArtifactStore::journal_high_water`];
-    /// hot staleness probes use the cheaper [`EvidenceV2Store::tenant_journal_head`].
+    /// change or vanish beneath the water mark. Seal, rebuild, and authenticated-cut guards
+    /// compare this instead of the global [`EngineArtifactStore::journal_high_water`]; its
+    /// cost grows with the tenant's stream, so hot staleness probes and read-path cache
+    /// keys use the cheaper [`EvidenceV2Store::tenant_journal_head`].
     fn tenant_journal_high_water(
         &self,
         tenant_id: &str,
