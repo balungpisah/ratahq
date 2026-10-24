@@ -162,7 +162,8 @@ use ratahq_store::{
     OperationKey, OperationRecord, RegistrationArchiveRecord, SealedContinuityRoster,
     SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore, SnapshotRevision,
     StatusChallengeRecord, StoreError, StoredContinuityRoster, StoredContributionRecord,
-    StoredEvidenceRecord, StoredEvidenceTransition, StoredServiceSnapshot, TenantJournalRecord,
+    StoredEvidenceRecord, StoredEvidenceRecordCoordinate, StoredEvidenceTransition,
+    StoredEvidenceTransitionCoordinate, StoredServiceSnapshot, TenantJournalRecord,
 };
 use sqlx::postgres::PgConnectOptions;
 use sqlx::postgres::PgPool;
@@ -582,6 +583,13 @@ impl EvidenceV2Store for PostgresStore {
         self.list_evidence_records_impl(tenant_id).await
     }
 
+    async fn list_evidence_record_coordinates(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<StoredEvidenceRecordCoordinate>, StoreError> {
+        self.list_evidence_record_coordinates_impl(tenant_id).await
+    }
+
     async fn put_evidence_transition(
         &self,
         envelope: &EvidenceTransitionEnvelope,
@@ -603,6 +611,14 @@ impl EvidenceV2Store for PostgresStore {
         tenant_id: &str,
     ) -> Result<Vec<StoredEvidenceTransition>, StoreError> {
         self.list_evidence_transitions_impl(tenant_id).await
+    }
+
+    async fn list_evidence_transition_coordinates(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<StoredEvidenceTransitionCoordinate>, StoreError> {
+        self.list_evidence_transition_coordinates_impl(tenant_id)
+            .await
     }
 
     async fn erase_evidence_record(

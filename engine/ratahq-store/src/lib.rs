@@ -1040,6 +1040,62 @@ pub struct StoredEvidenceTransition {
     pub transition_bytes: Vec<u8>,
 }
 
+/// The payload-free coordinates of one stored v2 evidence record: identity, delivery
+/// binding, content witness, payload form, tombstone witness, and lifecycle revision.
+/// Listing coordinates verifies payload digests exactly like the full listing, but does
+/// not return the payload bytes, so state-manifest work never moves record content.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoredEvidenceRecordCoordinate {
+    pub tenant_id: String,
+    pub record_kind: String,
+    pub record_id: String,
+    pub record_sha256: String,
+    pub delivery: EvidenceDeliveryKey,
+    /// `true` exactly when the stored payload is [`EvidencePayload::Erased`].
+    pub erased: bool,
+    pub lifecycle_revision: u64,
+    pub tombstone_sha256: Option<String>,
+}
+
+impl From<&StoredEvidenceRecord> for StoredEvidenceRecordCoordinate {
+    fn from(row: &StoredEvidenceRecord) -> Self {
+        Self {
+            tenant_id: row.tenant_id.clone(),
+            record_kind: row.record_kind.clone(),
+            record_id: row.record_id.clone(),
+            record_sha256: row.record_sha256.clone(),
+            delivery: row.delivery.clone(),
+            erased: matches!(row.payload, EvidencePayload::Erased { .. }),
+            lifecycle_revision: row.lifecycle_revision,
+            tombstone_sha256: row.tombstone_sha256.clone(),
+        }
+    }
+}
+
+/// The payload-free coordinates of one stored v2 evidence lifecycle transition.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoredEvidenceTransitionCoordinate {
+    pub tenant_id: String,
+    pub transition_id: String,
+    pub target_kind: String,
+    pub target_id: String,
+    pub transition_sha256: String,
+    pub delivery: EvidenceDeliveryKey,
+}
+
+impl From<&StoredEvidenceTransition> for StoredEvidenceTransitionCoordinate {
+    fn from(row: &StoredEvidenceTransition) -> Self {
+        Self {
+            tenant_id: row.tenant_id.clone(),
+            transition_id: row.transition_id.clone(),
+            target_kind: row.target_kind.clone(),
+            target_id: row.target_id.clone(),
+            transition_sha256: row.transition_sha256.clone(),
+            delivery: row.delivery.clone(),
+        }
+    }
+}
+
 /// An erasure request: replace one stored record's content payload with a tombstone under
 /// an already-stored erasure transition targeting exactly that record. The request is
 /// resolved inside `tenant_id`'s partition only — the record, the transition, and the
@@ -1576,6 +1632,20 @@ pub trait EvidenceV2Store: Send + Sync {
         }
     }
 
+    /// List the payload-free coordinates of every stored v2 evidence record in
+    /// `tenant_id`'s partition, ordered by `(record_kind, record_id)`. Reads fail closed
+    /// exactly like [`Self::list_evidence_records`]: every payload digest is re-derived
+    /// inside the store, but no payload bytes are returned.
+    fn list_evidence_record_coordinates(
+        &self,
+        tenant_id: &str,
+    ) -> impl Future<Output = Result<Vec<StoredEvidenceRecordCoordinate>, StoreError>> + Send {
+        async move {
+            let _ = (self, tenant_id);
+            Err(v2_evidence_unsupported())
+        }
+    }
+
     /// Store one v2 evidence lifecycle transition immutably under its `(tenant_id,
     /// transition_id)` identity, binding its delivery identity. The tenant partition is
     /// `envelope.delivery.tenant_id`. Exact duplicate delivery replays are no-ops even
@@ -1611,6 +1681,20 @@ pub trait EvidenceV2Store: Send + Sync {
         &self,
         tenant_id: &str,
     ) -> impl Future<Output = Result<Vec<StoredEvidenceTransition>, StoreError>> + Send {
+        async move {
+            let _ = (self, tenant_id);
+            Err(v2_evidence_unsupported())
+        }
+    }
+
+    /// List the payload-free coordinates of every stored v2 evidence lifecycle transition in
+    /// `tenant_id`'s partition, ordered by `transition_id`. Reads fail closed exactly like
+    /// [`Self::list_evidence_transitions`], but no transition bytes are returned.
+    fn list_evidence_transition_coordinates(
+        &self,
+        tenant_id: &str,
+    ) -> impl Future<Output = Result<Vec<StoredEvidenceTransitionCoordinate>, StoreError>> + Send
+    {
         async move {
             let _ = (self, tenant_id);
             Err(v2_evidence_unsupported())
