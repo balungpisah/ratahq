@@ -1,0 +1,197 @@
+[
+  {
+    "file": "write-attribution-diagnostic.log.gz",
+    "raw_sha256": "6c9e7ecc326ad6edd55910b33083e50e40f3333bab1f792b4272af4543d6ca1f",
+    "raw_bytes": 235
+  },
+  {
+    "file": "write-attribution-diagnostic-supported.log.gz",
+    "raw_sha256": "e88ec3181a75d81621429d0869b2eda23e846acfb08968e036c019f1660cc182",
+    "raw_bytes": 810
+  },
+  {
+    "file": "write-attribution-subphases.log.gz",
+    "raw_sha256": "e88ec3181a75d81621429d0869b2eda23e846acfb08968e036c019f1660cc182",
+    "raw_bytes": 810
+  },
+  {
+    "file": "write-attribution-pool4.log.gz",
+    "raw_sha256": "e88ec3181a75d81621429d0869b2eda23e846acfb08968e036c019f1660cc182",
+    "raw_bytes": 810
+  },
+  {
+    "file": "write-statistics-intervention.log.gz",
+    "raw_sha256": "2cb0eda6328736cc52e0630f1b02aa1d111b59f836f2520f3adc9c5706cd3816",
+    "raw_bytes": 306
+  },
+  {
+    "file": "write-custom-plan-comparison.log.gz",
+    "raw_sha256": "55d2fad7d0d2b18ae01a8c06e8eb3ded6fabf972a6511130a9d637be17f790f7",
+    "raw_bytes": 381
+  },
+  {
+    "file": "receipt-plan-reproduction.log.gz",
+    "raw_sha256": "4b0621dd3f98847e4376451253c8907c9e35cd2780ab41bb0cbc4f82aee0f772",
+    "raw_bytes": 162
+  },
+  {
+    "file": "stable-pool-comparison.log.gz",
+    "raw_sha256": "e88ec3181a75d81621429d0869b2eda23e846acfb08968e036c019f1660cc182",
+    "raw_bytes": 810
+  },
+  {
+    "file": "warm-plan-validation.log.gz",
+    "raw_sha256": "70f80ac22d2ddb49ee3701374de11409c557ff59ecd06039abb83546f2adc0f3",
+    "raw_bytes": 163
+  },
+  {
+    "file": "write-warm-saturation.log.gz",
+    "raw_sha256": "d04d40d585ccd2d5a50593eae8848226bef86fb16f2d220b67b56bd936757d1b",
+    "raw_bytes": 5019
+  },
+  {
+    "file": "write-warm-paced.log.gz",
+    "raw_sha256": "f906e39bab923728e3a19d5ed43b4dbff246f28a4da55361976556f8b01a400b",
+    "raw_bytes": 2867
+  },
+  {
+    "file": "write-profile-candidate-build.log.gz",
+    "raw_sha256": "1ca0e6cf94bc9efcabf504b2eec622034b8af808b333b4df179d418c68ffd635",
+    "raw_bytes": 44
+  },
+  {
+    "file": "write-profile-candidate-build-with-toolchain.log.gz",
+    "raw_sha256": "8ec689b57b93cae79c3d083fd807f01297afe02c2f63839122c1a0c9609b0e6c",
+    "raw_bytes": 5389
+  },
+  {
+    "file": "write-profile-baseline-build.log.gz",
+    "raw_sha256": "29f48788c8d0a023e35cac724c83434f3c419f860415adbe7b952460b6f2f159",
+    "raw_bytes": 1431
+  },
+  {
+    "file": "write-ordinary-candidate-build.log.gz",
+    "raw_sha256": "1eecf39c0dcc43407e206ff6129ec5c8550b59546f0220b13751ec74e85c7e08",
+    "raw_bytes": 209
+  },
+  {
+    "file": "write-pool4-build.log.gz",
+    "raw_sha256": "06e23dab570949b2954e275c1829af76cbd9fb6e0fc0cc5803e3b8a8d94c0545",
+    "raw_bytes": 223
+  },
+  {
+    "file": "write-custom-plan-build.log.gz",
+    "raw_sha256": "c3e01edb09dea5801aae1da725d6bb46302075d9563cd63e33baff7af081a87f",
+    "raw_bytes": 223
+  },
+  {
+    "file": "write-attribution-clippy.log.gz",
+    "raw_sha256": "de3990f5064d3344346820ce1bd9c1b91ad2bd9b762f94aa27073c55f72f1fdd",
+    "raw_bytes": 1238
+  },
+  {
+    "file": "write-attribution-harness-selftest.log.gz",
+    "raw_sha256": "58db2e13608b97a9f9c24b7c43d930a6e3dc322b75f038cc72182d1da03a791f",
+    "raw_bytes": 98
+  },
+  {
+    "file": "write-profile-collector-tests.log.gz",
+    "raw_sha256": "fe008aab760eb03ccac7578e2b84665b1b50b0d7f855b17a0c7a8d039435b658",
+    "raw_bytes": 100
+  },
+  {
+    "file": "write-profile-collector-tests-updated.log.gz",
+    "raw_sha256": "a1f8485b7ad0a6193c6ecbfb64c72338622ec19d45ee6bd665734ebd18a97923",
+    "raw_bytes": 101
+  },
+  {
+    "file": "write-stable-harness-tests.log.gz",
+    "raw_sha256": "58db2e13608b97a9f9c24b7c43d930a6e3dc322b75f038cc72182d1da03a791f",
+    "raw_bytes": 98
+  },
+  {
+    "file": "write-plan-collector-tests.log.gz",
+    "raw_sha256": "17f645135d066ec5e64550739c05fcf05de7518494e2a226a8d620895c2b7b13",
+    "raw_bytes": 102
+  },
+  {
+    "file": "write-warm-harness-tests.log.gz",
+    "raw_sha256": "58db2e13608b97a9f9c24b7c43d930a6e3dc322b75f038cc72182d1da03a791f",
+    "raw_bytes": 98
+  },
+  {
+    "file": "write-warm-collector-tests.log.gz",
+    "raw_sha256": "d1ae87b64472f3f907ac2ce490a239f25c135e4eaed1c283df62f4051437c4c8",
+    "raw_bytes": 102
+  },
+  {
+    "file": "write-normalized-harness-tests.log.gz",
+    "raw_sha256": "58db2e13608b97a9f9c24b7c43d930a6e3dc322b75f038cc72182d1da03a791f",
+    "raw_bytes": 98
+  },
+  {
+    "file": "write-normalized-collector-tests.log.gz",
+    "raw_sha256": "945692a6f46c5701955aab7bcf177d0bc1797809f2e279517ea00b06a0799556",
+    "raw_bytes": 102
+  },
+  {
+    "file": "write-controlled-supervisor.log.gz",
+    "raw_sha256": "d4d9adbb8816ef8db8d2ef1c1097b5827a401a142f702523848233658ccf9303",
+    "raw_bytes": 122
+  },
+  {
+    "file": "write-warm-plan-supervisor.log.gz",
+    "raw_sha256": "793802f33698512beb1bb2d3e68f3052a654320e1c1d963736c0f72cfe2dc25e",
+    "raw_bytes": 54
+  },
+  {
+    "file": "write-final-supervisor.log.gz",
+    "raw_sha256": "013f38df71678a0633fec361bb56079c023434babb5ad2a7957d3c208a91c516",
+    "raw_bytes": 102
+  },
+  {
+    "file": "write-read-yield-build.log.gz",
+    "raw_sha256": "4fa1c847607c299cf0d77c71a7e070126b22f06ef9d83e7ba53c7b97f2602c06",
+    "raw_bytes": 223
+  },
+  {
+    "file": "write-read-yield-settled-build.log.gz",
+    "raw_sha256": "49a503a1e9907e48f47e7c435cea4613ba010ba920561721c69586b633d8a7ab",
+    "raw_bytes": 132
+  },
+  {
+    "file": "write-read-yield-experiment.log.gz",
+    "raw_sha256": "ee846e81c97ccaa43b5e5c471e07e9a0d028fd4aafccd4284b46a2fdf9e60ab3",
+    "raw_bytes": 1475
+  },
+  {
+    "file": "write-read-yield-supervisor.log.gz",
+    "raw_sha256": "d09c0b7eac6029722c8f25b9f3346f7c6a1a3b58c15ea98396ba1c652918080e",
+    "raw_bytes": 68
+  },
+  {
+    "file": "write-final-ordinary-restore-build.log.gz",
+    "raw_sha256": "1847eabca9b31cb134de3726f2bbe95e0a36327c867fd112900ba5ef7674856f",
+    "raw_bytes": 132
+  },
+  {
+    "file": "write-final-harness-check.log.gz",
+    "raw_sha256": "58db2e13608b97a9f9c24b7c43d930a6e3dc322b75f038cc72182d1da03a791f",
+    "raw_bytes": 98
+  },
+  {
+    "file": "write-final-collector-check.log.gz",
+    "raw_sha256": "945692a6f46c5701955aab7bcf177d0bc1797809f2e279517ea00b06a0799556",
+    "raw_bytes": 102
+  },
+  {
+    "file": "write-final-python-installed-check.log.gz",
+    "raw_sha256": "3ffb9b754f7b43e298d0dce788e32118fdf0f0cd924310830721e93b4b66fc39",
+    "raw_bytes": 147
+  },
+  {
+    "file": "write-final-python-import-check.log.gz",
+    "raw_sha256": "49a55cc2ddb87b1413432dd60dd566d5b32ce8539d2bdd9d912bf1f32595f58c",
+    "raw_bytes": 78
+  }
+]

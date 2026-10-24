@@ -1,0 +1,37 @@
+from pathlib import Path
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+
+root = Path('/workspace/ratahq')
+path = root / 'engine/ratahq-store-postgres/src/connection.rs'
+original = path.read_bytes()
+needle = b'const WRITER_POOL_MAX_CONNECTIONS: u32 = 3;'
+assert original.count(needle) == 1
+experimental = original.replace(needle, b'const WRITER_POOL_MAX_CONNECTIONS: u32 = 4;')
+env = os.environ.copy()
+env.pop('CARGO_ENCODED_RUSTFLAGS', None)
+env.update(PATH='/workspace/.ratahq-env/cargo/bin:' + env['PATH'],
+           CARGO_HOME='/workspace/.ratahq-env/cargo', RUSTUP_HOME='/workspace/.ratahq-env/rustup',
+           RUSTFLAGS='--cfg ratahq_write_path_profile', CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP='none',
+           CARGO_TARGET_DIR='/workspace/scratch/ratahq-debt-profiler-target', CARGO_BUILD_JOBS='2')
+path.write_bytes(experimental)
+try:
+    with open('/workspace/scratch/write-pool4-build.log', 'wb') as handle:
+        result = subprocess.run(['cargo','build','--release','--locked','-p','ratahq-api'],
+                                cwd=root/'engine',env=env,stdout=handle,stderr=subprocess.STDOUT)
+finally:
+    assert path.read_bytes() == experimental, 'unexpected concurrent source edit; preserve it'
+    path.write_bytes(original)
+assert result.returncode == 0, 'experimental build failed; source restored'
+binary = Path('/workspace/scratch/write-profile-binaries/candidate-pool4-profile')
+shutil.copy2('/workspace/scratch/ratahq-debt-profiler-target/release/ratahq-api', binary)
+Path('/workspace/scratch/write-pool4-identity.json').write_text(json.dumps({
+    'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
+    'original_connection_source_sha256':hashlib.sha256(original).hexdigest(),
+    'experimental_connection_source_sha256':hashlib.sha256(experimental).hexdigest(),
+    'change':'WRITER_POOL_MAX_CONNECTIONS 3 -> 4; source restored after build',
+},indent=2)+'\n')
+print('experimental build passed; ordinary source restored')

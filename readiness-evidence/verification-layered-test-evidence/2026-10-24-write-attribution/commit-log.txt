@@ -1,0 +1,16 @@
+87bc35efc12b0455451794eabf25bd6282f36aca docs: preserve publication settlement before scheduling yield
+bcaad7702abfee8e27c5a97cf7aa1ff4cba7623b docs: declare read-completion scheduling intervention
+1413abae4fa8a60b1eaaefde6fc5620dea0ef6e1 fix(perf): normalize read page work and predeclare offered-rate calibration
+0ff7eea97a6b56ef6e00eca14dca98aad327994e feat(perf): expose seed size for populated ledger comparisons
+24cb43f26b74ee275850d4639a7c7cb82a85a925 docs: declare analyzed warm-ledger measurements
+736b17b42515a499232b20d25e0f853c73ccd30d fix(perf): control fixture statistics and retain sanitized receipt plans
+c4045fde4f04a2f6a0437cb8d29dc1c39f0705ed docs: declare controlled statistics comparisons
+c4cc9e7e4a8b314dda6d8f3c86ef4d16fc0b2989 docs: declare sanitized receipt plan reproduction
+9323008be2a291c998bf1ff5cce4cfb39ac1ea08 docs: declare writer-only planning policy experiment
+dd6135e5ea55f5992f918215ee2a0088592e40d1 feat(perf): trace PostgreSQL statistics interventions without losing failed samples
+7d2932de32e57365067a579e698fca0232d69b9f docs: declare PostgreSQL statistics attribution experiment
+875317d159c2c58498e5e1544bcdeed18eb8ce1e docs: declare writer-pool headroom intervention
+1a94b649c3697a032f7861f4f1e213ddca7f8231 feat(perf): measure paced load and attribute persisted write phases
+5b1ed65865f02865db1ad2c7e50182fc5f8c02b5 docs: declare equal-arrival write comparison
+e953f068e37d9e7b191cb0247a136f4ff97a4195 docs: declare matched subphase profiling comparison
+2b92bce78b25f1e5717ce2148d6cccaccb4fcf5e docs: define focused write attribution campaign

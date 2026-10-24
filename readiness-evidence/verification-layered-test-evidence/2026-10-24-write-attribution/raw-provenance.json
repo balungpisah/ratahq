@@ -1,0 +1,110 @@
+[
+  {
+    "file": "write-attribution-diagnostic.json.gz",
+    "raw_sha256": "a907fd8160ee52a566ac53151e18c79b61eb4f8da3b3bf76c08be6e197d47d62",
+    "raw_bytes": 20955,
+    "ok": false,
+    "registered_trials": 1,
+    "complete_trials": 0,
+    "timed_successful_in_complete_trials": 0
+  },
+  {
+    "file": "write-attribution-diagnostic-supported.json.gz",
+    "raw_sha256": "6726d9116d51a7ef8ce580ad5dd7856ffff0903ac957aa7e50d8da18ff33c486",
+    "raw_bytes": 18363816,
+    "ok": true,
+    "registered_trials": 16,
+    "complete_trials": 16,
+    "timed_successful_in_complete_trials": 32000
+  },
+  {
+    "file": "write-attribution-subphases.json.gz",
+    "raw_sha256": "58aa0cdf3c8a9346a8aedcb22c0e1339ed1f15512cc0615f765d300d6be85f76",
+    "raw_bytes": 56415215,
+    "ok": true,
+    "registered_trials": 16,
+    "complete_trials": 16,
+    "timed_successful_in_complete_trials": 32000
+  },
+  {
+    "file": "write-attribution-pool4.json.gz",
+    "raw_sha256": "9d88247db9f81a4dea2a31f64fc77ff082b93c1a351537e16ec04e242cd1830b",
+    "raw_bytes": 55924337,
+    "ok": true,
+    "registered_trials": 16,
+    "complete_trials": 16,
+    "timed_successful_in_complete_trials": 32000
+  },
+  {
+    "file": "write-statistics-intervention.json.gz",
+    "raw_sha256": "0b01d7e75fa6ec70ead5c47df332b9c24beb6fd40ef37fbdda31e44632afe80a",
+    "raw_bytes": 17087430,
+    "ok": true,
+    "registered_trials": 4,
+    "complete_trials": 4,
+    "timed_successful_in_complete_trials": 8000
+  },
+  {
+    "file": "write-custom-plan-comparison.json.gz",
+    "raw_sha256": "8302173fc5493b039b85aa0d7047fc8e2524a60c7200fa6c21d58074e87a0ba5",
+    "raw_bytes": 22918046,
+    "ok": null,
+    "registered_trials": 6,
+    "complete_trials": 5,
+    "timed_successful_in_complete_trials": 10000
+  },
+  {
+    "file": "write-receipt-plan-reproduction.json.gz",
+    "raw_sha256": "81b1f0e833fca808b504adc42ab56039a9f2b132c6be53ac2fcf9d6b048fcc86",
+    "raw_bytes": 4317265,
+    "ok": true,
+    "registered_trials": 1,
+    "complete_trials": 1,
+    "timed_successful_in_complete_trials": 2000
+  },
+  {
+    "file": "write-stable-pool-comparison.json.gz",
+    "raw_sha256": "32db484180bf4acef45c1d1497822036b0001a4d299a7c6dd0fc2ac4a226de20",
+    "raw_bytes": 54641890,
+    "ok": true,
+    "registered_trials": 16,
+    "complete_trials": 16,
+    "timed_successful_in_complete_trials": 32000
+  },
+  {
+    "file": "write-warm-plan-validation.json.gz",
+    "raw_sha256": "d445282aa002f446bcc6ab85d79224601e1b35ee9e245e02defca172709a49a5",
+    "raw_bytes": 4520369,
+    "ok": true,
+    "registered_trials": 1,
+    "complete_trials": 1,
+    "timed_successful_in_complete_trials": 2000
+  },
+  {
+    "file": "write-warm-saturation.json.gz",
+    "raw_sha256": "19cc27420a7edab32e81df127c84bd33e5a4fba7d48ed116f90ee48c0a5c89bc",
+    "raw_bytes": 24995060,
+    "ok": true,
+    "registered_trials": 112,
+    "complete_trials": 112,
+    "timed_successful_in_complete_trials": 97024
+  },
+  {
+    "file": "write-warm-paced.json.gz",
+    "raw_sha256": "a939168c3e7bb767164d924b9a99ed966d4a06a278313a9837a54edb4259bd68",
+    "raw_bytes": 25992260,
+    "ok": true,
+    "registered_trials": 64,
+    "complete_trials": 64,
+    "timed_successful_in_complete_trials": 64000
+  },
+  {
+    "file": "write-read-yield-experiment.json.gz",
+    "raw_sha256": "4afdd3ad229dc7b76c5ec3a9f0b3d0b7b62c5c126cb72a6696452eb4949ba061",
+    "raw_bytes": 7828460,
+    "ok": true,
+    "registered_trials": 32,
+    "complete_trials": 32,
+    "timed_successful_in_complete_trials": 32000
+  }
+]

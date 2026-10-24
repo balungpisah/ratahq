@@ -1,0 +1,90 @@
+"""Verify staged raw identities and publish only previously absent evidence files."""
+import datetime
+import gzip
+import hashlib
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+
+root=Path('/workspace/ratahq')
+stage=Path('/workspace/scratch/write-evidence-package-staging')
+dest=root/'readiness-evidence/verification-layered-test-evidence/2026-10-24-write-attribution'
+sha=lambda b:hashlib.sha256(b).hexdigest()
+assert not (stage/'SHA256SUMS').exists(), 'verification must precede sealing'
+verified=0
+for manifest in ['raw-provenance.json','log-provenance.json']:
+    for entry in json.loads((stage/manifest).read_text()):
+        data=gzip.decompress((stage/entry['file']).read_bytes())
+        assert len(data)==entry['raw_bytes'],entry['file']
+        assert sha(data)==entry['raw_sha256'],entry['file']
+        verified+=1
+source_map=json.loads((stage/'source-identities.json').read_text())
+for digest,entry in source_map.items():
+    data=(stage/entry['archived_as']).read_bytes()
+    assert sha(data)==digest,entry['archived_as']
+    assert subprocess.check_output(['git','show',entry['commit']+':'+entry['path']],cwd=root)==data
+
+# Sources contain explicit synthetic marker tests; inspect runtime artifacts only.
+patterns=[re.compile(rb'rt1_[A-Za-z0-9_-]{20,}'),
+ re.compile(rb'-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----'),
+ re.compile(rb'"(?:access_token|client_secret|seed|private_key)"\s*:\s*"[A-Za-z0-9_+/=-]{20,}"'),
+ re.compile(rb'Bearer\s+[A-Za-z0-9_.=-]{30,}')]
+scanned=0
+for p in stage.iterdir():
+    if not p.is_file():continue
+    data=gzip.decompress(p.read_bytes()) if p.suffix=='.gz' else p.read_bytes()
+    assert not any(pat.search(data) for pat in patterns),'runtime credential pattern found in '+p.name
+    scanned+=1
+
+guide=root/'docs/performance-measurement.md'
+portable_extras=['docs/performance-measurement.md','scripts/requirements.txt',
+ 'scripts/production-consumer/benchmark-concurrency.py','scripts/production-consumer/profile-concurrency.py',
+ 'scripts/production-consumer/test_profile_concurrency.py']
+(stage/'portable-layout.json').write_text(json.dumps({
+ 'evidence_directory':str(dest.relative_to(root)),
+ 'additional_repository_paths':{p:sha((root/p).read_bytes()) for p in portable_extras},
+ 'note':'Archive preserves repository-relative paths. Verify SHA256SUMS in the evidence directory; this file pins additional guide/source bytes.'
+},indent=2)+'\n')
+(stage/'package-verification.json').write_text(json.dumps({
+ 'recorded_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),
+ 'verified_compressed_raw_and_logs':verified,
+ 'verified_archived_source_digests':len(source_map),
+ 'runtime_artifacts_scanned':scanned,
+ 'runtime_credential_pattern_matches':0,
+ 'limits':'Pattern scan is supplemental; observer schemas and redaction tests govern captured data. Source marker tests are intentionally excluded from runtime scan.'
+},indent=2)+'\n')
+shutil.copy2('/workspace/scratch/verify-write-package.py',stage/'sources/verify-write-package.py.txt')
+readme=stage/'README.md'
+s=readme.read_text()
+s=s.replace('From this extracted directory:', '''The portable archive preserves repository-relative paths and includes the guide
+and current benchmark sources pinned in portable-layout.json. From the directory
+containing the archive and its SHA256 sidecar:
+
+```sh
+sha256sum -c ratahq-write-attribution-evidence-20261024.tar.gz.sha256
+tar -xzf ratahq-write-attribution-evidence-20261024.tar.gz
+cd ratahq-write-attribution-evidence-20261024/readiness-evidence/verification-layered-test-evidence/2026-10-24-write-attribution
+```
+
+From this extracted evidence directory:''')
+readme.write_text(s)
+# Existing protocols are immutable: compare all present destinations before copying.
+for p in sorted(stage.rglob('*')):
+    if not p.is_file():continue
+    target=dest/p.relative_to(stage)
+    if target.exists():assert target.read_bytes()==p.read_bytes(),str(target)
+for p in sorted(stage.rglob('*')):
+    if not p.is_file():continue
+    target=dest/p.relative_to(stage)
+    target.parent.mkdir(parents=True,exist_ok=True)
+    if not target.exists():shutil.copy2(p,target)
+# A manifest is appended only after every payload is stable.
+rows=[]
+for p in sorted(dest.rglob('*')):
+    if p.is_file():rows.append(sha(p.read_bytes())+'  '+str(p.relative_to(dest)))
+assert not (dest/'SHA256SUMS').exists()
+(dest/'SHA256SUMS').write_text('\n'.join(rows)+'\n')
+print(json.dumps({'compressed_payloads_verified':verified,'source_digests_verified':len(source_map),
+ 'runtime_artifacts_scanned':scanned,'evidence_files_sealed':len(rows)},indent=2))
