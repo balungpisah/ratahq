@@ -716,7 +716,7 @@ def spawn(binary, env, events, generation):
 
 def trial(binary, after, container, endpoint, directory, bootstrap, port, number, scenario, workers, count, template,
           expected_write_slots=None, record=None, checkpoint=lambda: None, arrival_rate=None,
-          stable_statistics=False):
+          stable_statistics=False, seed_claims=64):
     record = {} if record is None else record
     events = ServerEvents()
 
@@ -785,7 +785,7 @@ def trial(binary, after, container, endpoint, directory, bootstrap, port, number
             demo = client("demo_credential")
             demo.exchange_token()
             replay = None
-            for i in range(64):
+            for i in range(seed_claims):
                 key = f"benchmark-seed--{i:012d}"
                 body = dict(template, receipt=key, contest_path=f"demo://benchmark/{key}")
                 headers = STRESS.claim_headers(bootstrap, key)
@@ -821,7 +821,7 @@ def trial(binary, after, container, endpoint, directory, bootstrap, port, number
             enter("verification")
             record["work_metrics_delta"] = {key: value - before_metrics.get(key, 0)
                                             for key, value in work_metrics(demo).items()}
-            record["checks"] = verify(demo, bootstrap, 64 + writes, replay)
+            record["checks"] = verify(demo, bootstrap, seed_claims + writes, replay)
             record["snapshot_preflight"] = json.loads(sql(container, db,
                 (ROOT / "scripts/production-consumer/snapshot-capacity-preflight.sql").read_text()))
             require(record["snapshot_preflight"]["snapshot_rows"] == 1, "expected one service snapshot")
@@ -852,7 +852,7 @@ def trial(binary, after, container, endpoint, directory, bootstrap, port, number
             processes.append(spawn(binary, env, events, "restart"))
             wait_ready(processes[-1], port)
             record["restart_ready_seconds"] = time.perf_counter() - started
-            record["restart_checks"] = verify(demo, bootstrap, 64 + writes, replay)
+            record["restart_checks"] = verify(demo, bootstrap, seed_claims + writes, replay)
             record["healthy_ok"] = scenario == "slow-body" or record["successful"] == count
             safe_checkpoint(checkpoint)
         return record
@@ -872,6 +872,8 @@ def parser():
                    help="requests/s scheduled at a fixed rate; report latency from scheduled arrival including backlog")
     p.add_argument("--stable-statistics", action="store_true",
                    help="ANALYZE seeded fixture before warmup; disable autovacuum on disposable benchmark PostgreSQL")
+    p.add_argument("--seed-claims", type=int, default=64,
+                   help="claims installed before warmup/timing; increase explicitly for a warm-ledger comparison")
     p.add_argument("--repetitions", type=int, default=4)
     p.add_argument("--workers", default="8,32")
     p.add_argument("--cases", help="optional ordered scenario:workers pairs, e.g. write:64,mix:8")
@@ -1081,6 +1083,7 @@ def main():
         args.requests, args.repetitions = 64, 1
     require(args.requests > 0 and args.requests % 2 == 0 and args.repetitions > 0 and workers and min(workers) > 0,
             "positive counts and even requests required for exact 50:50 mix")
+    require(args.seed_claims > 0, "at least one seed claim is required for replay verification")
     require(max(workers) <= args.requests, "workers must not exceed requests")
     scenarios = [(s, w) for s in ("read", "write", "mix") for w in workers] + [("slow-body", 32)]
     if args.cases:
@@ -1090,13 +1093,13 @@ def main():
     require(args.arrival_rate is None or (math.isfinite(args.arrival_rate) and args.arrival_rate > 0
             and all(s != "slow-body" for s, _ in scenarios)),
             "--arrival-rate requires a finite positive rate and explicit ordinary --cases")
-    log("Fixture: shared after-binary offline init; fresh DB, 64 seeds, 32 warmup reads per trial; synthetic loopback only")
+    log(f"Fixture: shared after-binary offline init; fresh DB, {args.seed_claims} seeds, 32 warmup reads per trial; synthetic loopback only")
     report = {"platform": platform.platform(), "python": sys.version, "build_settings": args.build_settings,
               "harness_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
               "binaries": {name: {"path": str(Path(value)), "sha256": hashlib.sha256(Path(value).read_bytes()).hexdigest()}
                            for name, value in binaries.items()},
               "settings": {"requests": args.requests, "workers": workers, "repetitions": args.repetitions,
-                           "cases": scenarios, "seeds": 64, "warmup_reads": 32, "postgres": IMAGE, "transport": "loopback HTTP, no retries",
+                           "cases": scenarios, "seeds": args.seed_claims, "warmup_reads": 32, "postgres": IMAGE, "transport": "loopback HTTP, no retries",
                            "latencies": "nearest-rank, all statuses, request through full response body",
                            "goodput": "HTTP 200 / wall seconds including worker completion",
                            "mix": "even index read, odd index write; equal-size write bodies",
@@ -1138,7 +1141,7 @@ def main():
                         trial(binaries[variant], after, container, endpoint, directory, bootstrap, port,
                               record["trial"], scenario, concurrency, args.requests, template,
                               args.write_slots if args.candidate else None, record, checkpoint,
-                              args.arrival_rate, args.stable_statistics)
+                              args.arrival_rate, args.stable_statistics, args.seed_claims)
                         record["complete"] = True
                         checkpoint()
                         require(record["healthy_ok"], "healthy workload returned non-200 responses")
