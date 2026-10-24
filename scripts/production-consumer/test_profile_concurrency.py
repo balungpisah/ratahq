@@ -3,6 +3,8 @@
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
+import sys
 import unittest
 
 SPEC = importlib.util.spec_from_file_location("profile_concurrency", Path(__file__).with_name("profile-concurrency.py"))
@@ -11,6 +13,11 @@ SPEC.loader.exec_module(P)
 
 
 class CollectorTests(unittest.TestCase):
+    def test_cli_self_test_requires_no_disposable_database(self):
+        result = subprocess.run([sys.executable, str(Path(__file__).with_name("profile-concurrency.py")),
+                                 "--self-test"], capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_only_static_names_and_numeric_timings_survive(self):
         collector = P.ProfileEvents()
         value = {"event": "write-profile", "kind": "typed-claim", "unix_seconds": 1,
