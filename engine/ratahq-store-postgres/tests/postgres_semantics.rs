@@ -46,7 +46,8 @@ use ratahq_store::{
     HistoryScope, HistoryTarget, MAX_OPERATION_PURGE_PER_COMMIT, OperationKey, OperationRecord,
     RegistrationArchiveDecision, RegistrationArchiveRecord, SealedContinuityRoster,
     SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore, SnapshotRevision, StoreError,
-    StoreEvent, StoredContinuityRoster, bytes_sha256,
+    StoreEvent, StoredContinuityRoster, StoredEvidenceRecordCoordinate,
+    StoredEvidenceTransitionCoordinate, bytes_sha256,
 };
 use ratahq_store_postgres::PostgresStore;
 use sqlx::{
@@ -6538,6 +6539,121 @@ async fn remediation_persist_03_transition_cas_is_atomic_against_postgres() {
         1
     );
     assert_eq!(harness.store.journal(0, 100).await.unwrap().len(), 2);
+
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn evidence_coordinate_listings_match_full_listings_and_fail_closed_against_postgres() {
+    let harness = required_harness().await;
+    let store = &harness.store;
+
+    for (id, key, bytes) in [
+        ("event-1", "idem-1", b"wire-1".as_slice()),
+        ("event-2", "idem-2", b"wire-2".as_slice()),
+    ] {
+        store
+            .put_evidence_record(&evidence_envelope(id, key, bytes))
+            .await
+            .unwrap();
+    }
+    store
+        .put_evidence_transition(&evidence_transition_envelope(
+            "transition-erase",
+            "idem-t1",
+            "event-1",
+            0,
+            b"erasure-wire",
+        ))
+        .await
+        .unwrap();
+    store
+        .erase_evidence_record(&EvidenceErasureRequest {
+            tenant_id: "tenant-1".to_owned(),
+            record_kind: "typed-interaction-event".to_owned(),
+            record_id: "event-1".to_owned(),
+            erasure_transition_id: "transition-erase".to_owned(),
+            tombstone_bytes: b"tombstone-coordinates".to_vec(),
+        })
+        .await
+        .unwrap();
+
+    // Payload-free coordinates are exactly the full listing without the bytes, for
+    // available and erased records alike.
+    let records = store.list_evidence_records("tenant-1").await.unwrap();
+    let record_coordinates = store
+        .list_evidence_record_coordinates("tenant-1")
+        .await
+        .unwrap();
+    assert_eq!(record_coordinates.len(), 2);
+    assert!(record_coordinates[0].erased && !record_coordinates[1].erased);
+    assert_eq!(
+        record_coordinates,
+        records
+            .iter()
+            .map(StoredEvidenceRecordCoordinate::from)
+            .collect::<Vec<_>>()
+    );
+    let transitions = store.list_evidence_transitions("tenant-1").await.unwrap();
+    assert_eq!(
+        store
+            .list_evidence_transition_coordinates("tenant-1")
+            .await
+            .unwrap(),
+        transitions
+            .iter()
+            .map(StoredEvidenceTransitionCoordinate::from)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        store
+            .list_evidence_record_coordinates("tenant-2")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Corrupting available content, tombstone, or transition bytes behind the witness is
+    // refused by the coordinate listings exactly like the full listings.
+    for statement in [
+        "UPDATE \"{}\".evidence_records SET record_bytes = 'tampered-wire' \
+         WHERE record_id = 'event-2'",
+        "UPDATE \"{}\".evidence_records SET record_bytes = 'wire-2' \
+         WHERE record_id = 'event-2'",
+        "UPDATE \"{}\".evidence_records SET tombstone_bytes = 'tampered-tombstone' \
+         WHERE record_id = 'event-1'",
+    ] {
+        sqlx::query(AssertSqlSafe(statement.replace("{}", &harness.schema)))
+            .execute(&harness.admin)
+            .await
+            .unwrap();
+        let healthy = statement.contains("'wire-2'");
+        assert_eq!(
+            store.list_evidence_records("tenant-1").await.is_ok(),
+            healthy
+        );
+        let coordinates = store.list_evidence_record_coordinates("tenant-1").await;
+        if healthy {
+            assert_eq!(coordinates.unwrap(), record_coordinates);
+        } else {
+            assert!(matches!(coordinates, Err(StoreError::Backend { .. })));
+        }
+    }
+    sqlx::query(AssertSqlSafe(format!(
+        "UPDATE \"{}\".evidence_transitions SET transition_bytes = 'tampered-transition'",
+        harness.schema
+    )))
+    .execute(&harness.admin)
+    .await
+    .unwrap();
+    assert!(matches!(
+        store.list_evidence_transitions("tenant-1").await,
+        Err(StoreError::Backend { .. })
+    ));
+    assert!(matches!(
+        store.list_evidence_transition_coordinates("tenant-1").await,
+        Err(StoreError::Backend { .. })
+    ));
 
     harness.teardown().await;
 }

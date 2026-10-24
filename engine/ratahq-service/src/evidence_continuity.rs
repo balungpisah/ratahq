@@ -116,8 +116,14 @@ async fn current_state_coordinates_at<S: EvidenceV2Store>(
     tenant_id: &TenantId,
     tenant_evidence_revision: u64,
 ) -> Result<StateCoordinates, EvidencePersistenceError> {
-    let records = store.list_evidence_records(tenant_id.as_str()).await?;
-    let transitions = store.list_evidence_transitions(tenant_id.as_str()).await?;
+    // Coordinates need identities, digests, and revisions only: the payload-free listings
+    // re-derive every payload digest inside the store without moving payload bytes.
+    let records = store
+        .list_evidence_record_coordinates(tenant_id.as_str())
+        .await?;
+    let transitions = store
+        .list_evidence_transition_coordinates(tenant_id.as_str())
+        .await?;
     let deliveries = store.list_evidence_deliveries(tenant_id.as_str()).await?;
     compute_state_coordinates(
         tenant_evidence_revision,
@@ -129,8 +135,8 @@ async fn current_state_coordinates_at<S: EvidenceV2Store>(
 
 pub(super) fn compute_state_coordinates(
     tenant_evidence_revision: u64,
-    records: &[ratahq_store::StoredEvidenceRecord],
-    transitions: &[ratahq_store::StoredEvidenceTransition],
+    records: &[ratahq_store::StoredEvidenceRecordCoordinate],
+    transitions: &[ratahq_store::StoredEvidenceTransitionCoordinate],
     deliveries: &BTreeMap<EvidenceDeliveryKey, String>,
 ) -> Result<StateCoordinates, EvidencePersistenceError> {
     let mut record_coordinates: Vec<(String, String, String, u64, String, Option<String>)> =
@@ -147,9 +153,10 @@ pub(super) fn compute_state_coordinates(
                 row.record_kind, row.record_id
             )));
         }
-        let (payload_kind, tombstone_digest) = match &row.payload {
-            EvidencePayload::Available { .. } => ("available".to_owned(), None),
-            EvidencePayload::Erased { .. } => ("erased".to_owned(), row.tombstone_sha256.clone()),
+        let (payload_kind, tombstone_digest) = if row.erased {
+            ("erased".to_owned(), row.tombstone_sha256.clone())
+        } else {
+            ("available".to_owned(), None)
         };
         record_coordinates.push((
             row.record_kind.clone(),

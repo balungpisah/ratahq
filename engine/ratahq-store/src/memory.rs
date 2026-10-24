@@ -26,11 +26,11 @@ use crate::{
     RegistrationArchiveRecord, SealedContinuityRoster, SealedServiceSnapshot,
     ServiceOperationWrite, ServiceStateStore, SnapshotRevision, StatusChallengeRecord, StoreError,
     StoreEvent, StoredContinuityRoster, StoredContributionRecord, StoredEvidenceRecord,
-    StoredEvidenceTransition, StoredServiceSnapshot, TenantJournalRecord, bytes_sha256,
-    check_business_history_event, check_business_history_query, check_continuity_roster,
-    check_contribution_projection_query, check_contribution_record,
-    check_contribution_record_chain, check_contribution_record_key, check_evidence_delivery_key,
-    check_evidence_erasure_request, check_evidence_record_envelope,
+    StoredEvidenceRecordCoordinate, StoredEvidenceTransition, StoredEvidenceTransitionCoordinate,
+    StoredServiceSnapshot, TenantJournalRecord, bytes_sha256, check_business_history_event,
+    check_business_history_query, check_continuity_roster, check_contribution_projection_query,
+    check_contribution_record, check_contribution_record_chain, check_contribution_record_key,
+    check_evidence_delivery_key, check_evidence_erasure_request, check_evidence_record_envelope,
     check_evidence_transition_envelope, check_history_scope, check_operation, check_operation_key,
     check_registration_archive, check_sealed_service_snapshot, check_sha256,
     check_status_challenge, check_store_key, check_stored_contribution_record, content_sha256,
@@ -1703,6 +1703,24 @@ impl EvidenceV2Store for InMemoryStore {
         })?
     }
 
+    async fn list_evidence_record_coordinates(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<StoredEvidenceRecordCoordinate>, StoreError> {
+        crate::check_key(tenant_id, "evidence tenant id")?;
+        self.with_state(|state| {
+            let mut rows = Vec::with_capacity(state.evidence_records.len());
+            for stored in state.evidence_records.values() {
+                if stored.tenant_id != tenant_id {
+                    continue;
+                }
+                verify_evidence_record_digests(stored)?;
+                rows.push(StoredEvidenceRecordCoordinate::from(stored));
+            }
+            Ok(rows)
+        })?
+    }
+
     async fn put_evidence_transition(
         &self,
         envelope: &EvidenceTransitionEnvelope,
@@ -1850,6 +1868,24 @@ impl EvidenceV2Store for InMemoryStore {
                 }
                 verify_evidence_transition_digests(stored)?;
                 rows.push(stored.clone());
+            }
+            Ok(rows)
+        })?
+    }
+
+    async fn list_evidence_transition_coordinates(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<StoredEvidenceTransitionCoordinate>, StoreError> {
+        crate::check_key(tenant_id, "evidence tenant id")?;
+        self.with_state(|state| {
+            let mut rows = Vec::with_capacity(state.evidence_transitions.len());
+            for stored in state.evidence_transitions.values() {
+                if stored.tenant_id != tenant_id {
+                    continue;
+                }
+                verify_evidence_transition_digests(stored)?;
+                rows.push(StoredEvidenceTransitionCoordinate::from(stored));
             }
             Ok(rows)
         })?
@@ -5190,6 +5226,30 @@ mod tests {
             .await
             .unwrap();
 
+        // Payload-free coordinates are exactly the full listing without the bytes.
+        let records = store.list_evidence_records("tenant-1").await.unwrap();
+        assert_eq!(
+            store
+                .list_evidence_record_coordinates("tenant-1")
+                .await
+                .unwrap(),
+            records
+                .iter()
+                .map(StoredEvidenceRecordCoordinate::from)
+                .collect::<Vec<_>>()
+        );
+        let transitions = store.list_evidence_transitions("tenant-1").await.unwrap();
+        assert_eq!(
+            store
+                .list_evidence_transition_coordinates("tenant-1")
+                .await
+                .unwrap(),
+            transitions
+                .iter()
+                .map(StoredEvidenceTransitionCoordinate::from)
+                .collect::<Vec<_>>()
+        );
+
         // Corrupt the record's bytes behind the store's back, leaving its witness intact.
         {
             let mut state = store.state.lock().unwrap();
@@ -5228,6 +5288,14 @@ mod tests {
         ));
         assert!(matches!(
             store.list_evidence_transitions("tenant-1").await,
+            Err(StoreError::Backend { .. })
+        ));
+        assert!(matches!(
+            store.list_evidence_record_coordinates("tenant-1").await,
+            Err(StoreError::Backend { .. })
+        ));
+        assert!(matches!(
+            store.list_evidence_transition_coordinates("tenant-1").await,
             Err(StoreError::Backend { .. })
         ));
     }
