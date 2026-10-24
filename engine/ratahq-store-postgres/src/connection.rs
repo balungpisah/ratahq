@@ -1,6 +1,7 @@
 //! Pool construction, migrations, and least-privilege runtime readiness.
 
 use ratahq_store::StoreError;
+use sqlx::Connection;
 use sqlx::PgConnection;
 use sqlx::Row;
 use sqlx::postgres::PgConnectOptions;
@@ -401,6 +402,11 @@ const WRITER_POOL_MAX_CONNECTIONS: u32 = 3;
 /// Writer-pool connections opened eagerly at build, so the first write does not handshake.
 const WRITER_POOL_MIN_WARM_CONNECTIONS: u32 = 1;
 
+/// SQLx validates and drains every connection before returning it to the idle pool.
+/// Reuse that result briefly on the reserved writer path; check again after idle time.
+/// This does not change on-release validation, cancellation draining, or error semantics.
+const WRITER_IDLE_PROBE_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Whether a pool serves requests (bounded sessions) or only applies migrations. Migration DDL
 /// runs once under deployment authority with the service stopped, and SQLx serialises migrators
 /// on an advisory lock, so its sessions keep PostgreSQL's unbounded statement, lock and idle
@@ -438,11 +444,23 @@ pub(crate) async fn connect_pool(
         ),
         PoolPurpose::Migration => (POOL_MAX_CONNECTIONS, 0),
     };
-    PgPoolOptions::new()
+    let mut pool = PgPoolOptions::new()
         .max_connections(max_connections)
         .min_connections(min_connections)
-        .acquire_timeout(POOL_ACQUIRE_TIMEOUT)
-        .connect_with(options)
+        .acquire_timeout(POOL_ACQUIRE_TIMEOUT);
+    if purpose == PoolPurpose::Writer {
+        pool = pool
+            .test_before_acquire(false)
+            .before_acquire(|connection, metadata| {
+                Box::pin(async move {
+                    if metadata.idle_for >= WRITER_IDLE_PROBE_INTERVAL {
+                        connection.ping().await?;
+                    }
+                    Ok(true)
+                })
+            });
+    }
+    pool.connect_with(options)
         .await
         .map_err(|error| StoreError::Backend {
             reason: format!("postgres connection failed: {error}"),
