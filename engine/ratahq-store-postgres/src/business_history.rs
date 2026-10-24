@@ -13,59 +13,151 @@ use ratahq_store::{
 use sqlx::PgConnection;
 use sqlx::Row;
 
-/// Append an ordered batch and its durable cursor reservation in one statement.
-/// Retention runs afterward so it can see newly appended expired events. Any
-/// missing insert is a conflict and rolls back the entire enclosing transaction.
-pub(crate) async fn append_business_history_rows(
+/// Lock and return the durable per-operator history cursor fence.  It is separate from the
+/// payload table so retention can erase every visible event without allowing a later append to
+/// reuse an old cursor position.
+pub(crate) async fn lock_business_history_high_water(
     connection: &mut PgConnection,
     operator: &str,
+) -> Result<i64, AttemptError> {
+    sqlx::query(
+        "INSERT INTO business_history_high_water (operator_principal, event_position)
+         SELECT $1, COALESCE(MAX(event_position), 0)
+         FROM business_history WHERE operator_principal = $1
+         ON CONFLICT (operator_principal) DO NOTHING",
+    )
+    .bind(operator)
+    .execute(&mut *connection)
+    .await?;
+    Ok(sqlx::query_scalar(
+        "SELECT event_position FROM business_history_high_water
+         WHERE operator_principal = $1 FOR UPDATE",
+    )
+    .bind(operator)
+    .fetch_one(&mut *connection)
+    .await?)
+}
+
+async fn update_business_history_high_water(
+    connection: &mut PgConnection,
+    operator: &str,
+    event_position: i64,
+) -> Result<(), AttemptError> {
+    sqlx::query(
+        "UPDATE business_history_high_water SET event_position = $2
+         WHERE operator_principal = $1",
+    )
+    .bind(operator)
+    .bind(event_position)
+    .execute(&mut *connection)
+    .await?;
+    Ok(())
+}
+
+async fn insert_business_history_row(
+    connection: &mut PgConnection,
+    operator: &str,
+    position: i64,
+    source: &BusinessHistoryEvent,
+    service_revision: i64,
+) -> Result<(), AttemptError> {
+    let mut persisted = source.clone();
+    persisted.event_position = u64::try_from(position).map_err(|_| {
+        AttemptError::Refused(StoreError::Backend {
+            reason: "business history position is not representable".to_owned(),
+        })
+    })?;
+    persisted.service_revision = u64::try_from(service_revision).map_err(|_| {
+        AttemptError::Refused(StoreError::Backend {
+            reason: "business history service revision is not representable".to_owned(),
+        })
+    })?;
+    if persisted.coverage_revision == 0 {
+        persisted.coverage_revision = persisted.service_revision;
+    }
+    let event_json = to_json(&persisted)?;
+    let (scope_kind, scope_client_id, scope_application_id, scope_tenant_id) =
+        history_scope_columns(&persisted.scope);
+    sqlx::query(
+        "INSERT INTO business_history
+         (operator_principal, event_position, event_id, schema_version,
+          scope_kind, scope_client_id, scope_application_id, scope_tenant_id,
+          actor_client_id, event_kind, target_type, target_id, target_secondary_id,
+          operation_id, recorded_at_unix_seconds, result_state, summary, service_revision, event)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)",
+    )
+    .bind(operator)
+    .bind(position)
+    .bind(&persisted.event_id)
+    .bind(i16::try_from(persisted.schema_version).map_err(|_| {
+        AttemptError::Refused(StoreError::RecordRefused {
+            reason: "business history schema version is not PostgreSQL-representable".to_owned(),
+        })
+    })?)
+    .bind(scope_kind)
+    .bind(scope_client_id)
+    .bind(scope_application_id)
+    .bind(scope_tenant_id)
+    .bind(&persisted.actor_client_id)
+    .bind(persisted.kind.as_str())
+    .bind(&persisted.target.resource_type)
+    .bind(&persisted.target.resource_id)
+    .bind(&persisted.target.secondary_id)
+    .bind(&persisted.operation_id)
+    .bind(
+        i64::try_from(persisted.recorded_at_unix_seconds).map_err(|_| {
+            AttemptError::Refused(StoreError::RecordRefused {
+                reason: "business history recorded time is not PostgreSQL-representable".to_owned(),
+            })
+        })?,
+    )
+    .bind(&persisted.result_state)
+    .bind(to_json(&persisted.summary)?)
+    .bind(service_revision)
+    .bind(event_json)
+    .execute(connection)
+    .await
+    .map_err(|error| {
+        if error.as_database_error().is_some_and(|database| {
+            database.is_unique_violation()
+                && database.constraint() == Some("business_history_event_id")
+        }) {
+            AttemptError::Refused(StoreError::IdempotencyConflict {
+                key: persisted.event_id.clone(),
+            })
+        } else {
+            AttemptError::from(error)
+        }
+    })?;
+    Ok(())
+}
+
+/// Append `events` after the locked `high_water` position and advance the fence past them.
+/// The caller holds the fence from [`lock_business_history_high_water`].
+pub(crate) async fn insert_business_history_rows(
+    connection: &mut PgConnection,
+    operator: &str,
+    high_water: i64,
     events: &[BusinessHistoryEvent],
     service_revision: i64,
 ) -> Result<(), AttemptError> {
-    let count = i64::try_from(events.len()).map_err(|_| StoreError::Backend {
-        reason: "business history position numbering is exhausted".to_owned(),
-    })?;
-    let revision = u64::try_from(service_revision).map_err(|_| StoreError::Backend {
-        reason: "business history service revision is not representable".to_owned(),
-    })?;
-    let mut persisted = events.to_vec();
-    for event in &mut persisted {
-        i16::try_from(event.schema_version).map_err(|_| StoreError::RecordRefused {
-            reason: "business history schema version is not PostgreSQL-representable".to_owned(),
+    let mut position = high_water;
+    for source in events {
+        position = position.checked_add(1).ok_or_else(|| {
+            AttemptError::Refused(StoreError::Backend {
+                reason: "business history position numbering is exhausted".to_owned(),
+            })
         })?;
-        i64::try_from(event.recorded_at_unix_seconds).map_err(|_| StoreError::RecordRefused {
-            reason: "business history recorded time is not PostgreSQL-representable".to_owned(),
-        })?;
-        event.service_revision = revision;
-        if event.coverage_revision == 0 {
-            event.coverage_revision = revision;
-        }
-    }
-    let result = sqlx::query(include_str!("append_history.sql"))
-        .bind(operator)
-        .bind(count)
-        .bind(i64::MAX - count)
-        .bind(to_json(&persisted)?)
-        .fetch_one(connection)
+        insert_business_history_row(
+            &mut *connection,
+            operator,
+            position,
+            source,
+            service_revision,
+        )
         .await?;
-    if result
-        .try_get::<Option<i64>, _>("high_water")
-        .map_err(read_failed)?
-        .is_none()
-    {
-        return Err(AttemptError::Refused(StoreError::Backend {
-            reason: "business history position numbering is exhausted".to_owned(),
-        }));
     }
-    if let Some(key) = result
-        .try_get::<Option<String>, _>("conflicting_event")
-        .map_err(read_failed)?
-    {
-        return Err(AttemptError::Refused(StoreError::IdempotencyConflict {
-            key,
-        }));
-    }
-    Ok(())
+    update_business_history_high_water(connection, operator, position).await
 }
 
 /// Bounded, oldest-first business-history retention: each transaction erases at most
@@ -93,6 +185,19 @@ pub(crate) async fn purge_business_history(
     .execute(connection)
     .await?;
     Ok(())
+}
+
+fn history_scope_columns(
+    scope: &ratahq_store::HistoryScope,
+) -> (&'static str, Option<&str>, Option<&str>, &str) {
+    match scope {
+        ratahq_store::HistoryScope::Workload {
+            client_id,
+            application_id,
+            tenant_id,
+        } => ("workload", Some(client_id), Some(application_id), tenant_id),
+        ratahq_store::HistoryScope::Tenant { tenant_id } => ("tenant", None, None, tenant_id),
+    }
 }
 
 fn history_scope_matches(
@@ -156,6 +261,8 @@ impl PostgresStore {
             let operator = operator.clone();
             let events = events.to_vec();
             Box::pin(async move {
+                let high_water =
+                    lock_business_history_high_water(&mut *connection, &operator).await?;
                 let service_revision: i64 = sqlx::query_scalar(
                     "SELECT COALESCE(revision, 0) FROM service_snapshots WHERE operator_principal = $1",
                 )
@@ -164,9 +271,10 @@ impl PostgresStore {
                 .await?
                 .flatten()
                 .unwrap_or(0);
-                append_business_history_rows(
+                insert_business_history_rows(
                     &mut *connection,
                     &operator,
+                    high_water,
                     &events,
                     service_revision,
                 )
