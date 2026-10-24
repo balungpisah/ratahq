@@ -2731,8 +2731,8 @@ async fn fresh_projection_path_matches_reference_without_general_update() {
             harness.schema,
         ))).execute(&harness.admin).await.unwrap();
     };
-    // Release must never call the general updater here. Debug intentionally runs it as an oracle.
-    #[cfg(not(debug_assertions))]
+    // Ordinary debug/release builds must not call the general updater for fresh claims.
+    #[cfg(not(ratahq_test_projection_parity))]
     install_sentinel().await;
     for purpose in ["living_record", "standing_evidence", "safety"] {
         for state in [
@@ -2836,7 +2836,7 @@ async fn fresh_projection_path_matches_reference_without_general_update() {
     harness.teardown().await;
 }
 
-#[cfg(debug_assertions)]
+#[cfg(ratahq_test_projection_parity)]
 #[tokio::test]
 async fn fresh_projection_guard_detects_counts_members_and_journal_drift() {
     for mutation in [

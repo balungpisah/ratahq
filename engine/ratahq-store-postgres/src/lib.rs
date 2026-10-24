@@ -40,6 +40,13 @@
 //!   fail-closed too: a stored row whose digest no longer re-derives is reported as
 //!   [`StoreError::Backend`] rather than returned.
 //!
+//! # Projection parity tests
+//!
+//! `scripts/production-consumer/postgres-gate.sh` runs the adapter suite normally and with
+//! `--cfg ratahq_test_projection_parity`. Only the opt-in test build runs the full-state
+//! fresh/general projection oracle; ordinary debug and release builds keep the direct fast path.
+//! Integration tests build this crate as a dependency, where `cfg(test)` is not set.
+//!
 //! # Transactions and retry
 //!
 //! Every mutating operation runs as one `SERIALIZABLE` transaction containing both the

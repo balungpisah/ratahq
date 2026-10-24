@@ -1,4 +1,4 @@
--- Debug parity oracle: compare complete logical state, not row counts or checksums.
+-- Test-only parity oracle: compare complete logical state, not row counts or checksums.
 SELECT jsonb_build_object(
     'counts', (SELECT COALESCE(jsonb_agg(to_jsonb(rows) ORDER BY to_jsonb(rows)), '[]'::jsonb)
         FROM contribution_projection_counts AS rows
