@@ -84,8 +84,17 @@ boundaries:
   revisions ahead of publication that are not the exact local in-flight target (external
   writers, unexplained revisions) still refuse.
   Concurrent identical Passport selections under one publication share a single store
-  attempt through a Tokio watch channel. Current waiters receive the same terminal
-  success or failure, then independently finalize authorization. Cancelling the leader
+  attempt and pure projection validation/decode through a Tokio watch channel. The key
+  also binds the rendered subject and prepared decode eligibility. Current waiters share
+  immutable raw/decoded data or failure, then independently finalize authorization;
+  authorization witnesses are never shared. Shared decode and JSON encoding run on bounded
+  blocking work, outside Tokio's I/O workers: at most half the detected CPUs, capped at four
+  and with a minimum of one. The work retains its compute permit and the caller's page
+  admission through completion, including cancellation. After final authorization, HTTP
+  gives each response shared ownership of the encoded bytes. The encoding has the same
+  lifetime as that result, with no cache
+  for later fetches; existing service callers can still request an owned projection.
+  Cancelling the leader
   removes its in-flight entry and closes the channel: followers fail closed without
   retrying; a new request can start a new attempt. Cancelling a follower does not
   cancel the leader. Entries are not retained after completion or leader cancellation.
@@ -94,6 +103,20 @@ boundaries:
   Mutation pre-read probes use the reserved writer pool, while ordinary projections
   stay on the serving pool. Four supersession probes may queue through three writer
   connections; this is bounded concurrency, not a one-round-trip guarantee.
+  SQLx validates and drains returned writer connections, including cancelled queries
+  and rollback. Writer checkout reuses that validation for connections idle less than
+  one second and explicitly pings older idle connections. Serving and migration
+  checkout validation, capacity limits and fail-closed transaction errors remain.
+  PostgreSQL atomic commits batch disposition and bounded retention work in the
+  same serializable transaction, with replay decided before revision checks and
+  unrelated retention. All history appends reserve an ordered cursor range and
+  insert the batch in one statement; a conflicting event refuses the whole batch
+  and rolls back its reservation. History retention follows insertion, so it sees
+  newly inserted expired rows. A single fresh claim in an existing exact
+  authorization partition writes its current projection, count/member nodes and
+  journal together. Existing claims, new partitions and multi-record changes use
+  the general projection updater. The fresh-case probe has no effects when it
+  cannot apply; both cases retain snapshot locking and whole-transaction rollback.
   Dispute and operation single-row reads retain no store-revision fence; their fetched row
   may precede or follow an overlapping write, with current authority checked at release.
 - **Startup**: restore verifies the sealed snapshot and contribution chain head only.

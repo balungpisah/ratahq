@@ -1,0 +1,26 @@
+import datetime,hashlib,json,os,subprocess,sys,time
+from pathlib import Path
+s=Path('/workspace/scratch');r=Path('/workspace/ratahq');now=lambda:datetime.datetime.now(datetime.timezone.utc).isoformat()
+pipeline=s/'buffered-profiler-v2-campaigns-status.json';out=s/'buffered-profiler-v2-original-writes-status.json';assert not out.exists()
+while True:
+ try: prior=json.loads(pipeline.read_text())
+ except (FileNotFoundError,json.JSONDecodeError):prior={}
+ if prior.get('finished_at'):break
+ time.sleep(1)
+status={'started_at':now(),'preceding_status_sha256':hashlib.sha256(pipeline.read_bytes()).hexdigest(),'protocol_commit':'95563e9','source_runtime_commit':'9b14db63edc7918d3206fb59d795f9fd451f053a'}
+if len(prior.get('stages',[]))!=4 or not all(x.get('criteria_pass') is True for x in prior['stages']):
+ status.update(state='skipped',reason='preceding acceptance pipeline did not pass all four stages',finished_at=now());out.write_text(json.dumps(status,indent=2)+'\n');raise SystemExit(0)
+name='buffered-profiler-v2-original-writes';report=s/(name+'.json');assert not report.exists()
+env=os.environ.copy()
+for k in ['DOCKER_HOST','DOCKER_CONTEXT','DOCKER_TLS','DOCKER_TLS_VERIFY','DOCKER_CERT_PATH','TOKIO_WORKER_THREADS','RATAHQ_CLIENT_CPUS']:env.pop(k,None)
+env.update(RATAHQ_BENCH_REPO=str(r),RATAHQ_BENCH_SCRATCH=str(s),RATAHQ_NATIVE_HTTP_BINARY=str(s/'rootcause-binaries/native-http-confirm'),RATAHQ_NATIVE_HTTP_SOURCE=str(s/'native-http-confirm.c'))
+cmd=[str(s/'write-measurement-venv/bin/python'),str(s/'benchmark-native-confirm.py'),'--before',str(s/'debt-retained-linux-binaries/reconstructed-baseline-ratahq-api'),'--after',str(s/'rootcause-binaries/buffered-profiler-ordinary'),'--requests','1000','--stable-statistics','--seed-claims','256','--read-limit','64','--repetitions','8','--cases','write:8,write:32','--output',str(report),'--build-settings','Prospective95563e9 original write-only 8ABBApairs; originalf074 vs history9b ordinaryb6; matchedRust1.97.1 release locked stripnone no RUSTFLAGS; default61 workers4 writer3 unchanged affinity4CPUquota; analyzed256seed fixed64page nativefullbody+1warmGET/worker; no competing builds/checks/measurements; all trials retained']
+status.update(command=cmd,state='running');out.write_text(json.dumps(status,indent=2)+'\n')
+with report.with_suffix('.log').open('w') as f:
+ p=subprocess.Popen(cmd,cwd=r,env=env,stdin=subprocess.DEVNULL,stdout=f,stderr=subprocess.STDOUT);status['pid']=p.pid;out.write_text(json.dumps(status,indent=2)+'\n');code=p.wait()
+status.update(returncode=code,state='completed',finished_at=now())
+if code==0:
+ with (s/(name+'-analysis.log')).open('w') as f:subprocess.run([sys.executable,str(s/'analyze-rootcause-native-final.py'),str(report)],stdout=f,stderr=subprocess.STDOUT,check=True)
+ a=json.loads(s.joinpath(name+'-final-analysis.json').read_text())
+ status['criteria_pass']=all(c['changes']['goodput_percent']>=-3 and c['changes']['client_p99_percent']['write']<=5 for c in a['cases'])
+out.write_text(json.dumps(status,indent=2)+'\n');print(json.dumps(status,indent=2))

@@ -1,0 +1,41 @@
+{
+  "started_at": "2026-10-24T08:42:37.072732+00:00",
+  "source_commit": "9b14db63edc7918d3206fb59d795f9fd451f053a",
+  "checks_status_sha256": "4beb1ac03b25e4b5620bef07d484ac6655d714553a5947d1a8c7f89801471f6f",
+  "stages": [
+    {
+      "name": "history-batch-diagnostic",
+      "started_at": "2026-10-24T08:42:37.072956+00:00",
+      "command": [
+        "/workspace/scratch/write-measurement-venv/bin/python",
+        "/workspace/scratch/profile-write-stalls.py",
+        "--before",
+        "/workspace/scratch/rootcause-binaries/writer-reuse-final-profile",
+        "--after",
+        "/workspace/scratch/rootcause-binaries/history-batch-profile",
+        "--repetitions",
+        "2",
+        "--cases",
+        "write:8,mix:8,mix:32",
+        "--output",
+        "/workspace/scratch/history-batch-diagnostic.json",
+        "--build-settings",
+        "Prospectivec1475b2 2ABBApairs writer-reuse 3f37e25 profileccfe vs history-batch 9b14db6; Rust1.97.1 cfg ratahq_write_path_profile; default61 workers4 writer3; unrestricted default affinity and4CPUquota; analyzed256seed fixed64page nativefullbody; complete stall observer; no builds or heavy analyses during timing",
+        "--requests",
+        "1000",
+        "--stable-statistics",
+        "--seed-claims",
+        "256",
+        "--read-limit",
+        "64"
+      ],
+      "state": "completed",
+      "pid": 482125,
+      "returncode": 0,
+      "finished_at": "2026-10-24T08:46:05.562508+00:00",
+      "criteria_pass": false
+    }
+  ],
+  "stopped_reason": "diagnostic margin failed",
+  "finished_at": "2026-10-24T08:46:06.943282+00:00"
+}

@@ -12,9 +12,33 @@ the authoritative file rather than duplicating it.
 | Integrating a consumer application | [integration](integration.md) → [the quickstart](../api/production-consumer-v1/GETTING-STARTED.md) |
 | Operating a deployment | [operations](operations.md) → [the stack runbook](../deploy/development/README.md) |
 | Changing engine behavior | [architecture](architecture.md) → [`engine/`](../engine/) |
+| Measuring runtime performance | [performance measurement](performance-measurement.md) → disposable comparisons and attribution |
 | Reviewing readiness claims | [governance](governance.md) → [`operations/production-admission/`](../operations/production-admission/) |
 | Tracing why a rule exists | [`knowledge/index.md`](../knowledge/index.md) (the OKF 0.2 bundle) |
 | Onboarding an AI agent | [`AGENTS.md`](../AGENTS.md) — canonical entry point |
+
+The [2026-10-24 delivery and performance assessment](../readiness-evidence/verification-layered-test-evidence/2026-10-24-debt-followup/assessment.md)
+records the initial local checks, comparative results, remote CI failures and deployment requirements.
+The [publication addendum](../readiness-evidence/verification-layered-test-evidence/2026-10-24-debt-publication/README.md)
+records subsequent authorization, PR publication and the CI host-security review.
+The [local verification addendum](../readiness-evidence/verification-layered-test-evidence/2026-10-24-debt-local-ci/README.md)
+records independent cloud-machine checks, the named-test gate fix and retained failed attempts.
+The [write-performance assessment](../readiness-evidence/verification-layered-test-evidence/2026-10-24-write-attribution/assessment.md)
+records subsequent controlled saturation and paced comparisons, database attribution, rejected experiments
+and the unresolved saturated mixed-write tail. Its [evidence bundle](../readiness-evidence/verification-layered-test-evidence/2026-10-24-write-attribution/README.md)
+retains every completed trial, interrupted attempt, source identity and checksum.
+The [mixed-write root-cause investigation](../readiness-evidence/verification-layered-test-evidence/2026-10-24-mixed-write-root-cause/assessment.md)
+adds writer queue/wake and transaction-boundary diagnostics, independent native
+SQL/HTTP probes, controlled interventions and fresh comparison results. Its
+[evidence guide](../readiness-evidence/verification-layered-test-evidence/2026-10-24-mixed-write-root-cause/README.md)
+includes source identities, all paired losses and the separate CI advisory blocker.
+The [write-stall resolution assessment](../readiness-evidence/verification-layered-test-evidence/2026-10-24-write-stall-resolution/assessment.md)
+records the adopted batched-write/shared-read implementation, passing original
+and current ordinary comparisons, every retained loss and remaining attribution
+limits. Its [portable evidence guide](../readiness-evidence/verification-layered-test-evidence/2026-10-24-write-stall-resolution/README.md)
+includes checksum verification, source identities and the disclosed profiling-screen
+decision. The dependency exception remains documented as an exposure review,
+not a patched cryptographic library; remote CI and deployment are separate evidence layers.
 
 ## The repository map, once
 

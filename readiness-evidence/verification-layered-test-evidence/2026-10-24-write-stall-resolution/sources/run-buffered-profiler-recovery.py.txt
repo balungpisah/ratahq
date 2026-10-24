@@ -1,0 +1,31 @@
+import datetime,hashlib,json,os,shutil,subprocess
+from pathlib import Path
+r=Path('/workspace/ratahq');s=Path('/workspace/scratch');now=lambda:datetime.datetime.now(datetime.timezone.utc).isoformat()
+env=os.environ.copy()
+for k in ('CARGO_ENCODED_RUSTFLAGS','DOCKER_HOST','DOCKER_CONTEXT','DOCKER_TLS','DOCKER_TLS_VERIFY','DOCKER_CERT_PATH'):env.pop(k,None)
+env.update(PATH='/workspace/.ratahq-env/cargo/bin:'+env['PATH'],CARGO_HOME='/workspace/.ratahq-env/cargo',RUSTUP_HOME='/workspace/.ratahq-env/rustup',CARGO_INCREMENTAL='0',CARGO_BUILD_JOBS='2',CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP='none',RUSTFLAGS='--cfg ratahq_write_path_profile',CARGO_TARGET_DIR=str(s/'ratahq-debt-profiler-target'))
+original=s/'buffered-profiler-checks-status.json';prior=json.loads(original.read_text())
+assert len(prior['checks'])==6 and all(x.get('returncode')==0 for x in prior['checks'])
+control=s/'rootcause-binaries/buffered-profiler-control-profile';b=control.read_bytes()
+assert b'A new single claim in an existing authorization partition' not in b
+assert b'Reserve once, preserve caller order' not in b
+status={'started_at':now(),'source_commit':prior['source_commit'],
+ 'qualification':'The prior final candidate Cargo command returned fresh without replacing the shared top-level control executable. The benchmark refused identical hashes before any trial. Prior control compiled correctly (no candidate SQL markers); retain it, clear only this task target application build artifacts and rebuild the candidate. Both erroneous frozen files and original logs remain.',
+ 'prior_checks_sha256':hashlib.sha256(original.read_bytes()).hexdigest(),'control_runtime_commit':prior['control_runtime_commit'],
+ 'candidate_runtime_commit':prior['candidate_runtime_commit'],'matched_profiler_sources':prior['matched_profiler_sources'],
+ 'checks':prior['checks'][:5]}
+out=s/'buffered-profiler-v2-checks-status.json';assert not out.exists()
+clean=['cargo','clean','--release','-p','ratahq-api','-p','ratahq-service','-p','ratahq-store-postgres']
+with (s/'buffered-profiler-build-cache-recovery.log').open('w') as f:subprocess.run(clean,cwd=r/'engine',env=env,stdout=f,stderr=subprocess.STDOUT,check=True)
+status['cache_cleanup']={'command':clean,'target':env['CARGO_TARGET_DIR'],'finished_at':now()}
+e={'name':'candidate-profile-release','started_at':now(),'command':['cargo','build','--release','--locked','-p','ratahq-api'],'cwd':str(r/'engine'),'profile':True,'state':'running'};status['checks'].append(e);out.write_text(json.dumps(status,indent=2)+'\n')
+with (s/'buffered-profiler-v2-candidate-profile-release.log').open('w') as f:
+ p=subprocess.Popen(e['command'],cwd=r/'engine',env=env,stdin=subprocess.DEVNULL,stdout=f,stderr=subprocess.STDOUT);e['pid']=p.pid;out.write_text(json.dumps(status,indent=2)+'\n');code=p.wait()
+e.update(returncode=code,state='completed',finished_at=now())
+if code==0:
+ dest=s/'rootcause-binaries/buffered-profiler-v2-candidate-profile';assert not dest.exists();shutil.copy2(Path(env['CARGO_TARGET_DIR'])/'release/ratahq-api',dest);candidate=dest.read_bytes()
+ assert b'A new single claim in an existing authorization partition' in candidate
+ assert b'Reserve once, preserve caller order' in candidate
+ e['binary_sha256']=hashlib.sha256(candidate).hexdigest()
+ assert e['binary_sha256']!=hashlib.sha256(b).hexdigest()
+status['finished_at']=now();out.write_text(json.dumps(status,indent=2)+'\n');print(json.dumps(status,indent=2))

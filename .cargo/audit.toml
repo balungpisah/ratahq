@@ -7,4 +7,8 @@ ignore = [
     # private key is a throwaway mock-IdP key in tests/operator_oidc.rs. Drop this entry once
     # rsa ships a constant-time release.
     "RUSTSEC-2023-0071",
+    # Public ECDSA ID-token verification only; no secret integers reach this chain.
+    # Unpatched dependency, reviewed in audit/2026-10-24-crypto-bigint-public-verification.md.
+    # CI/local graph guard refuses new consumers, versions, sources or oracle use.
+    "RUSTSEC-2026-0387",
 ]

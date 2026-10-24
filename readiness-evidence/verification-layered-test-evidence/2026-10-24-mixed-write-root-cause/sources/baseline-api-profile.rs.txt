@@ -1,0 +1,231 @@
+//! Opt-in queue and wake attribution; contains no request or authority data.
+#![allow(clippy::print_stderr)]
+
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    task::{Context, Poll, Wake, Waker},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+static NEXT_TRACE: AtomicU64 = AtomicU64::new(1);
+
+fn unix_seconds() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
+pub(crate) struct Span {
+    pub(crate) trace: u64,
+    kind: &'static str,
+    started: Instant,
+    last: Instant,
+    unix: f64,
+    phases: Vec<(&'static str, f64)>,
+}
+impl Span {
+    pub(crate) fn start(kind: &'static str) -> Self {
+        let now = Instant::now();
+        Self {
+            trace: NEXT_TRACE.fetch_add(1, Ordering::Relaxed),
+            kind,
+            started: now,
+            last: now,
+            unix: unix_seconds(),
+            phases: Vec::new(),
+        }
+    }
+    pub(crate) fn mark(&mut self, phase: &'static str) {
+        let now = Instant::now();
+        self.phases.push((phase, ms(now - self.last)));
+        self.last = now;
+    }
+}
+impl Drop for Span {
+    fn drop(&mut self) {
+        self.mark("finish");
+        eprintln!(
+            "{}",
+            serde_json::json!({"event":"api-profile","kind":self.kind,
+            "trace":self.trace,"unix_seconds":self.unix,
+            "duration_ms":ms(self.started.elapsed()),"phases":self.phases})
+        );
+    }
+}
+
+struct WakeState {
+    origin: Instant,
+    first: AtomicU64,
+}
+struct ForwardWake {
+    state: Arc<WakeState>,
+    parent: Waker,
+}
+impl Wake for ForwardWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        let ns = self
+            .state
+            .origin
+            .elapsed()
+            .as_nanos()
+            .min((u64::MAX - 1) as u128) as u64
+            + 1;
+        let _ = self
+            .state
+            .first
+            .compare_exchange(0, ns, Ordering::AcqRel, Ordering::Relaxed);
+        self.parent.wake_by_ref();
+    }
+}
+
+#[derive(Default)]
+struct Counters {
+    polls: u64,
+    unnotified_polls: u64,
+    busy: Duration,
+    pending: Duration,
+    ready: Duration,
+    first_poll_delay: Duration,
+    last_end: Option<Instant>,
+}
+struct Observed<F: Future> {
+    future: Pin<Box<F>>,
+    kind: &'static str,
+    trace: u64,
+    unix: f64,
+    wake: Arc<WakeState>,
+    counts: Counters,
+    completed: bool,
+}
+impl<F: Future> Future for Observed<F> {
+    type Output = F::Output;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let begin = Instant::now();
+        let notified = this.wake.first.swap(0, Ordering::AcqRel);
+        if let Some(end) = this.counts.last_end {
+            if notified == 0 {
+                // An enclosing future can cause a poll without a child wake.
+                this.counts.unnotified_polls += 1;
+                this.counts.pending += begin - end;
+            } else {
+                // A self-wake during a poll is ready only after that poll ends.
+                let ready_at = (this.wake.origin + Duration::from_nanos(notified - 1))
+                    .max(end)
+                    .min(begin);
+                this.counts.pending += ready_at - end;
+                this.counts.ready += begin - ready_at;
+            }
+        } else {
+            this.counts.first_poll_delay = begin - this.wake.origin;
+        }
+        let waker = Waker::from(Arc::new(ForwardWake {
+            state: Arc::clone(&this.wake),
+            parent: cx.waker().clone(),
+        }));
+        let value = this.future.as_mut().poll(&mut Context::from_waker(&waker));
+        let end = Instant::now();
+        this.counts.polls += 1;
+        this.counts.busy += end - begin;
+        this.counts.last_end = Some(end);
+        this.completed = value.is_ready();
+        value
+    }
+}
+impl<F: Future> Drop for Observed<F> {
+    fn drop(&mut self) {
+        let c = &self.counts;
+        eprintln!(
+            "{}",
+            serde_json::json!({"event":"api-profile","kind":self.kind,
+            "trace":self.trace,"unix_seconds":self.unix,
+            "duration_ms":ms(self.wake.origin.elapsed()),"completed":self.completed,
+            "polls":c.polls,"unnotified_polls":c.unnotified_polls,
+            "poll_ms":ms(c.busy),"pending_ms":ms(c.pending),"ready_delay_ms":ms(c.ready),
+            "first_poll_delay_ms":ms(c.first_poll_delay)})
+        );
+    }
+}
+fn observed<F: Future>(kind: &'static str, trace: u64, future: F) -> Observed<F> {
+    Observed {
+        future: Box::pin(future),
+        kind,
+        trace,
+        unix: unix_seconds(),
+        wake: Arc::new(WakeState {
+            origin: Instant::now(),
+            first: AtomicU64::new(0),
+        }),
+        counts: Counters::default(),
+        completed: false,
+    }
+}
+pub(crate) async fn observe<F: Future>(kind: &'static str, trace: u64, future: F) -> F::Output {
+    observed(kind, trace, future).await
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn separates_inactive_wait_from_ready_queue_delay_and_accounts_elapsed_time() {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut first = true;
+        let mut future = observed(
+            "mutation-execute",
+            0,
+            std::future::poll_fn(move |_| {
+                if first {
+                    first = false;
+                    Poll::Pending
+                } else {
+                    Poll::Ready(42)
+                }
+            }),
+        );
+        assert!(Pin::new(&mut future).poll(&mut cx).is_pending());
+        std::thread::sleep(Duration::from_millis(12));
+        let wake = ForwardWake {
+            state: Arc::clone(&future.wake),
+            parent: waker.clone(),
+        };
+        Arc::new(wake).wake();
+        std::thread::sleep(Duration::from_millis(12));
+        assert_eq!(Pin::new(&mut future).poll(&mut cx), Poll::Ready(42));
+        assert!(future.counts.pending >= Duration::from_millis(10));
+        assert!(future.counts.ready >= Duration::from_millis(10));
+        assert_eq!(future.counts.unnotified_polls, 0);
+        let accounted = future.counts.first_poll_delay
+            + future.counts.busy
+            + future.counts.pending
+            + future.counts.ready;
+        assert_eq!(
+            accounted,
+            future.counts.last_end.unwrap() - future.wake.origin
+        );
+    }
+    #[test]
+    fn retains_parent_polls_without_fabricating_a_wake() {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut future = observed("mutation-lock", 0, std::future::pending::<()>());
+        assert!(Pin::new(&mut future).poll(&mut cx).is_pending());
+        assert!(Pin::new(&mut future).poll(&mut cx).is_pending());
+        assert_eq!(future.counts.unnotified_polls, 1);
+        assert_eq!(future.counts.ready, Duration::ZERO);
+    }
+}

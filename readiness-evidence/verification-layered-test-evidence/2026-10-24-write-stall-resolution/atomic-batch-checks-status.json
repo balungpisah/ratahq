@@ -1,0 +1,94 @@
+{
+  "started_at": "2026-10-24T07:23:14.460085+00:00",
+  "source_commit": "71df70b5a5c7714ee210ebe76fe13952849e0785",
+  "checks": [
+    {
+      "name": "format",
+      "command": [
+        "cargo",
+        "fmt",
+        "--all",
+        "--",
+        "--check"
+      ],
+      "started_at": "2026-10-24T07:23:14.463285+00:00",
+      "state": "completed",
+      "pid": 418589,
+      "returncode": 0,
+      "finished_at": "2026-10-24T07:23:15.677140+00:00"
+    },
+    {
+      "name": "tests",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "ratahq-service",
+        "-p",
+        "ratahq-api",
+        "--lib"
+      ],
+      "started_at": "2026-10-24T07:23:15.677471+00:00",
+      "state": "completed",
+      "pid": 418600,
+      "returncode": 0,
+      "finished_at": "2026-10-24T07:23:53.967643+00:00"
+    },
+    {
+      "name": "integration-tests",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "ratahq-service",
+        "--test",
+        "consumer_restart_replay",
+        "--test",
+        "consumer_service_journey"
+      ],
+      "started_at": "2026-10-24T07:23:53.968153+00:00",
+      "state": "completed",
+      "pid": 419048,
+      "returncode": 0,
+      "finished_at": "2026-10-24T07:24:01.897919+00:00"
+    },
+    {
+      "name": "postgres-tests",
+      "command": [
+        "bash",
+        "/workspace/ratahq/scripts/production-consumer/postgres-gate.sh"
+      ],
+      "started_at": "2026-10-24T07:24:01.898277+00:00",
+      "state": "completed",
+      "pid": 419185,
+      "returncode": 0,
+      "finished_at": "2026-10-24T07:25:01.321721+00:00"
+    },
+    {
+      "name": "clippy",
+      "command": [
+        "cargo",
+        "clippy",
+        "--locked",
+        "-p",
+        "ratahq-store-postgres",
+        "-p",
+        "ratahq-service",
+        "-p",
+        "ratahq-api",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "started_at": "2026-10-24T07:25:01.322256+00:00",
+      "state": "completed",
+      "pid": 421181,
+      "returncode": 101,
+      "finished_at": "2026-10-24T07:25:02.661807+00:00"
+    }
+  ],
+  "finished_at": "2026-10-24T07:25:02.662178+00:00"
+}

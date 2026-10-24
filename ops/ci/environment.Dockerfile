@@ -4,7 +4,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bash build-essential ca-certificates curl docker.io docker-buildx docker-compose-v2 \
     fuse-overlayfs git gnupg gzip iptables jq libbz2-1.0 libdigest-sha-perl libffi8 libffi-dev \
-    liblzma5 libncurses6 libreadline8 libsqlite3-0 libssl-dev libtinfo6 locales \
+    liblzma5 libncurses6 libreadline8 libsqlite3-0 libssl-dev libtinfo6 locales nodejs \
     openssh-client perl pkg-config procps python3 python3-pip python3-venv ripgrep \
     sudo tar unzip xz-utils zlib1g \
     && rm -rf /var/lib/apt/lists/* \
@@ -12,7 +12,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && useradd --uid 1000 --user-group --create-home --shell /bin/bash ci \
     && printf 'ci ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/ci \
     && chmod 440 /etc/sudoers.d/ci \
-    && locale-gen en_US.UTF-8
+    && locale-gen en_US.UTF-8 \
+    && node --version
 
 COPY rustup-trust-pins.json /tmp/rustup-trust-pins.json
 RUN python3 -c 'import json; p=json.load(open("/tmp/rustup-trust-pins.json"))["rustup_init"]; print(p["url"]); print(p["sha256"])' > /tmp/rustup-pin \

@@ -1,0 +1,30 @@
+{
+  "started_at": "2026-10-24T03:30:21.442829+00:00",
+  "command": [
+    "/workspace/scratch/write-measurement-venv/bin/python",
+    "scripts/production-consumer/profile-concurrency.py",
+    "--before",
+    "/workspace/scratch/rootcause-binaries/transaction-profile",
+    "--after",
+    "/workspace/scratch/rootcause-binaries/shared-decode-profile",
+    "--cases",
+    "read:32,mix:8,mix:32",
+    "--requests",
+    "1000",
+    "--repetitions",
+    "2",
+    "--stable-statistics",
+    "--seed-claims",
+    "256",
+    "--read-limit",
+    "64",
+    "--output",
+    "/workspace/scratch/rootcause-shared-profile-comparison.json",
+    "--build-settings",
+    "Matched default61 cadence worker4 writer3 PG/API profiling builds, only shared raw+puredecode flight change; same optin lease qualification; analyzed256seed fixed64row; separate from ordinary acceptance; no builds"
+  ],
+  "state": "completed",
+  "pid": 286258,
+  "returncode": 0,
+  "finished_at": "2026-10-24T03:32:55.189751+00:00"
+}

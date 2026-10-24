@@ -1,0 +1,8 @@
+{
+  "recorded_at": "2026-10-24T02:21:29.861216+00:00",
+  "verified_compressed_raw_and_logs": 51,
+  "verified_archived_source_digests": 8,
+  "runtime_artifacts_scanned": 101,
+  "runtime_credential_pattern_matches": 0,
+  "limits": "Pattern scan is supplemental; observer schemas and redaction tests govern captured data. Source marker tests are intentionally excluded from runtime scan."
+}

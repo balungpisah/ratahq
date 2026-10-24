@@ -1,0 +1,30 @@
+{
+  "started_at": "2026-10-24T02:43:16.268513+00:00",
+  "source_commit": "7bc3762e5517c2f6c4efe75a77f884acfe97d568",
+  "original_main_sha256": "c1233f02524fca391cd43cfc4776eaaf0dad2c7eafc3d65a8af4342328126eba",
+  "experimental_main_sha256": "c6442f6933d7285ea083f73d7b62861bb7422824bef846e17775d7027c8bb364",
+  "checks": [
+    {
+      "name": "event1-profile",
+      "state": "completed",
+      "started_at": "2026-10-24T02:43:16.271001+00:00",
+      "pid": 257067,
+      "returncode": 0,
+      "finished_at": "2026-10-24T02:44:16.572849+00:00",
+      "binary": "/workspace/scratch/rootcause-binaries/event1-profile",
+      "sha256": "ae9863c8af77ad0edc1821213291bb36cde8c0f89ef3f28f0aa486a752921741"
+    },
+    {
+      "name": "event1-ordinary",
+      "state": "completed",
+      "started_at": "2026-10-24T02:44:16.640310+00:00",
+      "pid": 257128,
+      "returncode": 0,
+      "finished_at": "2026-10-24T02:45:25.811240+00:00",
+      "binary": "/workspace/scratch/rootcause-binaries/event1-ordinary",
+      "sha256": "ef5d122b43faabe2ecca40ef9c985f47b1ed6db756b937e7f6b643bd29ecf684"
+    }
+  ],
+  "source_restored": true,
+  "finished_at": "2026-10-24T02:45:25.869851+00:00"
+}

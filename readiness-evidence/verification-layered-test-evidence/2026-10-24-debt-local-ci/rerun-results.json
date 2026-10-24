@@ -1,0 +1,59 @@
+{
+  "source_commit": "f9239fdd0ac14831a9cc24ad9c627352d24dcbda",
+  "execution": "local managed cloud workspace; not GitHub Actions",
+  "started_at": "2026-10-23T22:07:11.942970+00:00",
+  "settings": {
+    "CARGO_INCREMENTAL": "0",
+    "CARGO_TARGET_DIR": "/workspace/ratahq/engine/target",
+    "CARGO_BUILD_JOBS": "5",
+    "CARGO_PROFILE_DEV_DEBUG": "0",
+    "CARGO_PROFILE_TEST_DEBUG": "0",
+    "RUST_TEST_THREADS": "1",
+    "RATAHQ_GATE_POSTGRES_IMAGE": "postgres:18.6-alpine@sha256:898c60cb390d1085bc97bdd6a1ae968757421df394b071848b52b1c09c89d6a5"
+  },
+  "checks": [
+    {
+      "name": "readiness-retry",
+      "command": [
+        "bash",
+        "scripts/test_readiness_gates.sh"
+      ],
+      "cwd": "/workspace/scratch/ratahq-debt-local-gates-20261024",
+      "returncode": 0,
+      "elapsed_seconds": 318.658,
+      "log": "readiness-retry.log"
+    },
+    {
+      "name": "contextual-passport-retry",
+      "command": [
+        "python3",
+        "scripts/check_contextual_passport_v2_phase5.py",
+        "--all"
+      ],
+      "cwd": "/workspace/scratch/ratahq-debt-local-gates-20261024",
+      "returncode": 0,
+      "elapsed_seconds": 299.639,
+      "log": "contextual-passport-retry.log"
+    },
+    {
+      "name": "production-consumer-resumed",
+      "command": [
+        "bash",
+        "scripts/production-consumer/run-scoped-gates.sh",
+        "packaging",
+        "runbook",
+        "readiness",
+        "reviews",
+        "diff-hygiene",
+        "process",
+        "contract-audit",
+        "observability"
+      ],
+      "cwd": "/workspace/scratch/ratahq-debt-local-gates-20261024",
+      "returncode": 1,
+      "elapsed_seconds": 208.985,
+      "log": "production-consumer-resumed.log"
+    }
+  ],
+  "finished_at": "2026-10-23T22:20:59.226263+00:00"
+}

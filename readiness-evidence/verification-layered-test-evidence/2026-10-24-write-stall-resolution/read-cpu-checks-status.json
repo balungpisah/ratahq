@@ -1,0 +1,59 @@
+{
+  "started_at": "2026-10-24T06:44:57.400016+00:00",
+  "source_commit": "eed2881160140a81a780afb334e23f3853234467",
+  "checks": [
+    {
+      "name": "format",
+      "command": [
+        "cargo",
+        "fmt",
+        "--all",
+        "--",
+        "--check"
+      ],
+      "started_at": "2026-10-24T06:44:57.402086+00:00",
+      "state": "completed",
+      "pid": 391660,
+      "returncode": 0,
+      "finished_at": "2026-10-24T06:44:58.608449+00:00"
+    },
+    {
+      "name": "tests",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "ratahq-service",
+        "-p",
+        "ratahq-api",
+        "--lib"
+      ],
+      "started_at": "2026-10-24T06:44:58.608971+00:00",
+      "state": "completed",
+      "pid": 391671,
+      "returncode": 0,
+      "finished_at": "2026-10-24T06:45:58.789062+00:00"
+    },
+    {
+      "name": "integration-tests",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "ratahq-service",
+        "--test",
+        "consumer_restart_replay",
+        "--test",
+        "consumer_service_journey"
+      ],
+      "started_at": "2026-10-24T06:45:58.789391+00:00",
+      "state": "completed",
+      "pid": 392153,
+      "returncode": 101,
+      "finished_at": "2026-10-24T06:46:22.580880+00:00"
+    }
+  ],
+  "finished_at": "2026-10-24T06:46:22.581167+00:00"
+}

@@ -1,0 +1,74 @@
+{
+  "started_at": "2026-10-24T01:12:26.864593+00:00",
+  "pid": 192814,
+  "source_commit": "1413abae4fa8a60b1eaaefde6fc5620dea0ef6e1",
+  "binary_sha256": {
+    "/workspace/scratch/debt-retained-linux-binaries/reconstructed-baseline-ratahq-api": "f074ef9e65c039276b9beb7bf6b106b5bf4563c2cc06c605f63ae6b56085fa7a",
+    "/workspace/scratch/write-profile-binaries/current-3-ordinary": "20511ed982f6bcef83102ebf5b679cebe28e9e65c67df151c6266d69b38f75d3"
+  },
+  "checks": [
+    {
+      "name": "write-warm-saturation",
+      "command": [
+        "/workspace/scratch/write-measurement-venv/bin/python",
+        "scripts/production-consumer/benchmark-concurrency.py",
+        "--before",
+        "/workspace/scratch/debt-retained-linux-binaries/reconstructed-baseline-ratahq-api",
+        "--after",
+        "/workspace/scratch/write-profile-binaries/current-3-ordinary",
+        "--requests",
+        "1000",
+        "--repetitions",
+        "8",
+        "--stable-statistics",
+        "--seed-claims",
+        "256",
+        "--read-limit",
+        "64",
+        "--build-settings",
+        "Matched Linux x86_64 Rust/Cargo1.97.1 release locked build-override strip none; no Rust flags; analyzed256 seeds, fixed64-row pages; ordinary binaries; no competing builds/heavy checks",
+        "--output",
+        "/workspace/scratch/write-warm-saturation.json"
+      ],
+      "started_at": "2026-10-24T01:12:26.867131+00:00",
+      "state": "completed",
+      "child_pid": 192819,
+      "returncode": 0,
+      "finished_at": "2026-10-24T01:31:30.168773+00:00"
+    },
+    {
+      "name": "write-warm-paced",
+      "command": [
+        "/workspace/scratch/write-measurement-venv/bin/python",
+        "scripts/production-consumer/benchmark-concurrency.py",
+        "--before",
+        "/workspace/scratch/debt-retained-linux-binaries/reconstructed-baseline-ratahq-api",
+        "--after",
+        "/workspace/scratch/write-profile-binaries/current-3-ordinary",
+        "--requests",
+        "1000",
+        "--repetitions",
+        "8",
+        "--stable-statistics",
+        "--seed-claims",
+        "256",
+        "--read-limit",
+        "64",
+        "--build-settings",
+        "Matched Linux x86_64 Rust/Cargo1.97.1 release locked build-override strip none; no Rust flags; analyzed256 seeds, fixed64-row pages; ordinary binaries; no competing builds/heavy checks",
+        "--cases",
+        "write:8,write:32,mix:8,mix:32",
+        "--arrival-rate",
+        "80.0",
+        "--output",
+        "/workspace/scratch/write-warm-paced.json"
+      ],
+      "started_at": "2026-10-24T01:31:30.359950+00:00",
+      "state": "completed",
+      "child_pid": 219687,
+      "returncode": 0,
+      "finished_at": "2026-10-24T01:51:26.332958+00:00"
+    }
+  ],
+  "finished_at": "2026-10-24T01:51:26.333256+00:00"
+}

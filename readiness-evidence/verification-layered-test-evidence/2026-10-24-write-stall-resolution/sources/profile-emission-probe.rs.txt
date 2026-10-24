@@ -1,0 +1,15 @@
+fn main() {
+    let buffered = std::env::args().nth(1).as_deref() == Some("buffered");
+    for trace in 0..1000 {
+        let event = serde_json::json!({"event":"api-profile","kind":"mutation-execute",
+            "trace":trace,"unix_seconds":1792831504.0,"duration_ms":12.3,"completed":true,
+            "polls":12,"unnotified_polls":0,"poll_ms":1.1,"pending_ms":10.9,
+            "ready_delay_ms":0.3,"first_poll_delay_ms":0.0001});
+        if buffered {
+            let line = event.to_string();
+            eprintln!("{line}");
+        } else {
+            eprintln!("{event}");
+        }
+    }
+}

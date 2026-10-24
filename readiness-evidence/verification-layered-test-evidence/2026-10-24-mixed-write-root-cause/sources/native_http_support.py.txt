@@ -1,0 +1,29 @@
+import json,struct,subprocess
+
+def number(x):return struct.pack('!I',x)
+def blob(x):
+ b=x.encode() if isinstance(x,str) else x
+ return number(len(b))+b
+def headers(items):return number(len(items))+b''.join(blob(h) for h in items)
+def manifest(workers):
+ out=[number(len(workers))]
+ for worker in workers:
+  out.extend([blob(worker['warmup_url']),headers(worker['warmup_headers']),number(len(worker['jobs']))])
+  for j in worker['jobs']:out.extend([number(j['index']),number(j['kind']=='write'),blob(j['url']),blob(j.get('body','')),headers(j['headers'])])
+ return b''.join(out)
+def execute(binary,workers):
+ p=subprocess.Popen([str(binary)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+ try:
+  p.stdin.write(manifest(workers));p.stdin.flush()
+  line=p.stdout.readline(4097)
+  if len(line)>4096:raise RuntimeError('native HTTP readiness frame too large')
+  ready=json.loads(line)
+  if ready!={'ready':True,'workers':len(workers),'warmups_ok':True}:raise RuntimeError('native HTTP warmup failed')
+  p.stdin.write(b'G');p.stdin.flush();p.stdin.close();p.stdin=None
+  data,_=p.communicate(timeout=180)
+  if p.returncode:raise RuntimeError('native HTTP client failed ('+str(p.returncode)+')')
+  result=json.loads(data)
+  if not isinstance(result,dict) or not isinstance(result.get('rows'),list):raise RuntimeError('native HTTP output shape invalid')
+  return result
+ finally:
+  if p.poll() is None:p.kill();p.wait(timeout=5)

@@ -1,0 +1,65 @@
+import datetime
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import statistics
+import subprocess
+
+root=Path('/workspace/ratahq'); scratch=Path('/workspace/scratch')
+python='/workspace/scratch/write-measurement-venv/bin/python'
+before=scratch/'debt-retained-linux-binaries/reconstructed-baseline-ratahq-api'
+after=scratch/'write-profile-binaries/current-3-ordinary'
+expected={before:'f074ef9e65c039276b9beb7bf6b106b5bf4563c2cc06c605f63ae6b56085fa7a',
+          after:'20511ed982f6bcef83102ebf5b679cebe28e9e65c67df151c6266d69b38f75d3'}
+for path,digest in expected.items():
+    assert hashlib.sha256(path.read_bytes()).hexdigest()==digest, 'binary identity changed'
+env=os.environ.copy()
+for key in ('DOCKER_HOST','DOCKER_CONTEXT','DOCKER_TLS','DOCKER_TLS_VERIFY','DOCKER_CERT_PATH'):
+    env.pop(key,None)
+common=[python,'scripts/production-consumer/benchmark-concurrency.py','--before',str(before),'--after',str(after),
+        '--requests','1000','--repetitions','8','--stable-statistics','--seed-claims','256','--read-limit','64',
+        '--build-settings','Matched Linux x86_64 Rust/Cargo1.97.1 release locked build-override strip none; no Rust flags; analyzed256 seeds, fixed64-row pages; ordinary binaries; no competing builds/heavy checks']
+status={'started_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'pid':os.getpid(),
+        'source_commit':subprocess.check_output(['git','rev-parse','HEAD'],cwd=root,text=True).strip(),
+        'binary_sha256':{str(p):v for p,v in expected.items()},'checks':[]}
+status_path=scratch/'write-final-campaigns-status.json'
+
+def run(name,command):
+    entry={'name':name,'command':command,'started_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'state':'running'}
+    status['checks'].append(entry);status_path.write_text(json.dumps(status,indent=2)+'\n')
+    print('START '+name,flush=True)
+    with (scratch/(name+'.log')).open('w') as log:
+        child=subprocess.Popen(command,cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT)
+        entry['child_pid']=child.pid;status_path.write_text(json.dumps(status,indent=2)+'\n')
+        code=child.wait()
+    entry.update(state='completed',returncode=code,finished_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
+    status_path.write_text(json.dumps(status,indent=2)+'\n');print('END '+name+' '+str(code),flush=True)
+    assert code==0, 'campaign failed; retained data; do not retry automatically'
+
+saturation=scratch/'write-warm-saturation.json'
+run('write-warm-saturation', common+['--output',str(saturation)])
+data=json.loads(saturation.read_text())
+assert data.get('ok') and len(data['trials'])==112 and all(t.get('complete') for t in data['trials'])
+medians=[]
+for scenario in ('write','mix'):
+    for workers in (8,32):
+        for variant in ('before','after'):
+            trials=[t for t in data['trials'] if t['scenario']==scenario and t['workers']==workers and t['variant']==variant]
+            assert len(trials)==8
+            medians.append({'scenario':scenario,'workers':workers,'variant':variant,
+                            'median_goodput':statistics.median(t['goodput_successful_per_second'] for t in trials)})
+lowest=min(v['median_goodput'] for v in medians); target=min(80.0,.75*lowest)
+rate=float(5*math.floor(target/5)) if target>=5 else target
+assert rate>0
+calibration={'rule':'min(80, 75% of lowest median saturation goodput among both variants write/mix at8/32), rounded down to5 if>=5',
+             'inputs':medians,'lowest_goodput':lowest,'selected_arrival_rate_per_second':rate,
+             'recorded_before_paced_measurement':datetime.datetime.now(datetime.timezone.utc).isoformat(),
+             'saturation_sha256':hashlib.sha256(saturation.read_bytes()).hexdigest()}
+(scratch/'write-paced-calibration.json').write_text(json.dumps(calibration,indent=2)+'\n')
+del data
+run('write-warm-paced',common+['--cases','write:8,write:32,mix:8,mix:32','--arrival-rate',str(rate),
+                             '--output',str(scratch/'write-warm-paced.json')])
+status['finished_at']=datetime.datetime.now(datetime.timezone.utc).isoformat()
+status_path.write_text(json.dumps(status,indent=2)+'\n')

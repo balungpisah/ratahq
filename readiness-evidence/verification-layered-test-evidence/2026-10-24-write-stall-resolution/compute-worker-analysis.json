@@ -1,0 +1,137 @@
+{
+  "summary": [
+    {
+      "workers": 8,
+      "4": {
+        "mutation_mean_read_cohort_ms": 10.969390580235101,
+        "write_p99_ms": 55.4704475,
+        "read_p99_ms": 9.1137575,
+        "read_cohort_seconds": 0.673317551612854,
+        "goodput": 271.21674701244143
+      },
+      "2": {
+        "mutation_mean_read_cohort_ms": 11.585870077954318,
+        "write_p99_ms": 56.4674405,
+        "read_p99_ms": 8.7382475,
+        "read_cohort_seconds": 0.6468887329101562,
+        "goodput": 263.514064971515
+      },
+      "changes_percent": {
+        "mutation_mean_read_cohort_ms": 5.619997694584811,
+        "write_p99_ms": 1.7973408272936808,
+        "read_p99_ms": -4.120254461455664,
+        "read_cohort_seconds": -3.925164083334909,
+        "goodput": -2.840046614294467
+      },
+      "pass": false
+    },
+    {
+      "workers": 32,
+      "4": {
+        "mutation_mean_read_cohort_ms": 17.405715625,
+        "write_p99_ms": 221.1497135,
+        "read_p99_ms": 11.28745,
+        "read_cohort_seconds": 0.22377145290374756,
+        "goodput": 275.7008385306824
+      },
+      "2": {
+        "mutation_mean_read_cohort_ms": 16.201441459134614,
+        "write_p99_ms": 214.1451495,
+        "read_p99_ms": 11.4374395,
+        "read_cohort_seconds": 0.23213374614715576,
+        "goodput": 278.1184361302129
+      },
+      "changes_percent": {
+        "mutation_mean_read_cohort_ms": -6.918843165147859,
+        "write_p99_ms": -3.167340300443111,
+        "read_p99_ms": 1.3288165174596633,
+        "read_cohort_seconds": 3.7369794649387833,
+        "goodput": 0.8768916382027703
+      },
+      "pass": false
+    }
+  ],
+  "trials": [
+    {
+      "workers": 8,
+      "repetition": 1,
+      "condition": "4",
+      "mutation_mean_read_cohort_ms": 11.121905983050848,
+      "write_p99_ms": 49.395384,
+      "read_p99_ms": 9.814296,
+      "read_cohort_seconds": 0.6667640209197998,
+      "goodput": 270.99543420361465
+    },
+    {
+      "workers": 8,
+      "repetition": 1,
+      "condition": "2",
+      "mutation_mean_read_cohort_ms": 11.211730684210526,
+      "write_p99_ms": 54.68473,
+      "read_p99_ms": 8.996456,
+      "read_cohort_seconds": 0.6470253467559814,
+      "goodput": 263.384657143645
+    },
+    {
+      "workers": 8,
+      "repetition": 2,
+      "condition": "4",
+      "mutation_mean_read_cohort_ms": 10.816875177419355,
+      "write_p99_ms": 61.545511,
+      "read_p99_ms": 8.413219,
+      "read_cohort_seconds": 0.6798710823059082,
+      "goodput": 271.4380598212682
+    },
+    {
+      "workers": 8,
+      "repetition": 2,
+      "condition": "2",
+      "mutation_mean_read_cohort_ms": 11.960009471698113,
+      "write_p99_ms": 58.250151,
+      "read_p99_ms": 8.480039,
+      "read_cohort_seconds": 0.646752119064331,
+      "goodput": 263.643472799385
+    },
+    {
+      "workers": 32,
+      "repetition": 1,
+      "condition": "4",
+      "mutation_mean_read_cohort_ms": 15.301263,
+      "write_p99_ms": 204.473119,
+      "read_p99_ms": 11.388919000000001,
+      "read_cohort_seconds": 0.21355080604553223,
+      "goodput": 284.04593654966646
+    },
+    {
+      "workers": 32,
+      "repetition": 1,
+      "condition": "2",
+      "mutation_mean_read_cohort_ms": 15.718901687499999,
+      "write_p99_ms": 216.82687,
+      "read_p99_ms": 11.927737,
+      "read_cohort_seconds": 0.2486252784729004,
+      "goodput": 283.6208932717462
+    },
+    {
+      "workers": 32,
+      "repetition": 2,
+      "condition": "4",
+      "mutation_mean_read_cohort_ms": 19.51016825,
+      "write_p99_ms": 237.82630799999998,
+      "read_p99_ms": 11.185981,
+      "read_cohort_seconds": 0.2339920997619629,
+      "goodput": 267.35574051169834
+    },
+    {
+      "workers": 32,
+      "repetition": 2,
+      "condition": "2",
+      "mutation_mean_read_cohort_ms": 16.68398123076923,
+      "write_p99_ms": 211.46342900000002,
+      "read_p99_ms": 10.947142,
+      "read_cohort_seconds": 0.21564221382141113,
+      "goodput": 272.61597898867956
+    }
+  ],
+  "passed": false
+}

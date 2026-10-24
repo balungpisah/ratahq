@@ -1,0 +1,314 @@
+[
+  {
+    "trial": 0,
+    "variant": "before",
+    "case": "read",
+    "workers": 32,
+    "repetition": 1,
+    "goodput": 1954.2583629770224,
+    "native_cpu": 0.165695074,
+    "kinds": {
+      "read": {
+        "n": 1000,
+        "client_p50_ms": 16.122584,
+        "client_p99_ms": 22.947677,
+        "server_p50_ms": 14,
+        "server_p99_ms": 20,
+        "client_minus_handler_mean_ms": 2.339582691,
+        "client_minus_handler_p99_ms": 6.517272999999999
+      }
+    }
+  },
+  {
+    "trial": 1,
+    "variant": "after",
+    "case": "read",
+    "workers": 32,
+    "repetition": 1,
+    "goodput": 2876.6666374493225,
+    "native_cpu": 0.144921249,
+    "kinds": {
+      "read": {
+        "n": 1000,
+        "client_p50_ms": 10.977751,
+        "client_p99_ms": 14.737505,
+        "server_p50_ms": 10,
+        "server_p99_ms": 13,
+        "client_minus_handler_mean_ms": 1.319083684,
+        "client_minus_handler_p99_ms": 3.8818210000000004
+      }
+    }
+  },
+  {
+    "trial": 2,
+    "variant": "after",
+    "case": "read",
+    "workers": 32,
+    "repetition": 2,
+    "goodput": 2756.0146706078376,
+    "native_cpu": 0.152444184,
+    "kinds": {
+      "read": {
+        "n": 1000,
+        "client_p50_ms": 11.068575000000001,
+        "client_p99_ms": 24.282765,
+        "server_p50_ms": 10,
+        "server_p99_ms": 23,
+        "client_minus_handler_mean_ms": 1.417547872,
+        "client_minus_handler_p99_ms": 4.7179780000000004
+      }
+    }
+  },
+  {
+    "trial": 3,
+    "variant": "before",
+    "case": "read",
+    "workers": 32,
+    "repetition": 2,
+    "goodput": 2014.1452981174825,
+    "native_cpu": 0.169536343,
+    "kinds": {
+      "read": {
+        "n": 1000,
+        "client_p50_ms": 15.327668,
+        "client_p99_ms": 21.648988,
+        "server_p50_ms": 13,
+        "server_p99_ms": 18,
+        "client_minus_handler_mean_ms": 2.326349063,
+        "client_minus_handler_p99_ms": 6.271130000000003
+      }
+    }
+  },
+  {
+    "trial": 4,
+    "variant": "before",
+    "case": "mix",
+    "workers": 8,
+    "repetition": 1,
+    "goodput": 242.2032652659849,
+    "native_cpu": 0.183157999,
+    "kinds": {
+      "read": {
+        "n": 500,
+        "client_p50_ms": 5.4247879999999995,
+        "client_p99_ms": 9.006860999999999,
+        "server_p50_ms": 5,
+        "server_p99_ms": 8,
+        "client_minus_handler_mean_ms": 0.821261902,
+        "client_minus_handler_p99_ms": 3.1347429999999994
+      },
+      "write": {
+        "n": 500,
+        "client_p50_ms": 30.058365,
+        "client_p99_ms": 70.82097800000001,
+        "server_p50_ms": 30,
+        "server_p99_ms": 71,
+        "client_minus_handler_mean_ms": 0.4172461740000001,
+        "client_minus_handler_p99_ms": 1.4376160000000056
+      }
+    }
+  },
+  {
+    "trial": 5,
+    "variant": "after",
+    "case": "mix",
+    "workers": 8,
+    "repetition": 1,
+    "goodput": 251.00146207397853,
+    "native_cpu": 0.185671885,
+    "kinds": {
+      "read": {
+        "n": 500,
+        "client_p50_ms": 5.0009310000000005,
+        "client_p99_ms": 8.199548,
+        "server_p50_ms": 4,
+        "server_p99_ms": 8,
+        "client_minus_handler_mean_ms": 0.69374566,
+        "client_minus_handler_p99_ms": 2.973546
+      },
+      "write": {
+        "n": 500,
+        "client_p50_ms": 29.678029000000002,
+        "client_p99_ms": 63.400434000000004,
+        "server_p50_ms": 29,
+        "server_p99_ms": 63,
+        "client_minus_handler_mean_ms": 0.44827469799999997,
+        "client_minus_handler_p99_ms": 1.580558
+      }
+    }
+  },
+  {
+    "trial": 6,
+    "variant": "after",
+    "case": "mix",
+    "workers": 8,
+    "repetition": 2,
+    "goodput": 250.13173907166959,
+    "native_cpu": 0.185531669,
+    "kinds": {
+      "read": {
+        "n": 500,
+        "client_p50_ms": 4.727535,
+        "client_p99_ms": 10.192542000000001,
+        "server_p50_ms": 4,
+        "server_p99_ms": 9,
+        "client_minus_handler_mean_ms": 0.653324626,
+        "client_minus_handler_p99_ms": 2.9765140000000008
+      },
+      "write": {
+        "n": 500,
+        "client_p50_ms": 29.757928999999997,
+        "client_p99_ms": 63.048125,
+        "server_p50_ms": 29,
+        "server_p99_ms": 63,
+        "client_minus_handler_mean_ms": 0.436626878,
+        "client_minus_handler_p99_ms": 1.4781089999999963
+      }
+    }
+  },
+  {
+    "trial": 7,
+    "variant": "before",
+    "case": "mix",
+    "workers": 8,
+    "repetition": 2,
+    "goodput": 246.3869730500372,
+    "native_cpu": 0.185773643,
+    "kinds": {
+      "read": {
+        "n": 500,
+        "client_p50_ms": 5.2063880000000005,
+        "client_p99_ms": 9.671732,
+        "server_p50_ms": 4,
+        "server_p99_ms": 9,
+        "client_minus_handler_mean_ms": 0.79924766,
+        "client_minus_handler_p99_ms": 3.7348660000000002
+      },
+      "write": {
+        "n": 500,
+        "client_p50_ms": 29.523225,
+        "client_p99_ms": 74.326906,
+        "server_p50_ms": 29,
+        "server_p99_ms": 74,
+        "client_minus_handler_mean_ms": 0.420024164,
+        "client_minus_handler_p99_ms": 1.204108999999999
+      }
+    }
+  },
+  {
+    "trial": 8,
+    "variant": "before",
+    "case": "mix",
+    "workers": 32,
+    "repetition": 1,
+    "goodput": 253.71338899432297,
+    "native_cpu": 0.185833989,
+    "kinds": {
+      "read": {
+        "n": 500,
+        "client_p50_ms": 9.051794000000001,
+        "client_p99_ms": 15.358493000000001,
+        "server_p50_ms": 7,
+        "server_p99_ms": 12,
+        "client_minus_handler_mean_ms": 2.289728524,
+        "client_minus_handler_p99_ms": 5.843888999999999
+      },
+      "write": {
+        "n": 500,
+        "client_p50_ms": 118.357732,
+        "client_p99_ms": 305.37649300000004,
+        "server_p50_ms": 118,
+        "server_p99_ms": 305,
+        "client_minus_handler_mean_ms": 0.46015762199999993,
+        "client_minus_handler_p99_ms": 1.5260710000000017
+      }
+    }
+  },
+  {
+    "trial": 9,
+    "variant": "after",
+    "case": "mix",
+    "workers": 32,
+    "repetition": 1,
+    "goodput": 263.9938467448301,
+    "native_cpu": 0.176489331,
+    "kinds": {
+      "read": {
+        "n": 500,
+        "client_p50_ms": 6.716461,
+        "client_p99_ms": 12.432665,
+        "server_p50_ms": 5,
+        "server_p99_ms": 11,
+        "client_minus_handler_mean_ms": 1.528724378,
+        "client_minus_handler_p99_ms": 4.3793099999999985
+      },
+      "write": {
+        "n": 500,
+        "client_p50_ms": 116.039699,
+        "client_p99_ms": 242.24030399999998,
+        "server_p50_ms": 116,
+        "server_p99_ms": 240,
+        "client_minus_handler_mean_ms": 0.47490379400000005,
+        "client_minus_handler_p99_ms": 2.1844990000000166
+      }
+    }
+  },
+  {
+    "trial": 10,
+    "variant": "after",
+    "case": "mix",
+    "workers": 32,
+    "repetition": 2,
+    "goodput": 266.5968754436705,
+    "native_cpu": 0.168982443,
+    "kinds": {
+      "read": {
+        "n": 500,
+        "client_p50_ms": 6.481092,
+        "client_p99_ms": 10.030789,
+        "server_p50_ms": 5,
+        "server_p99_ms": 9,
+        "client_minus_handler_mean_ms": 1.410257606,
+        "client_minus_handler_p99_ms": 3.90334
+      },
+      "write": {
+        "n": 500,
+        "client_p50_ms": 115.471038,
+        "client_p99_ms": 228.377182,
+        "server_p50_ms": 115,
+        "server_p99_ms": 228,
+        "client_minus_handler_mean_ms": 0.4185412659999997,
+        "client_minus_handler_p99_ms": 1.3284179999999992
+      }
+    }
+  },
+  {
+    "trial": 11,
+    "variant": "before",
+    "case": "mix",
+    "workers": 32,
+    "repetition": 2,
+    "goodput": 255.98890635007137,
+    "native_cpu": 0.180701674,
+    "kinds": {
+      "read": {
+        "n": 500,
+        "client_p50_ms": 8.831624999999999,
+        "client_p99_ms": 15.120894,
+        "server_p50_ms": 6,
+        "server_p99_ms": 12,
+        "client_minus_handler_mean_ms": 2.280267996,
+        "client_minus_handler_p99_ms": 6.044335
+      },
+      "write": {
+        "n": 500,
+        "client_p50_ms": 118.202508,
+        "client_p99_ms": 315.06257700000003,
+        "server_p50_ms": 118,
+        "server_p99_ms": 315,
+        "client_minus_handler_mean_ms": 0.48836384199999977,
+        "client_minus_handler_p99_ms": 2.5271330000000063
+      }
+    }
+  }
+]

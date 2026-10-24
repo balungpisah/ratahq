@@ -1,0 +1,10 @@
+import datetime,json,os,subprocess
+from pathlib import Path
+scratch=Path('/workspace/scratch');root=Path('/workspace/ratahq')
+command=['/workspace/scratch/write-measurement-venv/bin/python',str(scratch/'benchmark-worker-budget.py'),'--candidate',str(scratch/'write-profile-binaries/current-3-ordinary'),'--cases','read:8,read:32,write:32,mix:8,mix:32','--requests','1000','--repetitions','4','--stable-statistics','--seed-claims','256','--read-limit','64','--output',str(scratch/'rootcause-worker-budget.json'),'--build-settings','Same ordinary20511 binary; only API TOKIO_WORKER_THREADS balanced4,2,2,4; machine shared4CPU quota; same default61 event interval and writer3; analyzed256seed fixed64row; no concurrent builds']
+env=os.environ.copy()
+for k in ['DOCKER_HOST','DOCKER_CONTEXT','DOCKER_TLS','DOCKER_TLS_VERIFY','DOCKER_CERT_PATH']:env.pop(k,None)
+status={'started_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'command':command,'state':'running'};path=scratch/'rootcause-worker-budget-status.json'
+with (scratch/'rootcause-worker-budget.log').open('w') as log:
+ child=subprocess.Popen(command,cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT);status['pid']=child.pid;path.write_text(json.dumps(status,indent=2)+'\n');code=child.wait()
+status.update(returncode=code,state='completed',finished_at=datetime.datetime.now(datetime.timezone.utc).isoformat());path.write_text(json.dumps(status,indent=2)+'\n');print('Worker budget campaign '+str(code),flush=True)

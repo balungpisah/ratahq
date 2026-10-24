@@ -1,0 +1,93 @@
+[
+  {
+    "file": "rootcause-diagnostic.json.gz",
+    "raw_sha256": "954b22ea7b7cfbb6012f6d71b7b8f8e6a429b0fb66f33358eadd073a2efcc844",
+    "raw_bytes": 71519319,
+    "trials": 12,
+    "successful": 12000
+  },
+  {
+    "file": "rootcause-event1-profile.json.gz",
+    "raw_sha256": "5f1b46b376f7f723a5f9cc9132261978c367b31aaf743d467e3d90f8ed1bb156",
+    "raw_bytes": 70668268,
+    "trials": 12,
+    "successful": 12000
+  },
+  {
+    "file": "rootcause-transaction.json.gz",
+    "raw_sha256": "60e177eab45f6aebbaf84560af84c1e7f76a17b78ccece035d95957f253d8908",
+    "raw_bytes": 45016295,
+    "trials": 6,
+    "successful": 6000
+  },
+  {
+    "file": "rootcause-native.json.gz",
+    "raw_sha256": "f95cee1c45d4e4a81fa2f6a0b71160f7bd47c4dc90dac691547352f2a371e542",
+    "raw_bytes": 46110713,
+    "trials": 6,
+    "successful": 6000
+  },
+  {
+    "file": "rootcause-worker-budget.json.gz",
+    "raw_sha256": "f73d2f9e406db0a4b888addbd3d177dfe12bf86318effd6abdaf2231d8900c1d",
+    "raw_bytes": 4907800,
+    "trials": 20,
+    "successful": 20000
+  },
+  {
+    "file": "rootcause-shared-decode-exploratory.json.gz",
+    "raw_sha256": "0914d74e2005499db844f30df70803e79e3691babea0463de175a60b1353a504",
+    "raw_bytes": 9814600,
+    "trials": 40,
+    "successful": 40000
+  },
+  {
+    "file": "rootcause-shared-profile-comparison.json.gz",
+    "raw_sha256": "b866f82ccb0b5052d76282f6a6b198335742b17ff6ab37117f172c725fba2402",
+    "raw_bytes": 64613242,
+    "trials": 12,
+    "successful": 12000
+  },
+  {
+    "file": "rootcause-shared-response-exploratory.json.gz",
+    "raw_sha256": "91ae8585a681c524031f4dfcb5b3d2ccaf2530a5a7d5b162062e2db0ef2befb5",
+    "raw_bytes": 9815462,
+    "trials": 40,
+    "successful": 40000
+  },
+  {
+    "file": "rootcause-log-drain.json.gz",
+    "raw_sha256": "5ed86e168fcf69d8ea3d3646a71c0d69ae178339a4b82e9a860ddc327c9c3e84",
+    "raw_bytes": 1801573,
+    "trials": 8,
+    "successful": 8000
+  },
+  {
+    "file": "rootcause-native-http.json.gz",
+    "raw_sha256": "8a1d06b073f23670e6273948ba39bb05dd759af0fca5ab687bcb646683013863",
+    "raw_bytes": 10780016,
+    "trials": 12,
+    "successful": 12000
+  },
+  {
+    "file": "rootcause-native-confirmation.json.gz",
+    "raw_sha256": "bc46da65f264854e93f2783e6c78fd3f07f214c54ec21c812ab202c0786b8115",
+    "raw_bytes": 92111050,
+    "trials": 112,
+    "successful": 97024
+  },
+  {
+    "file": "rootcause-native-original-comparison.json.gz",
+    "raw_sha256": "d90918fb4e167d869791f6a879a760105fb8e7610aa996253ce95b788d96cc97",
+    "raw_bytes": 28692280,
+    "trials": 32,
+    "successful": 32000
+  },
+  {
+    "file": "rootcause-final-binary-smoke.json.gz",
+    "raw_sha256": "7884b85bf2399882a9d2ed64d901d6f005a97e5262bcc4ea7aac5a067126b3e6",
+    "raw_bytes": 147773,
+    "trials": 2,
+    "successful": 128
+  }
+]

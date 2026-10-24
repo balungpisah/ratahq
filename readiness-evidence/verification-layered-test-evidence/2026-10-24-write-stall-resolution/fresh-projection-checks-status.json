@@ -1,0 +1,71 @@
+{
+  "started_at": "2026-10-24T08:24:30.230537+00:00",
+  "source_commit": "410faa81476dc133e09e63aeed7b21d37cfb61fc",
+  "checks": [
+    {
+      "name": "format",
+      "command": [
+        "cargo",
+        "fmt",
+        "--all",
+        "--",
+        "--check"
+      ],
+      "started_at": "2026-10-24T08:24:30.232635+00:00",
+      "state": "completed",
+      "pid": 471856,
+      "returncode": 0,
+      "finished_at": "2026-10-24T08:24:31.439434+00:00"
+    },
+    {
+      "name": "tests",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "ratahq-service",
+        "-p",
+        "ratahq-api",
+        "--lib"
+      ],
+      "started_at": "2026-10-24T08:24:31.439739+00:00",
+      "state": "completed",
+      "pid": 471867,
+      "returncode": 0,
+      "finished_at": "2026-10-24T08:25:10.051817+00:00"
+    },
+    {
+      "name": "integration-tests",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "ratahq-service",
+        "--test",
+        "consumer_restart_replay",
+        "--test",
+        "consumer_service_journey"
+      ],
+      "started_at": "2026-10-24T08:25:10.052153+00:00",
+      "state": "completed",
+      "pid": 472308,
+      "returncode": 0,
+      "finished_at": "2026-10-24T08:25:18.458053+00:00"
+    },
+    {
+      "name": "postgres-tests",
+      "command": [
+        "bash",
+        "/workspace/ratahq/scripts/production-consumer/postgres-gate.sh"
+      ],
+      "started_at": "2026-10-24T08:25:18.458563+00:00",
+      "state": "completed",
+      "pid": 472439,
+      "returncode": 1,
+      "finished_at": "2026-10-24T08:25:56.100711+00:00"
+    }
+  ],
+  "finished_at": "2026-10-24T08:25:56.101007+00:00"
+}

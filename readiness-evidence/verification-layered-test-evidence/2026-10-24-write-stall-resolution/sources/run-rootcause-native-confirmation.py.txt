@@ -1,0 +1,17 @@
+import datetime,json,os,subprocess
+from pathlib import Path
+root=Path('/workspace/ratahq');scratch=Path('/workspace/scratch')
+env=os.environ.copy()
+for k in ['DOCKER_HOST','DOCKER_CONTEXT','DOCKER_TLS','DOCKER_TLS_VERIFY','DOCKER_CERT_PATH']:env.pop(k,None)
+env.update(RATAHQ_BENCH_REPO=str(root),RATAHQ_BENCH_SCRATCH=str(scratch),RATAHQ_NATIVE_HTTP_BINARY=str(scratch/'rootcause-binaries/native-http-confirm'),RATAHQ_NATIVE_HTTP_SOURCE=str(scratch/'native-http-confirm.c'))
+common=['/workspace/scratch/write-measurement-venv/bin/python',str(scratch/'benchmark-native-confirm.py'),'--after',str(scratch/'rootcause-binaries/shared-response-ordinary'),'--requests','1000','--repetitions','8','--stable-statistics','--seed-claims','256','--read-limit','64']
+jobs=[('confirmation',common+['--before',str(scratch/'write-profile-binaries/current-3-ordinary'),'--cases','read:8,read:32,write:8,write:32,mix:8,mix:32,slow-body:32','--output',str(scratch/'rootcause-native-confirmation.json'),'--build-settings','Fresh8ABBApairs ordinary current20511 vs shared-response e2300b09; matched Rust1.97.1 release locked stripnone; default61 worker4 writer3; native libcurl fullbody ordinary cases Python slowbody fixture; analyzed256seed fixed64row +native1warmGET/worker; no builds']),
+ ('original-comparison',common+['--before',str(scratch/'debt-retained-linux-binaries/reconstructed-baseline-ratahq-api'),'--cases','mix:8,mix:32','--output',str(scratch/'rootcause-native-original-comparison.json'),'--build-settings','Separate8ABBApairs original reconstructed Linux f074ef9e vs shared-response e2300b09; matched Rust1.97.1 release locked stripnone; native libcurl fullbody +1warmGET/worker analyzed256seed fixed64row; original build-graph qualification retained; no builds'])]
+status={'started_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'pid':os.getpid(),'checks':[]};path=scratch/'rootcause-native-confirmation-status.json'
+for name,command in jobs:
+ entry={'name':name,'command':command,'started_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'state':'running'};status['checks'].append(entry);print('START '+name,flush=True)
+ with (scratch/('rootcause-native-'+name+'.log')).open('w') as log:
+  child=subprocess.Popen(command,cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT);entry['pid']=child.pid;path.write_text(json.dumps(status,indent=2)+'\n');code=child.wait()
+ entry.update(returncode=code,state='completed',finished_at=datetime.datetime.now(datetime.timezone.utc).isoformat());path.write_text(json.dumps(status,indent=2)+'\n');print('END '+name+' '+str(code),flush=True)
+ if code:break
+status['finished_at']=datetime.datetime.now(datetime.timezone.utc).isoformat();path.write_text(json.dumps(status,indent=2)+'\n')

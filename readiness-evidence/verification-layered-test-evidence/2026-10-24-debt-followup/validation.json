@@ -1,0 +1,46 @@
+{
+  "code_source_commit": "33afae5fa89e2ec09e8abdc75f7889adb23f313a",
+  "profiler_gate_commit": "59974e3",
+  "final_binary_sha256": "04d94f5b467bcc533ed322988de4da0ea3bf3436a5ff4c7559fa2358c5cb68e3",
+  "final_lockfile_sha256": "3d3d684d204cbfe6f5f3ccf6110ec8044507c9a2df1714b23b3bba202433156e",
+  "harness_sha256": "fcbf97fdcca7cb8c4d890426659c8f0cbabeb1c0ff34b9244e712f90fcc9169d",
+  "raw_delivery_json_sha256": "b0fd0f11e8738094926fbb6b8152b3333d6a7a906150463603e532fd15ec0934",
+  "build_settings": "Linux x86_64; Rust/Cargo 1.97.1; release/locked; CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP=none; no RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS; before=f2ebef51e5e60448e9e1cbffc7e1fc3b4a1f2b97; after=33afae5fa89e2ec09e8abdc75f7889adb23f313a; five audited package patches; no concurrent builds or tests; separate from 112-trial original-runtime campaign",
+  "platform": "Linux-6.18.55-x86_64-with-glibc2.41",
+  "postgres_image_id": "sha256:57b23a0326ee442e83b3d3fa027c5a148be0a392d7c91d1ca4e1e70131ee859a",
+  "final_workspace": {
+    "executables": 40,
+    "passed": 1342,
+    "failed": 0,
+    "ignored": 0
+  },
+  "four_package_workspace": {
+    "executables": 40,
+    "passed": 1342,
+    "failed": 0,
+    "ignored": 0
+  },
+  "ubuntu_packaged_node_version": "18.19.1",
+  "ubuntu_node_interop_passed": 4,
+  "profiler_required_cfg_test_present": true,
+  "profiler_runtime_tests_passed": 1,
+  "profiler_tokens": 4,
+  "profiler_iterations": 4,
+  "engine_fmt_clippy_check_rustdoc": "passed",
+  "both_lockfile_audits": {
+    "vulnerabilities": 0,
+    "warnings": 0
+  },
+  "compose_and_admission_preparation": "passed; unchanged tracked config validated through disposable readable archive",
+  "current_source_old_packet_release_admission": "refused: release target mismatch: source_commit",
+  "new_trials": 168,
+  "new_timed_requests_successful": 145536,
+  "benchmark_retries_or_exclusions": 0,
+  "validation_interruption": "Initial workspace and audit-install execution sessions lost handles and ended without completion; retained partial logs. Their processes were zombies, with no OOM counter increment. Re-executed checks from cached builds; independent bounded staging oracle passed in 12.19s. No measurement campaign was interrupted or retried.",
+  "full_verify_sh_rerun": false,
+  "oracle_tests_rerun": false,
+  "publication": "local commits only; approval required before branch push or PR",
+  "deployment": "not authorized or executed",
+  "production_capacity": "not established",
+  "step_13b": "condition remains untriggered"
+}

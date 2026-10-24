@@ -1,0 +1,37 @@
+import json
+from pathlib import Path
+
+root = Path('/workspace/scratch')
+report = json.loads((root / 'write-stall-observation.json').read_text())
+assert report['ok']
+result = []
+for trial in report['trials']:
+    samples = trial['attribution']['samples']
+    intervals = []
+    for before, after in zip(samples, samples[1:]):
+        ticks = [a - b for a, b in zip(after['host_cpu_ticks'][:8], before['host_cpu_ticks'][:8])]
+        assert min(ticks) >= 0
+        total = sum(ticks)
+        intervals.append({'start': before['unix_seconds'], 'end': after['unix_seconds'],
+                          'wall_ms': (after['unix_seconds'] - before['unix_seconds']) * 1000,
+                          'steal_ticks': ticks[7], 'total_ticks': total,
+                          'steal_percent': 100 * ticks[7] / total if total else 0})
+    mutations = sorted([e for e in trial['server_events']['api_profiles']
+                        if e['phase'] == 'timed-load' and e['kind'] == 'mutation-execute'],
+                       key=lambda e: e['duration_ms'], reverse=True)[:3]
+    worst = []
+    for event in mutations:
+        start = event['unix_seconds']
+        end = start + event['duration_ms'] / 1000
+        worst.append({'duration_ms': event['duration_ms'], 'start': start,
+                      'intervals': [i for i in intervals if i['start'] < end and i['end'] > start]})
+    result.append({**{k: trial[k] for k in ('trial','variant','scenario','repetition')},
+                   'host_steal_percent': 100 * sum(i['steal_ticks'] for i in intervals) / sum(i['total_ticks'] for i in intervals),
+                   'max_gap_ms': max(i['wall_ms'] for i in intervals),
+                   'max_interval_steal_percent': max(i['steal_percent'] for i in intervals),
+                   'worst_mutations': worst, 'intervals': intervals})
+output = root / 'write-stall-host-steal-reproduced.json'
+output.write_text(json.dumps(result, indent=2)+'\n')
+original = json.loads((root / 'write-stall-host-steal-analysis.json').read_text())
+assert original == result
+print('Reproduced all host-steal intervals and overlapping mutation windows exactly.')

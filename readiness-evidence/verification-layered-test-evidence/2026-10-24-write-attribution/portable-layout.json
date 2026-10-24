@@ -1,0 +1,11 @@
+{
+  "evidence_directory": "readiness-evidence/verification-layered-test-evidence/2026-10-24-write-attribution",
+  "additional_repository_paths": {
+    "docs/performance-measurement.md": "3082a56f157d4ef3902c93c8dd1d730d5d46409c72310d584ad7cf228b48186c",
+    "scripts/requirements.txt": "0a8134a0d4499178948df6b875ea3cda868aee9b62a9aadc592798c0a007a510",
+    "scripts/production-consumer/benchmark-concurrency.py": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e",
+    "scripts/production-consumer/profile-concurrency.py": "1f591c82fe3787fba931e80403afa8735a14d8d1a37245fa636e1cd3e11c1aaa",
+    "scripts/production-consumer/test_profile_concurrency.py": "103f16e6591fc6d64c5cfd18d040daebc27ed621b5540aa81cf44897339d5297"
+  },
+  "note": "Archive preserves repository-relative paths. Verify SHA256SUMS in the evidence directory; this file pins additional guide/source bytes."
+}

@@ -1,0 +1,99 @@
+{
+  "started_at": "2026-10-24T06:49:25.878352+00:00",
+  "source_commit": "ec81a13c865ed4b9e4d4a71cd6ced86dfa7cc0de",
+  "checks": [
+    {
+      "name": "format",
+      "command": [
+        "cargo",
+        "fmt",
+        "--all",
+        "--",
+        "--check"
+      ],
+      "started_at": "2026-10-24T06:49:25.880294+00:00",
+      "state": "completed",
+      "pid": 392365,
+      "returncode": 0,
+      "finished_at": "2026-10-24T06:49:27.078802+00:00"
+    },
+    {
+      "name": "integration-tests",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "ratahq-service",
+        "--test",
+        "consumer_restart_replay",
+        "--test",
+        "consumer_service_journey"
+      ],
+      "started_at": "2026-10-24T06:49:27.079180+00:00",
+      "state": "completed",
+      "pid": 392376,
+      "returncode": 0,
+      "finished_at": "2026-10-24T06:49:38.948583+00:00"
+    },
+    {
+      "name": "clippy",
+      "command": [
+        "cargo",
+        "clippy",
+        "--locked",
+        "-p",
+        "ratahq-store-postgres",
+        "-p",
+        "ratahq-service",
+        "-p",
+        "ratahq-api",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "started_at": "2026-10-24T06:49:38.949232+00:00",
+      "state": "completed",
+      "pid": 392547,
+      "returncode": 0,
+      "finished_at": "2026-10-24T06:49:53.429602+00:00"
+    },
+    {
+      "name": "ordinary-release",
+      "command": [
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "-p",
+        "ratahq-api"
+      ],
+      "started_at": "2026-10-24T06:49:53.429920+00:00",
+      "state": "completed",
+      "pid": 392649,
+      "returncode": 0,
+      "finished_at": "2026-10-24T06:51:32.086607+00:00"
+    },
+    {
+      "name": "profile-release",
+      "command": [
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "-p",
+        "ratahq-api"
+      ],
+      "started_at": "2026-10-24T06:51:32.125358+00:00",
+      "state": "completed",
+      "pid": 392829,
+      "returncode": 0,
+      "finished_at": "2026-10-24T06:53:04.004467+00:00"
+    }
+  ],
+  "ordinary-release_sha256": "7e91cd71457b6c51c3969db4bed882fa12f3b4a246f0e9131605a24d7aadaa53",
+  "profile-release_sha256": "7db1eea63c1c345539a4dea5d82fd0dad4192f83f4656c93e7ed44063f820e8f",
+  "finished_at": "2026-10-24T06:53:04.035639+00:00",
+  "ordinary_binary_sha256": "7e91cd71457b6c51c3969db4bed882fa12f3b4a246f0e9131605a24d7aadaa53"
+}

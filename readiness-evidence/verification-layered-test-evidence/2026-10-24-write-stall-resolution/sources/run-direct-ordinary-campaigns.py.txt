@@ -1,0 +1,28 @@
+import datetime,hashlib,json,os,subprocess,sys
+from pathlib import Path
+s=Path('/workspace/scratch');r=Path('/workspace/ratahq');now=lambda:datetime.datetime.now(datetime.timezone.utc).isoformat()
+expected={'rootcause-binaries/buffered-profiler-ordinary':'b6d92429d13be4f332ec40e0c3f50bdbe4d28e57808b811c4319435f40b26fba','debt-retained-linux-binaries/reconstructed-baseline-ratahq-api':'f074ef9e65c039276b9beb7bf6b106b5bf4563c2cc06c605f63ae6b56085fa7a','rootcause-binaries/final-reverted-ordinary':'c864982f1acbdb4aa680cd69c631e9d2d88dbaf33a35eae55fb6e574961b8205'}
+for p,d in expected.items():assert hashlib.sha256((s/p).read_bytes()).hexdigest()==d,p
+assert json.loads((s/'buffered-profiler-v2-campaigns-status.json').read_text()).get('finished_at')
+assert json.loads((s/'buffered-profiler-v2-original-writes-status.json').read_text())['state']=='skipped'
+env=os.environ.copy()
+for k in ('DOCKER_HOST','DOCKER_CONTEXT','DOCKER_TLS','DOCKER_TLS_VERIFY','DOCKER_CERT_PATH','TOKIO_WORKER_THREADS','RATAHQ_CLIENT_CPUS'):env.pop(k,None)
+env.update(RATAHQ_BENCH_REPO=str(r),RATAHQ_BENCH_SCRATCH=str(s),RATAHQ_NATIVE_HTTP_BINARY=str(s/'rootcause-binaries/native-http-confirm'),RATAHQ_NATIVE_HTTP_SOURCE=str(s/'native-http-confirm.c'))
+status={'started_at':now(),'protocol_commit':'b9cdf22','candidate_runtime_commit':'9b14db63edc7918d3206fb59d795f9fd451f053a','qualification':'Frozen unadopted prototype; source production changes reverted during measurement. Prior profile screening failures remain failures. Direct original/current ordinary margins are unchanged.','verified_binaries':expected,'stages':[]};out=s/'direct-ordinary-campaigns-status.json';assert not out.exists()
+def save():out.write_text(json.dumps(status,indent=2)+'\n')
+common=[str(s/'write-measurement-venv/bin/python'),str(s/'benchmark-native-confirm.py'),'--after',str(s/'rootcause-binaries/buffered-profiler-ordinary'),'--requests','1000','--stable-statistics','--seed-claims','256','--read-limit','64','--repetitions','8']
+for stage,before,cases in [('original','debt-retained-linux-binaries/reconstructed-baseline-ratahq-api','write:8,write:32,mix:8,mix:32'),('confirmation','rootcause-binaries/final-reverted-ordinary','read:8,read:32,write:8,write:32,mix:8,mix:32,slow-body:32')]:
+ name='direct-ordinary-'+stage;report=s/(name+'.json');assert not report.exists()
+ cmd=common+['--before',str(s/before),'--cases',cases,'--output',str(report),'--build-settings','Prospectiveb9cdf22 direct ordinary '+stage+'; unadopted frozen9b history candidateb6; matchedRust1.97.1 release locked stripnone no RUSTFLAGS; default61 workers4 writer3 compute2 unchanged4CPUquota/affinity; analyzed256seed fixed64page nativefullbody+1warmGET/worker; all trials retained; no competing builds/checks/measurements']
+ e={'name':name,'started_at':now(),'command':cmd,'state':'running'};status['stages'].append(e);print('START '+name,flush=True)
+ with report.with_suffix('.log').open('w') as f:
+  p=subprocess.Popen(cmd,cwd=r,env=env,stdin=subprocess.DEVNULL,stdout=f,stderr=subprocess.STDOUT);e['pid']=p.pid;save();code=p.wait()
+ e.update(returncode=code,state='completed',finished_at=now());save()
+ if code:status['stopped_reason']='execution failure';break
+ with (s/(name+'-analysis.log')).open('w') as f:subprocess.run([sys.executable,str(s/'analyze-rootcause-native-final.py'),str(report)],check=True,stdout=f,stderr=subprocess.STDOUT)
+ a=json.loads((s/(name+'-final-analysis.json')).read_text())
+ if stage=='original':passed=all(c['changes']['goodput_percent']>=-3 and c['changes']['client_p99_percent']['write']<=5 and c['changes']['client_p99_percent'].get('read',0)<=5 for c in a['cases'])
+ else:passed=a['all_median_margin_checks_pass']
+ e['criteria_pass']=passed;save();print('END '+name+' criteria_pass='+str(passed),flush=True)
+ if not passed:status['stopped_reason']='declared ordinary margin failed in '+stage;break
+status['finished_at']=now();save()

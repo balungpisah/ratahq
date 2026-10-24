@@ -1,0 +1,13 @@
+{
+  "observed_finished_at": "2026-10-24T04:58:35.119202+00:00",
+  "returncode": 0,
+  "complete_trials": 2,
+  "successful": 128,
+  "scenarios": [
+    "mix:8",
+    "slow-body:32"
+  ],
+  "mode": "single candidate correctness smoke; no acceptance timing comparison",
+  "report": "rootcause-final-binary-smoke.json",
+  "binary_sha256": "c864982f1acbdb4aa680cd69c631e9d2d88dbaf33a35eae55fb6e574961b8205"
+}

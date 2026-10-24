@@ -1,0 +1,5 @@
+{
+  "engine/ratahq-api/src/lib.rs": "e94a52e08c63bc6821b6e27421692e3776ee0f5994f90a95570e509880b7361d",
+  "engine/ratahq-api/src/consumer.rs": "534fde4dbd7c504dab7bb49585127cb049db737408490be407e5561ea0c6f768",
+  "engine/ratahq-api/src/profile.rs": "eadb39664074222193426aa0ab0e8bb2433c98fb414dbc7207831356dfd31e9c"
+}

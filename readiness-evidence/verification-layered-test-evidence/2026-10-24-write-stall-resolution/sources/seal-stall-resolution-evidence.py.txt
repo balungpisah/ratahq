@@ -1,0 +1,111 @@
+"""Seal new evidence, verify fresh extraction, and retain a separate bundle record."""
+import datetime
+import gzip
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tarfile
+
+s = Path('/workspace/scratch')
+r = Path('/workspace/ratahq')
+d = s / 'stall-resolution-evidence-stage'
+relative = Path('readiness-evidence/verification-layered-test-evidence/2026-10-24-write-stall-resolution')
+dest = r / relative
+name = 'ratahq-write-stall-resolution-evidence-20261024'
+archive = s / (name + '.tar.gz')
+assert not archive.exists()
+now = lambda: datetime.datetime.now(datetime.timezone.utc).isoformat()
+digest = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+
+# Every original payload remains reconstructable to its recorded byte identity.
+provenance = json.loads((d / 'payload-provenance.json').read_text())
+for item in provenance:
+    path = d / item['file']
+    h = hashlib.sha256()
+    count = 0
+    opener = gzip.open if path.suffix == '.gz' else open
+    with opener(path, 'rb') as f:
+        while chunk := f.read(1024 * 1024):
+            count += len(chunk)
+            h.update(chunk)
+    assert count == item['raw_bytes'] and h.hexdigest() == item['raw_sha256'], path
+for expected, item in json.loads((d / 'git-source-identities.json').read_text()).items():
+    assert digest(d / item['archived_as']) == expected
+for item in json.loads((d / 'local-source-identities.json').read_text()):
+    assert digest(d / item['file']) == item['sha256']
+for item in json.loads((d / 'supplementary-source-identities.json').read_text()):
+    assert digest(d / item['archived_as']) == item['sha256']
+print('Verified raw payloads and source identities', flush=True)
+
+# Keep the sealing implementation alongside the other reproducibility sources.
+source = d / 'sources/seal-stall-resolution-evidence.py.txt'
+assert not source.exists()
+shutil.copy2(Path(__file__), source)
+manifest = d / 'SHA256SUMS'
+assert not manifest.exists()
+files = sorted(p for p in d.rglob('*') if p.is_file())
+manifest.write_text(''.join(digest(p) + '  ' + str(p.relative_to(d)) + '\n' for p in files))
+for p in sorted(d.rglob('*')):
+    if not p.is_file():
+        continue
+    q = dest / p.relative_to(d)
+    if q.exists():
+        assert q.read_bytes() == p.read_bytes(), q
+    else:
+        q.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(p, q)
+tracked = subprocess.check_output(['git', 'ls-files', '-z', str(relative)], cwd=r).decode().split('\0')
+for path in filter(None, tracked):
+    assert (r / path).read_bytes() == subprocess.check_output(['git', 'show', 'HEAD:' + path], cwd=r), path
+subprocess.run(['sha256sum', '--quiet', '-c', 'SHA256SUMS'], cwd=dest, check=True)
+print('Verified repository payload and immutable prior protocols', flush=True)
+
+extras = [
+    'docs/performance-measurement.md',
+    'docs/architecture.md',
+    'audit/2026-10-24-crypto-bigint-public-verification.md',
+    'audit/2026-10-24-crypto-bigint-public-verification-graph.json',
+    '.cargo/audit.toml',
+    'scripts/security/check_crypto_bigint_exposure.py',
+    'scripts/security/test_crypto_bigint_exposure.py',
+]
+with tarfile.open(archive, 'w:gz', compresslevel=1) as tar:
+    tar.add(d, arcname=str(Path(name) / relative))
+    for path in extras:
+        tar.add(r / path, arcname=str(Path(name) / path))
+archive_sha = digest(archive)
+sidecar = archive.with_name(archive.name + '.sha256')
+sidecar.write_text(archive_sha + '  ' + archive.name + '\n')
+subprocess.run(['sha256sum', '--quiet', '-c', sidecar.name], cwd=s, check=True)
+
+verification = s / 'stall-resolution-archive-verification'
+assert not verification.exists()
+verification.mkdir()
+with tarfile.open(archive, 'r:gz') as tar:
+    assert all(m.name.startswith(name + '/') and (m.isfile() or m.isdir()) for m in tar.getmembers())
+    tar.extractall(verification, filter='data')
+extracted = verification / name / relative
+subprocess.run(['sha256sum', '--quiet', '-c', 'SHA256SUMS'], cwd=extracted, check=True)
+assert {str(p.relative_to(extracted)) for p in extracted.rglob('*') if p.is_file()} == {str(p.relative_to(d)) for p in d.rglob('*') if p.is_file()}
+for path in extras:
+    assert (verification / name / path).read_bytes() == (r / path).read_bytes()
+record = {
+    'verified_at': now(),
+    'source_adoption_commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=r, text=True).strip(),
+    'archive_file': archive.name,
+    'archive_sha256': archive_sha,
+    'archive_bytes': archive.stat().st_size,
+    'archive_sidecar_verified': True,
+    'fresh_extraction_sha256sums_verified': True,
+    'verified_payload_files': len(files),
+    'verified_raw_payload_identities': len(provenance),
+    'prior_committed_protocols_byte_identical': len(list(filter(None, tracked))),
+    'supplementary_files': {path: digest(r / path) for path in extras},
+    'qualification': 'Separate post-seal verification record: not embedded inside the archive whose digest it records. All raw payloads, source identities and extracted file checksums verified. No executable or private fixture is included.',
+}
+out = r / 'readiness-evidence/verification-layered-test-evidence/2026-10-24-write-stall-resolution-bundle.json'
+assert not out.exists()
+out.write_text(json.dumps(record, indent=2) + '\n')
+print(json.dumps(record, indent=2), flush=True)

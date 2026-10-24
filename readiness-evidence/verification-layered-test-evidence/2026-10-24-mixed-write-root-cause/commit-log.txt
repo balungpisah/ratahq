@@ -1,0 +1,17 @@
+0398892 Revert "perf(service): share pure projection decoding within a read flight"
+248880b Revert "perf(api): serialize authorized shared projections without deep copies"
+69e0455 docs(perf): declare fresh native confirmation and original comparison
+7d463e4 docs(perf): declare independent stderr drainage test
+84b77df docs(perf): declare native HTTP and server-duration cross-check
+26f5d3c perf(api): serialize authorized shared projections without deep copies
+ea4c88a docs(perf): retain sharing rejection and declare shared HTTP release
+d353238 perf(service): share pure projection decoding within a read flight
+1e20746 docs(perf): declare per-flight pure projection sharing
+4a921bd docs(perf): declare colocated executor worker budget comparison
+d2c5a1b docs(perf): declare independent native SQL round-trip probe
+0d3f0db feat(perf): split PostgreSQL connection and commit boundary timings
+fc13048 docs(perf): reject cadence-only tuning and declare transaction attribution
+7bc3762 docs(perf): declare I/O reactor cadence intervention
+962a57a ci: execute opt-in API wake attribution tests
+a4dfd4b feat(perf): attribute mutation queues and future wake delays
+f135f3b docs(perf): declare mixed-write queue and wake attribution

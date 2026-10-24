@@ -1,0 +1,86 @@
+import collections
+import json
+import math
+from pathlib import Path
+import statistics as stats
+import sys
+
+source, destination = map(Path, sys.argv[1:3])
+report = json.loads(source.read_text())
+groups = collections.defaultdict(dict)
+for trial in report['trials']:
+    groups[(trial['scenario'],trial['workers'])].setdefault(trial['variant'],[]).append(trial)
+
+def sign_test(values, threshold):
+    above = sum(v > threshold for v in values)
+    below = sum(v < threshold for v in values)
+    n = above + below
+    p = min(1.0,2*sum(math.comb(n,k) for k in range(min(above,below)+1))/2**n) if n else 1.0
+    return {'above':above,'below':below,'ties':len(values)-n,'threshold':threshold,'two_sided_p':p}
+
+summary = {'source':source.name,'ok':report.get('ok'),
+           'complete_trials':sum(t.get('complete',False) for t in report['trials']),
+           'registered_trials':len(report['trials']),
+           'offered':sum(t.get('offered',0) for t in report['trials']),
+           'successful':sum(t.get('successful',0) for t in report['trials']),
+           'binaries':report['binaries'],'settings':report['settings'],'cases':[]}
+lines = ['# '+source.stem, '', 'Every registered trial is retained. Medians are of per-trial measurements, not pooled requests.', '',
+         '| Case | Goodput before → after | Read p99 ms before → after | Write p99 ms before → after |',
+         '| --- | ---: | ---: | ---: |']
+for (scenario,workers),variants in groups.items():
+    case = {'scenario':scenario,'workers':workers,'variants':{},'pairs':[]}
+    for variant,trials in variants.items():
+        out = {'trials':[]}
+        for trial in trials:
+            item = {k:trial.get(k) for k in ('trial','repetition','complete','healthy_ok','wall_seconds','goodput_successful_per_second','per_kind','paced','checks','restart_checks','snapshot_preflight')}
+            if 'attribution' in trial:
+                a=trial['attribution'];start,end=a['samples'][0],a['samples'][-1]
+                item['cpu_throttled_ms']=(end['cpu']['throttled_usec']-start['cpu']['throttled_usec'])/1000
+                item['cgroup_cpu_seconds']=(end['cpu']['usage_usec']-start['cpu']['usage_usec'])/1e6
+                item['sql_cumulative_exec_ms']=sum(s['total_exec_time'] for s in a['statements'])
+                item['max_statement_exec_ms']=max(s['max_exec_time'] for s in a['statements'])
+                item['sampling_errors']=a['errors']
+                item['pressure_available']=any(v is not None for v in start['pressure'].values())
+                events=[e for e in trial.get('server_events',{}).get('write_profiles',[]) if e['phase']=='timed-load']
+                phasegroups=collections.defaultdict(list)
+                for event in events:
+                    phasegroups[event['kind']+':total'].append(event['duration_ms'])
+                    for name,value in event['phases']:phasegroups[event['kind']+':'+name].append(value)
+                item['phase_timings']={name:{'count':len(v),'mean_ms':stats.mean(v),'median_ms':stats.median(v),'max_ms':max(v)} for name,v in phasegroups.items()}
+                item['profile_dropped']=trial.get('server_events',{}).get('write_profile_dropped')
+            out['trials'].append(item)
+        out['median_goodput']=stats.median(t['goodput_successful_per_second'] for t in trials)
+        out['per_kind']={kind:{key:stats.median(t['per_kind'][kind][key] for t in trials)
+                              for key in ('p50_ms','p95_ms','p99_ms')}
+                         for kind in trials[0]['per_kind']}
+        if 'paced' in trials[0]:
+            out['paced']={kind:{key:stats.median(t['paced']['per_kind'][kind][key] for t in trials)
+                               for key in trials[0]['paced']['per_kind'][kind]}
+                          for kind in trials[0]['paced']['per_kind']}
+        case['variants'][variant]=out
+    before,after=case['variants']['before'],case['variants']['after']
+    change=lambda b,a: (a/b-1)*100
+    cell=lambda k: ('%.3f → %.3f (%+.2f%%)'%(before['per_kind'][k]['p99_ms'],after['per_kind'][k]['p99_ms'],change(before['per_kind'][k]['p99_ms'],after['per_kind'][k]['p99_ms']))) if k in before['per_kind'] else '—'
+    lines.append('| %s/%d | %.3f → %.3f (%+.2f%%) | %s | %s |'%(scenario,workers,before['median_goodput'],after['median_goodput'],change(before['median_goodput'],after['median_goodput']),cell('read'),cell('write')))
+    for b in sorted(before['trials'],key=lambda t:t['repetition']):
+        a=next(t for t in after['trials'] if t['repetition']==b['repetition'])
+        pair={'repetition':b['repetition'],'goodput_ratio':a['goodput_successful_per_second']/b['goodput_successful_per_second'],
+              'p99_ratio':{kind:a['per_kind'][kind]['p99_ms']/b['per_kind'][kind]['p99_ms'] for kind in b['per_kind']}}
+        if b.get('paced'):
+            pair['scheduled_p99_ratio']={kind:a['paced']['per_kind'][kind]['p99_scheduled_ms']/b['paced']['per_kind'][kind]['p99_scheduled_ms'] for kind in b['per_kind']}
+        case['pairs'].append(pair)
+    case['goodput_vs_minus3pct']=sign_test([p['goodput_ratio'] for p in case['pairs']],.97)
+    if 'write' in before['per_kind']:
+        case['write_p99_vs_plus5pct']=sign_test([p['p99_ratio']['write'] for p in case['pairs']],1.05)
+        if before.get('paced'):
+            case['scheduled_write_p99_vs_plus5pct']=sign_test([p['scheduled_p99_ratio']['write'] for p in case['pairs']],1.05)
+    summary['cases'].append(case)
+for case in summary['cases']:
+    lines += ['', '## %s/%d: every pair'%(case['scenario'],case['workers']), '', '```json',json.dumps(case['pairs'],indent=2),'```']
+    if case['variants']['before'].get('paced'):
+        lines += ['', 'Scheduled-arrival p99 medians (includes backlog):', '', '```json',json.dumps({v:case['variants'][v]['paced'] for v in ('before','after')},indent=2),'```']
+    for variant in ('before','after'):
+        lines += ['', variant+' — every trial, extremes and correctness:', '', '```json',json.dumps(case['variants'][variant]['trials'],indent=2),'```']
+destination.with_suffix('.json').write_text(json.dumps(summary,indent=2)+'\n')
+destination.with_suffix('.md').write_text('\n'.join(lines)+'\n')
+print(json.dumps({k:summary[k] for k in ('ok','complete_trials','offered','successful')}))

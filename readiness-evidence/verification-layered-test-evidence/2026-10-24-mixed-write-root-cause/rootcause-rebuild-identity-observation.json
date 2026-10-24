@@ -1,0 +1,18 @@
+{
+  "observed_at": "2026-10-24T04:58:35.119202+00:00",
+  "final_source_commit": "0398892004619a10b3421c7eeb72172c30de5db9",
+  "final_binary_sha256": "c864982f1acbdb4aa680cd69c631e9d2d88dbaf33a35eae55fb6e574961b8205",
+  "retained_comparison_control_sha256": "20511ed982f6bcef83102ebf5b679cebe28e9e65c67df151c6266d69b38f75d3",
+  "byte_identical_to_comparison_control": false,
+  "qualification": "Actual reverted-source ordinary rebuild is not byte-identical to the old comparison control. The retained Rust source additions relative to that control are cfg-gated API/PG diagnostics; prototype production changes were reverted. No exact binary-restoration or performance-equivalence claim is made. Do not substitute this rebuilt hash for a frozen campaign identity.",
+  "profile_module_symbols_in_ordinary_nm": 0,
+  "all_final_affected_checks_pass": true,
+  "final_binary_smoke_passed": true,
+  "smoke_report": "rootcause-final-binary-smoke.json",
+  "smoke_trials": 2,
+  "smoke_successful_requests": 128,
+  "ordinary_smoke_write_profile_events": 0,
+  "cargo_lock_sha256": "3d3d684d204cbfe6f5f3ccf6110ec8044507c9a2df1714b23b3bba202433156e",
+  "normal_target_binary": "engine/target/release/ratahq-api",
+  "all_original_measured_binaries_retained": true
+}

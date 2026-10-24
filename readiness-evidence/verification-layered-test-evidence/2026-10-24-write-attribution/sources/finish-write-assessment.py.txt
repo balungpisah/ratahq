@@ -1,0 +1,92 @@
+import gzip
+import json
+from pathlib import Path
+import re
+import statistics as stats
+
+scratch=Path('/workspace/scratch'); stage=scratch/'write-evidence-package-staging'
+sat=json.loads((stage/'write-warm-saturation-summary.json').read_text())
+pace=json.loads((stage/'write-warm-paced-summary.json').read_text())
+yield_result=json.loads((stage/'write-read-yield-experiment-summary.json').read_text())
+raw_sat=json.loads(gzip.decompress((stage/'write-warm-saturation.json.gz').read_bytes()))
+raw_pace=json.loads(gzip.decompress((stage/'write-warm-paced.json.gz').read_bytes()))
+evidence=[]
+for mode,report,raw in [('saturation',sat,raw_sat),('paced',pace,raw_pace)]:
+    for case in report['cases']:
+        entry={'campaign':mode,'scenario':case['scenario'],'workers':case['workers'],
+               'goodput_margin_test':case['goodput_vs_minus3pct'],
+               'write_p99_margin_test':case.get('write_p99_vs_plus5pct'),
+               'scheduled_write_p99_margin_test':case.get('scheduled_write_p99_vs_plus5pct'),
+               'paired_goodput_change_percent':[(p['goodput_ratio']-1)*100 for p in case['pairs']],
+               'extremes':{}}
+        for variant in ('before','after'):
+            trials=[t for t in raw['trials'] if t['scenario']==case['scenario'] and t['workers']==case['workers'] and t['variant']==variant]
+            entry['extremes'][variant]={}
+            for kind in trials[0]['per_kind']:
+                worst=max(trials,key=lambda t:t['per_kind'][kind]['p99_ms'])
+                item={'max_trial_http_p99_ms':worst['per_kind'][kind]['p99_ms'],
+                      'max_http_p99_repetition':worst['repetition'],
+                      'min_trial_http_p99_ms':min(t['per_kind'][kind]['p99_ms'] for t in trials),
+                      'max_single_request_ms':max(r['seconds']*1000 for t in trials for r in t['raw'] if r['kind']==kind)}
+                sizes=[r['response_bytes'] for t in trials for r in t['raw'] if r['kind']==kind and 'response_bytes' in r]
+                item['response_bytes']={'min':min(sizes),'median':stats.median(sizes),'max':max(sizes)}
+                if mode=='paced':
+                    item['max_start_delay_ms']=max(t['paced']['per_kind'][kind]['max_start_delay_ms'] for t in trials)
+                    item['max_trial_scheduled_p99_ms']=max(t['paced']['per_kind'][kind]['p99_scheduled_ms'] for t in trials)
+                entry['extremes'][variant][kind]=item
+        evidence.append(entry)
+(stage/'final-margin-and-extrema-accounting.json').write_text(json.dumps(evidence,indent=2)+'\n')
+
+text=re.sub(r'<!--.*?-->','',(scratch/'write-assessment-draft.md').read_text(),flags=re.S)
+text+='\n## Saturation results\n\n'
+text+='All 112 trials completed; **97,024/97,024 timed requests succeeded**. Sixteen slow-body trials additionally held 32 writes and observed 488 expected overload refusals each; those refusals are outside the timed-read success count. Every admission, exact replay, divergent replay, restart and snapshot-preflight check passed.\n\n'
+summary=(stage/'write-warm-saturation-summary.md').read_text()
+text+=summary[summary.index('| Case |'):summary.index('\n## ')].strip()+'\n\n'
+text+='[Every saturation pair/trial](write-warm-saturation-summary.md) · [machine-readable summary](write-warm-saturation-summary.json) · [complete raw data](write-warm-saturation.json.gz).\n\n'
+text+='The write-only median goodput losses do not reproduce in this warm normalized workload: medians improve 2.86% and 1.47%. One write/8 pair still loses 3.19%; the paired range is −3.19% to +5.03%. Its signs against the −3% margin are seven better/one worse, two-sided p=0.0703125: this does **not** establish equivalence. Write/32 pairs range −0.86% to +7.04%, with all eight above the −3% margin (p=0.0078125). These results belong to this analyzed/fixed-page workload, not the old cold fixture.\n\n'
+text+='**The saturated mixed-write tail is a repeatable remaining regression.** Write p99 rises 39.01% at 8 workers and 88.31% at 32. All eight pairs exceed the +5% investigation margin at each level (two-sided p=0.0078125). The mix/8 result is an original primary concern; it survives a Bonferroni threshold of 0.05/3 across the three original primary concerns. Mix/32 remains an additional reported concern. Higher total goodput and much faster reads do not waive these write-tail losses.\n\n'
+text+='## Equal offered load: 80 total requests/s\n\nAll 64 trials completed; **64,000/64,000 timed requests succeeded** with all correctness checks. The calibration input minimum was 134.431603 successful requests/s; the prospective rule selected the capped rate of 80. [Saved calibration](write-paced-calibration.json). Goodput stays near 80 because the client fixes offered load; that does not establish saturation equivalence.\n\n'
+text+='| Case | Scheduled read p99 ms before → after | Scheduled write p99 ms before → after | Write pairs above/below +5% | Two-sided p |\n| --- | ---: | ---: | ---: | ---: |\n'
+for case in pace['cases']:
+    b=case['variants']['before']['paced']; a=case['variants']['after']['paced']; test=case['scheduled_write_p99_vs_plus5pct']
+    def cell(kind):
+        if kind not in b:return '—'
+        bv,av=b[kind]['p99_scheduled_ms'],a[kind]['p99_scheduled_ms']
+        return f'{bv:.3f} → {av:.3f} ({(av/bv-1)*100:+.2f}%)'
+    text+=f"| {case['scenario']}/{case['workers']} | {cell('read')} | {cell('write')} | {test['above']}/{test['below']} | {test['two_sided_p']:.7g} |\n"
+text+='\nThese are medians of per-trial scheduled-arrival p99, including backlog. No case shows a consistent directional +5% breach across its paired trials at this offered rate. This is not an equivalence claim: write/32 median scheduled p99 worsens 5.64%, mixed/32 worsens 4.70%, and several individual pairs worsen. [Every paced pair/trial, HTTP percentiles and scheduling delays](write-warm-paced-summary.md) · [raw data](write-warm-paced.json.gz). The fixed-rate point does not erase the saturated finite-burst regression.\n\n'
+text+='## Extrema and retained losses\n\nAll pair values, every per-trial p50/p95/p99, and ranges are in the linked summaries. The [margin/extrema accounting](final-margin-and-extrema-accounting.json) additionally retains every case/variant maximum single request, maximum trial p99 and its repetition, minimum p99, response byte range and maximum paced start delay. No outlier was removed.\n\n'
+text+='| Saturation case | Maximum trial read p99 ms before / after | Maximum trial write p99 ms before / after |\n| --- | ---: | ---: |\n'
+for item in evidence:
+    if item['campaign']!='saturation':continue
+    def extreme(kind):
+        b,a=item['extremes']['before'],item['extremes']['after']
+        return f"{b[kind]['max_trial_http_p99_ms']:.3f} / {a[kind]['max_trial_http_p99_ms']:.3f}" if kind in b else '—'
+    text+=f"| {item['scenario']}/{item['workers']} | {extreme('read')} | {extreme('write')} |\n"
+
+text+='\n## Scheduling intervention and unresolved cause\n\n'
+text+='A separate ordinary prototype added one cooperative yield after publication catch-up settled and before fresh final authorization/time sampling. The earlier placement was built but not measured; its review and identity are retained. All 32 exploratory trials/32,000 requests of the settled-placement prototype passed correctness, but the prototype failed its predeclared performance criteria:\n\n'
+ys=(stage/'write-read-yield-experiment-summary.md').read_text()
+text+=ys[ys.index('| Case |'):ys.index('\n## ')].strip()+'\n\n'
+text+='Read-only goodput fell 4.06%/3.83%, read/32 p99 increased 11.00%, mixed/8 write p99 increased 2.57%, and mixed/32 improved only 7.96%. The prototype was rejected; no scheduling/runtime fix is proposed. [Every pair/trial](write-read-yield-experiment-summary.md). The normal engine/target/release binary was rebuilt and restored to the exact measured ordinary SHA25620511e, matching the retained immutable copy.\n\n'
+text+='The saturated write-tail effect is now measured repeatably, but its exact runtime cost is **not causally resolved**. Current measurements distinguish normalized throughput from the finite read burst and from equal offered load; they do not separately identify read decode/serialization CPU, executor-ready delay, and database/pool await delay during that burst. The simple yield did not satisfy the read-preservation and write-improvement criteria. A broader runtime change would need direct attribution and independent ordinary acceptance evidence. The original macOS individual pauses remain unattributed. No blanket no-regression or performance-debt closure claim is made.\n\n'
+
+provenance=json.loads((stage/'raw-provenance.json').read_text())
+text+='## Complete campaign and attempt accounting\n\n| Report | Registered / completed trials | Successful timed requests in completed trials | Outcome |\n| --- | ---: | ---: | --- |\n'
+for p in provenance:
+    status='complete' if p['ok'] is True else ('failed instrumentation prerequisite' if p['ok'] is False else 'interrupted; in-flight request count unknown')
+    text+=f"| [{p['file']}]({p['file']}) | {p['registered_trials']} / {p['complete_trials']} | {p['timed_successful_in_complete_trials']:,} | {status} |\n"
+total_trials=sum(p['complete_trials'] for p in provenance);total_success=sum(p['timed_successful_in_complete_trials'] for p in provenance)
+text+=f'\nAcross separate diagnostic and final campaigns there are **{total_trials} completed trials and {total_success:,} successful timed requests**. This is a correctness count, not pooled timing analysis. The initial missing-PSI attempt stopped before releasing timed workers. The killed custom-plan attempt retains five complete trials and one incomplete registration; its partial in-flight samples were not durably checkpointed and are not counted as successful trials. No individual trial was selectively retried.\n\n'
+text+='The initial external-only observer lacked its own launch-hash field; its exact original observer file is not attested. Its core harness hash and all raw data are retained. Every subsequent recorded observer/core digest resolves to an archived Git source snapshot. This limitation is distinct from the verified binary identities. Missing pressure counters are null, not zero. The first external campaign used the host cryptography50 in setup; subsequent campaigns used the declared virtual environment with cryptography49 and psycopg3.2.12. Both variants within each campaign shared the same client environment; environments/timings are not pooled.\n\n'
+text+='## Validation and delivery boundaries\n\n'
+text+='Release builds of baseline/current profiles, ordinary current, and the rejected prototypes completed with retained logs; affected service Clippy and formatting checks passed. Current Python dependency/import checks, benchmark backlog helpers and all four collector/CLI/redaction tests passed. The profiler cfg executed real API writes; ordinary binaries ran the final campaigns. Earlier unrelated workspace/SDK checks were not repeated solely to duplicate their evidence. No runtime credential fixture, response body, SQL parameter or raw plan condition is included.\n\n'
+text+='[Actual CI observation](write-ci-observation.json): code head1413aba Verification40048727345 was queued at2026-10-24 02:12:27 UTC. Older fdeab6d Verification40034740213 passed all10jobs; that result is not substituted for the new code head. Final publication status belongs to PR11 metadata. No merge, release or deployment occurred. Deployment target/access, signed image, admission/operational evidence and production-capacity verification remain the previously recorded prerequisites.\n\n'
+text+='| Classification | Disposition |\n| --- | --- |\n| Closed locally | Reproducible measurement controls, real write attribution, source/binary identities, fixed-page and equal-arrival comparisons, retained attempts and checksums. |\n| Reproduced | Saturated mixed-write p99 increases at8/32; every pair exceeds the5% investigation margin. |\n| Explained | Statistics-dependent query work, cached receipt-index choice, finite cohort/read-volume confounding. |\n| Unresolved | Exact runtime cause/remedy for saturated mixed-write tails and causes of historical individual macOS pauses. |\n| Rejected | Fourth writer connection, writer-wide custom planning and single read-completion yield; no supported runtime optimization retained. |\n| Not established | Performance equivalence, representative production capacity or deployed-environment readiness. |\n'
+(stage/'assessment.md').write_text(text)
+
+readme=(scratch/'write-readme-draft.md').read_text()
+readme=readme.replace('Read assessment.md','Read [assessment.md](assessment.md)').replace('See ../../../../docs/performance-measurement.md','See the repository [measurement guide](../../../docs/performance-measurement.md)')
+readme+='\nThe final ordinary campaigns completed176trials/161,024timed requests. Saturated mixed-write p99 remains worse (+39.01%/+88.31%); this evidence does not claim it fixed. See the assessment for margins, every rejected experiment, the interrupted run and exact CI scope.\n'
+(stage/'README.md').write_text(readme)
+print('FINAL',total_trials,total_success)

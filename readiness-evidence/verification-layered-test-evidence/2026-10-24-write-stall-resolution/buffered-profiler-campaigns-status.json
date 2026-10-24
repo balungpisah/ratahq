@@ -1,0 +1,40 @@
+{
+  "started_at": "2026-10-24T08:57:59.833017+00:00",
+  "source_commit": "a7ca6e6ac648ce7a857278ae0784872f710fc23e",
+  "checks_status_sha256": "62563e20370573c1a12458532fd899b06bb6d1d7f97218a2a2bf7a9555b2165e",
+  "stages": [
+    {
+      "name": "buffered-profiler-diagnostic",
+      "started_at": "2026-10-24T08:57:59.833153+00:00",
+      "command": [
+        "/workspace/scratch/write-measurement-venv/bin/python",
+        "/workspace/scratch/profile-write-stalls.py",
+        "--before",
+        "/workspace/scratch/rootcause-binaries/buffered-profiler-control-profile",
+        "--after",
+        "/workspace/scratch/rootcause-binaries/buffered-profiler-candidate-profile",
+        "--repetitions",
+        "4",
+        "--cases",
+        "write:8,mix:8,mix:32",
+        "--output",
+        "/workspace/scratch/buffered-profiler-diagnostic.json",
+        "--build-settings",
+        "Prospectived0cd2dc 4ABBApairs writer-reuse3f vs history9b BOTH rebuilt with identical buffered profiler a7ca6e6; Rust1.97.1 cfg ratahq_write_path_profile; default61 workers4 writer3; unrestricted default affinity and4CPUquota; analyzed256seed fixed64page nativefullbody; complete stall observer; no builds or heavy analyses during timing",
+        "--requests",
+        "1000",
+        "--stable-statistics",
+        "--seed-claims",
+        "256",
+        "--read-limit",
+        "64"
+      ],
+      "state": "completed",
+      "pid": 486462,
+      "returncode": 1,
+      "finished_at": "2026-10-24T08:58:00.056972+00:00"
+    }
+  ],
+  "stopped_reason": "execution failed",
+  "finished_at": "2026-10-24T08:58:00.057362+00:00"
+}

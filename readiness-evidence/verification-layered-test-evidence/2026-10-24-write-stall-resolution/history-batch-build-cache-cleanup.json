@@ -1,0 +1,22 @@
+{
+  "at": "2026-10-24T08:40:05.656356+00:00",
+  "qualification": "No timing active. Removed only four rebuildable debug API/service test executables from this task after their checks passed; none is running. Current PostgreSQL test binary, release/profile frozen binaries, source and all evidence preserved.",
+  "removed": [
+    {
+      "path": "/workspace/ratahq/engine/target/debug/deps/ratahq_service-5a6ec0b25077837f",
+      "bytes": 164426560
+    },
+    {
+      "path": "/workspace/ratahq/engine/target/debug/deps/consumer_service_journey-b407b5397086e3f1",
+      "bytes": 131049920
+    },
+    {
+      "path": "/workspace/ratahq/engine/target/debug/deps/consumer_restart_replay-21978a4540038fac",
+      "bytes": 128865824
+    },
+    {
+      "path": "/workspace/ratahq/engine/target/debug/deps/ratahq_api-c4546dfe6e6a91f9",
+      "bytes": 179527456
+    }
+  ]
+}

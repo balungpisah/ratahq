@@ -1,0 +1,6 @@
+{
+  "time": "2026-10-24T03:54:46.210186+00:00",
+  "source": "26f5d3c",
+  "decision": "Failed read32 tail gate; no full confirmation launched",
+  "normal_binary_restored_sha256": "20511ed982f6bcef83102ebf5b679cebe28e9e65c67df151c6266d69b38f75d3"
+}

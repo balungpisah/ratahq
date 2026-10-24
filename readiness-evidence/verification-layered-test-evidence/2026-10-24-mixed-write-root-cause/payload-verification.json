@@ -1,0 +1,11 @@
+{
+  "compressed_payloads_verified": 94,
+  "source_digests_verified": true,
+  "all_final_affected_checks_pass": true,
+  "ordinary_binary_matches_20511": false,
+  "actual_final_rebuild_smoke_passed": true,
+  "complete_trials": 314,
+  "timed_successful": 297152,
+  "runtime_secret_scan_files": 163,
+  "runtime_secret_scan": "No bearer rt1 token, private-key PEM or long quoted secret-value fields found; source tests excluded."
+}

@@ -1,0 +1,1194 @@
+{
+  "source": "read-cpu-exploratory.json",
+  "complete_trials": 40,
+  "successful": 40000,
+  "all_median_margin_checks_pass": true,
+  "qualification": "Descriptive per-trial medians and all paired ranges; these margins do not prove equivalence. Handler duration ends before full network consumption and is rounded to milliseconds.",
+  "cases": [
+    {
+      "scenario": "read",
+      "workers": 8,
+      "variants": {
+        "before": {
+          "median_goodput": 1425.3468765129285,
+          "median_client_p99_ms": {
+            "read": 9.341508000000001
+          },
+          "median_handler_p99_ms": {
+            "read": 8.0
+          }
+        },
+        "after": {
+          "median_goodput": 1831.0755230294717,
+          "median_client_p99_ms": {
+            "read": 7.928039500000001
+          },
+          "median_handler_p99_ms": {
+            "read": 7.5
+          }
+        }
+      },
+      "changes": {
+        "goodput_percent": 28.465256647500926,
+        "client_p99_percent": {
+          "read": -15.131052716542126
+        }
+      },
+      "checks": {
+        "goodput_no_more_than_3_percent_loss": true,
+        "read_p99_no_more_than_5_percent_increase": true
+      },
+      "pairs": [
+        {
+          "repetition": 1,
+          "goodput_ratio": 1.1532757547982442,
+          "client_p99_ratio": {
+            "read": 1.3476439641634337
+          }
+        },
+        {
+          "repetition": 2,
+          "goodput_ratio": 1.2949792334492074,
+          "client_p99_ratio": {
+            "read": 0.7476020201487941
+          }
+        },
+        {
+          "repetition": 3,
+          "goodput_ratio": 1.2782682289307352,
+          "client_p99_ratio": {
+            "read": 0.9271324409246771
+          }
+        },
+        {
+          "repetition": 4,
+          "goodput_ratio": 1.3135229048898667,
+          "client_p99_ratio": {
+            "read": 0.698107540599318
+          }
+        }
+      ],
+      "paired_range": {
+        "goodput_ratio_min_max": [
+          1.1532757547982442,
+          1.3135229048898667
+        ],
+        "client_p99_ratio_min_max": {
+          "read": [
+            0.698107540599318,
+            1.3476439641634337
+          ]
+        }
+      }
+    },
+    {
+      "scenario": "read",
+      "workers": 32,
+      "variants": {
+        "before": {
+          "median_goodput": 1980.9214609801613,
+          "median_client_p99_ms": {
+            "read": 22.233219
+          },
+          "median_handler_p99_ms": {
+            "read": 19.0
+          }
+        },
+        "after": {
+          "median_goodput": 3374.1160436195396,
+          "median_client_p99_ms": {
+            "read": 12.609445000000001
+          },
+          "median_handler_p99_ms": {
+            "read": 10.5
+          }
+        }
+      },
+      "changes": {
+        "goodput_percent": 70.33063198527944,
+        "client_p99_percent": {
+          "read": -43.285562922759844
+        }
+      },
+      "checks": {
+        "goodput_no_more_than_3_percent_loss": true,
+        "read_p99_no_more_than_5_percent_increase": true
+      },
+      "pairs": [
+        {
+          "repetition": 1,
+          "goodput_ratio": 1.6480477383289756,
+          "client_p99_ratio": {
+            "read": 0.5160454144617257
+          }
+        },
+        {
+          "repetition": 2,
+          "goodput_ratio": 1.677034361472373,
+          "client_p99_ratio": {
+            "read": 0.2952117469498178
+          }
+        },
+        {
+          "repetition": 3,
+          "goodput_ratio": 1.7310951677139799,
+          "client_p99_ratio": {
+            "read": 0.5688576720801471
+          }
+        },
+        {
+          "repetition": 4,
+          "goodput_ratio": 1.687513401723082,
+          "client_p99_ratio": {
+            "read": 0.6019071874305356
+          }
+        }
+      ],
+      "paired_range": {
+        "goodput_ratio_min_max": [
+          1.6480477383289756,
+          1.7310951677139799
+        ],
+        "client_p99_ratio_min_max": {
+          "read": [
+            0.2952117469498178,
+            0.6019071874305356
+          ]
+        }
+      }
+    },
+    {
+      "scenario": "write",
+      "workers": 32,
+      "variants": {
+        "before": {
+          "median_goodput": 135.20662829690704,
+          "median_client_p99_ms": {
+            "write": 269.4286465
+          },
+          "median_handler_p99_ms": {
+            "write": 268.5
+          }
+        },
+        "after": {
+          "median_goodput": 137.25111819506662,
+          "median_client_p99_ms": {
+            "write": 258.80916449999995
+          },
+          "median_handler_p99_ms": {
+            "write": 258.5
+          }
+        }
+      },
+      "changes": {
+        "goodput_percent": 1.5121225371214742,
+        "client_p99_percent": {
+          "write": -3.94148214673975
+        }
+      },
+      "checks": {
+        "goodput_no_more_than_3_percent_loss": true
+      },
+      "pairs": [
+        {
+          "repetition": 1,
+          "goodput_ratio": 1.0101776344986981,
+          "client_p99_ratio": {
+            "write": 0.9236182485785107
+          }
+        },
+        {
+          "repetition": 2,
+          "goodput_ratio": 1.0427671237245293,
+          "client_p99_ratio": {
+            "write": 1.0952070406892875
+          }
+        },
+        {
+          "repetition": 3,
+          "goodput_ratio": 0.9972630293598564,
+          "client_p99_ratio": {
+            "write": 0.9307464586365212
+          }
+        },
+        {
+          "repetition": 4,
+          "goodput_ratio": 1.015180443761346,
+          "client_p99_ratio": {
+            "write": 1.0511967230235055
+          }
+        }
+      ],
+      "paired_range": {
+        "goodput_ratio_min_max": [
+          0.9972630293598564,
+          1.0427671237245293
+        ],
+        "client_p99_ratio_min_max": {
+          "write": [
+            0.9236182485785107,
+            1.0952070406892875
+          ]
+        }
+      }
+    },
+    {
+      "scenario": "mix",
+      "workers": 8,
+      "variants": {
+        "before": {
+          "median_goodput": 252.94067829780164,
+          "median_client_p99_ms": {
+            "read": 10.4195615,
+            "write": 68.646375
+          },
+          "median_handler_p99_ms": {
+            "read": 9.0,
+            "write": 68.5
+          }
+        },
+        "after": {
+          "median_goodput": 266.4410152426756,
+          "median_client_p99_ms": {
+            "read": 7.9364515,
+            "write": 57.0274555
+          },
+          "median_handler_p99_ms": {
+            "read": 7.0,
+            "write": 56.0
+          }
+        }
+      },
+      "changes": {
+        "goodput_percent": 5.337353025114933,
+        "client_p99_percent": {
+          "read": -23.831233204967404,
+          "write": -16.92575827929734
+        }
+      },
+      "checks": {
+        "goodput_no_more_than_3_percent_loss": true,
+        "read_p99_no_more_than_5_percent_increase": true,
+        "mixed_write_p99_at_least_10_percent_lower": true
+      },
+      "pairs": [
+        {
+          "repetition": 1,
+          "goodput_ratio": 1.0531036456751297,
+          "client_p99_ratio": {
+            "read": 0.7428921383091163,
+            "write": 0.826860269492964
+          }
+        },
+        {
+          "repetition": 2,
+          "goodput_ratio": 1.0711412973978685,
+          "client_p99_ratio": {
+            "read": 0.8261847428013578,
+            "write": 0.8259264000115774
+          }
+        },
+        {
+          "repetition": 3,
+          "goodput_ratio": 1.0433715286997522,
+          "client_p99_ratio": {
+            "read": 0.7529914979930116,
+            "write": 0.8732132809819622
+          }
+        },
+        {
+          "repetition": 4,
+          "goodput_ratio": 1.0378118154781308,
+          "client_p99_ratio": {
+            "read": 0.7589053294805603,
+            "write": 0.8018219548730554
+          }
+        }
+      ],
+      "paired_range": {
+        "goodput_ratio_min_max": [
+          1.0378118154781308,
+          1.0711412973978685
+        ],
+        "client_p99_ratio_min_max": {
+          "read": [
+            0.7428921383091163,
+            0.8261847428013578
+          ],
+          "write": [
+            0.8018219548730554,
+            0.8732132809819622
+          ]
+        }
+      }
+    },
+    {
+      "scenario": "mix",
+      "workers": 32,
+      "variants": {
+        "before": {
+          "median_goodput": 266.0983977733025,
+          "median_client_p99_ms": {
+            "read": 17.159549,
+            "write": 305.403694
+          },
+          "median_handler_p99_ms": {
+            "read": 13.0,
+            "write": 303.5
+          }
+        },
+        "after": {
+          "median_goodput": 272.69429544014594,
+          "median_client_p99_ms": {
+            "read": 8.9993775,
+            "write": 199.5032545
+          },
+          "median_handler_p99_ms": {
+            "read": 7.0,
+            "write": 198.5
+          }
+        }
+      },
+      "changes": {
+        "goodput_percent": 2.4787438489060953,
+        "client_p99_percent": {
+          "read": -47.554696804677086,
+          "write": -34.67555945803327
+        }
+      },
+      "checks": {
+        "goodput_no_more_than_3_percent_loss": true,
+        "read_p99_no_more_than_5_percent_increase": true,
+        "mixed_write_p99_at_least_10_percent_lower": true
+      },
+      "pairs": [
+        {
+          "repetition": 1,
+          "goodput_ratio": 1.0168594603633558,
+          "client_p99_ratio": {
+            "read": 0.426571930051261,
+            "write": 0.6667644167569121
+          }
+        },
+        {
+          "repetition": 2,
+          "goodput_ratio": 1.0427768028644386,
+          "client_p99_ratio": {
+            "read": 0.5604300705961446,
+            "write": 0.6156704519463752
+          }
+        },
+        {
+          "repetition": 3,
+          "goodput_ratio": 0.9996797175418058,
+          "client_p99_ratio": {
+            "read": 0.5396105927081429,
+            "write": 0.6717124469825665
+          }
+        },
+        {
+          "repetition": 4,
+          "goodput_ratio": 1.0116379791758559,
+          "client_p99_ratio": {
+            "read": 0.7217630721709583,
+            "write": 0.6310204198176926
+          }
+        }
+      ],
+      "paired_range": {
+        "goodput_ratio_min_max": [
+          0.9996797175418058,
+          1.0427768028644386
+        ],
+        "client_p99_ratio_min_max": {
+          "read": [
+            0.426571930051261,
+            0.7217630721709583
+          ],
+          "write": [
+            0.6156704519463752,
+            0.6717124469825665
+          ]
+        }
+      }
+    }
+  ],
+  "native_trials": [
+    {
+      "trial": 0,
+      "variant": "before",
+      "scenario": "read",
+      "workers": 8,
+      "repetition": 1,
+      "goodput": 1526.0695601581388,
+      "client_cpu_seconds": 0.167612249,
+      "kinds": {
+        "read": {
+          "count": 1000,
+          "client_p99_ms": 8.295884,
+          "handler_p99_ms": 6,
+          "client_minus_handler_mean_ms": 0.822737341
+        }
+      }
+    },
+    {
+      "trial": 1,
+      "variant": "after",
+      "scenario": "read",
+      "workers": 8,
+      "repetition": 1,
+      "goodput": 1759.979023866002,
+      "client_cpu_seconds": 0.157323974,
+      "kinds": {
+        "read": {
+          "count": 1000,
+          "client_p99_ms": 11.179898000000001,
+          "handler_p99_ms": 10,
+          "client_minus_handler_mean_ms": 0.640657822
+        }
+      }
+    },
+    {
+      "trial": 2,
+      "variant": "after",
+      "scenario": "read",
+      "workers": 8,
+      "repetition": 2,
+      "goodput": 1826.7027721776399,
+      "client_cpu_seconds": 0.144773436,
+      "kinds": {
+        "read": {
+          "count": 1000,
+          "client_p99_ms": 7.2640839999999995,
+          "handler_p99_ms": 7,
+          "client_minus_handler_mean_ms": 0.574972269
+        }
+      }
+    },
+    {
+      "trial": 3,
+      "variant": "before",
+      "scenario": "read",
+      "workers": 8,
+      "repetition": 2,
+      "goodput": 1410.6039116258062,
+      "client_cpu_seconds": 0.169126341,
+      "kinds": {
+        "read": {
+          "count": 1000,
+          "client_p99_ms": 9.716512,
+          "handler_p99_ms": 8,
+          "client_minus_handler_mean_ms": 0.895622936
+        }
+      }
+    },
+    {
+      "trial": 4,
+      "variant": "before",
+      "scenario": "read",
+      "workers": 8,
+      "repetition": 3,
+      "goodput": 1435.8866412698428,
+      "client_cpu_seconds": 0.168640116,
+      "kinds": {
+        "read": {
+          "count": 1000,
+          "client_p99_ms": 9.267279,
+          "handler_p99_ms": 8,
+          "client_minus_handler_mean_ms": 0.886239629
+        }
+      }
+    },
+    {
+      "trial": 5,
+      "variant": "after",
+      "scenario": "read",
+      "workers": 8,
+      "repetition": 3,
+      "goodput": 1835.4482738813037,
+      "client_cpu_seconds": 0.153035385,
+      "kinds": {
+        "read": {
+          "count": 1000,
+          "client_p99_ms": 8.591995,
+          "handler_p99_ms": 8,
+          "client_minus_handler_mean_ms": 0.544919152
+        }
+      }
+    },
+    {
+      "trial": 6,
+      "variant": "after",
+      "scenario": "read",
+      "workers": 8,
+      "repetition": 4,
+      "goodput": 1858.381547292602,
+      "client_cpu_seconds": 0.142922253,
+      "kinds": {
+        "read": {
+          "count": 1000,
+          "client_p99_ms": 6.573197,
+          "handler_p99_ms": 6,
+          "client_minus_handler_mean_ms": 0.555109843
+        }
+      }
+    },
+    {
+      "trial": 7,
+      "variant": "before",
+      "scenario": "read",
+      "workers": 8,
+      "repetition": 4,
+      "goodput": 1414.8071117560141,
+      "client_cpu_seconds": 0.167571268,
+      "kinds": {
+        "read": {
+          "count": 1000,
+          "client_p99_ms": 9.415737,
+          "handler_p99_ms": 8,
+          "client_minus_handler_mean_ms": 0.963665261
+        }
+      }
+    },
+    {
+      "trial": 8,
+      "variant": "before",
+      "scenario": "read",
+      "workers": 32,
+      "repetition": 1,
+      "goodput": 2081.093712307491,
+      "client_cpu_seconds": 0.166401213,
+      "kinds": {
+        "read": {
+          "count": 1000,
+          "client_p99_ms": 22.332798,
+          "handler_p99_ms": 19,
+          "client_minus_handler_mean_ms": 2.359924939
+        }
+      }
+    },
+    {
+      "trial": 9,
+      "variant": "after",
+      "scenario": "read",
+      "workers": 32,
+      "repetition": 1,
+      "goodput": 3429.741785819012,
+      "client_cpu_seconds": 0.141547297,
+      "kinds": {
+        "read": {
+          "count": 1000,
+          "client_p99_ms": 11.524738,
+          "handler_p99_ms": 10,
+          "client_minus_handler_mean_ms": 0.948420919
+        }
+      }
+    },
+    {
+      "trial": 10,
+      "variant": "after",
+      "scenario": "read",
+      "workers": 32,
+      "repetition": 2,
+      "goodput": 3193.226966347015,
+      "client_cpu_seconds": 0.148418365,
+      "kinds": {
+        "read": {
+          "count": 1000,
+          "client_p99_ms": 12.759354,
+          "handler_p99_ms": 11,
+          "client_minus_handler_mean_ms": 1.040475702
+        }
+      }
+    },
+    {
+      "trial": 11,
+      "variant": "before",
+      "scenario": "read",
+      "workers": 32,
+      "repetition": 2,
+      "goodput": 1904.0915557290562,
+      "client_cpu_seconds": 0.157756598,
+      "kinds": {
+        "read": {
+          "count": 1000,
+          "client_p99_ms": 43.221024,
+          "handler_p99_ms": 42,
+          "client_minus_handler_mean_ms": 2.603646704
+        }
+      }
+    },
+    {
+      "trial": 12,
+      "variant": "before",
+      "scenario": "read",
+      "workers": 32,
+      "repetition": 3,
+      "goodput": 1995.3457682004587,
+      "client_cpu_seconds": 0.17169127,
+      "kinds": {
+        "read": {
+          "count": 1000,
+          "client_p99_ms": 21.90273,
+          "handler_p99_ms": 18,
+          "client_minus_handler_mean_ms": 2.366210991
+        }
+      }
+    },
+    {
+      "trial": 13,
+      "variant": "after",
+      "scenario": "read",
+      "workers": 32,
+      "repetition": 3,
+      "goodput": 3454.133417250353,
+      "client_cpu_seconds": 0.14340858,
+      "kinds": {
+        "read": {
+          "count": 1000,
+          "client_p99_ms": 12.459536,
+          "handler_p99_ms": 10,
+          "client_minus_handler_mean_ms": 0.97180261
+        }
+      }
+    },
+    {
+      "trial": 14,
+      "variant": "after",
+      "scenario": "read",
+      "workers": 32,
+      "repetition": 4,
+      "goodput": 3318.4903014200668,
+      "client_cpu_seconds": 0.149557075,
+      "kinds": {
+        "read": {
+          "count": 1000,
+          "client_p99_ms": 13.322397,
+          "handler_p99_ms": 11,
+          "client_minus_handler_mean_ms": 0.986973255
+        }
+      }
+    },
+    {
+      "trial": 15,
+      "variant": "before",
+      "scenario": "read",
+      "workers": 32,
+      "repetition": 4,
+      "goodput": 1966.497153759864,
+      "client_cpu_seconds": 0.163662519,
+      "kinds": {
+        "read": {
+          "count": 1000,
+          "client_p99_ms": 22.13364,
+          "handler_p99_ms": 19,
+          "client_minus_handler_mean_ms": 2.52940878
+        }
+      }
+    },
+    {
+      "trial": 16,
+      "variant": "before",
+      "scenario": "write",
+      "workers": 32,
+      "repetition": 1,
+      "goodput": 135.58055950461994,
+      "client_cpu_seconds": 0.196146082,
+      "kinds": {
+        "write": {
+          "count": 1000,
+          "client_p99_ms": 269.760913,
+          "handler_p99_ms": 268,
+          "client_minus_handler_mean_ms": 0.46113255200000053
+        }
+      }
+    },
+    {
+      "trial": 17,
+      "variant": "after",
+      "scenario": "write",
+      "workers": 32,
+      "repetition": 1,
+      "goodput": 136.96044888438695,
+      "client_cpu_seconds": 0.187594703,
+      "kinds": {
+        "write": {
+          "count": 1000,
+          "client_p99_ms": 249.156102,
+          "handler_p99_ms": 249,
+          "client_minus_handler_mean_ms": 0.45761017100000034
+        }
+      }
+    },
+    {
+      "trial": 18,
+      "variant": "after",
+      "scenario": "write",
+      "workers": 32,
+      "repetition": 2,
+      "goodput": 137.5450082134534,
+      "client_cpu_seconds": 0.194845149,
+      "kinds": {
+        "write": {
+          "count": 1000,
+          "client_p99_ms": 294.71625,
+          "handler_p99_ms": 294,
+          "client_minus_handler_mean_ms": 0.46017956899999996
+        }
+      }
+    },
+    {
+      "trial": 19,
+      "variant": "before",
+      "scenario": "write",
+      "workers": 32,
+      "repetition": 2,
+      "goodput": 131.90385953306009,
+      "client_cpu_seconds": 0.20539964,
+      "kinds": {
+        "write": {
+          "count": 1000,
+          "client_p99_ms": 269.09638,
+          "handler_p99_ms": 269,
+          "client_minus_handler_mean_ms": 0.4897737260000001
+        }
+      }
+    },
+    {
+      "trial": 20,
+      "variant": "before",
+      "scenario": "write",
+      "workers": 32,
+      "repetition": 3,
+      "goodput": 134.9281924842849,
+      "client_cpu_seconds": 0.199804377,
+      "kinds": {
+        "write": {
+          "count": 1000,
+          "client_p99_ms": 273.157078,
+          "handler_p99_ms": 273,
+          "client_minus_handler_mean_ms": 0.4512471490000006
+        }
+      }
+    },
+    {
+      "trial": 21,
+      "variant": "after",
+      "scenario": "write",
+      "workers": 32,
+      "repetition": 3,
+      "goodput": 134.55889798292776,
+      "client_cpu_seconds": 0.182576866,
+      "kinds": {
+        "write": {
+          "count": 1000,
+          "client_p99_ms": 254.239983,
+          "handler_p99_ms": 254,
+          "client_minus_handler_mean_ms": 0.4362329460000004
+        }
+      }
+    },
+    {
+      "trial": 22,
+      "variant": "after",
+      "scenario": "write",
+      "workers": 32,
+      "repetition": 4,
+      "goodput": 137.54178750574627,
+      "client_cpu_seconds": 0.18934925,
+      "kinds": {
+        "write": {
+          "count": 1000,
+          "client_p99_ms": 263.37834599999996,
+          "handler_p99_ms": 263,
+          "client_minus_handler_mean_ms": 0.44420836499999955
+        }
+      }
+    },
+    {
+      "trial": 23,
+      "variant": "before",
+      "scenario": "write",
+      "workers": 32,
+      "repetition": 4,
+      "goodput": 135.4850641095292,
+      "client_cpu_seconds": 0.192570103,
+      "kinds": {
+        "write": {
+          "count": 1000,
+          "client_p99_ms": 250.55095799999998,
+          "handler_p99_ms": 250,
+          "client_minus_handler_mean_ms": 0.43325744599999994
+        }
+      }
+    },
+    {
+      "trial": 24,
+      "variant": "before",
+      "scenario": "mix",
+      "workers": 8,
+      "repetition": 1,
+      "goodput": 249.64256907164835,
+      "client_cpu_seconds": 0.184693054,
+      "kinds": {
+        "read": {
+          "count": 500,
+          "client_p99_ms": 10.541778,
+          "handler_p99_ms": 10,
+          "client_minus_handler_mean_ms": 0.74972269
+        },
+        "write": {
+          "count": 500,
+          "client_p99_ms": 68.192875,
+          "handler_p99_ms": 68,
+          "client_minus_handler_mean_ms": 0.4353118780000001
+        }
+      }
+    },
+    {
+      "trial": 25,
+      "variant": "after",
+      "scenario": "mix",
+      "workers": 8,
+      "repetition": 1,
+      "goodput": 262.8994996050583,
+      "client_cpu_seconds": 0.171507718,
+      "kinds": {
+        "read": {
+          "count": 500,
+          "client_p99_ms": 7.831404,
+          "handler_p99_ms": 7,
+          "client_minus_handler_mean_ms": 0.602469236
+        },
+        "write": {
+          "count": 500,
+          "client_p99_ms": 56.385979000000006,
+          "handler_p99_ms": 56,
+          "client_minus_handler_mean_ms": 0.4421134799999999
+        }
+      }
+    },
+    {
+      "trial": 26,
+      "variant": "after",
+      "scenario": "mix",
+      "workers": 8,
+      "repetition": 2,
+      "goodput": 266.5822055331205,
+      "client_cpu_seconds": 0.179199052,
+      "kinds": {
+        "read": {
+          "count": 500,
+          "client_p99_ms": 8.041499,
+          "handler_p99_ms": 7,
+          "client_minus_handler_mean_ms": 0.61059398
+        },
+        "write": {
+          "count": 500,
+          "client_p99_ms": 57.071411000000005,
+          "handler_p99_ms": 57,
+          "client_minus_handler_mean_ms": 0.4362039700000001
+        }
+      }
+    },
+    {
+      "trial": 27,
+      "variant": "before",
+      "scenario": "mix",
+      "workers": 8,
+      "repetition": 2,
+      "goodput": 248.87678794639945,
+      "client_cpu_seconds": 0.169475016,
+      "kinds": {
+        "read": {
+          "count": 500,
+          "client_p99_ms": 9.733294,
+          "handler_p99_ms": 9,
+          "client_minus_handler_mean_ms": 0.741140036
+        },
+        "write": {
+          "count": 500,
+          "client_p99_ms": 69.09987500000001,
+          "handler_p99_ms": 69,
+          "client_minus_handler_mean_ms": 0.44001876999999995
+        }
+      }
+    },
+    {
+      "trial": 28,
+      "variant": "before",
+      "scenario": "mix",
+      "workers": 8,
+      "repetition": 3,
+      "goodput": 256.23878752395495,
+      "client_cpu_seconds": 0.192217917,
+      "kinds": {
+        "read": {
+          "count": 500,
+          "client_p99_ms": 10.692887,
+          "handler_p99_ms": 9,
+          "client_minus_handler_mean_ms": 0.86901451
+        },
+        "write": {
+          "count": 500,
+          "client_p99_ms": 65.257253,
+          "handler_p99_ms": 64,
+          "client_minus_handler_mean_ms": 0.4136450060000002
+        }
+      }
+    },
+    {
+      "trial": 29,
+      "variant": "after",
+      "scenario": "mix",
+      "workers": 8,
+      "repetition": 3,
+      "goodput": 267.35225545103987,
+      "client_cpu_seconds": 0.188304111,
+      "kinds": {
+        "read": {
+          "count": 500,
+          "client_p99_ms": 8.051653,
+          "handler_p99_ms": 7,
+          "client_minus_handler_mean_ms": 0.612052694
+        },
+        "write": {
+          "count": 500,
+          "client_p99_ms": 56.9835,
+          "handler_p99_ms": 56,
+          "client_minus_handler_mean_ms": 0.442536096
+        }
+      }
+    },
+    {
+      "trial": 30,
+      "variant": "after",
+      "scenario": "mix",
+      "workers": 8,
+      "repetition": 4,
+      "goodput": 266.29982495223067,
+      "client_cpu_seconds": 0.173015721,
+      "kinds": {
+        "read": {
+          "count": 500,
+          "client_p99_ms": 7.814710000000001,
+          "handler_p99_ms": 7,
+          "client_minus_handler_mean_ms": 0.64888245
+        },
+        "write": {
+          "count": 500,
+          "client_p99_ms": 58.130715,
+          "handler_p99_ms": 56,
+          "client_minus_handler_mean_ms": 0.41651266000000003
+        }
+      }
+    },
+    {
+      "trial": 31,
+      "variant": "before",
+      "scenario": "mix",
+      "workers": 8,
+      "repetition": 4,
+      "goodput": 256.5974109955026,
+      "client_cpu_seconds": 0.186376897,
+      "kinds": {
+        "read": {
+          "count": 500,
+          "client_p99_ms": 10.297345,
+          "handler_p99_ms": 9,
+          "client_minus_handler_mean_ms": 0.7501172420000001
+        },
+        "write": {
+          "count": 500,
+          "client_p99_ms": 72.498283,
+          "handler_p99_ms": 71,
+          "client_minus_handler_mean_ms": 0.424823366
+        }
+      }
+    },
+    {
+      "trial": 32,
+      "variant": "before",
+      "scenario": "mix",
+      "workers": 32,
+      "repetition": 1,
+      "goodput": 268.2230298676338,
+      "client_cpu_seconds": 0.176329742,
+      "kinds": {
+        "read": {
+          "count": 500,
+          "client_p99_ms": 19.579195000000002,
+          "handler_p99_ms": 18,
+          "client_minus_handler_mean_ms": 2.251640402
+        },
+        "write": {
+          "count": 500,
+          "client_p99_ms": 301.445587,
+          "handler_p99_ms": 300,
+          "client_minus_handler_mean_ms": 0.4501968039999998
+        }
+      }
+    },
+    {
+      "trial": 33,
+      "variant": "after",
+      "scenario": "mix",
+      "workers": 32,
+      "repetition": 1,
+      "goodput": 272.7451254082264,
+      "client_cpu_seconds": 0.159717195,
+      "kinds": {
+        "read": {
+          "count": 500,
+          "client_p99_ms": 8.351935,
+          "handler_p99_ms": 7,
+          "client_minus_handler_mean_ms": 0.99119647
+        },
+        "write": {
+          "count": 500,
+          "client_p99_ms": 200.993191,
+          "handler_p99_ms": 200,
+          "client_minus_handler_mean_ms": 0.4007157680000003
+        }
+      }
+    },
+    {
+      "trial": 34,
+      "variant": "after",
+      "scenario": "mix",
+      "workers": 32,
+      "repetition": 2,
+      "goodput": 275.26571941480415,
+      "client_cpu_seconds": 0.162325668,
+      "kinds": {
+        "read": {
+          "count": 500,
+          "client_p99_ms": 9.196477,
+          "handler_p99_ms": 7,
+          "client_minus_handler_mean_ms": 1.034425432
+        },
+        "write": {
+          "count": 500,
+          "client_p99_ms": 190.233642,
+          "handler_p99_ms": 189,
+          "client_minus_handler_mean_ms": 0.4394066360000003
+        }
+      }
+    },
+    {
+      "trial": 35,
+      "variant": "before",
+      "scenario": "mix",
+      "workers": 32,
+      "repetition": 2,
+      "goodput": 263.9737656789713,
+      "client_cpu_seconds": 0.177841431,
+      "kinds": {
+        "read": {
+          "count": 500,
+          "client_p99_ms": 16.409678,
+          "handler_p99_ms": 12,
+          "client_minus_handler_mean_ms": 2.307477142
+        },
+        "write": {
+          "count": 500,
+          "client_p99_ms": 308.986149,
+          "handler_p99_ms": 306,
+          "client_minus_handler_mean_ms": 0.546474704
+        }
+      }
+    },
+    {
+      "trial": 36,
+      "variant": "before",
+      "scenario": "mix",
+      "workers": 32,
+      "repetition": 3,
+      "goodput": 272.73081636835724,
+      "client_cpu_seconds": 0.174361041,
+      "kinds": {
+        "read": {
+          "count": 500,
+          "client_p99_ms": 16.312278,
+          "handler_p99_ms": 12,
+          "client_minus_handler_mean_ms": 2.400104334
+        },
+        "write": {
+          "count": 500,
+          "client_p99_ms": 301.821239,
+          "handler_p99_ms": 301,
+          "client_minus_handler_mean_ms": 0.44082067199999936
+        }
+      }
+    },
+    {
+      "trial": 37,
+      "variant": "after",
+      "scenario": "mix",
+      "workers": 32,
+      "repetition": 3,
+      "goodput": 272.6434654720655,
+      "client_cpu_seconds": 0.159964041,
+      "kinds": {
+        "read": {
+          "count": 500,
+          "client_p99_ms": 8.802278,
+          "handler_p99_ms": 7,
+          "client_minus_handler_mean_ms": 1.0665606619999999
+        },
+        "write": {
+          "count": 500,
+          "client_p99_ms": 202.737083,
+          "handler_p99_ms": 202,
+          "client_minus_handler_mean_ms": 0.4229380159999997
+        }
+      }
+    },
+    {
+      "trial": 38,
+      "variant": "after",
+      "scenario": "mix",
+      "workers": 32,
+      "repetition": 4,
+      "goodput": 263.018671824655,
+      "client_cpu_seconds": 0.167064442,
+      "kinds": {
+        "read": {
+          "count": 500,
+          "client_p99_ms": 12.926358,
+          "handler_p99_ms": 11,
+          "client_minus_handler_mean_ms": 1.11903417
+        },
+        "write": {
+          "count": 500,
+          "client_p99_ms": 198.013318,
+          "handler_p99_ms": 197,
+          "client_minus_handler_mean_ms": 0.4480662300000002
+        }
+      }
+    },
+    {
+      "trial": 39,
+      "variant": "before",
+      "scenario": "mix",
+      "workers": 32,
+      "repetition": 4,
+      "goodput": 259.9928801001783,
+      "client_cpu_seconds": 0.174934625,
+      "kinds": {
+        "read": {
+          "count": 500,
+          "client_p99_ms": 17.909419999999997,
+          "handler_p99_ms": 14,
+          "client_minus_handler_mean_ms": 2.28412157
+        },
+        "write": {
+          "count": 500,
+          "client_p99_ms": 313.79859,
+          "handler_p99_ms": 313,
+          "client_minus_handler_mean_ms": 0.4518465239999998
+        }
+      }
+    }
+  ]
+}

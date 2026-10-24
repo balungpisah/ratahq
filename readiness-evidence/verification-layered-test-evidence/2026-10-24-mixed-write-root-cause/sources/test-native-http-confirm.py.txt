@@ -1,0 +1,27 @@
+import http.server,json,socket,threading,unittest
+from pathlib import Path
+from native_http_support import execute
+BINARY=Path('/workspace/scratch/rootcause-binaries/native-http-confirm')
+class Handler(http.server.BaseHTTPRequestHandler):
+ protocol_version='HTTP/1.1'
+ def log_message(self,*_):pass
+ def do_GET(self):
+  self.server.requests+=1
+  if self.path=='/drop':
+   self.connection.shutdown(socket.SHUT_RDWR);self.connection.close();return
+  body=b'x'*131073 if self.path=='/large' else (b'{"detail":"synthetic-secret-must-not-survive"}' if self.path=='/error' else b'ok')
+  self.send_response(409 if self.path=='/error' else 200);self.send_header('Content-Length',str(len(body)));self.send_header('x-request-id','rqh-'+format(self.server.requests,'016x'));self.end_headers();self.wfile.write(body)
+class Tests(unittest.TestCase):
+ def setUp(self):
+  self.s=http.server.ThreadingHTTPServer(('127.0.0.1',0),Handler);self.s.daemon_threads=True;self.s.requests=0;self.t=threading.Thread(target=self.s.serve_forever,daemon=True);self.t.start()
+ def tearDown(self):self.s.shutdown();self.s.server_close();self.t.join()
+ def run_path(self,path):
+  origin='http://127.0.0.1:'+str(self.s.server_port)
+  return execute(BINARY,[{'warmup_url':origin+'/warm','warmup_headers':['Accept: application/json'],'jobs':[{'index':0,'kind':'read','url':origin+path,'headers':['Accept: application/json']}]}])['rows'][0]
+ def test_full_body_and_request_id(self):
+  row=self.run_path('/large');self.assertEqual(row['status'],200);self.assertEqual(row['response_bytes'],131073);self.assertEqual(row['header_attempts'],1);self.assertEqual(row['prereq_calls'],1);self.assertEqual(row['request_id'],'rqh-0000000000000002')
+ def test_http_failure_retains_no_body(self):
+  row=self.run_path('/error');self.assertEqual(row['status'],409);self.assertNotIn('synthetic-secret',json.dumps(row))
+ def test_retry_on_dropped_reused_connection_is_blocked(self):
+  row=self.run_path('/drop');self.assertNotEqual(row['curl_code'],0);self.assertEqual(row['header_attempts'],1);self.assertEqual(self.s.requests,2)
+if __name__=='__main__':unittest.main()

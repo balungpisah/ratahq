@@ -1,0 +1,40 @@
+import datetime
+import json
+import os
+from pathlib import Path
+import subprocess
+
+root=Path('/workspace/ratahq')
+scratch=Path('/workspace/scratch')
+python='/workspace/scratch/write-measurement-venv/bin/python'
+profile='scripts/production-consumer/profile-concurrency.py'
+bins=scratch/'write-profile-binaries'
+env=os.environ.copy()
+for key in ('DOCKER_HOST','DOCKER_CONTEXT','DOCKER_TLS','DOCKER_TLS_VERIFY','DOCKER_CERT_PATH'):
+    env.pop(key,None)
+jobs=[
+ ('warm-plan-validation', [python,profile,'--candidate',str(bins/'candidate-profile'),
+  '--cases','write:32','--requests','2000','--repetitions','1','--stable-statistics',
+  '--seed-claims','256','--analyze-after-writes','500',
+  '--output',str(scratch/'write-warm-plan-validation.json'),
+  '--build-settings','Current3 cbc9a profile; 256 analyzed seeds; no autovacuum; repeated receipt plan before/after500 writes; all checks retained']),
+]
+status={'started_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'pid':os.getpid(),'checks':[]}
+path=scratch/'write-warm-plan-status.json'
+for name,command in jobs:
+    entry={'name':name,'command':command,'started_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'state':'running'}
+    status['checks'].append(entry)
+    path.write_text(json.dumps(status,indent=2)+'\n')
+    print('START '+name,flush=True)
+    with (scratch/(name+'.log')).open('w') as log:
+        child=subprocess.Popen(command,cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT)
+        entry['child_pid']=child.pid
+        path.write_text(json.dumps(status,indent=2)+'\n')
+        code=child.wait()
+    entry.update(state='completed',returncode=code,finished_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
+    path.write_text(json.dumps(status,indent=2)+'\n')
+    print('END '+name+' '+str(code),flush=True)
+    if code:
+        break
+status['finished_at']=datetime.datetime.now(datetime.timezone.utc).isoformat()
+path.write_text(json.dumps(status,indent=2)+'\n')

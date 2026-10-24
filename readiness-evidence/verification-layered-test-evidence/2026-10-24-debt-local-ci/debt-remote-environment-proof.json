@@ -1,0 +1,38 @@
+{
+  "run_id": 40027785509,
+  "job_id": 120668212354,
+  "head_sha": "f9239fdd0ac14831a9cc24ad9c627352d24dcbda",
+  "conclusion": "success",
+  "source": "GitHub decoded job log; targeted extracts, not the complete transcript",
+  "log_characters": 191402,
+  "proof": [
+    {
+      "line": 1357,
+      "text": "2026-10-23T21:49:01.7893379Z #6 90.85 v18.19.1"
+    },
+    {
+      "line": 1378,
+      "text": "2026-10-23T21:49:25.3866897Z #11 18.67   1.97.1-x86_64-unknown-linux-gnu installed - rustc 1.97.1 (8bab26f4f 2026-07-14)"
+    },
+    {
+      "line": 1384,
+      "text": "2026-10-23T21:49:25.3870159Z #11 18.72   1.97.1-x86_64-unknown-linux-gnu unchanged - rustc 1.97.1 (8bab26f4f 2026-07-14)"
+    },
+    {
+      "line": 2016,
+      "text": "2026-10-23T21:52:56.8525016Z #11 230.4 rustc 1.97.1 (8bab26f4f 2026-07-14)"
+    },
+    {
+      "line": 2017,
+      "text": "2026-10-23T21:52:57.0372991Z #11 230.4 cargo 1.97.1 (c980f4866 2026-06-30)"
+    },
+    {
+      "line": 2018,
+      "text": "2026-10-23T21:52:57.0374359Z #11 230.4 cargo-audit-audit 0.22.2"
+    },
+    {
+      "line": 2182,
+      "text": "2026-10-23T21:58:14.7985529Z CI_ENVIRONMENT_IMAGE=ghcr.io/balungpisah/ratahq-ci@sha256:f8cf7c746e6315dfa6a545ad75acb937fec864a274115236770dd22c281a69ee"
+    }
+  ]
+}

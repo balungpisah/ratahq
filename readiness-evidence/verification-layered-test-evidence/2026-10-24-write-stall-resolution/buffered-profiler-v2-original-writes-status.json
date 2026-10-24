@@ -1,0 +1,9 @@
+{
+  "started_at": "2026-10-24T09:12:42.393046+00:00",
+  "preceding_status_sha256": "424483ee9171349aa67908fa1305be9881b6f5f41d26fd4739ed695d889e0075",
+  "protocol_commit": "95563e9",
+  "source_runtime_commit": "9b14db63edc7918d3206fb59d795f9fd451f053a",
+  "state": "skipped",
+  "reason": "preceding acceptance pipeline did not pass all four stages",
+  "finished_at": "2026-10-24T09:12:42.393108+00:00"
+}

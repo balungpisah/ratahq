@@ -1,0 +1,522 @@
+{
+  "reports": [
+    {
+      "file": "atomic-batch-diagnostic.json.gz",
+      "trials": 12,
+      "successful": 12000,
+      "binaries": {
+        "before": {
+          "path": "/workspace/scratch/rootcause-binaries/read-cpu-final-profile",
+          "sha256": "7db1eea63c1c345539a4dea5d82fd0dad4192f83f4656c93e7ed44063f820e8f"
+        },
+        "after": {
+          "path": "/workspace/scratch/rootcause-binaries/atomic-batch-clean-profile",
+          "sha256": "5f56b13c819fd8317f1a571056e00a2b43b93731b6e2cd07bac10f9d9c4d4d5f"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "atomic-batch-exploratory.json.gz",
+      "trials": 40,
+      "successful": 40000,
+      "binaries": {
+        "before": {
+          "path": "/workspace/scratch/rootcause-binaries/final-reverted-ordinary",
+          "sha256": "c864982f1acbdb4aa680cd69c631e9d2d88dbaf33a35eae55fb6e574961b8205"
+        },
+        "after": {
+          "path": "/workspace/scratch/rootcause-binaries/atomic-batch-clean-ordinary",
+          "sha256": "cba1fc677b8d77539f49ac66ec493b28c3afed2fc6156d57851c52d50abf665b"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "atomic-batch-original-comparison.json.gz",
+      "trials": 32,
+      "successful": 32000,
+      "binaries": {
+        "before": {
+          "path": "/workspace/scratch/debt-retained-linux-binaries/reconstructed-baseline-ratahq-api",
+          "sha256": "f074ef9e65c039276b9beb7bf6b106b5bf4563c2cc06c605f63ae6b56085fa7a"
+        },
+        "after": {
+          "path": "/workspace/scratch/rootcause-binaries/atomic-batch-clean-ordinary",
+          "sha256": "cba1fc677b8d77539f49ac66ec493b28c3afed2fc6156d57851c52d50abf665b"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "buffered-profiler-v2-diagnostic.json.gz",
+      "trials": 24,
+      "successful": 24000,
+      "binaries": {
+        "before": {
+          "path": "/workspace/scratch/rootcause-binaries/buffered-profiler-control-profile",
+          "sha256": "e607bc156ab47d9685b29e5f497b5f3241eee8bd0088136e725ae5042cc6a2e8"
+        },
+        "after": {
+          "path": "/workspace/scratch/rootcause-binaries/buffered-profiler-v2-candidate-profile",
+          "sha256": "ae9508e9af26504b10f06a33dcc0b1dc49ac2ac242d5a5f8096b1d047902613b"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "client-affinity-mix32-rep1-overlap.json.gz",
+      "trials": 1,
+      "successful": 1000,
+      "binaries": {
+        "candidate": {
+          "path": "/workspace/scratch/rootcause-binaries/read-cpu-final-profile",
+          "sha256": "7db1eea63c1c345539a4dea5d82fd0dad4192f83f4656c93e7ed44063f820e8f"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "client-affinity-mix32-rep1-separate.json.gz",
+      "trials": 1,
+      "successful": 1000,
+      "binaries": {
+        "candidate": {
+          "path": "/workspace/scratch/rootcause-binaries/read-cpu-final-profile",
+          "sha256": "7db1eea63c1c345539a4dea5d82fd0dad4192f83f4656c93e7ed44063f820e8f"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "client-affinity-mix32-rep2-overlap.json.gz",
+      "trials": 1,
+      "successful": 1000,
+      "binaries": {
+        "candidate": {
+          "path": "/workspace/scratch/rootcause-binaries/read-cpu-final-profile",
+          "sha256": "7db1eea63c1c345539a4dea5d82fd0dad4192f83f4656c93e7ed44063f820e8f"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "client-affinity-mix32-rep2-separate.json.gz",
+      "trials": 1,
+      "successful": 1000,
+      "binaries": {
+        "candidate": {
+          "path": "/workspace/scratch/rootcause-binaries/read-cpu-final-profile",
+          "sha256": "7db1eea63c1c345539a4dea5d82fd0dad4192f83f4656c93e7ed44063f820e8f"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "client-affinity-mix8-rep1-overlap.json.gz",
+      "trials": 1,
+      "successful": 1000,
+      "binaries": {
+        "candidate": {
+          "path": "/workspace/scratch/rootcause-binaries/read-cpu-final-profile",
+          "sha256": "7db1eea63c1c345539a4dea5d82fd0dad4192f83f4656c93e7ed44063f820e8f"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "client-affinity-mix8-rep1-separate.json.gz",
+      "trials": 1,
+      "successful": 1000,
+      "binaries": {
+        "candidate": {
+          "path": "/workspace/scratch/rootcause-binaries/read-cpu-final-profile",
+          "sha256": "7db1eea63c1c345539a4dea5d82fd0dad4192f83f4656c93e7ed44063f820e8f"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "client-affinity-mix8-rep2-overlap.json.gz",
+      "trials": 1,
+      "successful": 1000,
+      "binaries": {
+        "candidate": {
+          "path": "/workspace/scratch/rootcause-binaries/read-cpu-final-profile",
+          "sha256": "7db1eea63c1c345539a4dea5d82fd0dad4192f83f4656c93e7ed44063f820e8f"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "client-affinity-mix8-rep2-separate.json.gz",
+      "trials": 1,
+      "successful": 1000,
+      "binaries": {
+        "candidate": {
+          "path": "/workspace/scratch/rootcause-binaries/read-cpu-final-profile",
+          "sha256": "7db1eea63c1c345539a4dea5d82fd0dad4192f83f4656c93e7ed44063f820e8f"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "compute-worker-mix32-rep1-async2.json.gz",
+      "trials": 1,
+      "successful": 1000,
+      "binaries": {
+        "candidate": {
+          "path": "/workspace/scratch/rootcause-binaries/atomic-batch-clean-profile",
+          "sha256": "5f56b13c819fd8317f1a571056e00a2b43b93731b6e2cd07bac10f9d9c4d4d5f"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "compute-worker-mix32-rep1-async4.json.gz",
+      "trials": 1,
+      "successful": 1000,
+      "binaries": {
+        "candidate": {
+          "path": "/workspace/scratch/rootcause-binaries/atomic-batch-clean-profile",
+          "sha256": "5f56b13c819fd8317f1a571056e00a2b43b93731b6e2cd07bac10f9d9c4d4d5f"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "compute-worker-mix32-rep2-async2.json.gz",
+      "trials": 1,
+      "successful": 1000,
+      "binaries": {
+        "candidate": {
+          "path": "/workspace/scratch/rootcause-binaries/atomic-batch-clean-profile",
+          "sha256": "5f56b13c819fd8317f1a571056e00a2b43b93731b6e2cd07bac10f9d9c4d4d5f"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "compute-worker-mix32-rep2-async4.json.gz",
+      "trials": 1,
+      "successful": 1000,
+      "binaries": {
+        "candidate": {
+          "path": "/workspace/scratch/rootcause-binaries/atomic-batch-clean-profile",
+          "sha256": "5f56b13c819fd8317f1a571056e00a2b43b93731b6e2cd07bac10f9d9c4d4d5f"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "compute-worker-mix8-rep1-async2.json.gz",
+      "trials": 1,
+      "successful": 1000,
+      "binaries": {
+        "candidate": {
+          "path": "/workspace/scratch/rootcause-binaries/atomic-batch-clean-profile",
+          "sha256": "5f56b13c819fd8317f1a571056e00a2b43b93731b6e2cd07bac10f9d9c4d4d5f"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "compute-worker-mix8-rep1-async4.json.gz",
+      "trials": 1,
+      "successful": 1000,
+      "binaries": {
+        "candidate": {
+          "path": "/workspace/scratch/rootcause-binaries/atomic-batch-clean-profile",
+          "sha256": "5f56b13c819fd8317f1a571056e00a2b43b93731b6e2cd07bac10f9d9c4d4d5f"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "compute-worker-mix8-rep2-async2.json.gz",
+      "trials": 1,
+      "successful": 1000,
+      "binaries": {
+        "candidate": {
+          "path": "/workspace/scratch/rootcause-binaries/atomic-batch-clean-profile",
+          "sha256": "5f56b13c819fd8317f1a571056e00a2b43b93731b6e2cd07bac10f9d9c4d4d5f"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "compute-worker-mix8-rep2-async4.json.gz",
+      "trials": 1,
+      "successful": 1000,
+      "binaries": {
+        "candidate": {
+          "path": "/workspace/scratch/rootcause-binaries/atomic-batch-clean-profile",
+          "sha256": "5f56b13c819fd8317f1a571056e00a2b43b93731b6e2cd07bac10f9d9c4d4d5f"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "direct-ordinary-confirmation.json.gz",
+      "trials": 112,
+      "successful": 97024,
+      "binaries": {
+        "before": {
+          "path": "/workspace/scratch/rootcause-binaries/final-reverted-ordinary",
+          "sha256": "c864982f1acbdb4aa680cd69c631e9d2d88dbaf33a35eae55fb6e574961b8205"
+        },
+        "after": {
+          "path": "/workspace/scratch/rootcause-binaries/buffered-profiler-ordinary",
+          "sha256": "b6d92429d13be4f332ec40e0c3f50bdbe4d28e57808b811c4319435f40b26fba"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "direct-ordinary-original.json.gz",
+      "trials": 64,
+      "successful": 64000,
+      "binaries": {
+        "before": {
+          "path": "/workspace/scratch/debt-retained-linux-binaries/reconstructed-baseline-ratahq-api",
+          "sha256": "f074ef9e65c039276b9beb7bf6b106b5bf4563c2cc06c605f63ae6b56085fa7a"
+        },
+        "after": {
+          "path": "/workspace/scratch/rootcause-binaries/buffered-profiler-ordinary",
+          "sha256": "b6d92429d13be4f332ec40e0c3f50bdbe4d28e57808b811c4319435f40b26fba"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "fresh-projection-diagnostic.json.gz",
+      "trials": 12,
+      "successful": 12000,
+      "binaries": {
+        "before": {
+          "path": "/workspace/scratch/rootcause-binaries/writer-reuse-final-profile",
+          "sha256": "ccfe0acc5c0f30935305f369640614e3f2494ea217f6e14902c09bfe9bdd6bb8"
+        },
+        "after": {
+          "path": "/workspace/scratch/rootcause-binaries/fresh-projection-v2-profile",
+          "sha256": "3a0dcac665a124103fffc5371c4c49ca3330c1524113dad0dcc2682d3a7ada1c"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "history-batch-diagnostic.json.gz",
+      "trials": 12,
+      "successful": 12000,
+      "binaries": {
+        "before": {
+          "path": "/workspace/scratch/rootcause-binaries/writer-reuse-final-profile",
+          "sha256": "ccfe0acc5c0f30935305f369640614e3f2494ea217f6e14902c09bfe9bdd6bb8"
+        },
+        "after": {
+          "path": "/workspace/scratch/rootcause-binaries/history-batch-profile",
+          "sha256": "a7d7c73dbb1ef91068cde1c759f224e124a258f81eb2891e15a0f1e83d454225"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "io-poll-diagnostic.json.gz",
+      "trials": 8,
+      "successful": 8000,
+      "binaries": {
+        "before": {
+          "path": "/workspace/scratch/rootcause-binaries/read-cpu-final-profile",
+          "sha256": "7db1eea63c1c345539a4dea5d82fd0dad4192f83f4656c93e7ed44063f820e8f"
+        },
+        "after": {
+          "path": "/workspace/scratch/rootcause-binaries/io-poll-final-profile",
+          "sha256": "b57ef1a6adc38f22332691d947fe7c934f3fa2377b0fac130bc8fff92af7a819"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "read-cpu-exploratory.json.gz",
+      "trials": 40,
+      "successful": 40000,
+      "binaries": {
+        "before": {
+          "path": "/workspace/scratch/rootcause-binaries/final-reverted-ordinary",
+          "sha256": "c864982f1acbdb4aa680cd69c631e9d2d88dbaf33a35eae55fb6e574961b8205"
+        },
+        "after": {
+          "path": "/workspace/scratch/rootcause-binaries/read-cpu-final-ordinary",
+          "sha256": "7e91cd71457b6c51c3969db4bed882fa12f3b4a246f0e9131605a24d7aadaa53"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "read-cpu-original-comparison.json.gz",
+      "trials": 32,
+      "successful": 32000,
+      "binaries": {
+        "before": {
+          "path": "/workspace/scratch/debt-retained-linux-binaries/reconstructed-baseline-ratahq-api",
+          "sha256": "f074ef9e65c039276b9beb7bf6b106b5bf4563c2cc06c605f63ae6b56085fa7a"
+        },
+        "after": {
+          "path": "/workspace/scratch/rootcause-binaries/read-cpu-final-ordinary",
+          "sha256": "7e91cd71457b6c51c3969db4bed882fa12f3b4a246f0e9131605a24d7aadaa53"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "roundtrip-exploratory.json.gz",
+      "trials": 40,
+      "successful": 40000,
+      "binaries": {
+        "before": {
+          "path": "/workspace/scratch/rootcause-binaries/final-reverted-ordinary",
+          "sha256": "c864982f1acbdb4aa680cd69c631e9d2d88dbaf33a35eae55fb6e574961b8205"
+        },
+        "after": {
+          "path": "/workspace/scratch/rootcause-binaries/roundtrip-ordinary",
+          "sha256": "43fd7e8d43067e2214bb78996111548bb8100107457ec93577bc7af19fdc2393"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "roundtrip-profile-comparison.json.gz",
+      "trials": 12,
+      "successful": 12000,
+      "binaries": {
+        "before": {
+          "path": "/workspace/scratch/rootcause-binaries/transaction-profile",
+          "sha256": "942730534e6ee6414227a7ed5d998a58fbdfead8c8bf315cf425c4fe556b7569"
+        },
+        "after": {
+          "path": "/workspace/scratch/rootcause-binaries/roundtrip-profile",
+          "sha256": "3323562faaf8e660aa8ad571e13649916e6da98d481c11980d32ca3b4d4ab013"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "shared-json-exploratory.json.gz",
+      "trials": 40,
+      "successful": 40000,
+      "binaries": {
+        "before": {
+          "path": "/workspace/scratch/rootcause-binaries/final-reverted-ordinary",
+          "sha256": "c864982f1acbdb4aa680cd69c631e9d2d88dbaf33a35eae55fb6e574961b8205"
+        },
+        "after": {
+          "path": "/workspace/scratch/rootcause-binaries/shared-json-ordinary",
+          "sha256": "372522802e3cd49c8f08999c31d928932034dc71422aa3da6d67b518c741c4b4"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "shared-json-original-comparison.json.gz",
+      "trials": 32,
+      "successful": 32000,
+      "binaries": {
+        "before": {
+          "path": "/workspace/scratch/debt-retained-linux-binaries/reconstructed-baseline-ratahq-api",
+          "sha256": "f074ef9e65c039276b9beb7bf6b106b5bf4563c2cc06c605f63ae6b56085fa7a"
+        },
+        "after": {
+          "path": "/workspace/scratch/rootcause-binaries/shared-json-ordinary",
+          "sha256": "372522802e3cd49c8f08999c31d928932034dc71422aa3da6d67b518c741c4b4"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "shared-json-profile-comparison.json.gz",
+      "trials": 12,
+      "successful": 12000,
+      "binaries": {
+        "before": {
+          "path": "/workspace/scratch/rootcause-binaries/shared-response-profile",
+          "sha256": "16dd60dc151be47666910d0c7a5f0f02069bd9348fc0407aa2215d06b1b7ee8d"
+        },
+        "after": {
+          "path": "/workspace/scratch/rootcause-binaries/shared-json-profile",
+          "sha256": "027601d08af83713b2bf6705fb0881dde89a66162c5d0e31cf808debc0864ad7"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "write-stall-observation.json.gz",
+      "trials": 16,
+      "successful": 16000,
+      "binaries": {
+        "before": {
+          "path": "/workspace/scratch/rootcause-binaries/transaction-profile",
+          "sha256": "942730534e6ee6414227a7ed5d998a58fbdfead8c8bf315cf425c4fe556b7569"
+        },
+        "after": {
+          "path": "/workspace/scratch/rootcause-binaries/shared-response-profile",
+          "sha256": "16dd60dc151be47666910d0c7a5f0f02069bd9348fc0407aa2215d06b1b7ee8d"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "writer-reuse-diagnostic.json.gz",
+      "trials": 12,
+      "successful": 12000,
+      "binaries": {
+        "before": {
+          "path": "/workspace/scratch/rootcause-binaries/atomic-batch-clean-profile",
+          "sha256": "5f56b13c819fd8317f1a571056e00a2b43b93731b6e2cd07bac10f9d9c4d4d5f"
+        },
+        "after": {
+          "path": "/workspace/scratch/rootcause-binaries/writer-reuse-final-profile",
+          "sha256": "ccfe0acc5c0f30935305f369640614e3f2494ea217f6e14902c09bfe9bdd6bb8"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "writer-reuse-exploratory.json.gz",
+      "trials": 40,
+      "successful": 40000,
+      "binaries": {
+        "before": {
+          "path": "/workspace/scratch/rootcause-binaries/final-reverted-ordinary",
+          "sha256": "c864982f1acbdb4aa680cd69c631e9d2d88dbaf33a35eae55fb6e574961b8205"
+        },
+        "after": {
+          "path": "/workspace/scratch/rootcause-binaries/writer-reuse-final-ordinary",
+          "sha256": "2cda22c91b83a5b94cd4854d31e85458e4488bbc76bad6648bf0f727008edc6e"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    },
+    {
+      "file": "writer-reuse-original-comparison.json.gz",
+      "trials": 32,
+      "successful": 32000,
+      "binaries": {
+        "before": {
+          "path": "/workspace/scratch/debt-retained-linux-binaries/reconstructed-baseline-ratahq-api",
+          "sha256": "f074ef9e65c039276b9beb7bf6b106b5bf4563c2cc06c605f63ae6b56085fa7a"
+        },
+        "after": {
+          "path": "/workspace/scratch/rootcause-binaries/writer-reuse-final-ordinary",
+          "sha256": "2cda22c91b83a5b94cd4854d31e85458e4488bbc76bad6648bf0f727008edc6e"
+        }
+      },
+      "harness_sha256": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+    }
+  ],
+  "incomplete_reports": [
+    "write-stall-observation-initial-failure.json",
+    "write-stall-observation-proc-io-failure.json"
+  ],
+  "complete_trials": 640,
+  "successful_timed_requests": 625024
+}

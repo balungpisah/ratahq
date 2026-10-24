@@ -42,7 +42,7 @@ set +e
 (
     cd "$REPO_ROOT/engine"
     CARGO_TERM_COLOR=never cargo test --locked -p "$package" "${cargo_target[@]}" \
-        "$test_name" -- --exact --nocapture
+        "$test_name" -- --exact --nocapture --test-threads=1
 ) 2>&1 | tee "$output"
 status=${PIPESTATUS[0]}
 set -e
@@ -52,8 +52,11 @@ if [ "$status" -ne 0 ]; then
     exit "$status"
 fi
 
-grep -Fqx "test $test_name ... ok" "$output" || \
-    fail "$test_name did not execute successfully"
+# Serial libtest output prints the name before executing the test. Uncaptured child
+# logs can separate that prefix from the final `ok`; Cargo's status and exact summary
+# below prove the started test passed, as in the whole-workspace gate.
+awk -v prefix="test $test_name ... " 'index($0, prefix) == 1 { found = 1 } END { exit !found }' \
+    "$output" || fail "$test_name did not execute"
 grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$output" || \
     fail "$test_name did not produce an exact one-test summary"
 

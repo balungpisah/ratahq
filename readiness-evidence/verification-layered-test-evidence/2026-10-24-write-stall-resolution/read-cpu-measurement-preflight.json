@@ -1,0 +1,8 @@
+{
+  "at": "2026-10-24T06:53:27.354751+00:00",
+  "cpu_max": "400000 100000",
+  "memory_max": "17179869184",
+  "memory_current": 15244595200,
+  "memory_events": "low 0\nhigh 0\nmax 103429\noom 0\noom_kill 0\noom_group_kill 0\n",
+  "note": "All builds/checks finished; no cache/resource intervention during timing; page admission and total quotas unchanged."
+}

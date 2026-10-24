@@ -1,0 +1,30 @@
+{
+  "started_at": "2026-10-24T04:02:22.354321+00:00",
+  "command": [
+    "/workspace/scratch/write-measurement-venv/bin/python",
+    "/workspace/scratch/benchmark-native-http.py",
+    "--before",
+    "/workspace/scratch/write-profile-binaries/current-3-ordinary",
+    "--after",
+    "/workspace/scratch/rootcause-binaries/shared-response-ordinary",
+    "--cases",
+    "read:32,mix:8,mix:32",
+    "--requests",
+    "1000",
+    "--repetitions",
+    "2",
+    "--stable-statistics",
+    "--seed-claims",
+    "256",
+    "--read-limit",
+    "64",
+    "--output",
+    "/workspace/scratch/rootcause-native-http.json",
+    "--build-settings",
+    "Matched Rust1.97.1 ordinary current20511 vs shared-response26f5 frozen; native libcurl client both variants; same default61 worker4 writer3; analyzed256seed fixed64row +1 native warmupGET/worker; full-body retries blocked; no builds"
+  ],
+  "state": "completed",
+  "pid": 302990,
+  "returncode": 0,
+  "finished_at": "2026-10-24T04:03:56.719469+00:00"
+}

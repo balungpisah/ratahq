@@ -1,0 +1,10 @@
+import datetime,json,os,subprocess
+from pathlib import Path
+scratch=Path('/workspace/scratch');root=Path('/workspace/ratahq')
+command=['/workspace/scratch/write-measurement-venv/bin/python',str(scratch/'benchmark-native-http.py'),'--before',str(scratch/'write-profile-binaries/current-3-ordinary'),'--after',str(scratch/'rootcause-binaries/shared-response-ordinary'),'--cases','read:32,mix:8,mix:32','--requests','1000','--repetitions','2','--stable-statistics','--seed-claims','256','--read-limit','64','--output',str(scratch/'rootcause-native-http.json'),'--build-settings','Matched Rust1.97.1 ordinary current20511 vs shared-response26f5 frozen; native libcurl client both variants; same default61 worker4 writer3; analyzed256seed fixed64row +1 native warmupGET/worker; full-body retries blocked; no builds']
+env=os.environ.copy()
+for k in ['DOCKER_HOST','DOCKER_CONTEXT','DOCKER_TLS','DOCKER_TLS_VERIFY','DOCKER_CERT_PATH']:env.pop(k,None)
+status={'started_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'command':command,'state':'running'};path=scratch/'rootcause-native-http-status.json'
+with (scratch/'rootcause-native-http.log').open('w') as log:
+ child=subprocess.Popen(command,cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT);status['pid']=child.pid;path.write_text(json.dumps(status,indent=2)+'\n');code=child.wait()
+status.update(returncode=code,state='completed',finished_at=datetime.datetime.now(datetime.timezone.utc).isoformat());path.write_text(json.dumps(status,indent=2)+'\n');print('Native HTTP campaign '+str(code),flush=True)

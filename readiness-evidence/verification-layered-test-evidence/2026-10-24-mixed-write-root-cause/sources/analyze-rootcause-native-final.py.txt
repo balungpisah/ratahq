@@ -1,0 +1,89 @@
+"""Evaluate completed campaigns only; preserve paired losses and handler timings."""
+import json
+import math
+from pathlib import Path
+import statistics as st
+import sys
+
+source = Path(sys.argv[1])
+report = json.loads(source.read_text())
+assert report['ok']
+percentile = lambda values, p: sorted(values)[max(0, math.ceil(len(values) * p) - 1)]
+rows = []
+for trial in report['trials']:
+    if 'native_http' not in trial:
+        continue
+    events = trial['server_events']
+    assert events['server_http_dropped'] == 0
+    logs = {row['request_id']: row for row in events['server_http'] if 'request_id' in row}
+    row = {key: trial[key] for key in ('trial', 'variant', 'scenario', 'workers', 'repetition')}
+    row['goodput'] = trial['goodput_successful_per_second']
+    row['client_cpu_seconds'] = trial['native_http']['client_cpu_seconds']
+    row['kinds'] = {}
+    for kind in trial['per_kind']:
+        samples = [sample for sample in trial['raw'] if sample['kind'] == kind]
+        assert all(sample['request_id'] in logs and sample['header_attempts'] == 1
+                   and sample['prereq_calls'] == 1 and sample['curl_code'] == 0 for sample in samples)
+        handler = [logs[sample['request_id']]['duration_ms'] for sample in samples]
+        residual = [sample['seconds'] * 1000 - logs[sample['request_id']]['duration_ms'] for sample in samples]
+        row['kinds'][kind] = {
+            'count': len(samples),
+            'client_p99_ms': trial['per_kind'][kind]['p99_ms'],
+            'handler_p99_ms': percentile(handler, .99),
+            'client_minus_handler_mean_ms': st.mean(residual),
+        }
+    rows.append(row)
+
+cases = []
+for scenario, workers in report['settings']['cases']:
+    trials = [trial for trial in report['trials'] if trial['scenario'] == scenario and trial['workers'] == workers]
+    variants = {}
+    for variant in ('before', 'after'):
+        selected = [trial for trial in trials if trial['variant'] == variant]
+        variants[variant] = {
+            'median_goodput': st.median(trial['goodput_successful_per_second'] for trial in selected),
+            'median_client_p99_ms': {kind: st.median(trial['per_kind'][kind]['p99_ms'] for trial in selected)
+                                     for kind in selected[0]['per_kind']},
+        }
+        joined = [row for row in rows if row['scenario'] == scenario and row['workers'] == workers and row['variant'] == variant]
+        if joined:
+            variants[variant]['median_handler_p99_ms'] = {
+                kind: st.median(row['kinds'][kind]['handler_p99_ms'] for row in joined)
+                for kind in joined[0]['kinds']}
+    before, after = variants['before'], variants['after']
+    changes = {
+        'goodput_percent': (after['median_goodput'] / before['median_goodput'] - 1) * 100,
+        'client_p99_percent': {kind: (value / before['median_client_p99_ms'][kind] - 1) * 100
+                               for kind, value in after['median_client_p99_ms'].items()},
+    }
+    # Evaluate the goodput margin conservatively for every case, including mixed
+    # and slow-body cases, before inspecting any completed confirmation data.
+    checks = {'goodput_no_more_than_3_percent_loss': changes['goodput_percent'] >= -3}
+    if 'read' in changes['client_p99_percent']:
+        checks['read_p99_no_more_than_5_percent_increase'] = changes['client_p99_percent']['read'] <= 5
+    if scenario == 'mix':
+        checks['mixed_write_p99_at_least_10_percent_lower'] = changes['client_p99_percent']['write'] <= -10
+    pairs = []
+    for repetition in sorted(set(trial['repetition'] for trial in trials)):
+        b = next(trial for trial in trials if trial['variant'] == 'before' and trial['repetition'] == repetition)
+        a = next(trial for trial in trials if trial['variant'] == 'after' and trial['repetition'] == repetition)
+        pairs.append({'repetition': repetition,
+                      'goodput_ratio': a['goodput_successful_per_second'] / b['goodput_successful_per_second'],
+                      'client_p99_ratio': {kind: a['per_kind'][kind]['p99_ms'] / b['per_kind'][kind]['p99_ms']
+                                           for kind in b['per_kind']}})
+    uncertainty = {'goodput_ratio_min_max': [min(pair['goodput_ratio'] for pair in pairs), max(pair['goodput_ratio'] for pair in pairs)],
+                   'client_p99_ratio_min_max': {kind: [min(pair['client_p99_ratio'][kind] for pair in pairs), max(pair['client_p99_ratio'][kind] for pair in pairs)]
+                                                for kind in pairs[0]['client_p99_ratio']}}
+    cases.append({'scenario': scenario, 'workers': workers, 'variants': variants,
+                  'changes': changes, 'checks': checks, 'pairs': pairs, 'paired_range': uncertainty})
+
+result = {'source': source.name, 'complete_trials': len(report['trials']),
+          'successful': sum(trial['successful'] for trial in report['trials']),
+          'all_median_margin_checks_pass': all(all(case['checks'].values()) for case in cases),
+          'qualification': 'Descriptive per-trial medians and all paired ranges; these margins do not prove equivalence. Handler duration ends before full network consumption and is rounded to milliseconds.',
+          'cases': cases, 'native_trials': rows}
+destination = source.with_name(source.stem + '-final-analysis.json')
+destination.write_text(json.dumps(result, indent=2) + '\n')
+print(json.dumps({key: result[key] for key in ('source', 'complete_trials', 'successful', 'all_median_margin_checks_pass')}, indent=2))
+for case in cases:
+    print(case['scenario'], case['workers'], json.dumps(case['changes']), json.dumps(case['checks']))
