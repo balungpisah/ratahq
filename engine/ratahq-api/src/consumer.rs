@@ -464,6 +464,8 @@ impl<S: Store> ConsumerAppState<S> {
             + Send
             + 'static,
     {
+        #[cfg(ratahq_write_path_profile)]
+        let mut profile = crate::profile::Span::start("mutation-handler");
         if self
             .mutations
             .closed
@@ -473,9 +475,14 @@ impl<S: Store> ConsumerAppState<S> {
         }
         // No task before request ownership: cancellation while queued cannot start a write.
         let wait = WorkTimer::start(telemetry::WorkPhase::ServiceLockWait);
-        let service = tokio::time::timeout(self.lock_wait, Arc::clone(&self.service).lock_owned())
-            .await
-            .map_err(|_| ApiError::DependencyUnavailable)?;
+        let service = tokio::time::timeout(self.lock_wait, Arc::clone(&self.service).lock_owned());
+        #[cfg(ratahq_write_path_profile)]
+        let service = crate::profile::observe("mutation-lock", profile.trace, service);
+        let service = service.await.map_err(|_| ApiError::DependencyUnavailable)?;
+        #[cfg(ratahq_write_path_profile)]
+        profile.mark("writer-lock");
+        #[cfg(ratahq_write_path_profile)]
+        let profile_trace = profile.trace;
         drop(wait);
         let duration = WorkTimer::start(telemetry::WorkPhase::Mutation);
         let deadline = tokio::time::Instant::now() + self.mutation_timeout;
@@ -517,7 +524,11 @@ impl<S: Store> ConsumerAppState<S> {
                     })?;
                     #[cfg(not(test))]
                     let now = system_unix_now()?;
-                    mutation(&mut owner.service, now).await
+                    let mutation = mutation(&mut owner.service, now);
+                    #[cfg(ratahq_write_path_profile)]
+                    let mutation =
+                        crate::profile::observe("mutation-execute", profile_trace, mutation);
+                    mutation.await
                 })
                 .await;
                 let result = match result {
@@ -1267,11 +1278,15 @@ async fn get_passport_projection<S: Store>(
     ApiPath(subject): ApiPath<String>,
     ApiQuery(query): ApiQuery<PassportProjectionQuery>,
 ) -> Result<Response, ApiError> {
+    #[cfg(ratahq_write_path_profile)]
+    let mut profile = crate::profile::Span::start("passport-handler");
     let prepared = {
         let (read, now) = state.read_for_authorized_now()?;
         read.prepare_passport_read(token.expose_to_service(), query.into_request(subject), now)
             .map_err(map_protected_error)?
     };
+    #[cfg(ratahq_write_path_profile)]
+    profile.mark("prepare");
     // Only authorized reads take a page slot, and they hold it through serialization so the
     // `MAX_CONCURRENT_PASSPORT_READS` arithmetic covers every in-process copy of the page.
     let _page_slot = tokio::time::timeout(
@@ -1282,7 +1297,14 @@ async fn get_passport_projection<S: Store>(
     // Every slot stayed busy for the whole wait: a load signal, so tell the client when to retry.
     .map_err(|_| ApiError::DependencyRetryable)?
     .map_err(|_| ApiError::DependencyUnavailable)?;
-    let fetched = prepared.fetch().await;
+    #[cfg(ratahq_write_path_profile)]
+    profile.mark("page-slot");
+    let fetched = prepared.fetch();
+    #[cfg(ratahq_write_path_profile)]
+    let fetched = crate::profile::observe("passport-fetch", profile.trace, fetched);
+    let fetched = fetched.await;
+    #[cfg(ratahq_write_path_profile)]
+    profile.mark("fetch");
     // A snapshot from this instance's in-flight commit waits for that commit's publication
     // (never for the writer's service mutex). Terminal supervision abandons the wait: the
     // fetched result and its registration are dropped, and the read is fenced.
@@ -1292,12 +1314,19 @@ async fn get_passport_projection<S: Store>(
         () = state.mutations.terminated() => return Err(ApiError::DependencyUnavailable),
         fetched = state.reads.catch_up_passport_read(fetched, catch_up_now) => fetched,
     };
+    #[cfg(ratahq_write_path_profile)]
+    profile.mark("catch-up");
     let projection = {
         let (read, now) = state.read_for_authorized_now()?;
         read.finalize_passport_read(fetched, now)
             .map_err(map_protected_error)?
     };
-    Ok(Json(projection).into_response())
+    #[cfg(ratahq_write_path_profile)]
+    profile.mark("finalize");
+    let response = Json(projection).into_response();
+    #[cfg(ratahq_write_path_profile)]
+    profile.mark("serialize");
+    Ok(response)
 }
 
 async fn register_owner_presentation_grant<S: Store + 'static>(
