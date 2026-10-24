@@ -6622,6 +6622,187 @@ async fn tenant_journal_streams_partition_fence_and_refuse_holes_against_postgre
     harness.teardown().await;
 }
 
+#[tokio::test]
+async fn terminated_writer_sessions_never_acknowledge_an_uncommitted_snapshot() {
+    let harness = required_harness().await;
+    let url = env::var("RATAHQ_TEST_DATABASE_URL").unwrap();
+    for (index, idle) in [
+        std::time::Duration::from_millis(20),
+        std::time::Duration::from_millis(1200),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let application_name = format!("{}_{index}", harness.schema);
+        let options = PgConnectOptions::from_str(&url)
+            .unwrap()
+            .options([("search_path", harness.schema.as_str())])
+            .application_name(&application_name);
+        let store = PostgresStore::connect_runtime_with_options(options)
+            .await
+            .unwrap();
+        let operator = OperatorPrincipal::new(&format!("terminated-writer-{index}")).unwrap();
+        assert_eq!(
+            store
+                .get_operation(&operator, &operation().key)
+                .await
+                .unwrap(),
+            None
+        );
+        // Let the mandatory return-time validation complete. The second case also exceeds
+        // the writer's one-second idle interval, exercising checkout revalidation.
+        tokio::time::sleep(idle).await;
+        let pids: Vec<i32> = sqlx::query_scalar(
+            "SELECT pid FROM pg_stat_activity WHERE application_name = $1 \
+             AND state = 'idle' AND query LIKE '%FROM operations%'",
+        )
+        .bind(&application_name)
+        .fetch_all(&harness.admin)
+        .await
+        .unwrap();
+        assert_eq!(
+            pids.len(),
+            1,
+            "identify only this fresh store's writer session"
+        );
+        let killed: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
+            .bind(pids[0])
+            .fetch_one(&harness.admin)
+            .await
+            .unwrap();
+        assert!(killed);
+        let head = harness.store.journal_head().await.unwrap();
+        let snapshot = service_snapshot(b"after-session-termination");
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            store.put_service_snapshot(&operator, &snapshot, None),
+        )
+        .await
+        .unwrap();
+        match outcome {
+            Ok(revision) => assert_eq!(revision, SnapshotRevision(1)),
+            Err(StoreError::NotCommitted { .. }) if index == 0 => {
+                // A hot connection can die after validation, just as it can after a ping.
+                // Before COMMIT this must be a decided refusal with no durable effect.
+                assert_eq!(
+                    harness.store.get_service_snapshot(&operator).await.unwrap(),
+                    None
+                );
+                assert_eq!(harness.store.journal_head().await.unwrap(), head);
+                assert_eq!(
+                    store
+                        .put_service_snapshot(&operator, &snapshot, None)
+                        .await
+                        .unwrap(),
+                    SnapshotRevision(1)
+                );
+            }
+            other => panic!("unexpected outcome after killing idle writer: {other:?}"),
+        }
+        let persisted = harness
+            .store
+            .get_service_snapshot(&operator)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.revision, SnapshotRevision(1));
+        assert_eq!(persisted.snapshot, snapshot);
+        assert_eq!(harness.store.journal_head().await.unwrap(), head + 1);
+        store.close().await;
+    }
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn cancelled_writer_queries_retain_capacity_until_return_validation_finishes() {
+    let harness = required_harness().await;
+    let operator = OperatorPrincipal::new("cancelled-writer-capacity").unwrap();
+    harness
+        .store
+        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .await
+        .unwrap();
+    let mut blocker = harness.admin.begin().await.unwrap();
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    // The generated schema identifier is restricted to lowercase ASCII, digits and underscores.
+    sqlx::query(AssertSqlSafe(format!(
+        "LOCK TABLE \"{}\".operations IN ACCESS EXCLUSIVE MODE",
+        harness.schema
+    )))
+    .execute(&mut *blocker)
+    .await
+    .unwrap();
+    let readers: Vec<_> = (0..3)
+        .map(|_| {
+            let store = harness.store.clone();
+            let operator = operator.clone();
+            tokio::spawn(async move { store.get_operation(&operator, &operation().key).await })
+        })
+        .collect();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
+    loop {
+        let blocked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+        )
+        .bind(blocker_pid)
+        .fetch_one(&harness.admin)
+        .await
+        .unwrap();
+        if blocked == 3 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "all reserved writer connections must be occupied"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    for reader in &readers {
+        reader.abort();
+    }
+    for reader in readers {
+        assert!(reader.await.unwrap_err().is_cancelled());
+    }
+    // Cancellation cannot make a still-busy session available for another query, even
+    // when that next checkout would skip the redundant hot-connection ping.
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            harness.store.get_service_snapshot(&operator)
+        )
+        .await
+        .is_err()
+    );
+    blocker.rollback().await.unwrap();
+    let snapshot = service_snapshot(b"after-cancelled-queries");
+    assert_eq!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            harness
+                .store
+                .put_service_snapshot(&operator, &snapshot, Some(SnapshotRevision(1)))
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        SnapshotRevision(2)
+    );
+    assert_eq!(
+        harness
+            .store
+            .get_service_snapshot(&operator)
+            .await
+            .unwrap()
+            .unwrap()
+            .snapshot,
+        snapshot
+    );
+    harness.teardown().await;
+}
+
 /// Writes and their reconciliation reads have a reserved pool. Saturate every serving-pool
 /// connection with reads parked behind another session's table lock (plus as many again
 /// queued for a connection); mutation pre-reads, a fenced snapshot write and its exact
