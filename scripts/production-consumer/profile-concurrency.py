@@ -89,10 +89,12 @@ class ProfileEvents(B.ServerEvents):
         if not isinstance(value, dict) or value.get("event") != "write-profile":
             return super().record(line, name, generation)
         allowed = {"prepare", "pre-read", "capacity", "stage", "serialize-preflight",
-                   "history-probe", "store-commit", "finish"}
+                   "history-probe", "store-commit", "finish", "acquire", "begin", "attempt", "commit",
+                   "disposition", "purge-auxiliary", "snapshot-replace", "release-operation-id",
+                   "insert-ledger", "append-history", "append-journal"}
         numeric = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
         phases = value.get("phases")
-        if (value.get("kind") not in ("typed-claim", "persist-command")
+        if (value.get("kind") not in ("typed-claim", "persist-command", "pg-transaction", "pg-operation")
                 or not numeric(value.get("unix_seconds")) or not numeric(value.get("duration_ms"))
                 or not isinstance(phases, list) or len(phases) > 10
                 or not all(isinstance(p, list) and len(p) == 2 and isinstance(p[0], str)
