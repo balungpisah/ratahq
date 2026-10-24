@@ -1,0 +1,40 @@
+import datetime, hashlib, json, os, subprocess, sys
+from pathlib import Path
+
+root=Path('/workspace/ratahq');scratch=Path('/workspace/scratch')
+env=os.environ.copy()
+for key in ['DOCKER_HOST','DOCKER_CONTEXT','DOCKER_TLS','DOCKER_TLS_VERIFY','DOCKER_CERT_PATH']:
+    env.pop(key,None)
+env.update(RATAHQ_BENCH_REPO=str(root),RATAHQ_BENCH_SCRATCH=str(scratch),RATAHQ_NATIVE_HTTP_BINARY=str(scratch/'rootcause-binaries/native-http-confirm'),RATAHQ_NATIVE_HTTP_SOURCE=str(scratch/'native-http-confirm.c'))
+status={'started_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'pid':os.getpid(),'candidate_commit':'ec81a13','stages':[]}
+status_path=scratch/'read-cpu-campaigns-status.json'
+now=lambda: datetime.datetime.now(datetime.timezone.utc).isoformat()
+def save(): status_path.write_text(json.dumps(status,indent=2)+'\n')
+common=['/workspace/scratch/write-measurement-venv/bin/python',str(scratch/'benchmark-native-confirm.py'),'--after',str(scratch/'rootcause-binaries/read-cpu-final-ordinary'),'--requests','1000','--stable-statistics','--seed-claims','256','--read-limit','64']
+settings='Matched Rust1.97.1 release locked stripnone no RUSTFLAGS; default61 worker4 writer3; native fullbody +1warmGET/worker analyzed256seed fixed64row; no builds or heavy analysis during timing; all trials retained'
+stages=[
+ ('exploratory',str(scratch/'rootcause-binaries/final-reverted-ordinary'),4,'read:8,read:32,write:32,mix:8,mix:32','Prospective4ABBApairs current c864 vs read-cpu ec81a13. '),
+ ('original-comparison',str(scratch/'debt-retained-linux-binaries/reconstructed-baseline-ratahq-api'),8,'mix:8,mix:32','Separate8ABBApairs original reconstructed Linux f074 vs read-cpu ec81a13; original production build-graph qualification retained. '),
+ ('confirmation',str(scratch/'rootcause-binaries/final-reverted-ordinary'),8,'read:8,read:32,write:8,write:32,mix:8,mix:32,slow-body:32','Fresh8ABBApairs all7cases current c864 vs read-cpu ec81a13. '),
+]
+for name,before,reps,cases,prefix in stages:
+    output=scratch/('read-cpu-'+name+'.json')
+    assert not output.exists()
+    command=common+['--before',before,'--repetitions',str(reps),'--cases',cases,'--output',str(output),'--build-settings',prefix+settings]
+    entry={'name':name,'command':command,'started_at':now(),'state':'running'};status['stages'].append(entry)
+    print('START '+name,flush=True)
+    with output.with_suffix('.log').open('w') as log:
+        child=subprocess.Popen(command,cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT)
+        entry['pid']=child.pid;save();code=child.wait()
+    entry.update(returncode=code,state='completed',finished_at=now());save()
+    if code: status['stopped_reason']='campaign execution failure';break
+    with (scratch/('read-cpu-'+name+'-analysis.log')).open('w') as log:
+        subprocess.run([sys.executable,str(scratch/'analyze-rootcause-native-final.py'),str(output)],check=True,stdout=log,stderr=subprocess.STDOUT)
+    analysis=json.loads(output.with_name(output.stem+'-final-analysis.json').read_text())
+    passed=analysis['all_median_margin_checks_pass']
+    if name=='original-comparison':
+        passed=all(c['changes']['client_p99_percent']['write']<=5 and c['changes']['goodput_percent']>=-3 and c['changes']['client_p99_percent']['read']<=5 for c in analysis['cases'])
+    entry['criteria_pass']=passed;save()
+    print('END '+name+' criteria_pass='+str(passed),flush=True)
+    if not passed: status['stopped_reason']='declared performance margin failed in '+name;break
+status['finished_at']=now();save()

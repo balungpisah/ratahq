@@ -1,0 +1,117 @@
+{
+  "started_at": "2026-10-24T06:18:05.776407+00:00",
+  "source_commit": "e668bd6f19455956141a545880eb82fc59d9b908",
+  "checks": [
+    {
+      "name": "format",
+      "command": [
+        "cargo",
+        "fmt",
+        "--all",
+        "--",
+        "--check"
+      ],
+      "started_at": "2026-10-24T06:18:05.778863+00:00",
+      "state": "completed",
+      "pid": 366946,
+      "returncode": 0,
+      "finished_at": "2026-10-24T06:18:07.013819+00:00"
+    },
+    {
+      "name": "tests",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "ratahq-service",
+        "-p",
+        "ratahq-api",
+        "--lib"
+      ],
+      "started_at": "2026-10-24T06:18:07.014183+00:00",
+      "state": "completed",
+      "pid": 366957,
+      "returncode": 0,
+      "finished_at": "2026-10-24T06:19:03.783585+00:00"
+    },
+    {
+      "name": "integration-tests",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "ratahq-service",
+        "--test",
+        "consumer_restart_replay",
+        "--test",
+        "consumer_service_journey"
+      ],
+      "started_at": "2026-10-24T06:19:03.784018+00:00",
+      "state": "completed",
+      "pid": 367423,
+      "returncode": 0,
+      "finished_at": "2026-10-24T06:19:48.783576+00:00"
+    },
+    {
+      "name": "clippy",
+      "command": [
+        "cargo",
+        "clippy",
+        "--locked",
+        "-p",
+        "ratahq-store-postgres",
+        "-p",
+        "ratahq-service",
+        "-p",
+        "ratahq-api",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "started_at": "2026-10-24T06:19:48.783959+00:00",
+      "state": "completed",
+      "pid": 368524,
+      "returncode": 0,
+      "finished_at": "2026-10-24T06:20:17.001520+00:00"
+    },
+    {
+      "name": "ordinary-release",
+      "command": [
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "-p",
+        "ratahq-api"
+      ],
+      "started_at": "2026-10-24T06:20:17.002035+00:00",
+      "state": "completed",
+      "pid": 369520,
+      "returncode": 0,
+      "finished_at": "2026-10-24T06:21:53.146870+00:00"
+    },
+    {
+      "name": "profile-release",
+      "command": [
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "-p",
+        "ratahq-api"
+      ],
+      "started_at": "2026-10-24T06:21:53.188183+00:00",
+      "state": "completed",
+      "pid": 370475,
+      "returncode": 0,
+      "finished_at": "2026-10-24T06:23:30.553399+00:00"
+    }
+  ],
+  "ordinary-release_sha256": "372522802e3cd49c8f08999c31d928932034dc71422aa3da6d67b518c741c4b4",
+  "profile-release_sha256": "027601d08af83713b2bf6705fb0881dde89a66162c5d0e31cf808debc0864ad7",
+  "finished_at": "2026-10-24T06:23:30.591634+00:00",
+  "ordinary_binary_sha256": "372522802e3cd49c8f08999c31d928932034dc71422aa3da6d67b518c741c4b4"
+}

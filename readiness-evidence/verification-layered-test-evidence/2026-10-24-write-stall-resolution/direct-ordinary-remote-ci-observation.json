@@ -1,0 +1,69 @@
+{
+  "observed_at": "2026-10-24 09:59:05 UTC",
+  "run_id": 40079829323,
+  "url": "https://github.com/balungpisah/ratahq/actions/runs/40079829323",
+  "head_sha": "a7ca6e6ac648ce7a857278ae0784872f710fc23e",
+  "qualification": "Last published source before final evidence. Final adopted engine tree is byte-identical to a7, but this queued run is not successful CI evidence and does not verify a later final head.",
+  "jobs": [
+    {
+      "id": 120831043454,
+      "name": "Prepare disposable CI environment",
+      "status": "completed",
+      "conclusion": "success",
+      "steps": [
+        {
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Check out the admitted host-isolation script",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Refuse application-network reachability before CI bootstrap",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Build or reuse the content-addressed environment",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Post Check out the admitted host-isolation script",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Post Run actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Complete job",
+          "status": "completed",
+          "conclusion": "success"
+        }
+      ]
+    },
+    {
+      "id": 120831272629,
+      "name": "Isolated Docker (2)",
+      "status": "queued",
+      "conclusion": null
+    },
+    {
+      "id": 120831272635,
+      "name": "Isolated Docker (1)",
+      "status": "queued",
+      "conclusion": null
+    }
+  ]
+}

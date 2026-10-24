@@ -1,0 +1,27 @@
+import json,statistics as st
+from pathlib import Path
+root=Path('/workspace/scratch');r=json.loads((root/'write-stall-observation.json').read_text());assert r['ok'];out=[]
+for t in r['trials']:
+ a=t['attribution'];samples=a['samples'];first,last=samples[0],samples[-1]
+ reads=[x for x in t['raw'] if x['kind']=='read'];end=max(x['start_unix']+x['seconds'] for x in reads) if reads else None
+ profiles=[x for x in t['server_events']['write_profiles'] if x['phase']=='timed-load']
+ api=[x for x in t['server_events']['api_profiles'] if x['phase']=='timed-load' and x['kind']=='mutation-execute']
+ row={k:t[k] for k in ('trial','variant','scenario','workers','repetition')};row['write_p99_ms']=t['per_kind']['write']['p99_ms'];row['read_end_unix']=end
+ row['memory_event_delta']={k:last['memory']['events'][k]-v for k,v in first['memory']['events'].items()}
+ row['reclaim_delta']={k:last['memory']['stat'].get(k,0)-first['memory']['stat'].get(k,0) for k in ('pgscan','pgsteal','pgscan_direct','pgsteal_direct','workingset_refault_file','pgmajfault')}
+ row['cpu_throttled_usec']=last['cpu']['throttled_usec']-first['cpu']['throttled_usec'];row['memory_current_max']=max(x['memory']['current'] for x in samples)
+ row['statement_max_exec']=sorted([{'class':x['class'],'max_ms':x['max_exec_time'],'total_ms':x['total_exec_time']} for x in a['statements']],key=lambda x:x['max_ms'],reverse=True)[:6]
+ row['slowest_mutations']=sorted(api,key=lambda x:x['duration_ms'],reverse=True)[:6]
+ row['slowest_pg_transactions']=sorted([x for x in profiles if x['kind']=='pg-transaction'],key=lambda x:x['duration_ms'],reverse=True)[:6]
+ row['slowest_pg_operations']=sorted([x for x in profiles if x['kind']=='pg-operation'],key=lambda x:x['duration_ms'],reverse=True)[:6]
+ windows=[]
+ for m in row['slowest_mutations'][:3]:
+  start=m['unix_seconds'];stop=start+m['duration_ms']/1000
+  near=[x for x in samples if start-.06<=x['unix_seconds']<=stop+.06]
+  windows.append({'start':start,'end':stop,'after_read_cohort':end is not None and start>end,'samples':near})
+ row['slow_windows']=windows;out.append(row)
+ print(row['variant'],row['scenario'],row['repetition'],'p99',round(row['write_p99_ms'],2),'memory',row['memory_event_delta'],'reclaim',row['reclaim_delta'],'throttle',row['cpu_throttled_usec'])
+ print('mutations',[(round(x['duration_ms'],2),round(x['poll_ms'],2),round(x['pending_ms'],2),round(x['ready_delay_ms'],2)) for x in row['slowest_mutations'][:3]])
+ print('PG',[(round(x['duration_ms'],2),[(k,round(v,2)) for k,v in x['phases']]) for x in row['slowest_pg_transactions'][:2]])
+ print('SQL',row['statement_max_exec'][:2])
+(root/'write-stall-analysis.json').write_text(json.dumps(out,indent=2)+'\n')

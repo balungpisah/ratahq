@@ -1,0 +1,27 @@
+import datetime,hashlib,json,os,shutil,subprocess
+from pathlib import Path
+r=Path('/workspace/ratahq');s=Path('/workspace/scratch');control=s/'buffered-profiler-control';now=lambda:datetime.datetime.now(datetime.timezone.utc).isoformat()
+env=os.environ.copy()
+for k in ('RUSTFLAGS','CARGO_ENCODED_RUSTFLAGS','DOCKER_HOST','DOCKER_CONTEXT','DOCKER_TLS','DOCKER_TLS_VERIFY','DOCKER_CERT_PATH'):env.pop(k,None)
+env.update(PATH='/workspace/.ratahq-env/cargo/bin:'+env['PATH'],CARGO_HOME='/workspace/.ratahq-env/cargo',RUSTUP_HOME='/workspace/.ratahq-env/rustup',CARGO_INCREMENTAL='0',CARGO_BUILD_JOBS='2',CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP='none')
+status={'started_at':now(),'source_commit':subprocess.check_output(['git','rev-parse','HEAD'],cwd=r,text=True).strip(),'control_runtime_commit':'3f37e25efbbb18a6b60e0b63dbfece5110c6a78f','candidate_runtime_commit':'9b14db63edc7918d3206fb59d795f9fd451f053a','checks':[]};out=s/'buffered-profiler-checks-status.json';assert not out.exists()
+paths=['engine/ratahq-api/src/profile.rs','engine/ratahq-service/src/write_timing.rs','engine/ratahq-store-postgres/src/timing.rs']
+status['matched_profiler_sources']={p:hashlib.sha256((r/p).read_bytes()).hexdigest() for p in paths}
+for p in paths:assert (r/p).read_bytes()==(control/p).read_bytes()
+commands=[('format',r,['cargo','fmt','--all','--','--check'],False,None),
+ ('profile-clippy',r,['cargo','clippy','--locked','-p','ratahq-api','-p','ratahq-service','-p','ratahq-store-postgres','--all-targets','--','-D','warnings'],True,None),
+ ('profile-tests',r,['cargo','test','--release','--locked','-p','ratahq-api','--lib','profile::tests'],True,None),
+ ('ordinary-release',r,['cargo','build','--release','--locked','-p','ratahq-api'],False,'buffered-profiler-ordinary'),
+ ('control-profile-release',control,['cargo','build','--release','--locked','-p','ratahq-api'],True,'buffered-profiler-control-profile'),
+ ('candidate-profile-release',r,['cargo','build','--release','--locked','-p','ratahq-api'],True,'buffered-profiler-candidate-profile')]
+for name,root,cmd,profile,frozen in commands:
+ selected=env.copy();selected['CARGO_TARGET_DIR']=str(s/'ratahq-debt-profiler-target' if profile else r/'engine/target')
+ if profile:selected['RUSTFLAGS']='--cfg ratahq_write_path_profile'
+ e={'name':name,'started_at':now(),'command':cmd,'cwd':str(root/'engine'),'profile':profile,'state':'running'};status['checks'].append(e);out.write_text(json.dumps(status,indent=2)+'\n');print('START '+name,flush=True)
+ with (s/('buffered-profiler-'+name+'.log')).open('w') as f:
+  p=subprocess.Popen(cmd,cwd=root/'engine',env=selected,stdin=subprocess.DEVNULL,stdout=f,stderr=subprocess.STDOUT);e['pid']=p.pid;out.write_text(json.dumps(status,indent=2)+'\n');code=p.wait()
+ e.update(state='completed',returncode=code,finished_at=now());out.write_text(json.dumps(status,indent=2)+'\n');print('END '+name+' '+str(code),flush=True)
+ if code:break
+ if frozen:
+  dest=s/'rootcause-binaries'/frozen;assert not dest.exists();shutil.copy2(Path(selected['CARGO_TARGET_DIR'])/'release/ratahq-api',dest);e['binary_sha256']=hashlib.sha256(dest.read_bytes()).hexdigest()
+status['finished_at']=now();out.write_text(json.dumps(status,indent=2)+'\n')

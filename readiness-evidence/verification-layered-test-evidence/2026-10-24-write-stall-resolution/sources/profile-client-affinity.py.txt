@@ -1,0 +1,91 @@
+import hashlib, importlib.util, json, os, signal, time, subprocess
+from pathlib import Path
+
+root=Path('/workspace/ratahq'); scratch=Path('/workspace/scratch')
+def module(name,path):
+ spec=importlib.util.spec_from_file_location(name,path); m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m);return m
+P=module('observer',root/'scripts/production-consumer/profile-concurrency.py'); B=P.B
+N=module('native',scratch/'benchmark-native-confirm.py');N.B=B
+import native_http_affinity_support as H
+N.execute=H.execute
+P.original_load=N.load
+actual_popen=subprocess.Popen
+def affine_popen(command,*args,**kwargs):
+ if command and str(command[0])==os.environ['RATAHQ_AFFINITY_API_BINARY']:
+  command=['taskset','-c','0-3',*command]
+ return actual_popen(command,*args,**kwargs)
+subprocess.Popen=affine_popen
+old_run=P.run
+def run(args,**kwargs):
+ if args[:2]==['docker','run']:args=args[:2]+['--cpuset-cpus','0-3']+args[2:]
+ value=old_run(args,**kwargs)
+ if args[:2]==['docker','port']:
+  P.state['postgres_host_pid']=int(old_run(['docker','inspect','--format','{{.State.Pid}}',args[2]]).strip())
+ return value
+old_sample=P.linux_sample
+def memory():
+ c=Path('/sys/fs/cgroup')
+ return {'current':int((c/'memory.current').read_text()),'events':P.key_values(c/'memory.events'),'stat':P.key_values(c/'memory.stat')}
+def process(pid):
+ p=Path('/proc')/str(pid);fields=(p/'stat').read_text().rsplit(')',1)[1].split()
+ affinity=sorted(os.sched_getaffinity(pid))
+ if affinity!=list(range(4)):raise RuntimeError('PostgreSQL affinity mismatch')
+ result={'affinity':affinity,'pid':pid,'minflt':int(fields[7]),'majflt':int(fields[9]),'state':fields[0],
+         'utime_ticks':int(fields[11]),'stime_ticks':int(fields[12]),'rss_pages':int(fields[21])}
+ for name in ('schedstat','io'):
+  try:result[name]=[int(v) for v in (p/name).read_text().split()] if name=='schedstat' else P.key_values(p/name)
+  except PermissionError:result[name]=None
+ return result
+def sample(pid):
+ value=old_sample(pid);value['memory']=memory();value['api_affinity']=sorted(os.sched_getaffinity(pid))
+ if value['api_affinity']!=list(range(4)):raise RuntimeError('API affinity mismatch')
+ fields=Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()
+ value['process'].update(minflt=int(fields[7]),majflt=int(fields[9]))
+ parent=P.state['postgres_host_pid']
+ # This kernel omits /proc/PID/task/PID/children. Refresh numeric process IDs
+ # once per second; no command arguments or environment values are collected.
+ if time.monotonic()-P.state.get('pg_pid_refresh',0)>1:
+  pairs=[line.split() for line in subprocess.check_output(['ps','-C','postgres','-o','pid=,ppid='],text=True).splitlines()]
+  P.state['pg_pids']=[int(pid) for pid,ppid in pairs if int(pid)==parent or int(ppid)==parent]
+  P.state['pg_pid_refresh']=time.monotonic()
+ parents=P.state['pg_pids']
+ rows=[]
+ for child in parents:
+  try:rows.append(process(child))
+  except (FileNotFoundError,ProcessLookupError):pass
+ value['postgres_processes']=rows
+ value['host_cpu_ticks']=[int(x) for x in Path('/proc/stat').read_text().splitlines()[0].split()[1:]]
+ return value
+P.linux_sample=sample
+class Events(P.ProfileEvents):
+ def __init__(self):super().__init__();self.http=[];self.http_seen=0
+ def record(self,line,name,generation):
+  try:value=json.loads(line)
+  except (ValueError,RecursionError):value=None
+  clean=B.sanitize_event(value) if isinstance(value,dict) else None
+  if clean and clean.get('event')=='http-request':
+   with self.lock:
+    self.http_seen+=1
+    if len(self.http)<20000:self.http.append({'phase':self.phase,'generation':generation,**{k:clean[k] for k in ['request_id','method','route','status','duration_ms','ts'] if k in clean}})
+  return super().record(line,name,generation)
+ def snapshot(self):
+  result=super().snapshot()
+  with self.lock:result.update(server_http=list(self.http),server_http_seen=self.http_seen,server_http_dropped=self.http_seen-len(self.http))
+  return result
+
+if __name__=='__main__':
+ B.parser=P.parser;args=B.parser().parse_args()
+ N.attempts_path=args.output.with_name(args.output.stem+'-native-attempts.json')
+ P.state.update(analyze_after_writes=None,disable_autovacuum=args.disable_autovacuum)
+ B.run,B.sql,B.spawn,B.load,B.Client.request=run,P.sql,P.spawn,P.load,P.request
+ B.ServerEvents=Events
+ def interrupted(signum,_frame):raise RuntimeError(f'interrupted by signal {signum}')
+ for sig in (signal.SIGINT,signal.SIGTERM,signal.SIGHUP):signal.signal(sig,interrupted)
+ code=B.main()
+ if args.output.exists():
+  report=json.loads(args.output.read_text())
+  report['affinity_experiment']={'client_requested':os.environ['RATAHQ_CLIENT_CPUS'],'client_observed':H.observed_affinities,'api_and_postgres':[0,1,2,3],'support_sha256':hashlib.sha256(Path(H.__file__).read_bytes()).hexdigest(),'cpu_max':Path('/sys/fs/cgroup/cpu.max').read_text().strip()}
+  report['stall_observer']={'source_sha256':hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),'observer_sha256':hashlib.sha256((root/'scripts/production-consumer/profile-concurrency.py').read_bytes()).hexdigest(),'native_wrapper_sha256':hashlib.sha256((scratch/'benchmark-native-confirm.py').read_bytes()).hexdigest(),'native_binary_sha256':hashlib.sha256(N.binary.read_bytes()).hexdigest(),'sample_period_seconds':.05,'process_cpu_ticks_per_second':os.sysconf('SC_CLK_TCK'),'qualification':'Native fullbody + profiling + PG observer and extra Linux memory/backend counters; diagnostic overhead included.'}
+  if any(not t.get('attribution',{}).get('ok',True) for t in report['trials']):report['ok']=False;code=1
+  args.output.write_text(json.dumps(report,indent=2)+'\n')
+ raise SystemExit(code)

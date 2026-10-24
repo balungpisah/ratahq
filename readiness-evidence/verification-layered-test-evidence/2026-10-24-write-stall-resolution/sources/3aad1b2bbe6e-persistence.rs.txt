@@ -1,0 +1,4027 @@
+//! The async boundary: a synchronous service, a durable store, and the seam between them.
+//!
+//! [`crate::service::RataHqService`] is synchronous on purpose. Every decision it makes is
+//! deterministic and reproducible from its inputs, which is what lets the tests falsify a guard
+//! by breaking it. [`ratahq_store::Store`] is async, because a network-backed adapter has to be.
+//!
+//! [`PersistedService`] is the only place those two meet. It owns the service, owns the store,
+//! and turns "a command took effect in memory" into "a command is durable" — or refuses.
+//!
+//! # The write ordering, and what it costs
+//!
+//! A command is staged synchronously as a complete sealed candidate, the live checkpoint is
+//! restored, and only then is the candidate written. The ordering has one honest consequence
+//! and one hazard, and both are stated rather than designed around:
+//!
+//! - **A crash between the two loses the command.** On restart the service reloads the last
+//!   durable snapshot, which does not contain it. The change is gone, not half-applied.
+//!   `Ok` is returned only after the write succeeds, so no caller is ever told a lost command
+//!   succeeded: a crash in this window means the caller was told nothing at all, because the
+//!   process is dead. That is the safe direction to fail.
+//!
+//! - **A reported write failure is not proof the write failed.** A timeout, or a failure after
+//!   the backend committed, is indistinguishable from a real failure *in the error alone*. So
+//!   the error is not trusted on its own: on failure the store is read back and compared to the
+//!   sealed bytes. If the store holds them, the write committed and the command returns `Ok` —
+//!   refusing there would tell a caller that a durable change had failed. This is possible
+//!   because the sealed snapshot is a receipt: the exact bytes that were meant to land can be
+//!   compared to the bytes that are there.
+//!
+//! - **What remains genuinely unresolvable is narrower than "dual writes are ambiguous".** If
+//!   the read-back *itself* fails, nothing here can tell whether the change landed, and
+//!   [`ServiceError::PersistenceUnobservable`] says exactly that: the refusal proves nothing.
+//!   Only a restart, which reloads whatever is actually durable, settles it. A single
+//!   acknowledgement over an unreliable link can always be wrong about commit; that is not
+//!   fixable by ordering two operations, and it is not claimed to be.
+//!
+//! - **Poisoning is the last resort, not the first response.** The write is retried
+//!   ([`MAX_WRITE_ATTEMPTS`], safe because it is replace-whole over identical bytes with one
+//!   writer) and the store is observed between attempts. A write that is PROVEN absent — the
+//!   store reported [`StoreError::NotCommitted`] (it failed before its commit was sent), or
+//!   exact readback still shows the pre-command revision after every attempt — does not
+//!   poison: the candidate was never installed, live memory is the pre-command checkpoint, and
+//!   the caller receives the retryable [`ServiceError::PersistenceRetryable`]. Only an outcome
+//!   this instance cannot decide (readback unavailable after an ambiguous failure), a divergent
+//!   durable state, or cancellation while a store future is pending, poisons.
+//!
+//! - **Refusal and cancellation expose only the prior complete state.** Staging checkpoints and
+//!   restores identity, registry and client authority together. The candidate is
+//!   installed only after durable acknowledgement or exact-byte readback; cancellation while a
+//!   store future is pending leaves the wrapper poisoned and the live service at its checkpoint.
+//!
+//! - **The checkpoint is the durable seal, not a fresh one.** The wrapper keeps the sealed
+//!   state live memory was decoded from. Tracked mutation saves component Arcs and uses
+//!   copy-on-write only for touched components. Staging seals once, then restores the original
+//!   Arcs before awaiting persistence; acknowledgement installs the changed working components.
+//!   This preserves the full seal → reinstall → install result without another seal or full
+//!   decode. A restored snapshot is reused only if it reseals byte-identically; otherwise,
+//!   and before genesis, staging takes the original path.
+//!
+//! Ordinary reads clone the last acknowledged, installed [`ReadAuthority`] without taking the
+//! owning service mutex. Publication follows installation and revision/checkpoint updates;
+//! prepare and finalize independently load authority, and finalize reauthorizes before release.
+//! `Committing` serves the prior durable publication, while shared poison refuses. The one wait
+//! is narrow: a Passport snapshot whose revision is exactly the in-flight commit's sealed target
+//! waits for that generation to publish or settle ([`ReadAuthorityHandle::catch_up_passport_read`])
+//! and is then finalized against freshly loaded authority; other revisions ahead of publication
+//! refuse. A short publication `RwLock`, a per-generation settlement `Mutex` and
+//! derivation-cache synchronization remain; this is not a claim that reads are
+//! synchronization-free. Writes and token exchanges retain their serialized owner.
+//!
+//! - **The singleton seal gate can poison a service whose memory is legally ahead.** A commit
+//!   whose effect leaves a system-created singleton tenant awaiting its application succeeds in
+//!   memory — that transient is legal there — but the seal that follows refuses, and a failed
+//!   seal poisons the [`PersistedService`]: every later write refuses until an operator restart
+//!   reloads the last durable state and discards the awaiting singleton. A singleton tenant and
+//!   its application must therefore be created in ONE command. The mirror image at start-up: a
+//!   snapshot written before the seal gate existed that holds an awaiting singleton still
+//!   loads — restore has no such check — and then poisons on the next commit, for exactly the
+//!   same reason.
+//!
+//! # What is durable, and what is not
+//!
+//! Complete service snapshots are the sole durable revision authority. Contribution claims and
+//! lifecycle events are append-only rows, atomically published with the snapshot and witnessed by
+//! its sealed length/head chain. Startup compares the current stored head and sequence with that
+//! witness in O(1); it does not replay historical bytes. Queries verify returned row digests, and
+//! a full audit read verifies the historical chain. No contribution index is retained in memory.
+//! Typed genesis publishes revision 1. Without a snapshot or contribution rows, startup requires
+//! genesis.
+//! Operation receipts in the store are the sole idempotency authority. A prepared command reads
+//! its canonical operation key before staging any mutation; an exact retry returns the original
+//! bytes without a write or a new revision. No per-operation ledger is serialized into the seal.
+//!
+//! # What this module does NOT establish
+//!
+//! - **The single writer is an assumption, not an invariant.** `&mut self` serializes commits
+//!   within one [`PersistedService`] value, and that is the whole of the guarantee. It is a
+//!   property of Rust exclusivity on one in-process value, not something the database upholds.
+//!   The complete-state write is fenced by a revision compare-and-set, so a second writer
+//!   against the same operator row — a second process, a replica, an overlapping restart, or an
+//!   operations tool that also writes — is refused with a conflict rather than discarding the
+//!   other's state. The fence detects the collision; it does not decide which writer should
+//!   have existed, and a direct SQL writer that does not advance the revision defeats it. The stack
+//!   around this is concurrent (pooled connections, async I/O, SERIALIZABLE retries on the
+//!   journal); the fence does not govern direct SQL writers.
+//! - **Sealing covers authority, not the contribution ledger, on every change.** Each command
+//!   writes only its new contribution rows and a constant-size chain witness. Other authoritative
+//!   state (including tokens and assertion replay metadata) remains sealed. Subject participation
+//!   epochs are derived from the first admitted claim row in each subject scope.
+//! - **No external commit oracle.** Exact-byte readback resolves outcomes the configured store
+//!   can observe, including a retry conflict after a lost acknowledgement. If both write and
+//!   observation are unavailable, the instance still poisons and only restart settles truth;
+//!   "poisoned" therefore does not by itself prove either committed or absent.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use ratahq_store::{
+    AtomicServiceOperationOutcome, ContributionChainHead, ContributionRecordKind, OperationRecord,
+    SealedServiceSnapshot, ServiceOperationWrite, SnapshotRevision, Store, StoreError,
+};
+use ratahq_tenancy::{
+    GenesisOwnerReceipt, GenesisPlanDigest, GenesisPublicationRevision, GenesisRegistryPlan,
+    GenesisRegistryRequest,
+    domain::{AttemptId, UnixSeconds},
+};
+
+pub mod registration_status;
+
+/// How many times a durable write is attempted before the service gives up.
+///
+/// Retrying is safe because the write is replace-whole over the same sealed bytes and there is
+/// one writer: a repeat is byte-identical, not a second version.
+pub const MAX_WRITE_ATTEMPTS: usize = 3;
+
+/// The Passport publication-interval refusal: a fetched snapshot outside prepare..published.
+fn passport_interval_refusal() -> ServiceError {
+    ServiceError::DurableStateUnreadable {
+        detail: "Passport snapshot is outside the authorized publication interval".to_owned(),
+    }
+}
+
+fn business_history_query(
+    request: BusinessHistoryRequest,
+    scope: ratahq_store::HistoryScope,
+    retention_before_unix_seconds: u64,
+) -> Result<ratahq_store::BusinessHistoryQuery, ServiceError> {
+    let query = ratahq_store::BusinessHistoryQuery {
+        scope,
+        cursor_position: request.cursor_position,
+        upper_revision: request.upper_revision,
+        limit: request
+            .limit
+            .unwrap_or(ratahq_store::DEFAULT_BUSINESS_HISTORY_PAGE),
+        kind: request.kind,
+        state: request.state,
+        from_unix_seconds: request.from_unix_seconds,
+        to_unix_seconds: request.to_unix_seconds,
+        identifier: request.identifier,
+        retention_before_unix_seconds,
+    };
+    ratahq_store::check_business_history_query(&query).map_err(|error| {
+        ServiceError::ConsumerRefused {
+            code: "history-query-invalid",
+            detail: error.to_string(),
+        }
+    })?;
+    Ok(query)
+}
+
+use crate::{
+    consumer::{
+        BusinessHistoryPageView, BusinessHistoryRequest, ClientInventoryRow, ClientInventoryView,
+        ClientLifecycleCommand, ClientLifecycleResult, LifecycleEventResult, LifecycleEventRows,
+        ManagementOnboardingCommand, OnboardingResult, OperationView, PreparedConsumerOperation,
+        RegistrationDecisionCommand, RegistrationDecisionResult, RegistrationFilingCommand,
+        RegistrationFilingResult, RegistrationRequestListView, RegistrationRequestView,
+        SubmitLifecycleEventCommand, SubmitTypedClaimCommand, TypedClaimResult, TypedClaimRows,
+        contribution_key,
+    },
+    error::ServiceError,
+    service::{LocalGenesisApproval, RataHqService, ReadCore, ServiceConfig},
+};
+
+/// Stable, secret-free evidence that the exact genesis plan reached durable registry state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DurableGenesisReceipt {
+    owner: GenesisOwnerReceipt,
+    publication_revision: SnapshotRevision,
+}
+
+impl DurableGenesisReceipt {
+    pub fn owner(&self) -> &GenesisOwnerReceipt {
+        &self.owner
+    }
+
+    /// The revision that first published genesis, not the registry's current later revision.
+    pub fn publication_revision(&self) -> SnapshotRevision {
+        self.publication_revision
+    }
+}
+
+/// An invocation-local authorization to stage exactly one attempt and complete plan.
+///
+/// This type is deliberately private and has no `Clone`, `Debug`, or serde implementation. It
+/// is minted and consumed synchronously before persistence begins, so it cannot cross an await
+/// or appear in a snapshot, receipt, or caller-visible value.
+struct GenesisCapability {
+    attempt: AttemptId,
+    plan_digest: GenesisPlanDigest,
+}
+
+impl GenesisCapability {
+    fn issue(attempt: AttemptId, plan_digest: GenesisPlanDigest) -> Self {
+        Self {
+            attempt,
+            plan_digest,
+        }
+    }
+
+    fn consume(
+        self,
+        attempted: &AttemptId,
+        plan_digest: &GenesisPlanDigest,
+    ) -> Result<(), ServiceError> {
+        if &self.attempt != attempted || &self.plan_digest != plan_digest {
+            return Err(ServiceError::GenesisCapabilityMismatch);
+        }
+        Ok(())
+    }
+}
+
+/// A service whose registry is written through to a durable store.
+pub struct PersistedService<S: Store> {
+    service: RataHqService,
+    store: Arc<S>,
+    operator: ratahq_engine::OperatorPrincipal,
+    /// The revision this service last saw. `None` until it has read or written one, which is
+    /// also what fences its first write against a row appearing underneath it.
+    revision: Option<SnapshotRevision>,
+    /// The sealed state at `revision` whose verified decode every live component equals.
+    ///
+    /// It is set only where that holds by construction: a snapshot restored at start that
+    /// reseals byte-identically, the genesis state installed by full decode, and each staged
+    /// candidate after installation. With it, a command is staged without re-sealing and
+    /// re-decoding the checkpoint; without it, staging uses the original checkpoint path.
+    checkpoint: Option<crate::service::SealedServiceState>,
+    /// Exact local operator intent fixed before this persisted service was started.
+    genesis_approval: Option<LocalGenesisApproval>,
+    health: PersistenceHealth,
+    reads: ReadAuthorityHandle<S>,
+    /// Test-only: stage every command through the original checkpoint path, as the reference
+    /// the staging oracle compares the checkpoint-reusing path against.
+    #[cfg(test)]
+    reference_staging: bool,
+}
+
+/// Immutable authority from the last acknowledged, installed durable snapshot.
+///
+/// An in-flight `Committing` operation serves this publication without waiting for the
+/// writer. The one exception is a fetched Passport snapshot whose revision is exactly this
+/// instance's in-flight commit target: [`ReadAuthorityHandle::catch_up_passport_read`] waits
+/// for that commit generation's publication or terminal settlement before finalization.
+/// Poisoned persistence still refuses; health is shared with the owning service.
+/// Preparing and finalizing a read must independently load the latest publication.
+pub struct ReadAuthority<S: Store> {
+    core: ReadCore,
+    store: Arc<S>,
+    operator: ratahq_engine::OperatorPrincipal,
+    revision: Option<SnapshotRevision>,
+    health: PersistenceHealth,
+    projection_fetches: Arc<ProjectionFetchCoalescer>,
+}
+
+/// The (published revision, exact selection) pair one shared projection fetch covers.
+/// Reads prepared under different authorities never share a fetch, so a follower can only
+/// receive a page at least as fresh as the authority it prepared against.
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct ProjectionFetchKey {
+    revision: SnapshotRevision,
+    query: ratahq_store::ContributionProjectionQuery,
+}
+
+type ProjectionFetchOutcome = Result<Arc<ratahq_store::ContributionProjectionPage>, StoreError>;
+type SharedProjectionFetch = Arc<tokio::sync::watch::Receiver<Option<ProjectionFetchOutcome>>>;
+
+/// Single-flight table scoped to one published authority. Current waiters share a
+/// terminal success or failure; completed attempts are never cached for new callers.
+#[derive(Default)]
+struct ProjectionFetchCoalescer {
+    inflight:
+        std::sync::Mutex<std::collections::HashMap<ProjectionFetchKey, SharedProjectionFetch>>,
+}
+
+impl ProjectionFetchCoalescer {
+    fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<
+        '_,
+        std::collections::HashMap<ProjectionFetchKey, SharedProjectionFetch>,
+    > {
+        self.inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Owns the one store attempt. Dropping it removes the entry and closes the channel,
+/// so cancellation/panic fails existing waiters rather than restarting their fetches.
+struct ProjectionFetchLeader<'a> {
+    coalescer: &'a ProjectionFetchCoalescer,
+    key: ProjectionFetchKey,
+    receiver: SharedProjectionFetch,
+    sender: tokio::sync::watch::Sender<Option<ProjectionFetchOutcome>>,
+}
+
+impl Drop for ProjectionFetchLeader<'_> {
+    fn drop(&mut self) {
+        let mut inflight = self.coalescer.lock();
+        if inflight
+            .get(&self.key)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.receiver))
+        {
+            inflight.remove(&self.key);
+        }
+    }
+}
+
+/// Cloneable loader for this instance's latest durable read authority.
+///
+/// The publication lock is held only while cloning or replacing one Arc, registering a commit
+/// generation, or capturing that generation's settlement. It never crosses an await.
+pub struct ReadAuthorityHandle<S: Store> {
+    current: Arc<std::sync::RwLock<ReadPublication<S>>>,
+}
+
+/// The latest published authority, coherent with the single writer's unresolved commit.
+struct ReadPublication<S: Store> {
+    authority: Arc<ReadAuthority<S>>,
+    /// Monotonic count of local commit windows ever opened; zero before the first.
+    generation: u64,
+    committing: Option<CommitPublication>,
+}
+
+/// The sealed revision one unresolved local commit generation will publish if acknowledged.
+struct CommitPublication {
+    generation: u64,
+    target: SnapshotRevision,
+    /// Allocated only when a fetched read is ahead of publication and must wait.
+    settlement: Option<Arc<CommitSettlement>>,
+}
+
+/// How one commit generation left its unresolved window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CommitOutcome {
+    /// The generation's exact target revision was installed and published.
+    Published,
+    /// The generation ended (error, no-op, cancellation or panic) without publishing its target.
+    Unpublished,
+}
+
+/// Immutable terminal outcome of one commit generation plus its live waiters.
+struct CommitSettlement {
+    state: std::sync::Mutex<SettlementState>,
+}
+
+struct SettlementState {
+    outcome: Option<CommitOutcome>,
+    waiters: Vec<Option<std::task::Waker>>,
+}
+
+impl CommitSettlement {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(SettlementState {
+                outcome: None,
+                waiters: Vec::new(),
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, SettlementState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Record the first terminal outcome, then wake every registered waiter outside the lock.
+    fn settle(&self, outcome: CommitOutcome) {
+        let waiters = {
+            let mut state = self.lock();
+            if state.outcome.is_some() {
+                return;
+            }
+            state.outcome = Some(outcome);
+            std::mem::take(&mut state.waiters)
+        };
+        for waker in waiters.into_iter().flatten() {
+            waker.wake();
+        }
+    }
+
+    #[cfg(test)]
+    fn live_waiters(&self) -> usize {
+        self.lock().waiters.iter().flatten().count()
+    }
+
+    #[cfg(test)]
+    fn waiter_slots(&self) -> usize {
+        self.lock().waiters.len()
+    }
+}
+
+/// Waits for one captured commit generation. Dropping it unregisters its waker.
+struct SettlementWait {
+    settlement: Arc<CommitSettlement>,
+    slot: Option<usize>,
+}
+
+impl SettlementWait {
+    fn new(settlement: Arc<CommitSettlement>) -> Self {
+        Self {
+            settlement,
+            slot: None,
+        }
+    }
+}
+
+impl Future for SettlementWait {
+    type Output = CommitOutcome;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<CommitOutcome> {
+        let this = self.get_mut();
+        {
+            let state = this.settlement.lock();
+            if let Some(outcome) = state.outcome {
+                // Settlement took every slot; this index no longer names one.
+                this.slot = None;
+                return std::task::Poll::Ready(outcome);
+            }
+            if let Some(Some(registered)) = this.slot.and_then(|slot| state.waiters.get(slot))
+                && registered.will_wake(context.waker())
+            {
+                return std::task::Poll::Pending;
+            }
+        }
+        // Clone outside the lock, then recheck terminal state before inserting.
+        let waker = context.waker().clone();
+        let (displaced, unused, result) = {
+            let mut state = this.settlement.lock();
+            if let Some(outcome) = state.outcome {
+                this.slot = None;
+                (None, Some(waker), std::task::Poll::Ready(outcome))
+            } else {
+                let displaced = match this.slot {
+                    Some(slot) => state
+                        .waiters
+                        .get_mut(slot)
+                        .and_then(|entry| entry.replace(waker)),
+                    None => {
+                        if let Some(slot) = state.waiters.iter().position(Option::is_none) {
+                            state.waiters[slot] = Some(waker);
+                            this.slot = Some(slot);
+                        } else {
+                            this.slot = Some(state.waiters.len());
+                            state.waiters.push(Some(waker));
+                        }
+                        None
+                    }
+                };
+                (displaced, None, std::task::Poll::Pending)
+            }
+        };
+        drop(displaced);
+        drop(unused);
+        result
+    }
+}
+
+impl Drop for SettlementWait {
+    fn drop(&mut self) {
+        let Some(slot) = self.slot.take() else {
+            return;
+        };
+        let removed = {
+            let mut state = self.settlement.lock();
+            if state.outcome.is_some() {
+                None
+            } else {
+                let removed = state.waiters.get_mut(slot).and_then(Option::take);
+                while matches!(state.waiters.last(), Some(None)) {
+                    state.waiters.pop();
+                }
+                removed
+            }
+        };
+        drop(removed);
+    }
+}
+
+impl<S: Store> Clone for ReadAuthorityHandle<S> {
+    fn clone(&self) -> Self {
+        Self {
+            current: Arc::clone(&self.current),
+        }
+    }
+}
+
+impl<S: Store> std::fmt::Debug for ReadAuthority<S> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ReadAuthority")
+            .field("operator", &self.operator)
+            .field("revision", &self.revision)
+            .field("health", &self.health.status())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S: Store> std::fmt::Debug for ReadAuthorityHandle<S> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ReadAuthorityHandle")
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S: Store> ReadAuthorityHandle<S> {
+    fn new(authority: Arc<ReadAuthority<S>>) -> Self {
+        Self {
+            current: Arc::new(std::sync::RwLock::new(ReadPublication {
+                authority,
+                generation: 0,
+                committing: None,
+            })),
+        }
+    }
+
+    fn publication(&self) -> std::sync::RwLockReadGuard<'_, ReadPublication<S>> {
+        self.current
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn publication_mut(&self) -> std::sync::RwLockWriteGuard<'_, ReadPublication<S>> {
+        self.current
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Clone the latest publication without acquiring the owning service mutex.
+    pub fn read_authority(&self) -> Arc<ReadAuthority<S>> {
+        Arc::clone(&self.publication().authority)
+    }
+
+    /// Hold a fetched Passport result until the local commit that produced its snapshot has
+    /// published or settled, without repeating the fetch.
+    ///
+    /// A fetched revision already covered by committed authority returns immediately. One that
+    /// is exactly this instance's in-flight commit target is preauthorized against the
+    /// committed authority at `now`, then waits for that captured generation only. Any other
+    /// revision ahead of publication — external, unexplained, or a target whose generation
+    /// ended unpublished — is latched as the publication-interval refusal, so a later
+    /// publication cannot legalize it. Fetch errors, missing or pre-prepare revisions and
+    /// foreign results never wait. The result stays opaque: callers must still finalize it
+    /// against independently reloaded authority with a freshly sampled trusted time.
+    pub async fn catch_up_passport_read(
+        &self,
+        mut fetched: FetchedPassportRead<S>,
+        now: u64,
+    ) -> FetchedPassportRead<S> {
+        if fetched.catch_up_refusal.is_some() {
+            return fetched;
+        }
+        let observed = match &fetched.outcome {
+            Ok(PassportFetchPage {
+                revision: Some(observed),
+                ..
+            }) if fetched.prepared.revision <= *observed => *observed,
+            _ => return fetched,
+        };
+        let covered = |publication: &ReadPublication<S>| {
+            publication
+                .authority
+                .revision
+                .is_some_and(|current| observed <= current)
+        };
+        {
+            let publication = self.publication();
+            if !publication
+                .authority
+                .owns_prepared_passport(&fetched.prepared)
+                || covered(&publication)
+            {
+                return fetched;
+            }
+        }
+        let captured = {
+            let mut publication = self.publication_mut();
+            if !publication
+                .authority
+                .owns_prepared_passport(&fetched.prepared)
+                || covered(&publication)
+            {
+                return fetched;
+            }
+            let publication = &mut *publication;
+            match &mut publication.committing {
+                Some(commit) if commit.target == observed => Some((
+                    Arc::clone(&publication.authority),
+                    Arc::clone(
+                        commit
+                            .settlement
+                            .get_or_insert_with(|| Arc::new(CommitSettlement::new())),
+                    ),
+                )),
+                _ => None,
+            }
+        };
+        let Some((authority, settlement)) = captured else {
+            fetched.catch_up_refusal = Some(passport_interval_refusal());
+            return fetched;
+        };
+        if let Err(refusal) = authority.authorize_fetched_passport_read(&fetched, now) {
+            fetched.catch_up_refusal = Some(refusal);
+            return fetched;
+        }
+        drop(authority);
+        if SettlementWait::new(settlement).await == CommitOutcome::Unpublished {
+            fetched.catch_up_refusal = Some(passport_interval_refusal());
+        }
+        fetched
+    }
+
+    /// Open one local commit generation targeting `target`; see [`InFlightCommit`].
+    fn register_commit(
+        &self,
+        target: SnapshotRevision,
+    ) -> Result<(u64, Option<Arc<CommitSettlement>>), ServiceError> {
+        let mut publication = self.publication_mut();
+        let generation = publication.generation.checked_add(1).ok_or_else(|| {
+            ServiceError::PersistenceFailed {
+                detail: "local publication generation exhausted".to_owned(),
+            }
+        })?;
+        publication.generation = generation;
+        // The single writer settles each generation before opening the next; an overlapping
+        // registration would be a defect, so its waiters are released unpublished.
+        let displaced = publication
+            .committing
+            .replace(CommitPublication {
+                generation,
+                target,
+                settlement: None,
+            })
+            .and_then(|commit| commit.settlement);
+        Ok((generation, displaced))
+    }
+
+    /// Close `generation` if it is still the active one, recording whether its target published.
+    fn settle_commit(&self, generation: u64, target: SnapshotRevision) {
+        let settlement = {
+            let mut publication = self.publication_mut();
+            if publication
+                .committing
+                .as_ref()
+                .is_none_or(|commit| commit.generation != generation)
+            {
+                return;
+            }
+            let outcome = if publication.authority.revision == Some(target) {
+                CommitOutcome::Published
+            } else {
+                CommitOutcome::Unpublished
+            };
+            publication
+                .committing
+                .take()
+                .and_then(|commit| commit.settlement)
+                .map(|settlement| (settlement, outcome))
+        };
+        if let Some((settlement, outcome)) = settlement {
+            settlement.settle(outcome);
+        }
+    }
+
+    pub async fn consumer_business_history(
+        &self,
+        presented_token: &str,
+        request: BusinessHistoryRequest,
+        now: u64,
+    ) -> Result<BusinessHistoryPageView, ServiceError> {
+        let prepared = self.read_authority().prepare_consumer_business_history(
+            presented_token,
+            request,
+            now,
+        )?;
+        let fetched = prepared.fetch().await;
+        self.read_authority()
+            .finalize_business_history_read(fetched, now)
+    }
+
+    pub async fn consumer_business_history_detail(
+        &self,
+        presented_token: &str,
+        event_id: &str,
+        now: u64,
+    ) -> Result<Option<ratahq_store::BusinessHistoryEvent>, ServiceError> {
+        let prepared = self
+            .read_authority()
+            .prepare_consumer_business_history_detail(presented_token, event_id, now)?;
+        let fetched = prepared.fetch().await;
+        self.read_authority()
+            .finalize_business_history_detail_read(fetched, now)
+    }
+
+    pub async fn management_business_history(
+        &self,
+        presented_token: &str,
+        request: BusinessHistoryRequest,
+        now: u64,
+    ) -> Result<BusinessHistoryPageView, ServiceError> {
+        let prepared = self.read_authority().prepare_management_business_history(
+            presented_token,
+            request,
+            now,
+        )?;
+        let fetched = prepared.fetch().await;
+        self.read_authority()
+            .finalize_business_history_read(fetched, now)
+    }
+
+    pub async fn management_business_history_detail(
+        &self,
+        presented_token: &str,
+        event_id: &str,
+        now: u64,
+    ) -> Result<Option<ratahq_store::BusinessHistoryEvent>, ServiceError> {
+        let prepared = self
+            .read_authority()
+            .prepare_management_business_history_detail(presented_token, event_id, now)?;
+        let fetched = prepared.fetch().await;
+        self.read_authority()
+            .finalize_business_history_detail_read(fetched, now)
+    }
+
+    /// Authorize the workload, then fetch its immutable receipt by opaque id. Missing receipts,
+    /// receipts owned by another workload, and receipts of another operation kind are
+    /// indistinguishable to the caller. Prepare and finalize independently load the latest durable publication.
+    pub async fn get_consumer_operation<T: crate::consumer::ConsumerOperationResult>(
+        &self,
+        presented_token: &str,
+        operation_id: &str,
+        required_scope: &str,
+        now: u64,
+    ) -> Result<Option<crate::consumer::OperationView<T>>, ServiceError> {
+        let prepared = self.read_authority().prepare_consumer_operation_read::<T>(
+            presented_token,
+            operation_id,
+            required_scope,
+            now,
+        )?;
+        let fetched = prepared.fetch().await;
+        self.read_authority()
+            .finalize_consumer_operation_read(fetched, now)
+    }
+
+    /// Authenticated projection using fresh publications before and after the fetch. A
+    /// snapshot produced by this instance's in-flight commit waits for that commit's
+    /// publication ([`Self::catch_up_passport_read`]). The trusted clock is sampled before the
+    /// fetch, for catch-up, and again after any wait for finalization.
+    pub async fn owner_presented_passport_projection(
+        &self,
+        presented_token: &str,
+        request: crate::consumer::OwnerPresentedProjectionRequest,
+        trusted_now: impl Fn() -> u64,
+    ) -> Result<crate::consumer::PassportProjection, ServiceError> {
+        let prepared =
+            self.read_authority()
+                .prepare_passport_read(presented_token, request, trusted_now())?;
+        let fetched = prepared.fetch().await;
+        let fetched = self.catch_up_passport_read(fetched, trusted_now()).await;
+        self.read_authority()
+            .finalize_passport_read(fetched, trusted_now())
+    }
+
+    /// Authenticated dispute state from the latest digest-verified claim row, with fresh authorization before and after the fetch.
+    pub async fn contribution_dispute_state(
+        &self,
+        presented_token: &str,
+        claim_id: &str,
+        now: u64,
+    ) -> Result<crate::consumer::DisputeState, ServiceError> {
+        let prepared =
+            self.read_authority()
+                .prepare_dispute_state_read(presented_token, claim_id, now)?;
+        let fetched = prepared.fetch().await;
+        self.read_authority()
+            .finalize_dispute_state_read(fetched, now)
+    }
+}
+
+impl<S: Store> ReadAuthority<S> {
+    /// Durable revision installed before this authority was published; absent before genesis.
+    pub fn revision(&self) -> Option<SnapshotRevision> {
+        self.revision
+    }
+
+    fn ensure_not_poisoned(&self) -> Result<(), ServiceError> {
+        if self.health.status() == PersistenceStatus::Poisoned {
+            return Err(ServiceError::Poisoned);
+        }
+        Ok(())
+    }
+
+    pub async fn registration_request(
+        &self,
+        presented_token: &str,
+        request_id: &str,
+        now: u64,
+    ) -> Result<RegistrationRequestView, ServiceError> {
+        self.ensure_not_poisoned()?;
+        self.core
+            .registration_request_view(presented_token, request_id, now)
+    }
+
+    pub async fn registration_requests(
+        &self,
+        presented_token: &str,
+        status: &str,
+        now: u64,
+    ) -> Result<RegistrationRequestListView, ServiceError> {
+        self.ensure_not_poisoned()?;
+        self.core
+            .registration_request_views(presented_token, status, now)
+    }
+
+    pub fn prepare_consumer_business_history(
+        &self,
+        presented_token: &str,
+        request: BusinessHistoryRequest,
+        now: u64,
+    ) -> Result<PreparedHistoryRead<S>, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let workload =
+            self.core
+                .authorize(presented_token, crate::consumer::SUBMISSION_SCOPE, now)?;
+        let scope = ratahq_store::HistoryScope::Workload {
+            client_id: workload.client_id.clone(),
+            application_id: workload.application_id.clone(),
+            tenant_id: workload.tenant_id.clone(),
+        };
+        let query = business_history_query(
+            request,
+            scope.clone(),
+            now.saturating_sub(self.core.history_retention_seconds()),
+        )?;
+        Ok(PreparedHistoryRead {
+            store: Arc::clone(&self.store),
+            operator: self.operator.clone(),
+            presented_token: presented_token.to_owned(),
+            required_scope: crate::consumer::SUBMISSION_SCOPE,
+            workload,
+            scope,
+            query,
+        })
+    }
+
+    pub fn prepare_consumer_business_history_detail(
+        &self,
+        presented_token: &str,
+        event_id: &str,
+        now: u64,
+    ) -> Result<PreparedHistoryDetailRead<S>, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let workload =
+            self.core
+                .authorize(presented_token, crate::consumer::SUBMISSION_SCOPE, now)?;
+        let scope = ratahq_store::HistoryScope::Workload {
+            client_id: workload.client_id.clone(),
+            application_id: workload.application_id.clone(),
+            tenant_id: workload.tenant_id.clone(),
+        };
+        Ok(PreparedHistoryDetailRead {
+            store: Arc::clone(&self.store),
+            operator: self.operator.clone(),
+            presented_token: presented_token.to_owned(),
+            required_scope: crate::consumer::SUBMISSION_SCOPE,
+            workload,
+            scope,
+            event_id: event_id.to_owned(),
+            retention_before_unix_seconds: now
+                .saturating_sub(self.core.history_retention_seconds()),
+        })
+    }
+
+    pub fn prepare_management_business_history(
+        &self,
+        presented_token: &str,
+        request: BusinessHistoryRequest,
+        now: u64,
+    ) -> Result<PreparedHistoryRead<S>, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let manager =
+            self.core
+                .authorize(presented_token, crate::consumer::MANAGEMENT_SCOPE, now)?;
+        let scope = ratahq_store::HistoryScope::Tenant {
+            tenant_id: manager.tenant_id.clone(),
+        };
+        let query = business_history_query(
+            request,
+            scope.clone(),
+            now.saturating_sub(self.core.history_retention_seconds()),
+        )?;
+        Ok(PreparedHistoryRead {
+            store: Arc::clone(&self.store),
+            operator: self.operator.clone(),
+            presented_token: presented_token.to_owned(),
+            required_scope: crate::consumer::MANAGEMENT_SCOPE,
+            workload: manager,
+            scope,
+            query,
+        })
+    }
+
+    pub fn prepare_management_business_history_detail(
+        &self,
+        presented_token: &str,
+        event_id: &str,
+        now: u64,
+    ) -> Result<PreparedHistoryDetailRead<S>, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let manager =
+            self.core
+                .authorize(presented_token, crate::consumer::MANAGEMENT_SCOPE, now)?;
+        let scope = ratahq_store::HistoryScope::Tenant {
+            tenant_id: manager.tenant_id.clone(),
+        };
+        Ok(PreparedHistoryDetailRead {
+            store: Arc::clone(&self.store),
+            operator: self.operator.clone(),
+            presented_token: presented_token.to_owned(),
+            required_scope: crate::consumer::MANAGEMENT_SCOPE,
+            workload: manager,
+            scope,
+            event_id: event_id.to_owned(),
+            retention_before_unix_seconds: now
+                .saturating_sub(self.core.history_retention_seconds()),
+        })
+    }
+
+    /// Reauthorize with a freshly sampled trusted time before releasing a fetched history page.
+    pub fn finalize_business_history_read(
+        &self,
+        fetched: FetchedHistoryRead<S>,
+        now: u64,
+    ) -> Result<BusinessHistoryPageView, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let prepared = fetched.prepared;
+        if !Arc::ptr_eq(&self.store, &prepared.store) || self.operator != prepared.operator {
+            return Err(ServiceError::DurableStateUnreadable {
+                detail: "history read belongs to a different service instance".to_owned(),
+            });
+        }
+        let workload =
+            self.core
+                .authorize(&prepared.presented_token, prepared.required_scope, now)?;
+        if (
+            &workload.client_id,
+            &workload.application_id,
+            &workload.tenant_id,
+        ) != (
+            &prepared.workload.client_id,
+            &prepared.workload.application_id,
+            &prepared.workload.tenant_id,
+        ) {
+            return Err(ServiceError::DurableStateUnreadable {
+                detail: "history authorization changed its workload during fetch".to_owned(),
+            });
+        }
+        let page = fetched.outcome?;
+        Ok(BusinessHistoryPageView {
+            events: page.events,
+            next_cursor_position: page.next_cursor_position,
+            upper_revision: page.upper_revision,
+            retention_before_unix_seconds: page.retention_before_unix_seconds,
+            scope: prepared.scope,
+        })
+    }
+
+    /// Reauthorize with a freshly sampled trusted time before releasing a fetched history detail row.
+    pub fn finalize_business_history_detail_read(
+        &self,
+        fetched: FetchedHistoryDetailRead<S>,
+        now: u64,
+    ) -> Result<Option<ratahq_store::BusinessHistoryEvent>, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let prepared = fetched.prepared;
+        if !Arc::ptr_eq(&self.store, &prepared.store) || self.operator != prepared.operator {
+            return Err(ServiceError::DurableStateUnreadable {
+                detail: "history detail read belongs to a different service instance".to_owned(),
+            });
+        }
+        let workload =
+            self.core
+                .authorize(&prepared.presented_token, prepared.required_scope, now)?;
+        if (
+            &workload.client_id,
+            &workload.application_id,
+            &workload.tenant_id,
+        ) != (
+            &prepared.workload.client_id,
+            &prepared.workload.application_id,
+            &prepared.workload.tenant_id,
+        ) {
+            return Err(ServiceError::DurableStateUnreadable {
+                detail: "history detail authorization changed its workload during fetch".to_owned(),
+            });
+        }
+        fetched.outcome
+    }
+
+    pub fn management_client_inventory(
+        &self,
+        presented_token: &str,
+        now: u64,
+    ) -> Result<ClientInventoryView, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let manager =
+            self.core
+                .authorize(presented_token, crate::consumer::MANAGEMENT_SCOPE, now)?;
+        let mut clients = self
+            .core
+            .client_authority()
+            .registered_clients()
+            .filter(|registration| registration.tenant_id == manager.tenant_id)
+            .filter_map(|registration| {
+                let grant = self
+                    .core
+                    .client_authority()
+                    .grant(&registration.client_id)?;
+                Some(ClientInventoryRow {
+                    client_id: registration.client_id.clone(),
+                    application_id: registration.application_id.clone(),
+                    tenant_id: registration.tenant_id.clone(),
+                    workload_id: registration.workload_id.clone(),
+                    key_id: registration.key_id.clone(),
+                    client_epoch: registration.client_epoch,
+                    key_epoch: registration.key_epoch,
+                    grant_epoch: grant.grant_epoch,
+                    enabled: registration.enabled,
+                    registration_status: if self
+                        .core
+                        .client_authority()
+                        .is_registration_approved_client(&registration.client_id)
+                    {
+                        "approved".to_owned()
+                    } else {
+                        "configured".to_owned()
+                    },
+                })
+            })
+            .collect::<Vec<_>>();
+        clients.sort_by(|left, right| left.client_id.cmp(&right.client_id));
+        Ok(ClientInventoryView { clients })
+    }
+
+    pub fn management_application_roster(
+        &self,
+        presented_token: &str,
+        application_id: &str,
+        now: u64,
+    ) -> Result<crate::consumer::ApplicationRosterView, ServiceError> {
+        self.ensure_not_poisoned()?;
+        self.core
+            .application_roster_view(presented_token, application_id, now)
+    }
+
+    /// Read-only grant inspection for the lifecycle endpoints: returns the stored terms
+    /// when the grant exists and always the membership's current consent revision.
+    pub fn inspect_owner_presentation_grant(
+        &self,
+        presented_token: &str,
+        owner_presentation_grant_id: &str,
+        subject: &str,
+        now: u64,
+    ) -> Result<crate::consumer::OwnerPresentationGrantStatus, ServiceError> {
+        self.ensure_not_poisoned()?;
+        self.core.inspect_owner_presentation_grant(
+            presented_token,
+            owner_presentation_grant_id,
+            subject,
+            now,
+        )
+    }
+
+    /// Authorize an operation-receipt read against this publication.
+    pub fn prepare_consumer_operation_read<T: crate::consumer::ConsumerOperationResult>(
+        &self,
+        presented_token: &str,
+        operation_id: &str,
+        required_scope: &str,
+        now: u64,
+    ) -> Result<PreparedOperationRead<S, T>, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let workload = self.core.authorize(presented_token, required_scope, now)?;
+        Ok(PreparedOperationRead {
+            store: Arc::clone(&self.store),
+            operator: self.operator.clone(),
+            presented_token: presented_token.to_owned(),
+            operation_id: operation_id.to_owned(),
+            required_scope: required_scope.to_owned(),
+            workload,
+            result: std::marker::PhantomData,
+        })
+    }
+
+    /// Reauthorize with a freshly sampled trusted time, then release only a receipt owned by the
+    /// same workload coordinates and of the requested operation kind.
+    pub fn finalize_consumer_operation_read<T: crate::consumer::ConsumerOperationResult>(
+        &self,
+        fetched: FetchedOperationRead<S, T>,
+        now: u64,
+    ) -> Result<Option<crate::consumer::OperationView<T>>, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let prepared = fetched.prepared;
+        if !Arc::ptr_eq(&self.store, &prepared.store) || self.operator != prepared.operator {
+            return Err(ServiceError::DurableStateUnreadable {
+                detail: "operation read belongs to a different service instance".to_owned(),
+            });
+        }
+        let workload =
+            self.core
+                .authorize(&prepared.presented_token, &prepared.required_scope, now)?;
+        if (
+            &workload.client_id,
+            &workload.application_id,
+            &workload.tenant_id,
+        ) != (
+            &prepared.workload.client_id,
+            &prepared.workload.application_id,
+            &prepared.workload.tenant_id,
+        ) {
+            return Err(ServiceError::DurableStateUnreadable {
+                detail: "operation authorization changed its workload during fetch".to_owned(),
+            });
+        }
+        let replay_cutoff = self.core.client_authority().operation_replay_cutoff(now)?;
+        fetched
+            .outcome?
+            .filter(|record| {
+                // An expired row the amortized purge has not reached yet reads as absent.
+                record.created_at_unix_seconds >= replay_cutoff
+                    && record.key.client_id == workload.client_id
+                    && record.key.application_id == workload.application_id
+                    && record.key.tenant_id == workload.tenant_id
+                    && record.key.operation_kind == T::OPERATION_KIND
+            })
+            .map(|record| crate::consumer::decode_operation_view(record.result_bytes))
+            .transpose()
+    }
+
+    /// Prepare against this publication, fetch without it, then finalize against a freshly
+    /// loaded publication with a freshly sampled trusted time. An unpublished instance cannot
+    /// authorize a read.
+    pub fn prepare_passport_read(
+        &self,
+        presented_token: &str,
+        request: crate::consumer::OwnerPresentedProjectionRequest,
+        now: u64,
+    ) -> Result<PreparedPassportRead<S>, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let (query, source_scopes, caller_consent) =
+            self.core
+                .prepare_passport_read(presented_token, &request, now)?;
+        let revision = self
+            .revision
+            .ok_or_else(|| ServiceError::DurableStateUnreadable {
+                detail: "Passport authorization has no durable publication revision".to_owned(),
+            })?;
+        Ok(PreparedPassportRead {
+            store: Arc::clone(&self.store),
+            operator: self.operator.clone(),
+            presented_token: presented_token.to_owned(),
+            request,
+            query,
+            caller_consent,
+            source_scopes,
+            revision,
+            projection_fetches: Arc::clone(&self.projection_fetches),
+        })
+    }
+
+    /// Whether `prepared` was authorized by this service instance.
+    fn owns_prepared_passport(&self, prepared: &PreparedPassportRead<S>) -> bool {
+        Arc::ptr_eq(&self.store, &prepared.store) && self.operator == prepared.operator
+    }
+
+    /// Every authorization a fetched Passport result needs before its outcome may be released:
+    /// health, instance, a fresh freeze matching the prepared selection and witnesses, and —
+    /// for a fetched page — a caller row match or standalone grant. A fetched error cannot
+    /// prove a row grant, so only the checks preceding outcome release apply to it.
+    fn authorize_fetched_passport_read(
+        &self,
+        fetched: &FetchedPassportRead<S>,
+        now: u64,
+    ) -> Result<(), ServiceError> {
+        self.ensure_not_poisoned()?;
+        let prepared = &fetched.prepared;
+        if !self.owns_prepared_passport(prepared) {
+            return Err(ServiceError::DurableStateUnreadable {
+                detail: "Passport read belongs to a different service instance".to_owned(),
+            });
+        }
+        let (query, source_scopes, caller_consent) =
+            self.core
+                .prepare_passport_read(&prepared.presented_token, &prepared.request, now)?;
+        if query != prepared.query
+            || source_scopes.len() != prepared.source_scopes.len()
+            || source_scopes
+                .iter()
+                .zip(prepared.source_scopes.iter())
+                .any(|(fresh, frozen)| {
+                    fresh.application_id != frozen.application_id || fresh.subject != frozen.subject
+                })
+        {
+            return Err(ServiceError::DurableStateUnreadable {
+                detail: "Passport authorization changed its selection during fetch".to_owned(),
+            });
+        }
+        // Identity and consent generations frozen at prepare must hold at release: a
+        // membership transition or a grant mutation between the two freezes refuses the
+        // read rather than releasing a page authorized by authority that moved.
+        if caller_consent != prepared.caller_consent
+            || source_scopes
+                .iter()
+                .zip(prepared.source_scopes.iter())
+                .any(|(fresh, frozen)| {
+                    fresh.membership_epoch != frozen.membership_epoch
+                        || fresh.binding_epoch != frozen.binding_epoch
+                        || fresh.consent_revision != frozen.consent_revision
+                })
+        {
+            return Err(ServiceError::ConsumerRefused {
+                code: "owner-presentation-refused",
+                detail: "consent or membership state changed during the read".to_owned(),
+            });
+        }
+        // The fetch borrowed no service lock, so caller authorization is proven *now*: the
+        // re-frozen standalone match (itself epoch- and revision-checked above) or a claim
+        // row that matched the query tuple inside the caller's own scope at fetch. Source
+        // scopes were re-proven by the prepare freeze itself.
+        // A failed read cannot establish either the presence or absence of a row grant.
+        if let Ok(page) = &fetched.outcome
+            && !(page.caller_row_matched || caller_consent.standalone_matched)
+        {
+            return Err(ServiceError::ConsumerRefused {
+                code: "owner-presentation-refused",
+                detail: "no admitted claim binds this subject, purpose, recipient, period, and owner-presented grant".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Release a fetched success or failure only after reauthorization by the same instance.
+    /// The SQL snapshot may precede intervening local writes, but may neither predate prepare
+    /// nor exceed this instance's published authority. External writers therefore fail closed.
+    /// Current authorization wins over a refusal latched by catch-up; this never waits.
+    pub fn finalize_passport_read(
+        &self,
+        fetched: FetchedPassportRead<S>,
+        now: u64,
+    ) -> Result<crate::consumer::PassportProjection, ServiceError> {
+        self.authorize_fetched_passport_read(&fetched, now)?;
+        let FetchedPassportRead {
+            prepared,
+            outcome,
+            catch_up_refusal,
+        } = fetched;
+        if let Some(refusal) = catch_up_refusal {
+            return Err(refusal);
+        }
+        let PassportFetchPage {
+            revision,
+            projection,
+            caller_row_matched: _,
+            page,
+        } = outcome?;
+        if !matches!((revision, self.revision), (Some(observed), Some(current))
+            if prepared.revision <= observed && observed <= current)
+        {
+            return Err(passport_interval_refusal());
+        }
+        // `page` is retained only when authorization was absent at fetch; standalone
+        // revalidation passed above, so decode that same fetched snapshot rather
+        // than re-querying beyond the sealed revision window.
+        match page {
+            Some(mut raw) => {
+                raw.matched_grant = true;
+                ReadCore::project_contribution_page(&prepared.request, &prepared.query, raw)
+            }
+            None => projection,
+        }
+    }
+
+    /// Authorize a dispute-state read against this publication.
+    pub fn prepare_dispute_state_read(
+        &self,
+        presented_token: &str,
+        claim_id: &str,
+        now: u64,
+    ) -> Result<PreparedDisputeRead<S>, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let claim_key = self
+            .core
+            .prepare_dispute_read(presented_token, claim_id, now)?;
+        Ok(PreparedDisputeRead {
+            store: Arc::clone(&self.store),
+            operator: self.operator.clone(),
+            presented_token: presented_token.to_owned(),
+            claim_id: claim_id.to_owned(),
+            claim_key,
+            management_application: None,
+        })
+    }
+
+    /// Authorize one application's claim against this publication.
+    pub fn prepare_management_dispute_state_read(
+        &self,
+        presented_token: &str,
+        application_id: &str,
+        claim_id: &str,
+        now: u64,
+    ) -> Result<PreparedDisputeRead<S>, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let claim_key = self.core.prepare_management_dispute_read(
+            presented_token,
+            application_id,
+            claim_id,
+            now,
+        )?;
+        Ok(PreparedDisputeRead {
+            store: Arc::clone(&self.store),
+            operator: self.operator.clone(),
+            presented_token: presented_token.to_owned(),
+            claim_id: claim_id.to_owned(),
+            claim_key,
+            management_application: Some(application_id.to_owned()),
+        })
+    }
+
+    /// Reauthorize with a freshly sampled trusted time before decoding and releasing the row.
+    pub fn finalize_dispute_state_read(
+        &self,
+        fetched: FetchedDisputeRead<S>,
+        now: u64,
+    ) -> Result<crate::consumer::DisputeState, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let prepared = fetched.prepared;
+        if !Arc::ptr_eq(&self.store, &prepared.store) || self.operator != prepared.operator {
+            return Err(ServiceError::DurableStateUnreadable {
+                detail: "dispute read belongs to a different service instance".to_owned(),
+            });
+        }
+        let claim_key = if let Some(application_id) = &prepared.management_application {
+            self.core.prepare_management_dispute_read(
+                &prepared.presented_token,
+                application_id,
+                &prepared.claim_id,
+                now,
+            )?
+        } else {
+            self.core
+                .prepare_dispute_read(&prepared.presented_token, &prepared.claim_id, now)?
+        };
+        if claim_key != prepared.claim_key {
+            return Err(ServiceError::DurableStateUnreadable {
+                detail: "dispute authorization changed its selection during fetch".to_owned(),
+            });
+        }
+        ReadCore::dispute_state_from_row(fetched.outcome?)
+    }
+
+    /// Prepare a served reliability derivation against this publication. The caller's
+    /// request contributes only key, declarations, and hops; everything else is governed.
+    pub fn prepare_passport_reliability_derivation(
+        &self,
+        presented_token: &str,
+        request: crate::consumer::ReliabilityDerivationServingRequest,
+        now: u64,
+    ) -> Result<PreparedReliabilityDerivation<S>, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let plan = self
+            .core
+            .prepare_reliability_derivation(presented_token, request, now)?;
+        Ok(PreparedReliabilityDerivation {
+            store: Arc::clone(&self.store),
+            operator: self.operator.clone(),
+            presented_token: presented_token.to_owned(),
+            plan,
+        })
+    }
+
+    /// Reauthorize with a freshly sampled trusted time, then release the fetched snapshot.
+    pub fn finalize_passport_reliability_authorization(
+        &self,
+        fetched: FetchedReliabilityDerivation<S>,
+        now: u64,
+    ) -> Result<crate::reliability_derivation::ReliabilitySnapshot, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let prepared = fetched.prepared;
+        if !Arc::ptr_eq(&self.store, &prepared.store) || self.operator != prepared.operator {
+            return Err(ServiceError::DurableStateUnreadable {
+                detail: "derivation belongs to a different service instance".to_owned(),
+            });
+        }
+        self.core.finalize_reliability_derivation_authorization(
+            &prepared.presented_token,
+            &prepared.plan,
+            now,
+        )?;
+        fetched.outcome
+    }
+
+    /// Prepare a served room-moderation projection against this publication.
+    pub fn prepare_room_moderation_projection(
+        &self,
+        presented_token: &str,
+        request: crate::consumer::RoomModerationServingRequest,
+        now: u64,
+    ) -> Result<PreparedRoomModeration<S>, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let plan = self
+            .core
+            .prepare_room_moderation(presented_token, request, now)?;
+        Ok(PreparedRoomModeration {
+            store: Arc::clone(&self.store),
+            operator: self.operator.clone(),
+            presented_token: presented_token.to_owned(),
+            plan,
+        })
+    }
+
+    /// Reauthorize with a freshly sampled trusted time, then release the projection.
+    pub fn finalize_room_moderation_authorization(
+        &self,
+        fetched: FetchedRoomModeration<S>,
+        now: u64,
+    ) -> Result<crate::room_moderation_projection::RoomModerationProjection, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let prepared = fetched.prepared;
+        if !Arc::ptr_eq(&self.store, &prepared.store) || self.operator != prepared.operator {
+            return Err(ServiceError::DurableStateUnreadable {
+                detail: "projection belongs to a different service instance".to_owned(),
+            });
+        }
+        self.core.finalize_room_moderation_authorization(
+            &prepared.presented_token,
+            &prepared.plan,
+            now,
+        )?;
+        fetched.outcome
+    }
+}
+
+/// An authorized, instance-bound Passport read. Fetching owns no service borrow or lock.
+/// The token, selection and revision cannot be substituted by callers or exposed via Debug.
+pub struct PreparedPassportRead<S: Store> {
+    store: Arc<S>,
+    operator: ratahq_engine::OperatorPrincipal,
+    presented_token: String,
+    request: crate::consumer::OwnerPresentedProjectionRequest,
+    query: ratahq_store::ContributionProjectionQuery,
+    /// The caller membership's frozen identity epochs, standalone-grant match, and consent
+    /// revision at preparation; finalize refuses release when a fresh freeze differs.
+    caller_consent: crate::consumer::ConsentWitness,
+    /// The cross-application scopes frozen at preparation, paired with their derived
+    /// handles and consent state. Each must hold a standalone owner-presentation grant at
+    /// release time, and none may have drifted.
+    source_scopes: Vec<crate::consumer::AuthorizedSourceScope>,
+    revision: SnapshotRevision,
+    projection_fetches: Arc<ProjectionFetchCoalescer>,
+}
+
+/// An opaque fetched result that must be finalized by its originating service before release.
+pub struct FetchedPassportRead<S: Store> {
+    prepared: PreparedPassportRead<S>,
+    outcome: Result<PassportFetchPage, ServiceError>,
+    /// A refusal latched while catching up with local publication. Finalization still
+    /// reauthorizes first, so current revocation, expiry or poison takes precedence.
+    catch_up_refusal: Option<ServiceError>,
+}
+
+struct PassportFetchPage {
+    revision: Option<SnapshotRevision>,
+    projection: Result<crate::consumer::PassportProjection, ServiceError>,
+    /// Whether a claim row inside the *caller's own* scope matched the query tuple at
+    /// fetch. The union `matched_grant` cannot prove this once source scopes widen the
+    /// selection, so a multi-scope fetch probes the caller scope alone.
+    caller_row_matched: bool,
+    /// The raw page when no authorization held at fetch: a grant registered during the
+    /// await is legalized by finalize re-checking standalone state, so the already-fetched
+    /// snapshot is decoded there instead of being re-queried.
+    page: Option<ratahq_store::ContributionProjectionPage>,
+}
+
+impl<S: Store> PreparedPassportRead<S> {
+    /// Share one terminal store outcome with callers already waiting on this selection.
+    /// A cancelled leader closes its channel; followers fail without retrying the query.
+    async fn fetch_projection_shared(
+        &self,
+        query: &ratahq_store::ContributionProjectionQuery,
+    ) -> Result<ratahq_store::ContributionProjectionPage, StoreError> {
+        let key = ProjectionFetchKey {
+            revision: self.revision,
+            query: query.clone(),
+        };
+        let (mut receiver, leader) = {
+            let mut inflight = self.projection_fetches.lock();
+            match inflight.get(&key) {
+                Some(receiver) => ((**receiver).clone(), None),
+                None => {
+                    let (sender, receiver) = tokio::sync::watch::channel(None);
+                    let shared = Arc::new(receiver.clone());
+                    inflight.insert(key.clone(), Arc::clone(&shared));
+                    let leader = ProjectionFetchLeader {
+                        coalescer: &self.projection_fetches,
+                        key,
+                        receiver: shared,
+                        sender,
+                    };
+                    (receiver, Some(leader))
+                }
+            }
+        };
+        if let Some(leader) = leader {
+            let outcome = self
+                .store
+                .contribution_projection(&self.operator, query)
+                .await;
+            leader.sender.send_replace(Some(outcome.map(Arc::new)));
+            drop(leader);
+        }
+        let outcome = receiver
+            .wait_for(|outcome| outcome.is_some())
+            .await
+            .map_err(|_| StoreError::Backend {
+                reason: "shared projection fetch cancelled".to_owned(),
+            })?;
+        match outcome.as_ref() {
+            Some(Ok(page)) => Ok((**page).clone()),
+            Some(Err(error)) => Err(error.clone()),
+            None => unreachable!("wait_for requires a terminal projection outcome"),
+        }
+    }
+
+    /// Run the store query and decode at most limit + 1 payloads outside the service mutex.
+    /// Even failures remain opaque until final authorization has been checked.
+    pub async fn fetch(self) -> FetchedPassportRead<S> {
+        let outcome = match self.fetch_projection_shared(&self.query).await {
+            Ok(mut page) => {
+                let store_matched = page.matched_grant;
+                // Multi-scope selection makes `matched_grant` a union over scopes: when the
+                // union matched but the caller's standalone grant did not, only a caller-scope
+                // probe can witness the row-match the caller scope is allowed to rely on.
+                // A union miss can never contain a caller match, so no probe is needed.
+                let caller_row_matched = if self.query.scope_keys.len() > 1
+                    && store_matched
+                    && !self.caller_consent.standalone_matched
+                {
+                    let mut probe = self.query.clone();
+                    probe.scope_keys = vec![self.query.scope_keys[0].clone()];
+                    // This probe must observe a snapshot taken after the main page; joining
+                    // an older single-scope flight can incorrectly refuse a new caller row.
+                    match self
+                        .store
+                        .contribution_projection(&self.operator, &probe)
+                        .await
+                    {
+                        Ok(probe_page) => probe_page.matched_grant,
+                        Err(error) => {
+                            return FetchedPassportRead {
+                                prepared: self,
+                                outcome: Err(ServiceError::DurableStateUnreadable {
+                                    detail: error.to_string(),
+                                }),
+                                catch_up_refusal: None,
+                            };
+                        }
+                    }
+                } else {
+                    store_matched
+                };
+                // Rows a source scope matched are decode-worthy whenever some scope could be
+                // authorized: the caller's standalone grant, or an explicit source selection
+                // (each source scope was standalone-checked under the prepare lock). Finalize
+                // still re-proves standalone authorization before anything is released.
+                let forced =
+                    self.caller_consent.standalone_matched || !self.source_scopes.is_empty();
+                if store_matched || forced {
+                    page.matched_grant = true;
+                    Ok(PassportFetchPage {
+                        revision: page.snapshot_revision,
+                        projection: ReadCore::project_contribution_page(
+                            &self.request,
+                            &self.query,
+                            page,
+                        ),
+                        caller_row_matched,
+                        page: None,
+                    })
+                } else {
+                    Ok(PassportFetchPage {
+                        revision: page.snapshot_revision,
+                        projection: Err(ServiceError::ConsumerRefused {
+                            code: "owner-presentation-refused",
+                            detail: "no admitted claim binds this subject, purpose, recipient, period, and owner-presented grant".to_owned(),
+                        }),
+                        caller_row_matched: false,
+                        page: Some(page),
+                    })
+                }
+            }
+            Err(error) => Err(ServiceError::DurableStateUnreadable {
+                detail: error.to_string(),
+            }),
+        };
+        FetchedPassportRead {
+            prepared: self,
+            outcome,
+            catch_up_refusal: None,
+        }
+    }
+}
+
+/// An authorized, instance-bound dispute-state read. Like a Passport read it owns no service
+/// borrow or lock while the store is awaited, and must be finalized by its originating service.
+pub struct PreparedDisputeRead<S: Store> {
+    store: Arc<S>,
+    operator: ratahq_engine::OperatorPrincipal,
+    presented_token: String,
+    claim_id: String,
+    claim_key: String,
+    management_application: Option<String>,
+}
+
+/// A fetched claim row that is released only after reauthorization by the same instance.
+pub struct FetchedDisputeRead<S: Store> {
+    prepared: PreparedDisputeRead<S>,
+    outcome: Result<Option<ratahq_store::StoredContributionRecord>, ServiceError>,
+}
+
+impl<S: Store> PreparedDisputeRead<S> {
+    /// Run the store lookup outside the service mutex. Failures stay opaque until finalize.
+    pub async fn fetch(self) -> FetchedDisputeRead<S> {
+        let outcome = self
+            .store
+            .latest_contribution_record(
+                &self.operator,
+                ContributionRecordKind::Claim,
+                &self.claim_key,
+            )
+            .await
+            .map_err(|error| ServiceError::DurableStateUnreadable {
+                detail: error.to_string(),
+            });
+        FetchedDisputeRead {
+            prepared: self,
+            outcome,
+        }
+    }
+}
+
+/// An authorized, instance-bound operation-receipt read for one operation kind.
+pub struct PreparedOperationRead<S: Store, T> {
+    store: Arc<S>,
+    operator: ratahq_engine::OperatorPrincipal,
+    presented_token: String,
+    operation_id: String,
+    required_scope: String,
+    workload: crate::client_auth::AuthorizedWorkload,
+    result: std::marker::PhantomData<fn() -> T>,
+}
+
+/// A fetched operation receipt that is released only after reauthorization by the same instance.
+pub struct FetchedOperationRead<S: Store, T> {
+    prepared: PreparedOperationRead<S, T>,
+    outcome: Result<Option<OperationRecord>, ServiceError>,
+}
+
+impl<S: Store, T> PreparedOperationRead<S, T> {
+    /// Run the one store lookup outside the service mutex. Failures stay opaque until finalize.
+    pub async fn fetch(self) -> FetchedOperationRead<S, T> {
+        let outcome = self
+            .store
+            .get_operation_by_id(&self.operator, &self.operation_id)
+            .await
+            .map_err(|error| ServiceError::DurableStateUnreadable {
+                detail: error.to_string(),
+            });
+        FetchedOperationRead {
+            prepared: self,
+            outcome,
+        }
+    }
+}
+
+/// An authorized, instance-bound business-history page read (consumer or management scope).
+/// Fetching owns no service borrow or lock.
+pub struct PreparedHistoryRead<S: Store> {
+    store: Arc<S>,
+    operator: ratahq_engine::OperatorPrincipal,
+    presented_token: String,
+    required_scope: &'static str,
+    workload: crate::client_auth::AuthorizedWorkload,
+    scope: ratahq_store::HistoryScope,
+    query: ratahq_store::BusinessHistoryQuery,
+}
+
+/// A fetched business-history page that is released only after reauthorization by the same instance.
+pub struct FetchedHistoryRead<S: Store> {
+    prepared: PreparedHistoryRead<S>,
+    outcome: Result<ratahq_store::BusinessHistoryPage, ServiceError>,
+}
+
+impl<S: Store> PreparedHistoryRead<S> {
+    /// Run the store lookup outside the service mutex. Failures stay opaque until finalize.
+    pub async fn fetch(self) -> FetchedHistoryRead<S> {
+        let outcome = self
+            .store
+            .business_history(&self.operator, &self.query)
+            .await
+            .map_err(|error| ServiceError::DurableStateUnreadable {
+                detail: error.to_string(),
+            });
+        FetchedHistoryRead {
+            prepared: self,
+            outcome,
+        }
+    }
+}
+
+/// An authorized, instance-bound business-history detail read (consumer or management scope).
+pub struct PreparedHistoryDetailRead<S: Store> {
+    store: Arc<S>,
+    operator: ratahq_engine::OperatorPrincipal,
+    presented_token: String,
+    required_scope: &'static str,
+    workload: crate::client_auth::AuthorizedWorkload,
+    scope: ratahq_store::HistoryScope,
+    event_id: String,
+    retention_before_unix_seconds: u64,
+}
+
+/// A fetched business-history detail row that is released only after reauthorization by the same instance.
+pub struct FetchedHistoryDetailRead<S: Store> {
+    prepared: PreparedHistoryDetailRead<S>,
+    outcome: Result<Option<ratahq_store::BusinessHistoryEvent>, ServiceError>,
+}
+
+impl<S: Store> PreparedHistoryDetailRead<S> {
+    /// Run the store lookup outside the service mutex. Failures stay opaque until finalize.
+    pub async fn fetch(self) -> FetchedHistoryDetailRead<S> {
+        let outcome = self
+            .store
+            .business_history_detail(
+                &self.operator,
+                &self.scope,
+                &self.event_id,
+                self.retention_before_unix_seconds,
+            )
+            .await
+            .map_err(|error| ServiceError::DurableStateUnreadable {
+                detail: error.to_string(),
+            });
+        FetchedHistoryDetailRead {
+            prepared: self,
+            outcome,
+        }
+    }
+}
+
+/// An authorized, instance-bound reliability derivation: the workload and governed inputs
+/// were frozen against an immutable publication; the ledger read owns no service borrow.
+pub struct PreparedReliabilityDerivation<S: Store> {
+    store: Arc<S>,
+    operator: ratahq_engine::OperatorPrincipal,
+    presented_token: String,
+    plan: crate::consumer::ReliabilityDerivationPlan,
+}
+
+/// A derivation outcome that is released only after reauthorization by the same instance.
+pub struct FetchedReliabilityDerivation<S: Store> {
+    prepared: PreparedReliabilityDerivation<S>,
+    outcome: Result<crate::reliability_derivation::ReliabilitySnapshot, ServiceError>,
+}
+
+/// The room-moderation counterpart.
+pub struct PreparedRoomModeration<S: Store> {
+    store: Arc<S>,
+    operator: ratahq_engine::OperatorPrincipal,
+    presented_token: String,
+    plan: crate::consumer::RoomModerationPlan,
+}
+
+/// A projection outcome that is released only after reauthorization by the same instance.
+pub struct FetchedRoomModeration<S: Store> {
+    prepared: PreparedRoomModeration<S>,
+    outcome: Result<crate::room_moderation_projection::RoomModerationProjection, ServiceError>,
+}
+
+impl<S: Store + Clone> PreparedReliabilityDerivation<S> {
+    /// Open the tenant's evidence partition, prove the derivation subject holds active
+    /// continuity, seal the state manifest under the tenant governor, and derive — all
+    /// without holding the service mutex. Failures stay opaque until finalize.
+    pub async fn fetch(self) -> FetchedReliabilityDerivation<S> {
+        let plan = &self.plan;
+        let outcome = async {
+            let tenant = ratahq_tenancy::domain::TenantId::new(plan.workload.tenant_id.clone())
+                .map_err(|_| ServiceError::DurableStateUnreadable {
+                    detail: "authorized workload tenant is not canonical".to_owned(),
+                })?;
+            let application =
+                ratahq_tenancy::domain::ApplicationId::new(plan.workload.application_id.clone())
+                    .map_err(|_| ServiceError::DurableStateUnreadable {
+                        detail: "authorized workload application is not canonical".to_owned(),
+                    })?;
+            let governor = plan.parts.governor.clone();
+            let cut = crate::evidence_persistence::open_authenticated_derivation_cut_cached(
+                &*self.store,
+                &plan.parts.cut_cache,
+                &plan.parts.keys,
+                &tenant,
+                move |bytes| {
+                    use ed25519_dalek::Signer;
+                    hex::encode(governor.sign(bytes).to_bytes())
+                },
+            )
+            .await
+            .map_err(|error| ServiceError::DurableStateUnreadable {
+                detail: error.to_string(),
+            })?;
+            let roster = cut.roster.as_ref().ok_or(ServiceError::ConsumerRefused {
+                code: "derivation-refused",
+                detail: "the tenant's continuity roster is not published".to_owned(),
+            })?;
+            crate::evidence_persistence::derivation_control_group_id(
+                roster,
+                &plan.parts.input.key.source_continuity,
+            )
+            .map_err(|_| ServiceError::ConsumerRefused {
+                code: "derivation-refused",
+                detail: "the requested subject holds no active membership on the roster".to_owned(),
+            })?;
+            crate::reliability_derivation::derive_reliability_snapshot_from_cut(
+                &cut,
+                &application,
+                plan.parts.parameters.clone(),
+                plan.parts.input.clone(),
+            )
+            .map_err(|error| ServiceError::ConsumerRefused {
+                code: "derivation-refused",
+                detail: format!("{error}"),
+            })
+        }
+        .await;
+        FetchedReliabilityDerivation {
+            prepared: self,
+            outcome,
+        }
+    }
+}
+
+impl<S: Store + Clone> PreparedRoomModeration<S> {
+    /// The room counterpart: seal, governor-verify the grouping inside the engine, project.
+    /// Active-membership refusal is the engine's `ContinuityUnavailable` path, so this fetch
+    /// performs no duplicate roster check.
+    pub async fn fetch(self) -> FetchedRoomModeration<S> {
+        let plan = &self.plan;
+        let outcome = async {
+            let tenant = ratahq_tenancy::domain::TenantId::new(plan.workload.tenant_id.clone())
+                .map_err(|_| ServiceError::DurableStateUnreadable {
+                    detail: "authorized workload tenant is not canonical".to_owned(),
+                })?;
+            let governor = plan.parts.governor.clone();
+            let cut = crate::evidence_persistence::open_authenticated_derivation_cut_cached(
+                &*self.store,
+                &plan.parts.cut_cache,
+                &plan.parts.keys,
+                &tenant,
+                move |bytes| {
+                    use ed25519_dalek::Signer;
+                    hex::encode(governor.sign(bytes).to_bytes())
+                },
+            )
+            .await
+            .map_err(|error| ServiceError::DurableStateUnreadable {
+                detail: error.to_string(),
+            })?;
+            crate::room_moderation_projection::project_room_moderation_from_cut(
+                &cut,
+                &plan.parts.keys,
+                plan.parts.room.wire(),
+                &plan.parts.parameters,
+                plan.parts.policy.clone(),
+                plan.parts.grouping.clone(),
+                plan.parts.input.clone(),
+            )
+            .map_err(|error| ServiceError::ConsumerRefused {
+                code: "projection-refused",
+                detail: format!("{error}"),
+            })
+        }
+        .await;
+        FetchedRoomModeration {
+            prepared: self,
+            outcome,
+        }
+    }
+}
+
+/// A coherent snapshot of the single writer's persistence lifecycle.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[repr(u8)]
+pub enum PersistenceStatus {
+    Ready,
+    Committing,
+    Poisoned,
+}
+
+/// Cloneable, read-only persistence health for lock-free readiness probes.
+#[derive(Clone, Debug)]
+pub struct PersistenceHealth(Arc<AtomicU8>);
+
+impl PersistenceHealth {
+    fn new() -> Self {
+        Self(Arc::new(AtomicU8::new(PersistenceStatus::Ready as u8)))
+    }
+
+    /// Observe the entire lifecycle with one atomic load.
+    pub fn status(&self) -> PersistenceStatus {
+        match self.0.load(Ordering::SeqCst) {
+            0 => PersistenceStatus::Ready,
+            1 => PersistenceStatus::Committing,
+            _ => PersistenceStatus::Poisoned,
+        }
+    }
+}
+
+/// One unresolved local commit generation.
+///
+/// Fail closed on cancellation or error, without overwriting a successful install: dropping
+/// an unresolved guard poisons. Every drop also settles this generation for Passport readers
+/// waiting on its target — `Published` exactly when that target is the current publication,
+/// otherwise `Unpublished` (error, no-op, proven-safe failure, cancellation or panic). The
+/// guard owns its shared handles rather than borrowing the service.
+struct InFlightCommit<S: Store> {
+    health: PersistenceHealth,
+    reads: ReadAuthorityHandle<S>,
+    generation: u64,
+    target: SnapshotRevision,
+}
+
+impl<S: Store> Drop for InFlightCommit<S> {
+    fn drop(&mut self) {
+        let _ = self.health.0.compare_exchange(
+            PersistenceStatus::Committing as u8,
+            PersistenceStatus::Poisoned as u8,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+        self.reads.settle_commit(self.generation, self.target);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod lifecycle_tests {
+    use super::*;
+    use crate::test_fixtures::config;
+    use ratahq_store::InMemoryStore;
+    use std::sync::atomic::AtomicUsize;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct CountingWaker(AtomicUsize);
+
+    impl Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn counting_waker() -> (Arc<CountingWaker>, Waker) {
+        let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        (Arc::clone(&counter), Waker::from(counter))
+    }
+
+    fn wakes(counter: &CountingWaker) -> usize {
+        counter.0.load(Ordering::SeqCst)
+    }
+
+    fn poll(wait: &mut SettlementWait, waker: &Waker) -> Poll<CommitOutcome> {
+        std::pin::Pin::new(wait).poll(&mut Context::from_waker(waker))
+    }
+
+    async fn started() -> PersistedService<InMemoryStore> {
+        PersistedService::start(config(), InMemoryStore::new())
+            .await
+            .unwrap()
+    }
+
+    /// What a reader whose fetch observed the active `target` captures under the write lock.
+    fn capture(service: &PersistedService<InMemoryStore>, target: u64) -> Arc<CommitSettlement> {
+        let mut publication = service.reads.publication_mut();
+        let commit = publication
+            .committing
+            .as_mut()
+            .filter(|commit| commit.target == SnapshotRevision(target))
+            .unwrap();
+        Arc::clone(
+            commit
+                .settlement
+                .get_or_insert_with(|| Arc::new(CommitSettlement::new())),
+        )
+    }
+
+    /// The acknowledged-install tail: revision, publication, then readiness.
+    fn publish(service: &mut PersistedService<InMemoryStore>, revision: u64) {
+        service.revision = Some(SnapshotRevision(revision));
+        service.publish_read_authority();
+        service.clear_poisoned();
+    }
+
+    #[tokio::test]
+    async fn commit_guard_drop_only_poisons_an_unresolved_commit() {
+        let mut service = started().await;
+        let observer = service.health();
+        assert_eq!(observer.status(), PersistenceStatus::Ready);
+
+        let guard = service.begin_commit(SnapshotRevision(1)).unwrap();
+        assert_eq!(observer.status(), PersistenceStatus::Committing);
+        // Successful installation publishes Ready before the guard leaves scope.
+        publish(&mut service, 1);
+        drop(guard);
+        assert_eq!(observer.status(), PersistenceStatus::Ready);
+        assert!(service.reads.publication().committing.is_none());
+
+        let guard = service.begin_commit(SnapshotRevision(2)).unwrap();
+        assert_eq!(observer.status(), PersistenceStatus::Committing);
+        drop(guard);
+        assert_eq!(observer.status(), PersistenceStatus::Poisoned);
+        assert!(service.reads.publication().committing.is_none());
+        drop(service.begin_commit(SnapshotRevision(2)).unwrap());
+        assert_eq!(observer.status(), PersistenceStatus::Poisoned);
+        assert_eq!(service.reads.publication().generation, 3);
+    }
+
+    #[tokio::test]
+    async fn publication_settled_before_the_first_poll_is_terminal_without_registration() {
+        let mut service = started().await;
+        let guard = service.begin_commit(SnapshotRevision(1)).unwrap();
+        let settlement = capture(&service, 1);
+        publish(&mut service, 1);
+        drop(guard);
+        let (counter, waker) = counting_waker();
+        let mut wait = SettlementWait::new(Arc::clone(&settlement));
+        assert_eq!(
+            poll(&mut wait, &waker),
+            Poll::Ready(CommitOutcome::Published)
+        );
+        assert_eq!(wakes(&counter), 0);
+        assert_eq!(settlement.waiter_slots(), 0);
+    }
+
+    #[tokio::test]
+    async fn publication_immediately_after_registration_wakes_the_waiter() {
+        let mut service = started().await;
+        let guard = service.begin_commit(SnapshotRevision(1)).unwrap();
+        let settlement = capture(&service, 1);
+        let (counter, waker) = counting_waker();
+        let mut wait = SettlementWait::new(Arc::clone(&settlement));
+        assert_eq!(poll(&mut wait, &waker), Poll::Pending);
+        // Re-polling with an equivalent waker neither duplicates nor wakes it.
+        assert_eq!(poll(&mut wait, &waker), Poll::Pending);
+        assert_eq!(settlement.live_waiters(), 1);
+        publish(&mut service, 1);
+        // Publication alone does not settle; the generation settles when its guard drops.
+        assert_eq!(wakes(&counter), 0);
+        drop(guard);
+        assert_eq!(wakes(&counter), 1);
+        assert_eq!(
+            poll(&mut wait, &waker),
+            Poll::Ready(CommitOutcome::Published)
+        );
+        assert_eq!(settlement.waiter_slots(), 0);
+        assert_eq!(service.health().status(), PersistenceStatus::Ready);
+    }
+
+    #[tokio::test]
+    async fn waiters_share_one_generation_and_cancellation_releases_slots() {
+        let service = started().await;
+        let guard = service.begin_commit(SnapshotRevision(1)).unwrap();
+        let settlement = capture(&service, 1);
+        assert!(Arc::ptr_eq(&settlement, &capture(&service, 1)));
+        let wakers: Vec<_> = (0..4).map(|_| counting_waker()).collect();
+        let mut waits: Vec<_> = (0..3)
+            .map(|_| SettlementWait::new(Arc::clone(&settlement)))
+            .collect();
+        for (wait, (_, waker)) in waits.iter_mut().zip(&wakers) {
+            assert_eq!(poll(wait, waker), Poll::Pending);
+        }
+        assert_eq!(settlement.live_waiters(), 3);
+
+        // Cancel the middle waiter: its slot is vacated, not leaked, and then reused.
+        drop(waits.remove(1));
+        assert_eq!(settlement.live_waiters(), 2);
+        assert_eq!(settlement.waiter_slots(), 3);
+        let mut reused = SettlementWait::new(Arc::clone(&settlement));
+        assert_eq!(poll(&mut reused, &wakers[3].1), Poll::Pending);
+        assert_eq!(settlement.waiter_slots(), 3);
+        // Cancelling the last slot trims trailing vacancies.
+        drop(waits.pop());
+        assert_eq!(settlement.live_waiters(), 2);
+        assert_eq!(settlement.waiter_slots(), 2);
+        // A moved task replaces its waker; only the latest one is woken.
+        assert_eq!(poll(&mut waits[0], &wakers[2].1), Poll::Pending);
+        assert_eq!(settlement.live_waiters(), 2);
+
+        // An unresolved generation that drops poisons and wakes its live waiters once.
+        drop(guard);
+        assert_eq!(service.health().status(), PersistenceStatus::Poisoned);
+        let counts: Vec<_> = wakers.iter().map(|(counter, _)| wakes(counter)).collect();
+        assert_eq!(counts, [0, 0, 1, 1]);
+        assert_eq!(
+            poll(&mut waits[0], &wakers[2].1),
+            Poll::Ready(CommitOutcome::Unpublished)
+        );
+        assert_eq!(
+            poll(&mut reused, &wakers[3].1),
+            Poll::Ready(CommitOutcome::Unpublished)
+        );
+        assert_eq!(settlement.waiter_slots(), 0);
+    }
+
+    #[tokio::test]
+    async fn no_op_and_proven_safe_failures_settle_unpublished_without_poison() {
+        let mut service = started().await;
+        let guard = service.begin_commit(SnapshotRevision(1)).unwrap();
+        publish(&mut service, 1);
+        drop(guard);
+
+        // An unchanged-revision write clears health without publishing its target.
+        let guard = service.begin_commit(SnapshotRevision(2)).unwrap();
+        let no_op = capture(&service, 2);
+        let (counter, waker) = counting_waker();
+        let mut wait = SettlementWait::new(Arc::clone(&no_op));
+        assert_eq!(poll(&mut wait, &waker), Poll::Pending);
+        service.clear_poisoned();
+        drop(guard);
+        assert_eq!(wakes(&counter), 1);
+        assert_eq!(
+            poll(&mut wait, &waker),
+            Poll::Ready(CommitOutcome::Unpublished)
+        );
+        assert_eq!(service.health().status(), PersistenceStatus::Ready);
+
+        // A proven-absent write restores readiness, and its readers still refuse.
+        let guard = service.begin_commit(SnapshotRevision(2)).unwrap();
+        let failed = capture(&service, 2);
+        let mut failed_wait = SettlementWait::new(Arc::clone(&failed));
+        assert_eq!(poll(&mut failed_wait, &waker), Poll::Pending);
+        let _ = service.settle_failed_write(ServiceError::PersistenceRetryable {
+            detail: "proven absent".to_owned(),
+        });
+        drop(guard);
+        assert_eq!(service.health().status(), PersistenceStatus::Ready);
+        assert_eq!(
+            poll(&mut failed_wait, &waker),
+            Poll::Ready(CommitOutcome::Unpublished)
+        );
+
+        // A same-target retry is a new generation: it cannot rescue the failed one.
+        let guard = service.begin_commit(SnapshotRevision(2)).unwrap();
+        let retry = capture(&service, 2);
+        assert!(!Arc::ptr_eq(&failed, &retry));
+        publish(&mut service, 2);
+        drop(guard);
+        assert_eq!(
+            poll(&mut failed_wait, &waker),
+            Poll::Ready(CommitOutcome::Unpublished)
+        );
+        assert_eq!(
+            poll(&mut SettlementWait::new(retry), &waker),
+            Poll::Ready(CommitOutcome::Published)
+        );
+        assert_eq!(service.reads.publication().generation, 4);
+    }
+
+    #[tokio::test]
+    async fn exhausted_generations_refuse_before_entering_the_commit_window() {
+        let service = started().await;
+        service.reads.publication_mut().generation = u64::MAX;
+        assert!(matches!(
+            service.begin_commit(SnapshotRevision(1)),
+            Err(ServiceError::PersistenceFailed { .. })
+        ));
+        assert_eq!(service.health().status(), PersistenceStatus::Ready);
+        assert!(service.reads.publication().committing.is_none());
+    }
+}
+
+impl<S: Store> std::fmt::Debug for PersistedService<S> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PersistedService")
+            .field("operator", &self.operator)
+            .field("revision", &self.revision)
+            .field("health", &self.health.status())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S: Store> PersistedService<S> {
+    /// Start a service, restoring its complete sealed state if one was written before.
+    ///
+    /// An absent snapshot starts a fresh service requiring genesis. A snapshot that fails to
+    /// verify or revalidate refuses: starting empty because durable state looked wrong would
+    /// silently discard every registered application and free every tombstoned identifier for
+    /// reuse, which is the one outcome the registry contract calls release-blocking.
+    pub async fn start(config: ServiceConfig, store: S) -> Result<Self, ServiceError> {
+        let operator = config.operator.clone();
+        let genesis_approval = config.local_genesis_approval.clone();
+
+        let complete = store
+            .get_service_snapshot(&operator)
+            .await
+            .map_err(|error| ServiceError::DurableStateUnreadable {
+                detail: error.to_string(),
+            })?;
+        if let Some(stored) = complete {
+            let sealed =
+                crate::service::SealedServiceState::from_bytes(&stored.snapshot.snapshot_bytes)?;
+            let service = RataHqService::restore_sealed(config, &sealed, stored.revision)?;
+            service.core.verify_contribution_chain_head(
+                load_contribution_chain_head(&store, &operator)
+                    .await?
+                    .as_ref(),
+            )?;
+            // Live memory is the decode of the stored state. Reuse it as the staging checkpoint
+            // only if resealing that decode reproduces it exactly, which is what staging from
+            // a fresh checkpoint seal would otherwise have produced.
+            let checkpoint = service
+                .seal(stored.revision)
+                .is_ok_and(|resealed| resealed == sealed)
+                .then_some(sealed);
+            let store = Arc::new(store);
+            let health = PersistenceHealth::new();
+            let reads = ReadAuthorityHandle::new(Arc::new(ReadAuthority {
+                core: service.core.clone(),
+                store: Arc::clone(&store),
+                operator: operator.clone(),
+                revision: Some(stored.revision),
+                health: health.clone(),
+                projection_fetches: Arc::new(ProjectionFetchCoalescer::default()),
+            }));
+            return Ok(Self {
+                service,
+                store,
+                operator,
+                revision: Some(stored.revision),
+                checkpoint,
+                genesis_approval,
+                health,
+                reads,
+                #[cfg(test)]
+                reference_staging: false,
+            });
+        }
+
+        if load_contribution_chain_head(&store, &operator)
+            .await?
+            .is_some()
+        {
+            return Err(ServiceError::StartRefused {
+                detail: "contribution records exist without a complete service snapshot".to_owned(),
+            });
+        }
+
+        let service = RataHqService::start(config)?;
+        let store = Arc::new(store);
+        let health = PersistenceHealth::new();
+        let reads = ReadAuthorityHandle::new(Arc::new(ReadAuthority {
+            core: service.core.clone(),
+            store: Arc::clone(&store),
+            operator: operator.clone(),
+            revision: None,
+            health: health.clone(),
+            projection_fetches: Arc::new(ProjectionFetchCoalescer::default()),
+        }));
+
+        Ok(Self {
+            service,
+            store,
+            operator,
+            revision: None,
+            checkpoint: None,
+            genesis_approval,
+            health,
+            reads,
+            #[cfg(test)]
+            reference_staging: false,
+        })
+    }
+
+    /// Load the last durably installed authority without the owning service mutex.
+    pub fn read_authority(&self) -> Arc<ReadAuthority<S>> {
+        self.reads.read_authority()
+    }
+
+    /// Retain a loader that independently refreshes authority for each read phase.
+    pub fn read_authority_handle(&self) -> ReadAuthorityHandle<S> {
+        self.reads.clone()
+    }
+
+    fn publish_read_authority(&self) {
+        let next = Arc::new(ReadAuthority {
+            core: self.service.core.clone(),
+            store: Arc::clone(&self.store),
+            operator: self.operator.clone(),
+            revision: self.revision,
+            health: self.health.clone(),
+            projection_fetches: Arc::new(ProjectionFetchCoalescer::default()),
+        });
+        let previous = {
+            let mut publication = self.reads.publication_mut();
+            std::mem::replace(&mut publication.authority, next)
+        };
+        drop(previous);
+    }
+
+    /// Read-only access to the service. Available even when poisoned: reading state that is
+    /// about to be discarded is how an operator works out what was lost.
+    pub fn service(&self) -> &RataHqService {
+        &self.service
+    }
+
+    /// Return the service-held MAC key used by the API adapter to authenticate opaque history
+    /// cursors. It remains derived from deployment custody and is never persisted or exposed on
+    /// the wire; replicas with the same custody can therefore share pagination cursors.
+    pub fn consumer_history_cursor_mac(&self) -> crate::custody::ConsumerHistoryCursorMac {
+        self.service.consumer_history_cursor_mac()
+    }
+
+    /// Whether business operations must refuse, including while a commit is unresolved.
+    pub fn is_poisoned(&self) -> bool {
+        self.health.status() != PersistenceStatus::Ready
+    }
+
+    /// Shared, read-only lifecycle observation without taking the service lock.
+    pub fn health(&self) -> PersistenceHealth {
+        self.health.clone()
+    }
+
+    /// Enter the unresolved write window for the sealed `target` revision; only successful
+    /// installation restores readiness. The generation is registered before health changes,
+    /// so an exhausted counter refuses without starting a write.
+    fn begin_commit(&self, target: SnapshotRevision) -> Result<InFlightCommit<S>, ServiceError> {
+        let (generation, displaced) = self.reads.register_commit(target)?;
+        if let Some(displaced) = displaced {
+            displaced.settle(CommitOutcome::Unpublished);
+        }
+        self.health
+            .0
+            .store(PersistenceStatus::Committing as u8, Ordering::SeqCst);
+        Ok(InFlightCommit {
+            health: self.health(),
+            reads: self.reads.clone(),
+            generation,
+            target,
+        })
+    }
+
+    fn ensure_not_poisoned(&self) -> Result<(), ServiceError> {
+        if self.is_poisoned() {
+            Err(ServiceError::Poisoned)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn mark_poisoned(&self) {
+        self.health
+            .0
+            .store(PersistenceStatus::Poisoned as u8, Ordering::SeqCst);
+    }
+
+    fn clear_poisoned(&self) {
+        self.health
+            .0
+            .store(PersistenceStatus::Ready as u8, Ordering::SeqCst);
+    }
+
+    /// Leave the unresolved write window after a failed durable write.
+    ///
+    /// [`ServiceError::PersistenceRetryable`] and the store's explicit idempotency conflict —
+    /// both proven pre-commit refusals — restore readiness. The candidate was staged on a
+    /// checkpointed service and never installed, and `self.revision` was not advanced, so live
+    /// memory is exactly the pre-command durable state. Every other failure is left to the
+    /// in-flight guard, which poisons.
+    fn settle_failed_write(&self, error: ServiceError) -> ServiceError {
+        let safe_idempotency_conflict = matches!(
+            error,
+            ServiceError::ConsumerRefused {
+                code: "idempotency-conflict",
+                ..
+            }
+        );
+        if matches!(error, ServiceError::PersistenceRetryable { .. }) || safe_idempotency_conflict {
+            self.clear_poisoned();
+        }
+        error
+    }
+
+    /// Profile-only: force every command through the original checkpoint staging path.
+    #[cfg(all(test, ratahq_write_path_profile))]
+    pub(crate) fn set_reference_staging(&mut self, reference: bool) {
+        self.reference_staging = reference;
+    }
+
+    /// The durable revision this service last saw.
+    pub fn revision(&self) -> Option<SnapshotRevision> {
+        self.revision
+    }
+
+    /// Seal the whole service state, anchored to the durable revision this service last saw.
+    ///
+    /// Refuses before any durable write has happened: a seal with no revision would be a
+    /// freshness anchor that does not exist, and restoring it could never be checked against a
+    /// current store revision. There is no revision-less seal.
+    pub fn seal_state(&self) -> Result<crate::service::SealedServiceState, ServiceError> {
+        let revision = self.revision.ok_or_else(|| ServiceError::StartRefused {
+            detail: "no durable revision has been read or written yet, so the seal has no \
+                     freshness anchor to bind"
+                .to_owned(),
+        })?;
+        self.service.seal(revision)
+    }
+
+    /// Restore a whole sealed service state, checking it against the store's OWN current
+    /// revision.
+    ///
+    /// Restores are fresh when the store is reachable and the revision is current. This is the
+    /// caller that reads the revision: it asks the store for the operator's current snapshot
+    /// and hands that revision to [`crate::service::RataHqService::restore_sealed_with_chain_head`]. An
+    /// unreachable store fails that read and refuses with
+    /// [`ServiceError::DurableStateUnreadable`] — it never falls back to skipping the
+    /// comparison. A store that holds no snapshot has no current revision for the sealed state
+    /// to match, and refuses as [`ServiceError::StaleSealedState`].
+    ///
+    /// The returned service is the restored one; nothing is written to the store here.
+    pub async fn restore_sealed_state(
+        config: ServiceConfig,
+        store: &S,
+        sealed: &crate::service::SealedServiceState,
+    ) -> Result<RataHqService, ServiceError> {
+        let operator = config.operator.clone();
+        let stored = store
+            .get_service_snapshot(&operator)
+            .await
+            .map_err(|error| ServiceError::DurableStateUnreadable {
+                detail: format!(
+                    "the store could not be reached to establish the current revision for a \
+                     sealed-state restore: {error}"
+                ),
+            })?;
+        if stored.is_none()
+            && load_contribution_chain_head(store, &operator)
+                .await?
+                .is_some()
+        {
+            return Err(ServiceError::StartRefused {
+                detail: "contribution records exist without a complete service snapshot".to_owned(),
+            });
+        }
+        let current_revision = stored
+            .ok_or_else(|| ServiceError::StaleSealedState {
+                detail: format!(
+                    "sealed at revision {} but the store holds no complete snapshot for this \
+                     operator, so no revision is current",
+                    sealed.revision
+                ),
+            })?
+            .revision;
+        let service = RataHqService::restore_sealed(config, sealed, current_revision)?;
+        service.core.verify_contribution_chain_head(
+            load_contribution_chain_head(store, &operator)
+                .await?
+                .as_ref(),
+        )?;
+        Ok(service)
+    }
+
+    /// Publish the exact locally approved epoch-one registry plan and return its durable receipt.
+    ///
+    /// Startup must have fixed a [`LocalGenesisApproval`] whose attempt and canonical complete-
+    /// plan digest exactly match this call. Only after that comparison succeeds is the private,
+    /// invocation-local capability minted and synchronously consumed. The approval is local
+    /// operator configuration; it is not external custody or an independent governance proof.
+    ///
+    /// `now` is supplied by the caller and is used only as an evaluation value for plan and
+    /// credential boundaries. This local service samples no wall clock and does not claim that
+    /// the supplied value is trusted; deployment must provide that trust.
+    ///
+    /// The registry transition is staged on a detached clone and sealed with every other service
+    /// component at revision 1. The write or exact readback must return that same revision.
+    /// The original receipt remains stable across later writes and restart.
+    ///
+    /// The live service is
+    /// updated only after the store acknowledges the write or exact-byte readback proves it.
+    /// The instance enters Committing before the first store await, so cancellation cannot leave an
+    /// apparently healthy service whose durable outcome is unknown.
+    pub async fn genesis(
+        &mut self,
+        plan: GenesisRegistryPlan,
+        attempt: AttemptId,
+        now: UnixSeconds,
+    ) -> Result<DurableGenesisReceipt, ServiceError> {
+        self.ensure_not_poisoned()?;
+
+        let plan_digest = plan.canonical_digest()?;
+        let capability = self.approve_genesis(&attempt, &plan_digest)?;
+        let publication_revision = self.genesis_publication_revision()?;
+        let (candidate, owner, already_completed) =
+            self.stage_genesis_candidate(plan, attempt, now, publication_revision, capability)?;
+
+        if already_completed {
+            return Ok(DurableGenesisReceipt {
+                owner,
+                publication_revision,
+            });
+        }
+
+        let sealed = match self
+            .service
+            .core
+            .seal_with_registry(&candidate, publication_revision)
+        {
+            Ok(sealed) => sealed,
+            Err(error) => {
+                // Checked genesis plans are bounded/serializable and the current in-process
+                // Ed25519 signer is infallible, so this is a defensive boundary rather than a
+                // runtime-reachable fault today. Keep the safe disposition if either changes.
+                self.mark_poisoned();
+                return Err(ServiceError::PersistenceFailed {
+                    detail: format!(
+                        "the staged complete genesis state could not be sealed: {error}"
+                    ),
+                });
+            }
+        };
+        let stored = SealedServiceSnapshot {
+            snapshot_bytes: sealed.to_bytes()?,
+        };
+        ratahq_store::check_sealed_service_snapshot(&stored).map_err(|error| {
+            ServiceError::PersistenceFailed {
+                detail: format!("complete genesis state exceeds the publication budget: {error}"),
+            }
+        })?;
+
+        // Deliberately before the first await. Dropping this future at any persistence await
+        // leaves the detached candidate uninstalled and this instance stopped.
+        let _in_flight = self.begin_commit(publication_revision)?;
+        let revision = self
+            .persist_exact_service_snapshot(&stored)
+            .await
+            .map_err(|error| self.settle_failed_write(error))?;
+        if revision != publication_revision {
+            return Err(ServiceError::GenesisPublicationRevisionMismatch {
+                expected: publication_revision,
+                found: revision,
+            });
+        }
+
+        self.service
+            .install_sealed_candidate(&sealed, publication_revision)?;
+        self.revision = Some(revision);
+        self.checkpoint = Some(sealed);
+        self.publish_read_authority();
+        self.clear_poisoned();
+        Ok(DurableGenesisReceipt {
+            owner,
+            publication_revision: revision,
+        })
+    }
+
+    fn stage_genesis_candidate(
+        &self,
+        plan: GenesisRegistryPlan,
+        attempt: AttemptId,
+        now: UnixSeconds,
+        publication_revision: SnapshotRevision,
+        capability: GenesisCapability,
+    ) -> Result<
+        (
+            ratahq_tenancy::ApplicationRegistry,
+            GenesisOwnerReceipt,
+            bool,
+        ),
+        ServiceError,
+    > {
+        let plan_digest = plan.canonical_digest()?;
+        capability.consume(&attempt, &plan_digest)?;
+
+        let already_completed = self.service.registry().genesis_disposition().is_some();
+        let mut candidate = self.service.core.registry_checkpoint();
+        let owner = candidate.stage_genesis_registry(GenesisRegistryRequest {
+            plan,
+            attempt,
+            expected_plan_digest: plan_digest,
+            publication_revision: GenesisPublicationRevision::new(publication_revision.0)?,
+            now,
+        })?;
+        Ok((candidate, owner, already_completed))
+    }
+
+    /// Validate local startup intent before minting the private invocation capability.
+    fn approve_genesis(
+        &self,
+        attempt: &AttemptId,
+        plan_digest: &GenesisPlanDigest,
+    ) -> Result<GenesisCapability, ServiceError> {
+        let approval = self
+            .genesis_approval
+            .as_ref()
+            .ok_or(ServiceError::GenesisApprovalMissing)?;
+        if approval.attempt() != attempt || approval.plan_digest() != plan_digest {
+            return Err(ServiceError::GenesisApprovalMismatch);
+        }
+        Ok(GenesisCapability::issue(
+            attempt.clone(),
+            plan_digest.clone(),
+        ))
+    }
+
+    /// Genesis creates revision 1 only; completed dispositions retain their original revision
+    /// for idempotent replay after later writes or restart.
+    fn genesis_publication_revision(&self) -> Result<SnapshotRevision, ServiceError> {
+        if let Some(disposition) = self.service.registry().genesis_disposition() {
+            return Ok(SnapshotRevision(disposition.publication_revision().get()));
+        }
+        match self.revision {
+            None => Ok(SnapshotRevision(1)),
+            Some(_) => Err(ServiceError::GenesisRequired),
+        }
+    }
+
+    /// Run one command, then make its effect durable.
+    ///
+    /// A command that refuses changes nothing, so nothing is written and the service is not
+    /// poisoned: only a command that took effect can leave memory ahead of the store.
+    /// A fresh service must cross typed genesis before ordinary durable commands.
+    /// Cheap read-only filter for a token exchange, run under the caller's lock before
+    /// [`Self::commit`] stages the exchange. It refuses exactly where the staged exchange would
+    /// (readiness, registration, serving state, assertion) without sealing state; success
+    /// authorizes nothing and the committed exchange repeats every check.
+    pub fn preverify_client_assertion(
+        &self,
+        request: crate::client_auth::ClientAssertionRequest<'_>,
+        now: u64,
+    ) -> Result<(), ServiceError> {
+        self.ensure_command_ready()?;
+        self.service.preverify_client_assertion(request, now)
+    }
+
+    /// Token issuance repeats authentication inside the durable command. Only a
+    /// configured management grant may use the recovery reserve, so a full ordinary
+    /// budget cannot prevent an operator from obtaining a token to revoke authority.
+    pub async fn exchange_client_assertion(
+        &mut self,
+        request: crate::client_auth::ClientAssertionRequest<'_>,
+        entropy: crate::client_auth::TokenEntropy,
+        now: u64,
+    ) -> Result<crate::client_auth::TokenOutcome, ServiceError> {
+        self.preverify_client_assertion(request.clone(), now)?;
+        let management = self
+            .service
+            .core
+            .client_authority()
+            .grant(request.client_id)
+            .is_some_and(|grant| {
+                grant
+                    .scopes
+                    .iter()
+                    .any(|scope| scope == crate::consumer::MANAGEMENT_SCOPE)
+            });
+        let limit = if management {
+            crate::snapshot_capacity::MAX_AUTHORITY_BYTES
+        } else {
+            crate::snapshot_capacity::NORMAL_AUTHORITY_BYTES
+        };
+        self.run_with_capacity(limit, |owner| {
+            owner.exchange_client_assertion(request, entropy, now)
+        })
+        .await
+    }
+
+    pub async fn commit<Outcome>(
+        &mut self,
+        command: impl FnOnce(&mut RataHqService) -> Result<Outcome, ServiceError>,
+    ) -> Result<Outcome, ServiceError> {
+        self.ensure_command_ready()?;
+        self.run(command).await
+    }
+
+    /// Trusted in-process recovery/revocation only. This reserve is not available to
+    /// normal HTTP admission; all authority checks inside the command still apply.
+    pub async fn commit_recovery<Outcome>(
+        &mut self,
+        command: impl FnOnce(&mut RataHqService) -> Result<Outcome, ServiceError>,
+    ) -> Result<Outcome, ServiceError> {
+        self.ensure_command_ready()?;
+        self.run_with_capacity(crate::snapshot_capacity::MAX_AUTHORITY_BYTES, command)
+            .await
+    }
+
+    fn ensure_command_ready(&self) -> Result<(), ServiceError> {
+        self.ensure_not_poisoned()?;
+        if self.service.registry().requires_genesis() {
+            return Err(ServiceError::GenesisRequired);
+        }
+        Ok(())
+    }
+
+    pub async fn onboard_workload(
+        &mut self,
+        presented_token: &str,
+        command: ManagementOnboardingCommand,
+        now: u64,
+    ) -> Result<OperationView<OnboardingResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let prepared = self
+            .service
+            .core
+            .prepare_onboarding(presented_token, command, now)?;
+        self.run_consumer_operation(prepared, now, RataHqService::onboard_workload)
+            .await
+    }
+
+    pub async fn file_registration_request(
+        &mut self,
+        presented_token: &str,
+        command: RegistrationFilingCommand,
+        now: u64,
+    ) -> Result<OperationView<RegistrationFilingResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let prepared =
+            self.service
+                .core
+                .prepare_registration_filing(presented_token, command, now)?;
+        self.run_consumer_operation(prepared, now, RataHqService::file_registration_request)
+            .await
+    }
+
+    pub async fn decide_registration_request(
+        &mut self,
+        presented_token: &str,
+        command: RegistrationDecisionCommand,
+        now: u64,
+    ) -> Result<OperationView<RegistrationDecisionResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let prepared = self.service.core.prepare_registration_decision(
+            presented_token,
+            command.with_operator_principal(self.operator.to_string()),
+            now,
+        )?;
+        if self
+            .service
+            .core
+            .registration_request_for_tenant(
+                &prepared.command().request_id,
+                &prepared.workload().tenant_id,
+                now,
+            )?
+            .is_none()
+        {
+            // Decided requests leave the bounded live queue before their receipts expire.
+            // The archive supplies ownership for replay only; applying a new decision still
+            // requires a live request in the synchronous service.
+            let archive = self
+                .store
+                .get_registration_archive(&self.operator, &prepared.command().request_id)
+                .await
+                .map_err(|error| ServiceError::DurableStateUnreadable {
+                    detail: error.to_string(),
+                })?
+                .ok_or_else(ReadCore::registration_request_not_found)?;
+            ratahq_store::check_registration_archive(&archive).map_err(|error| {
+                ServiceError::DurableStateUnreadable {
+                    detail: error.to_string(),
+                }
+            })?;
+            if archive.operator_principal != self.operator.as_str()
+                || archive.request_id != prepared.command().request_id
+            {
+                return Err(ServiceError::DurableStateUnreadable {
+                    detail: "registration archive identity disagrees with its lookup key"
+                        .to_owned(),
+                });
+            }
+            if archive.scope_tenant_id.as_deref() != Some(&prepared.workload().tenant_id) {
+                return Err(ReadCore::registration_request_not_found());
+            }
+        }
+        self.run_consumer_operation(prepared, now, RataHqService::decide_registration_request)
+            .await
+    }
+
+    pub async fn manage_client_lifecycle(
+        &mut self,
+        presented_token: &str,
+        command: ClientLifecycleCommand,
+        now: u64,
+    ) -> Result<OperationView<ClientLifecycleResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let prepared = self
+            .service
+            .core
+            .prepare_client_lifecycle(presented_token, command, now)?;
+        if let Some(original) = self.existing_consumer_operation(&prepared, now).await? {
+            return Ok(original);
+        }
+        self.commit_recovery(move |service| service.manage_client_lifecycle(prepared, now))
+            .await
+    }
+
+    pub async fn submit_typed_claim(
+        &mut self,
+        presented_token: &str,
+        command: SubmitTypedClaimCommand,
+        now: u64,
+    ) -> Result<OperationView<TypedClaimResult>, ServiceError> {
+        #[cfg(ratahq_write_path_profile)]
+        let mut timing = crate::write_timing::WriteTiming::start("typed-claim");
+        self.ensure_command_ready()?;
+        let prepared = self
+            .service
+            .core
+            .prepare_typed_claim(presented_token, command, now)?;
+        let claim_key = contribution_key(prepared.workload(), &prepared.command().claim.claim_id);
+        let subject_key = contribution_key(
+            prepared.workload(),
+            &prepared.command().claim.envelope.subject,
+        );
+        // The receipt lookup and the two claim lookups are independent read-only SELECTs.
+        // They run concurrently so a claim submission holds the single-writer service lock
+        // for one store round-trip instead of two. Precedence is unchanged: a receipt-lookup
+        // failure or an existing receipt decides the request before any claim-lookup
+        // outcome is consulted, and a claim-lookup failure wins over a subject-lookup
+        // failure, exactly as the previous sequential awaits produced. A claim lookup that
+        // was not needed only costs a read.
+        #[cfg(ratahq_write_path_profile)]
+        timing.mark("prepare");
+        let writer_reads = self.store.writer_routed();
+        let (existing, (claim_outcome, subject_outcome)) = join_reads(
+            self.existing_consumer_operation(&prepared, now),
+            join_reads(
+                writer_reads.latest_contribution_record(
+                    &self.operator,
+                    ContributionRecordKind::Claim,
+                    &claim_key,
+                ),
+                writer_reads.first_contribution_record_in_scope(
+                    &self.operator,
+                    ContributionRecordKind::Claim,
+                    &subject_key,
+                ),
+            ),
+        )
+        .await;
+        #[cfg(ratahq_write_path_profile)]
+        timing.mark("pre-read");
+        if let Some(original) = existing? {
+            return Ok(original);
+        }
+        let claim = claim_outcome.map_err(|error| ServiceError::DurableStateUnreadable {
+            detail: error.to_string(),
+        })?;
+        let first_subject_claim =
+            subject_outcome.map_err(|error| ServiceError::DurableStateUnreadable {
+                detail: error.to_string(),
+            })?;
+        let rows = TypedClaimRows {
+            claim_key,
+            subject_key,
+            claim,
+            first_subject_claim,
+        };
+        self.run(move |service| service.submit_typed_claim(prepared, rows, now))
+            .await
+    }
+
+    pub async fn submit_contribution_lifecycle_event(
+        &mut self,
+        presented_token: &str,
+        command: SubmitLifecycleEventCommand,
+        now: u64,
+    ) -> Result<OperationView<LifecycleEventResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let prepared = self.service.core.prepare_contribution_lifecycle_event(
+            presented_token,
+            command,
+            now,
+        )?;
+        let claim_key = contribution_key(
+            prepared.workload(),
+            &prepared.command().event.target_claim_id,
+        );
+        let event_key = contribution_key(prepared.workload(), &prepared.command().event.event_id);
+        let replacement_key = (prepared.command().event.kind
+            == crate::consumer::ContributionLifecycleKind::Supersession)
+            .then(|| {
+                prepared
+                    .command()
+                    .event
+                    .replacement_claim_id
+                    .as_deref()
+                    .map(|replacement_id| contribution_key(prepared.workload(), replacement_id))
+            })
+            .flatten();
+        // Overlap independent probes while holding the single-writer service lock. A
+        // supersession issues four probes against the three-connection writer pool, so
+        // bounded queueing can require a second round trip. Error precedence remains:
+        // receipt, target claim, event (when claim exists), then replacement (when the
+        // claim exists and event is absent).
+        let writer_reads = self.store.writer_routed();
+        let (existing, (claim_outcome, (event_outcome, replacement_outcome))) = join_reads(
+            self.existing_consumer_operation(&prepared, now),
+            join_reads(
+                writer_reads.latest_contribution_record(
+                    &self.operator,
+                    ContributionRecordKind::Claim,
+                    &claim_key,
+                ),
+                join_reads(
+                    writer_reads.latest_contribution_record(
+                        &self.operator,
+                        ContributionRecordKind::Event,
+                        &event_key,
+                    ),
+                    async {
+                        match &replacement_key {
+                            Some(key) => Some(
+                                writer_reads
+                                    .latest_contribution_record(
+                                        &self.operator,
+                                        ContributionRecordKind::Claim,
+                                        key,
+                                    )
+                                    .await,
+                            ),
+                            None => None,
+                        }
+                    },
+                ),
+            ),
+        )
+        .await;
+        if let Some(original) = existing? {
+            return Ok(original);
+        }
+        let claim = claim_outcome.map_err(|error| ServiceError::DurableStateUnreadable {
+            detail: error.to_string(),
+        })?;
+        let event = if claim.is_some() {
+            event_outcome.map_err(|error| ServiceError::DurableStateUnreadable {
+                detail: error.to_string(),
+            })?
+        } else {
+            None
+        };
+        let replacement_claim = if claim.is_some() && event.is_none() {
+            match replacement_outcome {
+                Some(outcome) => outcome.map_err(|error| ServiceError::DurableStateUnreadable {
+                    detail: error.to_string(),
+                })?,
+                None => None,
+            }
+        } else {
+            None
+        };
+        let rows = LifecycleEventRows {
+            claim_key,
+            event_key,
+            claim,
+            event,
+            replacement_claim,
+        };
+        self.run(move |service| service.submit_contribution_lifecycle_event(prepared, rows, now))
+            .await
+    }
+
+    pub async fn register_owner_presentation_grant(
+        &mut self,
+        presented_token: &str,
+        command: crate::consumer::RegisterOwnerPresentationGrantCommand,
+        now: u64,
+    ) -> Result<OperationView<crate::consumer::OwnerPresentationGrantResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let prepared =
+            self.service
+                .core
+                .prepare_owner_presentation_grant(presented_token, command, now)?;
+        self.run_consumer_operation(
+            prepared,
+            now,
+            RataHqService::register_owner_presentation_grant,
+        )
+        .await
+    }
+
+    pub async fn withdraw_owner_presentation_grant(
+        &mut self,
+        presented_token: &str,
+        command: crate::consumer::WithdrawOwnerPresentationGrantCommand,
+        now: u64,
+    ) -> Result<OperationView<crate::consumer::OwnerPresentationGrantWithdrawResult>, ServiceError>
+    {
+        self.ensure_command_ready()?;
+        let prepared = self
+            .service
+            .core
+            .prepare_owner_presentation_grant_withdraw(presented_token, command, now)?;
+        self.run_consumer_operation(
+            prepared,
+            now,
+            RataHqService::withdraw_owner_presentation_grant,
+        )
+        .await
+    }
+
+    pub async fn supersede_owner_presentation_grant(
+        &mut self,
+        presented_token: &str,
+        command: crate::consumer::SupersedeOwnerPresentationGrantCommand,
+        now: u64,
+    ) -> Result<OperationView<crate::consumer::OwnerPresentationGrantSupersededResult>, ServiceError>
+    {
+        self.ensure_command_ready()?;
+        let prepared = self
+            .service
+            .core
+            .prepare_owner_presentation_grant_supersede(presented_token, command, now)?;
+        self.run_consumer_operation(
+            prepared,
+            now,
+            RataHqService::supersede_owner_presentation_grant,
+        )
+        .await
+    }
+
+    pub async fn narrow_owner_presentation_grant(
+        &mut self,
+        presented_token: &str,
+        command: crate::consumer::NarrowOwnerPresentationGrantCommand,
+        now: u64,
+    ) -> Result<OperationView<crate::consumer::OwnerPresentationGrantNarrowedResult>, ServiceError>
+    {
+        self.ensure_command_ready()?;
+        let prepared = self.service.core.prepare_owner_presentation_grant_narrow(
+            presented_token,
+            command,
+            now,
+        )?;
+        self.run_consumer_operation(
+            prepared,
+            now,
+            RataHqService::narrow_owner_presentation_grant,
+        )
+        .await
+    }
+
+    /// Lookup is read-only: cancellation here cannot leave an unpublished mutation. Only an
+    /// absent receipt enters run(), whose write guard starts before its first store-write await.
+    async fn run_consumer_operation<C: serde::Serialize, T: serde::de::DeserializeOwned>(
+        &mut self,
+        prepared: PreparedConsumerOperation<C>,
+        now: u64,
+        apply: impl FnOnce(
+            &mut RataHqService,
+            PreparedConsumerOperation<C>,
+            u64,
+        ) -> Result<OperationView<T>, ServiceError>,
+    ) -> Result<OperationView<T>, ServiceError> {
+        if let Some(original) = self.existing_consumer_operation(&prepared, now).await? {
+            return Ok(original);
+        }
+        self.run(move |service| apply(service, prepared, now)).await
+    }
+
+    async fn existing_consumer_operation<C: serde::Serialize, T: serde::de::DeserializeOwned>(
+        &self,
+        prepared: &PreparedConsumerOperation<C>,
+        now: u64,
+    ) -> Result<Option<OperationView<T>>, ServiceError> {
+        let replay_cutoff = self
+            .service
+            .core
+            .client_authority()
+            .operation_replay_cutoff(now)?;
+        if let Some(original) = self
+            .store
+            .get_operation(&self.operator, prepared.key())
+            .await
+            .map_err(|error| ServiceError::DurableStateUnreadable {
+                detail: error.to_string(),
+            })?
+            // An expired row the amortized purge has not reached yet neither replays nor
+            // conflicts: the store releases its lookup key on the commit, so a changed semantic
+            // generation proceeds as new. An exact semantic retry still collides with its
+            // retained history identity and is refused before publication.
+            .filter(|original| original.created_at_unix_seconds >= replay_cutoff)
+        {
+            let same_registration_retry =
+                prepared.key().operation_kind.starts_with("registration-")
+                    && prepared.fingerprint_with_created_at(original.created_at_unix_seconds)?
+                        == original.semantic_fingerprint_sha256;
+            if original.semantic_fingerprint_sha256 != prepared.fingerprint()
+                && !same_registration_retry
+            {
+                return Err(ServiceError::ConsumerRefused {
+                    code: "idempotency-conflict",
+                    detail: "the operation key already names different meaning".to_owned(),
+                });
+            }
+            return crate::consumer::decode_operation_view(original.result_bytes).map(Some);
+        }
+        Ok(None)
+    }
+
+    async fn run<Outcome>(
+        &mut self,
+        command: impl FnOnce(&mut RataHqService) -> Result<Outcome, ServiceError>,
+    ) -> Result<Outcome, ServiceError> {
+        self.run_with_capacity(crate::snapshot_capacity::NORMAL_AUTHORITY_BYTES, command)
+            .await
+    }
+
+    async fn run_with_capacity<Outcome>(
+        &mut self,
+        limit: usize,
+        command: impl FnOnce(&mut RataHqService) -> Result<Outcome, ServiceError>,
+    ) -> Result<Outcome, ServiceError> {
+        #[cfg(ratahq_write_path_profile)]
+        let mut timing = crate::write_timing::WriteTiming::start("persist-command");
+        self.ensure_not_poisoned()?;
+
+        // The checkpoint-reusing path is taken only with a checkpoint live memory is proven to
+        // be the decode of; otherwise the original path seals and reinstalls a fresh one.
+        // Live memory is back at the checkpoint on every staging return, so it stays valid
+        // until a candidate is installed.
+        #[cfg(test)]
+        if self.reference_staging {
+            self.checkpoint = None;
+        }
+
+        // Capacity short-circuit before staging clones. `limit` bounds the ordinary components
+        // (identity, registry, client authority); the owner-grant component keeps its own bound
+        // and all four stay under the hard publication cap. A cached checkpoint already holds the
+        // exact serialized bytes of every component at the current durable state, so summing
+        // their lengths answers the same budget question the live serializer would — in O(1),
+        // without a full serialization pass. The staged candidate's own capacity check covers
+        // post-command growth. Only when no checkpoint exists does this borrow live authority.
+        match &self.checkpoint {
+            Some(checkpoint) => checkpoint.check_capacity(limit)?,
+            None => {
+                self.service
+                    .core
+                    .check_snapshot_capacity(self.service.registry(), limit)?;
+            }
+        }
+
+        let current_revision = self.revision.ok_or_else(|| ServiceError::StartRefused {
+            detail: "a complete service command cannot be staged without a durable revision"
+                .to_owned(),
+        })?;
+        let candidate_revision = current_revision
+            .0
+            .checked_add(1)
+            .map(SnapshotRevision)
+            .ok_or_else(|| ServiceError::PersistenceFailed {
+                detail: format!("durable revision {current_revision} cannot be advanced"),
+            })?;
+        enum Staging<Outcome> {
+            OnCheckpoint {
+                outcome: Outcome,
+                staged: crate::service::StagedCandidate,
+                pending_operation: Option<crate::service::PendingOperation>,
+            },
+            Reference {
+                outcome: Outcome,
+                candidate: crate::service::SealedServiceState,
+                pending_operation: Option<crate::service::PendingOperation>,
+            },
+        }
+        #[cfg(ratahq_write_path_profile)]
+        timing.mark("capacity");
+        let staged = match &mut self.checkpoint {
+            Some(checkpoint) => self
+                .service
+                .stage_command_on_checkpoint(checkpoint, candidate_revision, command)
+                .map(
+                    |(outcome, staged, pending_operation)| Staging::OnCheckpoint {
+                        outcome,
+                        staged,
+                        pending_operation,
+                    },
+                ),
+            None => self
+                .service
+                .stage_command(current_revision, candidate_revision, command)
+                .map(
+                    |(outcome, candidate, pending_operation)| Staging::Reference {
+                        outcome,
+                        candidate,
+                        pending_operation,
+                    },
+                ),
+        };
+        let staged = match staged {
+            Ok(staged) => staged,
+            Err(error) => {
+                // A checkpoint that could not be reinstalled leaves live memory uncertain
+                // relative to durable state: poison so nothing serves it.
+                if matches!(error, ServiceError::CheckpointReinstallFailed { .. }) {
+                    self.mark_poisoned();
+                }
+                return Err(error);
+            }
+        };
+        #[cfg(ratahq_write_path_profile)]
+        timing.mark("stage");
+        let (candidate, pending_operation) = match &staged {
+            Staging::OnCheckpoint {
+                staged,
+                pending_operation,
+                ..
+            } => (&staged.candidate, pending_operation),
+            Staging::Reference {
+                candidate,
+                pending_operation,
+                ..
+            } => (candidate, pending_operation),
+        };
+        candidate.check_capacity(limit)?;
+        let stored = SealedServiceSnapshot {
+            snapshot_bytes: candidate.to_bytes()?,
+        };
+        // Capacity preflight before any poison: a command whose complete state cannot be
+        // published is refused as an ordinary error, the live checkpoint stays installed, and
+        // the next healthy command proceeds. Only an attempted durable write may poison.
+        ratahq_store::check_sealed_service_snapshot(&stored).map_err(|error| {
+            ServiceError::PersistenceFailed {
+                detail: format!("complete service state exceeds the publication budget: {error}"),
+            }
+        })?;
+        #[cfg(ratahq_write_path_profile)]
+        timing.mark("serialize-preflight");
+        if let Some(pending) = &pending_operation {
+            ratahq_store::check_operation(&pending.record).map_err(|error| {
+                ServiceError::PersistenceFailed {
+                    detail: format!("operation record is not publishable: {error}"),
+                }
+            })?;
+            for record in &pending.records {
+                ratahq_store::check_contribution_record(record).map_err(|error| {
+                    ServiceError::PersistenceFailed {
+                        detail: format!("contribution record is not publishable: {error}"),
+                    }
+                })?;
+            }
+            self.reject_existing_history_identity(pending).await?;
+        }
+
+        // Deliberately before the first await. Cancellation leaves the live checkpoint in place
+        // and this wrapper poisoned until restart settles the durable outcome.
+        #[cfg(ratahq_write_path_profile)]
+        timing.mark("history-probe");
+        let _in_flight = self.begin_commit(candidate_revision)?;
+        let persisted = if let Some(pending) = &pending_operation {
+            self.persist_atomic_service_operation(
+                &stored,
+                pending,
+                current_revision,
+                candidate_revision,
+            )
+            .await
+        } else {
+            self.persist_exact_service_snapshot(&stored).await
+        };
+        #[cfg(ratahq_write_path_profile)]
+        timing.mark("store-commit");
+        let revision = persisted.map_err(|error| self.settle_failed_write(error))?;
+        let (outcome, staged) = match staged {
+            Staging::OnCheckpoint {
+                outcome, staged, ..
+            } => (outcome, Ok(staged)),
+            Staging::Reference {
+                outcome, candidate, ..
+            } => (outcome, Err(candidate)),
+        };
+        if revision == current_revision {
+            self.clear_poisoned();
+            return Ok(outcome);
+        }
+        if revision != candidate_revision {
+            return Err(ServiceError::PersistenceConflict {
+                detail: format!(
+                    "the complete state was sealed for revision {candidate_revision} but the \
+                     store returned revision {revision}"
+                ),
+            });
+        }
+        let candidate = match staged {
+            Ok(staged) => self
+                .service
+                .install_staged_candidate(staged, candidate_revision)?,
+            Err(candidate) => {
+                self.service
+                    .install_sealed_candidate(&candidate, candidate_revision)?;
+                candidate
+            }
+        };
+        self.revision = Some(revision);
+        self.checkpoint = Some(candidate);
+        self.publish_read_authority();
+        self.clear_poisoned();
+        Ok(outcome)
+    }
+
+    /// A receipt may have passed its short replay horizon while its business-history event is
+    /// still retained. Refuse that reused semantic identity before entering the commit window;
+    /// otherwise the store's append-only event-id guard would correctly reject it only after the
+    /// service had marked itself as committing. The store-side check remains authoritative for a
+    /// concurrent writer; this read is the normal single-writer path and keeps the refusal a
+    /// regular 409 without poisoning the service.
+    async fn reject_existing_history_identity(
+        &self,
+        pending: &crate::service::PendingOperation,
+    ) -> Result<(), ServiceError> {
+        for event in &pending.history.events {
+            let existing = match self
+                .store
+                .writer_routed()
+                .business_history_detail(&self.operator, &event.scope, &event.event_id, 0)
+                .await
+            {
+                Ok(existing) => existing,
+                // Legacy/test adapters that do not expose history reads still get the atomic
+                // store-side conflict guard below. Production adapters implement this lookup.
+                Err(ratahq_store::StoreError::Backend { reason })
+                    if reason
+                        == "business history is not supported by this store implementation" =>
+                {
+                    continue;
+                }
+                Err(error) => {
+                    return Err(ServiceError::DurableStateUnreadable {
+                        detail: error.to_string(),
+                    });
+                }
+            };
+            if existing.is_some() {
+                return Err(ServiceError::ConsumerRefused {
+                    code: "idempotency-conflict",
+                    detail: format!(
+                        "operation history identity {} was already committed",
+                        event.event_id
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    async fn persist_atomic_service_operation(
+        &mut self,
+        stored: &SealedServiceSnapshot,
+        pending: &crate::service::PendingOperation,
+        current_revision: SnapshotRevision,
+        candidate_revision: SnapshotRevision,
+    ) -> Result<SnapshotRevision, ServiceError> {
+        let operation = &pending.record;
+        // The synchronous domain service does not own the persistence partition or the
+        // candidate revision. Bind both at the final write seam so a staged archive cannot be
+        // copied into another operator's partition or claim an uncommitted coverage revision.
+        let mut history = pending.history.clone();
+        if let Some(archive) = history.registration_archive.as_mut() {
+            archive.operator_principal = self.operator.to_string();
+            archive.coverage_revision = candidate_revision.0;
+        }
+        let mut last_error = String::new();
+        // Set once any attempt failed after it may have sent COMMIT.
+        let mut ambiguous = false;
+        for _ in 0..MAX_WRITE_ATTEMPTS {
+            match self
+                .store
+                .put_service_snapshot_and_operation_with_history(
+                    &self.operator,
+                    ServiceOperationWrite {
+                        snapshot: stored,
+                        expected: current_revision,
+                        operation,
+                        prune_before_unix_seconds: pending.prune_before_unix_seconds,
+                        records: &pending.records,
+                        expected_record_count: pending.expected_record_count,
+                    },
+                    &history,
+                )
+                .await
+            {
+                Ok(AtomicServiceOperationOutcome::Committed { revision }) => return Ok(revision),
+                Ok(AtomicServiceOperationOutcome::Existing {
+                    revision,
+                    operation: original,
+                }) => {
+                    return self
+                        .reconcile_existing_operation(
+                            stored,
+                            operation,
+                            original.as_ref(),
+                            current_revision,
+                            candidate_revision,
+                            revision,
+                        )
+                        .await;
+                }
+                Err(StoreError::IdempotencyConflict { key }) => {
+                    return Err(ServiceError::ConsumerRefused {
+                        code: "idempotency-conflict",
+                        detail: format!(
+                            "operation key {key} was already bound to different meaning"
+                        ),
+                    });
+                }
+                Err(error @ StoreError::RevisionConflict { .. }) => {
+                    return Err(ServiceError::PersistenceConflict {
+                        detail: error.to_string(),
+                    });
+                }
+                // The adapter proves this attempt's commit was never sent. That settles the
+                // write only if no earlier attempt sent a COMMIT whose outcome is unknown: such
+                // a commit can still land after a readback saw it absent (a stalled fsync or
+                // replication wait), so after one the write stays ambiguous and poisons.
+                Err(error @ StoreError::NotCommitted { .. }) => {
+                    return Err(if ambiguous {
+                        ServiceError::PersistenceUnobservable {
+                            detail: format!(
+                                "atomic publication was not committed on retry ({error}) after an \
+                                 attempt with an unknown commit outcome: {last_error}"
+                            ),
+                        }
+                    } else {
+                        ServiceError::PersistenceRetryable {
+                            detail: format!("atomic publication was not committed: {error}"),
+                        }
+                    });
+                }
+                Err(error) => {
+                    ambiguous = true;
+                    last_error = error.to_string();
+                }
+            }
+
+            // Independent readback probes polled concurrently. The match below keeps
+            // sequential error precedence: an operation-read failure wins when both
+            // probes fail.
+            let (observed_operation, observed_snapshot) = join_reads(
+                self.store.get_operation(&self.operator, &operation.key),
+                self.store.get_service_snapshot(&self.operator),
+            )
+            .await;
+            // An expired row this write would have released is not this write's outcome.
+            let observed_operation = observed_operation.map(|found| {
+                found.filter(|original| {
+                    original.created_at_unix_seconds >= pending.prune_before_unix_seconds
+                })
+            });
+            match (observed_operation, observed_snapshot) {
+                (Ok(Some(original)), Ok(Some(found)))
+                    if original == *operation
+                        && found.revision == candidate_revision
+                        && found.snapshot.snapshot_bytes == stored.snapshot_bytes =>
+                {
+                    return Ok(candidate_revision);
+                }
+                (Ok(None), Ok(Some(found))) if found.revision == current_revision => continue,
+                (Ok(None), Ok(None)) if current_revision.0 == 0 => continue,
+                (Err(operation_error), _) | (_, Err(operation_error)) => {
+                    return Err(ServiceError::PersistenceUnobservable {
+                        detail: format!(
+                            "atomic write failed ({last_error}) and exact readback failed: {operation_error}"
+                        ),
+                    });
+                }
+                _ => {
+                    return Err(ServiceError::PersistenceConflict {
+                        detail: format!(
+                            "atomic write failed ({last_error}) and readback did not match either the prior or candidate state"
+                        ),
+                    });
+                }
+            }
+        }
+        // Every attempt failed with an unknown commit outcome and each readback saw the prior
+        // revision. A readback proves absence only at that instant, not that a sent COMMIT
+        // will never land, so this stays ambiguous.
+        Err(ServiceError::PersistenceFailed {
+            detail: format!(
+                "after {MAX_WRITE_ATTEMPTS} attempts with unknown commit outcomes the atomic \
+                 publication was not observed: {last_error}"
+            ),
+        })
+    }
+
+    async fn reconcile_existing_operation(
+        &self,
+        stored: &SealedServiceSnapshot,
+        operation: &OperationRecord,
+        original: &OperationRecord,
+        current_revision: SnapshotRevision,
+        candidate_revision: SnapshotRevision,
+        revision: SnapshotRevision,
+    ) -> Result<SnapshotRevision, ServiceError> {
+        if original != operation {
+            return Err(ServiceError::PersistenceConflict {
+                detail: "the immutable operation row differs from the staged exact replay"
+                    .to_owned(),
+            });
+        }
+        if revision == current_revision {
+            return Ok(current_revision);
+        }
+        if revision == candidate_revision {
+            let found = self
+                .store
+                .get_service_snapshot(&self.operator)
+                .await
+                .map_err(|error| ServiceError::PersistenceUnobservable {
+                    detail: format!(
+                        "exact concurrent replay could not read service state: {error}"
+                    ),
+                })?;
+            if found.as_ref().is_some_and(|found| {
+                found.revision == candidate_revision
+                    && found.snapshot.snapshot_bytes == stored.snapshot_bytes
+            }) {
+                return Ok(candidate_revision);
+            }
+        }
+        Err(ServiceError::PersistenceConflict {
+            detail: format!(
+                "exact operation exists at service revision {revision}, outside the staged lineage {current_revision}->{candidate_revision}"
+            ),
+        })
+    }
+
+    /// Persist exact sealed bytes while resolving acknowledgement ambiguity conservatively.
+    ///
+    /// The caller has already entered the committing state. Success does not clear it; only
+    /// the caller that also installs the matching candidate may do that, or the caller that
+    /// receives a proven-absent [`ServiceError::PersistenceRetryable`].
+    async fn persist_exact_service_snapshot(
+        &mut self,
+        stored: &SealedServiceSnapshot,
+    ) -> Result<SnapshotRevision, ServiceError> {
+        let mut last_error = String::new();
+        // Set once any attempt failed after it may have sent COMMIT.
+        let mut ambiguous = false;
+        for _ in 0..MAX_WRITE_ATTEMPTS {
+            match self
+                .store
+                .put_service_snapshot(&self.operator, stored, self.revision)
+                .await
+            {
+                Ok(revision) => return Ok(revision),
+                Err(error @ StoreError::RevisionConflict { .. }) => {
+                    // The fence proves this call did not write, but another writer may have
+                    // published the byte-identical candidate. Exact readback distinguishes that
+                    // idempotent overlap from a divergent writer without weakening the fence.
+                    return match self.store.get_service_snapshot(&self.operator).await {
+                        Ok(Some(found))
+                            if found.snapshot.snapshot_bytes == stored.snapshot_bytes =>
+                        {
+                            Ok(found.revision)
+                        }
+                        Ok(_) => Err(ServiceError::PersistenceConflict {
+                            detail: error.to_string(),
+                        }),
+                        Err(read_error) => Err(ServiceError::PersistenceConflict {
+                            detail: format!(
+                                "complete-state write was fenced ({error}); exact-overlap \
+                                 readback was unavailable: {read_error}"
+                            ),
+                        }),
+                    };
+                }
+                // Proven never committed, unless an earlier attempt's outcome is unknown: see
+                // the atomic path.
+                Err(error @ StoreError::NotCommitted { .. }) => {
+                    return Err(if ambiguous {
+                        ServiceError::PersistenceUnobservable {
+                            detail: format!(
+                                "complete-state write was not committed on retry ({error}) after \
+                                 an attempt with an unknown commit outcome: {last_error}"
+                            ),
+                        }
+                    } else {
+                        ServiceError::PersistenceRetryable {
+                            detail: format!("complete-state write was not committed: {error}"),
+                        }
+                    });
+                }
+                Err(error) => {
+                    ambiguous = true;
+                    last_error = error.to_string();
+                }
+            }
+
+            match self.store.get_service_snapshot(&self.operator).await {
+                Ok(Some(found)) if found.snapshot.snapshot_bytes == stored.snapshot_bytes => {
+                    return Ok(found.revision);
+                }
+                Ok(Some(found)) if Some(found.revision) != self.revision => {
+                    return Err(ServiceError::PersistenceConflict {
+                        detail: format!(
+                            "the complete-state revision moved to {} while this service held \
+                             {:?}",
+                            found.revision, self.revision
+                        ),
+                    });
+                }
+                Ok(None) if self.revision.is_some() => {
+                    return Err(ServiceError::PersistenceConflict {
+                        detail:
+                            "the complete snapshot this service was continuing has been removed"
+                                .to_owned(),
+                    });
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    return Err(ServiceError::PersistenceUnobservable {
+                        detail: format!(
+                            "complete-state write failed ({last_error}) and the store could not \
+                             be read back to determine whether it landed: {error}"
+                        ),
+                    });
+                }
+            }
+        }
+
+        // Every attempt failed with an unknown commit outcome and each readback still saw the
+        // continued revision. That proves absence only at the instant of each read, not that a
+        // sent COMMIT will never land, so this stays ambiguous.
+        Err(ServiceError::PersistenceFailed {
+            detail: format!(
+                "after {MAX_WRITE_ATTEMPTS} attempts with unknown commit outcomes the store did \
+                 not show the complete service change: {last_error}"
+            ),
+        })
+    }
+}
+
+/// Poll two independent store reads concurrently and return both outcomes.
+///
+/// This join uses `std::pin` and `std::future::poll_fn`: each inner future is polled
+/// every round until it completes, and the outer future stays pending until both have
+/// completed. Projection single-flight separately uses Tokio watch channels.
+/// Every pending round polls at least one incomplete inner future, which registers the
+/// waker, so no wake-up is lost and there is no busy loop. Completion order is
+/// irrelevant; callers map errors in sequential order to preserve precedence.
+async fn join_reads<A, B>(
+    first: impl std::future::Future<Output = A>,
+    second: impl std::future::Future<Output = B>,
+) -> (A, B) {
+    use std::task::Poll;
+    let mut first = std::pin::pin!(first);
+    let mut second = std::pin::pin!(second);
+    let mut first_outcome = None;
+    let mut second_outcome = None;
+    std::future::poll_fn(|context| {
+        if first_outcome.is_none()
+            && let Poll::Ready(outcome) = first.as_mut().poll(context)
+        {
+            first_outcome = Some(outcome);
+        }
+        if second_outcome.is_none()
+            && let Poll::Ready(outcome) = second.as_mut().poll(context)
+        {
+            second_outcome = Some(outcome);
+        }
+        match (first_outcome.take(), second_outcome.take()) {
+            (Some(first), Some(second)) => Poll::Ready((first, second)),
+            (first, second) => {
+                first_outcome = first;
+                second_outcome = second;
+                Poll::Pending
+            }
+        }
+    })
+    .await
+}
+
+async fn load_contribution_chain_head(
+    store: &impl Store,
+    operator: &ratahq_engine::OperatorPrincipal,
+) -> Result<Option<ContributionChainHead>, ServiceError> {
+    store
+        .contribution_chain_head(operator)
+        .await
+        .map_err(|error| ServiceError::DurableStateUnreadable {
+            detail: format!("the contribution chain head could not be read: {error}"),
+        })
+}
+
+#[cfg(test)]
+#[path = "staging_oracle_tests.rs"]
+mod staging_oracle_tests;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod genesis_capability_tests {
+    use super::*;
+
+    fn digest(hex: char) -> GenesisPlanDigest {
+        GenesisPlanDigest::from_canonical_sha256(format!("sha256:{}", hex.to_string().repeat(64)))
+            .unwrap()
+    }
+
+    #[test]
+    fn genesis_capability_and_one_shot_guards_refuse_substitution_and_replay() {
+        let bound_attempt = AttemptId::new("attempt-bound").unwrap();
+        let substituted_attempt = AttemptId::new("attempt-substituted").unwrap();
+        let bound_digest = digest('a');
+        let substituted_digest = digest('b');
+
+        let attempt_substitution =
+            GenesisCapability::issue(bound_attempt.clone(), bound_digest.clone())
+                .consume(&substituted_attempt, &bound_digest)
+                .unwrap_err();
+        assert!(matches!(
+            attempt_substitution,
+            ServiceError::GenesisCapabilityMismatch
+        ));
+
+        let plan_substitution =
+            GenesisCapability::issue(bound_attempt.clone(), bound_digest.clone())
+                .consume(&bound_attempt, &substituted_digest)
+                .unwrap_err();
+        assert!(matches!(
+            plan_substitution,
+            ServiceError::GenesisCapabilityMismatch
+        ));
+
+        GenesisCapability::issue(bound_attempt.clone(), bound_digest.clone())
+            .consume(&bound_attempt, &bound_digest)
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod join_reads_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::Poll;
+
+    #[tokio::test]
+    async fn ready_futures_return_both_outcomes_in_order() {
+        let (first, second) = join_reads(
+            std::future::ready(Ok::<u8, u8>(1)),
+            std::future::ready(Err::<u8, u8>(2)),
+        )
+        .await;
+        assert_eq!(first, Ok(1));
+        assert_eq!(second, Err(2));
+    }
+
+    /// The first future stays pending until the second has been polled, so a
+    /// sequential `await` of the first would hang forever. Completing proves overlap.
+    #[tokio::test]
+    async fn both_futures_are_polled_before_either_completes() {
+        let first_polled = Arc::new(AtomicBool::new(false));
+        let second_polled = Arc::new(AtomicBool::new(false));
+        let second_seen = Arc::clone(&second_polled);
+        let first_flag = Arc::clone(&first_polled);
+        let first = std::future::poll_fn(move |context| {
+            first_polled.store(true, Ordering::SeqCst);
+            if second_seen.load(Ordering::SeqCst) {
+                Poll::Ready("first")
+            } else {
+                context.waker().wake_by_ref();
+                Poll::Pending
+            }
+        });
+        let first_seen = Arc::new(AtomicBool::new(false));
+        let first_was_polled = Arc::clone(&first_seen);
+        let second = std::future::poll_fn(move |_| {
+            // join_reads polls first-then-second, so the first future must already
+            // have been polled when the second sees its first poll.
+            first_was_polled.store(first_flag.load(Ordering::SeqCst), Ordering::SeqCst);
+            second_polled.store(true, Ordering::SeqCst);
+            Poll::Ready("second")
+        });
+        let outcome =
+            tokio::time::timeout(std::time::Duration::from_secs(5), join_reads(first, second))
+                .await
+                .unwrap();
+        assert_eq!(outcome, ("first", "second"));
+        assert!(
+            first_seen.load(Ordering::SeqCst),
+            "the second future was polled before the first"
+        );
+    }
+}
+
+#[cfg(test)]
+mod browser_history_compatibility_tests {
+    #[test]
+    fn filing_history_scope_targets_the_future_approved_workload() {
+        assert_eq!(
+            crate::consumer::registration_history_scope("application-history", "tenant-history"),
+            ratahq_store::HistoryScope::Workload {
+                client_id: "client-application-history".to_owned(),
+                application_id: "application-history".to_owned(),
+                tenant_id: "tenant-history".to_owned(),
+            }
+        );
+    }
+}
+
+#[cfg(test)]
+mod projection_flight_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Waker};
+
+    struct ProbeStore {
+        calls: AtomicUsize,
+        inner: ratahq_store::InMemoryStore,
+    }
+
+    impl ratahq_store::ServiceStateStore for ProbeStore {
+        fn put_service_snapshot(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            snapshot: &SealedServiceSnapshot,
+            expected: Option<SnapshotRevision>,
+        ) -> impl Future<Output = Result<SnapshotRevision, StoreError>> + Send {
+            self.inner
+                .put_service_snapshot(operator, snapshot, expected)
+        }
+
+        fn get_service_snapshot(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+        ) -> impl Future<Output = Result<Option<ratahq_store::StoredServiceSnapshot>, StoreError>> + Send
+        {
+            self.inner.get_service_snapshot(operator)
+        }
+
+        fn put_service_snapshot_and_operation(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            write: ServiceOperationWrite<'_>,
+        ) -> impl Future<Output = Result<AtomicServiceOperationOutcome, StoreError>> + Send
+        {
+            self.inner
+                .put_service_snapshot_and_operation(operator, write)
+        }
+
+        fn get_operation(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            key: &ratahq_store::OperationKey,
+        ) -> impl Future<Output = Result<Option<OperationRecord>, StoreError>> + Send {
+            self.inner.get_operation(operator, key)
+        }
+
+        fn get_operation_by_id(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            operation_id: &str,
+        ) -> impl Future<Output = Result<Option<OperationRecord>, StoreError>> + Send {
+            self.inner.get_operation_by_id(operator, operation_id)
+        }
+    }
+    impl ratahq_store::EvidenceV2Store for ProbeStore {}
+    impl ratahq_store::ContributionLedgerStore for ProbeStore {
+        async fn contribution_projection(
+            &self,
+            _: &ratahq_engine::OperatorPrincipal,
+            _: &ratahq_store::ContributionProjectionQuery,
+        ) -> Result<ratahq_store::ContributionProjectionPage, StoreError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                // A single-scope query started before a caller claim became visible.
+                std::future::pending::<()>().await;
+            }
+            Ok(ratahq_store::ContributionProjectionPage {
+                snapshot_revision: Some(SnapshotRevision(1)),
+                matched_grant: true,
+                ..Default::default()
+            })
+        }
+    }
+
+    fn prepared(
+        store: Arc<ProbeStore>,
+        flights: Arc<ProjectionFetchCoalescer>,
+        scopes: Vec<String>,
+    ) -> PreparedPassportRead<ProbeStore> {
+        PreparedPassportRead {
+            store,
+            operator: ratahq_engine::OperatorPrincipal::new("projection-flight-test").unwrap(),
+            presented_token: String::new(),
+            // This fixture exercises fetch only, not membership preparation/finalization.
+            request: crate::consumer::OwnerPresentedProjectionRequest {
+                subject: "fetch-only-subject".to_owned(),
+                sources: Vec::new(),
+                owner_presentation_grant_id: "grant".to_owned(),
+                purpose: crate::ContributionPurpose::LivingRecord,
+                recipient: "recipient".to_owned(),
+                period: crate::ContributionPeriod {
+                    starts_at_unix_seconds: 1,
+                    ends_at_unix_seconds: 2,
+                },
+                after_claim_id: None,
+                limit: None,
+            },
+            query: ratahq_store::ContributionProjectionQuery {
+                scope_keys: scopes,
+                grant_id: "grant".to_owned(),
+                purpose: "living_record".to_owned(),
+                recipient: "recipient".to_owned(),
+                period_start: 1,
+                period_end: 2,
+                after_record_key: None,
+                limit: 50,
+            },
+            caller_consent: crate::consumer::ConsentWitness {
+                membership_epoch: 1,
+                binding_epoch: 1,
+                consent_revision: 0,
+                standalone_matched: false,
+            },
+            source_scopes: Vec::new(),
+            revision: SnapshotRevision(1),
+            projection_fetches: flights,
+        }
+    }
+
+    #[tokio::test]
+    async fn caller_probe_does_not_join_an_older_single_scope_fetch() {
+        let store = Arc::new(ProbeStore {
+            calls: AtomicUsize::new(0),
+            inner: ratahq_store::InMemoryStore::new(),
+        });
+        let flights = Arc::new(ProjectionFetchCoalescer::default());
+        let single = prepared(store.clone(), flights.clone(), vec!["caller".to_owned()]);
+        let mut old = Box::pin(single.fetch());
+        assert!(matches!(
+            old.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Pending
+        ));
+        assert_eq!(flights.lock().len(), 1);
+        let union = prepared(
+            store.clone(),
+            flights.clone(),
+            vec!["caller".to_owned(), "source".to_owned()],
+        );
+        let fetched = tokio::time::timeout(std::time::Duration::from_secs(1), union.fetch())
+            .await
+            .unwrap();
+        assert!(fetched.outcome.unwrap().caller_row_matched);
+        assert_eq!(store.calls.load(Ordering::SeqCst), 3);
+        // Dropping the only remaining reader must not retain its abandoned selection.
+        drop(old);
+        assert!(flights.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn separate_publications_do_not_join_an_old_projection_attempt() {
+        let store = Arc::new(ProbeStore {
+            calls: AtomicUsize::new(0),
+            inner: ratahq_store::InMemoryStore::new(),
+        });
+        let old_flights = Arc::new(ProjectionFetchCoalescer::default());
+        let old = prepared(
+            store.clone(),
+            old_flights.clone(),
+            vec!["caller".to_owned()],
+        );
+        let mut old = Box::pin(old.fetch());
+        assert!(matches!(
+            old.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Pending
+        ));
+        let new_flights = Arc::new(ProjectionFetchCoalescer::default());
+        let new = prepared(
+            store.clone(),
+            new_flights.clone(),
+            vec!["caller".to_owned()],
+        );
+        let fetched = new.fetch().await;
+        assert!(fetched.outcome.unwrap().caller_row_matched);
+        assert_eq!(store.calls.load(Ordering::SeqCst), 2);
+        assert!(new_flights.lock().is_empty());
+        assert_eq!(old_flights.lock().len(), 1);
+        drop(old);
+        assert!(old_flights.lock().is_empty());
+    }
+}

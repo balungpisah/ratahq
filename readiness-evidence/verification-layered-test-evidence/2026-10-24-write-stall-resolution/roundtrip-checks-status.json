@@ -1,0 +1,98 @@
+{
+  "started_at": "2026-10-24T05:59:11.702967+00:00",
+  "source_commit": "9b7646e6a799f4187aafcdecc5d4a55f72573987",
+  "checks": [
+    {
+      "name": "format",
+      "command": [
+        "cargo",
+        "fmt",
+        "--all",
+        "--",
+        "--check"
+      ],
+      "started_at": "2026-10-24T05:59:11.705125+00:00",
+      "state": "completed",
+      "pid": 352737,
+      "returncode": 0,
+      "finished_at": "2026-10-24T05:59:12.881926+00:00"
+    },
+    {
+      "name": "tests",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "ratahq-service",
+        "-p",
+        "ratahq-api",
+        "--lib"
+      ],
+      "started_at": "2026-10-24T05:59:12.882232+00:00",
+      "state": "completed",
+      "pid": 352748,
+      "returncode": 0,
+      "finished_at": "2026-10-24T05:59:50.882540+00:00"
+    },
+    {
+      "name": "clippy",
+      "command": [
+        "cargo",
+        "clippy",
+        "--locked",
+        "-p",
+        "ratahq-store-postgres",
+        "-p",
+        "ratahq-service",
+        "-p",
+        "ratahq-api",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "started_at": "2026-10-24T05:59:50.882947+00:00",
+      "state": "completed",
+      "pid": 353185,
+      "returncode": 0,
+      "finished_at": "2026-10-24T06:00:11.098187+00:00"
+    },
+    {
+      "name": "ordinary-release",
+      "command": [
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "-p",
+        "ratahq-api"
+      ],
+      "started_at": "2026-10-24T06:00:11.098506+00:00",
+      "state": "completed",
+      "pid": 353315,
+      "returncode": 0,
+      "finished_at": "2026-10-24T06:01:10.121306+00:00"
+    },
+    {
+      "name": "profile-release",
+      "command": [
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "-p",
+        "ratahq-api"
+      ],
+      "started_at": "2026-10-24T06:01:10.161909+00:00",
+      "state": "completed",
+      "pid": 353469,
+      "returncode": 0,
+      "finished_at": "2026-10-24T06:02:09.762551+00:00"
+    }
+  ],
+  "ordinary-release_sha256": "43fd7e8d43067e2214bb78996111548bb8100107457ec93577bc7af19fdc2393",
+  "profile-release_sha256": "3323562faaf8e660aa8ad571e13649916e6da98d481c11980d32ca3b4d4ab013",
+  "finished_at": "2026-10-24T06:02:09.796990+00:00",
+  "ordinary_binary_sha256": "43fd7e8d43067e2214bb78996111548bb8100107457ec93577bc7af19fdc2393"
+}

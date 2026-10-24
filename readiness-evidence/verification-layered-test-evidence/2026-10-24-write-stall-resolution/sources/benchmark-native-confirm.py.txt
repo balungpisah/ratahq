@@ -1,0 +1,72 @@
+import hashlib,importlib.util,json,math,os
+from pathlib import Path
+from urllib.parse import urlsplit
+from native_http_support import execute
+root=Path(os.environ.get('RATAHQ_BENCH_REPO','/workspace/ratahq'));scratch=Path(os.environ.get('RATAHQ_BENCH_SCRATCH','/workspace/scratch'));binary=Path(os.environ.get('RATAHQ_NATIVE_HTTP_BINARY',str(scratch/'rootcause-binaries/native-http-confirm')));native_source=Path(os.environ.get('RATAHQ_NATIVE_HTTP_SOURCE',str(scratch/'native-http-confirm.c')));attempts_path=None
+spec=importlib.util.spec_from_file_location('benchmark',root/'scripts/production-consumer/benchmark-concurrency.py');B=importlib.util.module_from_spec(spec);spec.loader.exec_module(B)
+attempts=[]
+class Events(B.ServerEvents):
+ def __init__(self):super().__init__();self.http=[];self.http_seen=0
+ def record(self,line,name,generation):
+  try:value=json.loads(line)
+  except (ValueError,RecursionError):value=None
+  clean=B.sanitize_event(value) if isinstance(value,dict) else None
+  if clean and clean.get('event')=='http-request':
+   with self.lock:
+    self.http_seen+=1
+    if len(self.http)<20000:self.http.append({'phase':self.phase,'generation':generation,**{k:clean[k] for k in ['request_id','method','route','status','duration_ms','ts'] if k in clean}})
+  return super().record(line,name,generation)
+ def snapshot(self):
+  result=super().snapshot()
+  with self.lock:result.update(server_http=list(self.http),server_http_seen=self.http_seen,server_http_dropped=self.http_seen-len(self.http))
+  return result
+
+def sent_headers(client,body=None,extra=None):
+ h=['Accept: application/json','Accept-Encoding: identity','Expect:']
+ if client.token:h.append('Authorization: Bearer '+client.token)
+ if body is not None:h.append('Content-Type: application/json')
+ h.extend(k+': '+str(v) for k,v in (extra or {}).items());return h
+
+def load(client,clients,count,scenario,bootstrap,template,arrival_rate=None,read_limit=200):
+ B.require(arrival_rate is None,'native client does not implement paced arrivals')
+ origin='http://'+clients[0].conn.host+':'+str(clients[0].conn.port)
+ B.require(urlsplit(origin).hostname=='127.0.0.1','native client requires owned loopback endpoint')
+ read_path=B.STRESS.passport_path(bootstrap,bootstrap['demo_subject_handle'],read_limit)
+ workers=[]
+ for index,c in enumerate(clients):
+  worker={'warmup_url':origin+read_path,'warmup_headers':sent_headers(c),'jobs':[]}
+  for i in range(index,count,len(clients)):
+   write=scenario=='write' or (scenario=='mix' and i%2==1)
+   if write:
+    key=f'benchmark-write-{i:012d}';body=dict(template,receipt=key,contest_path=f'demo://benchmark/{key}')
+    job={'index':i,'kind':'write','url':origin+B.WRITE,'body':json.dumps(body),'headers':sent_headers(c,body,B.STRESS.claim_headers(bootstrap,key))}
+   else:job={'index':i,'kind':'read','url':origin+read_path,'headers':sent_headers(c)}
+   worker['jobs'].append(job)
+  workers.append(worker)
+ for c in clients:c.conn.close() # Native workers establish their own persistent sockets.
+ raw=execute(binary,workers)
+ rows=[]
+ for x in raw['rows']:
+  allowed=['index','worker','kind','seconds','response_bytes','curl_code','header_attempts','prereq_calls','start_unix','start_offset']
+  row={k:x[k] for k in allowed}
+  B.require(row['kind'] in ['read','write'] and all(isinstance(row[k],(int,float)) and not isinstance(row[k],bool) and math.isfinite(row[k]) and row[k]>=0 for k in ['seconds','response_bytes','start_unix','start_offset']),'native client numeric metadata invalid')
+  row['status']=x['status'] if x['curl_code']==0 and x['header_attempts']==1 and x['prereq_calls']==1 else 'transport:native-'+str(x['curl_code'])+'-attempts-'+str(x['header_attempts'])+'-'+str(x['prereq_calls'])
+  request_id=B.valid_request_id(x.get('request_id'))
+  if request_id:row['request_id']=request_id
+  rows.append(row)
+ clean={'wall_seconds':raw['wall_seconds'],'cpu_seconds':raw['cpu_seconds'],'rows':rows}
+ attempts.append(clean);attempts_path.write_text(json.dumps(attempts,indent=2)+'\n')
+ B.require(len(rows)==count and sorted(x['index'] for x in rows)==list(range(count)),'native request index coverage invalid')
+ B.require(all(x['worker']==x['index']%len(clients) and x['kind']==('write' if scenario=='write' or (scenario=='mix' and x['index']%2) else 'read') for x in rows),'native worker cohorts invalid')
+ B.require(all('request_id' in x for x in rows if x['status']==200),'native success lacks validated request ID')
+ result=B.summarize(sorted(rows,key=lambda x:x['index']),raw['wall_seconds'])
+ failures=[{'index':x['index'],'worker':x['worker'],'kind':x['kind'],'status':x['status'],'classification':'native-http','request_id':x.get('request_id')} for x in rows if x['status']!=200]
+ result['diagnostics']={'non_success_examples':failures[:64],'omitted':max(0,len(failures)-64)}
+ result['native_http']={'binary_sha256':hashlib.sha256(binary.read_bytes()).hexdigest(),'client_cpu_seconds':raw['cpu_seconds'],'additional_warmup_gets':len(clients),'same_worker_stride':True,'internal_retries_blocked_and_header_attempts_counted':True}
+ return result
+
+if __name__=='__main__':
+ args=B.parser().parse_args();attempts_path=args.output.with_name(args.output.stem+'-native-attempts.json') if args.output else None;B.load=load;B.ServerEvents=Events;code=B.main()
+ if args.output and args.output.exists():
+  r=json.loads(args.output.read_text());r['native_http_transport']={'source_sha256':hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),'support_sha256':hashlib.sha256((scratch/'native_http_support.py').read_bytes()).hexdigest(),'c_source_sha256':hashlib.sha256(native_source.read_bytes()).hexdigest(),'binary_sha256':hashlib.sha256(binary.read_bytes()).hexdigest(),'notes':'native libcurl/pthread full-body, one connection per worker, one extra warmup GET/worker, precomputed private input via stdin; no timing pooled with Python client'};r['settings']['transport']='native libcurl HTTP/1.1 ordinary cases; retries blocked; Python slow-body fixture and verification';args.output.write_text(json.dumps(r,indent=2)+'\n')
+ raise SystemExit(code)

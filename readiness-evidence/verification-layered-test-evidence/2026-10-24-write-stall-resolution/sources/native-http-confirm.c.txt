@@ -1,0 +1,77 @@
+#define _GNU_SOURCE
+#include <curl/curl.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <time.h>
+
+static double clock_seconds(clockid_t id){ struct timespec ts; if(clock_gettime(id,&ts))exit(70); return (double)ts.tv_sec+(double)ts.tv_nsec/1e9; }
+static uint32_t number(void){ unsigned char b[4]; if(fread(b,1,4,stdin)!=4)exit(71);return ((uint32_t)b[0]<<24)|((uint32_t)b[1]<<16)|((uint32_t)b[2]<<8)|b[3]; }
+static char *blob(void){ uint32_t n=number();if(n>4*1024*1024)exit(72);char *s=calloc((size_t)n+1,1);if(!s)exit(73);if(fread(s,1,n,stdin)!=n)exit(74);return s; }
+static struct curl_slist *headers(void){uint32_t n=number();if(n>32)exit(75);struct curl_slist *h=NULL;for(uint32_t i=0;i<n;i++){char *s=blob();h=curl_slist_append(h,s);free(s);if(!h)exit(76);}return h;}
+typedef struct {uint32_t index,write;char *url,*body;struct curl_slist *headers;} Job;
+typedef struct {uint32_t index,worker,write;long status;int curl_code,headers_sent,prereq_calls;size_t bytes;double seconds,start_unix,start_offset;char request_id[21];} Row;
+typedef struct {size_t bytes;int headers_sent,prereq_calls;int timed;char request_id[21];} Transfer;
+typedef struct {uint32_t index,count;Job warm,*jobs;Row *rows;int warm_ok;double finished;} Worker;
+static pthread_barrier_t ready_barrier,start_barrier;
+static double started;
+static size_t discard(char *data,size_t size,size_t count,void *arg){(void)data;Transfer *t=arg;size_t n=size*count;if(n>64*1024*1024||t->bytes>64*1024*1024-n)return 0;t->bytes+=n;return n;}
+static size_t capture_header(char *data,size_t size,size_t count,void *arg){
+ size_t n=size*count;Transfer*t=arg;
+ if(n>=34&&strncasecmp(data,"x-request-id:",13)==0){
+  size_t i=13;while(i<n&&(data[i]==' '||data[i]=='\t'))i++;
+  if(i+20<=n&&memcmp(data+i,"rqh-",4)==0){int ok=1;for(size_t j=4;j<20;j++)ok&=(data[i+j]>='0'&&data[i+j]<='9')||(data[i+j]>='a'&&data[i+j]<='f');
+   if(ok&&(i+20==n||data[i+20]=='\r'||data[i+20]=='\n')){memcpy(t->request_id,data+i,20);t->request_id[20]=0;}
+  }
+ }
+ return n;
+}
+static int debug(CURL *handle,curl_infotype type,char *data,size_t size,void *arg){(void)handle;(void)data;(void)size;if(type==CURLINFO_HEADER_OUT)((Transfer*)arg)->headers_sent++;return 0;}
+static int prerequisite(void *arg,char *remote,char *local,int remote_port,int local_port){(void)remote;(void)local;(void)remote_port;(void)local_port;Transfer *t=arg;t->prereq_calls++;return t->prereq_calls>1?CURL_PREREQFUNC_ABORT:CURL_PREREQFUNC_OK;}
+static int progress(void *arg,curl_off_t a,curl_off_t b,curl_off_t c,curl_off_t d){(void)a;(void)b;(void)c;(void)d;Transfer*t=arg;return t->timed&&clock_seconds(CLOCK_MONOTONIC)-started>120;}
+static void perform(CURL *h,Job *job,Row *row,int timed){
+ Transfer t={0};t.timed=timed;
+ curl_easy_setopt(h,CURLOPT_URL,job->url);curl_easy_setopt(h,CURLOPT_HTTPHEADER,job->headers);
+ curl_easy_setopt(h,CURLOPT_WRITEDATA,&t);curl_easy_setopt(h,CURLOPT_HEADERDATA,&t);curl_easy_setopt(h,CURLOPT_DEBUGDATA,&t);curl_easy_setopt(h,CURLOPT_PREREQDATA,&t);curl_easy_setopt(h,CURLOPT_XFERINFODATA,&t);
+ if(job->write){curl_easy_setopt(h,CURLOPT_POST,1L);curl_easy_setopt(h,CURLOPT_POSTFIELDS,job->body);curl_easy_setopt(h,CURLOPT_POSTFIELDSIZE_LARGE,(curl_off_t)strlen(job->body));}
+ else {curl_easy_setopt(h,CURLOPT_POSTFIELDS,NULL);curl_easy_setopt(h,CURLOPT_HTTPGET,1L);}
+ double before=clock_seconds(CLOCK_MONOTONIC);row->start_unix=clock_seconds(CLOCK_REALTIME);row->start_offset=timed?before-started:0;
+ row->curl_code=(int)curl_easy_perform(h);row->seconds=clock_seconds(CLOCK_MONOTONIC)-before;
+ curl_easy_getinfo(h,CURLINFO_RESPONSE_CODE,&row->status);row->bytes=t.bytes;row->headers_sent=t.headers_sent;row->prereq_calls=t.prereq_calls;memcpy(row->request_id,t.request_id,21);
+}
+static void *run_worker(void *arg){
+ Worker*w=arg;CURL*h=curl_easy_init();if(!h)exit(77);
+ curl_easy_setopt(h,CURLOPT_PROXY,"");curl_easy_setopt(h,CURLOPT_FOLLOWLOCATION,0L);curl_easy_setopt(h,CURLOPT_MAXREDIRS,0L);curl_easy_setopt(h,CURLOPT_NOSIGNAL,1L);
+ curl_easy_setopt(h,CURLOPT_TIMEOUT_MS,30000L);curl_easy_setopt(h,CURLOPT_CONNECTTIMEOUT_MS,5000L);curl_easy_setopt(h,CURLOPT_TCP_NODELAY,1L);curl_easy_setopt(h,CURLOPT_HTTP_VERSION,CURL_HTTP_VERSION_1_1);
+ curl_easy_setopt(h,CURLOPT_WRITEFUNCTION,discard);curl_easy_setopt(h,CURLOPT_HEADERFUNCTION,capture_header);curl_easy_setopt(h,CURLOPT_VERBOSE,1L);curl_easy_setopt(h,CURLOPT_DEBUGFUNCTION,debug);curl_easy_setopt(h,CURLOPT_PREREQFUNCTION,prerequisite);
+ curl_easy_setopt(h,CURLOPT_NOPROGRESS,0L);curl_easy_setopt(h,CURLOPT_XFERINFOFUNCTION,progress);
+ Row warm={0};perform(h,&w->warm,&warm,0);w->warm_ok=warm.curl_code==0&&warm.status==200&&warm.headers_sent==1&&warm.prereq_calls==1;
+ pthread_barrier_wait(&ready_barrier);pthread_barrier_wait(&start_barrier);
+ for(uint32_t j=0;j<w->count;j++){Job*job=&w->jobs[j];Row*row=&w->rows[j];row->index=job->index;row->worker=w->index;row->write=job->write;perform(h,job,row,1);}
+ w->finished=clock_seconds(CLOCK_MONOTONIC);
+ Transfer cleanup={0};
+ curl_easy_setopt(h,CURLOPT_WRITEDATA,&cleanup);curl_easy_setopt(h,CURLOPT_HEADERDATA,&cleanup);
+ curl_easy_setopt(h,CURLOPT_DEBUGDATA,&cleanup);curl_easy_setopt(h,CURLOPT_PREREQDATA,&cleanup);curl_easy_setopt(h,CURLOPT_XFERINFODATA,&cleanup);
+ curl_easy_cleanup(h);return NULL;
+}
+int main(void){
+ uint32_t n=number();if(n==0||n>64)return 78;Worker*workers=calloc(n,sizeof(*workers));pthread_t*threads=calloc(n,sizeof(*threads));if(!workers||!threads)return 79;
+ if(curl_global_init(CURL_GLOBAL_DEFAULT)!=0)return 80;
+ for(uint32_t i=0;i<n;i++){
+  Worker*w=&workers[i];w->index=i;w->warm.url=blob();w->warm.body=calloc(1,1);w->warm.headers=headers();w->count=number();if(w->count>100000)return 81;w->jobs=calloc(w->count,sizeof(Job));w->rows=calloc(w->count,sizeof(Row));if(!w->jobs||!w->rows)return 82;
+  for(uint32_t j=0;j<w->count;j++){Job*job=&w->jobs[j];job->index=number();job->write=number();job->url=blob();job->body=blob();job->headers=headers();}
+ }
+ pthread_barrier_init(&ready_barrier,NULL,n+1);pthread_barrier_init(&start_barrier,NULL,n+1);
+ for(uint32_t i=0;i<n;i++)if(pthread_create(&threads[i],NULL,run_worker,&workers[i]))return 83;
+ pthread_barrier_wait(&ready_barrier);int warm_ok=1;for(uint32_t i=0;i<n;i++)warm_ok&=workers[i].warm_ok;
+ printf("{\"ready\":true,\"workers\":%u,\"warmups_ok\":%s}\n",n,warm_ok?"true":"false");fflush(stdout);
+ if(getchar()!='G'){return 84;}
+ double cpu_started=clock_seconds(CLOCK_PROCESS_CPUTIME_ID);started=clock_seconds(CLOCK_MONOTONIC);pthread_barrier_wait(&start_barrier);
+ double finished=started;for(uint32_t i=0;i<n;i++){pthread_join(threads[i],NULL);if(workers[i].finished>finished)finished=workers[i].finished;}
+ printf("{\"wall_seconds\":%.9f,\"cpu_seconds\":%.9f,\"rows\":[",finished-started,clock_seconds(CLOCK_PROCESS_CPUTIME_ID)-cpu_started);int comma=0;
+ for(uint32_t i=0;i<n;i++)for(uint32_t j=0;j<workers[i].count;j++){Row*r=&workers[i].rows[j];printf("%s{\"index\":%u,\"worker\":%u,\"kind\":\"%s\",\"status\":%ld,\"curl_code\":%d,\"header_attempts\":%d,\"prereq_calls\":%d,\"seconds\":%.9f,\"response_bytes\":%zu,\"start_unix\":%.9f,\"start_offset\":%.9f,\"request_id\":\"%s\"}",comma?",":"",r->index,r->worker,r->write?"write":"read",r->status,r->curl_code,r->headers_sent,r->prereq_calls,r->seconds,r->bytes,r->start_unix,r->start_offset,r->request_id);comma=1;}
+ printf("]}\n");fflush(stdout);return 0;
+}

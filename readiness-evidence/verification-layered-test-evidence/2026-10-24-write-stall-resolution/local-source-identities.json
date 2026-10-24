@@ -1,0 +1,266 @@
+[
+  {
+    "file": "sources/analyze-campaign-stalls.py.txt",
+    "sha256": "330bed69054518cb377f3dd89fd917da23b65517fca4f79fa33961d9a83be906"
+  },
+  {
+    "file": "sources/analyze-client-affinity.py.txt",
+    "sha256": "09c88da5575eea5bb44d334e5d68be4e50af9898838790843211a20d371402b3"
+  },
+  {
+    "file": "sources/analyze-compute-worker-budget.py.txt",
+    "sha256": "a286829e86a7c7ef9df6de4befedeee053c41bd30cb9a9be5c9e70b7674cde3d"
+  },
+  {
+    "file": "sources/analyze-host-steal.py.txt",
+    "sha256": "3e41674a1e56379dd12736118851fbf8977e4fba9aa69b76b385cf637f061096"
+  },
+  {
+    "file": "sources/analyze-native-compute-phases.py.txt",
+    "sha256": "ab69791f079d91b4ecb8906188f191e3a39485c1e1b0174b90ae5aecaa29a93b"
+  },
+  {
+    "file": "sources/analyze-native-http.py.txt",
+    "sha256": "faee566febf7bb42037ef1f3eb19ebbaa63b86e068cce45909d300b5de5ab3b1"
+  },
+  {
+    "file": "sources/analyze-native-phases-metadata-failure.py.txt",
+    "sha256": "f5fb04d55e2280d35c2d0a302bf2b157586f7bf4b4249601a4114ab0425e9a56"
+  },
+  {
+    "file": "sources/analyze-native-phases.py.txt",
+    "sha256": "b176e2814a0f9e162f42d6c7956692bd6d9f13b71401f502cf770b925488fcd4"
+  },
+  {
+    "file": "sources/analyze-rootcause-native-final.py.txt",
+    "sha256": "138a7178f1617f8be20f5a2b2ab85d6e4cad108c5228bb9847072b520f6dd6f6"
+  },
+  {
+    "file": "sources/analyze-rootcause-native-windows.py.txt",
+    "sha256": "79a8d16074a0793c87c098ef250063a050b2b7e60571be7e4b48ed97abe29606"
+  },
+  {
+    "file": "sources/analyze-write-stalls.py.txt",
+    "sha256": "17fc9318e33d7028d3abd5f5c5c648b9a25131d4b0600e4db1ec4595223077aa"
+  },
+  {
+    "file": "sources/benchmark-native-confirm.py.txt",
+    "sha256": "5c179dedca7989ff88eea0e81891fd9444a24cfcda1168ce02942fd6577ab2e8"
+  },
+  {
+    "file": "sources/benchmark-native-http.py.txt",
+    "sha256": "206f7071c6d9e990975bbd95fb5fa1ae4ed4c4405172d02c9b18f065c911bb79"
+  },
+  {
+    "file": "sources/buffer-profile-emitters.py.txt",
+    "sha256": "f08c1e8db8bc76f78f2fd794dc20663e71d34683a4fe7564d814d8b092e7a103"
+  },
+  {
+    "file": "sources/check-direct-ordinary-adoption.py.txt",
+    "sha256": "78134cd18c406a5c0673a24582f4f7ac74028e5e0ee80715eb453800905b3f6f"
+  },
+  {
+    "file": "sources/native-http-confirm.c.txt",
+    "sha256": "1292ff5dee171c0a9c6bf9878393ab4f93ba0279a100bf41921892bbe47bba11"
+  },
+  {
+    "file": "sources/native_http_affinity_support.py.txt",
+    "sha256": "89051f482d31e5c3001aff72b2660fc8659ccff30c86e0d0e97755753cea532b"
+  },
+  {
+    "file": "sources/native_http_support.py.txt",
+    "sha256": "669fff9f9246731946dc60f7f57c2069e4176b73f295d3a5fc5e9d2589f39ba2"
+  },
+  {
+    "file": "sources/package-stall-resolution-evidence.py.txt",
+    "sha256": "a77024b84af70ebf2e5a3f5bf5f3a4982534864943b121685dfd8e6a1b662071"
+  },
+  {
+    "file": "sources/profile-client-affinity.py.txt",
+    "sha256": "fc1f67d3dd08cd83a9c7d28bb795f712be3c7060cbbf1b0c57992a712ca16d58"
+  },
+  {
+    "file": "sources/profile-compute-worker-budget.py.txt",
+    "sha256": "7609bdb849cd21877469aeadcf90dbfe513f85387c453babaf69c76a671216a6"
+  },
+  {
+    "file": "sources/profile-emission-probe.rs.txt",
+    "sha256": "7fec7e640e6993a62792185c502f58dbf555bf8696ec71e8266a6b3efb56923e"
+  },
+  {
+    "file": "sources/profile-with-native-probe.py.txt",
+    "sha256": "513f2f4466f9157c453a31e9ab2b6a524acb7d5ca8d6cdd1f3769d6d849c8e99"
+  },
+  {
+    "file": "sources/profile-write-stalls-initial.py.txt",
+    "sha256": "6c0aad3100746ee0a1771b945c34beec7e6318b50b4e16cdf7f0114d54f4df3e"
+  },
+  {
+    "file": "sources/profile-write-stalls-proc-io-failure.py.txt",
+    "sha256": "1027eef7953d3b958ff4b6a865c133641494359b6fc0a51b6fd91b76a4a37514"
+  },
+  {
+    "file": "sources/profile-write-stalls.py.txt",
+    "sha256": "4701a0c302ab8c4008e053904300c0e0e70a5c9af6a8a91d3c7ab90f49c70f82"
+  },
+  {
+    "file": "sources/rootcause-native-http.c.txt",
+    "sha256": "8e38adb663382767652f840494f375447a95ff9295359a77d47962b2cb18bc0b"
+  },
+  {
+    "file": "sources/rootcause-native-probe.rs.txt",
+    "sha256": "ac3a58acba5ae3069c8c14169aab934e793dee207300ce832fed85b640f8b265"
+  },
+  {
+    "file": "sources/run-atomic-batch-campaigns.py.txt",
+    "sha256": "483613d791f0272807644dcd092d3db4ea97ad9b2aa04b28881c71e81c718f69"
+  },
+  {
+    "file": "sources/run-atomic-batch-checks.py.txt",
+    "sha256": "9e558dfccbba956d835a2e01b3a252e09aca5138626ec173e9eed4a484507cde"
+  },
+  {
+    "file": "sources/run-atomic-batch-clean-checks.py.txt",
+    "sha256": "3b9c51f160a4aff430da3f91b9770faddcc7139c594217dbec792e8f325f9304"
+  },
+  {
+    "file": "sources/run-atomic-batch-final-checks.py.txt",
+    "sha256": "41775ecce6fab03cbfc556d18f7250cce0db8d8edd29d88838a67f6027fbece0"
+  },
+  {
+    "file": "sources/run-buffered-original-writes.py.txt",
+    "sha256": "9dfccbc357f75aceb1c0e1360b2b9dfb81af236a2489b9398db7616b550986f5"
+  },
+  {
+    "file": "sources/run-buffered-profiler-campaigns.py.txt",
+    "sha256": "640688bf808198954d0593233dc3e74302904627eb637e911e0661064e6959da"
+  },
+  {
+    "file": "sources/run-buffered-profiler-checks.py.txt",
+    "sha256": "b114491dfd3d508f7bb8825171af3efb464eb0bec53d4cac443c4217148ced75"
+  },
+  {
+    "file": "sources/run-buffered-profiler-recovery.py.txt",
+    "sha256": "ef12811a7274e70a13f4d883c6a290f9e2ec4f2d380a5dae9ff8eef349b6802d"
+  },
+  {
+    "file": "sources/run-buffered-profiler-v2-campaigns.py.txt",
+    "sha256": "678af99bdd8b9f5bd50b08cfc4cb2f3515cc0ed816674541e35f3fa06c6dcca2"
+  },
+  {
+    "file": "sources/run-client-affinity.py.txt",
+    "sha256": "349755c4a3ebec2585481480127a40265a438d845023dbb72f4afe3bd41f7467"
+  },
+  {
+    "file": "sources/run-compute-worker-budget.py.txt",
+    "sha256": "9cfa1625c725486780ba6d4f94e46ad66cd45e7845b2b862f4558c9c727d1ce7"
+  },
+  {
+    "file": "sources/run-direct-ordinary-campaigns.py.txt",
+    "sha256": "4118a1640069b82640d7529ea84302026ef5fb8acfd031c1bc041ebd46e701ec"
+  },
+  {
+    "file": "sources/run-fresh-projection-campaigns.py.txt",
+    "sha256": "c68220ab0251d42cec97cfb0637339cd20c175b508f661f20aa2fab7a2c66147"
+  },
+  {
+    "file": "sources/run-fresh-projection-checks.py.txt",
+    "sha256": "5983af6b044eb6334415b0e58eb6ff248ff61852e01195095633f082a93c0c84"
+  },
+  {
+    "file": "sources/run-fresh-projection-v2-checks.py.txt",
+    "sha256": "07bdf3a1d24422e6de8368f4ca823d65303fbf7d6133a9aa00b4fa64ec830f7e"
+  },
+  {
+    "file": "sources/run-history-batch-campaigns.py.txt",
+    "sha256": "de1a8c7a53122007ed1a920c921ad08ce3a79ffac3227878ff9b36c729d80a02"
+  },
+  {
+    "file": "sources/run-history-batch-checks.py.txt",
+    "sha256": "28c9fcdf6022990addd6a134fdb4d69ff8b9b1f6fb54f0dddd1d9c01baf6b60f"
+  },
+  {
+    "file": "sources/run-io-poll-checks.py.txt",
+    "sha256": "094feefa9c6f56dcdae7d6dd6d154c13b665f7a47ed41afca3d5cc8e66d2aa5c"
+  },
+  {
+    "file": "sources/run-read-cpu-campaigns.py.txt",
+    "sha256": "f8cc22c84d32278e32280925afd4201dbcb351b82164521d03f15d8c823f2131"
+  },
+  {
+    "file": "sources/run-read-cpu-checks.py.txt",
+    "sha256": "16580e026362dccf04910c5f1460ba0293dd27c686d5bfb8810362b85dac921b"
+  },
+  {
+    "file": "sources/run-read-cpu-final-checks.py.txt",
+    "sha256": "6ab337209f1cb0c16832b9af6a0a158511b6dadaf18268c3da8afe0ea2c0d876"
+  },
+  {
+    "file": "sources/run-rootcause-native-confirmation.py.txt",
+    "sha256": "8a97c05dc29e4ea187437cdcd571c79a3912633f12992223e93f780981b0586a"
+  },
+  {
+    "file": "sources/run-rootcause-native-http.py.txt",
+    "sha256": "80475608cdb84b538da1b8567f0069e9aa05b5e95e528495a607e8fbaa0ac07e"
+  },
+  {
+    "file": "sources/run-rootcause-native.py.txt",
+    "sha256": "d6a074af34adcff9b9c843b3759d09926095124eda689a41ac3383c75da6c5ae"
+  },
+  {
+    "file": "sources/run-roundtrip-checks.py.txt",
+    "sha256": "c0eba8895214286f8041f3e74b9798ade916e11737662f910ea18d3f675f0f7a"
+  },
+  {
+    "file": "sources/run-roundtrip-exploratory.py.txt",
+    "sha256": "cba63140e16ba451550cd20fa53e7d6cbe8a53e199e1502bb41232f463c1a4b6"
+  },
+  {
+    "file": "sources/run-roundtrip-original-comparison.py.txt",
+    "sha256": "ff0d83b63312c787e0a82a9835fd43db3e430b14b75e8b8deb3a703e7d79eccd"
+  },
+  {
+    "file": "sources/run-shared-json-campaigns.py.txt",
+    "sha256": "f0617c008f496b413e458698d6a5fc8d6d066f14ff355b7f5e5f93eb2c44feb6"
+  },
+  {
+    "file": "sources/run-shared-json-checks.py.txt",
+    "sha256": "c4f900a626f59c96e07c6761c28605a1892a1dfa53eb875a54f0d876a6d7dd43"
+  },
+  {
+    "file": "sources/run-shared-json-exploratory.py.txt",
+    "sha256": "0d550ea482dc81daf52ef8c994f07af4c0cbecc74396a2f1d3b9ea46da321687"
+  },
+  {
+    "file": "sources/run-shared-json-original-comparison.py.txt",
+    "sha256": "53871eb4d29af9398c90f19bc7ef47433bd682c5d1c058c7da6a74e8ef6f8e0e"
+  },
+  {
+    "file": "sources/run-writer-reuse-campaigns.py.txt",
+    "sha256": "315c00ea893da2e8213af44fdae525dead940dc995910628dceab748ab3ae98e"
+  },
+  {
+    "file": "sources/run-writer-reuse-checks.py.txt",
+    "sha256": "db464cf5b8bdbf83328b98b88744bdf1a1a636c5f4ea2c7c8507866733c58706"
+  },
+  {
+    "file": "sources/run-writer-reuse-final-checks.py.txt",
+    "sha256": "d4d717576c64b28cbb0a5e7f3919404180310fd32aab3e06c0e88079988ce54e"
+  },
+  {
+    "file": "sources/summarize-write-campaign.py.txt",
+    "sha256": "926b07ce7d6ea4df38690a3d16a49bb5e7e988543af3f5df00dd1919839f3849"
+  },
+  {
+    "file": "sources/test-native-http-confirm.py.txt",
+    "sha256": "69446d0850546d4432026e7407fec0773351d66d8d70228f1b133bbb537143b6"
+  },
+  {
+    "file": "sources/test-native-http.py.txt",
+    "sha256": "3a4a2a456275a2b928cb72909a5a03c64333b8f72c9fff9af4da4b1038679545"
+  },
+  {
+    "file": "sources/write-stall-assessment.py.txt",
+    "sha256": "dd348af0686f4af4ce75485a421ab1d507acc8243381475ca713a33a115196ae"
+  }
+]
