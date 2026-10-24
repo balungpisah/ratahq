@@ -1,0 +1,36 @@
+#!/usr/bin/env python3
+"""Opt-in collector tests; requires the same psycopg dependency as the profiler."""
+import importlib.util
+import json
+from pathlib import Path
+import unittest
+
+SPEC = importlib.util.spec_from_file_location("profile_concurrency", Path(__file__).with_name("profile-concurrency.py"))
+P = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(P)
+
+
+class CollectorTests(unittest.TestCase):
+    def test_only_static_names_and_numeric_timings_survive(self):
+        collector = P.ProfileEvents()
+        value = {"event": "write-profile", "kind": "typed-claim", "unix_seconds": 1,
+                 "duration_ms": 2, "phases": [["prepare", .1]], "credential": "never-retain-me"}
+        collector.record(json.dumps(value).encode(), "stderr", "initial")
+        result = collector.snapshot()
+        self.assertEqual(result["write_profile_seen"], 1)
+        self.assertEqual(result["write_profiles"][0]["phases"], [["prepare", .1]])
+        self.assertNotIn("never-retain-me", json.dumps(result))
+
+    def test_unrecognized_or_malformed_profile_fields_are_refused(self):
+        for replacement in ({"kind": "secret"}, {"duration_ms": float("nan")},
+                            {"phases": [["secret", 1]]}, {"phases": [[["unhashable"], 1]]},
+                            {"unix_seconds": True}, {"phases": [["stage", "secret"]]}):
+            collector = P.ProfileEvents()
+            value = {"event": "write-profile", "kind": "typed-claim", "unix_seconds": 1,
+                     "duration_ms": 2, "phases": [["prepare", .1]], **replacement}
+            collector.record(json.dumps(value).encode(), "stderr", "initial")
+            self.assertEqual(collector.snapshot()["write_profile_seen"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

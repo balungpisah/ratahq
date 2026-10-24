@@ -2842,6 +2842,8 @@ impl<S: Store> PersistedService<S> {
         command: SubmitTypedClaimCommand,
         now: u64,
     ) -> Result<OperationView<TypedClaimResult>, ServiceError> {
+        #[cfg(ratahq_write_path_profile)]
+        let mut timing = crate::write_timing::WriteTiming::start("typed-claim");
         self.ensure_command_ready()?;
         let prepared = self
             .service
@@ -2859,6 +2861,8 @@ impl<S: Store> PersistedService<S> {
         // outcome is consulted, and a claim-lookup failure wins over a subject-lookup
         // failure, exactly as the previous sequential awaits produced. A claim lookup that
         // was not needed only costs a read.
+        #[cfg(ratahq_write_path_profile)]
+        timing.mark("prepare");
         let writer_reads = self.store.writer_routed();
         let (existing, (claim_outcome, subject_outcome)) = join_reads(
             self.existing_consumer_operation(&prepared, now),
@@ -2876,6 +2880,8 @@ impl<S: Store> PersistedService<S> {
             ),
         )
         .await;
+        #[cfg(ratahq_write_path_profile)]
+        timing.mark("pre-read");
         if let Some(original) = existing? {
             return Ok(original);
         }
@@ -3147,6 +3153,8 @@ impl<S: Store> PersistedService<S> {
         limit: usize,
         command: impl FnOnce(&mut RataHqService) -> Result<Outcome, ServiceError>,
     ) -> Result<Outcome, ServiceError> {
+        #[cfg(ratahq_write_path_profile)]
+        let mut timing = crate::write_timing::WriteTiming::start("persist-command");
         self.ensure_not_poisoned()?;
 
         // The checkpoint-reusing path is taken only with a checkpoint live memory is proven to
@@ -3197,6 +3205,8 @@ impl<S: Store> PersistedService<S> {
                 pending_operation: Option<crate::service::PendingOperation>,
             },
         }
+        #[cfg(ratahq_write_path_profile)]
+        timing.mark("capacity");
         let staged = match &mut self.checkpoint {
             Some(checkpoint) => self
                 .service
@@ -3230,6 +3240,8 @@ impl<S: Store> PersistedService<S> {
                 return Err(error);
             }
         };
+        #[cfg(ratahq_write_path_profile)]
+        timing.mark("stage");
         let (candidate, pending_operation) = match &staged {
             Staging::OnCheckpoint {
                 staged,
@@ -3254,6 +3266,8 @@ impl<S: Store> PersistedService<S> {
                 detail: format!("complete service state exceeds the publication budget: {error}"),
             }
         })?;
+        #[cfg(ratahq_write_path_profile)]
+        timing.mark("serialize-preflight");
         if let Some(pending) = &pending_operation {
             ratahq_store::check_operation(&pending.record).map_err(|error| {
                 ServiceError::PersistenceFailed {
@@ -3272,6 +3286,8 @@ impl<S: Store> PersistedService<S> {
 
         // Deliberately before the first await. Cancellation leaves the live checkpoint in place
         // and this wrapper poisoned until restart settles the durable outcome.
+        #[cfg(ratahq_write_path_profile)]
+        timing.mark("history-probe");
         let _in_flight = self.begin_commit(candidate_revision)?;
         let persisted = if let Some(pending) = &pending_operation {
             self.persist_atomic_service_operation(
@@ -3284,6 +3300,8 @@ impl<S: Store> PersistedService<S> {
         } else {
             self.persist_exact_service_snapshot(&stored).await
         };
+        #[cfg(ratahq_write_path_profile)]
+        timing.mark("store-commit");
         let revision = persisted.map_err(|error| self.settle_failed_write(error))?;
         let (outcome, staged) = match staged {
             Staging::OnCheckpoint {

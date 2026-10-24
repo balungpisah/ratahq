@@ -7,3 +7,6 @@ packaging>=24,<27
 # scripts/development/stress-local-stack.py. Undeclared until 2026-09-07, which failed
 # check_python_dependencies.py --imports in verification.
 cryptography>=44,<50
+# Opt-in concurrency attribution over a persistent PostgreSQL observer connection.
+psycopg==3.2.12
+psycopg-binary==3.2.12
