@@ -10,6 +10,8 @@ pub mod consumer;
 pub mod dto;
 pub mod error;
 pub mod extract;
+#[cfg(ratahq_write_path_profile)]
+mod profile;
 pub mod security;
 pub mod telemetry;
 

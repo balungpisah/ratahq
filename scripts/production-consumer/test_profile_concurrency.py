@@ -13,6 +13,43 @@ SPEC.loader.exec_module(P)
 
 
 class CollectorTests(unittest.TestCase):
+    def test_backend_observation_never_retains_sql_or_extra_columns(self):
+        result = P.backend_stats([{"pid": 9, "state": "active", "wait_event_type": None,
+                                   "wait_event": None,
+                                   "query": "SELECT secret FROM operations WHERE key='secret-key'",
+                                   "client_addr": "secret-address"}])
+        self.assertEqual(result[0]["class"], "select:operations")
+        self.assertNotIn("secret", json.dumps(result))
+        self.assertEqual(P.statement_class("secret-marker"), "other")
+
+    def test_api_wake_timings_are_whitelisted_and_trace_is_numeric(self):
+        event = {"event": "api-profile", "kind": "mutation-execute", "trace": 3,
+                 "unix_seconds": 1, "duration_ms": 4, "poll_ms": 1, "pending_ms": 2,
+                 "ready_delay_ms": 1, "first_poll_delay_ms": 0,
+                 "polls": 5, "unnotified_polls": 0, "completed": True,
+                 "credential": "secret-do-not-save"}
+        collector = P.ProfileEvents()
+        collector.record(json.dumps(event).encode(), "stderr", "initial")
+        result = collector.snapshot()
+        self.assertEqual(result["api_profile_seen"], 1)
+        self.assertEqual(result["api_profiles"][0]["ready_delay_ms"], 1)
+        self.assertNotIn("secret-do-not-save", json.dumps(result))
+        for replacement in ({"kind": []}, {"trace": "secret"}, {"trace": True},
+                            {"ready_delay_ms": float("nan")}, {"completed": 1},
+                            {"polls": -1}, {"pending_ms": True}):
+            other = P.ProfileEvents()
+            other.record(json.dumps({**event, **replacement}).encode(), "stderr", "initial")
+            self.assertEqual(other.snapshot()["api_profile_seen"], 0)
+
+    def test_api_handler_phases_reject_dynamic_data(self):
+        event = {"event": "api-profile", "kind": "passport-handler", "trace": 1,
+                 "unix_seconds": 1, "duration_ms": 2, "phases": [["fetch", 1]]}
+        collector = P.ProfileEvents()
+        collector.record(json.dumps(event).encode(), "stderr", "initial")
+        self.assertEqual(collector.snapshot()["api_profile_seen"], 1)
+        collector.record(json.dumps({**event, "phases": [["secret", 1]]}).encode(), "stderr", "initial")
+        self.assertEqual(collector.snapshot()["api_profile_seen"], 1)
+
     def test_explain_conditions_and_outputs_are_never_retained(self):
         source = {"Node Type": "Index Scan", "Relation Name": "operations", "Plan Rows": 1,
                   "Index Cond": "secret-bindings", "Filter": "secret-filter", "Output": ["secret-output"],

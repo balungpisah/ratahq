@@ -76,12 +76,16 @@ class ProfileEvents(B.ServerEvents):
         super().__init__()
         self.profiles = []
         self.profile_seen = 0
+        self.api_profiles = []
+        self.api_profile_seen = 0
 
     def record(self, line, name, generation):
         try:
             value = json.loads(line)
         except (ValueError, RecursionError):
             return super().record(line, name, generation)
+        if isinstance(value, dict) and value.get("event") == "api-profile":
+            return self.record_api_profile(value, name, generation)
         if not isinstance(value, dict) or value.get("event") != "write-profile":
             return super().record(line, name, generation)
         allowed = {"prepare", "pre-read", "capacity", "stage", "serialize-preflight",
@@ -103,12 +107,47 @@ class ProfileEvents(B.ServerEvents):
                                       "kind": value["kind"], "unix_seconds": value["unix_seconds"],
                                       "duration_ms": value["duration_ms"], "phases": phases})
 
+    def record_api_profile(self, value, name, generation):
+        numeric = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
+        integer = lambda v: isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 2**64 - 1
+        kinds = {"mutation-handler", "mutation-lock", "mutation-execute", "passport-handler", "passport-fetch"}
+        allowed = {"writer-lock", "prepare", "page-slot", "fetch", "catch-up", "finalize", "serialize", "finish"}
+        if (not isinstance(value.get("kind"), str) or value["kind"] not in kinds
+                or not integer(value.get("trace")) or not numeric(value.get("unix_seconds"))
+                or not numeric(value.get("duration_ms"))):
+            self.count(name, "invalid-api-profile")
+            return
+        row = {k: value[k] for k in ("kind", "trace", "unix_seconds", "duration_ms")}
+        phases = value.get("phases")
+        if value["kind"].endswith("handler"):
+            if (not isinstance(phases, list) or len(phases) > 10
+                    or not all(isinstance(p, list) and len(p) == 2 and isinstance(p[0], str)
+                               and p[0] in allowed and numeric(p[1]) for p in phases)):
+                self.count(name, "invalid-api-profile")
+                return
+            row["phases"] = phases
+        else:
+            times = ("poll_ms", "pending_ms", "ready_delay_ms", "first_poll_delay_ms")
+            if (not all(numeric(value.get(k)) for k in times)
+                    or not all(integer(value.get(k)) for k in ("polls", "unnotified_polls"))
+                    or not isinstance(value.get("completed"), bool)):
+                self.count(name, "invalid-api-profile")
+                return
+            row.update({k: value[k] for k in (*times, "polls", "unnotified_polls", "completed")})
+        with self.lock:
+            self.api_profile_seen += 1
+            if len(self.api_profiles) < 30000:
+                self.api_profiles.append({"phase": self.phase, "generation": generation, **row})
+
     def snapshot(self):
         result = super().snapshot()
         with self.lock:
             result["write_profiles"] = list(self.profiles)
             result["write_profile_seen"] = self.profile_seen
             result["write_profile_dropped"] = self.profile_seen - len(self.profiles)
+            result["api_profiles"] = list(self.api_profiles)
+            result["api_profile_seen"] = self.api_profile_seen
+            result["api_profile_dropped"] = self.api_profile_seen - len(self.api_profiles)
         return result
 
 
@@ -170,6 +209,9 @@ def linux_sample(pid):
 
 def statement_class(query):
     text = query.lower()
+    first = text.split()[0] if text.split() else "empty"
+    verb = first if first in {"select", "insert", "update", "delete", "with", "begin", "commit",
+                             "rollback", "set", "show", "analyze", "prepare", "explain", "empty"} else "other"
     if "contribution_projection_members" in text and "select" in text:
         return "passport-page"
     if "released as" in text and "current_revision as" in text:
@@ -180,8 +222,8 @@ def statement_class(query):
                   "contribution_records", "service_snapshots", "journal",
                   "contribution_projection_current", "contribution_projection_counts"):
         if table in text:
-            return text.split()[0] + ":" + table
-    return text.split()[0] if text.split() else "empty"
+            return verb + ":" + table
+    return verb
 
 
 def statement_stats(connection, database_oid):
@@ -197,6 +239,12 @@ def statement_stats(connection, database_oid):
     return [{"class": statement_class(row["query"]),
              **{key: float(row[key]) if key == "wal_bytes" else row[key]
                 for key in keys if key in row}} for row in rows]
+
+
+def backend_stats(rows):
+    """Keep fixed statement classes and wait metadata, never backend SQL text."""
+    return [{**{k: row[k] for k in ("pid", "state", "wait_event_type", "wait_event")},
+             "class": statement_class(row["query"] or "")} for row in rows]
 
 
 def request(self, method, path, *args, **kwargs):
@@ -233,9 +281,12 @@ def load(*args, **kwargs):
 
         def sample():
             value = linux_sample(state["pid"])
-            value["postgres"] = conn.execute(
-                "SELECT state, wait_event_type, wait_event, count(*) AS count "
-                "FROM pg_stat_activity WHERE datid=%s GROUP BY 1,2,3", (oid,)).fetchall()
+            # SQL is classified in memory and never enters the retained rows.
+            backends = conn.execute(
+                "SELECT pid, state, wait_event_type, wait_event, query "
+                "FROM pg_stat_activity WHERE datid=%s", (oid,)).fetchall()
+            value["postgres"] = backend_stats(backends)
+            value["statements"] = statement_stats(conn, oid)
             return value
 
         def loop():
