@@ -652,6 +652,8 @@ impl PostgresStore {
             let history_events = history_events.clone();
             let registration_archive = registration_archive.clone();
             Box::pin(async move {
+                #[cfg(ratahq_write_path_profile)]
+                let mut timing = crate::timing::PgTiming::start("pg-operation");
                 let chain_head = match read_operation_disposition(
                     &mut *connection,
                     &operator,
@@ -665,12 +667,16 @@ impl PostgresStore {
                     OperationDisposition::Replay(outcome) => return Ok(outcome),
                     OperationDisposition::Fresh { chain_head } => chain_head,
                 };
+                #[cfg(ratahq_write_path_profile)]
+                timing.mark("disposition");
                 let next = SnapshotRevision(expected.0.checked_add(1).ok_or_else(|| {
                     StoreError::Backend {
                         reason: "service snapshot revision numbering is exhausted".to_owned(),
                     }
                 })?);
                 purge_expired_auxiliary_rows(&mut *connection, &operator, recorded_at).await?;
+                #[cfg(ratahq_write_path_profile)]
+                timing.mark("purge-auxiliary");
                 replace_service_snapshot(
                     &mut *connection,
                     &operator,
@@ -680,6 +686,8 @@ impl PostgresStore {
                     next,
                 )
                 .await?;
+                #[cfg(ratahq_write_path_profile)]
+                timing.mark("snapshot-replace");
                 release_expired_operation_id(
                     &mut *connection,
                     &operator,
@@ -687,6 +695,8 @@ impl PostgresStore {
                     cutoff,
                 )
                 .await?;
+                #[cfg(ratahq_write_path_profile)]
+                timing.mark("release-operation-id");
                 let created_at =
                     i64::try_from(operation.created_at_unix_seconds).map_err(|_| {
                         StoreError::RecordRefused {
@@ -705,6 +715,8 @@ impl PostgresStore {
                     &batch,
                 )
                 .await?;
+                #[cfg(ratahq_write_path_profile)]
+                timing.mark("insert-ledger");
                 append_commit_history(
                     &mut *connection,
                     &operator,
@@ -714,6 +726,8 @@ impl PostgresStore {
                     next,
                 )
                 .await?;
+                #[cfg(ratahq_write_path_profile)]
+                timing.mark("append-history");
                 journal_snapshot_replacement(
                     &mut *connection,
                     &operator,
@@ -723,6 +737,8 @@ impl PostgresStore {
                     &batch.sequences,
                 )
                 .await?;
+                #[cfg(ratahq_write_path_profile)]
+                timing.mark("append-journal");
                 Ok(AtomicServiceOperationOutcome::Committed { revision: next })
             })
         })

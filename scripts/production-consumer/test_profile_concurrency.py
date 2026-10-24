@@ -13,6 +13,16 @@ SPEC.loader.exec_module(P)
 
 
 class CollectorTests(unittest.TestCase):
+    def test_postgres_boundary_timings_keep_static_phases_only(self):
+        collector = P.ProfileEvents()
+        value = {"event": "write-profile", "kind": "pg-transaction", "unix_seconds": 1,
+                 "duration_ms": 3, "phases": [["acquire", 1], ["begin", 2]],
+                 "sql": "secret-statement"}
+        collector.record(json.dumps(value).encode(), "stderr", "initial")
+        result = collector.snapshot()
+        self.assertEqual(result["write_profiles"][0]["kind"], "pg-transaction")
+        self.assertNotIn("secret-statement", json.dumps(result))
+
     def test_backend_observation_never_retains_sql_or_extra_columns(self):
         result = P.backend_stats([{"pid": 9, "state": "active", "wait_event_type": None,
                                    "wait_event": None,
