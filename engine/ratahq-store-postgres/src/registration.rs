@@ -123,10 +123,6 @@ pub(crate) async fn persist_registration_archive(
     Ok(())
 }
 
-/// Bounded physical cleanup of expired registration archives and status challenges. Both have
-/// logical expiry at the service boundary; this keeps the durable tables from growing forever.
-/// The ctid batches are part of the commit transaction, so a later refusal rolls them back.
-
 impl PostgresStore {
     pub(crate) async fn get_registration_archive_impl(
         &self,
