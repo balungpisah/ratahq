@@ -1645,9 +1645,7 @@ impl<S: Store> PreparedPassportRead<S> {
                     let request = self.request.clone();
                     let query = query.clone();
                     compute_passport(guard, move || {
-                        #[cfg(ratahq_write_path_profile)]
-                        let mut timing =
-                            crate::write_timing::WriteTiming::start("passport-compute");
+                        let mut timing = ratahq_telemetry::Timing::start("passport-compute");
                         let projection = if page.matched_grant || decode_authorized {
                             Some(
                                 ReadCore::project_contribution_page(
@@ -1661,14 +1659,14 @@ impl<S: Store> PreparedPassportRead<S> {
                         } else {
                             None
                         };
-                        #[cfg(ratahq_write_path_profile)]
+
                         timing.mark("decode");
                         if let Some(Ok(projection)) = &projection {
                             // Cache any encoding failure too; each caller's current authorization
                             // still wins before either data or an encoding error can be released.
                             let _ = projection.json_bytes();
                         }
-                        #[cfg(ratahq_write_path_profile)]
+
                         timing.mark("serialize");
                         Arc::new(SharedProjectionPage { page, projection })
                     })
@@ -2989,8 +2987,7 @@ impl<S: Store> PersistedService<S> {
         command: SubmitTypedClaimCommand,
         now: u64,
     ) -> Result<OperationView<TypedClaimResult>, ServiceError> {
-        #[cfg(ratahq_write_path_profile)]
-        let mut timing = crate::write_timing::WriteTiming::start("typed-claim");
+        let mut timing = ratahq_telemetry::Timing::start("typed-claim");
         self.ensure_command_ready()?;
         let prepared = self
             .service
@@ -3008,27 +3005,30 @@ impl<S: Store> PersistedService<S> {
         // outcome is consulted, and a claim-lookup failure wins over a subject-lookup
         // failure, exactly as the previous sequential awaits produced. A claim lookup that
         // was not needed only costs a read.
-        #[cfg(ratahq_write_path_profile)]
+
         timing.mark("prepare");
         let writer_reads = self.store.writer_routed();
-        let (existing, (claim_outcome, subject_outcome)) = join_reads(
-            self.existing_consumer_operation(&prepared, now),
-            join_reads(
-                writer_reads.latest_contribution_record(
-                    &self.operator,
-                    ContributionRecordKind::Claim,
-                    &claim_key,
+        let (existing, (claim_outcome, subject_outcome)) = timing
+            .observe(
+                "pre-read",
+                join_reads(
+                    self.existing_consumer_operation(&prepared, now),
+                    join_reads(
+                        writer_reads.latest_contribution_record(
+                            &self.operator,
+                            ContributionRecordKind::Claim,
+                            &claim_key,
+                        ),
+                        writer_reads.first_contribution_record_in_scope(
+                            &self.operator,
+                            ContributionRecordKind::Claim,
+                            &subject_key,
+                        ),
+                    ),
                 ),
-                writer_reads.first_contribution_record_in_scope(
-                    &self.operator,
-                    ContributionRecordKind::Claim,
-                    &subject_key,
-                ),
-            ),
-        )
-        .await;
-        #[cfg(ratahq_write_path_profile)]
-        timing.mark("pre-read");
+            )
+            .await;
+
         if let Some(original) = existing? {
             return Ok(original);
         }
@@ -3300,8 +3300,7 @@ impl<S: Store> PersistedService<S> {
         limit: usize,
         command: impl FnOnce(&mut RataHqService) -> Result<Outcome, ServiceError>,
     ) -> Result<Outcome, ServiceError> {
-        #[cfg(ratahq_write_path_profile)]
-        let mut timing = crate::write_timing::WriteTiming::start("persist-command");
+        let mut timing = ratahq_telemetry::Timing::start("persist-command");
         self.ensure_not_poisoned()?;
 
         // The checkpoint-reusing path is taken only with a checkpoint live memory is proven to
@@ -3352,7 +3351,7 @@ impl<S: Store> PersistedService<S> {
                 pending_operation: Option<crate::service::PendingOperation>,
             },
         }
-        #[cfg(ratahq_write_path_profile)]
+
         timing.mark("capacity");
         let staged = match &mut self.checkpoint {
             Some(checkpoint) => self
@@ -3387,7 +3386,7 @@ impl<S: Store> PersistedService<S> {
                 return Err(error);
             }
         };
-        #[cfg(ratahq_write_path_profile)]
+
         timing.mark("stage");
         let (candidate, pending_operation) = match &staged {
             Staging::OnCheckpoint {
@@ -3413,7 +3412,7 @@ impl<S: Store> PersistedService<S> {
                 detail: format!("complete service state exceeds the publication budget: {error}"),
             }
         })?;
-        #[cfg(ratahq_write_path_profile)]
+
         timing.mark("serialize-preflight");
         if let Some(pending) = &pending_operation {
             ratahq_store::check_operation(&pending.record).map_err(|error| {
@@ -3433,22 +3432,24 @@ impl<S: Store> PersistedService<S> {
 
         // Deliberately before the first await. Cancellation leaves the live checkpoint in place
         // and this wrapper poisoned until restart settles the durable outcome.
-        #[cfg(ratahq_write_path_profile)]
+
         timing.mark("history-probe");
         let _in_flight = self.begin_commit(candidate_revision)?;
-        let persisted = if let Some(pending) = &pending_operation {
-            self.persist_atomic_service_operation(
-                &stored,
-                pending,
-                current_revision,
-                candidate_revision,
-            )
-            .await
-        } else {
-            self.persist_exact_service_snapshot(&stored).await
-        };
-        #[cfg(ratahq_write_path_profile)]
-        timing.mark("store-commit");
+        let persisted = timing
+            .observe("store-commit", async {
+                if let Some(pending) = &pending_operation {
+                    self.persist_atomic_service_operation(
+                        &stored,
+                        pending,
+                        current_revision,
+                        candidate_revision,
+                    )
+                    .await
+                } else {
+                    self.persist_exact_service_snapshot(&stored).await
+                }
+            })
+            .await;
         let revision = persisted.map_err(|error| self.settle_failed_write(error))?;
         let (outcome, staged) = match staged {
             Staging::OnCheckpoint {

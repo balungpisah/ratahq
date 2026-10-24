@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "ratahq-engine",
+    "ratahq-telemetry",
     "ratahq-identity",
     "ratahq-store",
     "ratahq-store-postgres",
@@ -28,6 +29,7 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [workspace.dependencies]
+ratahq-telemetry = { path = "ratahq-telemetry" }
 hex = "0.4.3"
 ratahq-engine = { path = "ratahq-engine" }
 ratahq-store = { path = "ratahq-store" }

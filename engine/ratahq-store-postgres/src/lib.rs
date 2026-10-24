@@ -80,7 +80,7 @@
 //!
 //! [`PostgresStore::check_runtime_readiness`] verifies that the serving role has only SELECT on
 //! the migration ledger and the bounded DML its tables require, at table and column level
-//! (including PostgreSQL 17 MAINTAIN), is a member of no other role, owns no object, does not
+//! (including MAINTAIN), is a member of no other role, owns no object, does not
 //! hold CREATE on the database, and can execute no function except the two
 //! migration-defined SECURITY INVOKER functions in its schema and no SECURITY DEFINER function
 //! outside the system catalog. Deployment must still ensure no
@@ -133,8 +133,6 @@ mod registration;
 mod registry;
 mod rows;
 mod service_operations;
-#[cfg(ratahq_write_path_profile)]
-mod timing;
 mod transaction;
 
 #[cfg(test)]
