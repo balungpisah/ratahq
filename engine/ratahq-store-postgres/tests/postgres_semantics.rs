@@ -2061,6 +2061,184 @@ async fn business_history_reads_apply_retention_cutoff_against_postgres() {
     harness.teardown().await;
 }
 
+#[tokio::test]
+async fn history_batch_conflict_rolls_back_events_and_cursor_reservation() {
+    let harness = required_harness().await;
+    let operator = OperatorPrincipal::new("history-reservation-rollback").unwrap();
+    let event = history_event(
+        "history-reserved-event",
+        "tenant-history-reservation",
+        100,
+        "operation-history-reservation",
+        BusinessEventKind::ClaimSubmitted,
+    );
+    let result = harness
+        .store
+        .append_business_history(&operator, &[event.clone(), event.clone()], 0)
+        .await;
+    assert!(
+        matches!(result, Err(StoreError::IdempotencyConflict { key }) if key == event.event_id)
+    );
+    let scope = HistoryScope::Tenant {
+        tenant_id: "tenant-history-reservation".to_owned(),
+    };
+    assert!(
+        harness
+            .store
+            .business_history_detail(&operator, &scope, &event.event_id, 0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    harness
+        .store
+        .append_business_history(&operator, std::slice::from_ref(&event), 0)
+        .await
+        .unwrap();
+    let stored = harness
+        .store
+        .business_history_detail(&operator, &scope, &event.event_id, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.event_position, 1,
+        "failed batch must not consume positions"
+    );
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn history_cursor_exhaustion_refuses_without_partial_append() {
+    let harness = required_harness().await;
+    let operator = OperatorPrincipal::new("history-reservation-exhaustion").unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO \"{}\".business_history_high_water VALUES ($1, $2)",
+        harness.schema
+    )))
+    .bind(operator.to_string())
+    .bind(i64::MAX - 1)
+    .execute(&harness.admin)
+    .await
+    .unwrap();
+    let first = history_event(
+        "history-final-position",
+        "tenant-history-exhaustion",
+        100,
+        "operation-history-final",
+        BusinessEventKind::ClaimSubmitted,
+    );
+    let second = history_event(
+        "history-past-final-position",
+        "tenant-history-exhaustion",
+        100,
+        "operation-history-past-final",
+        BusinessEventKind::ClaimSubmitted,
+    );
+    let result = harness
+        .store
+        .append_business_history(&operator, &[first.clone(), second.clone()], 0)
+        .await;
+    assert!(
+        matches!(result, Err(StoreError::Backend { reason }) if reason.contains("numbering is exhausted"))
+    );
+    harness
+        .store
+        .append_business_history(&operator, std::slice::from_ref(&first), 0)
+        .await
+        .unwrap();
+    let scope = HistoryScope::Tenant {
+        tenant_id: "tenant-history-exhaustion".to_owned(),
+    };
+    let stored = harness
+        .store
+        .business_history_detail(&operator, &scope, &first.event_id, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.event_position, i64::MAX as u64);
+    harness
+        .store
+        .append_business_history(&operator, &[], 0)
+        .await
+        .unwrap();
+    let result = harness
+        .store
+        .append_business_history(&operator, std::slice::from_ref(&second), 0)
+        .await;
+    assert!(
+        matches!(result, Err(StoreError::Backend { reason }) if reason.contains("numbering is exhausted"))
+    );
+    assert!(
+        harness
+            .store
+            .business_history_detail(&operator, &scope, &second.event_id, 0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn concurrent_history_appends_recover_legacy_fence_without_reusing_positions() {
+    let harness = required_harness().await;
+    let operator = OperatorPrincipal::new("history-reservation-concurrency").unwrap();
+    let events: Vec<_> = (0..3)
+        .map(|index| {
+            history_event(
+                &format!("history-concurrent-{index}"),
+                "tenant-history-concurrency",
+                100,
+                &format!("operation-history-concurrent-{index}"),
+                BusinessEventKind::ClaimSubmitted,
+            )
+        })
+        .collect();
+    harness
+        .store
+        .append_business_history(&operator, &events[..1], 0)
+        .await
+        .unwrap();
+    // Model a pre-fence operator; initialization must start after its retained history.
+    sqlx::query(AssertSqlSafe(format!(
+        "DELETE FROM \"{}\".business_history_high_water WHERE operator_principal = $1",
+        harness.schema
+    )))
+    .bind(operator.to_string())
+    .execute(&harness.admin)
+    .await
+    .unwrap();
+    let (left, right) = tokio::join!(
+        harness
+            .store
+            .append_business_history(&operator, &events[1..2], 0),
+        harness
+            .store
+            .append_business_history(&operator, &events[2..3], 0),
+    );
+    left.unwrap();
+    right.unwrap();
+    let scope = HistoryScope::Tenant {
+        tenant_id: "tenant-history-concurrency".to_owned(),
+    };
+    let mut positions = Vec::new();
+    for event in &events {
+        positions.push(
+            harness
+                .store
+                .business_history_detail(&operator, &scope, &event.event_id, 0)
+                .await
+                .unwrap()
+                .unwrap()
+                .event_position,
+        );
+    }
+    positions.sort_unstable();
+    assert_eq!(positions, [1, 2, 3]);
+    harness.teardown().await;
+}
+
 /// The atomic write path row-locks the operator's service snapshot with `SELECT ... FOR UPDATE`
 /// while the owning service holds its mutex. A lock held by another session must fail that
 /// write closed within the pool's `lock_timeout` (SQLSTATE 55P03, not retried), not wait
