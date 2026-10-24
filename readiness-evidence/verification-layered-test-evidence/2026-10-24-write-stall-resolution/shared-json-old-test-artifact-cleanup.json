@@ -1,0 +1,78 @@
+{
+  "at": "2026-10-24T06:20:48.397991+00:00",
+  "qualification": "Only obsolete own Cargo debug test executables older than this continuation; frozen ordinary/profile binaries and all evidence preserved. No timing active.",
+  "removed": [
+    {
+      "path": "/workspace/ratahq/engine/target/debug/deps/consumer_restart_replay-3edd9c942e82fcc1",
+      "bytes": 23045200
+    },
+    {
+      "path": "/workspace/ratahq/engine/target/debug/deps/consumer_service_journey-d7035b141287f4cd",
+      "bytes": 24521488
+    },
+    {
+      "path": "/workspace/ratahq/engine/target/debug/deps/postgres_semantics-17400224feea8bb6",
+      "bytes": 26753136
+    },
+    {
+      "path": "/workspace/ratahq/engine/target/debug/deps/ratahq_api-a531f0d52163ac2e",
+      "bytes": 56741280
+    },
+    {
+      "path": "/workspace/ratahq/engine/target/debug/deps/ratahq_api-58e9fa3f146d975f",
+      "bytes": 259779896
+    },
+    {
+      "path": "/workspace/ratahq/engine/target/debug/deps/ratahq_api-45092ae70c01c6c0",
+      "bytes": 27470176
+    },
+    {
+      "path": "/workspace/ratahq/engine/target/debug/deps/ratahq_api-1959fbe22e36541c",
+      "bytes": 58015888
+    },
+    {
+      "path": "/workspace/ratahq/engine/target/debug/deps/ratahq_service-9d4d2bad8b88fe12",
+      "bytes": 36319648
+    },
+    {
+      "path": "/workspace/ratahq/engine/target/debug/deps/ratahq_service-f50d0074a1566a16",
+      "bytes": 170173576
+    },
+    {
+      "path": "/workspace/ratahq/engine/target/debug/deps/ratahq_api-26538ba361a5dcbc",
+      "bytes": 27459808
+    },
+    {
+      "path": "/workspace/ratahq/engine/target/debug/deps/postgres_semantics-9296104739b9d3ba",
+      "bytes": 26656832
+    },
+    {
+      "path": "/workspace/ratahq/engine/target/debug/deps/ratahq_api-7594f5a5e7adad55",
+      "bytes": 259951040
+    },
+    {
+      "path": "/workspace/ratahq/engine/target/debug/deps/consumer_service_journey-46ce36c7314608bd",
+      "bytes": 23865256
+    },
+    {
+      "path": "/workspace/ratahq/engine/target/debug/deps/ratahq_api-cdd7e3e5110d7141",
+      "bytes": 56779200
+    },
+    {
+      "path": "/workspace/ratahq/engine/target/debug/deps/postgres_semantics-021260d4ad59b1b5",
+      "bytes": 26727616
+    },
+    {
+      "path": "/workspace/ratahq/engine/target/debug/deps/ratahq_service-3e2b440b480986d5",
+      "bytes": 37098216
+    },
+    {
+      "path": "/workspace/ratahq/engine/target/debug/deps/postgres_semantics-521120fc628266c4",
+      "bytes": 26729408
+    },
+    {
+      "path": "/workspace/ratahq/engine/target/debug/deps/ratahq_api-1a1c2f248e7507a6",
+      "bytes": 58020944
+    }
+  ]
+}

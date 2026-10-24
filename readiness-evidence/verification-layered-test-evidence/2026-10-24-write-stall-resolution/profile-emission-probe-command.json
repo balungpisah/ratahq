@@ -1,0 +1,17 @@
+{
+  "compile": [
+    "rustc",
+    "--edition=2024",
+    "-O",
+    "/workspace/scratch/profile-emission-probe.rs",
+    "-L",
+    "dependency=/workspace/ratahq/engine/target/release/deps",
+    "--extern",
+    "serde_json=/workspace/ratahq/engine/target/release/deps/libserde_json-6245cc4c3c2947b0.rlib",
+    "-o",
+    "/workspace/scratch/profile-emission-probe"
+  ],
+  "events_per_mode": 1000,
+  "sink": "/dev/null",
+  "fixed_synthetic_payload_only": true
+}

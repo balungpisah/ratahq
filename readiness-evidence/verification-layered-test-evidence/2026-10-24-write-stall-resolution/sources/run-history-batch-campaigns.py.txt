@@ -1,0 +1,48 @@
+import datetime,hashlib,json,os,subprocess,sys,time,statistics
+from pathlib import Path
+s=Path('/workspace/scratch');r=Path('/workspace/ratahq');now=lambda:datetime.datetime.now(datetime.timezone.utc).isoformat()
+# Only the already-running checks/build supervisor may precede these timings.
+build=s/'history-batch-checks-status.json'
+while True:
+ try:state=json.loads(build.read_text())
+ except (FileNotFoundError,json.JSONDecodeError):state={}
+ if state.get('finished_at'):break
+ time.sleep(1)
+assert len(state['checks'])==5 and all(x.get('returncode')==0 for x in state['checks']),state
+assert state['source_commit'].startswith('9b14db6')
+env=os.environ.copy()
+for k in ['DOCKER_HOST','DOCKER_CONTEXT','DOCKER_TLS','DOCKER_TLS_VERIFY','DOCKER_CERT_PATH','TOKIO_WORKER_THREADS','RATAHQ_CLIENT_CPUS']:env.pop(k,None)
+env.update(RATAHQ_BENCH_REPO=str(r),RATAHQ_BENCH_SCRATCH=str(s),RATAHQ_NATIVE_HTTP_BINARY=str(s/'rootcause-binaries/native-http-confirm'),RATAHQ_NATIVE_HTTP_SOURCE=str(s/'native-http-confirm.c'))
+status={'started_at':now(),'source_commit':state['source_commit'],'checks_status_sha256':hashlib.sha256(build.read_bytes()).hexdigest(),'stages':[]};statuspath=s/'history-batch-campaigns-status.json'
+def save():statuspath.write_text(json.dumps(status,indent=2)+'\n')
+def run(name,cmd):
+ out=s/(name+'.json');assert not out.exists();entry={'name':name,'started_at':now(),'command':cmd,'state':'running'};status['stages'].append(entry);print('START '+name,flush=True)
+ with out.with_suffix('.log').open('w') as f:
+  p=subprocess.Popen(cmd,cwd=r,env=env,stdin=subprocess.DEVNULL,stdout=f,stderr=subprocess.STDOUT);entry['pid']=p.pid;save();code=p.wait()
+ entry.update(state='completed',returncode=code,finished_at=now());save()
+ if code:status['stopped_reason']='execution failed';status['finished_at']=now();save();raise SystemExit(code)
+ return entry,out
+base=[str(s/'write-measurement-venv/bin/python')]
+common=['--requests','1000','--stable-statistics','--seed-claims','256','--read-limit','64']
+name='history-batch-diagnostic'
+cmd=base+[str(s/'profile-write-stalls.py'),'--before',str(s/'rootcause-binaries/writer-reuse-final-profile'),'--after',str(s/'rootcause-binaries/history-batch-profile'),'--repetitions','2','--cases','write:8,mix:8,mix:32','--output',str(s/(name+'.json')),'--build-settings','Prospectivec1475b2 2ABBApairs writer-reuse 3f37e25 profileccfe vs history-batch 9b14db6; Rust1.97.1 cfg ratahq_write_path_profile; default61 workers4 writer3; unrestricted default affinity and4CPUquota; analyzed256seed fixed64page nativefullbody; complete stall observer; no builds or heavy analyses during timing']+common
+entry,out=run(name,cmd)
+with (s/(name+'-phases.log')).open('w') as f:subprocess.run([sys.executable,str(s/'analyze-native-compute-phases.py'),str(out),str(s/(name+'-phases.json'))],stdout=f,check=True)
+a=json.loads((s/(name+'-phases.json')).read_text());gate=[]
+for w in [8,32]:
+ row={'workers':w}
+ for v in ['before','after']:row[v]=[t['windows']['read-cohort']['api']['mutation-execute']['duration_ms']['mean'] for t in a['trials'] if t['workers']==w and t['variant']==v and t['scenario']=='mix']
+ row['change_percent']=100*(statistics.median(row['after'])/statistics.median(row['before'])-1);row['pass']=row['change_percent']<=-10;gate.append(row)
+(s/(name+'-gate.json')).write_text(json.dumps(gate,indent=2)+'\n');entry['criteria_pass']=all(x['pass'] for x in gate);save();print('END '+name+' criteria_pass='+str(entry['criteria_pass']),flush=True)
+if not entry['criteria_pass']:status['stopped_reason']='diagnostic margin failed';status['finished_at']=now();save();raise SystemExit(0)
+ordinary=base+[str(s/'benchmark-native-confirm.py'),'--after',str(s/'rootcause-binaries/history-batch-ordinary')]+common
+settings='Matched Rust1.97.1 release locked stripnone no RUSTFLAGS; default61 workers4 writer3; unrestricted default affinity and4CPUquota; nativefullbody +1warmGET/worker analyzed256seed fixed64page; no builds or heavy checks during timing; every trial retained'
+for stage,before,reps,cases in [('exploratory','rootcause-binaries/final-reverted-ordinary',4,'read:8,read:32,write:32,mix:8,mix:32'),('original-comparison','debt-retained-linux-binaries/reconstructed-baseline-ratahq-api',8,'mix:8,mix:32'),('confirmation','rootcause-binaries/final-reverted-ordinary',8,'read:8,read:32,write:8,write:32,mix:8,mix:32,slow-body:32')]:
+ name='history-batch-'+stage;cmd=ordinary+['--before',str(s/before),'--repetitions',str(reps),'--cases',cases,'--output',str(s/(name+'.json')),'--build-settings','Prospectivec1475b2 '+stage+' history-batch 9b14db6. '+settings]
+ entry,out=run(name,cmd)
+ with (s/(name+'-analysis.log')).open('w') as f:subprocess.run([sys.executable,str(s/'analyze-rootcause-native-final.py'),str(out)],check=True,stdout=f,stderr=subprocess.STDOUT)
+ a=json.loads(out.with_name(out.stem+'-final-analysis.json').read_text());passed=a['all_median_margin_checks_pass']
+ if stage=='original-comparison':passed=all(c['changes']['client_p99_percent']['write']<=5 and c['changes']['goodput_percent']>=-3 and c['changes']['client_p99_percent']['read']<=5 for c in a['cases'])
+ entry['criteria_pass']=passed;save();print('END '+name+' criteria_pass='+str(passed),flush=True)
+ if not passed:status['stopped_reason']='declared performance margin failed in '+stage;break
+status['finished_at']=now();save()

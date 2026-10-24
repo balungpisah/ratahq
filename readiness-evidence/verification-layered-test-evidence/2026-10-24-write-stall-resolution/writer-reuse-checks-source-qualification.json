@@ -1,0 +1,13 @@
+{
+  "initial_check_status_commit": "7af9f72b98e99b2b935a17c52d486f4bbc2c5aa7",
+  "tested_worktree_commit": "9a258c64e45b8c809404ba096b64fb310553d033",
+  "qualification": "Check supervisor began with these dirty source bytes because a preceding read-only rg returned no matches and skipped the chained git commit. The same bytes were committed while checks ran; no source edit occurred after checks started. Original status and patch are retained; this record corrects source qualification without rewriting them.",
+  "uncommitted_patch_sha256": "aa2f3ee6680e5afe1cfe8956526f6ac0c63c99b297cdafbb69a5068bd2f8c1fa",
+  "files": {
+    "engine/ratahq-store-postgres/src/business_history.rs": "464fa715b7112b829bc5727a5399728fa3820e033d106167d086e5a77f831070",
+    "engine/ratahq-store-postgres/src/connection.rs": "dc7a924a3a5f43b5b14cb3c42b8e8d061230f27dc662c92f6c76bc3144b0d6a9",
+    "engine/ratahq-store-postgres/src/registration.rs": "8314ab284c3fa0e7c839c5e243edb756073e274845062f591fb9d219316163fc",
+    "engine/ratahq-store-postgres/src/service_operations.rs": "346e933a4fc68fe39f08c533f1c91f6102a48589648b1df7acf221a76af6fa2a",
+    "engine/ratahq-store-postgres/tests/postgres_semantics.rs": "8ebd952b3ba141c756eb25c6fe0dc57cb2f70b127eaadec7df8493a11d168812"
+  }
+}

@@ -1,0 +1,22 @@
+import json,sys
+from pathlib import Path
+p=Path(sys.argv[1]);r=json.loads(p.read_text());assert r['ok'];out=[]
+for t in r['trials']:
+ samples=t['attribution']['samples'];intervals=[]
+ for a,b in zip(samples,samples[1:]):
+  ticks=[y-x for x,y in zip(a['host_cpu_ticks'][:8],b['host_cpu_ticks'][:8])];total=sum(ticks)
+  intervals.append({'start':a['unix_seconds'],'end':b['unix_seconds'],'wall_ms':1000*(b['unix_seconds']-a['unix_seconds']), 'steal_percent':100*ticks[7]/total if total else 0,'steal_ticks':ticks[7],'total_ticks':total})
+ reads=[v for v in t['raw'] if v['kind']=='read'];read_end=max((v['start_unix']+v['seconds'] for v in reads),default=None)
+ events=[e for e in t['server_events']['api_profiles'] if e['phase']=='timed-load' and e['kind']=='mutation-execute'];windows=[]
+ for e in sorted(events,key=lambda x:x['duration_ms'],reverse=True)[:6]:
+  start=e['unix_seconds'];end=start+e['duration_ms']/1000
+  windows.append({'event':e,'during_reads':read_end is not None and start<read_end,
+                  'intervals':[i for i in intervals if i['start']<end and i['end']>start]})
+ row={k:t[k] for k in ('trial','variant','scenario','workers','repetition')}
+ row.update(memory_events={k:samples[-1]['memory']['events'][k]-v for k,v in samples[0]['memory']['events'].items()},
+            cpu_throttled_usec=samples[-1]['cpu']['throttled_usec']-samples[0]['cpu']['throttled_usec'],
+            reclaim_delta={k:samples[-1]['memory']['stat'].get(k,0)-samples[0]['memory']['stat'].get(k,0) for k in ('pgscan','pgsteal','pgscan_direct','pgsteal_direct','workingset_refault_file','pgmajfault')},
+            intervals=intervals,worst_mutations=windows)
+ out.append(row)
+ print(row['trial'],row['scenario'],row['workers'],row['variant'],[(round(w['event']['duration_ms'],1),w['during_reads'],round(max(i['steal_percent'] for i in w['intervals']),1)) for w in windows[:3]])
+p.with_name(p.stem+'-stall-analysis.json').write_text(json.dumps(out,indent=2)+'\n')

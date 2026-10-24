@@ -1,0 +1,91 @@
+"""Execute only after all timings finish; never overwrite committed evidence."""
+import gzip, hashlib, json, shutil, subprocess, sys
+from pathlib import Path
+r=Path('/workspace/ratahq');s=Path('/workspace/scratch')
+dest=r/'readiness-evidence/verification-layered-test-evidence/2026-10-24-write-stall-resolution'
+stage=s/'stall-resolution-evidence-stage'
+assert not stage.exists()
+assert json.loads((s/'buffered-profiler-v2-campaigns-status.json').read_text()).get('finished_at')
+assert json.loads((s/'buffered-profiler-v2-original-writes-status.json').read_text()).get('finished_at')
+assert json.loads((s/'direct-ordinary-campaigns-status.json').read_text()).get('finished_at')
+stage.mkdir();sources=stage/'sources';sources.mkdir()
+sha=lambda b:hashlib.sha256(b).hexdigest()
+prefixes=('write-stall-','roundtrip-','shared-json-','read-cpu-','io-poll-','client-affinity-','atomic-batch-','compute-worker-','writer-reuse-','fresh-projection-','history-batch-','buffered-profiler-','profile-emission-','direct-ordinary-')
+raw=[];files=[];failures=[];source_references={}
+for p in sorted(s.iterdir()):
+ if not p.is_file() or not p.name.startswith(prefixes) or p.suffix not in ('.json','.log','.patch','.md'):continue
+ data=p.read_bytes();report=None
+ if p.suffix=='.json':
+  try: report=json.loads(data)
+  except json.JSONDecodeError: pass
+  if isinstance(report,dict) and 'trials' in report and 'binaries' in report:
+   refs={'harness':report['harness_sha256']}
+   for group in ('stall_observer','native_http_transport','observer'):
+    for key,value in report.get(group,{}).items():
+     if key.endswith('sha256') and 'binary' not in key:refs[group+'.'+key]=value
+   source_references[p.name]=refs
+   if not report.get('ok'):failures.append(p.name)
+   else:
+    for t in report['trials']:
+     assert t.get('complete') and t['healthy_ok'] and t['offered']==t['successful'],(p.name,t['trial'])
+     assert t['checks']['identical_replay'] and t['checks']['divergent_replay_409']
+     assert t['restart_checks']['identical_replay'] and t['restart_checks']['divergent_replay_409']
+     assert all(v==0 for k,v in t['snapshot_preflight'].items() if k.endswith('refusals'))
+     if 'native_http' in t:
+      assert t['server_events']['server_http_dropped']==0
+      ids={e['request_id'] for e in t['server_events']['server_http'] if 'request_id' in e}
+      assert all(x['request_id'] in ids and x['header_attempts']==1 and x['prereq_calls']==1 and x['curl_code']==0 for x in t['raw'])
+    raw.append({'file':p.name+'.gz','trials':len(report['trials']),
+                'successful':sum(t['successful'] for t in report['trials']),
+                'binaries':report['binaries'],'harness_sha256':report['harness_sha256']})
+    if set(report['binaries'])=={'before','after'}:
+     subprocess.run([sys.executable,str(s/'summarize-write-campaign.py'),str(p),str(stage/(p.stem+'-summary'))],check=True,stdout=subprocess.DEVNULL)
+ compressed=p.suffix=='.log' or len(data)>150000 or (isinstance(report,dict) and 'trials' in report and 'binaries' in report)
+ target=p.name+('.gz' if compressed else '')
+ (stage/target).write_bytes(gzip.compress(data,mtime=0) if compressed else data)
+ files.append({'file':target,'raw_sha256':sha(data),'raw_bytes':len(data)})
+(stage/'payload-provenance.json').write_text(json.dumps(files,indent=2)+'\n')
+(stage/'campaign-accounting.json').write_text(json.dumps({'reports':raw,'incomplete_reports':failures,
+ 'complete_trials':sum(x['trials'] for x in raw),'successful_timed_requests':sum(x['successful'] for x in raw)},indent=2)+'\n')
+# Exact source snapshots across the continuation, deduplicated by bytes.
+commits=subprocess.check_output(['git','rev-list','95c66f1..HEAD'],cwd=r,text=True).split()+['95c66f1']
+paths=['scripts/production-consumer/benchmark-concurrency.py','scripts/production-consumer/profile-concurrency.py',
+ 'engine/ratahq-api/src/consumer.rs','engine/ratahq-api/src/profile.rs','engine/ratahq-api/src/lib.rs',
+ 'engine/ratahq-service/src/consumer/projection.rs','engine/ratahq-service/src/persistence.rs',
+ 'engine/ratahq-store-postgres/src/service_operations.rs','engine/ratahq-store-postgres/src/business_history.rs',
+ 'engine/ratahq-store-postgres/src/registration.rs','engine/ratahq-store-postgres/src/connection.rs',
+ 'engine/ratahq-store-postgres/src/transaction.rs','engine/ratahq-store-postgres/src/fresh_projection.sql','engine/ratahq-store-postgres/src/append_history.sql','engine/ratahq-store-postgres/src/timing.rs','engine/ratahq-service/src/write_timing.rs',
+ 'engine/ratahq-store-postgres/tests/postgres_semantics.rs']
+identities={}
+for commit in commits:
+ for path in paths:
+  a=subprocess.run(['git','show',commit+':'+path],cwd=r,capture_output=True)
+  if a.returncode:continue
+  digest=sha(a.stdout)
+  if digest in identities:continue
+  name=digest[:12]+'-'+Path(path).name+'.txt';(sources/name).write_bytes(a.stdout)
+  identities[digest]={'commit':commit,'path':path,'archived_as':'sources/'+name}
+for item in raw:assert item['harness_sha256'] in identities,item['file']
+(stage/'git-source-identities.json').write_text(json.dumps(identities,indent=2)+'\n')
+local=[]
+for p in sorted(s.iterdir()):
+ if not p.is_file() or p.suffix not in ('.py','.c','.rs'):continue
+ selected=any(term in p.name for term in ('write-stall','host-steal','roundtrip','shared-json','read-cpu','io-poll','client-affinity','compute-worker','atomic-batch','writer-reuse','fresh-projection','history-batch','buffered-profiler','buffered-original','buffer-profile','profile-emission','campaign-stalls','direct-ordinary','native','summarize-write-campaign','stall-resolution'))
+ if selected:
+  target=sources/(p.name+'.txt');shutil.copy2(p,target)
+  local.append({'file':str(target.relative_to(stage)),'sha256':sha(p.read_bytes())})
+for path in ['engine/Cargo.lock','scripts/requirements.txt']:
+ shutil.copy2(r/path,sources/Path(path).name)
+(stage/'local-source-identities.json').write_text(json.dumps(local,indent=2)+'\n')
+all_sources=set(identities)|{x['sha256'] for x in local}
+for report,refs in source_references.items():
+ for label,digest in refs.items():assert digest in all_sources,(report,label,digest)
+(stage/'report-source-verification.json').write_text(json.dumps(source_references,indent=2)+'\n')
+(stage/'commit-log.txt').write_text(subprocess.check_output(['git','log','--oneline','95c66f1..HEAD'],cwd=r,text=True))
+# The destination initially holds prospective protocols only: copy and later
+# byte-compare them, never replace a prior record with a revised narrative.
+for p in dest.iterdir():
+ assert p.is_file(),p
+ shutil.copy2(p,stage/p.name)
+print(json.dumps({'stage':str(stage),'reports':len(raw),'trials':sum(x['trials'] for x in raw),
+ 'requests':sum(x['successful'] for x in raw),'files':len(files),'incomplete':failures},indent=2))

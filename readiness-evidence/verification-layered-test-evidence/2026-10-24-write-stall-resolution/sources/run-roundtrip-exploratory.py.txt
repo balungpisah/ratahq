@@ -1,0 +1,16 @@
+import datetime,json,os,subprocess
+from pathlib import Path
+root=Path('/workspace/ratahq');scratch=Path('/workspace/scratch')
+env=os.environ.copy()
+for k in ['DOCKER_HOST','DOCKER_CONTEXT','DOCKER_TLS','DOCKER_TLS_VERIFY','DOCKER_CERT_PATH']:env.pop(k,None)
+env.update(RATAHQ_BENCH_REPO=str(root),RATAHQ_BENCH_SCRATCH=str(scratch),RATAHQ_NATIVE_HTTP_BINARY=str(scratch/'rootcause-binaries/native-http-confirm'),RATAHQ_NATIVE_HTTP_SOURCE=str(scratch/'native-http-confirm.c'))
+common=['/workspace/scratch/write-measurement-venv/bin/python',str(scratch/'benchmark-native-confirm.py'),'--before',str(scratch/'rootcause-binaries/final-reverted-ordinary'),'--after',str(scratch/'rootcause-binaries/roundtrip-ordinary'),'--requests','1000','--repetitions','4','--stable-statistics','--seed-claims','256','--read-limit','64']
+jobs=[('exploratory',common+['--cases','read:8,read:32,write:32,mix:8,mix:32','--output',str(scratch/'roundtrip-exploratory.json'),'--build-settings','Prospective4ABBApairs ordinary c864982f vs 9b7646e roundtrip reduction; matched Rust1.97.1 release locked stripnone no RUSTFLAGS; default61 worker4 writer3; native fullbody +1warmGET/worker analyzed256seed fixed64row; no builds or heavy analysis during timing'])]
+status={'started_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'pid':os.getpid(),'checks':[]};path=scratch/'roundtrip-exploratory-status.json'
+for name,command in jobs:
+ entry={'name':name,'command':command,'started_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'state':'running'};status['checks'].append(entry);print('START '+name,flush=True)
+ with (scratch/('roundtrip-'+name+'.log')).open('w') as log:
+  child=subprocess.Popen(command,cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT);entry['pid']=child.pid;path.write_text(json.dumps(status,indent=2)+'\n');code=child.wait()
+ entry.update(returncode=code,state='completed',finished_at=datetime.datetime.now(datetime.timezone.utc).isoformat());path.write_text(json.dumps(status,indent=2)+'\n');print('END '+name+' '+str(code),flush=True)
+ if code:break
+status['finished_at']=datetime.datetime.now(datetime.timezone.utc).isoformat();path.write_text(json.dumps(status,indent=2)+'\n')

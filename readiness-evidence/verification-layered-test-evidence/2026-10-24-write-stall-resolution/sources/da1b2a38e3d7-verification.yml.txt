@@ -1,0 +1,268 @@
+name: Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# The workflow token defaults to read-only package access. The environment bootstrap job
+# explicitly requests packages: write so it can publish this repository's content-addressed CI
+# image; all other verification jobs inherit the read-only package and contents scopes below.
+permissions:
+  contents: read
+  packages: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ci-symbolic-verification-${{ github.ref }}
+  # Verification publishes nothing. A newer revision contains every earlier
+  # commit, so release both runner lanes instead of finishing stale heads.
+  cancel-in-progress: true
+
+env:
+  POSTGRES_IMAGE: postgres:18.6-bookworm@sha256:3725f4e2499eef5134592b3b4ab79a543ed7f8e533b05b5b637af926630f6650
+
+# Verification runs in a bounded container on the shared Symbolic pool. Each job starts its own
+# nested Docker daemon after detaching the runner's host socket, so databases and Docker layers
+# belong to that job. The environment image is repository-owned and content-addressed in GHCR.
+
+jobs:
+  environment:
+    name: Prepare disposable CI environment
+    runs-on: [self-hosted, Linux, X64, symbolic-shared, symbolic-vm]
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.image.outputs.image }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Check out the admitted host-isolation script
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          path: .ci-admitted
+          clean: true
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.sha }}
+      - name: Refuse application-network reachability before CI bootstrap
+        run: python3 .ci-admitted/scripts/development/check-ci-app-network-isolation.py
+      - name: Build or reuse the content-addressed environment
+        id: image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ops/ci/build-environment
+
+  isolation:
+    name: Isolated Docker (${{ matrix.slot }})
+    needs: [environment]
+    runs-on: [self-hosted, Linux, X64, symbolic-shared, symbolic-vm]
+    container: &job-environment
+      image: ${{ needs.environment.outputs.image }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      options: --privileged --cpus 4 --memory 13g --memory-swap 14g --pids-limit 8192
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: [1, 2]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Start job-owned Docker
+        run: /usr/local/bin/start-isolated-docker
+      - name: Verify nested resource limits and PostgreSQL isolation
+        run: ops/ci/verify-isolated-docker
+
+  app-network-isolation:
+    needs: [environment, isolation]
+    runs-on: [self-hosted, Linux, X64, symbolic-shared, symbolic-vm]
+    container: *job-environment
+    timeout-minutes: 5
+    steps:
+      - name: Start job-owned Docker
+        run: /usr/local/bin/start-isolated-docker
+      - name: Check out admitted isolation script
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          clean: true
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.sha }}
+      - name: Refuse application-network reachability
+        run: python3 scripts/development/check-ci-app-network-isolation.py
+
+  static-and-documentation:
+    needs: [environment, isolation, app-network-isolation]
+    runs-on: [self-hosted, Linux, X64, symbolic-shared, symbolic-vm]
+    container: *job-environment
+    timeout-minutes: 45
+    steps:
+      - name: Start job-owned Docker
+        run: /usr/local/bin/start-isolated-docker
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          clean: true
+      - name: Rust formatting, lint, and check
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          cargo check --workspace --all-targets
+        working-directory: engine
+      - name: Compile opt-in write-path profiler
+        working-directory: engine
+        env:
+          RUSTFLAGS: --cfg ratahq_write_path_profile
+        run: |
+          env -u CARGO_ENCODED_RUSTFLAGS cargo test --release --locked -p ratahq-service --lib --no-run
+          env -u CARGO_ENCODED_RUSTFLAGS cargo test --release --locked -p ratahq-api --lib profile::tests
+      # The experiments oracle is a separate Cargo workspace, so the engine
+      # step above never linted it; a result_large_err denial sat broken and
+      # unwired until the 2026-09-08 sweep. Keep it under the same static gate.
+      - name: Research oracle formatting, lint, and check
+        run: |
+          cargo fmt --manifest-path experiments/standing-propagation-oracle/Cargo.toml --all -- --check
+          cargo clippy --manifest-path experiments/standing-propagation-oracle/Cargo.toml --all-targets -- -D warnings
+          cargo check --manifest-path experiments/standing-propagation-oracle/Cargo.toml --all-targets
+      # No recurring supply-chain audit existed; both lockfiles scanned clean
+      # on 2026-09-08. cargo-audit installs from crates.io, the same source
+      # the build already trusts for every dependency.
+      - name: Rust dependency vulnerability audit
+        run: |
+          python3 scripts/security/check_crypto_bigint_exposure.py
+          python3 -m unittest discover -s scripts/security -p 'test_*.py'
+          cargo audit --version
+          cargo audit -f engine/Cargo.lock
+          cargo audit -f experiments/standing-propagation-oracle/Cargo.lock
+      # Intra-doc links rotted silently (15 warnings, none denied) until the
+      # 2026-09-08 sweep fixed them. Deny them here so stale links fail loudly.
+      - name: Rust documentation links
+        run: |
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
+        working-directory: engine
+      - name: Research oracle documentation links
+        run: |
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --manifest-path experiments/standing-propagation-oracle/Cargo.toml
+      # test_production_docs.sh runs test_all_gates.sh itself (and requires
+      # ALL_CURRENT_GATES_OK), so calling both ran every foundation gate —
+      # including the release-mode oracle suite — twice.
+      - name: Knowledge and production documentation gates
+        run: bash scripts/test_production_docs.sh
+
+  sdk-elixir:
+    needs: [environment, isolation, app-network-isolation]
+    runs-on: [self-hosted, Linux, X64, symbolic-shared, symbolic-vm]
+    container: *job-environment
+    timeout-minutes: 10
+    steps:
+      - name: Start job-owned Docker
+        run: /usr/local/bin/start-isolated-docker
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          clean: true
+      # Digest-pinned image, read-only mount, build artifacts inside the
+      # container — no host installs and no root-owned files in the checkout.
+      - name: Elixir SDK format, compile, and tests
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE/sdk/elixir:/source:ro" -w /tmp \
+            -e MIX_BUILD_PATH=/tmp/sdk-build -e MIX_HOME=/tmp/mix \
+            elixir:1.20.4@sha256:86ff0019e9f70662462d7394406e8dee03ea399fe11825708614b2a5ce5368aa \
+            sh -c 'mkdir /tmp/app && cp -R /source/lib /source/test /source/mix.exs /source/mix.lock /source/.formatter.exs /tmp/app/ && cd /tmp/app && mix local.hex 2.5.1 --force && mix deps.get --check-locked && mix format --check-formatted && mix compile --warnings-as-errors && mix test'
+
+  contextual-passport:
+    needs: [environment, isolation, app-network-isolation]
+    runs-on: [self-hosted, Linux, X64, symbolic-shared, symbolic-vm]
+    container: *job-environment
+    timeout-minutes: 45
+    steps:
+      - name: Start job-owned Docker
+        run: /usr/local/bin/start-isolated-docker
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          clean: true
+      - name: Contextual Passport Phase 5 aggregate
+        run: python3 scripts/check_contextual_passport_v2_phase5.py --all
+
+  production-consumer:
+    needs: [environment, isolation, app-network-isolation]
+    runs-on: [self-hosted, Linux, X64, symbolic-shared, symbolic-vm]
+    container: *job-environment
+    timeout-minutes: 45
+    steps:
+      - name: Start job-owned Docker
+        run: /usr/local/bin/start-isolated-docker
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          clean: true
+      - name: Install Python gate dependencies
+        run: |
+          python3 -m venv .ci-python
+          .ci-python/bin/python -m pip install --disable-pip-version-check -r scripts/requirements.txt
+          echo "$PWD/.ci-python/bin" >> "$GITHUB_PATH"
+      - name: Python dependency checker regressions
+        run: python3 scripts/test_check_python_dependencies.py
+      - name: Snapshot upgrade preflight and benchmark helper checks
+        run: |
+          python3 scripts/production-consumer/benchmark-concurrency.py --self-test
+          python3 scripts/production-consumer/test_profile_concurrency.py
+          python3 scripts/production-consumer/test_snapshot_capacity_preflight.py
+      - name: Exact named Rust test gate regressions
+        run: python3 scripts/production-consumer/test_run_named_test.py
+      - name: Complete production-consumer gate set
+        run: bash scripts/production-consumer/run-scoped-gates.sh all
+
+  readiness:
+    needs: [environment, isolation, app-network-isolation]
+    runs-on: [self-hosted, Linux, X64, symbolic-shared, symbolic-vm]
+    container: *job-environment
+    timeout-minutes: 45
+    steps:
+      - name: Start job-owned Docker
+        run: /usr/local/bin/start-isolated-docker
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          clean: true
+      - name: Install Python gate dependencies
+        run: |
+          python3 -m venv .ci-python
+          .ci-python/bin/python -m pip install --disable-pip-version-check -r scripts/requirements.txt
+          echo "$PWD/.ci-python/bin" >> "$GITHUB_PATH"
+      - name: Implemented readiness-row gates
+        run: bash scripts/test_readiness_gates.sh
+
+  coverage:
+    needs: [environment, isolation, app-network-isolation]
+    runs-on: [self-hosted, Linux, X64, symbolic-shared, symbolic-vm]
+    container: *job-environment
+    timeout-minutes: 45
+    steps:
+      - name: Start job-owned Docker
+        run: /usr/local/bin/start-isolated-docker
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          clean: true
+      - name: Engine lib line-coverage gate
+        run: bash scripts/check_coverage.sh

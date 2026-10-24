@@ -1,0 +1,53 @@
+import datetime, hashlib, json, os, subprocess
+from pathlib import Path
+
+root = Path('/workspace/ratahq')
+scratch = Path('/workspace/scratch')
+env = os.environ.copy()
+for name in ('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS','DOCKER_HOST','DOCKER_CONTEXT','DOCKER_TLS','DOCKER_TLS_VERIFY','DOCKER_CERT_PATH'):
+    env.pop(name, None)
+env.update(PATH='/workspace/.ratahq-env/cargo/bin:' + env['PATH'],
+           CARGO_HOME='/workspace/.ratahq-env/cargo', RUSTUP_HOME='/workspace/.ratahq-env/rustup',
+           CARGO_BUILD_JOBS='2', CARGO_INCREMENTAL='0', CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP='none')
+status = {'started_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+          'source_commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip(), 'checks': []}
+path = scratch / 'writer-reuse-final-checks-status.json'
+commands = [
+    ('format', ['cargo', 'fmt', '--all', '--', '--check']),
+    ('clippy', ['cargo', 'clippy', '--locked', '-p', 'ratahq-store-postgres', '-p', 'ratahq-service', '-p', 'ratahq-api', '--all-targets', '--', '-D', 'warnings']),
+    ('ordinary-release', ['cargo', 'build', '--release', '--locked', '-p', 'ratahq-api']),
+    ('profile-release', ['cargo', 'build', '--release', '--locked', '-p', 'ratahq-api']),
+]
+for name, command in commands:
+    selected = env.copy()
+    selected['CARGO_TARGET_DIR'] = str(root / 'engine/target')
+    if name == 'profile-release':
+        selected['RUSTFLAGS'] = '--cfg ratahq_write_path_profile'
+        selected['CARGO_TARGET_DIR'] = str(scratch / 'ratahq-debt-profiler-target')
+    entry = {'name': name, 'command': command, 'started_at': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'state': 'running'}
+    status['checks'].append(entry)
+    print('START ' + name, flush=True)
+    with (scratch / ('writer-reuse-final-' + name + '.log')).open('w') as log:
+        child = subprocess.Popen(command, cwd=root / 'engine', env=selected, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+        entry['pid'] = child.pid
+        path.write_text(json.dumps(status, indent=2) + '\n')
+        code = child.wait()
+    entry.update(returncode=code, state='completed', finished_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
+    path.write_text(json.dumps(status, indent=2) + '\n')
+    print('END ' + name + ' ' + str(code), flush=True)
+    if code:
+        break
+    if name.endswith('-release'):
+        import shutil
+        binary = Path(selected['CARGO_TARGET_DIR']) / 'release/ratahq-api'
+        dest = scratch / 'rootcause-binaries' / ('writer-reuse-final-' + name.removesuffix('-release'))
+        assert not dest.exists()
+        shutil.copy2(binary, dest)
+        status[name + '_sha256'] = hashlib.sha256(dest.read_bytes()).hexdigest()
+status['finished_at'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+if all(entry.get('returncode') == 0 for entry in status['checks']) and len(status['checks']) == len(commands):
+    binary = root / 'engine/target/release/ratahq-api'
+    digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+    status['ordinary_binary_sha256'] = digest
+
+path.write_text(json.dumps(status, indent=2) + '\n')

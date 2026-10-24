@@ -32,6 +32,13 @@ adds writer queue/wake and transaction-boundary diagnostics, independent native
 SQL/HTTP probes, controlled interventions and fresh comparison results. Its
 [evidence guide](../readiness-evidence/verification-layered-test-evidence/2026-10-24-mixed-write-root-cause/README.md)
 includes source identities, all paired losses and the separate CI advisory blocker.
+The [write-stall resolution assessment](../readiness-evidence/verification-layered-test-evidence/2026-10-24-write-stall-resolution/assessment.md)
+records the adopted batched-write/shared-read implementation, passing original
+and current ordinary comparisons, every retained loss and remaining attribution
+limits. Its [portable evidence guide](../readiness-evidence/verification-layered-test-evidence/2026-10-24-write-stall-resolution/README.md)
+includes checksum verification, source identities and the disclosed profiling-screen
+decision. The dependency exception remains documented as an exposure review,
+not a patched cryptographic library; remote CI and deployment are separate evidence layers.
 
 ## The repository map, once
 

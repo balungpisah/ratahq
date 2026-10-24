@@ -1,0 +1,17 @@
+from pathlib import Path
+import sys
+root=Path(sys.argv[1])
+paths=['engine/ratahq-api/src/profile.rs','engine/ratahq-service/src/write_timing.rs','engine/ratahq-store-postgres/src/timing.rs']
+for path in paths:
+ p=root/path;s=p.read_text();count=0
+ while '        eprintln!(\n' in s:
+  start=s.index('        eprintln!(\n');end=s.index('\n        );',start)+len('\n        );')
+  block=s[start:end];a=block.index('serde_json::json!(');b=block.rindex('\n        );')
+  value=block[a:b].strip();assert value.endswith(')')
+  s=s[:start]+'''        // Formatting Value directly streams JSON tokens to unbuffered stderr.
+        // Build the complete line before taking stderr's lock.
+        let line = '''+value+'''.to_string();
+        eprintln!("{line}");'''+s[end:]
+  count+=1
+ assert count==(2 if path.endswith('profile.rs') else 1),(path,count)
+ p.write_text(s)

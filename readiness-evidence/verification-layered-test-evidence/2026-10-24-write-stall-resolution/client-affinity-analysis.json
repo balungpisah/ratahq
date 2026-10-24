@@ -1,0 +1,137 @@
+{
+  "summary": [
+    {
+      "workers": 8,
+      "overlap": {
+        "mutation_mean_read_cohort_ms": 14.10603994654088,
+        "write_p99_ms": 65.64551800000001,
+        "read_p99_ms": 9.7457265,
+        "read_cohort_seconds": 0.7213762998580933,
+        "goodput": 238.47582994458105
+      },
+      "separate": {
+        "mutation_mean_read_cohort_ms": 13.326907985294117,
+        "write_p99_ms": 62.403413,
+        "read_p99_ms": 9.2397125,
+        "read_cohort_seconds": 0.7092351913452148,
+        "goodput": 237.29774639568694
+      },
+      "changes_percent": {
+        "mutation_mean_read_cohort_ms": -5.523392562331598,
+        "write_p99_ms": -4.938806332520684,
+        "read_p99_ms": -5.192162944445444,
+        "read_cohort_seconds": -1.6830478787931868,
+        "goodput": -0.4940054298869123
+      },
+      "pass": false
+    },
+    {
+      "workers": 32,
+      "overlap": {
+        "mutation_mean_read_cohort_ms": 20.969341762820513,
+        "write_p99_ms": 258.06871550000005,
+        "read_p99_ms": 15.235854,
+        "read_cohort_seconds": 0.2638590335845947,
+        "goodput": 244.6474138293549
+      },
+      "separate": {
+        "mutation_mean_read_cohort_ms": 20.853380675,
+        "write_p99_ms": 238.1516525,
+        "read_p99_ms": 11.994909,
+        "read_cohort_seconds": 0.2259906530380249,
+        "goodput": 247.97214638662058
+      },
+      "changes_percent": {
+        "mutation_mean_read_cohort_ms": -0.5530029942385495,
+        "write_p99_ms": -7.717736325153302,
+        "read_p99_ms": -21.27183024988294,
+        "read_cohort_seconds": -14.351746852142167,
+        "goodput": 1.3589894555700255
+      },
+      "pass": false
+    }
+  ],
+  "trials": [
+    {
+      "workers": 8,
+      "repetition": 1,
+      "condition": "overlap",
+      "mutation_mean_read_cohort_ms": 13.928353666666666,
+      "write_p99_ms": 63.863327999999996,
+      "read_p99_ms": 9.423582,
+      "read_cohort_seconds": 0.6767210960388184,
+      "goodput": 240.50093886684365
+    },
+    {
+      "workers": 8,
+      "repetition": 1,
+      "condition": "separate",
+      "mutation_mean_read_cohort_ms": 13.734824803921569,
+      "write_p99_ms": 62.119305,
+      "read_p99_ms": 9.025406,
+      "read_cohort_seconds": 0.7133238315582275,
+      "goodput": 234.2607445561063
+    },
+    {
+      "workers": 8,
+      "repetition": 2,
+      "condition": "overlap",
+      "mutation_mean_read_cohort_ms": 14.283726226415094,
+      "write_p99_ms": 67.42770800000001,
+      "read_p99_ms": 10.067871,
+      "read_cohort_seconds": 0.7660315036773682,
+      "goodput": 236.45072102231845
+    },
+    {
+      "workers": 8,
+      "repetition": 2,
+      "condition": "separate",
+      "mutation_mean_read_cohort_ms": 12.918991166666666,
+      "write_p99_ms": 62.687521,
+      "read_p99_ms": 9.454018999999999,
+      "read_cohort_seconds": 0.7051465511322021,
+      "goodput": 240.33474823526763
+    },
+    {
+      "workers": 32,
+      "repetition": 1,
+      "condition": "overlap",
+      "mutation_mean_read_cohort_ms": 21.340504833333334,
+      "write_p99_ms": 262.506834,
+      "read_p99_ms": 15.947929,
+      "read_cohort_seconds": 0.2585752010345459,
+      "goodput": 244.46369188578558
+    },
+    {
+      "workers": 32,
+      "repetition": 1,
+      "condition": "separate",
+      "mutation_mean_read_cohort_ms": 19.89427525,
+      "write_p99_ms": 241.472622,
+      "read_p99_ms": 12.897400999999999,
+      "read_cohort_seconds": 0.2345876693725586,
+      "goodput": 246.21498074264858
+    },
+    {
+      "workers": 32,
+      "repetition": 2,
+      "condition": "overlap",
+      "mutation_mean_read_cohort_ms": 20.59817869230769,
+      "write_p99_ms": 253.63059700000002,
+      "read_p99_ms": 14.523779000000001,
+      "read_cohort_seconds": 0.26914286613464355,
+      "goodput": 244.83113577292423
+    },
+    {
+      "workers": 32,
+      "repetition": 2,
+      "condition": "separate",
+      "mutation_mean_read_cohort_ms": 21.8124861,
+      "write_p99_ms": 234.83068300000002,
+      "read_p99_ms": 11.092417000000001,
+      "read_cohort_seconds": 0.2173936367034912,
+      "goodput": 249.7293120305926
+    }
+  ],
+  "passed": false
+}

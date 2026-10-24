@@ -1,0 +1,18 @@
+import json,statistics as st,subprocess,sys
+from pathlib import Path
+s=Path('/workspace/scratch');trials=[]
+for w in [8,32]:
+ for rep in [1,2]:
+  for cond in ['overlap','separate']:
+   name=f'client-affinity-mix{w}-rep{rep}-{cond}';p=s/(name+'.json');r=json.loads(p.read_text());assert r['ok'] and len(r['trials'])==1
+   assert r['binaries']['candidate']['sha256']=='7db1eea63c1c345539a4dea5d82fd0dad4192f83f4656c93e7ed44063f820e8f'
+   af=r['affinity_experiment'];assert af['client_observed']==[[0,1,2,3] if cond=='overlap' else [4]];assert af['cpu_max']=='400000 100000'
+   with (s/(name+'-phases.log')).open('w') as f:subprocess.run([sys.executable,str(s/'analyze-native-compute-phases.py'),str(p),str(s/(name+'-phases.json'))],check=True,stdout=f)
+   row=json.loads((s/(name+'-phases.json')).read_text())['trials'][0];trials.append({'workers':w,'repetition':rep,'condition':cond,'mutation_mean_read_cohort_ms':row['windows']['read-cohort']['api']['mutation-execute']['duration_ms']['mean'],'write_p99_ms':row['http']['write']['p99_ms'],'read_p99_ms':row['http']['read']['p99_ms'],'read_cohort_seconds':row['read_cohort_seconds'],'goodput':row['goodput']})
+summary=[]
+for w in [8,32]:
+ row={'workers':w}
+ for cond in ['overlap','separate']:
+  these=[t for t in trials if t['workers']==w and t['condition']==cond];row[cond]={k:st.median(t[k] for t in these) for k in ['mutation_mean_read_cohort_ms','write_p99_ms','read_p99_ms','read_cohort_seconds','goodput']}
+ row['changes_percent']={k:100*(row['separate'][k]/row['overlap'][k]-1) for k in row['overlap']};row['pass']=row['changes_percent']['mutation_mean_read_cohort_ms']<=-10;summary.append(row)
+out={'summary':summary,'trials':trials,'passed':all(r['pass'] for r in summary)};(s/'client-affinity-analysis.json').write_text(json.dumps(out,indent=2)+'\n');print(json.dumps(out,indent=2))

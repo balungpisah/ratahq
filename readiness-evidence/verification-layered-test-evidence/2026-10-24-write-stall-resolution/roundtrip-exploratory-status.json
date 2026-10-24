@@ -1,0 +1,38 @@
+{
+  "started_at": "2026-10-24T06:02:32.476166+00:00",
+  "pid": 353638,
+  "checks": [
+    {
+      "name": "exploratory",
+      "command": [
+        "/workspace/scratch/write-measurement-venv/bin/python",
+        "/workspace/scratch/benchmark-native-confirm.py",
+        "--before",
+        "/workspace/scratch/rootcause-binaries/final-reverted-ordinary",
+        "--after",
+        "/workspace/scratch/rootcause-binaries/roundtrip-ordinary",
+        "--requests",
+        "1000",
+        "--repetitions",
+        "4",
+        "--stable-statistics",
+        "--seed-claims",
+        "256",
+        "--read-limit",
+        "64",
+        "--cases",
+        "read:8,read:32,write:32,mix:8,mix:32",
+        "--output",
+        "/workspace/scratch/roundtrip-exploratory.json",
+        "--build-settings",
+        "Prospective4ABBApairs ordinary c864982f vs 9b7646e roundtrip reduction; matched Rust1.97.1 release locked stripnone no RUSTFLAGS; default61 worker4 writer3; native fullbody +1warmGET/worker analyzed256seed fixed64row; no builds or heavy analysis during timing"
+      ],
+      "started_at": "2026-10-24T06:02:32.476179+00:00",
+      "state": "completed",
+      "pid": 353639,
+      "returncode": 0,
+      "finished_at": "2026-10-24T06:09:05.515097+00:00"
+    }
+  ],
+  "finished_at": "2026-10-24T06:09:05.515637+00:00"
+}

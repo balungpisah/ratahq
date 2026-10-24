@@ -1,0 +1,41 @@
+{
+  "started_at": "2026-10-24T08:29:22.818167+00:00",
+  "source_commit": "bd5cb16aeda034c15991dde0e0994d4402a307de",
+  "checks_status_sha256": "0f8996ac85adac73252513c89ed629b0546f65441c1fb201bd017dbceceecebc",
+  "stages": [
+    {
+      "name": "fresh-projection-diagnostic",
+      "started_at": "2026-10-24T08:29:22.818317+00:00",
+      "command": [
+        "/workspace/scratch/write-measurement-venv/bin/python",
+        "/workspace/scratch/profile-write-stalls.py",
+        "--before",
+        "/workspace/scratch/rootcause-binaries/writer-reuse-final-profile",
+        "--after",
+        "/workspace/scratch/rootcause-binaries/fresh-projection-v2-profile",
+        "--repetitions",
+        "2",
+        "--cases",
+        "write:8,mix:8,mix:32",
+        "--output",
+        "/workspace/scratch/fresh-projection-diagnostic.json",
+        "--build-settings",
+        "Prospective7322264 2ABBApairs writer-reuse 3f37e25 profileccfe vs fresh-projection bd5cb16; Rust1.97.1 cfg ratahq_write_path_profile; default61 workers4 writer3; unrestricted default affinity and4CPUquota; analyzed256seed fixed64page nativefullbody; complete stall observer; no builds or heavy analyses during timing",
+        "--requests",
+        "1000",
+        "--stable-statistics",
+        "--seed-claims",
+        "256",
+        "--read-limit",
+        "64"
+      ],
+      "state": "completed",
+      "pid": 476209,
+      "returncode": 0,
+      "finished_at": "2026-10-24T08:32:50.254137+00:00",
+      "criteria_pass": false
+    }
+  ],
+  "stopped_reason": "diagnostic margin failed",
+  "finished_at": "2026-10-24T08:32:51.606828+00:00"
+}

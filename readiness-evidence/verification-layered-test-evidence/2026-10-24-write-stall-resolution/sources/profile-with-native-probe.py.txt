@@ -1,0 +1,70 @@
+import hashlib,importlib.util,json,math,os,signal,subprocess,threading,time
+from pathlib import Path
+from urllib.parse import urlunsplit
+root=Path('/workspace/ratahq');scratch=Path('/workspace/scratch')
+spec=importlib.util.spec_from_file_location('profile',(root/'scripts/production-consumer/profile-concurrency.py'));P=importlib.util.module_from_spec(spec);spec.loader.exec_module(P);B=P.B
+probe_binary=scratch/'rootcause-binaries/native-probe';attempts=[];lock=threading.Lock()
+
+def clean(value):
+ if not isinstance(value,dict) or not isinstance(value.get('ok'),bool):return None
+ for k in ['unix_seconds','duration_ms']:
+  x=value.get(k)
+  if isinstance(x,bool) or not isinstance(x,(int,float)) or not math.isfinite(x) or x<0:return None
+ return {k:value[k] for k in ['unix_seconds','duration_ms','ok']}
+# Redaction preflight; no captured authority values are used in this check.
+assert clean({'unix_seconds':1,'duration_ms':2,'ok':True,'credential':'synthetic-secret'})=={'unix_seconds':1,'duration_ms':2,'ok':True}
+assert clean({'unix_seconds':1,'duration_ms':float('nan'),'ok':True}) is None
+
+class Probe:
+ def __init__(self):
+  self.rows=[];self.seen=0;self.invalid=0;self.ready=threading.Event();self.stopping=False
+  host,port=P.state['endpoint'];env=os.environ.copy()
+  env['RATAHQ_PROBE_DATABASE_URL']=urlunsplit(('postgres',f'postgres:{B.ADMIN_PASSWORD}@{host}:{port}','/'+P.state['database'],'',''))
+  self.child=subprocess.Popen([str(probe_binary)],env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+  self.thread=threading.Thread(target=self.capture,daemon=True);self.thread.start()
+ def capture(self):
+  for line in self.child.stdout:
+   try:row=clean(json.loads(line))
+   except (ValueError,RecursionError):row=None
+   if row is None:self.invalid+=1;continue
+   self.seen+=1
+   if len(self.rows)<10000:self.rows.append(row)
+   self.ready.set()
+ def stop(self):
+  expected=self.child.poll() is None
+  if expected:self.child.terminate()
+  try:code=self.child.wait(timeout=3)
+  except subprocess.TimeoutExpired:self.child.kill();code=self.child.wait(timeout=3)
+  self.thread.join(timeout=3)
+  result={'samples':self.rows,'seen':self.seen,'dropped':self.seen-len(self.rows),'invalid':self.invalid,'stop_was_expected':expected,'returncode':code,
+   'ok':self.seen>0 and not self.invalid and all(x['ok'] for x in self.rows) and not self.thread.is_alive() and expected}
+  with lock:
+   attempts.append(result);(scratch/'rootcause-native-probe-attempts.json').write_text(json.dumps(attempts,indent=2)+'\n')
+  return result
+
+old_load=P.load
+def load(*args,**kwargs):
+ probe=Probe();result=None
+ try:
+  B.require(probe.ready.wait(5) and all(x['ok'] for x in probe.rows),'independent SQL probe startup failed')
+  result=old_load(*args,**kwargs)
+ finally:native=probe.stop()
+ result['attribution']['native_sql_probe']=native
+ B.require(native['ok'],'independent SQL probe failed; samples retained separately')
+ return result
+
+if __name__=='__main__':
+ B.parser=P.parser;args=B.parser().parse_args()
+ P.state.update(analyze_after_writes=None,disable_autovacuum=args.disable_autovacuum)
+ B.run,B.sql,B.spawn,B.load,B.Client.request=P.run,P.sql,P.spawn,load,P.request
+ B.ServerEvents=P.ProfileEvents
+ def interrupted(signum,_frame):raise RuntimeError(f'interrupted by signal {signum}')
+ for sig in [signal.SIGINT,signal.SIGTERM,signal.SIGHUP]:signal.signal(sig,interrupted)
+ code=B.main()
+ if args.output and args.output.exists():
+  r=json.loads(args.output.read_text());r['attribution_settings']={'source_sha256':hashlib.sha256((root/'scripts/production-consumer/profile-concurrency.py').read_bytes()).hexdigest(),
+   'wrapper_sha256':hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),'native_probe_sha256':hashlib.sha256(probe_binary.read_bytes()).hexdigest(),
+   'sample_period_seconds':.05,'native_probe_period_seconds':.01,'process_cpu_ticks_per_second':os.sysconf('SC_CLK_TCK'),'psycopg':P.psycopg.__version__}
+  if any(not t.get('attribution',{}).get('ok',True) for t in r['trials']):r['ok']=False;code=1
+  args.output.write_text(json.dumps(r,indent=2)+'\n')
+ raise SystemExit(code)

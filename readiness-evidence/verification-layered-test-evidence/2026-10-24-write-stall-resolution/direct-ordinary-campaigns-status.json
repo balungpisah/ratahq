@@ -1,0 +1,78 @@
+{
+  "started_at": "2026-10-24T09:15:15.478117+00:00",
+  "protocol_commit": "b9cdf22",
+  "candidate_runtime_commit": "9b14db63edc7918d3206fb59d795f9fd451f053a",
+  "qualification": "Frozen unadopted prototype; source production changes reverted during measurement. Prior profile screening failures remain failures. Direct original/current ordinary margins are unchanged.",
+  "verified_binaries": {
+    "rootcause-binaries/buffered-profiler-ordinary": "b6d92429d13be4f332ec40e0c3f50bdbe4d28e57808b811c4319435f40b26fba",
+    "debt-retained-linux-binaries/reconstructed-baseline-ratahq-api": "f074ef9e65c039276b9beb7bf6b106b5bf4563c2cc06c605f63ae6b56085fa7a",
+    "rootcause-binaries/final-reverted-ordinary": "c864982f1acbdb4aa680cd69c631e9d2d88dbaf33a35eae55fb6e574961b8205"
+  },
+  "stages": [
+    {
+      "name": "direct-ordinary-original",
+      "started_at": "2026-10-24T09:15:15.478338+00:00",
+      "command": [
+        "/workspace/scratch/write-measurement-venv/bin/python",
+        "/workspace/scratch/benchmark-native-confirm.py",
+        "--after",
+        "/workspace/scratch/rootcause-binaries/buffered-profiler-ordinary",
+        "--requests",
+        "1000",
+        "--stable-statistics",
+        "--seed-claims",
+        "256",
+        "--read-limit",
+        "64",
+        "--repetitions",
+        "8",
+        "--before",
+        "/workspace/scratch/debt-retained-linux-binaries/reconstructed-baseline-ratahq-api",
+        "--cases",
+        "write:8,write:32,mix:8,mix:32",
+        "--output",
+        "/workspace/scratch/direct-ordinary-original.json",
+        "--build-settings",
+        "Prospectiveb9cdf22 direct ordinary original; unadopted frozen9b history candidateb6; matchedRust1.97.1 release locked stripnone no RUSTFLAGS; default61 workers4 writer3 compute2 unchanged4CPUquota/affinity; analyzed256seed fixed64page nativefullbody+1warmGET/worker; all trials retained; no competing builds/checks/measurements"
+      ],
+      "state": "completed",
+      "pid": 492952,
+      "returncode": 0,
+      "finished_at": "2026-10-24T09:29:37.171228+00:00",
+      "criteria_pass": true
+    },
+    {
+      "name": "direct-ordinary-confirmation",
+      "started_at": "2026-10-24T09:29:37.632153+00:00",
+      "command": [
+        "/workspace/scratch/write-measurement-venv/bin/python",
+        "/workspace/scratch/benchmark-native-confirm.py",
+        "--after",
+        "/workspace/scratch/rootcause-binaries/buffered-profiler-ordinary",
+        "--requests",
+        "1000",
+        "--stable-statistics",
+        "--seed-claims",
+        "256",
+        "--read-limit",
+        "64",
+        "--repetitions",
+        "8",
+        "--before",
+        "/workspace/scratch/rootcause-binaries/final-reverted-ordinary",
+        "--cases",
+        "read:8,read:32,write:8,write:32,mix:8,mix:32,slow-body:32",
+        "--output",
+        "/workspace/scratch/direct-ordinary-confirmation.json",
+        "--build-settings",
+        "Prospectiveb9cdf22 direct ordinary confirmation; unadopted frozen9b history candidateb6; matchedRust1.97.1 release locked stripnone no RUSTFLAGS; default61 workers4 writer3 compute2 unchanged4CPUquota/affinity; analyzed256seed fixed64page nativefullbody+1warmGET/worker; all trials retained; no competing builds/checks/measurements"
+      ],
+      "state": "completed",
+      "pid": 509044,
+      "returncode": 0,
+      "finished_at": "2026-10-24T09:57:05.381408+00:00",
+      "criteria_pass": true
+    }
+  ],
+  "finished_at": "2026-10-24T09:57:06.066229+00:00"
+}

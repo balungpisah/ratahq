@@ -1,0 +1,67 @@
+import collections,json,math,statistics as st,sys
+from pathlib import Path
+source=Path(sys.argv[1]);dest=Path(sys.argv[2])
+r=json.loads(source.read_text());assert r.get('ok') and all(t.get('complete') for t in r['trials'])
+pct=lambda a,p:sorted(a)[max(0,min(len(a)-1,math.ceil(len(a)*p)-1))] if a else None
+stats=lambda a:{'n':len(a),'mean':st.mean(a),'p50':pct(a,.5),'p95':pct(a,.95),'p99':pct(a,.99),'max':max(a)} if a else {'n':0}
+rows=[]
+for t in r['trials']:
+ a=t['attribution'];assert a['ok'];samples=a['samples'];anchor=samples[0]
+ q=[{'kind':x['kind'],'start':x['start_unix']-anchor['unix_seconds']+anchor['at'],'end':x['start_unix']+x['seconds']-anchor['unix_seconds']+anchor['at']} for x in t['raw']]
+ to_unix=lambda at: at-anchor['at']+anchor['unix_seconds']
+ start=min(x['start'] for x in q);end=max(x['end'] for x in q);reads=[x for x in q if x['kind']=='read']
+ read_start=min(x['start'] for x in reads) if reads else None;read_end=max(x['end'] for x in reads) if reads else None
+ events=[x for x in t['server_events']['api_profiles'] if x['phase']=='timed-load']
+ service=[x for x in t['server_events']['write_profiles'] if x['phase']=='timed-load']
+ assert not t['server_events']['api_profile_dropped'] and not t['server_events']['write_profile_dropped']
+ eventgroups={k:[x for x in events if x['kind']==k] for k in set(x['kind'] for x in events)}
+ by_trace={}
+ for event in events:by_trace.setdefault(event['trace'],{})[event['kind']]=event
+ row={'trial':t['trial'],'variant':t['variant'],'scenario':t['scenario'],'workers':t['workers'],'repetition':t['repetition'],
+      'goodput':t['goodput_successful_per_second'],'http':t['per_kind'],'read_cohort_seconds':None if read_end is None else read_end-start,
+      'api_events':len(events),'api_counts':{k:len(v) for k,v in eventgroups.items()},'windows':{},
+      'top_write_handlers':[],'collector_errors':t['server_events']['collector_errors']}
+ for name,lo,hi in ([('all',start,end)]+([('read-cohort',read_start,read_end),('after-read-cohort',read_end,end)] if reads else [])):
+  low,high=to_unix(lo),to_unix(hi)
+  window={'seconds':hi-lo,'writes_http_start_in_window':stats([(x['end']-x['start'])*1000 for x in q if x['kind']=='write' and lo<=x['start']<hi]),'api':{},'service':{}}
+  for kind,ev in eventgroups.items():
+   selected=[x for x in ev if low<=x['unix_seconds']<high]
+   keys=['duration_ms']+(['poll_ms','pending_ms','ready_delay_ms','first_poll_delay_ms','polls','unnotified_polls'] if selected and 'polls' in selected[0] else [])
+   data={k:stats([x[k] for x in selected]) for k in keys};phases=collections.defaultdict(list)
+   for x in selected:
+    for k,n in x.get('phases',[]):phases[k].append(n)
+   if phases:data['phases']={k:stats(v) for k,v in phases.items()}
+   window['api'][kind]=data
+  for kind in ['typed-claim','persist-command','pg-transaction','pg-operation','passport-compute']:
+   selected=[x for x in service if x['kind']==kind and low<=x['unix_seconds']<high];phases=collections.defaultdict(list)
+   for x in selected:
+    for k,n in x['phases']:phases[k].append(n)
+   window['service'][kind]={'duration_ms':stats([x['duration_ms'] for x in selected]),'phases':{k:stats(v) for k,v in phases.items()}}
+  # Snapshots surround each boundary, so windows include at most one 50ms sampling interval on either end.
+  b=max((x for x in samples if x['at']<=lo),key=lambda x:x['at'],default=samples[0]);e=min((x for x in samples if x['at']>=hi),key=lambda x:x['at'],default=samples[-1])
+  window['sampled_wall_seconds']=e['at']-b['at'];window['cgroup_delta']={k:e['cpu'][k]-b['cpu'][k] for k in ['usage_usec','nr_periods','nr_throttled','throttled_usec']}
+  window['api_cpu_seconds']=(sum(e['process'][k]-b['process'][k] for k in ['utime_ticks','stime_ticks']))/r['stall_observer']['process_cpu_ticks_per_second']
+  def threads(s):return {v['tid']:v['schedstat'] for v in s['process']['thread_schedstat']}
+  bt,et=threads(b),threads(e);window['thread_run_queue_ns']=sum(et[k][1]-bt[k][1] for k in bt.keys()&et.keys())
+  bstat={x['queryid']:x for x in b['statements']};aggregate={}
+  for x in e['statements']:
+   before=bstat.get(x['queryid'],{});cls=x['class'];v=aggregate.setdefault(cls,{'calls':0,'exec_ms':0,'blocks':0})
+   v['calls']+=x['calls']-before.get('calls',0);v['exec_ms']+=x['total_exec_time']-before.get('total_exec_time',0);v['blocks']+=x['shared_blks_hit']+x['shared_blks_read']-before.get('shared_blks_hit',0)-before.get('shared_blks_read',0)
+  window['sql_completed_interval']=aggregate
+  row['windows'][name]=window
+ for x in sorted(eventgroups.get('mutation-handler',[]),key=lambda x:x['duration_ms'],reverse=True)[:8]:
+  row['top_write_handlers'].append({'handler':x,**{k:v for k,v in by_trace[x['trace']].items() if k!='mutation-handler'}})
+ rows.append(row)
+dest.write_text(json.dumps({'source':str(source),'ok':r['ok'],'trials':rows},indent=2)+'\n')
+for row in rows:
+ print('\n',row['variant'],row['scenario'],row['workers'],'rep',row['repetition'],'goodput',round(row['goodput'],2),'write99',round(row['http'].get('write',{}).get('p99_ms',0),2),'readcohort',row['read_cohort_seconds'])
+ for name,w in row['windows'].items():
+  if name=='all' and row['read_cohort_seconds'] is not None:continue
+  api=w['api'];execution=api.get('mutation-execute',{});handler=api.get('mutation-handler',{});fetch=api.get('passport-fetch',{})
+  mean=lambda d,k:round(d.get(k,{}).get('mean',0),3)
+  print(name,'n',execution.get('duration_ms',{}).get('n'),'exec',*[mean(execution,k) for k in ['duration_ms','poll_ms','pending_ms','ready_delay_ms','polls']],
+   'writeHandler',mean(handler,'duration_ms'),'fetch CPU',mean(fetch,'poll_ms'),'cpu cores',round(w['cgroup_delta']['usage_usec']/max(w['sampled_wall_seconds'],.001)/1e6,2),'throttles',w['cgroup_delta']['nr_throttled'])
+  phases=api.get('passport-handler',{}).get('phases',{});print('read_phases',{k:round(v.get('mean',0),3) for k,v in phases.items()})
+  print('store phases',{k:round(v.get('mean',0),3) for k,v in w['service']['persist-command']['phases'].items()})
+  for pg in ['pg-transaction','pg-operation']:
+   print(pg,{k:round(v.get('mean',0),3) for k,v in w['service'][pg]['phases'].items()})

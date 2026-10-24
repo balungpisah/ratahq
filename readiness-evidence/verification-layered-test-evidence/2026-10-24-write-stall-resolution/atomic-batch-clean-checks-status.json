@@ -1,0 +1,80 @@
+{
+  "started_at": "2026-10-24T07:26:00.224114+00:00",
+  "source_commit": "a26579da971e0f379dcd2f09dfbef1f37fcb1be6",
+  "checks": [
+    {
+      "name": "format",
+      "command": [
+        "cargo",
+        "fmt",
+        "--all",
+        "--",
+        "--check"
+      ],
+      "started_at": "2026-10-24T07:26:00.226134+00:00",
+      "state": "completed",
+      "pid": 421316,
+      "returncode": 0,
+      "finished_at": "2026-10-24T07:26:01.427234+00:00"
+    },
+    {
+      "name": "clippy",
+      "command": [
+        "cargo",
+        "clippy",
+        "--locked",
+        "-p",
+        "ratahq-store-postgres",
+        "-p",
+        "ratahq-service",
+        "-p",
+        "ratahq-api",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "started_at": "2026-10-24T07:26:01.427562+00:00",
+      "state": "completed",
+      "pid": 421327,
+      "returncode": 0,
+      "finished_at": "2026-10-24T07:26:09.054533+00:00"
+    },
+    {
+      "name": "ordinary-release",
+      "command": [
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "-p",
+        "ratahq-api"
+      ],
+      "started_at": "2026-10-24T07:26:09.054920+00:00",
+      "state": "completed",
+      "pid": 421403,
+      "returncode": 0,
+      "finished_at": "2026-10-24T07:27:23.742680+00:00"
+    },
+    {
+      "name": "profile-release",
+      "command": [
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "-p",
+        "ratahq-api"
+      ],
+      "started_at": "2026-10-24T07:27:23.782071+00:00",
+      "state": "completed",
+      "pid": 421559,
+      "returncode": 0,
+      "finished_at": "2026-10-24T07:28:25.229670+00:00"
+    }
+  ],
+  "ordinary-release_sha256": "cba1fc677b8d77539f49ac66ec493b28c3afed2fc6156d57851c52d50abf665b",
+  "profile-release_sha256": "5f56b13c819fd8317f1a571056e00a2b43b93731b6e2cd07bac10f9d9c4d4d5f",
+  "finished_at": "2026-10-24T07:28:25.260461+00:00",
+  "ordinary_binary_sha256": "cba1fc677b8d77539f49ac66ec493b28c3afed2fc6156d57851c52d50abf665b"
+}
