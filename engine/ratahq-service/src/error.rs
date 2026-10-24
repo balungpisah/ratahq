@@ -7,7 +7,7 @@
 use ratahq_identity::error::IdentityError;
 
 /// Why the service refused.
-#[derive(Clone, Debug, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum ServiceError {
     /// Startup refused before any state existed.
     #[error("service custody refused: {detail}")]

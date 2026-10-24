@@ -84,10 +84,8 @@ boundaries:
   revisions ahead of publication that are not the exact local in-flight target (external
   writers, unexplained revisions) still refuse.
   Concurrent identical Passport selections under one publication share a single store
-  attempt and pure projection validation/decode through a Tokio watch channel. The key
-  also binds the rendered subject and prepared decode eligibility. Current waiters share
-  immutable raw/decoded data or failure, then independently finalize authorization;
-  authorization witnesses are never shared. Cancelling the leader
+  attempt through a Tokio watch channel. Current waiters receive the same terminal
+  success or failure, then independently finalize authorization. Cancelling the leader
   removes its in-flight entry and closes the channel: followers fail closed without
   retrying; a new request can start a new attempt. Cancelling a follower does not
   cancel the leader. Entries are not retained after completion or leader cancellation.
