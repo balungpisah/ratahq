@@ -1336,20 +1336,7 @@ pub trait ServiceStateStore: Send + Sync {
         scope: &HistoryScope,
         event_id: &str,
         retention_before_unix_seconds: u64,
-    ) -> impl Future<Output = Result<Option<BusinessHistoryEvent>, StoreError>> + Send {
-        async move {
-            let _ = (
-                self,
-                operator,
-                scope,
-                event_id,
-                retention_before_unix_seconds,
-            );
-            Err(StoreError::Backend {
-                reason: "business history is not supported by this store implementation".to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<Option<BusinessHistoryEvent>, StoreError>> + Send;
 
     /// Read one archive by its operator-scoped request identity, including ownership for
     /// authorization of receipts whose requests have left the live queue.
