@@ -52,12 +52,13 @@ impl Span {
 impl Drop for Span {
     fn drop(&mut self) {
         self.mark("finish");
-        eprintln!(
-            "{}",
-            serde_json::json!({"event":"api-profile","kind":self.kind,
+        // Formatting Value directly streams JSON tokens to unbuffered stderr.
+        // Build the complete line before taking stderr's lock.
+        let line = serde_json::json!({"event":"api-profile","kind":self.kind,
             "trace":self.trace,"unix_seconds":self.unix,
             "duration_ms":ms(self.started.elapsed()),"phases":self.phases})
-        );
+        .to_string();
+        eprintln!("{line}");
     }
 }
 
@@ -146,15 +147,16 @@ impl<F: Future> Future for Observed<F> {
 impl<F: Future> Drop for Observed<F> {
     fn drop(&mut self) {
         let c = &self.counts;
-        eprintln!(
-            "{}",
-            serde_json::json!({"event":"api-profile","kind":self.kind,
+        // Formatting Value directly streams JSON tokens to unbuffered stderr.
+        // Build the complete line before taking stderr's lock.
+        let line = serde_json::json!({"event":"api-profile","kind":self.kind,
             "trace":self.trace,"unix_seconds":self.unix,
             "duration_ms":ms(self.wake.origin.elapsed()),"completed":self.completed,
             "polls":c.polls,"unnotified_polls":c.unnotified_polls,
             "poll_ms":ms(c.busy),"pending_ms":ms(c.pending),"ready_delay_ms":ms(c.ready),
             "first_poll_delay_ms":ms(c.first_poll_delay)})
-        );
+        .to_string();
+        eprintln!("{line}");
     }
 }
 fn observed<F: Future>(kind: &'static str, trace: u64, future: F) -> Observed<F> {

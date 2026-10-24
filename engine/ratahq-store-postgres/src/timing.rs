@@ -39,14 +39,15 @@ impl PgTiming {
 impl Drop for PgTiming {
     fn drop(&mut self) {
         self.mark("finish");
-        eprintln!(
-            "{}",
-            serde_json::json!({
-                "event": "write-profile", "kind": self.kind,
-                "unix_seconds": self.unix_seconds,
-                "duration_ms": self.started.elapsed().as_secs_f64() * 1e3,
-                "phases": self.phases,
-            })
-        );
+        // Formatting Value directly streams JSON tokens to unbuffered stderr.
+        // Build the complete line before taking stderr's lock.
+        let line = serde_json::json!({
+            "event": "write-profile", "kind": self.kind,
+            "unix_seconds": self.unix_seconds,
+            "duration_ms": self.started.elapsed().as_secs_f64() * 1e3,
+            "phases": self.phases,
+        })
+        .to_string();
+        eprintln!("{line}");
     }
 }
