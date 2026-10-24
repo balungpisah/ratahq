@@ -1322,8 +1322,41 @@ pub struct DurableEvidenceLedger<S: EvidenceV2Store> {
     /// durable history and this handle must resync before admitting a transition against
     /// a stale cached view; commits outside the partition never move it.
     observed_tenant_evidence_revision: u64,
+    /// Whether the store may hold an erasure the view already shows as Erased but whose
+    /// tombstone has not landed. While set, post-admit reconciliation takes the full
+    /// completing rebuild instead of the incremental path, so the pending tombstone is written.
+    erasure_completion_owed: bool,
     /// Uncertain store commits poison this handle until a rebuild from durable truth succeeds.
     poisoned: bool,
+}
+
+/// Whether a stored record row holds exactly the bytes and delivery identity just written.
+fn stored_record_is_exactly(
+    persisted: &ratahq_store::StoredEvidenceRecord,
+    envelope: &EvidenceRecordEnvelope,
+) -> bool {
+    persisted.record_kind == envelope.record_kind
+        && persisted.record_id == envelope.record_id
+        && persisted.record_sha256 == bytes_sha256(&envelope.record_bytes)
+        && persisted.delivery == envelope.delivery
+        && matches!(
+            &persisted.payload,
+            EvidencePayload::Available { record_bytes }
+                if record_bytes == &envelope.record_bytes
+        )
+}
+
+/// Whether a stored transition row holds exactly the bytes and delivery identity just written.
+fn stored_transition_is_exactly(
+    persisted: &ratahq_store::StoredEvidenceTransition,
+    envelope: &EvidenceTransitionEnvelope,
+) -> bool {
+    persisted.transition_id == envelope.transition_id
+        && persisted.target_kind == envelope.target_kind
+        && persisted.target_id == envelope.target_id
+        && persisted.transition_sha256 == bytes_sha256(&envelope.transition_bytes)
+        && persisted.delivery == envelope.delivery
+        && persisted.transition_bytes == envelope.transition_bytes
 }
 
 fn delivery_key_of(envelope: &EvidenceEnvelope) -> EvidenceDeliveryKey {
@@ -1361,6 +1394,7 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
             clock,
             max_ingested_at,
             observed_tenant_evidence_revision,
+            erasure_completion_owed: false,
             poisoned: false,
         })
     }
@@ -1406,10 +1440,25 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
         self.view = view;
         self.max_ingested_at = max_ingested_at;
         self.observed_tenant_evidence_revision = observed_tenant_evidence_revision;
+        self.erasure_completion_owed = false;
         Ok(())
     }
 
     fn install_reconciled_view(
+        &mut self,
+        view: UnifiedEvidenceLedger,
+        max_ingested_at: u64,
+        observed_tenant_evidence_revision: u64,
+        mode: PendingErasureMode,
+    ) {
+        self.erasure_completion_owed = mode == PendingErasureMode::ReadOnly;
+        self.install_incremental_view(view, max_ingested_at, observed_tenant_evidence_revision);
+    }
+
+    /// Install a view advanced in memory past a write this handle just confirmed durable.
+    /// Unlike a rebuilt view it says nothing new about pending erasures, so the
+    /// erasure-completion debt is left as it was.
+    fn install_incremental_view(
         &mut self,
         view: UnifiedEvidenceLedger,
         max_ingested_at: u64,
@@ -1419,6 +1468,139 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
         self.max_ingested_at = max_ingested_at;
         self.observed_tenant_evidence_revision = observed_tenant_evidence_revision;
         self.poisoned = false;
+    }
+
+    /// The tenant stream is gapless and append-only and this handle's view was reconciled at
+    /// `observed_tenant_evidence_revision`, so when the only event past that water is exactly
+    /// `expected`, durable truth is the reconciled view plus this one write. Returns the new
+    /// water in that case and `None` whenever any other writer appended to the partition.
+    async fn sole_journal_delta(
+        &self,
+        expected: &StoreEvent,
+    ) -> Result<Option<u64>, EvidencePersistenceError> {
+        let Some(next) = self.observed_tenant_evidence_revision.checked_add(1) else {
+            return Ok(None);
+        };
+        let delta = self
+            .store
+            .tenant_journal(
+                self.tenant_id.as_str(),
+                self.observed_tenant_evidence_revision,
+                2,
+            )
+            .await?;
+        Ok(match delta.as_slice() {
+            [only] if only.tenant_sequence == next && &only.record.event == expected => Some(next),
+            _ => None,
+        })
+    }
+
+    /// Incremental reconciliation after a confirmed record store: the sole journal delta is
+    /// this record's event, and point lookups show the exact committed row at revision 0 and
+    /// its delivery binding. Returns the new tenant water, or `None` to require a full rebuild.
+    async fn reconcile_stored_record(
+        &self,
+        envelope: &EvidenceRecordEnvelope,
+        record_sha256: &str,
+    ) -> Result<Option<u64>, EvidencePersistenceError> {
+        let expected = StoreEvent::EvidenceRecordStored {
+            tenant_id: self.tenant_id.as_str().to_owned(),
+            record_kind: envelope.record_kind.clone(),
+            record_id: envelope.record_id.clone(),
+            record_sha256: record_sha256.to_owned(),
+        };
+        let Some(revision) = self.sole_journal_delta(&expected).await? else {
+            return Ok(None);
+        };
+        let row = self
+            .store
+            .get_evidence_record(
+                self.tenant_id.as_str(),
+                &envelope.record_kind,
+                &envelope.record_id,
+            )
+            .await?;
+        let bound = self.store.get_evidence_delivery(&envelope.delivery).await?;
+        let exact = row.is_some_and(|row| {
+            row.lifecycle_revision == 0 && stored_record_is_exactly(&row, envelope)
+        }) && bound.as_deref() == Some(record_sha256);
+        Ok(exact.then_some(revision))
+    }
+
+    /// Incremental reconciliation after a confirmed transition store: the sole journal delta
+    /// is this transition's event, and point lookups show the exact committed transition, its
+    /// delivery binding, and the target row at the revision the probe view advanced it to.
+    async fn reconcile_stored_transition(
+        &self,
+        envelope: &EvidenceTransitionEnvelope,
+        transition_sha256: &str,
+        resulting_lifecycle_revision: u64,
+    ) -> Result<Option<u64>, EvidencePersistenceError> {
+        let expected = StoreEvent::EvidenceTransitionStored {
+            tenant_id: self.tenant_id.as_str().to_owned(),
+            transition_id: envelope.transition_id.clone(),
+            target_kind: envelope.target_kind.clone(),
+            target_id: envelope.target_id.clone(),
+            transition_sha256: transition_sha256.to_owned(),
+        };
+        let Some(revision) = self.sole_journal_delta(&expected).await? else {
+            return Ok(None);
+        };
+        let transition = self
+            .store
+            .get_evidence_transition(self.tenant_id.as_str(), &envelope.transition_id)
+            .await?;
+        let target = self
+            .store
+            .get_evidence_record(
+                self.tenant_id.as_str(),
+                &envelope.target_kind,
+                &envelope.target_id,
+            )
+            .await?;
+        let bound = self.store.get_evidence_delivery(&envelope.delivery).await?;
+        let exact = transition.is_some_and(|row| stored_transition_is_exactly(&row, envelope))
+            && target.is_some_and(|row| row.lifecycle_revision == resulting_lifecycle_revision)
+            && bound.as_deref() == Some(transition_sha256);
+        Ok(exact.then_some(revision))
+    }
+
+    /// Test oracle: an incrementally reconciled view must equal a full authenticated rebuild
+    /// of the same journal-stable cut. Skipped when another writer moved the water meanwhile.
+    #[cfg(any(test, ratahq_test_projection_parity))]
+    async fn assert_incremental_parity(&self) {
+        let tenant = self.tenant_id.as_str();
+        let observed = Some(self.observed_tenant_evidence_revision);
+        if self.store.tenant_journal_head(tenant).await.ok() != observed {
+            return;
+        }
+        let rebuilt = rebuild_fresh_read_only(&self.store, &self.keys, &self.tenant_id).await;
+        if self.store.tenant_journal_head(tenant).await.ok() != observed {
+            return;
+        }
+        let (view, max_ingested_at) = match rebuilt {
+            Ok(rebuilt) => rebuilt,
+            Err(error) => panic!("incrementally reconciled cut fails a full rebuild: {error:?}"),
+        };
+        assert_eq!(
+            view, self.view,
+            "incremental view diverges from a full rebuild"
+        );
+        assert_eq!(max_ingested_at, self.max_ingested_at);
+    }
+
+    /// Tombstone this handle's own erasure. The debt is recorded before the uncertain
+    /// await, so a failure or cancellation leaves the next admit taking the completing rebuild.
+    async fn complete_owned_erasure(
+        &mut self,
+        wire: &EvidenceLifecycleTransitionWire,
+        erased_at: u64,
+    ) -> Result<LifecycleStatus, EvidencePersistenceError> {
+        let owed = self.erasure_completion_owed;
+        self.erasure_completion_owed = true;
+        let status = self.complete_physical_erasure(wire, erased_at).await?;
+        self.erasure_completion_owed = owed;
+        Ok(status)
     }
 
     async fn recover_committed_record(
@@ -1440,23 +1622,19 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
         let Some(persisted) = persisted else {
             return Ok(None);
         };
-        let exact = persisted.record_kind == envelope.record_kind
-            && persisted.record_id == envelope.record_id
-            && persisted.record_sha256 == bytes_sha256(&envelope.record_bytes)
-            && persisted.delivery == envelope.delivery
-            && matches!(
-                &persisted.payload,
-                EvidencePayload::Available { record_bytes }
-                    if record_bytes == &envelope.record_bytes
-            );
-        if !exact {
+        if !stored_record_is_exactly(&persisted, envelope) {
             return Err(EvidencePersistenceError::LedgerPoisoned);
         }
         let (view, max_ingested_at, observed_tenant_evidence_revision) =
             rebuild_fresh_stable(&self.store, &self.keys, &self.tenant_id)
                 .await
                 .map_err(|_| EvidencePersistenceError::LedgerPoisoned)?;
-        self.install_reconciled_view(view, max_ingested_at, observed_tenant_evidence_revision);
+        self.install_reconciled_view(
+            view,
+            max_ingested_at,
+            observed_tenant_evidence_revision,
+            PendingErasureMode::Complete,
+        );
         Ok(Some(DeliveryOutcome::Accepted))
     }
 
@@ -1476,13 +1654,7 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
         let Some(persisted) = persisted else {
             return Ok(None);
         };
-        let exact = persisted.transition_id == envelope.transition_id
-            && persisted.target_kind == envelope.target_kind
-            && persisted.target_id == envelope.target_id
-            && persisted.transition_sha256 == bytes_sha256(&envelope.transition_bytes)
-            && persisted.delivery == envelope.delivery
-            && persisted.transition_bytes == envelope.transition_bytes;
-        if !exact {
+        if !stored_transition_is_exactly(&persisted, envelope) {
             return Err(EvidencePersistenceError::LedgerPoisoned);
         }
         let (view, max_ingested_at, observed_tenant_evidence_revision) =
@@ -1492,7 +1664,12 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
         let status = view
             .status(target)
             .ok_or(EvidencePersistenceError::LedgerPoisoned)?;
-        self.install_reconciled_view(view, max_ingested_at, observed_tenant_evidence_revision);
+        self.install_reconciled_view(
+            view,
+            max_ingested_at,
+            observed_tenant_evidence_revision,
+            PendingErasureMode::ReadOnly,
+        );
         Ok(Some(status))
     }
 
@@ -1613,15 +1790,33 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
             Ok(EvidencePutOutcome::Stored { record_sha256 })
                 if record_sha256 == expected_record_sha256 =>
             {
-                let (view, max_ingested_at, observed_tenant_evidence_revision) =
-                    rebuild_fresh_stable(&self.store, &self.keys, &self.tenant_id)
+                // Confirmed commit: when the journal shows nothing but this write past the
+                // reconciled water, the probe is durable truth and costs O(1) point reads.
+                // Any other delta, a read failure, or owed erasure cleanup rebuilds in full.
+                let incremental = if self.erasure_completion_owed {
+                    None
+                } else {
+                    self.reconcile_stored_record(&store_envelope, &record_sha256)
                         .await
-                        .map_err(|_| EvidencePersistenceError::LedgerPoisoned)?;
-                self.install_reconciled_view(
-                    view,
-                    max_ingested_at,
-                    observed_tenant_evidence_revision,
-                );
+                        .ok()
+                        .flatten()
+                };
+                if let Some(revision) = incremental {
+                    self.install_incremental_view(probe, self.max_ingested_at.max(now), revision);
+                    #[cfg(any(test, ratahq_test_projection_parity))]
+                    self.assert_incremental_parity().await;
+                } else {
+                    let (view, max_ingested_at, observed_tenant_evidence_revision) =
+                        rebuild_fresh_stable(&self.store, &self.keys, &self.tenant_id)
+                            .await
+                            .map_err(|_| EvidencePersistenceError::LedgerPoisoned)?;
+                    self.install_reconciled_view(
+                        view,
+                        max_ingested_at,
+                        observed_tenant_evidence_revision,
+                        PendingErasureMode::Complete,
+                    );
+                }
                 Ok(DeliveryOutcome::Accepted)
             }
             Ok(EvidencePutOutcome::Stored { .. } | EvidencePutOutcome::DuplicateDelivery) => {
@@ -1642,6 +1837,7 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
                             view,
                             max_ingested_at,
                             observed_tenant_evidence_revision,
+                            PendingErasureMode::Complete,
                         );
                         Err(EvidencePersistenceError::Store(error))
                     }
@@ -1753,18 +1949,35 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
             Ok(EvidencePutOutcome::Stored { record_sha256 })
                 if record_sha256 == expected_transition_sha256 =>
             {
-                // Rebuild a stable committed cut before making any view usable. The handle stays
-                // poisoned with an empty view if cancellation occurs during this await, and the
-                // rebuild also incorporates unrelated writers that committed concurrently.
-                let (view, max_ingested_at, observed_tenant_evidence_revision) =
-                    rebuild_fresh_read_only_stable(&self.store, &self.keys, &self.tenant_id)
-                        .await
-                        .map_err(|_| EvidencePersistenceError::LedgerPoisoned)?;
-                self.install_reconciled_view(
-                    view,
-                    max_ingested_at,
-                    observed_tenant_evidence_revision,
-                );
+                // Reconcile a confirmed committed cut before making any view usable. The handle
+                // stays poisoned with an empty view if cancellation occurs during these awaits.
+                // When this transition is the sole journal delta the probe is durable truth;
+                // otherwise a full rebuild incorporates writers that committed concurrently.
+                let incremental = self
+                    .reconcile_stored_transition(
+                        &store_envelope,
+                        &record_sha256,
+                        resulting_lifecycle_revision,
+                    )
+                    .await
+                    .ok()
+                    .flatten();
+                if let Some(revision) = incremental {
+                    self.install_incremental_view(probe, self.max_ingested_at.max(now), revision);
+                    #[cfg(any(test, ratahq_test_projection_parity))]
+                    self.assert_incremental_parity().await;
+                } else {
+                    let (view, max_ingested_at, observed_tenant_evidence_revision) =
+                        rebuild_fresh_read_only_stable(&self.store, &self.keys, &self.tenant_id)
+                            .await
+                            .map_err(|_| EvidencePersistenceError::LedgerPoisoned)?;
+                    self.install_reconciled_view(
+                        view,
+                        max_ingested_at,
+                        observed_tenant_evidence_revision,
+                        PendingErasureMode::ReadOnly,
+                    );
+                }
             }
             Ok(EvidencePutOutcome::Stored { .. } | EvidencePutOutcome::DuplicateDelivery) => {
                 match self
@@ -1773,7 +1986,7 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
                 {
                     Some(status) => {
                         if wire.content.kind == TransitionKind::Erasure {
-                            self.complete_physical_erasure(&wire, now).await?;
+                            self.complete_owned_erasure(&wire, now).await?;
                         }
                         return Ok(status);
                     }
@@ -1792,6 +2005,7 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
                     view,
                     max_ingested_at,
                     observed_tenant_evidence_revision,
+                    PendingErasureMode::ReadOnly,
                 );
                 return Err(EvidencePersistenceError::LifecycleRevisionConflict {
                     expected,
@@ -1805,7 +2019,7 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
                 {
                     Some(status) => {
                         if wire.content.kind == TransitionKind::Erasure {
-                            self.complete_physical_erasure(&wire, now).await?;
+                            self.complete_owned_erasure(&wire, now).await?;
                         }
                         return Ok(status);
                     }
@@ -1822,6 +2036,7 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
                             view,
                             max_ingested_at,
                             observed_tenant_evidence_revision,
+                            PendingErasureMode::ReadOnly,
                         );
                         return Err(EvidencePersistenceError::Store(error));
                     }
@@ -1834,7 +2049,7 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
             }
         }
         if wire.content.kind == TransitionKind::Erasure {
-            self.complete_physical_erasure(&wire, now).await?;
+            self.complete_owned_erasure(&wire, now).await?;
         }
         Ok(next)
     }
@@ -8575,5 +8790,146 @@ mod tests {
             Err(EvidencePersistenceError::CorruptLedger { .. })
         ));
         assert_eq!(store.list_calls.load(Ordering::SeqCst), list_calls);
+    }
+
+    /// The sole writer of a tenant reconciles every confirmed admit and transition from the
+    /// journal delta and point lookups: no post-write full rebuild runs, so a bundle of N
+    /// records costs O(N) reads, and the cached view still equals a fresh authenticated open.
+    #[tokio::test]
+    async fn sole_writer_reconciles_confirmed_writes_incrementally() {
+        let inner = InMemoryStore::new();
+        let actor = signing_key(1);
+        let disputer = signing_key(2);
+        let keys = registry(&[("actor-1", &actor), ("actor-2", &disputer)]);
+        let store = FaultInjectedStore::new(inner.clone());
+        let mut ledger =
+            DurableEvidenceLedger::open(store.clone(), keys.clone(), tenant(), clock_at(NOW))
+                .await
+                .unwrap();
+        let high_water_calls = store.high_water_calls.load(Ordering::SeqCst);
+        let mut first_digest = None;
+        for index in 1..=5 {
+            let (wire, signature) = signed_event_wire(
+                &format!("event-{index}"),
+                "actor-1",
+                &format!("idem-{index}"),
+                &format!("fact-{index}"),
+                &actor,
+            );
+            first_digest.get_or_insert_with(|| wire.content_digest.clone());
+            ledger
+                .admit(default_submission(wire, signature))
+                .await
+                .unwrap();
+        }
+        let (transition, transition_signature) = signed_transition_wire(
+            "transition-dispute",
+            "actor-2",
+            "idem-dispute",
+            event_ref("event-1"),
+            TransitionKind::Dispute,
+            first_digest.as_deref().unwrap(),
+            &disputer,
+        );
+        assert_eq!(
+            ledger
+                .submit_transition(transition_submission(transition, transition_signature))
+                .await
+                .unwrap(),
+            LifecycleStatus::Disputed
+        );
+        assert_eq!(
+            store.high_water_calls.load(Ordering::SeqCst),
+            high_water_calls,
+            "a sole-writer admit or transition must not rebuild the tenant ledger"
+        );
+        assert!(!ledger.is_poisoned());
+        assert_eq!(
+            ledger.observed_tenant_evidence_revision,
+            inner
+                .tenant_journal_high_water(tenant().as_str())
+                .await
+                .unwrap()
+        );
+        let reopened = DurableEvidenceLedger::open(inner.clone(), keys, tenant(), clock_at(NOW))
+            .await
+            .unwrap();
+        assert_eq!(reopened.view(), ledger.view());
+        assert_eq!(reopened.max_ingested_at, ledger.max_ingested_at);
+        assert_eq!(ledger.view().record_count(), 5);
+    }
+
+    /// A write that lands while another writer also appends to the partition is not the sole
+    /// journal delta, so reconciliation falls back to a full stable rebuild and the cached
+    /// view incorporates the concurrent commit rather than extrapolating the probe.
+    #[tokio::test]
+    async fn concurrent_partition_writer_forces_full_rebuild_fallback() {
+        let inner = InMemoryStore::new();
+        let actor = signing_key(1);
+        let keys = registry(&[("actor-1", &actor)]);
+        let pause = Arc::new(TransitionPause::new(TransitionPausePoint::AfterCommit));
+        let store = FaultInjectedStore {
+            transition_pause: Some(pause.clone()),
+            ..FaultInjectedStore::new(inner.clone())
+        };
+        let mut ledger =
+            DurableEvidenceLedger::open(store.clone(), keys.clone(), tenant(), clock_at(NOW))
+                .await
+                .unwrap();
+        let (wire, signature) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &actor);
+        let digest = wire.content_digest.clone();
+        ledger
+            .admit(default_submission(wire, signature))
+            .await
+            .unwrap();
+        let high_water_calls = store.high_water_calls.load(Ordering::SeqCst);
+        let (transition, transition_signature) = signed_transition_wire(
+            "transition-withdraw",
+            "actor-1",
+            "idem-withdraw",
+            event_ref("event-1"),
+            TransitionKind::Withdrawal,
+            &digest,
+            &actor,
+        );
+        let mut pending = Box::pin(
+            ledger.submit_transition(transition_submission(transition, transition_signature)),
+        );
+        tokio::select! {
+            result = &mut pending => {
+                panic!("transition returned before its commit pause: {result:?}");
+            }
+            _ = async {
+                while !pause.reached.load(Ordering::SeqCst) {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        let mut other =
+            DurableEvidenceLedger::open(inner.clone(), keys.clone(), tenant(), clock_at(NOW))
+                .await
+                .unwrap();
+        let (wire, signature) = signed_event_wire("event-2", "actor-1", "idem-2", "fact-2", &actor);
+        other
+            .admit(default_submission(wire, signature))
+            .await
+            .unwrap();
+        pause.release.store(true, Ordering::SeqCst);
+        assert_eq!(pending.await.unwrap(), LifecycleStatus::Withdrawn);
+
+        assert!(store.high_water_calls.load(Ordering::SeqCst) > high_water_calls);
+        assert_eq!(ledger.view().record_count(), 2);
+        assert_eq!(
+            ledger.view().status(&event_ref("event-2")),
+            Some(LifecycleStatus::Active)
+        );
+        let reopened = DurableEvidenceLedger::open(inner.clone(), keys, tenant(), clock_at(NOW))
+            .await
+            .unwrap();
+        assert_eq!(reopened.view(), ledger.view());
+        assert_eq!(
+            ledger.observed_tenant_evidence_revision,
+            reopened.observed_tenant_evidence_revision
+        );
     }
 }
