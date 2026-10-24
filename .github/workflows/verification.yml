@@ -125,7 +125,9 @@ jobs:
         working-directory: engine
         env:
           RUSTFLAGS: --cfg ratahq_write_path_profile
-        run: env -u CARGO_ENCODED_RUSTFLAGS cargo test --release --locked -p ratahq-service --lib --no-run
+        run: |
+          env -u CARGO_ENCODED_RUSTFLAGS cargo test --release --locked -p ratahq-service --lib --no-run
+          env -u CARGO_ENCODED_RUSTFLAGS cargo test --release --locked -p ratahq-api --lib profile::tests
       # The experiments oracle is a separate Cargo workspace, so the engine
       # step above never linted it; a result_large_err denial sat broken and
       # unwired until the 2026-09-08 sweep. Keep it under the same static gate.
