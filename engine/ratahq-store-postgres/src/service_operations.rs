@@ -2,13 +2,13 @@
 
 use crate::PostgresStore;
 use crate::business_history::{
-    insert_business_history_rows, lock_business_history_high_water, purge_business_history,
+    insert_business_history_rows, purge_business_history, reserve_business_history_positions,
 };
 use crate::contribution::{
     contribution_kind_name, contribution_projection_state_name, contribution_row,
 };
 use crate::journal::append_journal;
-use crate::registration::{persist_registration_archive, purge_expired_auxiliary_rows};
+use crate::registration::persist_registration_archive;
 use crate::rows::{
     now_unix_seconds, read_failed, revision_for_row, revision_from_row, to_json,
     verify_bytes_digest,
@@ -17,12 +17,13 @@ use crate::transaction::AttemptError;
 use ratahq_engine::OperatorPrincipal;
 use ratahq_store::{
     AtomicServiceOperationOutcome, BusinessHistoryEvent, BusinessHistoryWrite,
-    ContributionRecordWrite, MAX_OPERATION_PURGE_PER_COMMIT, OperationKey, OperationRecord,
-    RegistrationArchiveRecord, SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore,
-    SnapshotRevision, StoreError, StoreEvent, StoredServiceSnapshot, bytes_sha256,
-    check_business_history_event, check_contribution_record, check_operation, check_operation_key,
-    check_registration_archive, check_sealed_service_snapshot, check_store_key,
-    contribution_chain_genesis_sha256, contribution_chain_step_sha256, contribution_record_sha256,
+    ContributionRecordWrite, MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT, MAX_OPERATION_PURGE_PER_COMMIT,
+    OperationKey, OperationRecord, RegistrationArchiveRecord, SealedServiceSnapshot,
+    ServiceOperationWrite, ServiceStateStore, SnapshotRevision, StoreError, StoreEvent,
+    StoredServiceSnapshot, bytes_sha256, check_business_history_event, check_contribution_record,
+    check_operation, check_operation_key, check_registration_archive,
+    check_sealed_service_snapshot, check_store_key, contribution_chain_genesis_sha256,
+    contribution_chain_step_sha256, contribution_record_sha256,
 };
 use sqlx::PgConnection;
 use sqlx::Row;
@@ -76,7 +77,10 @@ enum OperationDisposition {
 /// not reached it, so it neither replays nor conflicts and the key binds fresh. Sibling WITH
 /// queries share one snapshot and do not see that DELETE, so `existing` excludes expired rows
 /// itself — the key is the primary key, so this is exactly the row a read after the release
-/// would find. Operation disposition is still decided before the revision fence, so a
+/// would find. The active operation-id binding is read in the same statement and checked
+/// only for a fresh operation. Expired identifier bindings are released later, with snapshot
+/// replacement, so replay cannot purge unrelated expired rows. Operation disposition is still
+/// decided before the revision fence, so a
 /// committed request stays retryable with its original exact result even after unrelated
 /// operator state has advanced. The service snapshot row lock serializes this operator's
 /// appends, including the empty ledger. Do not lock contribution rows: FOR UPDATE would
@@ -95,6 +99,9 @@ async fn read_operation_disposition(
              DELETE FROM operations WHERE operator_principal = $1 AND client_id = $2 AND application_id = $3 \
              AND tenant_id = $4 AND api_major = $5 AND operation_kind = $6 AND idempotency_key = $7 \
              AND created_at_unix_seconds < $8), \
+         id_binding AS ( \
+             SELECT operation_id FROM operations WHERE operator_principal = $1 \
+             AND operation_id = $9 AND created_at_unix_seconds >= $8 FOR UPDATE), \
          existing AS ( \
              SELECT operation_id, semantic_fingerprint_sha256, created_at_unix_seconds, result_bytes, result_sha256 \
              FROM operations WHERE operator_principal = $1 AND client_id = $2 AND application_id = $3 \
@@ -110,8 +117,10 @@ async fn read_operation_disposition(
              projection_activity_at::text AS projection_activity_at, \
              projection_confidential, projection_signal_type, projection_state \
              FROM contribution_records WHERE operator_principal = $1 ORDER BY sequence DESC LIMIT 1) \
-         SELECT existing.*, current_revision.revision, last_record.* FROM (SELECT) AS one \
-         LEFT JOIN existing ON TRUE LEFT JOIN current_revision ON TRUE LEFT JOIN last_record ON TRUE",
+         SELECT existing.*, current_revision.revision, last_record.*, \
+                id_binding.operation_id AS bound_operation_id FROM (SELECT) AS one \
+         LEFT JOIN existing ON TRUE LEFT JOIN current_revision ON TRUE LEFT JOIN last_record ON TRUE \
+         LEFT JOIN id_binding ON TRUE",
     )
     .bind(operator)
     .bind(&key.client_id)
@@ -121,6 +130,7 @@ async fn read_operation_disposition(
     .bind(&key.operation_kind)
     .bind(&key.idempotency_key)
     .bind(cutoff)
+    .bind(&operation.operation_id)
     .fetch_one(&mut *connection)
     .await?;
     let current: Option<i64> = disposition.try_get("revision").map_err(read_failed)?;
@@ -163,26 +173,52 @@ async fn read_operation_disposition(
             found: Some(actual),
         }));
     }
+    if disposition
+        .try_get::<Option<String>, _>("bound_operation_id")
+        .map_err(read_failed)?
+        .is_some()
+    {
+        return Err(AttemptError::Refused(StoreError::RecordRefused {
+            reason: "operation id is already bound to a different operation key".to_owned(),
+        }));
+    }
     let chain_head = last.map_or_else(contribution_chain_genesis_sha256, |row| row.chain_sha256);
     Ok(OperationDisposition::Fresh { chain_head })
 }
 
-/// Amortized operation retention and the service snapshot replacement, in one round trip.
+struct CommitRetention<'a> {
+    cutoff: i64,
+    recorded_at: i64,
+    operation_id: &'a str,
+}
+
+/// Bounded operation/auxiliary retention and snapshot replacement in one round trip.
 ///
 /// Mirroring the in-memory reference, each commit purges at most
 /// [`MAX_OPERATION_PURGE_PER_COMMIT`] expired rows, oldest first via the retention index, so
 /// the first commit after a long idle gap cannot turn the purge into an O(backlog) statement
-/// inside the latency path. Later commits drain the remainder. The purge and the replacement
+/// inside the latency path. Later commits drain the remainder. The purge also
+/// includes an expired binding for this operation id even outside the amortized purge window.
+/// Each auxiliary table retains its own original bound/order. These deletes and the replacement
 /// touch different tables; the snapshot row exists and is locked (the disposition fence found
 /// it), so the replacement is an in-place UPDATE of exactly that row.
 async fn replace_service_snapshot(
     connection: &mut PgConnection,
     operator: &str,
-    cutoff: i64,
     snapshot_bytes: &[u8],
     snapshot_digest: &str,
     next: SnapshotRevision,
+    retention: CommitRetention<'_>,
 ) -> Result<(), AttemptError> {
+    let CommitRetention {
+        cutoff,
+        recorded_at,
+        operation_id,
+    } = retention;
+    let auxiliary_limit =
+        i64::try_from(MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT).map_err(|_| StoreError::Backend {
+            reason: "auxiliary retention purge bound is not PostgreSQL-representable".to_owned(),
+        })?;
     let purge_limit =
         i64::try_from(MAX_OPERATION_PURGE_PER_COMMIT).map_err(|_| StoreError::Backend {
             reason: "operation purge bound is not PostgreSQL-representable".to_owned(),
@@ -190,9 +226,21 @@ async fn replace_service_snapshot(
     let replaced = sqlx::query(
         "WITH purged AS ( \
              DELETE FROM operations WHERE ctid IN ( \
-             SELECT ctid FROM operations \
-             WHERE operator_principal = $1 AND created_at_unix_seconds < $2 \
-             ORDER BY created_at_unix_seconds LIMIT $3)) \
+             (SELECT ctid FROM operations \
+              WHERE operator_principal = $1 AND created_at_unix_seconds < $2 \
+              ORDER BY created_at_unix_seconds LIMIT $3) \
+             UNION SELECT ctid FROM operations WHERE operator_principal = $1 \
+             AND operation_id = $9 AND created_at_unix_seconds < $2)), \
+         purged_archives AS ( \
+             DELETE FROM registration_archives WHERE ctid IN ( \
+             SELECT ctid FROM registration_archives WHERE operator_principal = $1 \
+             AND retention_deadline_unix_seconds < $7 \
+             ORDER BY retention_deadline_unix_seconds, request_id LIMIT $8)), \
+         purged_challenges AS ( \
+             DELETE FROM status_challenges WHERE ctid IN ( \
+             SELECT ctid FROM status_challenges WHERE operator_principal = $1 \
+             AND expires_at_unix_seconds < $7 \
+             ORDER BY expires_at_unix_seconds, challenge_id LIMIT $8)) \
          UPDATE service_snapshots SET snapshot_bytes = $4, snapshot_sha256 = $5, revision = $6 \
          WHERE operator_principal = $1",
     )
@@ -202,6 +250,9 @@ async fn replace_service_snapshot(
     .bind(snapshot_bytes)
     .bind(snapshot_digest)
     .bind(revision_for_row(next)?)
+    .bind(recorded_at)
+    .bind(auxiliary_limit)
+    .bind(operation_id)
     .execute(connection)
     .await?;
     if replaced.rows_affected() != 1 {
@@ -212,43 +263,6 @@ async fn replace_service_snapshot(
             ),
         }));
     }
-    Ok(())
-}
-
-/// Identifier reuse does not wait for the amortized purge: probe the id binding first, so an
-/// id whose only binding is expired rebinds on this commit instead of tripping the unique index
-/// on a row a later commit would purge. An unexpired binding to another key is refused. The
-/// unique-violation catch in [`insert_operation_and_ledger`] stays as the race backstop.
-async fn release_expired_operation_id(
-    connection: &mut PgConnection,
-    operator: &str,
-    operation_id: &str,
-    cutoff: i64,
-) -> Result<(), AttemptError> {
-    let bound_created_at: Option<i64> = sqlx::query_scalar(
-        "SELECT created_at_unix_seconds FROM operations \
-         WHERE operator_principal = $1 AND operation_id = $2 FOR UPDATE",
-    )
-    .bind(operator)
-    .bind(operation_id)
-    .fetch_optional(&mut *connection)
-    .await?;
-    let Some(created_at) = bound_created_at else {
-        return Ok(());
-    };
-    if created_at >= cutoff {
-        return Err(AttemptError::Refused(StoreError::RecordRefused {
-            reason: "operation id is already bound to a different operation key".to_owned(),
-        }));
-    }
-    sqlx::query(
-        "DELETE FROM operations \
-         WHERE operator_principal = $1 AND operation_id = $2",
-    )
-    .bind(operator)
-    .bind(operation_id)
-    .execute(connection)
-    .await?;
     Ok(())
 }
 
@@ -414,7 +428,8 @@ async fn append_commit_history(
     if events.is_empty() {
         return Ok(());
     }
-    let high_water = lock_business_history_high_water(&mut *connection, operator).await?;
+    let high_water =
+        reserve_business_history_positions(&mut *connection, operator, events.len()).await?;
     insert_business_history_rows(
         &mut *connection,
         operator,
@@ -674,29 +689,21 @@ impl PostgresStore {
                         reason: "service snapshot revision numbering is exhausted".to_owned(),
                     }
                 })?);
-                purge_expired_auxiliary_rows(&mut *connection, &operator, recorded_at).await?;
-                #[cfg(ratahq_write_path_profile)]
-                timing.mark("purge-auxiliary");
                 replace_service_snapshot(
                     &mut *connection,
                     &operator,
-                    cutoff,
                     &bytes,
                     &snapshot_digest,
                     next,
+                    CommitRetention {
+                        cutoff,
+                        recorded_at,
+                        operation_id: &operation.operation_id,
+                    },
                 )
                 .await?;
                 #[cfg(ratahq_write_path_profile)]
                 timing.mark("snapshot-replace");
-                release_expired_operation_id(
-                    &mut *connection,
-                    &operator,
-                    &operation.operation_id,
-                    cutoff,
-                )
-                .await?;
-                #[cfg(ratahq_write_path_profile)]
-                timing.mark("release-operation-id");
                 let created_at =
                     i64::try_from(operation.created_at_unix_seconds).map_err(|_| {
                         StoreError::RecordRefused {
