@@ -186,22 +186,22 @@ async fn read_operation_disposition(
     Ok(OperationDisposition::Fresh { chain_head })
 }
 
-/// Bounded operation/auxiliary retention and snapshot replacement in one round trip.
-///
-/// Mirroring the in-memory reference, each commit purges at most
-/// [`MAX_OPERATION_PURGE_PER_COMMIT`] expired rows, oldest first via the retention index, so
-/// the first commit after a long idle gap cannot turn the purge into an O(backlog) statement
-/// inside the latency path. Later commits drain the remainder. The purge and the replacement
-/// include an expired binding for this operation id even outside the amortized purge window.
-/// Each auxiliary table retains its own original bound/order. These deletes and the replacement
-/// touch different tables; the snapshot row exists and is locked (the disposition fence found
-/// it), so the replacement is an in-place UPDATE of exactly that row.
 struct CommitRetention<'a> {
     cutoff: i64,
     recorded_at: i64,
     operation_id: &'a str,
 }
 
+/// Bounded operation/auxiliary retention and snapshot replacement in one round trip.
+///
+/// Mirroring the in-memory reference, each commit purges at most
+/// [`MAX_OPERATION_PURGE_PER_COMMIT`] expired rows, oldest first via the retention index, so
+/// the first commit after a long idle gap cannot turn the purge into an O(backlog) statement
+/// inside the latency path. Later commits drain the remainder. The purge also
+/// includes an expired binding for this operation id even outside the amortized purge window.
+/// Each auxiliary table retains its own original bound/order. These deletes and the replacement
+/// touch different tables; the snapshot row exists and is locked (the disposition fence found
+/// it), so the replacement is an in-place UPDATE of exactly that row.
 async fn replace_service_snapshot(
     connection: &mut PgConnection,
     operator: &str,
