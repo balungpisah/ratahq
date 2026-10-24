@@ -5,8 +5,8 @@ use crate::rows::{from_json, read_failed, to_json};
 use crate::transaction::AttemptError;
 use ratahq_engine::OperatorPrincipal;
 use ratahq_store::{
-    MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT, RegistrationArchiveRecord, StatusChallengeRecord,
-    StoreError, check_registration_archive, check_status_challenge, check_store_key,
+    RegistrationArchiveRecord, StatusChallengeRecord, StoreError, check_registration_archive,
+    check_status_challenge, check_store_key,
 };
 use serde_json::Value;
 use sqlx::PgConnection;
@@ -120,43 +120,6 @@ pub(crate) async fn persist_registration_archive(
             }));
         }
     }
-    Ok(())
-}
-
-/// Bounded physical cleanup of expired registration archives and status challenges. Both have
-/// logical expiry at the service boundary; this keeps the durable tables from growing forever.
-/// The ctid batches are part of the commit transaction, so a later refusal rolls them back.
-pub(crate) async fn purge_expired_auxiliary_rows(
-    connection: &mut PgConnection,
-    operator: &str,
-    now: i64,
-) -> Result<(), AttemptError> {
-    let purge_limit =
-        i64::try_from(MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT).map_err(|_| StoreError::Backend {
-            reason: "auxiliary retention purge bound is not PostgreSQL-representable".to_owned(),
-        })?;
-    sqlx::query(
-        "DELETE FROM registration_archives WHERE ctid IN (
-             SELECT ctid FROM registration_archives
-             WHERE operator_principal = $1 AND retention_deadline_unix_seconds < $2
-             ORDER BY retention_deadline_unix_seconds, request_id LIMIT $3)",
-    )
-    .bind(operator)
-    .bind(now)
-    .bind(purge_limit)
-    .execute(&mut *connection)
-    .await?;
-    sqlx::query(
-        "DELETE FROM status_challenges WHERE ctid IN (
-             SELECT ctid FROM status_challenges
-             WHERE operator_principal = $1 AND expires_at_unix_seconds < $2
-             ORDER BY expires_at_unix_seconds, challenge_id LIMIT $3)",
-    )
-    .bind(operator)
-    .bind(now)
-    .bind(purge_limit)
-    .execute(connection)
-    .await?;
     Ok(())
 }
 

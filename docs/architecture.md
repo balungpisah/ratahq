@@ -103,6 +103,20 @@ boundaries:
   Mutation pre-read probes use the reserved writer pool, while ordinary projections
   stay on the serving pool. Four supersession probes may queue through three writer
   connections; this is bounded concurrency, not a one-round-trip guarantee.
+  SQLx validates and drains returned writer connections, including cancelled queries
+  and rollback. Writer checkout reuses that validation for connections idle less than
+  one second and explicitly pings older idle connections. Serving and migration
+  checkout validation, capacity limits and fail-closed transaction errors remain.
+  PostgreSQL atomic commits batch disposition and bounded retention work in the
+  same serializable transaction, with replay decided before revision checks and
+  unrelated retention. All history appends reserve an ordered cursor range and
+  insert the batch in one statement; a conflicting event refuses the whole batch
+  and rolls back its reservation. History retention follows insertion, so it sees
+  newly inserted expired rows. A single fresh claim in an existing exact
+  authorization partition writes its current projection, count/member nodes and
+  journal together. Existing claims, new partitions and multi-record changes use
+  the general projection updater. The fresh-case probe has no effects when it
+  cannot apply; both cases retain snapshot locking and whole-transaction rollback.
   Dispute and operation single-row reads retain no store-revision fence; their fetched row
   may precede or follow an overlapping write, with current authority checked at release.
 - **Startup**: restore verifies the sealed snapshot and contribution chain head only.
