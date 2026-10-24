@@ -547,12 +547,12 @@ impl ProjectionUpdate<'_> {
         Ok(())
     }
 
-    #[cfg(not(debug_assertions))]
+    #[cfg(not(ratahq_test_projection_parity))]
     async fn try_fresh(&self, connection: &mut PgConnection) -> Result<bool, AttemptError> {
         self.fresh(connection).await
     }
 
-    #[cfg(debug_assertions)]
+    #[cfg(ratahq_test_projection_parity)]
     async fn try_fresh(&self, connection: &mut PgConnection) -> Result<bool, AttemptError> {
         use sqlx::Connection;
 
@@ -578,7 +578,7 @@ impl ProjectionUpdate<'_> {
         self.fresh(connection).await
     }
 
-    #[cfg(debug_assertions)]
+    #[cfg(ratahq_test_projection_parity)]
     async fn state(
         &self,
         connection: &mut PgConnection,

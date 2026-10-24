@@ -3,8 +3,8 @@
 -- input. A missing partition, identity collision or prior projection produces
 -- no changes, so the caller can use the general projection updater instead.
 -- The surrounding serializable transaction holds this operator's snapshot lock.
--- Debug builds cross-check all derived rows, history, and journal against the
--- general updater in rollback-isolated savepoints before applying this path.
+-- Opt-in parity tests cross-check all derived rows, history, and journal against
+-- the general updater in rollback-isolated savepoints before applying this path.
 WITH fresh AS MATERIALIZED (
     SELECT record.*, partition.partition_id, partition.partition_no
     FROM contribution_records AS record

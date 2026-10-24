@@ -18,7 +18,6 @@ DATABASE_USER=ratahq_gate
 DATABASE_NAME=ratahq_gate
 DATABASE_PASSWORD=ratahq_gate_only_password
 WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/ratahq-pcv1-postgres.XXXXXX")
-TEST_OUTPUT="$WORK_DIR/postgres-tests.out"
 
 run_bounded() {
     local seconds=$1
@@ -99,33 +98,47 @@ esac
 printf '%s\n' "PostgreSQL $server_version is ready on an ephemeral loopback port"
 
 database_url="postgres://${DATABASE_USER}:${DATABASE_PASSWORD}@127.0.0.1:${published_port}/${DATABASE_NAME}"
-set +e
-(
-    cd "$ENGINE_ROOT"
-    export RATAHQ_TEST_DATABASE_URL="$database_url"
-    export RATAHQ_REQUIRE_POSTGRES=1
-    run_bounded 1200 cargo test --locked -p ratahq-store-postgres \
-        --test postgres_semantics -- --nocapture
-) 2>&1 | tee "$TEST_OUTPUT"
-test_status=${PIPESTATUS[0]}
-set -e
-[ "$test_status" -eq 0 ] || fail "PostgreSQL adapter suite failed with status $test_status"
+for mode in normal projection-parity; do
+    TEST_OUTPUT="$WORK_DIR/postgres-$mode.out"
+    printf 'running PostgreSQL adapter suite: %s\n' "$mode"
+    set +e
+    (
+        cd "$ENGINE_ROOT"
+        export RATAHQ_TEST_DATABASE_URL="$database_url"
+        export RATAHQ_REQUIRE_POSTGRES=1
+        if [ "$mode" = projection-parity ]; then
+            unset CARGO_ENCODED_RUSTFLAGS
+            export RUSTFLAGS="${RUSTFLAGS:-} --cfg ratahq_test_projection_parity"
+        fi
+        run_bounded 1200 cargo test --locked -p ratahq-store-postgres \
+            --test postgres_semantics -- --nocapture
+    ) 2>&1 | tee "$TEST_OUTPUT"
+    test_status=${PIPESTATUS[0]}
+    set -e
+    [ "$test_status" -eq 0 ] || fail "PostgreSQL adapter suite ($mode) failed with status $test_status"
 
-if grep -Fq 'skipped: RATAHQ_TEST_DATABASE_URL unset' "$TEST_OUTPUT"; then
-    fail 'PostgreSQL adapter suite reported its environment skip path'
-fi
-if grep -Eq 'test result: ok\. 0 passed|[1-9][0-9]* ignored|[1-9][0-9]* filtered out' "$TEST_OUTPUT"; then
-    fail 'PostgreSQL adapter suite had no executed tests or skipped/filtered coverage'
-fi
-grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' \
-    "$TEST_OUTPUT" || fail 'PostgreSQL adapter suite emitted no complete nonzero test summary'
+    if grep -Fq 'skipped: RATAHQ_TEST_DATABASE_URL unset' "$TEST_OUTPUT"; then
+        fail "PostgreSQL adapter suite ($mode) reported its environment skip path"
+    fi
+    if grep -Eq 'test result: ok\. 0 passed|[1-9][0-9]* ignored|[1-9][0-9]* filtered out' "$TEST_OUTPUT"; then
+        fail "PostgreSQL adapter suite ($mode) had no executed tests or skipped/filtered coverage"
+    fi
+    grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' \
+        "$TEST_OUTPUT" || fail "PostgreSQL adapter suite ($mode) emitted no complete nonzero test summary"
 
-for required_test in \
-    service_snapshot_is_the_only_revision_authority \
-    atomic_service_operation_is_concurrent_partitioned_and_restart_durable \
-    concurrent_service_snapshot_writers_leave_exactly_one_winner; do
-    grep -Eq "test ${required_test}( \.\.\.|\.\.\.) ok" "$TEST_OUTPUT" || \
-        fail "required PostgreSQL test did not execute successfully: $required_test"
+    required_tests=(
+        service_snapshot_is_the_only_revision_authority
+        atomic_service_operation_is_concurrent_partitioned_and_restart_durable
+        concurrent_service_snapshot_writers_leave_exactly_one_winner
+        fresh_projection_path_matches_reference_without_general_update
+    )
+    if [ "$mode" = projection-parity ]; then
+        required_tests+=(fresh_projection_guard_detects_counts_members_and_journal_drift)
+    fi
+    for required_test in "${required_tests[@]}"; do
+        grep -Eq "test ${required_test}( \.\.\.|\.\.\.) ok" "$TEST_OUTPUT" || \
+            fail "required PostgreSQL test ($mode) did not execute successfully: $required_test"
+    done
 done
 
 printf '%s\n' 'PRODUCTION_CONSUMER_POSTGRES_OK'

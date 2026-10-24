@@ -21,8 +21,8 @@ publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
-# Opt-in release timing harness: ratahq-service/src/write_path_profile.rs.
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ratahq_write_path_profile)"] }
+# Opt-in profiling and projection-parity integration-test builds.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ratahq_write_path_profile)", "cfg(ratahq_test_projection_parity)"] }
 
 [workspace.lints.clippy]
 unwrap_used = "deny"
