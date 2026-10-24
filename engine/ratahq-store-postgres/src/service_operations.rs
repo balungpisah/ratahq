@@ -2,7 +2,7 @@
 
 use crate::PostgresStore;
 use crate::business_history::{
-    insert_business_history_rows, purge_business_history, reserve_business_history_positions,
+    insert_business_history_rows, lock_business_history_high_water, purge_business_history,
 };
 use crate::contribution::{
     contribution_kind_name, contribution_projection_state_name, contribution_row,
@@ -414,8 +414,7 @@ async fn append_commit_history(
     if events.is_empty() {
         return Ok(());
     }
-    let high_water =
-        reserve_business_history_positions(&mut *connection, operator, events.len()).await?;
+    let high_water = lock_business_history_high_water(&mut *connection, operator).await?;
     insert_business_history_rows(
         &mut *connection,
         operator,

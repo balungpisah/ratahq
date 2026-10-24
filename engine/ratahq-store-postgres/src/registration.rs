@@ -136,11 +136,18 @@ pub(crate) async fn purge_expired_auxiliary_rows(
             reason: "auxiliary retention purge bound is not PostgreSQL-representable".to_owned(),
         })?;
     sqlx::query(
-        "WITH expired_archives AS (DELETE FROM registration_archives WHERE ctid IN (
+        "DELETE FROM registration_archives WHERE ctid IN (
              SELECT ctid FROM registration_archives
              WHERE operator_principal = $1 AND retention_deadline_unix_seconds < $2
-             ORDER BY retention_deadline_unix_seconds, request_id LIMIT $3))
-         DELETE FROM status_challenges WHERE ctid IN (
+             ORDER BY retention_deadline_unix_seconds, request_id LIMIT $3)",
+    )
+    .bind(operator)
+    .bind(now)
+    .bind(purge_limit)
+    .execute(&mut *connection)
+    .await?;
+    sqlx::query(
+        "DELETE FROM status_challenges WHERE ctid IN (
              SELECT ctid FROM status_challenges
              WHERE operator_principal = $1 AND expires_at_unix_seconds < $2
              ORDER BY expires_at_unix_seconds, challenge_id LIMIT $3)",
