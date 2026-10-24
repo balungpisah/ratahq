@@ -5420,6 +5420,123 @@ async fn expired_operation_key_neither_replays_nor_conflicts() {
 }
 
 #[tokio::test]
+async fn replay_does_not_release_an_unrelated_expired_operation_id() {
+    let harness = required_harness().await;
+    let store = &harness.store;
+    let operator = OperatorPrincipal::new("operator-replay-retention").unwrap();
+    let snapshot = service_snapshot(b"candidate");
+    store
+        .put_service_snapshot(&operator, &snapshot, None)
+        .await
+        .unwrap();
+    let expired = operation();
+    let active = OperationRecord {
+        key: OperationKey {
+            idempotency_key: "active-key".to_owned(),
+            ..expired.key.clone()
+        },
+        operation_id: "operation.active".to_owned(),
+        created_at_unix_seconds: 10_000,
+        ..expired.clone()
+    };
+    for (index, record) in [&expired, &active].into_iter().enumerate() {
+        store
+            .put_service_snapshot_and_operation(
+                &operator,
+                ServiceOperationWrite {
+                    snapshot: &snapshot,
+                    expected: SnapshotRevision(index as u64 + 1),
+                    operation: record,
+                    prune_before_unix_seconds: 0,
+                    records: &[],
+                    expected_record_count: 0,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let journal_before = store.journal_head().await.unwrap();
+    // Exact replay is resolved from the committed key and semantic fingerprint. The incoming
+    // operation id and stale fences cannot change its outcome or trigger unrelated retention.
+    let replay = OperationRecord {
+        operation_id: expired.operation_id.clone(),
+        ..active.clone()
+    };
+    let outcome = store
+        .put_service_snapshot_and_operation(
+            &operator,
+            ServiceOperationWrite {
+                snapshot: &snapshot,
+                expected: SnapshotRevision(99),
+                operation: &replay,
+                prune_before_unix_seconds: 5_000,
+                records: &[],
+                expected_record_count: 99,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, AtomicServiceOperationOutcome::Existing { revision: SnapshotRevision(3), operation } if *operation == active)
+    );
+    assert_eq!(
+        store
+            .get_operation_by_id(&operator, &expired.operation_id)
+            .await
+            .unwrap(),
+        Some(expired.clone())
+    );
+    assert_eq!(store.journal_head().await.unwrap(), journal_before);
+    // A fresh key may subsequently reclaim that expired identifier inside its atomic commit.
+    let fresh = OperationRecord {
+        key: OperationKey {
+            idempotency_key: "fresh-key".to_owned(),
+            ..active.key.clone()
+        },
+        operation_id: expired.operation_id.clone(),
+        ..active.clone()
+    };
+    assert!(matches!(
+        store
+            .put_service_snapshot_and_operation(
+                &operator,
+                ServiceOperationWrite {
+                    snapshot: &snapshot,
+                    expected: SnapshotRevision(3),
+                    operation: &fresh,
+                    prune_before_unix_seconds: 5_000,
+                    records: &[],
+                    expected_record_count: 0,
+                }
+            )
+            .await
+            .unwrap(),
+        AtomicServiceOperationOutcome::Committed {
+            revision: SnapshotRevision(4)
+        }
+    ));
+    assert_eq!(
+        store.get_operation(&operator, &expired.key).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .get_operation_by_id(&operator, &fresh.operation_id)
+            .await
+            .unwrap(),
+        Some(fresh)
+    );
+    assert_eq!(
+        store
+            .get_operation_by_id(&operator, &active.operation_id)
+            .await
+            .unwrap(),
+        Some(active)
+    );
+    harness.teardown().await;
+}
+
+#[tokio::test]
 async fn journal_head_reports_the_last_sequence_without_gap_verification() {
     let Some(harness) = harness().await else {
         return;
