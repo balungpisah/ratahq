@@ -87,9 +87,7 @@ boundaries:
   attempt and pure projection validation/decode through a Tokio watch channel. The key
   also binds the rendered subject and prepared decode eligibility. Current waiters share
   immutable raw/decoded data or failure, then independently finalize authorization;
-  authorization witnesses are never shared. HTTP serializes the authorized immutable result
-  synchronously without deep-copying it; existing service callers can still request an owned
-  result. Cancelling the leader
+  authorization witnesses are never shared. Cancelling the leader
   removes its in-flight entry and closes the channel: followers fail closed without
   retrying; a new request can start a new attempt. Cancelling a follower does not
   cancel the leader. Entries are not retained after completion or leader cancellation.
