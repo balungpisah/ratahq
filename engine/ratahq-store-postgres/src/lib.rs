@@ -40,6 +40,13 @@
 //!   fail-closed too: a stored row whose digest no longer re-derives is reported as
 //!   [`StoreError::Backend`] rather than returned.
 //!
+//! # Projection parity tests
+//!
+//! `scripts/production-consumer/postgres-gate.sh` runs the adapter suite normally and with
+//! `--cfg ratahq_test_projection_parity`. Only the opt-in test build runs the full-state
+//! fresh/general projection oracle; ordinary debug and release builds keep the direct fast path.
+//! Integration tests build this crate as a dependency, where `cfg(test)` is not set.
+//!
 //! # Transactions and retry
 //!
 //! Every mutating operation runs as one `SERIALIZABLE` transaction containing both the
@@ -80,7 +87,7 @@
 //!
 //! [`PostgresStore::check_runtime_readiness`] verifies that the serving role has only SELECT on
 //! the migration ledger and the bounded DML its tables require, at table and column level
-//! (including PostgreSQL 17 MAINTAIN), is a member of no other role, owns no object, does not
+//! (including MAINTAIN), is a member of no other role, owns no object, does not
 //! hold CREATE on the database, and can execute no function except the two
 //! migration-defined SECURITY INVOKER functions in its schema and no SECURITY DEFINER function
 //! outside the system catalog. Deployment must still ensure no
@@ -133,8 +140,6 @@ mod registration;
 mod registry;
 mod rows;
 mod service_operations;
-#[cfg(ratahq_write_path_profile)]
-mod timing;
 mod transaction;
 
 #[cfg(test)]

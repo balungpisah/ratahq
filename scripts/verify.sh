@@ -18,6 +18,8 @@ cargo clippy --manifest-path engine/Cargo.toml --workspace --all-targets --all-f
 cargo check --manifest-path engine/Cargo.toml --workspace --all-targets
 env -u CARGO_ENCODED_RUSTFLAGS RUSTFLAGS="${RUSTFLAGS:-} --cfg ratahq_write_path_profile" \
   cargo test --manifest-path engine/Cargo.toml --release --locked -p ratahq-service --lib --no-run
+env -u CARGO_ENCODED_RUSTFLAGS RUSTFLAGS="${RUSTFLAGS:-} --cfg ratahq_write_path_profile" \
+  cargo test --manifest-path engine/Cargo.toml --release --locked -p ratahq-telemetry --lib
 
 cargo fmt --manifest-path experiments/standing-propagation-oracle/Cargo.toml --all -- --check
 cargo clippy --manifest-path experiments/standing-propagation-oracle/Cargo.toml --all-targets -- -D warnings

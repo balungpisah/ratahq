@@ -6,6 +6,7 @@ publish.workspace = true
 description = "PostgreSQL adapter for the RataHQ store contract (dated evaluation implementation)"
 
 [dependencies]
+ratahq-telemetry.workspace = true
 ratahq-engine.workspace = true
 ratahq-store.workspace = true
 serde.workspace = true

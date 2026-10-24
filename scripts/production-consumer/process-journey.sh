@@ -6,7 +6,7 @@ set -Eeuo pipefail
 source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
 GATE_REFUSAL_PREFIX=PRODUCTION_CONSUMER_PROCESS_JOURNEY_REFUSED
 ENGINE_ROOT="$REPO_ROOT/engine"
-POSTGRES_IMAGE=${RATAHQ_GATE_POSTGRES_IMAGE:-postgres:18.6-alpine}
+POSTGRES_IMAGE=postgres:18.6-alpine
 RUN_STAMP=$(date -u +%Y%m%d%H%M%S)
 CONTAINER_NAME="ratahq-pcv1-process-${RUN_STAMP}-$$"
 CONTAINER_LABEL="ratahq.production-consumer.process=${RUN_STAMP}-$$"

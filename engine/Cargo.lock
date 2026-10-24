@@ -1798,6 +1798,7 @@ dependencies = [
  "ratahq-service",
  "ratahq-store",
  "ratahq-store-postgres",
+ "ratahq-telemetry",
  "ratahq-tenancy",
  "serde",
  "serde_json",
@@ -1885,6 +1886,7 @@ dependencies = [
  "ratahq-engine",
  "ratahq-identity",
  "ratahq-store",
+ "ratahq-telemetry",
  "ratahq-tenancy",
  "serde",
  "serde_json",
@@ -1940,10 +1942,18 @@ version = "0.1.0"
 dependencies = [
  "ratahq-engine",
  "ratahq-store",
+ "ratahq-telemetry",
  "serde",
  "serde_json",
  "sqlx",
  "tokio",
+]
+
+[[package]]
+name = "ratahq-telemetry"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
