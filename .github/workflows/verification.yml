@@ -219,6 +219,7 @@ jobs:
       - name: Snapshot upgrade preflight and benchmark helper checks
         run: |
           python3 scripts/production-consumer/benchmark-concurrency.py --self-test
+          python3 scripts/production-consumer/test_profile_concurrency.py
           python3 scripts/production-consumer/test_snapshot_capacity_preflight.py
       - name: Exact named Rust test gate regressions
         run: python3 scripts/production-consumer/test_run_named_test.py

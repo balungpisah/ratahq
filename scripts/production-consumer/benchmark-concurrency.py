@@ -9,6 +9,8 @@ migrations use --after (or --candidate). One synthetic offline fixture is shared
 trial DB; no real credentials or data are accepted. HTTP is direct loopback (no
 TLS/edge). Compiler/build flags cannot be recovered from binaries: record them
 with --build-settings. Live trials are deliberately not part of --self-test.
+Use --arrival-rate with explicit ordinary --cases to compare equal request
+arrival rates; scheduled latency includes client backlog as well as HTTP time.
 """
 from __future__ import annotations
 
@@ -383,7 +385,9 @@ def summarize(rows, wall):
             "goodput_successful_per_second": successful / wall, "per_kind": kinds, "raw": rows}
 
 
-def load(client, clients, count, scenario, bootstrap, template):
+def load(client, clients, count, scenario, bootstrap, template, arrival_rate=None):
+    require(arrival_rate is None or (math.isfinite(arrival_rate) and arrival_rate > 0),
+            "arrival rate must be finite and positive")
     barrier = threading.Barrier(len(clients) + 1, timeout=40)
     path = STRESS.passport_path(bootstrap, bootstrap["demo_subject_handle"])
 
@@ -392,6 +396,10 @@ def load(client, clients, count, scenario, bootstrap, template):
         rows, examples, omitted = [], [], 0
         barrier.wait()
         for i in range(index, count, len(clients)):
+            if arrival_rate is not None:
+                scheduled = start + i / arrival_rate
+                time.sleep(max(0, scheduled - time.perf_counter()))
+                issued = time.perf_counter()
             write = scenario == "write" or (scenario == "mix" and i % 2 == 1)
             if write:
                 key = f"benchmark-write-{i:012d}"
@@ -401,6 +409,10 @@ def load(client, clients, count, scenario, bootstrap, template):
                 status, _, elapsed = c.request("GET", path)
             rows.append({"index": i, "worker": index, "kind": "write" if write else "read",
                          "status": status, "seconds": elapsed})
+            if arrival_rate is not None:
+                rows[-1].update(scheduled_seconds=i / arrival_rate,
+                                start_delay_seconds=max(0, issued - scheduled),
+                                scheduled_latency_seconds=time.perf_counter() - scheduled)
             if status != 200:
                 if len(examples) < WORKER_DIAGNOSTICS:
                     examples.append({"index": i, "worker": index, "kind": rows[-1]["kind"],
@@ -417,6 +429,16 @@ def load(client, clients, count, scenario, bootstrap, template):
         rows = [row for worker_rows, _, _ in results for row in worker_rows]
         wall = time.perf_counter() - start
     result = summarize(sorted(rows, key=lambda r: r["index"]), wall)
+    if arrival_rate is not None:
+        # Include client-side backlog: otherwise a late worker silently lowers the
+        # offered rate and conceals queueing (coordinated omission).
+        result["paced"] = {"arrival_rate_per_second": arrival_rate,
+            "per_kind": {kind: {
+                **{f"p{p}_scheduled_ms": percentile(
+                    [r["scheduled_latency_seconds"] * 1000 for r in rows if r["kind"] == kind], p / 100)
+                   for p in (50, 95, 99)},
+                "max_start_delay_ms": max(r["start_delay_seconds"] * 1000 for r in rows if r["kind"] == kind)}
+                for kind in sorted({r["kind"] for r in rows})}}
     examples = sorted((example for _, worker_examples, _ in results for example in worker_examples),
                       key=lambda example: example["index"])
     result["diagnostics"] = {
@@ -690,7 +712,7 @@ def spawn(binary, env, events, generation):
 
 
 def trial(binary, after, container, endpoint, directory, bootstrap, port, number, scenario, workers, count, template,
-          expected_write_slots=None, record=None, checkpoint=lambda: None):
+          expected_write_slots=None, record=None, checkpoint=lambda: None, arrival_rate=None):
     record = {} if record is None else record
     events = ServerEvents()
 
@@ -784,7 +806,7 @@ def trial(binary, after, container, endpoint, directory, bootstrap, port, number
                     c.conn.connect()  # Independent connections prepared outside timing.
                 enter("timed-load")
                 with Monitor(processes[-1].pid) as monitor:
-                    record.update(load(demo, clients, count, scenario, bootstrap, template))
+                    record.update(load(demo, clients, count, scenario, bootstrap, template, arrival_rate))
                 record["resources"] = monitor.result
                 writes = sum(r["kind"] == "write" and r["status"] == 200 for r in record["raw"])
             safe_checkpoint(checkpoint)
@@ -838,6 +860,8 @@ def parser():
     p.add_argument("--write-slots", type=int, default=32, help="expected held writes in candidate slow-body check")
     p.add_argument("--output", type=Path)
     p.add_argument("--requests", type=int, default=1000)
+    p.add_argument("--arrival-rate", type=float,
+                   help="requests/s scheduled at a fixed rate; report latency from scheduled arrival including backlog")
     p.add_argument("--repetitions", type=int, default=4)
     p.add_argument("--workers", default="8,32")
     p.add_argument("--cases", help="optional ordered scenario:workers pairs, e.g. write:64,mix:8")
@@ -1000,6 +1024,33 @@ def self_test():
             and all(sum(example["worker"] == worker for example in examples) == WORKER_DIAGNOSTICS
                     for worker in range(4)), "per-worker example bounds")
     require(secret not in json.dumps(loaded), "load diagnostics leaked a response string")
+    # A deliberately slow connection must retain its scheduled arrivals and
+    # report backlog instead of hiding it by reducing the offered rate.
+    class BackloggedClient:
+        diagnostic = None
+
+        def request(self, *_):
+            time.sleep(.01)
+            return 200, b"", .01
+
+    paced = load(None, [BackloggedClient(), BackloggedClient()], 8, "mix", bootstrap,
+                 {"subject": "0" * 32}, arrival_rate=1000)
+    require(paced["successful"] == 8 and len(paced["raw"]) == 8, "paced request lost")
+    require([r["scheduled_seconds"] for r in paced["raw"]] == [i / 1000 for i in range(8)],
+            "paced schedule changed with backlog")
+    require(all(r["start_delay_seconds"] >= 0 and r["scheduled_latency_seconds"] >= .01
+                for r in paced["raw"]), "paced latency omitted backlog or response time")
+    require(max(r["start_delay_seconds"] for r in paced["raw"]) >= .005,
+            "deliberately backlogged worker was not measured")
+    require(paced["per_kind"]["read"]["offered"] == paced["per_kind"]["write"]["offered"] == 4,
+            "paced mix is not exactly half reads/writes")
+    for invalid_rate in (0, -1, float("nan"), float("inf")):
+        try:
+            load(None, [], 8, "mix", bootstrap, {}, arrival_rate=invalid_rate)
+        except RuntimeError:
+            pass
+        else:
+            require(False, "invalid arrival rate accepted")
     log("parse/helper/diagnostic self-tests passed")
 
 
@@ -1026,6 +1077,9 @@ def main():
         scenarios = [(s, int(w)) for s, w in (case.split(":") for case in args.cases.split(","))]
         require(all(s in ("read", "write", "mix", "slow-body") and 0 < w <= args.requests for s, w in scenarios), "invalid case selector")
         require(all(s != "slow-body" or w == 32 for s, w in scenarios), "slow-body uses exactly 32 read workers")
+    require(args.arrival_rate is None or (math.isfinite(args.arrival_rate) and args.arrival_rate > 0
+            and all(s != "slow-body" for s, _ in scenarios)),
+            "--arrival-rate requires a finite positive rate and explicit ordinary --cases")
     log("Fixture: shared after-binary offline init; fresh DB, 64 seeds, 32 warmup reads per trial; synthetic loopback only")
     report = {"platform": platform.platform(), "python": sys.version, "build_settings": args.build_settings,
               "harness_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
@@ -1039,6 +1093,7 @@ def main():
                            "slow_body": "520 headers-only POSTs, Content-Length 4096; 64 GETs over 32 workers; <25s",
                            "expected_write_slots": args.write_slots if args.candidate else None,
                            "order": "single candidate" if args.candidate else "AB,BA alternating per scenario/concurrency",
+                           "arrival_rate_per_second": args.arrival_rate,
                            "migration_binary": "candidate" if args.candidate else "after"}, "trials": []}
     require(args.candidate or report["binaries"]["before"]["sha256"] != report["binaries"]["after"]["sha256"],
             "before and after binaries have identical SHA256")
@@ -1070,7 +1125,7 @@ def main():
                         checkpoint()
                         trial(binaries[variant], after, container, endpoint, directory, bootstrap, port,
                               record["trial"], scenario, concurrency, args.requests, template,
-                              args.write_slots if args.candidate else None, record, checkpoint)
+                              args.write_slots if args.candidate else None, record, checkpoint, args.arrival_rate)
                         record["complete"] = True
                         checkpoint()
                         require(record["healthy_ok"], "healthy workload returned non-200 responses")
