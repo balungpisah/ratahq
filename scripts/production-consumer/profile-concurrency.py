@@ -26,7 +26,18 @@ SPEC.loader.exec_module(B)
 original_run, original_sql = B.run, B.sql
 original_spawn, original_load = B.spawn, B.load
 original_request = B.Client.request
+original_parser = B.parser
 state = {}
+write_lock = threading.Lock()
+
+
+def parser():
+    result = original_parser()
+    result.add_argument("--analyze-after-writes", type=int,
+                        help="diagnostic intervention: ANALYZE the disposable trial after this many completed writes")
+    result.add_argument("--disable-autovacuum", action="store_true",
+                        help="diagnostic control on the disposable PostgreSQL server only")
+    return result
 
 
 class ProfileEvents(B.ServerEvents):
@@ -74,6 +85,8 @@ def run(args, **kwargs):
     if args[:2] == ["docker", "run"]:
         args = args + ["-c", "shared_preload_libraries=pg_stat_statements",
                        "-c", "track_io_timing=on"]
+        if state.get("disable_autovacuum"):
+            args += ["-c", "autovacuum=off"]
     result = original_run(args, **kwargs)
     if args[:2] == ["docker", "port"]:
         state["endpoint"] = result.strip().rsplit(":", 1)
@@ -163,18 +176,24 @@ def request(self, method, path, *args, **kwargs):
         context["requests"].append({"start": start, "end": time.perf_counter(),
                                     "kind": "write" if method == "POST" else "read",
                                     "status": result[0]})
+        if method == "POST" and result[0] == 200:
+            with write_lock:
+                context["writes_completed"] += 1
     return result
 
 
 def load(*args, **kwargs):
     host, port = state["endpoint"]
     with psycopg.connect(host=host, port=port, user="postgres", password=B.ADMIN_PASSWORD,
-                         dbname="postgres", autocommit=True, row_factory=dict_row) as conn:
+                         dbname="postgres", autocommit=True, row_factory=dict_row) as conn, \
+         psycopg.connect(host=host, port=port, user="postgres", password=B.ADMIN_PASSWORD,
+                         dbname=state["database"], autocommit=True, row_factory=dict_row) as trial_conn:
         conn.execute("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
         oid = conn.execute("SELECT oid FROM pg_database WHERE datname=%s",
                            (state["database"],)).fetchone()["oid"]
         conn.execute("SELECT pg_stat_statements_reset()")
-        context = {"samples": [], "requests": [], "errors": [], "period_seconds": .05}
+        context = {"samples": [], "requests": [], "errors": [], "period_seconds": .05,
+                   "writes_completed": 0}
         stop = threading.Event()
 
         def sample():
@@ -188,6 +207,17 @@ def load(*args, **kwargs):
             while not stop.wait(.05):
                 try:
                     context["samples"].append(sample())
+                    with write_lock:
+                        completed = context["writes_completed"]
+                    target = state.get("analyze_after_writes")
+                    if target is not None and completed >= target and "analyze" not in context:
+                        intervention = {"requested_after_writes": target, "completed_writes": completed,
+                                        "start_unix_seconds": time.time(),
+                                        "statements_before": statement_stats(conn, oid)}
+                        context["analyze"] = intervention
+                        trial_conn.execute("ANALYZE")
+                        intervention["end_unix_seconds"] = time.time()
+                        intervention["statements_after"] = statement_stats(conn, oid)
                 except Exception as error:
                     context["errors"].append(type(error).__name__)
                     return
@@ -204,15 +234,27 @@ def load(*args, **kwargs):
             thread.join(5)
         context["samples"].append(sample())
         context["statements"] = statement_stats(conn, oid)
+        context["table_statistics"] = trial_conn.execute(
+            "SELECT s.relname, c.reltuples, c.relpages, s.seq_scan, s.idx_scan, "
+            "s.n_live_tup, s.n_dead_tup, s.n_mod_since_analyze, "
+            "s.last_analyze::text, s.last_autoanalyze::text, s.analyze_count, s.autoanalyze_count "
+            "FROM pg_stat_user_tables s JOIN pg_class c ON c.oid=s.relid ORDER BY s.relname").fetchall()
         context["cpu_max"] = Path("/sys/fs/cgroup/cpu.max").read_text().strip()
+        context["ok"] = (not context["errors"] and not thread.is_alive()
+                         and (state.get("analyze_after_writes") is None or "analyze" in context))
         result["attribution"] = context
-        B.require(not context["errors"] and not thread.is_alive(), "attribution sampling failed")
         return result
 
 
 if __name__ == "__main__":
     source_sha = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    B.parser = parser
     args = B.parser().parse_args()
+    if args.self_test:
+        raise SystemExit(B.main())
+    B.require(args.analyze_after_writes is None or args.analyze_after_writes > 0,
+              "--analyze-after-writes must be positive")
+    state.update(analyze_after_writes=args.analyze_after_writes, disable_autovacuum=args.disable_autovacuum)
     B.run, B.sql, B.spawn, B.load, B.Client.request = run, sql, spawn, load, request
     B.ServerEvents = ProfileEvents
     def interrupted(signum, _frame):
@@ -226,7 +268,12 @@ if __name__ == "__main__":
             "source_sha256": source_sha, "psycopg": psycopg.__version__,
             "sample_period_seconds": .05, "process_cpu_ticks_per_second": os.sysconf("SC_CLK_TCK"),
             "pg_stat_statements": True, "track_io_timing": True,
+            "autovacuum_disabled": args.disable_autovacuum,
+            "analyze_after_writes": args.analyze_after_writes,
             "pressure_unavailable": "null means kernel interface absent",
         }
+        if any(not t.get("attribution", {}).get("ok", True) for t in report["trials"]):
+            report.update(ok=False, attribution_error="sampling failed; completed workload and samples retained")
+            result = 1
         args.output.write_text(json.dumps(report, indent=2) + "\n")
     raise SystemExit(result)
