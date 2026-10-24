@@ -1,0 +1,46 @@
+{
+  "recorded_at": "2026-10-24T02:18:16.640112+00:00",
+  "source_commit": "87bc35efc12b0455451794eabf25bd6282f36aca",
+  "checks": {
+    "final_saturation_112": true,
+    "final_paced_64": true,
+    "read_yield_32": true,
+    "all_complete_trials_healthy": true,
+    "slow_body_16x_32held_488refused_64reads": true,
+    "ordinary_binary_restored_exact_sha256": true,
+    "no_rejected_api_or_pool_policy_in_worktree": true,
+    "benchmark_selftests": true,
+    "collector_cli_redaction_tests": 4,
+    "python_declared_installed_and_imports": true,
+    "affected_service_clippy_passed": true,
+    "cfg_enabled_release_api_executed": true
+  },
+  "retained_initial_failures": [
+    {
+      "phase": "first observer attempt",
+      "reason": "missing cpu.pressure; failed before timed workers released",
+      "result": "retained, optional unsupported counters now null"
+    },
+    {
+      "phase": "first release build command",
+      "reason": "cargo not on initial shell PATH",
+      "result": "retained failed log; toolchain selectors applied before successful builds"
+    },
+    {
+      "phase": "initial Python dependency check",
+      "reason": "host cryptography50 outside <50 declaration",
+      "result": "isolated declared venv49 used thereafter; initial external campaign environment qualified"
+    },
+    {
+      "phase": "profile CLI self-test",
+      "reason": "KeyError endpoint because profiling monkey patch intercepted pure helper load",
+      "result": "fixed before profiling patch installation; real CLI regression test now passes"
+    },
+    {
+      "phase": "writer custom-plan campaign",
+      "reason": "SIGKILL interrupted execution group; exact cause unknown; no kernel OOM kill recorded",
+      "result": "five completed trials retained, next incomplete, no full campaign claim; owned container cleanup/cache advice recorded"
+    }
+  ],
+  "not_repeated": "unrelated SDK/full-workspace suites already verified in earlier delivery work; no default semantic API/store change adopted"
+}

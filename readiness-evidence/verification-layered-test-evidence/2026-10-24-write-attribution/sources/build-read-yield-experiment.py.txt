@@ -1,0 +1,38 @@
+from pathlib import Path
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+
+root = Path('/workspace/ratahq')
+path = root / 'engine/ratahq-api/src/consumer.rs'
+original = path.read_bytes()
+needle = b'    let fetched = prepared.fetch().await;\n    // A snapshot from this instance'
+assert original.count(needle) == 1
+experimental = original.replace(needle, b'    let fetched = prepared.fetch().await;\n    tokio::task::yield_now().await;\n    // A snapshot from this instance')
+env = os.environ.copy()
+env.pop('CARGO_ENCODED_RUSTFLAGS', None)
+env.pop('RUSTFLAGS', None)
+env.update(PATH='/workspace/.ratahq-env/cargo/bin:' + env['PATH'],
+           CARGO_HOME='/workspace/.ratahq-env/cargo', RUSTUP_HOME='/workspace/.ratahq-env/rustup',
+           CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP='none',
+           CARGO_TARGET_DIR='/workspace/ratahq/engine/target', CARGO_BUILD_JOBS='2')
+path.write_bytes(experimental)
+try:
+    with open('/workspace/scratch/write-read-yield-build.log', 'wb') as handle:
+        result = subprocess.run(['cargo','build','--release','--locked','-p','ratahq-api'],
+                                cwd=root/'engine',env=env,stdout=handle,stderr=subprocess.STDOUT)
+finally:
+    assert path.read_bytes() == experimental, 'unexpected concurrent source edit; preserve it'
+    path.write_bytes(original)
+assert result.returncode == 0, 'experimental build failed; source restored'
+binary = Path('/workspace/scratch/write-profile-binaries/candidate-read-yield-ordinary')
+shutil.copy2('/workspace/ratahq/engine/target/release/ratahq-api', binary)
+Path('/workspace/scratch/write-read-yield-identity.json').write_text(json.dumps({
+    'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
+    'original_api_source_sha256':hashlib.sha256(original).hexdigest(),
+    'experimental_api_source_sha256':hashlib.sha256(experimental).hexdigest(),
+    'change':'One Passport yield after fetch, before fresh catch-up/finalize sampling; source restored after build',
+},indent=2)+'\n')
+print('experimental build passed; ordinary source restored')

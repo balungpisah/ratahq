@@ -1,0 +1,108 @@
+"""Run only after all measurements stop; build deterministic append-only evidence."""
+import gzip
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+root=Path('/workspace/ratahq'); scratch=Path('/workspace/scratch')
+dest=root/'readiness-evidence/verification-layered-test-evidence/2026-10-24-write-attribution'
+stage=scratch/'write-evidence-package-staging'
+assert not stage.exists(), 'use a fresh staging directory; never overwrite published evidence'
+stage.mkdir()
+raw_names=['write-attribution-diagnostic','write-attribution-diagnostic-supported',
+ 'write-attribution-subphases','write-attribution-pool4','write-statistics-intervention',
+ 'write-custom-plan-comparison','write-receipt-plan-reproduction','write-stable-pool-comparison',
+ 'write-warm-plan-validation','write-warm-saturation','write-warm-paced','write-read-yield-experiment']
+provenance=[]
+reports={}
+for name in raw_names:
+    path=scratch/(name+'.json');data=path.read_bytes();r=json.loads(data);reports[name]=r
+    (stage/(name+'.json.gz')).write_bytes(gzip.compress(data,mtime=0))
+    provenance.append({'file':name+'.json.gz','raw_sha256':hashlib.sha256(data).hexdigest(),
+      'raw_bytes':len(data),'ok':r.get('ok'),'registered_trials':len(r['trials']),
+      'complete_trials':sum(t.get('complete',False) for t in r['trials']),
+      'timed_successful_in_complete_trials':sum(t.get('successful',0) for t in r['trials'] if t.get('complete'))})
+    for t in r['trials']:
+        if not t.get('complete'):continue
+        assert t['healthy_ok'] and t['successful']==t['offered']
+        assert t['checks']['identical_replay'] and t['checks']['divergent_replay_409']
+        assert t['restart_checks']['identical_replay'] and t['restart_checks']['divergent_replay_409']
+        assert all(v==0 for k,v in t['snapshot_preflight'].items() if k.endswith('refusals'))
+for name,count in [('write-warm-saturation',112),('write-warm-paced',64)]:
+    r=reports[name];assert r.get('ok') and len(r['trials'])==count and all(t.get('complete') for t in r['trials'])
+    assert r['settings']['seeds']==256 and r['settings']['read_limit']==64
+(stage/'raw-provenance.json').write_text(json.dumps(provenance,indent=2)+'\n')
+
+for name in raw_names:
+    r=reports[name]
+    if r.get('ok') and {'before','after'}==set(r['binaries']):
+        subprocess.run([sys.executable,str(scratch/'summarize-write-campaign.py'),
+                        str(scratch/(name+'.json')),str(stage/(name+'-summary'))],check=True)
+
+logs=['write-attribution-diagnostic','write-attribution-diagnostic-supported',
+ 'write-attribution-subphases','write-attribution-pool4','write-statistics-intervention',
+ 'write-custom-plan-comparison','receipt-plan-reproduction','stable-pool-comparison',
+ 'warm-plan-validation','write-warm-saturation','write-warm-paced',
+ 'write-profile-candidate-build','write-profile-candidate-build-with-toolchain',
+ 'write-profile-baseline-build','write-ordinary-candidate-build','write-pool4-build',
+ 'write-custom-plan-build','write-attribution-clippy','write-attribution-harness-selftest',
+ 'write-profile-collector-tests','write-profile-collector-tests-updated',
+ 'write-stable-harness-tests','write-plan-collector-tests','write-warm-harness-tests',
+ 'write-warm-collector-tests','write-normalized-harness-tests','write-normalized-collector-tests',
+ 'write-controlled-supervisor','write-warm-plan-supervisor','write-final-supervisor',
+ 'write-read-yield-build','write-read-yield-settled-build','write-read-yield-experiment',
+ 'write-read-yield-supervisor','write-final-ordinary-restore-build','write-final-harness-check',
+ 'write-final-collector-check','write-final-python-installed-check','write-final-python-import-check']
+log_provenance=[]
+for name in logs:
+    path=scratch/(name+'.log')
+    if not path.exists():continue
+    data=path.read_bytes();(stage/(name+'.log.gz')).write_bytes(gzip.compress(data,mtime=0))
+    log_provenance.append({'file':name+'.log.gz','raw_sha256':hashlib.sha256(data).hexdigest(),'raw_bytes':len(data)})
+(stage/'log-provenance.json').write_text(json.dumps(log_provenance,indent=2)+'\n')
+
+metadata=['write-profile-binary-identities-complete.txt','write-profile-baseline-sources.json',
+ 'write-pool4-identity.json','write-custom-plan-identity.json','write-execution-recovery.json',
+ 'write-controlled-diagnostics-status.json','write-warm-plan-status.json',
+ 'write-final-campaigns-status.json','write-paced-calibration.json',
+ 'write-measurement-python-freeze.txt','write-attribution-rustc.txt',
+ 'write-read-yield-identity.json','write-read-yield-settled-identity.json','write-read-yield-status.json','write-ci-observation.json','write-final-ordinary-identity.txt']
+for name in metadata:shutil.copy2(scratch/name,stage/name)
+
+sources=stage/'sources';sources.mkdir()
+commits=subprocess.check_output(['git','rev-list','fdeab6d..HEAD'],cwd=root,text=True).split()+['fdeab6d']
+source_map={}
+for commit in commits:
+    for path in ['scripts/production-consumer/benchmark-concurrency.py','scripts/production-consumer/profile-concurrency.py']:
+        p=subprocess.run(['git','show',commit+':'+path],cwd=root,capture_output=True)
+        if p.returncode:continue
+        digest=hashlib.sha256(p.stdout).hexdigest()
+        if digest in source_map:continue
+        name=digest[:12]+'-'+Path(path).name+'.txt';(sources/name).write_bytes(p.stdout)
+        source_map[digest]={'commit':commit,'path':path,'archived_as':'sources/'+name}
+for name,r in reports.items():
+    assert r['harness_sha256'] in source_map, ('unresolved harness identity',name,r['harness_sha256'])
+    observer=r.get('attribution_settings',{}).get('source_sha256')
+    if observer:assert observer in source_map, ('unresolved observer identity',name,observer)
+(stage/'source-identities.json').write_text(json.dumps(source_map,indent=2)+'\n')
+
+for path in ['engine/ratahq-service/src/write_timing.rs','scripts/requirements.txt',
+             'scripts/production-consumer/test_profile_concurrency.py']:
+    (sources/Path(path).name).write_bytes((root/path).read_bytes())
+for name in ['prepare-write-profile-baseline.py','build-write-pool-experiment.py',
+             'build-write-custom-plan-experiment.py','run-write-controlled-diagnostics.py',
+             'run-write-warm-plan.py','run-write-final-campaigns.py','summarize-write-campaign.py',
+             'package-write-evidence.py','build-read-yield-experiment.py',
+             'build-read-yield-settled-experiment.py','run-write-read-yield.py','launch-write-read-yield.py']:
+    shutil.copy2(scratch/name,sources/(name+'.txt'))
+baseline=Path('/workspace/scratch/write-profile-baseline/engine/ratahq-service/src')
+for name in ['lib.rs','persistence.rs','write_timing.rs']:
+    shutil.copy2(baseline/name,sources/('profile-baseline-'+name+'.txt'))
+
+for path in dest.iterdir():
+    if path.is_file():shutil.copy2(path,stage/path.name)
+print('STAGED',stage)
+print(json.dumps(provenance,indent=2))

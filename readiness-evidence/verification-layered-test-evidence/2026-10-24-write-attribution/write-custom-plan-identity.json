@@ -1,0 +1,6 @@
+{
+  "binary_sha256": "60a7afc863dac1b90d6c20e6b36af93ee43484903d823ab091f3c238595bc81e",
+  "original_connection_source_sha256": "1c4dd9cb647cba539415e43e40808677fa46b10c5c26eede4baaeacdd73da791",
+  "experimental_connection_source_sha256": "8ade5235ab7aa403f71636f94048384bdc80a6d9fbbb75a842519b7b23bd12f4",
+  "change": "Writer pool plan_cache_mode=force_custom_plan; source restored after build"
+}

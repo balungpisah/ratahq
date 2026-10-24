@@ -1,0 +1,6 @@
+{
+  "binary_sha256": "856a0b8ceda43f542289673399a4bf196e9c95164c405c6c5f40c52f1ed23000",
+  "original_api_source_sha256": "d53069029906cfcfaf3c99e1f4ca760e6c60a624001b56a0287ef763d98d2fde",
+  "experimental_api_source_sha256": "a79ce2351852f5e0119fd0b7fc4cb75cdd97a69ed263e94d0ebbe1018c4f7431",
+  "change": "One Passport yield after fetch, before fresh catch-up/finalize sampling; source restored after build"
+}
