@@ -17,6 +17,7 @@ import threading
 import time
 
 import psycopg
+from psycopg import sql as pg_sql
 from psycopg.rows import dict_row
 
 SPEC = importlib.util.spec_from_file_location(
@@ -29,6 +30,36 @@ original_request = B.Client.request
 original_parser = B.parser
 state = {}
 write_lock = threading.Lock()
+
+
+def sanitize_plan(node):
+    """Only plan structure/costs: conditions and outputs can contain authority."""
+    names = {"Node Type", "Relation Name", "Index Name", "Scan Direction", "Join Type"}
+    numbers = {"Plan Rows", "Plan Width", "Startup Cost", "Total Cost"}
+    result = {key: value for key, value in node.items() if key in names | numbers}
+    if "Plans" in node:
+        result["Plans"] = [sanitize_plan(child) for child in node["Plans"]]
+    return result
+
+
+def prepare_receipt_explain(connection):
+    columns = ("operator_principal", "client_id", "application_id", "tenant_id",
+               "api_major", "operation_kind", "idempotency_key")
+    keys = connection.execute("SELECT " + ", ".join(columns) + " FROM operations LIMIT 1").fetchone()
+    connection.execute("SET plan_cache_mode = force_generic_plan")
+    connection.execute(
+        "PREPARE profile_receipt (text,text,text,text,text,text,text) AS "
+        "SELECT operation_id, semantic_fingerprint_sha256, created_at_unix_seconds, result_bytes, result_sha256 "
+        "FROM operations WHERE operator_principal=$1 AND client_id=$2 AND application_id=$3 AND tenant_id=$4 "
+        "AND api_major=$5 AND operation_kind=$6 AND idempotency_key=$7")
+    # Actual synthetic receipt bindings remain in memory only; never retain conditions.
+    command = pg_sql.SQL("EXPLAIN (FORMAT JSON) EXECUTE profile_receipt ({})").format(
+        pg_sql.SQL(", ").join(pg_sql.Literal(keys[column]) for column in columns))
+
+    def explain():
+        return sanitize_plan(connection.execute(command).fetchone()["QUERY PLAN"][0]["Plan"])
+
+    return explain
 
 
 def parser():
@@ -191,9 +222,13 @@ def load(*args, **kwargs):
         conn.execute("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
         oid = conn.execute("SELECT oid FROM pg_database WHERE datname=%s",
                            (state["database"],)).fetchone()["oid"]
-        conn.execute("SELECT pg_stat_statements_reset()")
         context = {"samples": [], "requests": [], "errors": [], "period_seconds": .05,
                    "writes_completed": 0}
+        explain = None
+        if state.get("analyze_after_writes") is not None:
+            explain = prepare_receipt_explain(trial_conn)
+            context["initial_reproduced_receipt_plan"] = explain()
+        conn.execute("SELECT pg_stat_statements_reset()")
         stop = threading.Event()
 
         def sample():
@@ -215,9 +250,11 @@ def load(*args, **kwargs):
                                         "start_unix_seconds": time.time(),
                                         "statements_before": statement_stats(conn, oid)}
                         context["analyze"] = intervention
+                        intervention["reproduced_receipt_plan_before"] = explain()
                         trial_conn.execute("ANALYZE")
                         intervention["end_unix_seconds"] = time.time()
                         intervention["statements_after"] = statement_stats(conn, oid)
+                        intervention["reproduced_receipt_plan_after"] = explain()
                 except Exception as error:
                     context["errors"].append(type(error).__name__)
                     return
@@ -268,7 +305,7 @@ if __name__ == "__main__":
             "source_sha256": source_sha, "psycopg": psycopg.__version__,
             "sample_period_seconds": .05, "process_cpu_ticks_per_second": os.sysconf("SC_CLK_TCK"),
             "pg_stat_statements": True, "track_io_timing": True,
-            "autovacuum_disabled": args.disable_autovacuum,
+            "autovacuum_disabled": args.disable_autovacuum or args.stable_statistics,
             "analyze_after_writes": args.analyze_after_writes,
             "pressure_unavailable": "null means kernel interface absent",
         }

@@ -11,6 +11,8 @@ TLS/edge). Compiler/build flags cannot be recovered from binaries: record them
 with --build-settings. Live trials are deliberately not part of --self-test.
 Use --arrival-rate with explicit ordinary --cases to compare equal request
 arrival rates; scheduled latency includes client backlog as well as HTTP time.
+Use --stable-statistics to analyze the seeded fixture and disable automatic
+maintenance on its disposable PostgreSQL server during a controlled campaign.
 """
 from __future__ import annotations
 
@@ -506,14 +508,15 @@ GRANT EXECUTE ON FUNCTION contribution_partition_id(TEXT,TEXT,TEXT,TEXT,TEXT), c
 
 
 @contextmanager
-def postgres():
+def postgres(stable_statistics=False):
     identity = uuid.uuid4().hex
     name = "ratahq-benchmark-" + identity
     try:
+        maintenance = ["-c", "autovacuum=off"] if stable_statistics else []
         run(["docker", "run", "-d", "--name", name, "--label", f"{LABEL}={identity}",
              "--publish", "127.0.0.1::5432", "--tmpfs", "/var/lib/postgresql:rw",
              "-e", f"POSTGRES_PASSWORD={ADMIN_PASSWORD}", IMAGE,
-             "-c", "max_pred_locks_per_transaction=256"], timeout=300)
+             "-c", "max_pred_locks_per_transaction=256", *maintenance], timeout=300)
         endpoint = run(["docker", "port", name, "5432/tcp"]).strip()
         require(endpoint.startswith("127.0.0.1:") and "\n" not in endpoint, "non-loopback PostgreSQL mapping")
         for _ in range(90):
@@ -712,7 +715,8 @@ def spawn(binary, env, events, generation):
 
 
 def trial(binary, after, container, endpoint, directory, bootstrap, port, number, scenario, workers, count, template,
-          expected_write_slots=None, record=None, checkpoint=lambda: None, arrival_rate=None):
+          expected_write_slots=None, record=None, checkpoint=lambda: None, arrival_rate=None,
+          stable_statistics=False):
     record = {} if record is None else record
     events = ServerEvents()
 
@@ -790,6 +794,10 @@ def trial(binary, after, container, endpoint, directory, bootstrap, port, number
                 title = data.get("title") if isinstance(data, dict) else None
                 require(status == 200, f"seed status {status} type={problem} title={title}")
                 replay = body, headers, data
+            if stable_statistics:
+                # Fixture administration, outside timing and outside the serving
+                # role. Invalidate plans retained from empty bootstrap tables.
+                sql(container, db, "ANALYZE;")
             for _ in range(32):
                 status, _, _ = demo.request("GET", STRESS.passport_path(bootstrap, bootstrap["demo_subject_handle"]))
                 require(status == 200, f"warmup status {status}")
@@ -862,6 +870,8 @@ def parser():
     p.add_argument("--requests", type=int, default=1000)
     p.add_argument("--arrival-rate", type=float,
                    help="requests/s scheduled at a fixed rate; report latency from scheduled arrival including backlog")
+    p.add_argument("--stable-statistics", action="store_true",
+                   help="ANALYZE seeded fixture before warmup; disable autovacuum on disposable benchmark PostgreSQL")
     p.add_argument("--repetitions", type=int, default=4)
     p.add_argument("--workers", default="8,32")
     p.add_argument("--cases", help="optional ordered scenario:workers pairs, e.g. write:64,mix:8")
@@ -1094,6 +1104,8 @@ def main():
                            "expected_write_slots": args.write_slots if args.candidate else None,
                            "order": "single candidate" if args.candidate else "AB,BA alternating per scenario/concurrency",
                            "arrival_rate_per_second": args.arrival_rate,
+                           "statistics": ("ANALYZE after seeds; autovacuum disabled on disposable server"
+                                          if args.stable_statistics else "default autovacuum; no explicit ANALYZE"),
                            "migration_binary": "candidate" if args.candidate else "after"}, "trials": []}
     require(args.candidate or report["binaries"]["before"]["sha256"] != report["binaries"]["after"]["sha256"],
             "before and after binaries have identical SHA256")
@@ -1101,7 +1113,7 @@ def main():
         args.output.write_text(json.dumps(report, indent=2) + "\n")
 
     try:
-        with tempfile.TemporaryDirectory(prefix="ratahq-benchmark-") as temp, postgres() as (container, endpoint):
+        with tempfile.TemporaryDirectory(prefix="ratahq-benchmark-") as temp, postgres(args.stable_statistics) as (container, endpoint):
             report["postgres_image_id"] = run(["docker", "inspect", "--format", "{{.Image}}", container]).strip()
             sql(container, "postgres", f"CREATE ROLE bench_runtime LOGIN PASSWORD '{RUNTIME_PASSWORD}';")
             with socket.socket() as reservation:
@@ -1125,7 +1137,8 @@ def main():
                         checkpoint()
                         trial(binaries[variant], after, container, endpoint, directory, bootstrap, port,
                               record["trial"], scenario, concurrency, args.requests, template,
-                              args.write_slots if args.candidate else None, record, checkpoint, args.arrival_rate)
+                              args.write_slots if args.candidate else None, record, checkpoint,
+                              args.arrival_rate, args.stable_statistics)
                         record["complete"] = True
                         checkpoint()
                         require(record["healthy_ok"], "healthy workload returned non-200 responses")
