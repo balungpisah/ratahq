@@ -6,8 +6,8 @@ use crate::transaction::AttemptError;
 use ratahq_engine::OperatorPrincipal;
 use ratahq_store::{
     BusinessHistoryEvent, BusinessHistoryPage, BusinessHistoryQuery,
-    MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT, SnapshotRevision, StoreError,
-    check_business_history_event, check_business_history_query, check_history_scope,
+    MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT, MAX_BUSINESS_HISTORY_SCAN_WINDOW, SnapshotRevision,
+    StoreError, check_business_history_event, check_business_history_query, check_history_scope,
     check_store_key,
 };
 use sqlx::PgConnection;
@@ -207,6 +207,10 @@ impl PostgresStore {
             .unwrap_or(0),
         };
         let after = query.cursor_position.unwrap_or(0);
+        let scan_window =
+            i64::try_from(MAX_BUSINESS_HISTORY_SCAN_WINDOW).map_err(|_| StoreError::Backend {
+                reason: "business history scan window is not PostgreSQL-representable".to_owned(),
+            })?;
         let kind = query.kind.map(|value| value.as_str());
         let state = query.state.as_deref();
         let identifier = query.identifier.as_deref();
@@ -234,20 +238,40 @@ impl PostgresStore {
             } => Some((client_id.as_str(), application_id.as_str())),
             ratahq_store::HistoryScope::Tenant { .. } => None,
         };
+        // The scan window is an index-only range over business_history_scope_position, so every
+        // page examines at most MAX_BUSINESS_HISTORY_SCAN_WINDOW rows however selective the
+        // filters are. One statement keeps the window bound and its matches in one snapshot.
         let mut statement = sqlx::query(
-            "SELECT event_position, service_revision, recorded_at_unix_seconds, event FROM business_history
-             WHERE operator_principal = $1 AND event_position > $2 AND service_revision <= $3
-               AND scope_tenant_id = $4
-               AND (($5::text IS NULL AND $6::text IS NULL)
-                    OR (scope_kind = 'workload' AND scope_client_id = $5 AND scope_application_id = $6))
-               AND ($7::text IS NULL OR event_kind = $7)
-               AND ($8::text IS NULL OR result_state = $8)
-               AND ($9::bigint IS NULL OR recorded_at_unix_seconds >= $9)
-               AND ($10::bigint IS NULL OR recorded_at_unix_seconds <= $10)
-               AND recorded_at_unix_seconds >= $11
-               AND ($12::text IS NULL OR strpos(event_id, $12) > 0 OR strpos(target_id, $12) > 0
-                    OR strpos(target_secondary_id, $12) > 0 OR strpos(summary->>'idempotency_key', $12) > 0)
-             ORDER BY event_position LIMIT $13",
+            "WITH scan_window AS MATERIALIZED (
+               SELECT event_position FROM business_history
+               WHERE operator_principal = $1 AND scope_tenant_id = $4 AND event_position > $2
+               ORDER BY event_position LIMIT $14
+             ), matched AS (
+               SELECT history.event_position, history.service_revision,
+                      history.recorded_at_unix_seconds, history.event
+               FROM scan_window
+               JOIN business_history AS history
+                 ON history.operator_principal = $1
+                AND history.event_position = scan_window.event_position
+               WHERE history.service_revision <= $3
+                 AND history.scope_tenant_id = $4
+                 AND (($5::text IS NULL AND $6::text IS NULL)
+                      OR (scope_kind = 'workload' AND scope_client_id = $5 AND scope_application_id = $6))
+                 AND ($7::text IS NULL OR event_kind = $7)
+                 AND ($8::text IS NULL OR result_state = $8)
+                 AND ($9::bigint IS NULL OR recorded_at_unix_seconds >= $9)
+                 AND ($10::bigint IS NULL OR recorded_at_unix_seconds <= $10)
+                 AND recorded_at_unix_seconds >= $11
+                 AND ($12::text IS NULL OR strpos(event_id, $12) > 0 OR strpos(target_id, $12) > 0
+                      OR strpos(target_secondary_id, $12) > 0 OR strpos(summary->>'idempotency_key', $12) > 0)
+               ORDER BY history.event_position LIMIT $13
+             )
+             SELECT bounds.examined, bounds.last_examined, matched.event_position,
+                    matched.service_revision, matched.recorded_at_unix_seconds, matched.event
+             FROM (SELECT count(*) AS examined, max(event_position) AS last_examined
+                   FROM scan_window) AS bounds
+             LEFT JOIN matched ON true
+             ORDER BY matched.event_position",
         )
             .bind(&operator_name)
             .bind(i64::try_from(after).map_err(|_| StoreError::RecordRefused {
@@ -269,15 +293,24 @@ impl PostgresStore {
             .bind(to)
             .bind(retention_before)
             .bind(identifier)
-            .bind(i64::from(query.limit) + 1);
+            .bind(i64::from(query.limit) + 1)
+            .bind(scan_window);
         let rows = statement.fetch_all(&self.pool).await.map_err(read_failed)?;
-        let mut events = Vec::with_capacity(query.limit as usize);
+        let mut examined = 0_i64;
+        let mut last_examined = None;
+        let mut events = Vec::with_capacity(query.limit as usize + 1);
         for row in rows.into_iter().take(query.limit as usize + 1) {
-            let position: u64 = u64::try_from(
-                row.try_get::<i64, _>("event_position")
-                    .map_err(read_failed)?,
-            )
-            .map_err(|_| StoreError::Backend {
+            examined = row.try_get::<i64, _>("examined").map_err(read_failed)?;
+            last_examined = row
+                .try_get::<Option<i64>, _>("last_examined")
+                .map_err(read_failed)?;
+            let Some(position) = row
+                .try_get::<Option<i64>, _>("event_position")
+                .map_err(read_failed)?
+            else {
+                continue;
+            };
+            let position: u64 = u64::try_from(position).map_err(|_| StoreError::Backend {
                 reason: "stored business history position is negative".to_owned(),
             })?;
             let persisted_revision = u64::try_from(
@@ -318,8 +351,18 @@ impl PostgresStore {
             check_business_history_event(&event)?;
             events.push(event);
         }
-        let next_cursor_position = (events.len() > query.limit as usize)
-            .then(|| events[query.limit as usize - 1].event_position);
+        let next_cursor_position = if events.len() > query.limit as usize {
+            Some(events[query.limit as usize - 1].event_position)
+        } else if examined == scan_window {
+            let last = last_examined.ok_or_else(|| StoreError::Backend {
+                reason: "business history scan window lost its last position".to_owned(),
+            })?;
+            Some(u64::try_from(last).map_err(|_| StoreError::Backend {
+                reason: "stored business history position is negative".to_owned(),
+            })?)
+        } else {
+            None
+        };
         events.truncate(query.limit as usize);
         Ok(BusinessHistoryPage {
             events,

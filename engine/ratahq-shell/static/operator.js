@@ -1160,7 +1160,7 @@ function renderHistory(payload, append = false) {
     };
   });
   if (!append && rows.length === 0) {
-    el.historyBody.replaceChildren(node("p", { className: "panel-empty", text: "No committed business actions match these filters." }));
+    el.historyBody.replaceChildren(node("p", { className: "panel-empty", text: state.history.nextCursor ? "No matching actions on this page; load the next page to continue." : "No committed business actions match these filters." }));
   } else if (rows.length > 0) {
     const rendered = table([
       { label: "Recorded", render: (row) => row.at === null ? "—" : node("time", { text: utcStamp(row.at), attrs: { datetime: new Date(row.at).toISOString() } }) },
