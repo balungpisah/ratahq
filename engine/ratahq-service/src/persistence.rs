@@ -322,6 +322,40 @@ struct SharedProjectionPage {
     projection: Option<Result<Arc<SharedPassportProjection>, ServiceError>>,
 }
 
+// Keep pure page work off the I/O workers, with bounded process-wide concurrency.
+static PASSPORT_COMPUTE_SLOTS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| {
+        let workers =
+            std::thread::available_parallelism().map_or(1, |cpus| (cpus.get() / 2).clamp(1, 4));
+        Arc::new(tokio::sync::Semaphore::new(workers))
+    });
+
+async fn compute_passport<T: Send + 'static>(
+    guard: Option<Arc<dyn Send + Sync>>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, StoreError> {
+    let permit = Arc::clone(&PASSPORT_COMPUTE_SLOTS)
+        .acquire_owned()
+        .await
+        .map_err(|_| StoreError::Backend {
+            reason: "passport compute admission closed".to_owned(),
+        })?;
+    tokio::task::spawn_blocking(move || {
+        // Blocking work may finish after its awaiting caller is cancelled. Keep both
+        // its compute slot and the caller's page-admission guard until its data is gone.
+        let _permit = permit;
+        let output = work();
+        // A cancelled awaiter can leave the completed output briefly in its join
+        // handle. Keep admission in that output, and drop data before the guard.
+        (output, guard)
+    })
+    .await
+    .map(|(output, _guard)| output)
+    .map_err(|_| StoreError::Backend {
+        reason: "passport compute task failed".to_owned(),
+    })
+}
+
 type ProjectionFetchOutcome = Result<Arc<SharedProjectionPage>, StoreError>;
 type SharedProjectionFetch = Arc<tokio::sync::watch::Receiver<Option<ProjectionFetchOutcome>>>;
 
@@ -1572,6 +1606,7 @@ impl<S: Store> PreparedPassportRead<S> {
     async fn fetch_projection_shared(
         &self,
         query: &ratahq_store::ContributionProjectionQuery,
+        guard: Option<Arc<dyn Send + Sync>>,
     ) -> Result<Arc<SharedProjectionPage>, StoreError> {
         let decode_authorized =
             self.caller_consent.standalone_matched || !self.source_scopes.is_empty();
@@ -1604,22 +1639,42 @@ impl<S: Store> PreparedPassportRead<S> {
                 .store
                 .contribution_projection(&self.operator, query)
                 .await;
-            let outcome = outcome.map(|page| {
-                let projection = if page.matched_grant || decode_authorized {
-                    Some(
-                        ReadCore::project_contribution_page(
-                            &self.request,
-                            query,
-                            &page,
-                            decode_authorized,
-                        )
-                        .map(SharedPassportProjection::new),
-                    )
-                } else {
-                    None
-                };
-                Arc::new(SharedProjectionPage { page, projection })
-            });
+            let outcome = match outcome {
+                Err(error) => Err(error),
+                Ok(page) => {
+                    let request = self.request.clone();
+                    let query = query.clone();
+                    compute_passport(guard, move || {
+                        #[cfg(ratahq_write_path_profile)]
+                        let mut timing =
+                            crate::write_timing::WriteTiming::start("passport-compute");
+                        let projection = if page.matched_grant || decode_authorized {
+                            Some(
+                                ReadCore::project_contribution_page(
+                                    &request,
+                                    &query,
+                                    &page,
+                                    decode_authorized,
+                                )
+                                .map(SharedPassportProjection::new),
+                            )
+                        } else {
+                            None
+                        };
+                        #[cfg(ratahq_write_path_profile)]
+                        timing.mark("decode");
+                        if let Some(Ok(projection)) = &projection {
+                            // Cache any encoding failure too; each caller's current authorization
+                            // still wins before either data or an encoding error can be released.
+                            let _ = projection.json_bytes();
+                        }
+                        #[cfg(ratahq_write_path_profile)]
+                        timing.mark("serialize");
+                        Arc::new(SharedProjectionPage { page, projection })
+                    })
+                    .await
+                }
+            };
             leader.sender.send_replace(Some(outcome));
             drop(leader);
         }
@@ -1639,7 +1694,20 @@ impl<S: Store> PreparedPassportRead<S> {
     /// Run the store query and decode at most limit + 1 payloads outside the service mutex.
     /// Even failures remain opaque until final authorization has been checked.
     pub async fn fetch(self) -> FetchedPassportRead<S> {
-        let outcome = match self.fetch_projection_shared(&self.query).await {
+        self.fetch_with_work_guard(None).await
+    }
+
+    /// Keep the caller's resource admission alive through any detached CPU work.
+    /// The caller must also retain its guard until final authorization and response assembly.
+    pub async fn fetch_with_guard(self, guard: Arc<dyn Send + Sync>) -> FetchedPassportRead<S> {
+        self.fetch_with_work_guard(Some(guard)).await
+    }
+
+    async fn fetch_with_work_guard(
+        self,
+        guard: Option<Arc<dyn Send + Sync>>,
+    ) -> FetchedPassportRead<S> {
+        let outcome = match self.fetch_projection_shared(&self.query, guard).await {
             Ok(shared) => {
                 let page = &shared.page;
                 let store_matched = page.matched_grant;
@@ -3927,6 +3995,57 @@ mod projection_flight_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Poll, Waker};
+
+    #[tokio::test]
+    async fn cancelled_compute_retains_admission_until_its_output_is_dropped() {
+        #[derive(Debug)]
+        struct PageData(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for PageData {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        struct Admission {
+            data_dropped: Arc<std::sync::atomic::AtomicBool>,
+            released: Option<tokio::sync::oneshot::Sender<()>>,
+        }
+        impl Drop for Admission {
+            fn drop(&mut self) {
+                assert!(self.data_dropped.load(Ordering::SeqCst));
+                let _ = self.released.take().unwrap().send(());
+            }
+        }
+        let data_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (released, observed_release) = tokio::sync::oneshot::channel();
+        let guard = Arc::new(Admission {
+            data_dropped: data_dropped.clone(),
+            released: Some(released),
+        });
+        let weak = Arc::downgrade(&guard);
+        let (started, observed_start) = tokio::sync::oneshot::channel();
+        let (finish, wait_for_finish) = std::sync::mpsc::channel();
+        let task = tokio::spawn(compute_passport(Some(guard), move || {
+            started.send(()).unwrap();
+            wait_for_finish.recv().unwrap();
+            PageData(data_dropped)
+        }));
+        tokio::time::timeout(std::time::Duration::from_secs(5), observed_start)
+            .await
+            .unwrap()
+            .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(
+            weak.upgrade().is_some(),
+            "admission must outlive the cancelled caller"
+        );
+        finish.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), observed_release)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(weak.upgrade().is_none());
+    }
 
     struct ProbeStore {
         calls: AtomicUsize,
