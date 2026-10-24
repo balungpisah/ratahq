@@ -90,8 +90,21 @@ struct Readiness {
     clock_healthy: Arc<AtomicBool>,
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .event_interval(1)
+        .build()
+    {
+        Ok(runtime) => runtime.block_on(main_async()),
+        Err(error) => {
+            eprintln!("ratahq-api refused: runtime initialization failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn main_async() -> ExitCode {
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
