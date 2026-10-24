@@ -3499,27 +3499,14 @@ impl<S: Store> PersistedService<S> {
         pending: &crate::service::PendingOperation,
     ) -> Result<(), ServiceError> {
         for event in &pending.history.events {
-            let existing = match self
+            let existing = self
                 .store
                 .writer_routed()
                 .business_history_detail(&self.operator, &event.scope, &event.event_id, 0)
                 .await
-            {
-                Ok(existing) => existing,
-                // Legacy/test adapters that do not expose history reads still get the atomic
-                // store-side conflict guard below. Production adapters implement this lookup.
-                Err(ratahq_store::StoreError::Backend { reason })
-                    if reason
-                        == "business history is not supported by this store implementation" =>
-                {
-                    continue;
-                }
-                Err(error) => {
-                    return Err(ServiceError::DurableStateUnreadable {
-                        detail: error.to_string(),
-                    });
-                }
-            };
+                .map_err(|error| ServiceError::DurableStateUnreadable {
+                    detail: error.to_string(),
+                })?;
             if existing.is_some() {
                 return Err(ServiceError::ConsumerRefused {
                     code: "idempotency-conflict",
@@ -4055,6 +4042,22 @@ mod projection_flight_tests {
     }
 
     impl ratahq_store::ServiceStateStore for ProbeStore {
+        fn business_history_detail(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            scope: &ratahq_store::HistoryScope,
+            event_id: &str,
+            retention_before_unix_seconds: u64,
+        ) -> impl Future<Output = Result<Option<ratahq_store::BusinessHistoryEvent>, StoreError>> + Send
+        {
+            self.inner.business_history_detail(
+                operator,
+                scope,
+                event_id,
+                retention_before_unix_seconds,
+            )
+        }
+
         fn put_service_snapshot(
             &self,
             operator: &ratahq_engine::OperatorPrincipal,

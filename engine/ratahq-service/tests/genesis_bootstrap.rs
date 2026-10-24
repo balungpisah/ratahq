@@ -228,6 +228,18 @@ impl TestStore {
 }
 
 impl ServiceStateStore for TestStore {
+    async fn business_history_detail(
+        &self,
+        operator: &OperatorPrincipal,
+        scope: &ratahq_store::HistoryScope,
+        event_id: &str,
+        retention_before_unix_seconds: u64,
+    ) -> Result<Option<ratahq_store::BusinessHistoryEvent>, StoreError> {
+        self.inner
+            .business_history_detail(operator, scope, event_id, retention_before_unix_seconds)
+            .await
+    }
+
     async fn put_service_snapshot(
         &self,
         operator: &OperatorPrincipal,
