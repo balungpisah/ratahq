@@ -1,0 +1,3808 @@
+{
+  "historical_macos": [
+    {
+      "trial": 18,
+      "scenario": "write",
+      "workers": 8,
+      "variant": "after",
+      "repetition": 2,
+      "wall_seconds": 19.186417750000146,
+      "goodput_successful_per_second": 52.12020362685955,
+      "write_p99_ms": 571.1920419998933,
+      "cpu_seconds_delta": 2.8699999999999997,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 131.6981222109999,
+          "above_seconds": {
+            "0.025": 998.0,
+            "0.05": 995.0,
+            "0.1": 766.0,
+            "0.25": 38.0,
+            "0.5": 10.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 18.992567113,
+          "above_seconds": {
+            "0.025": 107.0,
+            "0.05": 32.0,
+            "0.1": 10.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 19,
+      "scenario": "write",
+      "workers": 8,
+      "variant": "before",
+      "repetition": 2,
+      "wall_seconds": 15.963414167000337,
+      "goodput_successful_per_second": 62.64324094699026,
+      "write_p99_ms": 186.0118340000554,
+      "cpu_seconds_delta": 2.58,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 109.23869625100005,
+          "above_seconds": {
+            "0.025": 998.0,
+            "0.05": 997.0,
+            "0.1": 720.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 15.749551983999968,
+          "above_seconds": {
+            "0.025": 38.0,
+            "0.05": 2.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 38,
+      "scenario": "mix",
+      "workers": 8,
+      "variant": "after",
+      "repetition": 4,
+      "wall_seconds": 8.613770042000397,
+      "goodput_successful_per_second": 116.09318511221453,
+      "write_p99_ms": 188.8623330014525,
+      "cpu_seconds_delta": 1.9500000000000002,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 500.0,
+          "sum_seconds": 24.64283342099998,
+          "above_seconds": {
+            "0.025": 497.0,
+            "0.05": 155.0,
+            "0.1": 13.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 8.506623211000019,
+          "above_seconds": {
+            "0.025": 31.0,
+            "0.05": 5.0,
+            "0.1": 2.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 39,
+      "scenario": "mix",
+      "workers": 8,
+      "variant": "before",
+      "repetition": 4,
+      "wall_seconds": 8.988152917001571,
+      "goodput_successful_per_second": 111.25756417744591,
+      "write_p99_ms": 87.2865000001184,
+      "cpu_seconds_delta": 3.1,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1500.0,
+          "sum_seconds": 50.88731283800017,
+          "above_seconds": {
+            "0.025": 997.0,
+            "0.05": 484.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 7.465530543999995,
+          "above_seconds": {
+            "0.025": 13.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    }
+  ],
+  "original_linux": [
+    {
+      "trial": 32,
+      "scenario": "write",
+      "workers": 8,
+      "variant": "before",
+      "repetition": 1,
+      "wall_seconds": 8.655302257999892,
+      "goodput_successful_per_second": 115.53611534198284,
+      "write_p99_ms": 160.3877749998901,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 59.59074938100008,
+          "above_seconds": {
+            "0.025": 998.0,
+            "0.05": 835.0,
+            "0.1": 52.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 8.591260998999992,
+          "above_seconds": {
+            "0.025": 5.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 33,
+      "scenario": "write",
+      "workers": 8,
+      "variant": "after",
+      "repetition": 1,
+      "wall_seconds": 9.189306729999998,
+      "goodput_successful_per_second": 108.8221374454001,
+      "write_p99_ms": 120.55690300007882,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 63.255674836000026,
+          "above_seconds": {
+            "0.025": 996.0,
+            "0.05": 952.0,
+            "0.1": 28.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 9.128750570999994,
+          "above_seconds": {
+            "0.025": 2.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 34,
+      "scenario": "write",
+      "workers": 8,
+      "variant": "after",
+      "repetition": 2,
+      "wall_seconds": 8.474483831000043,
+      "goodput_successful_per_second": 118.00128715119557,
+      "write_p99_ms": 79.9317850000989,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 58.28910381100001,
+          "above_seconds": {
+            "0.025": 996.0,
+            "0.05": 916.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 8.414042309000012,
+          "above_seconds": {
+            "0.025": 0.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 35,
+      "scenario": "write",
+      "workers": 8,
+      "variant": "before",
+      "repetition": 2,
+      "wall_seconds": 8.098237850000032,
+      "goodput_successful_per_second": 123.48365391614128,
+      "write_p99_ms": 103.06661300000997,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 55.72725582800003,
+          "above_seconds": {
+            "0.025": 998.0,
+            "0.05": 850.0,
+            "0.1": 3.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 8.039189378000001,
+          "above_seconds": {
+            "0.025": 1.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 36,
+      "scenario": "write",
+      "workers": 8,
+      "variant": "before",
+      "repetition": 3,
+      "wall_seconds": 8.591894067000112,
+      "goodput_successful_per_second": 116.38877204513221,
+      "write_p99_ms": 86.94223399993461,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 59.15345022000001,
+          "above_seconds": {
+            "0.025": 998.0,
+            "0.05": 934.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 8.530416740999996,
+          "above_seconds": {
+            "0.025": 2.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 37,
+      "scenario": "write",
+      "workers": 8,
+      "variant": "after",
+      "repetition": 3,
+      "wall_seconds": 7.940831119999984,
+      "goodput_successful_per_second": 125.93140250538434,
+      "write_p99_ms": 97.93175400000109,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 54.616096440000014,
+          "above_seconds": {
+            "0.025": 998.0,
+            "0.05": 735.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 7.881481135999989,
+          "above_seconds": {
+            "0.025": 1.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 38,
+      "scenario": "write",
+      "workers": 8,
+      "variant": "after",
+      "repetition": 4,
+      "wall_seconds": 11.131294111999978,
+      "goodput_successful_per_second": 89.83681411507762,
+      "write_p99_ms": 181.16941400012365,
+      "cpu_seconds_delta": 2.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 76.8085631760001,
+          "above_seconds": {
+            "0.025": 997.0,
+            "0.05": 979.0,
+            "0.1": 153.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 11.061513595000001,
+          "above_seconds": {
+            "0.025": 24.0,
+            "0.05": 1.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 39,
+      "scenario": "write",
+      "workers": 8,
+      "variant": "before",
+      "repetition": 4,
+      "wall_seconds": 9.620066146,
+      "goodput_successful_per_second": 103.94938920620599,
+      "write_p99_ms": 120.34449999987373,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 66.14756674399993,
+          "above_seconds": {
+            "0.025": 997.0,
+            "0.05": 979.0,
+            "0.1": 20.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 9.550634666999992,
+          "above_seconds": {
+            "0.025": 5.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 40,
+      "scenario": "write",
+      "workers": 8,
+      "variant": "before",
+      "repetition": 5,
+      "wall_seconds": 9.604154375999997,
+      "goodput_successful_per_second": 104.12160830097848,
+      "write_p99_ms": 242.941496000185,
+      "cpu_seconds_delta": 2.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 65.94367499499998,
+          "above_seconds": {
+            "0.025": 999.0,
+            "0.05": 978.0,
+            "0.1": 74.0,
+            "0.25": 3.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 9.532726076000001,
+          "above_seconds": {
+            "0.025": 18.0,
+            "0.05": 4.0,
+            "0.1": 2.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 41,
+      "scenario": "write",
+      "workers": 8,
+      "variant": "after",
+      "repetition": 5,
+      "wall_seconds": 8.504003185000101,
+      "goodput_successful_per_second": 117.59167750123416,
+      "write_p99_ms": 122.40497199991296,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 58.497232310000015,
+          "above_seconds": {
+            "0.025": 996.0,
+            "0.05": 919.0,
+            "0.1": 19.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 8.442690349000003,
+          "above_seconds": {
+            "0.025": 3.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 42,
+      "scenario": "write",
+      "workers": 8,
+      "variant": "after",
+      "repetition": 6,
+      "wall_seconds": 9.3185794420001,
+      "goodput_successful_per_second": 107.3124939508338,
+      "write_p99_ms": 92.38306399993235,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 64.090426476,
+          "above_seconds": {
+            "0.025": 997.0,
+            "0.05": 993.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 9.258162312999998,
+          "above_seconds": {
+            "0.025": 1.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 43,
+      "scenario": "write",
+      "workers": 8,
+      "variant": "before",
+      "repetition": 6,
+      "wall_seconds": 8.826312591999795,
+      "goodput_successful_per_second": 113.29759620188436,
+      "write_p99_ms": 91.37339800008704,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 60.61664963400004,
+          "above_seconds": {
+            "0.025": 998.0,
+            "0.05": 974.0,
+            "0.1": 4.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 8.762523066999991,
+          "above_seconds": {
+            "0.025": 2.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 44,
+      "scenario": "write",
+      "workers": 8,
+      "variant": "before",
+      "repetition": 7,
+      "wall_seconds": 9.814220908999914,
+      "goodput_successful_per_second": 101.89295811376857,
+      "write_p99_ms": 213.9769249999972,
+      "cpu_seconds_delta": 2.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 67.36528161200006,
+          "above_seconds": {
+            "0.025": 999.0,
+            "0.05": 973.0,
+            "0.1": 70.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 9.739078338999994,
+          "above_seconds": {
+            "0.025": 16.0,
+            "0.05": 7.0,
+            "0.1": 4.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 45,
+      "scenario": "write",
+      "workers": 8,
+      "variant": "after",
+      "repetition": 7,
+      "wall_seconds": 11.955250902999978,
+      "goodput_successful_per_second": 83.64525413256413,
+      "write_p99_ms": 275.5164259999674,
+      "cpu_seconds_delta": 3.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 81.95964895300001,
+          "above_seconds": {
+            "0.025": 999.0,
+            "0.05": 979.0,
+            "0.1": 153.0,
+            "0.25": 9.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 11.879853067000003,
+          "above_seconds": {
+            "0.025": 29.0,
+            "0.05": 12.0,
+            "0.1": 7.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 46,
+      "scenario": "write",
+      "workers": 8,
+      "variant": "after",
+      "repetition": 8,
+      "wall_seconds": 9.91257613200014,
+      "goodput_successful_per_second": 100.88194901946463,
+      "write_p99_ms": 229.50979100005497,
+      "cpu_seconds_delta": 2.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 68.10387513600004,
+          "above_seconds": {
+            "0.025": 997.0,
+            "0.05": 966.0,
+            "0.1": 63.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 9.836015111000005,
+          "above_seconds": {
+            "0.025": 16.0,
+            "0.05": 4.0,
+            "0.1": 2.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 47,
+      "scenario": "write",
+      "workers": 8,
+      "variant": "before",
+      "repetition": 8,
+      "wall_seconds": 10.077736816999959,
+      "goodput_successful_per_second": 99.22862822862345,
+      "write_p99_ms": 238.00443100003577,
+      "cpu_seconds_delta": 2.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 69.15695115400004,
+          "above_seconds": {
+            "0.025": 998.0,
+            "0.05": 988.0,
+            "0.1": 32.0,
+            "0.25": 5.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 10.013604759999993,
+          "above_seconds": {
+            "0.025": 6.0,
+            "0.05": 4.0,
+            "0.1": 4.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 48,
+      "scenario": "write",
+      "workers": 32,
+      "variant": "before",
+      "repetition": 1,
+      "wall_seconds": 8.031466121999983,
+      "goodput_successful_per_second": 124.5102680892566,
+      "write_p99_ms": 315.8016229999703,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 243.4220246079997,
+          "above_seconds": {
+            "0.025": 999.0,
+            "0.05": 996.0,
+            "0.1": 987.0,
+            "0.25": 315.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 7.967463245999995,
+          "above_seconds": {
+            "0.025": 2.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 49,
+      "scenario": "write",
+      "workers": 32,
+      "variant": "after",
+      "repetition": 1,
+      "wall_seconds": 8.716534675000048,
+      "goodput_successful_per_second": 114.72449055564556,
+      "write_p99_ms": 316.45981900010156,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 263.55895103599994,
+          "above_seconds": {
+            "0.025": 996.0,
+            "0.05": 993.0,
+            "0.1": 985.0,
+            "0.25": 701.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 8.65546127700001,
+          "above_seconds": {
+            "0.025": 0.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 50,
+      "scenario": "write",
+      "workers": 32,
+      "variant": "after",
+      "repetition": 2,
+      "wall_seconds": 8.93720555599998,
+      "goodput_successful_per_second": 111.89179813914556,
+      "write_p99_ms": 324.7405189999881,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 270.701168722,
+          "above_seconds": {
+            "0.025": 997.0,
+            "0.05": 993.0,
+            "0.1": 986.0,
+            "0.25": 851.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 8.878651103999998,
+          "above_seconds": {
+            "0.025": 1.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 51,
+      "scenario": "write",
+      "workers": 32,
+      "variant": "before",
+      "repetition": 2,
+      "wall_seconds": 8.255623358000094,
+      "goodput_successful_per_second": 121.12955698626345,
+      "write_p99_ms": 322.5861150001492,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 250.71331805800025,
+          "above_seconds": {
+            "0.025": 998.0,
+            "0.05": 996.0,
+            "0.1": 989.0,
+            "0.25": 518.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 8.197215796,
+          "above_seconds": {
+            "0.025": 0.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 52,
+      "scenario": "write",
+      "workers": 32,
+      "variant": "before",
+      "repetition": 3,
+      "wall_seconds": 8.921488549999822,
+      "goodput_successful_per_second": 112.08891816601837,
+      "write_p99_ms": 369.25384099981784,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 269.27410106999974,
+          "above_seconds": {
+            "0.025": 998.0,
+            "0.05": 996.0,
+            "0.1": 986.0,
+            "0.25": 771.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 8.854823590999997,
+          "above_seconds": {
+            "0.025": 1.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 53,
+      "scenario": "write",
+      "workers": 32,
+      "variant": "after",
+      "repetition": 3,
+      "wall_seconds": 9.098920049999833,
+      "goodput_successful_per_second": 109.90315273734252,
+      "write_p99_ms": 333.2904639999015,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 275.3222688249998,
+          "above_seconds": {
+            "0.025": 996.0,
+            "0.05": 993.0,
+            "0.1": 987.0,
+            "0.25": 824.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 9.033772269,
+          "above_seconds": {
+            "0.025": 1.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 54,
+      "scenario": "write",
+      "workers": 32,
+      "variant": "after",
+      "repetition": 4,
+      "wall_seconds": 8.567824162999841,
+      "goodput_successful_per_second": 116.71574730939288,
+      "write_p99_ms": 341.0049730000537,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 259.915562888,
+          "above_seconds": {
+            "0.025": 996.0,
+            "0.05": 993.0,
+            "0.1": 985.0,
+            "0.25": 575.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 8.502404816999992,
+          "above_seconds": {
+            "0.025": 0.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 55,
+      "scenario": "write",
+      "workers": 32,
+      "variant": "before",
+      "repetition": 4,
+      "wall_seconds": 8.77840782599992,
+      "goodput_successful_per_second": 113.91587401968229,
+      "write_p99_ms": 335.41450200004874,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 266.3576544510002,
+          "above_seconds": {
+            "0.025": 998.0,
+            "0.05": 996.0,
+            "0.1": 991.0,
+            "0.25": 793.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 8.712425416000011,
+          "above_seconds": {
+            "0.025": 1.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 56,
+      "scenario": "write",
+      "workers": 32,
+      "variant": "before",
+      "repetition": 5,
+      "wall_seconds": 8.851854225999887,
+      "goodput_successful_per_second": 112.97068099729603,
+      "write_p99_ms": 324.6271020000222,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 267.2159375300003,
+          "above_seconds": {
+            "0.025": 998.0,
+            "0.05": 996.0,
+            "0.1": 990.0,
+            "0.25": 757.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 8.788571098999991,
+          "above_seconds": {
+            "0.025": 2.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 57,
+      "scenario": "write",
+      "workers": 32,
+      "variant": "after",
+      "repetition": 5,
+      "wall_seconds": 10.138208163000172,
+      "goodput_successful_per_second": 98.63675946697792,
+      "write_p99_ms": 807.4818039999627,
+      "cpu_seconds_delta": 2.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 307.09206433300005,
+          "above_seconds": {
+            "0.025": 997.0,
+            "0.05": 993.0,
+            "0.1": 985.0,
+            "0.25": 761.0,
+            "0.5": 74.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 10.059108366000007,
+          "above_seconds": {
+            "0.025": 19.0,
+            "0.05": 5.0,
+            "0.1": 3.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 58,
+      "scenario": "write",
+      "workers": 32,
+      "variant": "after",
+      "repetition": 6,
+      "wall_seconds": 8.89368433200002,
+      "goodput_successful_per_second": 112.43934039821256,
+      "write_p99_ms": 320.7629610001277,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 269.35827643499965,
+          "above_seconds": {
+            "0.025": 996.0,
+            "0.05": 993.0,
+            "0.1": 986.0,
+            "0.25": 772.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 8.82787628300002,
+          "above_seconds": {
+            "0.025": 0.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 59,
+      "scenario": "write",
+      "workers": 32,
+      "variant": "before",
+      "repetition": 6,
+      "wall_seconds": 9.001948875999915,
+      "goodput_successful_per_second": 111.0870561224913,
+      "write_p99_ms": 336.08705899996494,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 271.5585674590001,
+          "above_seconds": {
+            "0.025": 998.0,
+            "0.05": 997.0,
+            "0.1": 989.0,
+            "0.25": 835.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 8.948437870000001,
+          "above_seconds": {
+            "0.025": 1.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 60,
+      "scenario": "write",
+      "workers": 32,
+      "variant": "before",
+      "repetition": 7,
+      "wall_seconds": 8.494724387000133,
+      "goodput_successful_per_second": 117.72012303663976,
+      "write_p99_ms": 606.445266000037,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 256.8230940329999,
+          "above_seconds": {
+            "0.025": 998.0,
+            "0.05": 996.0,
+            "0.1": 990.0,
+            "0.25": 250.0,
+            "0.5": 30.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 8.431985816999997,
+          "above_seconds": {
+            "0.025": 5.0,
+            "0.05": 2.0,
+            "0.1": 1.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 61,
+      "scenario": "write",
+      "workers": 32,
+      "variant": "after",
+      "repetition": 7,
+      "wall_seconds": 8.835987601999932,
+      "goodput_successful_per_second": 113.17354041710749,
+      "write_p99_ms": 361.60903900008634,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 268.63021663699993,
+          "above_seconds": {
+            "0.025": 996.0,
+            "0.05": 993.0,
+            "0.1": 985.0,
+            "0.25": 721.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 8.77765657399998,
+          "above_seconds": {
+            "0.025": 1.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 62,
+      "scenario": "write",
+      "workers": 32,
+      "variant": "after",
+      "repetition": 8,
+      "wall_seconds": 8.976153047000025,
+      "goodput_successful_per_second": 111.40630008912517,
+      "write_p99_ms": 347.24590999985594,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 271.3063863330003,
+          "above_seconds": {
+            "0.025": 997.0,
+            "0.05": 993.0,
+            "0.1": 986.0,
+            "0.25": 866.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 8.912452043,
+          "above_seconds": {
+            "0.025": 0.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 63,
+      "scenario": "write",
+      "workers": 32,
+      "variant": "before",
+      "repetition": 8,
+      "wall_seconds": 7.941726794000033,
+      "goodput_successful_per_second": 125.91719986584015,
+      "write_p99_ms": 295.8977050000158,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 240.9628059959999,
+          "above_seconds": {
+            "0.025": 998.0,
+            "0.05": 996.0,
+            "0.1": 990.0,
+            "0.25": 181.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 7.878715240000009,
+          "above_seconds": {
+            "0.025": 1.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 64,
+      "scenario": "mix",
+      "workers": 8,
+      "variant": "before",
+      "repetition": 1,
+      "wall_seconds": 8.365125962000093,
+      "goodput_successful_per_second": 119.54392612169357,
+      "write_p99_ms": 63.589292999949976,
+      "cpu_seconds_delta": 2.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1500.0,
+          "sum_seconds": 31.11716940899999,
+          "above_seconds": {
+            "0.025": 845.0,
+            "0.05": 21.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 5.258994016999998,
+          "above_seconds": {
+            "0.025": 5.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 65,
+      "scenario": "mix",
+      "workers": 8,
+      "variant": "after",
+      "repetition": 1,
+      "wall_seconds": 5.271417663000193,
+      "goodput_successful_per_second": 189.70228957931906,
+      "write_p99_ms": 67.77549000003091,
+      "cpu_seconds_delta": 2.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 500.0,
+          "sum_seconds": 15.28889636599999,
+          "above_seconds": {
+            "0.025": 407.0,
+            "0.05": 8.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 5.235489573999996,
+          "above_seconds": {
+            "0.025": 1.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 66,
+      "scenario": "mix",
+      "workers": 8,
+      "variant": "after",
+      "repetition": 2,
+      "wall_seconds": 5.4164557669998885,
+      "goodput_successful_per_second": 184.62257295491372,
+      "write_p99_ms": 98.02066999986891,
+      "cpu_seconds_delta": 2.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 500.0,
+          "sum_seconds": 15.700731824,
+          "above_seconds": {
+            "0.025": 363.0,
+            "0.05": 20.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 5.381146600000003,
+          "above_seconds": {
+            "0.025": 6.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 67,
+      "scenario": "mix",
+      "workers": 8,
+      "variant": "before",
+      "repetition": 2,
+      "wall_seconds": 9.963540720000083,
+      "goodput_successful_per_second": 100.36592694328766,
+      "write_p99_ms": 119.99204200014901,
+      "cpu_seconds_delta": 3.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1500.0,
+          "sum_seconds": 35.30372475999998,
+          "above_seconds": {
+            "0.025": 890.0,
+            "0.05": 105.0,
+            "0.1": 12.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 5.901826873999995,
+          "above_seconds": {
+            "0.025": 15.0,
+            "0.05": 1.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 68,
+      "scenario": "mix",
+      "workers": 8,
+      "variant": "before",
+      "repetition": 3,
+      "wall_seconds": 10.539847393000173,
+      "goodput_successful_per_second": 94.87803406566682,
+      "write_p99_ms": 64.71095999995669,
+      "cpu_seconds_delta": 2.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1500.0,
+          "sum_seconds": 32.11880787999996,
+          "above_seconds": {
+            "0.025": 867.0,
+            "0.05": 37.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 5.432557993000006,
+          "above_seconds": {
+            "0.025": 5.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 69,
+      "scenario": "mix",
+      "workers": 8,
+      "variant": "after",
+      "repetition": 3,
+      "wall_seconds": 5.12718655499998,
+      "goodput_successful_per_second": 195.03873894052288,
+      "write_p99_ms": 78.31970500001262,
+      "cpu_seconds_delta": 2.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 500.0,
+          "sum_seconds": 14.854124689000004,
+          "above_seconds": {
+            "0.025": 322.0,
+            "0.05": 7.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 5.094498995,
+          "above_seconds": {
+            "0.025": 2.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 70,
+      "scenario": "mix",
+      "workers": 8,
+      "variant": "after",
+      "repetition": 4,
+      "wall_seconds": 5.515148122000028,
+      "goodput_successful_per_second": 181.31879287357333,
+      "write_p99_ms": 84.62232600004427,
+      "cpu_seconds_delta": 2.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 500.0,
+          "sum_seconds": 15.985000035000015,
+          "above_seconds": {
+            "0.025": 426.0,
+            "0.05": 16.0,
+            "0.1": 3.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 5.4784914559999995,
+          "above_seconds": {
+            "0.025": 5.0,
+            "0.05": 2.0,
+            "0.1": 1.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 71,
+      "scenario": "mix",
+      "workers": 8,
+      "variant": "before",
+      "repetition": 4,
+      "wall_seconds": 6.2435752310000225,
+      "goodput_successful_per_second": 160.16464333366122,
+      "write_p99_ms": 61.64414299996679,
+      "cpu_seconds_delta": 2.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1500.0,
+          "sum_seconds": 31.497511525000043,
+          "above_seconds": {
+            "0.025": 883.0,
+            "0.05": 16.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 4.970686465000002,
+          "above_seconds": {
+            "0.025": 2.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 72,
+      "scenario": "mix",
+      "workers": 8,
+      "variant": "before",
+      "repetition": 5,
+      "wall_seconds": 9.235004556000149,
+      "goodput_successful_per_second": 108.28364988193557,
+      "write_p99_ms": 59.36258299993824,
+      "cpu_seconds_delta": 2.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1500.0,
+          "sum_seconds": 30.675576774000067,
+          "above_seconds": {
+            "0.025": 855.0,
+            "0.05": 13.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 5.157486842999998,
+          "above_seconds": {
+            "0.025": 1.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 73,
+      "scenario": "mix",
+      "workers": 8,
+      "variant": "after",
+      "repetition": 5,
+      "wall_seconds": 5.170013699000037,
+      "goodput_successful_per_second": 193.42308516385862,
+      "write_p99_ms": 61.86219100004564,
+      "cpu_seconds_delta": 2.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 500.0,
+          "sum_seconds": 15.017008261999996,
+          "above_seconds": {
+            "0.025": 393.0,
+            "0.05": 2.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 5.136173311,
+          "above_seconds": {
+            "0.025": 1.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 74,
+      "scenario": "mix",
+      "workers": 8,
+      "variant": "after",
+      "repetition": 6,
+      "wall_seconds": 5.392274166000107,
+      "goodput_successful_per_second": 185.45051108589723,
+      "write_p99_ms": 66.49282699981995,
+      "cpu_seconds_delta": 2.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 500.0,
+          "sum_seconds": 15.641955117000004,
+          "above_seconds": {
+            "0.025": 400.0,
+            "0.05": 9.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 5.356088497000003,
+          "above_seconds": {
+            "0.025": 2.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 75,
+      "scenario": "mix",
+      "workers": 8,
+      "variant": "before",
+      "repetition": 6,
+      "wall_seconds": 10.267077642000004,
+      "goodput_successful_per_second": 97.39869852637077,
+      "write_p99_ms": 67.41379000004599,
+      "cpu_seconds_delta": 2.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1500.0,
+          "sum_seconds": 31.444351820000055,
+          "above_seconds": {
+            "0.025": 853.0,
+            "0.05": 34.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 5.357656707999999,
+          "above_seconds": {
+            "0.025": 3.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 76,
+      "scenario": "mix",
+      "workers": 8,
+      "variant": "before",
+      "repetition": 7,
+      "wall_seconds": 5.970187533999933,
+      "goodput_successful_per_second": 167.49892600610076,
+      "write_p99_ms": 67.91587899988372,
+      "cpu_seconds_delta": 2.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1500.0,
+          "sum_seconds": 31.44026394099996,
+          "above_seconds": {
+            "0.025": 896.0,
+            "0.05": 15.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 4.730423532,
+          "above_seconds": {
+            "0.025": 3.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 77,
+      "scenario": "mix",
+      "workers": 8,
+      "variant": "after",
+      "repetition": 7,
+      "wall_seconds": 5.291212654999981,
+      "goodput_successful_per_second": 188.99259304103768,
+      "write_p99_ms": 60.3957129999344,
+      "cpu_seconds_delta": 2.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 500.0,
+          "sum_seconds": 15.340992969000004,
+          "above_seconds": {
+            "0.025": 394.0,
+            "0.05": 1.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 5.253828173999999,
+          "above_seconds": {
+            "0.025": 0.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 78,
+      "scenario": "mix",
+      "workers": 8,
+      "variant": "after",
+      "repetition": 8,
+      "wall_seconds": 5.332653873000027,
+      "goodput_successful_per_second": 187.52389032094132,
+      "write_p99_ms": 58.60568799994326,
+      "cpu_seconds_delta": 2.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 500.0,
+          "sum_seconds": 15.489481822999986,
+          "above_seconds": {
+            "0.025": 458.0,
+            "0.05": 2.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 5.296200462000002,
+          "above_seconds": {
+            "0.025": 1.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 79,
+      "scenario": "mix",
+      "workers": 8,
+      "variant": "before",
+      "repetition": 8,
+      "wall_seconds": 9.439055774000053,
+      "goodput_successful_per_second": 105.942800206193,
+      "write_p99_ms": 93.21398199995201,
+      "cpu_seconds_delta": 3.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1500.0,
+          "sum_seconds": 33.054001838999966,
+          "above_seconds": {
+            "0.025": 849.0,
+            "0.05": 68.0,
+            "0.1": 4.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 5.599593631000001,
+          "above_seconds": {
+            "0.025": 9.0,
+            "0.05": 1.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 80,
+      "scenario": "mix",
+      "workers": 32,
+      "variant": "before",
+      "repetition": 1,
+      "wall_seconds": 9.266327220999983,
+      "goodput_successful_per_second": 107.91762217653309,
+      "write_p99_ms": 244.86854800011315,
+      "cpu_seconds_delta": 3.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1500.0,
+          "sum_seconds": 169.8469731500001,
+          "above_seconds": {
+            "0.025": 995.0,
+            "0.05": 992.0,
+            "0.1": 965.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 5.6155076990000055,
+          "above_seconds": {
+            "0.025": 22.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 81,
+      "scenario": "mix",
+      "workers": 32,
+      "variant": "after",
+      "repetition": 1,
+      "wall_seconds": 4.473692895999875,
+      "goodput_successful_per_second": 223.52897779240587,
+      "write_p99_ms": 317.20888900008504,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 500.0,
+          "sum_seconds": 65.38902680599996,
+          "above_seconds": {
+            "0.025": 499.0,
+            "0.05": 497.0,
+            "0.1": 492.0,
+            "0.25": 18.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 4.439386945999996,
+          "above_seconds": {
+            "0.025": 6.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 82,
+      "scenario": "mix",
+      "workers": 32,
+      "variant": "after",
+      "repetition": 2,
+      "wall_seconds": 4.3600104560000545,
+      "goodput_successful_per_second": 229.35724812857822,
+      "write_p99_ms": 304.3371809999371,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 500.0,
+          "sum_seconds": 63.63693959900002,
+          "above_seconds": {
+            "0.025": 497.0,
+            "0.05": 495.0,
+            "0.1": 492.0,
+            "0.25": 16.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 4.329871919000002,
+          "above_seconds": {
+            "0.025": 5.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 83,
+      "scenario": "mix",
+      "workers": 32,
+      "variant": "before",
+      "repetition": 2,
+      "wall_seconds": 9.137346363999995,
+      "goodput_successful_per_second": 109.44096460432705,
+      "write_p99_ms": 234.95612800002164,
+      "cpu_seconds_delta": 2.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1500.0,
+          "sum_seconds": 170.76530385199965,
+          "above_seconds": {
+            "0.025": 989.0,
+            "0.05": 979.0,
+            "0.1": 969.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 5.56903994,
+          "above_seconds": {
+            "0.025": 6.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 84,
+      "scenario": "mix",
+      "workers": 32,
+      "variant": "before",
+      "repetition": 3,
+      "wall_seconds": 7.983140430000049,
+      "goodput_successful_per_second": 125.26398711991516,
+      "write_p99_ms": 465.6031829999847,
+      "cpu_seconds_delta": 3.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1500.0,
+          "sum_seconds": 199.24061375400026,
+          "above_seconds": {
+            "0.025": 1007.0,
+            "0.05": 997.0,
+            "0.1": 988.0,
+            "0.25": 211.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 6.475061354,
+          "above_seconds": {
+            "0.025": 31.0,
+            "0.05": 2.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 85,
+      "scenario": "mix",
+      "workers": 32,
+      "variant": "after",
+      "repetition": 3,
+      "wall_seconds": 4.568966937000141,
+      "goodput_successful_per_second": 218.86785651737998,
+      "write_p99_ms": 321.52733199995964,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 500.0,
+          "sum_seconds": 66.73796816299998,
+          "above_seconds": {
+            "0.025": 498.0,
+            "0.05": 496.0,
+            "0.1": 492.0,
+            "0.25": 16.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 4.536074983999999,
+          "above_seconds": {
+            "0.025": 7.0,
+            "0.05": 1.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 86,
+      "scenario": "mix",
+      "workers": 32,
+      "variant": "after",
+      "repetition": 4,
+      "wall_seconds": 4.541475377999859,
+      "goodput_successful_per_second": 220.19276045055133,
+      "write_p99_ms": 326.0440070000641,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 500.0,
+          "sum_seconds": 66.38075757000003,
+          "above_seconds": {
+            "0.025": 498.0,
+            "0.05": 495.0,
+            "0.1": 492.0,
+            "0.25": 20.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 4.507961323000004,
+          "above_seconds": {
+            "0.025": 6.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 87,
+      "scenario": "mix",
+      "workers": 32,
+      "variant": "before",
+      "repetition": 4,
+      "wall_seconds": 9.47964157499996,
+      "goodput_successful_per_second": 105.48922046137639,
+      "write_p99_ms": 274.44943199998306,
+      "cpu_seconds_delta": 2.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1500.0,
+          "sum_seconds": 173.40221698300033,
+          "above_seconds": {
+            "0.025": 992.0,
+            "0.05": 986.0,
+            "0.1": 971.0,
+            "0.25": 32.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 5.739464557,
+          "above_seconds": {
+            "0.025": 19.0,
+            "0.05": 1.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 88,
+      "scenario": "mix",
+      "workers": 32,
+      "variant": "before",
+      "repetition": 5,
+      "wall_seconds": 10.910925980000002,
+      "goodput_successful_per_second": 91.65124956699594,
+      "write_p99_ms": 246.03290599998218,
+      "cpu_seconds_delta": 5.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1500.0,
+          "sum_seconds": 168.87830873600026,
+          "above_seconds": {
+            "0.025": 997.0,
+            "0.05": 996.0,
+            "0.1": 982.0,
+            "0.25": 2.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 5.573109771,
+          "above_seconds": {
+            "0.025": 17.0,
+            "0.05": 1.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 89,
+      "scenario": "mix",
+      "workers": 32,
+      "variant": "after",
+      "repetition": 5,
+      "wall_seconds": 14.086622815000055,
+      "goodput_successful_per_second": 70.98933599153064,
+      "write_p99_ms": 1173.590957999977,
+      "cpu_seconds_delta": 6.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 500.0,
+          "sum_seconds": 207.28658107199993,
+          "above_seconds": {
+            "0.025": 498.0,
+            "0.05": 498.0,
+            "0.1": 493.0,
+            "0.25": 405.0,
+            "0.5": 133.0,
+            "1": 8.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 13.920415314999994,
+          "above_seconds": {
+            "0.025": 118.0,
+            "0.05": 63.0,
+            "0.1": 43.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 90,
+      "scenario": "mix",
+      "workers": 32,
+      "variant": "after",
+      "repetition": 6,
+      "wall_seconds": 4.459162585000058,
+      "goodput_successful_per_second": 224.25735346897807,
+      "write_p99_ms": 303.6366789999647,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 500.0,
+          "sum_seconds": 65.13077952699996,
+          "above_seconds": {
+            "0.025": 499.0,
+            "0.05": 497.0,
+            "0.1": 493.0,
+            "0.25": 15.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 4.423978012000002,
+          "above_seconds": {
+            "0.025": 6.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 91,
+      "scenario": "mix",
+      "workers": 32,
+      "variant": "before",
+      "repetition": 6,
+      "wall_seconds": 9.14728875999981,
+      "goodput_successful_per_second": 109.32201073315856,
+      "write_p99_ms": 258.6078950000683,
+      "cpu_seconds_delta": 3.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1500.0,
+          "sum_seconds": 172.79301265300012,
+          "above_seconds": {
+            "0.025": 996.0,
+            "0.05": 989.0,
+            "0.1": 980.0,
+            "0.25": 8.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 5.684812241000001,
+          "above_seconds": {
+            "0.025": 20.0,
+            "0.05": 1.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 92,
+      "scenario": "mix",
+      "workers": 32,
+      "variant": "before",
+      "repetition": 7,
+      "wall_seconds": 6.3873853099999,
+      "goodput_successful_per_second": 156.55858406325197,
+      "write_p99_ms": 323.1438260002051,
+      "cpu_seconds_delta": 3.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1500.0,
+          "sum_seconds": 164.64491750500022,
+          "above_seconds": {
+            "0.025": 1006.0,
+            "0.05": 999.0,
+            "0.1": 983.0,
+            "0.25": 27.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 5.297135231999996,
+          "above_seconds": {
+            "0.025": 11.0,
+            "0.05": 2.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 93,
+      "scenario": "mix",
+      "workers": 32,
+      "variant": "after",
+      "repetition": 7,
+      "wall_seconds": 4.498746674000131,
+      "goodput_successful_per_second": 222.2841321071396,
+      "write_p99_ms": 288.71444700007487,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 500.0,
+          "sum_seconds": 65.90377986999994,
+          "above_seconds": {
+            "0.025": 498.0,
+            "0.05": 496.0,
+            "0.1": 491.0,
+            "0.25": 21.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 4.464966396,
+          "above_seconds": {
+            "0.025": 5.0,
+            "0.05": 1.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 94,
+      "scenario": "mix",
+      "workers": 32,
+      "variant": "after",
+      "repetition": 8,
+      "wall_seconds": 4.118465585999957,
+      "goodput_successful_per_second": 242.80887605309482,
+      "write_p99_ms": 271.6837680000026,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 500.0,
+          "sum_seconds": 60.207108351000024,
+          "above_seconds": {
+            "0.025": 498.0,
+            "0.05": 496.0,
+            "0.1": 491.0,
+            "0.25": 12.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 4.081166093000002,
+          "above_seconds": {
+            "0.025": 4.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 95,
+      "scenario": "mix",
+      "workers": 32,
+      "variant": "before",
+      "repetition": 8,
+      "wall_seconds": 9.140614441000025,
+      "goodput_successful_per_second": 109.4018357797176,
+      "write_p99_ms": 249.04368100010288,
+      "cpu_seconds_delta": 3.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1500.0,
+          "sum_seconds": 168.2946254959997,
+          "above_seconds": {
+            "0.025": 992.0,
+            "0.05": 990.0,
+            "0.1": 980.0,
+            "0.25": 1.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 5.587661203,
+          "above_seconds": {
+            "0.025": 22.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    }
+  ],
+  "delivery_linux": [
+    {
+      "trial": 16,
+      "scenario": "write",
+      "workers": 8,
+      "variant": "before",
+      "repetition": 1,
+      "wall_seconds": 8.626059404000443,
+      "goodput_successful_per_second": 115.92778963894422,
+      "write_p99_ms": 98.34487100033584,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 59.353729014,
+          "above_seconds": {
+            "0.025": 996.0,
+            "0.05": 926.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 8.566859839000005,
+          "above_seconds": {
+            "0.025": 2.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 17,
+      "scenario": "write",
+      "workers": 8,
+      "variant": "after",
+      "repetition": 1,
+      "wall_seconds": 8.537060797000777,
+      "goodput_successful_per_second": 117.13633342652521,
+      "write_p99_ms": 83.17502800036891,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 58.782051298000034,
+          "above_seconds": {
+            "0.025": 996.0,
+            "0.05": 980.0,
+            "0.1": 4.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 8.479499197999994,
+          "above_seconds": {
+            "0.025": 1.0,
+            "0.05": 1.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 18,
+      "scenario": "write",
+      "workers": 8,
+      "variant": "after",
+      "repetition": 2,
+      "wall_seconds": 8.521370068000579,
+      "goodput_successful_per_second": 117.3520210975459,
+      "write_p99_ms": 96.54105300069205,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 58.61421183999999,
+          "above_seconds": {
+            "0.025": 996.0,
+            "0.05": 923.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 8.462344870999999,
+          "above_seconds": {
+            "0.025": 0.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 19,
+      "scenario": "write",
+      "workers": 8,
+      "variant": "before",
+      "repetition": 2,
+      "wall_seconds": 8.509983488000216,
+      "goodput_successful_per_second": 117.50904116442565,
+      "write_p99_ms": 78.42959700064966,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 58.57747218299994,
+          "above_seconds": {
+            "0.025": 996.0,
+            "0.05": 986.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 8.451695911000002,
+          "above_seconds": {
+            "0.025": 0.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 20,
+      "scenario": "write",
+      "workers": 8,
+      "variant": "before",
+      "repetition": 3,
+      "wall_seconds": 8.349903851999443,
+      "goodput_successful_per_second": 119.76185806744864,
+      "write_p99_ms": 102.43502800040005,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 57.461822965999964,
+          "above_seconds": {
+            "0.025": 996.0,
+            "0.05": 915.0,
+            "0.1": 1.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 8.288463283000008,
+          "above_seconds": {
+            "0.025": 0.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 21,
+      "scenario": "write",
+      "workers": 8,
+      "variant": "after",
+      "repetition": 3,
+      "wall_seconds": 8.493188055000246,
+      "goodput_successful_per_second": 117.74141741878233,
+      "write_p99_ms": 81.52460600013,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 58.44588668399996,
+          "above_seconds": {
+            "0.025": 996.0,
+            "0.05": 866.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 8.432078835999997,
+          "above_seconds": {
+            "0.025": 0.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 22,
+      "scenario": "write",
+      "workers": 8,
+      "variant": "after",
+      "repetition": 4,
+      "wall_seconds": 7.7951939940003285,
+      "goodput_successful_per_second": 128.28417108922022,
+      "write_p99_ms": 106.40893799973128,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 53.606561389999996,
+          "above_seconds": {
+            "0.025": 996.0,
+            "0.05": 767.0,
+            "0.1": 5.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 7.736920386000004,
+          "above_seconds": {
+            "0.025": 0.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 23,
+      "scenario": "write",
+      "workers": 8,
+      "variant": "before",
+      "repetition": 4,
+      "wall_seconds": 8.622593551000136,
+      "goodput_successful_per_second": 115.97438683445885,
+      "write_p99_ms": 79.40163100010977,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 59.34577006099993,
+          "above_seconds": {
+            "0.025": 996.0,
+            "0.05": 973.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 8.561437698000004,
+          "above_seconds": {
+            "0.025": 0.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 24,
+      "scenario": "write",
+      "workers": 32,
+      "variant": "before",
+      "repetition": 1,
+      "wall_seconds": 7.387286590999793,
+      "goodput_successful_per_second": 135.36770066810965,
+      "write_p99_ms": 274.2465130004348,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 223.94359905900018,
+          "above_seconds": {
+            "0.025": 997.0,
+            "0.05": 993.0,
+            "0.1": 984.0,
+            "0.25": 31.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 7.326533897999995,
+          "above_seconds": {
+            "0.025": 0.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 25,
+      "scenario": "write",
+      "workers": 32,
+      "variant": "after",
+      "repetition": 1,
+      "wall_seconds": 8.603310281000631,
+      "goodput_successful_per_second": 116.23432926839556,
+      "write_p99_ms": 315.0896659999489,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 259.9393745920001,
+          "above_seconds": {
+            "0.025": 997.0,
+            "0.05": 994.0,
+            "0.1": 985.0,
+            "0.25": 676.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 8.542182245999996,
+          "above_seconds": {
+            "0.025": 0.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 26,
+      "scenario": "write",
+      "workers": 32,
+      "variant": "after",
+      "repetition": 2,
+      "wall_seconds": 8.629750739999508,
+      "goodput_successful_per_second": 115.8782020626539,
+      "write_p99_ms": 314.9938120004663,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 261.21352542899996,
+          "above_seconds": {
+            "0.025": 996.0,
+            "0.05": 993.0,
+            "0.1": 985.0,
+            "0.25": 694.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 8.57002626699999,
+          "above_seconds": {
+            "0.025": 0.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 27,
+      "scenario": "write",
+      "workers": 32,
+      "variant": "before",
+      "repetition": 2,
+      "wall_seconds": 8.043397679000009,
+      "goodput_successful_per_second": 124.32556985350058,
+      "write_p99_ms": 308.38702300025034,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 244.08646276300001,
+          "above_seconds": {
+            "0.025": 996.0,
+            "0.05": 993.0,
+            "0.1": 984.0,
+            "0.25": 412.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 7.981905272000002,
+          "above_seconds": {
+            "0.025": 0.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 28,
+      "scenario": "write",
+      "workers": 32,
+      "variant": "before",
+      "repetition": 3,
+      "wall_seconds": 8.74961032200008,
+      "goodput_successful_per_second": 114.29080418422672,
+      "write_p99_ms": 359.60165500000585,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 264.1480132479999,
+          "above_seconds": {
+            "0.025": 996.0,
+            "0.05": 992.0,
+            "0.1": 982.0,
+            "0.25": 667.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 8.690758602000008,
+          "above_seconds": {
+            "0.025": 0.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 29,
+      "scenario": "write",
+      "workers": 32,
+      "variant": "after",
+      "repetition": 3,
+      "wall_seconds": 7.494942788999651,
+      "goodput_successful_per_second": 133.42329997070863,
+      "write_p99_ms": 281.72344399990834,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 227.0645474650001,
+          "above_seconds": {
+            "0.025": 996.0,
+            "0.05": 993.0,
+            "0.1": 983.0,
+            "0.25": 64.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 7.4384812270000005,
+          "above_seconds": {
+            "0.025": 0.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 30,
+      "scenario": "write",
+      "workers": 32,
+      "variant": "after",
+      "repetition": 4,
+      "wall_seconds": 8.492222912000216,
+      "goodput_successful_per_second": 117.75479875674448,
+      "write_p99_ms": 315.19523699989804,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 256.1346594920004,
+          "above_seconds": {
+            "0.025": 997.0,
+            "0.05": 993.0,
+            "0.1": 983.0,
+            "0.25": 593.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 8.433229873999998,
+          "above_seconds": {
+            "0.025": 0.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 31,
+      "scenario": "write",
+      "workers": 32,
+      "variant": "before",
+      "repetition": 4,
+      "wall_seconds": 8.60960915600026,
+      "goodput_successful_per_second": 116.1492910863525,
+      "write_p99_ms": 315.82908400014276,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 1000.0,
+          "sum_seconds": 260.1397717090002,
+          "above_seconds": {
+            "0.025": 996.0,
+            "0.05": 993.0,
+            "0.1": 986.0,
+            "0.25": 685.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 1000.0,
+          "sum_seconds": 8.548899867999998,
+          "above_seconds": {
+            "0.025": 0.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 32,
+      "scenario": "mix",
+      "workers": 8,
+      "variant": "before",
+      "repetition": 1,
+      "wall_seconds": 5.260600425999655,
+      "goodput_successful_per_second": 190.09236950551573,
+      "write_p99_ms": 67.0432120004989,
+      "cpu_seconds_delta": 2.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 500.0,
+          "sum_seconds": 15.28100609200002,
+          "above_seconds": {
+            "0.025": 388.0,
+            "0.05": 7.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 5.224579170000008,
+          "above_seconds": {
+            "0.025": 1.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 33,
+      "scenario": "mix",
+      "workers": 8,
+      "variant": "after",
+      "repetition": 1,
+      "wall_seconds": 5.131130632999884,
+      "goodput_successful_per_second": 194.88882110478565,
+      "write_p99_ms": 72.60210200001893,
+      "cpu_seconds_delta": 2.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 500.0,
+          "sum_seconds": 14.892654633000003,
+          "above_seconds": {
+            "0.025": 361.0,
+            "0.05": 9.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 5.096873838999995,
+          "above_seconds": {
+            "0.025": 2.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 34,
+      "scenario": "mix",
+      "workers": 8,
+      "variant": "after",
+      "repetition": 2,
+      "wall_seconds": 5.133006122000552,
+      "goodput_successful_per_second": 194.81761296054276,
+      "write_p99_ms": 73.86552599928109,
+      "cpu_seconds_delta": 2.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 500.0,
+          "sum_seconds": 14.909900895000003,
+          "above_seconds": {
+            "0.025": 360.0,
+            "0.05": 10.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 5.102007754999997,
+          "above_seconds": {
+            "0.025": 2.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 35,
+      "scenario": "mix",
+      "workers": 8,
+      "variant": "before",
+      "repetition": 2,
+      "wall_seconds": 4.109037631999854,
+      "goodput_successful_per_second": 243.36598725996666,
+      "write_p99_ms": 83.05239699984668,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 500.0,
+          "sum_seconds": 11.871136472999984,
+          "above_seconds": {
+            "0.025": 70.0,
+            "0.05": 11.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 4.074630692,
+          "above_seconds": {
+            "0.025": 2.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 36,
+      "scenario": "mix",
+      "workers": 8,
+      "variant": "before",
+      "repetition": 3,
+      "wall_seconds": 5.048288542000591,
+      "goodput_successful_per_second": 198.08693415208572,
+      "write_p99_ms": 64.72194199977821,
+      "cpu_seconds_delta": 2.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 500.0,
+          "sum_seconds": 14.647458096000017,
+          "above_seconds": {
+            "0.025": 353.0,
+            "0.05": 5.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 5.015225595999998,
+          "above_seconds": {
+            "0.025": 1.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 37,
+      "scenario": "mix",
+      "workers": 8,
+      "variant": "after",
+      "repetition": 3,
+      "wall_seconds": 5.063107744999797,
+      "goodput_successful_per_second": 197.5071537807142,
+      "write_p99_ms": 61.24407299921586,
+      "cpu_seconds_delta": 2.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 500.0,
+          "sum_seconds": 14.699164117000002,
+          "above_seconds": {
+            "0.025": 344.0,
+            "0.05": 3.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 5.025081669999995,
+          "above_seconds": {
+            "0.025": 1.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 38,
+      "scenario": "mix",
+      "workers": 8,
+      "variant": "after",
+      "repetition": 4,
+      "wall_seconds": 5.132649793999917,
+      "goodput_successful_per_second": 194.83113793756257,
+      "write_p99_ms": 63.03343399940786,
+      "cpu_seconds_delta": 2.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 500.0,
+          "sum_seconds": 14.87010734100001,
+          "above_seconds": {
+            "0.025": 379.0,
+            "0.05": 2.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 5.104509724999998,
+          "above_seconds": {
+            "0.025": 0.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 39,
+      "scenario": "mix",
+      "workers": 8,
+      "variant": "before",
+      "repetition": 4,
+      "wall_seconds": 5.217505646000063,
+      "goodput_successful_per_second": 191.66246629107872,
+      "write_p99_ms": 64.60539900035656,
+      "cpu_seconds_delta": 2.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 500.0,
+          "sum_seconds": 15.135575522999973,
+          "above_seconds": {
+            "0.025": 393.0,
+            "0.05": 4.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 5.185169794000008,
+          "above_seconds": {
+            "0.025": 2.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 40,
+      "scenario": "mix",
+      "workers": 32,
+      "variant": "before",
+      "repetition": 1,
+      "wall_seconds": 4.276844326999708,
+      "goodput_successful_per_second": 233.8172548593837,
+      "write_p99_ms": 274.25612100068975,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 500.0,
+          "sum_seconds": 62.581633918999984,
+          "above_seconds": {
+            "0.025": 498.0,
+            "0.05": 496.0,
+            "0.1": 492.0,
+            "0.25": 8.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 4.248101883999997,
+          "above_seconds": {
+            "0.025": 1.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 41,
+      "scenario": "mix",
+      "workers": 32,
+      "variant": "after",
+      "repetition": 1,
+      "wall_seconds": 4.28794243900029,
+      "goodput_successful_per_second": 233.21208580242615,
+      "write_p99_ms": 278.57061400027305,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 500.0,
+          "sum_seconds": 62.61501058000004,
+          "above_seconds": {
+            "0.025": 498.0,
+            "0.05": 496.0,
+            "0.1": 492.0,
+            "0.25": 13.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 4.257074710999999,
+          "above_seconds": {
+            "0.025": 3.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 42,
+      "scenario": "mix",
+      "workers": 32,
+      "variant": "after",
+      "repetition": 2,
+      "wall_seconds": 4.370017146000464,
+      "goodput_successful_per_second": 228.8320541065204,
+      "write_p99_ms": 345.1399870000387,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 500.0,
+          "sum_seconds": 63.87569931700001,
+          "above_seconds": {
+            "0.025": 499.0,
+            "0.05": 498.0,
+            "0.1": 493.0,
+            "0.25": 19.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 4.336990455000004,
+          "above_seconds": {
+            "0.025": 9.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 43,
+      "scenario": "mix",
+      "workers": 32,
+      "variant": "before",
+      "repetition": 2,
+      "wall_seconds": 4.295477545000722,
+      "goodput_successful_per_second": 232.80298628585473,
+      "write_p99_ms": 264.0335320002123,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 500.0,
+          "sum_seconds": 62.875681098999976,
+          "above_seconds": {
+            "0.025": 498.0,
+            "0.05": 497.0,
+            "0.1": 492.0,
+            "0.25": 2.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 4.2647127079999985,
+          "above_seconds": {
+            "0.025": 2.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 44,
+      "scenario": "mix",
+      "workers": 32,
+      "variant": "before",
+      "repetition": 3,
+      "wall_seconds": 4.231356817999767,
+      "goodput_successful_per_second": 236.3308137347577,
+      "write_p99_ms": 295.84307899949636,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 500.0,
+          "sum_seconds": 61.77421994200001,
+          "above_seconds": {
+            "0.025": 499.0,
+            "0.05": 496.0,
+            "0.1": 490.0,
+            "0.25": 17.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 4.1934081000000045,
+          "above_seconds": {
+            "0.025": 4.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 45,
+      "scenario": "mix",
+      "workers": 32,
+      "variant": "after",
+      "repetition": 3,
+      "wall_seconds": 4.368729660000099,
+      "goodput_successful_per_second": 228.89949203219348,
+      "write_p99_ms": 280.8814200006964,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 500.0,
+          "sum_seconds": 63.881680868999965,
+          "above_seconds": {
+            "0.025": 498.0,
+            "0.05": 497.0,
+            "0.1": 491.0,
+            "0.25": 11.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 4.339887158999998,
+          "above_seconds": {
+            "0.025": 4.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 46,
+      "scenario": "mix",
+      "workers": 32,
+      "variant": "after",
+      "repetition": 4,
+      "wall_seconds": 4.232285273999878,
+      "goodput_successful_per_second": 236.2789687508264,
+      "write_p99_ms": 280.2323020005133,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 500.0,
+          "sum_seconds": 61.729664287000034,
+          "above_seconds": {
+            "0.025": 498.0,
+            "0.05": 497.0,
+            "0.1": 491.0,
+            "0.25": 11.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 4.198914279000001,
+          "above_seconds": {
+            "0.025": 5.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    },
+    {
+      "trial": 47,
+      "scenario": "mix",
+      "workers": 32,
+      "variant": "before",
+      "repetition": 4,
+      "wall_seconds": 4.343043801000022,
+      "goodput_successful_per_second": 230.2532614959448,
+      "write_p99_ms": 310.83969500014064,
+      "cpu_seconds_delta": 1.0,
+      "cpu_resolution": "platform ps time resolution",
+      "phase_telemetry": {
+        "service_lock_wait": {
+          "count": 500.0,
+          "sum_seconds": 63.41914005,
+          "above_seconds": {
+            "0.025": 496.0,
+            "0.05": 495.0,
+            "0.1": 490.0,
+            "0.25": 18.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        },
+        "mutation": {
+          "count": 500.0,
+          "sum_seconds": 4.3108613849999955,
+          "above_seconds": {
+            "0.025": 6.0,
+            "0.05": 0.0,
+            "0.1": 0.0,
+            "0.25": 0.0,
+            "0.5": 0.0,
+            "1": 0.0
+          }
+        }
+      }
+    }
+  ]
+}

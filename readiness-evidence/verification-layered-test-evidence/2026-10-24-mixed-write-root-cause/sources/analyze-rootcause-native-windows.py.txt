@@ -1,0 +1,25 @@
+"""Post hoc descriptive windows; requests are grouped by start, may cross cutoff."""
+import json, math, statistics as st
+from pathlib import Path
+scratch = Path('/workspace/scratch')
+report = json.loads((scratch / 'rootcause-native-confirmation.json').read_text())
+output = []
+for trial in report['trials']:
+    if trial['scenario'] != 'mix':
+        continue
+    reads = [row for row in trial['raw'] if row['kind'] == 'read']
+    writes = [row for row in trial['raw'] if row['kind'] == 'write']
+    end = max(row['start_offset'] + row['seconds'] for row in reads)
+    item = {key: trial[key] for key in ('trial', 'variant', 'workers', 'repetition')}
+    item.update(read_cohort_end_offset_seconds=end, write_windows={})
+    for label, rows in [('started_before_read_end', [row for row in writes if row['start_offset'] <= end]),
+                        ('started_after_read_end', [row for row in writes if row['start_offset'] > end])]:
+        values = sorted(row['seconds'] * 1000 for row in rows)
+        item['write_windows'][label] = {'n': len(values), 'mean_ms': st.mean(values),
+                                       'p99_ms': values[math.ceil(.99 * len(values)) - 1],
+                                       'maximum_ms': max(values)} if values else {'n': 0}
+    item['ten_slowest_writes'] = [{key: row[key] for key in ('index', 'start_offset', 'seconds', 'request_id')}
+                                 for row in sorted(writes, key=lambda row: row['seconds'], reverse=True)[:10]]
+    output.append(item)
+result = {'qualification': 'Writes grouped by start relative to final timed read completion. Requests can cross the boundary. Descriptive post hoc analysis of retained samples; no new runtime intervention or benchmark.', 'trials': output}
+(scratch / 'rootcause-native-confirmation-windows-analysis.json').write_text(json.dumps(result, indent=2) + '\n')

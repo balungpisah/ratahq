@@ -1,0 +1,38 @@
+312d429 Adopt batched writes after original and current ordinary confirmation
+b9cdf22 Make unchanged end-to-end margins decisive in a fresh ordinary campaign
+e170162 Keep history prototype unadopted after corrected profiling screen failure
+95563e9 Require fresh original write-only confirmation for the named throughput concerns
+a7ca6e6 Buffer opt-in profile JSON emission before locking stderr
+d0cd2dc Prespecify matched buffered-profiler validation after syscall overhead finding
+b777fdf Revert history interaction after mixed32 diagnostic margin failure
+9b14db6 Batch history reservation and inserts, and share final retention round trip
+c1475b2 Prespecify history batching interaction and unchanged performance margins
+9f19d25 Revert fresh projection prototype after failed total-mutation diagnostic
+f8fa71d Bound the crypto-bigint advisory exception to reviewed public verification
+bd5cb16 Use PostgreSQL-compatible numeric projection deltas
+410faa8 Specialize projection insertion for fresh claims within atomic writes
+7322264 Prespecify fresh projection cost experiment and unchanged acceptance gates
+cad8368 Revert writer reuse interaction after original baseline gate failure
+3f37e25 test(postgres): construct terminated-session principal without redundant borrow
+9a258c6 perf(postgres): reuse recently validated writer connections
+7af9f72 docs: preregister writer connection revalidation experiment
+1ca5f8b docs: preregister shared-compute async worker budget test
+9a744ba revert: keep atomic batching provisional after original margin failure
+a26579d docs(postgres): remove obsolete helper comment
+0642cef refactor(postgres): remove superseded retention helper
+71df70b perf(postgres): batch atomic commit retention and cursor fences
+2d0d9c7 docs: preregister atomic commit batching interaction
+325c165 docs: preregister isolated client scheduling diagnostic
+c09b8e2 revert: reject I/O polling policy after diagnostic gate
+0a4a015 perf(runtime): poll I/O between ready tasks after read CPU isolation
+c6a3a4c docs(perf): declare I/O polling interaction test
+ec81a13 test(reads): synchronize publication races after asynchronous computation
+eed2881 perf(reads): isolate page computation from I/O workers with bounded admission
+806fd8d docs(perf): declare bounded isolation of read CPU work
+e668bd6 perf(reads): share encoded projection bytes after per-reader authorization
+27260e6 revert: reject round-trip reduction as a regression fix
+98bd64a docs(perf): declare sharing serialized read results
+007450d docs(perf): record round-trip screen and declare phase comparison
+9b7646e perf(postgres): reserve history positions in one round trip
+168056a docs(perf): declare transactional round-trip reduction
+eb496da docs(perf): declare backend and memory stall attribution

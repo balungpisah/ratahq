@@ -1,0 +1,73 @@
+{
+  "started_at": "2026-10-24T06:23:51.967518+00:00",
+  "pid": 370666,
+  "candidate_commit": "e668bd6",
+  "stages": [
+    {
+      "name": "exploratory",
+      "command": [
+        "/workspace/scratch/write-measurement-venv/bin/python",
+        "/workspace/scratch/benchmark-native-confirm.py",
+        "--after",
+        "/workspace/scratch/rootcause-binaries/shared-json-ordinary",
+        "--requests",
+        "1000",
+        "--stable-statistics",
+        "--seed-claims",
+        "256",
+        "--read-limit",
+        "64",
+        "--before",
+        "/workspace/scratch/rootcause-binaries/final-reverted-ordinary",
+        "--repetitions",
+        "4",
+        "--cases",
+        "read:8,read:32,write:32,mix:8,mix:32",
+        "--output",
+        "/workspace/scratch/shared-json-exploratory.json",
+        "--build-settings",
+        "Prospective4ABBApairs current c864 vs shared-json e668bd6. Matched Rust1.97.1 release locked stripnone no RUSTFLAGS; default61 worker4 writer3; native fullbody +1warmGET/worker analyzed256seed fixed64row; no builds or heavy analysis during timing; all trials retained"
+      ],
+      "started_at": "2026-10-24T06:23:51.967604+00:00",
+      "state": "completed",
+      "pid": 370667,
+      "returncode": 0,
+      "finished_at": "2026-10-24T06:30:24.444524+00:00",
+      "criteria_pass": true
+    },
+    {
+      "name": "original-comparison",
+      "command": [
+        "/workspace/scratch/write-measurement-venv/bin/python",
+        "/workspace/scratch/benchmark-native-confirm.py",
+        "--after",
+        "/workspace/scratch/rootcause-binaries/shared-json-ordinary",
+        "--requests",
+        "1000",
+        "--stable-statistics",
+        "--seed-claims",
+        "256",
+        "--read-limit",
+        "64",
+        "--before",
+        "/workspace/scratch/debt-retained-linux-binaries/reconstructed-baseline-ratahq-api",
+        "--repetitions",
+        "8",
+        "--cases",
+        "mix:8,mix:32",
+        "--output",
+        "/workspace/scratch/shared-json-original-comparison.json",
+        "--build-settings",
+        "Separate8ABBApairs original reconstructed Linux f074 vs shared-json e668bd6; original production build-graph qualification retained. Matched Rust1.97.1 release locked stripnone no RUSTFLAGS; default61 worker4 writer3; native fullbody +1warmGET/worker analyzed256seed fixed64row; no builds or heavy analysis during timing; all trials retained"
+      ],
+      "started_at": "2026-10-24T06:30:24.740111+00:00",
+      "state": "completed",
+      "pid": 380310,
+      "returncode": 0,
+      "finished_at": "2026-10-24T06:35:51.588452+00:00",
+      "criteria_pass": false
+    }
+  ],
+  "stopped_reason": "declared performance margin failed in original-comparison",
+  "finished_at": "2026-10-24T06:35:51.825577+00:00"
+}

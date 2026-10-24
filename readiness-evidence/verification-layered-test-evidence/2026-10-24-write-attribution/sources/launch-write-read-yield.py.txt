@@ -1,0 +1,20 @@
+from pathlib import Path
+import subprocess
+
+base=Path('/workspace/scratch/run-write-controlled-diagnostics.py').read_text()
+start=base.index('jobs=[');end=base.index("status={'started_at'",start)
+base=base[:start]+'''jobs=[
+ ('write-read-yield-experiment', [python,'scripts/production-consumer/benchmark-concurrency.py',
+  '--before',str(bins/'current-3-ordinary'),'--after',str(bins/'candidate-read-yield-settled-ordinary'),
+  '--cases','read:8,read:32,mix:8,mix:32','--requests','1000','--repetitions','4',
+  '--stable-statistics','--seed-claims','256','--read-limit','64',
+  '--output',str(scratch/'write-read-yield-experiment.json'),
+  '--build-settings','Matched ordinary Rust1.97.1 release locked no Rust flags; only one cooperative yield after Passport catch-up, before fresh authorization; source restored; analyzed256 seeds fixed64row pages; no competing builds']),
+]
+'''+base[end:]
+base=base.replace('write-controlled-diagnostics-status.json','write-read-yield-status.json')
+Path('/workspace/scratch/run-write-read-yield.py').write_text(base)
+with Path('/workspace/scratch/write-read-yield-supervisor.log').open('w') as log:
+    child=subprocess.Popen(['/workspace/scratch/write-measurement-venv/bin/python','/workspace/scratch/run-write-read-yield.py'],
+                           start_new_session=True,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT)
+print('scheduling experiment supervisor',child.pid)

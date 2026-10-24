@@ -1,0 +1,36 @@
+import datetime, json, os, pathlib, subprocess, time
+root = pathlib.Path('/workspace/scratch/ratahq-debt-local-gates-20261024')
+out = pathlib.Path('/workspace/scratch/debt-local-verification-20261024')
+out.mkdir(mode=0o700, exist_ok=True)
+commands = [
+ ('static-documentation', ['bash', 'scripts/verify.sh']),
+ ('dependency-audits', ['bash', '-c', '/workspace/scratch/debt-audit/bin/cargo-audit audit -f engine/Cargo.lock && /workspace/scratch/debt-audit/bin/cargo-audit audit -f experiments/standing-propagation-oracle/Cargo.lock']),
+ ('sdk-elixir', ['bash', '-c', 'mix format --check-formatted && mix compile --warnings-as-errors && mix test']),
+ ('python-and-benchmark-helpers', ['bash', '-c', 'python3 scripts/test_check_python_dependencies.py && python3 scripts/production-consumer/benchmark-concurrency.py --self-test && python3 scripts/production-consumer/test_snapshot_capacity_preflight.py']),
+ ('production-consumer', ['bash', 'scripts/production-consumer/run-scoped-gates.sh', 'all']),
+ ('readiness', ['bash', 'scripts/test_readiness_gates.sh']),
+ ('contextual-passport', ['python3', 'scripts/check_contextual_passport_v2_phase5.py', '--all']),
+ ('coverage', ['bash', 'scripts/check_coverage.sh']),
+]
+env = os.environ.copy()
+env['CARGO_INCREMENTAL'] = '0'
+env['CARGO_TARGET_DIR'] = '/workspace/ratahq/engine/target'
+env['RUST_TEST_THREADS'] = '1'
+results = {'source_commit':subprocess.check_output(['git','rev-parse','HEAD'],cwd=root,text=True).strip(),'execution':'local managed cloud workspace; not GitHub Actions','started_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'settings':{k:env.get(k) for k in ['CARGO_INCREMENTAL','CARGO_TARGET_DIR','CARGO_BUILD_JOBS','CARGO_PROFILE_DEV_DEBUG','CARGO_PROFILE_TEST_DEBUG','RUST_TEST_THREADS','RATAHQ_GATE_POSTGRES_IMAGE']},'checks':[]}
+for name, cmd in commands:
+    print(f'START {name}', flush=True)
+    started = time.monotonic()
+    cwd = root / 'sdk/elixir' if name == 'sdk-elixir' else root
+    log = out / f'{name}.log'
+    try:
+        with log.open('w') as handle:
+            proc = subprocess.run(cmd,cwd=cwd,env=env,stdout=handle,stderr=subprocess.STDOUT,timeout=3600,check=False)
+        code = proc.returncode
+    except subprocess.TimeoutExpired:
+        code = 'timeout'
+    results['checks'].append({'name':name,'command':cmd,'cwd':str(cwd),'returncode':code,'elapsed_seconds':round(time.monotonic()-started,3),'log':log.name})
+    (out/'results.json').write_text(json.dumps(results,indent=2)+'\n')
+    print(f'END {name}: {code}',flush=True)
+results['finished_at'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+(out/'results.json').write_text(json.dumps(results,indent=2)+'\n')
+raise SystemExit(0 if all(x['returncode']==0 for x in results['checks']) else 1)

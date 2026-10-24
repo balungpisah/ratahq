@@ -1,0 +1,299 @@
+"""Assemble the dated assessment only after timing and source disposition finish."""
+import json
+from pathlib import Path
+
+s = Path('/workspace/scratch')
+d = s / 'stall-resolution-evidence-stage'
+load = lambda name: json.loads((s / name).read_text())
+status = load('direct-ordinary-campaigns-status.json')
+assert status.get('finished_at')
+accepted = len(status['stages']) == 2 and all(x.get('criteria_pass') for x in status['stages'])
+assert accepted, 'Do not generate an adoption assessment for a failed campaign'
+disposition = load('direct-ordinary-source-disposition.json')
+assert disposition['exact_tested_source_restored']
+account = json.loads((d / 'campaign-accounting.json').read_text())
+original = load('direct-ordinary-original-final-analysis.json')
+current = load('direct-ordinary-confirmation-final-analysis.json')
+
+original_checks = []
+for c in original['cases']:
+    checks = {'goodput_at_least_minus3_percent': c['changes']['goodput_percent'] >= -3,
+              'write_p99_at_most_plus5_percent': c['changes']['client_p99_percent']['write'] <= 5,
+              'read_p99_at_most_plus5_percent': c['changes']['client_p99_percent'].get('read', 0) <= 5}
+    assert all(checks.values())
+    original_checks.append({'scenario': c['scenario'], 'workers': c['workers'], 'checks': checks})
+(d / 'direct-ordinary-original-acceptance.json').write_text(json.dumps({
+    'protocol': 'direct-ordinary-decision.md', 'all_declared_original_margins_pass': True,
+    'qualification': 'The common final-analysis script also emits current-comparison mixed-write -10% checks. Those do not apply to the original comparison; this record and the campaign supervisor evaluate its unchanged +5% original margin explicitly.',
+    'cases': original_checks}, indent=2) + '\n')
+
+def table(a):
+    rows = ['| Case | Goodput requests/s before → after | Read p99 ms before → after | Write p99 ms before → after |',
+            '| --- | ---: | ---: | ---: |']
+    for c in a['cases']:
+        b, v = c['variants']['before'], c['variants']['after']
+        gp = f"{b['median_goodput']:.3f} → {v['median_goodput']:.3f} ({c['changes']['goodput_percent']:+.2f}%)"
+        def cell(k):
+            if k not in b['median_client_p99_ms']: return '—'
+            return f"{b['median_client_p99_ms'][k]:.3f} → {v['median_client_p99_ms'][k]:.3f} ({c['changes']['client_p99_percent'][k]:+.2f}%)"
+        rows.append(f"| {c['scenario']}/{c['workers']} | {gp} | {cell('read')} | {cell('write')} |")
+    return '\n'.join(rows)
+
+def losses(a, prefix):
+    summary = json.loads((d / (prefix + '-summary.json')).read_text())
+    rows = ['| Case | Goodput paired change range | Read p99 paired change range | Write p99 paired change range |',
+            '| --- | ---: | ---: | ---: |']
+    detail = []
+    for c in a['cases']:
+        ranges = c['paired_range']
+        fmt = lambda pair: ' to '.join(f'{(x-1)*100:+.2f}%' for x in pair)
+        tails = ranges['client_p99_ratio_min_max']
+        rows.append(f"| {c['scenario']}/{c['workers']} | {fmt(ranges['goodput_ratio_min_max'])} | {fmt(tails['read']) if 'read' in tails else '—'} | {fmt(tails['write']) if 'write' in tails else '—'} |")
+        sc = next(x for x in summary['cases'] if (x['scenario'], x['workers']) == (c['scenario'], c['workers']))
+        for pair in c['pairs']:
+            b = next(x for x in sc['variants']['before']['trials'] if x['repetition'] == pair['repetition'])
+            v = next(x for x in sc['variants']['after']['trials'] if x['repetition'] == pair['repetition'])
+            changes = []
+            if pair['goodput_ratio'] < 1:
+                changes.append(f"goodput {b['goodput_successful_per_second']:.3f}→{v['goodput_successful_per_second']:.3f} ({(pair['goodput_ratio']-1)*100:+.2f}%)")
+            for kind, ratio in pair['client_p99_ratio'].items():
+                if ratio > 1:
+                    changes.append(f"{kind} p99 {b['per_kind'][kind]['p99_ms']:.3f}→{v['per_kind'][kind]['p99_ms']:.3f} ms ({(ratio-1)*100:+.2f}%)")
+            if changes:
+                detail.append(f"- {c['scenario']}/{c['workers']} pair {pair['repetition']}: " + '; '.join(changes) + '.')
+    return '\n'.join(rows) + '\n\nEvery losing pair (a pair can lose one metric and improve another):\n\n' + '\n'.join(detail)
+
+text = '''# Write-stall resolution and remaining limits — 2026-10-24
+
+The frozen history-batch candidate passed both prospectively declared ordinary
+campaigns. Its exact tested production source is adopted. The reproduced Linux
+mixed-write regression is reduced to the declared original-baseline tolerance,
+and the full current-version comparison passes its write, read and goodput
+margins. This is a bounded synthetic performance result, not proof of zero
+regression, elimination of intermittent stalls or production capacity. Original
+mixed/8 still has a positive median write-tail difference; see the complete table.
+
+## Mechanism and implementation
+
+The [preceding root-cause investigation](../2026-10-24-mixed-write-root-cause/assessment.md)
+demonstrated that the faster finite read cohort concentrates work, slows sequential
+transaction round trips and amplifies the serialized writer queue. Pending time
+dominates; a separate SQL probe also slows during reads, so the effect is not
+solely one API executor's scheduling. The new controlled interventions reduce
+the amount of read computation and sequential database work exposed to that
+pressure. Their combined ordinary result, rather than an additive attribution
+to each individual change, supports adoption.
+
+- Identical in-flight projections share pure validation/decode and immutable
+  encoded bytes. Bounded blocking computation retains its compute/page permits
+  through cancellation. Every waiter still has independent authorization,
+  generation settlement, fresh caller-local probes and final trusted-time checks.
+- Atomic commits combine disposition and bounded retention operations while
+  preserving exact replay precedence, revision/chain fences and serializable
+  rollback. No schema, pool-size, worker-count, quota or durability change is used.
+- Recently returned writer connections reuse SQLx's mandatory return validation;
+  idle writer connections receive an explicit checkout ping after one second.
+  SQLx's return ping, pending-result/rollback drain and fail-closed error handling
+  remain. Serving and migration pools retain their validation defaults.
+- A single new claim in an existing exact authorization partition writes its
+  current projection, eligible 17-level membership/count nodes and journal in one statement.
+  Missing partitions and existing claims use the required general update case.
+  The fresh-case probe makes no changes when it cannot apply.
+- All history append callers use one range-reserving, ordered batch statement.
+  It reports the first conflicting input event and rolls back the whole range and
+  all inserted rows. Bounded history retention runs in the following projection/
+  journal statement, which sees newly inserted expired rows. This replaces the
+  former per-row helper; no parallel legacy history implementation remains.
+
+Numeric conversion is validated before submitting the history batch, rather
+than row by row after reserving positions. Valid contract behavior is covered by
+parity tests; invalid conversions still refuse without durable mutation. No API,
+SDK, provisioning format or persisted schema changed.
+
+## Ordinary original-baseline comparison
+
+Eight alternating AB/BA pairs per case: 64 complete trials / 64,000 successful
+timed requests. Before is reconstructed original `f074ef9e`; after is ordinary
+candidate `b6d92429`. Criteria set before measurement: median goodput >=−3%,
+write p99 <=+5%, and mixed read p99 <=+5%, independently for each case.
+**All those original-comparison margins pass.**
+
+'''
+text += table(original)
+text += '''
+
+These are medians of eight per-trial measurements, never pooled-request p99.
+The common analysis tool also emits a current-comparison −10% mixed-write check;
+that field is inapplicable to this original comparison. The supervisor and
+[explicit original acceptance record](direct-ordinary-original-acceptance.json)
+evaluate its predefined +5% limit. This distinction does not change either limit.
+
+'''
+text += losses(original, 'direct-ordinary-original')
+text += '''
+
+[Every original pair/trial and extrema](direct-ordinary-original-summary.md) ·
+[raw requests](direct-ordinary-original.json.gz) ·
+[matched handler timings](direct-ordinary-original-final-analysis.json).
+
+## Independent fresh current-version confirmation
+
+Eight new AB/BA pairs of all seven cases: 112 complete trials / 97,024 successful
+timed requests. Before is current ordinary `c864982f`; after is the same frozen
+candidate `b6d92429`. Criteria: mixed-write p99 at least 10% lower at both levels,
+goodput >=−3% in every case, and read p99 <=+5% where present. Write-only tails
+remain reported even though not a separate current-comparison margin.
+**All current-comparison margins pass.**
+
+'''
+text += table(current) + '\n\n' + losses(current, 'direct-ordinary-confirmation')
+text += '''
+
+[Every current pair/trial and extrema](direct-ordinary-confirmation-summary.md) ·
+[raw requests](direct-ordinary-confirmation.json.gz) ·
+[all current margins and handler joins](direct-ordinary-confirmation-final-analysis.json).
+
+Every trial passed health, admission count, identical replay, divergent replay
+refusal, restart and snapshot-preflight checks. Each slow-body trial held 32
+pending writes and observed 488 expected overload refusals; its 64 timed reads
+succeeded. Overload refusals are separate from timed-request success accounting.
+
+## Rejected experiments and the screening correction
+
+Earlier failed gates remain failures. No trial or outlier was dropped, and no
+timing is pooled across these different candidate, instrumentation or client
+campaigns. Paired reports have complete paired/per-trial summaries; single-variant
+diagnostics retain each raw trial and their decision records.
+
+| Intervention | Complete trials / timed requests | Disposition |
+| --- | ---: | --- |
+| Stall observer | 16 / 16,000 | Some new pauses overlap high host steal; does not explain all pauses. |
+| Initial history round-trip reduction | 52 / 52,000 | Current mixed-write margins failed; reverted. |
+| Shared encoded read result | 84 / 84,000 | Current passed; original mixed-write p99 +26.45%/+25.09%; failed. |
+| Bounded read computation | 72 / 72,000 | Current passed; original +29.92%/+28.17%; failed. |
+| Runtime I/O cadence 1 | 8 / 8,000 | Profile mutation screen failed; no policy adopted. |
+| Client CPU affinity | 8 / 8,000 | Profile screen failed; ordinary affinity unchanged. |
+| Atomic batching with shared reads | 84 / 84,000 | Current passed; original +12.23%/+11.55%; failed. |
+| Two-worker interaction | 8 / 8,000 | Profile screen failed; default four workers retained. |
+| Writer connection reuse | 84 / 84,000 | Current passed; original +18.47%/+7.82%; failed. |
+| Fresh projection interaction | 12 / 12,000 | Mutation screen failed; no ordinary campaign. |
+| History batch, streamed profiler | 12 / 12,000 | Mutation screen −16.20%/−8.00%; failed the 10%-at-both rule. |
+| History batch, matched buffered profiler | 24 / 24,000 | Mutation screen −8.32%/−22.97%; failed the same rule. |
+| Direct ordinary original comparison | 64 / 64,000 | Passed unchanged original margins. |
+| Fresh ordinary current confirmation | 112 / 97,024 | Passed unchanged current margins. |
+
+The 10% internal per-phase profiling screen had prevented any ordinary test of
+the history candidate. Before seeing its ordinary results, commit `b9cdf22`
+[explicitly changed that screening decision](direct-ordinary-decision.md): test
+the already frozen, correctness-checked candidate directly against the original
+and then current ordinary binaries. The end-to-end margins were unchanged.
+Production store changes stayed reverted during those measurements and were
+restored only after both passed. This is a disclosed decision correction, not
+retroactive acceptance of failed profiles or a claim that their pauses are solved.
+
+The profiling emitter itself had an avoidable measurement cost: displaying a
+JSON Value directly through unbuffered stderr made 78,000 writes for 1,000 probe
+events, versus 2,000 after buffering each line. Both sides of the corrected
+profile comparison use the same fix. Ordinary telemetry already buffers lines,
+and rebuilding that correction left the ordinary executable byte-identical.
+The syscall probe is not an application performance measurement or proof of the
+cause of a specific pause.
+
+The first buffered candidate copy was accidentally the control executable because
+two source checkouts shared a Cargo output path. SHA verification refused it
+before any timed request. The failed status/log/copy identity remain; selective
+scratch package cleanup and a forced candidate rebuild produced distinct,
+source-verified binaries. No identical-binary trial is counted as measurement.
+
+## Outliers and limits of attribution
+
+The stall observer links two new roughly 231/155 ms pauses with approximately
+59.5%/46.2% host steal in their intervals, without observed memory reclaim or
+cgroup CPU throttling. That is evidence about those intervals, not a blanket
+environmental explanation for the reproduced regression.
+
+The streamed history profile retained a 113.976 ms mutation, mostly pending,
+including 105.512 ms in the projection/journal phase while maximum recorded SQL
+execution was below 6 ms. Its sampled host steal was only 1.33%, with no observed
+throttle/reclaim/major-fault delta and a 142.685 ms sampling gap. Its lower-level
+cause remains unestablished; neither host steal nor database locks are asserted.
+See [that stall analysis](history-batch-diagnostic-stall-analysis.json.gz).
+
+All losing ordinary pairs above remain material. Finite eight-pair median margins
+do not establish equivalence or eliminate tail risk. Ordinary campaigns lack
+subphase/OS instrumentation for attributing their individual pauses. The original
+macOS 571.192 ms write/8 and 188.862 ms mixed/8 observations remain in their
+original bundle and remain unattributed. Linux results are not retroactive
+explanations of those specific events.
+
+## Conditions and correctness
+
+Both ordinary sides were built on this Linux x86_64 machine with Rust/Cargo
+1.97.1, release/locked, build-override strip=none and no injected flags. Each fresh
+disposable PostgreSQL 18.6 Alpine database used 256 genuinely provisioned seed
+claims, ANALYZE, a fixed 64-row page, 32 core warmup reads and disabled disposable
+automatic maintenance. Native ordinary cases add one warmup GET per worker and
+consume full response bodies. Slow-body uses the established socket fixture on
+both sides. Four CPU quota, default four API workers/cadence61, two bounded compute
+slots for the candidate, three writer connections and existing page limits are
+unchanged. No build, heavy check or competing campaign overlaps these timings.
+Native requests have exactly one outgoing attempt and are joined to sanitized
+server telemetry by request ID. Rounded handler time excludes final network body
+consumption and is not an additive percentile decomposition.
+
+The accepted production bytes passed 494 affected Rust tests: 344 API/service
+unit tests, 83 service integration tests and 67 real PostgreSQL semantic tests.
+Unchanged suites were not repeated merely to inflate counts. New coverage checks
+killed recent/idle writer sessions; cancellation retaining pool capacity through
+return validation; fresh projection parity across 36 purpose/state/confidential/
+timestamp cases; general-update fallback and whole-transaction rollback; retained
+history visibility in every projection path; exact duplicate refusal, ordered
+positions and reservation rollback. Existing overflow, concurrent initialization,
+replay precedence, authorization, revocation, cancellation and publication tests
+remain applicable. Affected all-targets Clippy, formatting and ordinary/profile
+release builds passed. The buffered profiler's two release timing tests also pass.
+Failed intermediate compiler, SQL-cast, lint and build-cache attempts are retained.
+
+Exact source and rebuilt binary identity are recorded in
+[the adoption record](direct-ordinary-source-disposition.json); this does not
+substitute compile success for the actual frozen-binary runtime campaigns.
+
+## Security, CI and deployment
+
+The concrete remote audit finding was reviewed separately from API performance.
+The [dated crypto-bigint exposure review](../../../audit/2026-10-24-crypto-bigint-public-verification.md)
+documents a narrow exception for public OIDC ECDSA signature verification. The
+underlying crypto-bigint 0.5.5 is **not patched**. Its exact eight-package reverse
+dependency closure, checksums and edges are guarded before both local and CI
+audits, with nine negative/positive tests. New consumers or graph changes fail
+closed; future secret arithmetic requires renewed review. A compatible fixed
+upstream dependency remains preferable. This is not a blanket clean-audit claim.
+
+The profiler CI command clears CARGO_ENCODED_RUSTFLAGS before release/locked
+compilation, matching the local gate. Actual remote CI observations are in
+`direct-ordinary-remote-ci-observation.json`; queued jobs are not success evidence.
+The PR body and final delivery identify the latest reviewed source and run.
+No merge, signed application release or deployment was performed.
+
+Earlier non-destructive deployment preparation remains documented in the
+[delivery accounting](../2026-10-24-debt-followup/deployment-accounting.md).
+Remaining requirements are a selected target/access route, current source-bound
+successful verification and reviewed signed image, genuine operator-provisioned
+configuration and credentials, TLS/edge and least-privilege checks, backup/restore,
+restart/admission and operational evidence, and rollout authorization. Historical
+admission packets do not admit this new source. Synthetic loopback PostgreSQL on
+tmpfs does not establish production capacity; representative deployed load and
+recovery objectives still need measurement.
+
+## Complete accounting and portable evidence
+
+'''
+text += f"This continuation retains **{account['complete_trials']:,} complete trials / {account['successful_timed_requests']:,} successful timed requests**, accounting only; their timings are not pooled. The earlier sealed root-cause dossier's 314 trials / 297,152 requests are separate. Preflight refusals with no timed requests and intermediate failed checks remain in the logs.\n\n"
+text += '| Raw report | Complete trials | Successful timed requests |\n| --- | ---: | ---: |\n'
+for item in account['reports']:
+    text += f"| [{item['file']}]({item['file']}) | {item['trials']} | {item['successful']:,} |\n"
+text += '\n[Evidence verification and reproduction](README.md) · [payload provenance](payload-provenance.json) · [source identities](git-source-identities.json) · [campaign accounting](campaign-accounting.json). Historical records and prospective protocols remain byte-for-byte unchanged.\n'
+out = d / 'assessment.md'
+assert not out.exists()
+out.write_text(text)
+print(out)

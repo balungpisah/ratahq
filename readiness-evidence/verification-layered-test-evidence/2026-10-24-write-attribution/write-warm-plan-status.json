@@ -1,0 +1,36 @@
+{
+  "started_at": "2026-10-24T01:04:47.599092+00:00",
+  "pid": 192109,
+  "checks": [
+    {
+      "name": "warm-plan-validation",
+      "command": [
+        "/workspace/scratch/write-measurement-venv/bin/python",
+        "scripts/production-consumer/profile-concurrency.py",
+        "--candidate",
+        "/workspace/scratch/write-profile-binaries/candidate-profile",
+        "--cases",
+        "write:32",
+        "--requests",
+        "2000",
+        "--repetitions",
+        "1",
+        "--stable-statistics",
+        "--seed-claims",
+        "256",
+        "--analyze-after-writes",
+        "500",
+        "--output",
+        "/workspace/scratch/write-warm-plan-validation.json",
+        "--build-settings",
+        "Current3 cbc9a profile; 256 analyzed seeds; no autovacuum; repeated receipt plan before/after500 writes; all checks retained"
+      ],
+      "started_at": "2026-10-24T01:04:47.599107+00:00",
+      "state": "completed",
+      "child_pid": 192110,
+      "returncode": 0,
+      "finished_at": "2026-10-24T01:05:10.882777+00:00"
+    }
+  ],
+  "finished_at": "2026-10-24T01:05:10.883016+00:00"
+}

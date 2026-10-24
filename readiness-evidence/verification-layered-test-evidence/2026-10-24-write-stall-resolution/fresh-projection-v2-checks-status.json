@@ -1,0 +1,92 @@
+{
+  "started_at": "2026-10-24T08:26:09.694190+00:00",
+  "source_commit": "bd5cb16aeda034c15991dde0e0994d4402a307de",
+  "checks": [
+    {
+      "name": "format",
+      "command": [
+        "cargo",
+        "fmt",
+        "--all",
+        "--",
+        "--check"
+      ],
+      "started_at": "2026-10-24T08:26:09.696352+00:00",
+      "state": "completed",
+      "pid": 473707,
+      "returncode": 0,
+      "finished_at": "2026-10-24T08:26:10.888821+00:00"
+    },
+    {
+      "name": "postgres-tests",
+      "command": [
+        "bash",
+        "/workspace/ratahq/scripts/production-consumer/postgres-gate.sh"
+      ],
+      "started_at": "2026-10-24T08:26:10.889162+00:00",
+      "state": "completed",
+      "pid": 473718,
+      "returncode": 0,
+      "finished_at": "2026-10-24T08:27:11.276322+00:00"
+    },
+    {
+      "name": "clippy",
+      "command": [
+        "cargo",
+        "clippy",
+        "--locked",
+        "-p",
+        "ratahq-store-postgres",
+        "-p",
+        "ratahq-service",
+        "-p",
+        "ratahq-api",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "started_at": "2026-10-24T08:27:11.276715+00:00",
+      "state": "completed",
+      "pid": 475756,
+      "returncode": 0,
+      "finished_at": "2026-10-24T08:27:18.798868+00:00"
+    },
+    {
+      "name": "ordinary-release",
+      "command": [
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "-p",
+        "ratahq-api"
+      ],
+      "started_at": "2026-10-24T08:27:18.799247+00:00",
+      "state": "completed",
+      "pid": 475846,
+      "returncode": 0,
+      "finished_at": "2026-10-24T08:28:15.413141+00:00"
+    },
+    {
+      "name": "profile-release",
+      "command": [
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "-p",
+        "ratahq-api"
+      ],
+      "started_at": "2026-10-24T08:28:15.450332+00:00",
+      "state": "completed",
+      "pid": 476032,
+      "returncode": 0,
+      "finished_at": "2026-10-24T08:29:22.365829+00:00"
+    }
+  ],
+  "ordinary-release_sha256": "68c00e64003957beb6ea106b822760a255575df16ce2e94b588415aabad1c9c0",
+  "profile-release_sha256": "3a0dcac665a124103fffc5371c4c49ca3330c1524113dad0dcc2682d3a7ada1c",
+  "finished_at": "2026-10-24T08:29:22.405760+00:00",
+  "ordinary_binary_sha256": "68c00e64003957beb6ea106b822760a255575df16ce2e94b588415aabad1c9c0"
+}

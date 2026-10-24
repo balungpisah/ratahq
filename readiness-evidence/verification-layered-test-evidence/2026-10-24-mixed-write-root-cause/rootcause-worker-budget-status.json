@@ -1,0 +1,28 @@
+{
+  "started_at": "2026-10-24T03:08:16.916016+00:00",
+  "command": [
+    "/workspace/scratch/write-measurement-venv/bin/python",
+    "/workspace/scratch/benchmark-worker-budget.py",
+    "--candidate",
+    "/workspace/scratch/write-profile-binaries/current-3-ordinary",
+    "--cases",
+    "read:8,read:32,write:32,mix:8,mix:32",
+    "--requests",
+    "1000",
+    "--repetitions",
+    "4",
+    "--stable-statistics",
+    "--seed-claims",
+    "256",
+    "--read-limit",
+    "64",
+    "--output",
+    "/workspace/scratch/rootcause-worker-budget.json",
+    "--build-settings",
+    "Same ordinary20511 binary; only API TOKIO_WORKER_THREADS balanced4,2,2,4; machine shared4CPU quota; same default61 event interval and writer3; analyzed256seed fixed64row; no concurrent builds"
+  ],
+  "state": "completed",
+  "pid": 264723,
+  "returncode": 0,
+  "finished_at": "2026-10-24T03:10:54.171675+00:00"
+}

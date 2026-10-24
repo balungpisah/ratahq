@@ -1,0 +1,23 @@
+import gzip, hashlib, json, tarfile
+from pathlib import Path
+root = Path('/workspace/ratahq')
+scratch = Path('/workspace/scratch')
+name = 'ratahq-mixed-write-root-cause-evidence-20261024'
+dest = scratch / (name + '.tar.gz')
+evidence = root / 'readiness-evidence/verification-layered-test-evidence/2026-10-24-mixed-write-root-cause'
+paths = sorted(path for path in evidence.rglob('*') if path.is_file())
+paths += [root / 'docs/performance-measurement.md', root / 'scripts/production-consumer/benchmark-concurrency.py',
+          root / 'scripts/production-consumer/profile-concurrency.py', root / 'scripts/production-consumer/test_profile_concurrency.py', root / 'scripts/requirements.txt']
+with dest.open('wb') as raw:
+    with gzip.GzipFile(filename='', fileobj=raw, mode='wb', mtime=0) as compressed:
+        with tarfile.open(fileobj=compressed, mode='w') as archive:
+            for path in paths:
+                info = archive.gettarinfo(str(path), name + '/' + str(path.relative_to(root)))
+                info.mtime = 0
+                info.uid = info.gid = 0
+                info.uname = info.gname = ''
+                with path.open('rb') as source:
+                    archive.addfile(info, source)
+digest = hashlib.sha256(dest.read_bytes()).hexdigest()
+dest.with_name(dest.name + '.sha256').write_text(digest + '  ' + dest.name + '\n')
+print(json.dumps({'file': str(dest), 'sha256': digest, 'bytes': dest.stat().st_size, 'members': len(paths)}, indent=2))

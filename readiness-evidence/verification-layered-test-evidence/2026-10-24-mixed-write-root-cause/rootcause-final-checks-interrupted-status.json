@@ -1,0 +1,37 @@
+{
+  "started_at": "2026-10-24T04:46:49.539597+00:00",
+  "source_commit": "0398892004619a10b3421c7eeb72172c30de5db9",
+  "checks": [
+    {
+      "name": "format",
+      "command": [
+        "cargo",
+        "fmt",
+        "--all",
+        "--",
+        "--check"
+      ],
+      "started_at": "2026-10-24T04:46:49.542143+00:00",
+      "state": "completed",
+      "pid": 341240,
+      "returncode": 0,
+      "finished_at": "2026-10-24T04:46:50.784586+00:00"
+    },
+    {
+      "name": "tests",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "ratahq-service",
+        "-p",
+        "ratahq-api",
+        "--lib"
+      ],
+      "started_at": "2026-10-24T04:46:50.784911+00:00",
+      "state": "running",
+      "pid": 341251
+    }
+  ]
+}

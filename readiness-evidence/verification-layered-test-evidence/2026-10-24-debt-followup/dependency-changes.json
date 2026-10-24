@@ -1,0 +1,83 @@
+{
+  "version_changes": [
+    {
+      "package": "ctutils",
+      "before": [
+        "0.4.2"
+      ],
+      "after": [
+        "0.4.4"
+      ]
+    },
+    {
+      "package": "rustls",
+      "before": [
+        "0.23.45"
+      ],
+      "after": [
+        "0.23.46"
+      ]
+    },
+    {
+      "package": "rustls-webpki",
+      "before": [
+        "0.103.15"
+      ],
+      "after": [
+        "0.103.16"
+      ]
+    },
+    {
+      "package": "tokio",
+      "before": [
+        "1.53.1"
+      ],
+      "after": [
+        "1.53.3"
+      ]
+    },
+    {
+      "package": "webpki-roots",
+      "before": [
+        "1.0.9"
+      ],
+      "after": [
+        "1.0.10"
+      ]
+    }
+  ],
+  "unchanged_version_dependency_edge_changes": [
+    {
+      "package": "errno",
+      "version": "0.3.14",
+      "before": [
+        "libc",
+        "windows-sys 0.61.2"
+      ],
+      "after": [
+        "libc",
+        "windows-sys 0.52.0"
+      ]
+    },
+    {
+      "package": "quinn-udp",
+      "version": "0.5.15",
+      "before": [
+        "cfg_aliases",
+        "libc",
+        "once_cell",
+        "socket2",
+        "tracing",
+        "windows-sys 0.61.2"
+      ],
+      "after": [
+        "cfg_aliases",
+        "libc",
+        "once_cell",
+        "socket2",
+        "tracing",
+        "windows-sys 0.52.0"
+      ]
+    }
+  ]
+}

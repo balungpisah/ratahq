@@ -1,0 +1,67 @@
+"""Verify restored production bytes and remaining scoped checks after timing."""
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+
+r = Path('/workspace/ratahq')
+s = Path('/workspace/scratch')
+now = lambda: datetime.datetime.now(datetime.timezone.utc).isoformat()
+campaign = json.loads((s / 'direct-ordinary-campaigns-status.json').read_text())
+assert campaign.get('finished_at') and len(campaign['stages']) == 2
+assert all(x.get('criteria_pass') for x in campaign['stages'])
+# a7 contains precisely the correctness-tested 9b runtime plus the corrected
+# opt-in emitter. Compare the entire tracked engine tree, not a chosen file set.
+subprocess.run(['git', 'diff', '--exit-code', 'a7ca6e6', '--', 'engine'], cwd=r, check=True)
+binary = r / 'engine/target/release/ratahq-api'
+digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+assert digest == campaign['verified_binaries']['rootcause-binaries/buffered-profiler-ordinary']
+for path, expected in campaign['verified_binaries'].items():
+    assert hashlib.sha256((s / path).read_bytes()).hexdigest() == expected
+paths = subprocess.check_output(['git', 'ls-files', '-z', 'engine'], cwd=r).decode().split('\0')
+record = {
+    'observed_at': now(),
+    'adoption_commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=r, text=True).strip(),
+    'candidate_runtime_commit': '9b14db63edc7918d3206fb59d795f9fd451f053a',
+    'matched_engine_source_commit': 'a7ca6e6ac648ce7a857278ae0784872f710fc23e',
+    'exact_tested_source_restored': True,
+    'ordinary_binary_sha256': digest,
+    'qualification': 'Entire tracked engine tree equals a7 (9b production plus cfg-only buffered profiler). The existing ordinary build and frozen measured candidate are byte-identical. No rebuild or repeat runtime test is claimed or required for unchanged source. Previous affected tests, exact-byte builds and both fresh ordinary campaigns apply.',
+    'engine_files_sha256': {p: hashlib.sha256((r / p).read_bytes()).hexdigest() for p in paths if p},
+    'checks': [],
+}
+out = s / 'direct-ordinary-source-disposition.json'
+assert not out.exists()
+def save(): out.write_text(json.dumps(record, indent=2) + '\n')
+env = os.environ.copy()
+for key in ('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS'): env.pop(key, None)
+env.update(PATH='/workspace/scratch/debt-audit/bin:/workspace/.ratahq-env/cargo/bin:' + env['PATH'],
+           CARGO_HOME='/workspace/.ratahq-env/cargo', RUSTUP_HOME='/workspace/.ratahq-env/rustup',
+           CARGO_INCREMENTAL='0', CARGO_BUILD_JOBS='2', CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP='none')
+commands = [
+    ('format', ['cargo', 'fmt', '--all', '--', '--check'], r / 'engine'),
+    ('security-graph', ['python3', 'scripts/security/check_crypto_bigint_exposure.py'], r),
+    ('security-tests', ['python3', '-m', 'unittest', 'discover', '-s', 'scripts/security', '-p', 'test_*.py'], r),
+    ('engine-audit', ['cargo', 'audit', '-f', 'engine/Cargo.lock'], r),
+    ('oracle-audit', ['cargo', 'audit', '-f', 'experiments/standing-propagation-oracle/Cargo.lock'], r),
+]
+for name, command, cwd in commands:
+    entry = {'name': name, 'command': command, 'cwd': str(cwd), 'started_at': now(), 'state': 'running'}
+    record['checks'].append(entry)
+    save()
+    print('START ' + name, flush=True)
+    with (s / ('direct-ordinary-' + name + '.log')).open('w') as log:
+        p = subprocess.Popen(command, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT)
+        entry['pid'] = p.pid
+        save()
+        code = p.wait()
+    entry.update(returncode=code, state='completed', finished_at=now())
+    save()
+    print('END ' + name + ' ' + str(code), flush=True)
+    if code: break
+record['finished_at'] = now()
+record['all_scoped_checks_pass'] = len(record['checks']) == len(commands) and all(x.get('returncode') == 0 for x in record['checks'])
+save()
+raise SystemExit(0 if record['all_scoped_checks_pass'] else 1)

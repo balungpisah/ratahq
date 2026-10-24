@@ -1,0 +1,38 @@
+{
+  "started_at": "2026-10-24T02:01:17.075040+00:00",
+  "pid": 237917,
+  "checks": [
+    {
+      "name": "write-read-yield-experiment",
+      "command": [
+        "/workspace/scratch/write-measurement-venv/bin/python",
+        "scripts/production-consumer/benchmark-concurrency.py",
+        "--before",
+        "/workspace/scratch/write-profile-binaries/current-3-ordinary",
+        "--after",
+        "/workspace/scratch/write-profile-binaries/candidate-read-yield-settled-ordinary",
+        "--cases",
+        "read:8,read:32,mix:8,mix:32",
+        "--requests",
+        "1000",
+        "--repetitions",
+        "4",
+        "--stable-statistics",
+        "--seed-claims",
+        "256",
+        "--read-limit",
+        "64",
+        "--output",
+        "/workspace/scratch/write-read-yield-experiment.json",
+        "--build-settings",
+        "Matched ordinary Rust1.97.1 release locked no Rust flags; only one cooperative yield after Passport catch-up, before fresh authorization; source restored; analyzed256 seeds fixed64row pages; no competing builds"
+      ],
+      "started_at": "2026-10-24T02:01:17.075055+00:00",
+      "state": "completed",
+      "child_pid": 237918,
+      "returncode": 0,
+      "finished_at": "2026-10-24T02:05:05.323788+00:00"
+    }
+  ],
+  "finished_at": "2026-10-24T02:05:05.324318+00:00"
+}

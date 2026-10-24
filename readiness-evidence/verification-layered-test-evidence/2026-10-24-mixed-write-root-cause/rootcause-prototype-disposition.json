@@ -1,0 +1,20 @@
+{
+  "observed_at": "2026-10-24T04:50:54.834337+00:00",
+  "decision": "revert",
+  "source_commit_before_revert": "69e045512fa48b36613c37df02ce591cfa088675",
+  "revert_commits": [
+    "248880b",
+    "0398892"
+  ],
+  "final_source_commit": "0398892004619a10b3421c7eeb72172c30de5db9",
+  "reason": "Fresh native confirmation mix8 write p99 improved 8.31%, below required 10%; mix32 improved 23.90%. Mixed8 paired losses +112.06%/+103.73% retained, including after-read pauses. Earlier Python read-tail gates also failed.",
+  "original_baseline_write_p99_change_percent": {
+    "mix8": 37.39788656273206,
+    "mix32": 41.62954921820889
+  },
+  "production_changes_retained": "Opt-in API queue/wake and PostgreSQL transaction diagnostics, sanitized Linux/SQL observer and its CI collector tests. No read-sharing, resource-count, cadence, worker-budget, discard-logging or SQL-plan policy prototype adopted.",
+  "final_verification": "rootcause-final-checks-status.json; intermediate interrupted and ENOSPC attempts retained separately. Final binary hash and comparison with retained current are recorded there.",
+  "performance_closure": false,
+  "permission_blocker": false,
+  "remaining_independent_ci_blocker": "RUSTSEC-2026-0387 in shell OIDC EC dependency family; no audit waiver."
+}

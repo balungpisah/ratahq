@@ -9,6 +9,10 @@ migrations use --after (or --candidate). One synthetic offline fixture is shared
 trial DB; no real credentials or data are accepted. HTTP is direct loopback (no
 TLS/edge). Compiler/build flags cannot be recovered from binaries: record them
 with --build-settings. Live trials are deliberately not part of --self-test.
+Use --arrival-rate with explicit ordinary --cases to compare equal request
+arrival rates; scheduled latency includes client backlog as well as HTTP time.
+Use --stable-statistics to analyze the seeded fixture and disable automatic
+maintenance on its disposable PostgreSQL server during a controlled campaign.
 """
 from __future__ import annotations
 
@@ -383,24 +387,34 @@ def summarize(rows, wall):
             "goodput_successful_per_second": successful / wall, "per_kind": kinds, "raw": rows}
 
 
-def load(client, clients, count, scenario, bootstrap, template):
+def load(client, clients, count, scenario, bootstrap, template, arrival_rate=None, read_limit=200):
+    require(arrival_rate is None or (math.isfinite(arrival_rate) and arrival_rate > 0),
+            "arrival rate must be finite and positive")
     barrier = threading.Barrier(len(clients) + 1, timeout=40)
-    path = STRESS.passport_path(bootstrap, bootstrap["demo_subject_handle"])
+    path = STRESS.passport_path(bootstrap, bootstrap["demo_subject_handle"], read_limit)
 
     def worker(index):
         c = clients[index]
         rows, examples, omitted = [], [], 0
         barrier.wait()
         for i in range(index, count, len(clients)):
+            if arrival_rate is not None:
+                scheduled = start + i / arrival_rate
+                time.sleep(max(0, scheduled - time.perf_counter()))
+                issued = time.perf_counter()
             write = scenario == "write" or (scenario == "mix" and i % 2 == 1)
             if write:
                 key = f"benchmark-write-{i:012d}"
                 body = dict(template, receipt=key, contest_path=f"demo://benchmark/{key}")
-                status, _, elapsed = c.request("POST", WRITE, body, STRESS.claim_headers(bootstrap, key))
+                status, data, elapsed = c.request("POST", WRITE, body, STRESS.claim_headers(bootstrap, key))
             else:
-                status, _, elapsed = c.request("GET", path)
+                status, data, elapsed = c.request("GET", path)
             rows.append({"index": i, "worker": index, "kind": "write" if write else "read",
-                         "status": status, "seconds": elapsed})
+                         "status": status, "seconds": elapsed, "response_bytes": len(data)})
+            if arrival_rate is not None:
+                rows[-1].update(scheduled_seconds=i / arrival_rate,
+                                start_delay_seconds=max(0, issued - scheduled),
+                                scheduled_latency_seconds=time.perf_counter() - scheduled)
             if status != 200:
                 if len(examples) < WORKER_DIAGNOSTICS:
                     examples.append({"index": i, "worker": index, "kind": rows[-1]["kind"],
@@ -417,6 +431,16 @@ def load(client, clients, count, scenario, bootstrap, template):
         rows = [row for worker_rows, _, _ in results for row in worker_rows]
         wall = time.perf_counter() - start
     result = summarize(sorted(rows, key=lambda r: r["index"]), wall)
+    if arrival_rate is not None:
+        # Include client-side backlog: otherwise a late worker silently lowers the
+        # offered rate and conceals queueing (coordinated omission).
+        result["paced"] = {"arrival_rate_per_second": arrival_rate,
+            "per_kind": {kind: {
+                **{f"p{p}_scheduled_ms": percentile(
+                    [r["scheduled_latency_seconds"] * 1000 for r in rows if r["kind"] == kind], p / 100)
+                   for p in (50, 95, 99)},
+                "max_start_delay_ms": max(r["start_delay_seconds"] * 1000 for r in rows if r["kind"] == kind)}
+                for kind in sorted({r["kind"] for r in rows})}}
     examples = sorted((example for _, worker_examples, _ in results for example in worker_examples),
                       key=lambda example: example["index"])
     result["diagnostics"] = {
@@ -484,14 +508,15 @@ GRANT EXECUTE ON FUNCTION contribution_partition_id(TEXT,TEXT,TEXT,TEXT,TEXT), c
 
 
 @contextmanager
-def postgres():
+def postgres(stable_statistics=False):
     identity = uuid.uuid4().hex
     name = "ratahq-benchmark-" + identity
     try:
+        maintenance = ["-c", "autovacuum=off"] if stable_statistics else []
         run(["docker", "run", "-d", "--name", name, "--label", f"{LABEL}={identity}",
              "--publish", "127.0.0.1::5432", "--tmpfs", "/var/lib/postgresql:rw",
              "-e", f"POSTGRES_PASSWORD={ADMIN_PASSWORD}", IMAGE,
-             "-c", "max_pred_locks_per_transaction=256"], timeout=300)
+             "-c", "max_pred_locks_per_transaction=256", *maintenance], timeout=300)
         endpoint = run(["docker", "port", name, "5432/tcp"]).strip()
         require(endpoint.startswith("127.0.0.1:") and "\n" not in endpoint, "non-loopback PostgreSQL mapping")
         for _ in range(90):
@@ -532,7 +557,7 @@ def executor_thread_index():
     return int(suffix) if suffix.isdigit() else None
 
 
-def slow_case(client, bootstrap, pid, expected_write_slots=None, partial=None):
+def slow_case(client, bootstrap, pid, expected_write_slots=None, partial=None, read_limit=200):
     # `partial` receives evidence as it is produced, so a failed check keeps it.
     partial = {} if partial is None else partial
     sockets = []
@@ -587,9 +612,9 @@ def slow_case(client, bootstrap, pid, expected_write_slots=None, partial=None):
                 c = object.__new__(Client)
                 c.conn, c.token = conn, client.token
                 try:
-                    status, _, elapsed = c.request("GET", STRESS.passport_path(bootstrap, bootstrap["demo_subject_handle"]))
+                    status, data, elapsed = c.request("GET", STRESS.passport_path(bootstrap, bootstrap["demo_subject_handle"], read_limit))
                     row = {"index": i, "kind": "read", "status": status, "seconds": elapsed,
-                           "executor_thread": executor_thread_index()}
+                           "executor_thread": executor_thread_index(), "response_bytes": len(data)}
                     return (row, c.diagnostic) if status != 200 else (row, None)
                 finally:
                     conn.close()
@@ -690,7 +715,8 @@ def spawn(binary, env, events, generation):
 
 
 def trial(binary, after, container, endpoint, directory, bootstrap, port, number, scenario, workers, count, template,
-          expected_write_slots=None, record=None, checkpoint=lambda: None):
+          expected_write_slots=None, record=None, checkpoint=lambda: None, arrival_rate=None,
+          stable_statistics=False, seed_claims=64, read_limit=200):
     record = {} if record is None else record
     events = ServerEvents()
 
@@ -759,7 +785,7 @@ def trial(binary, after, container, endpoint, directory, bootstrap, port, number
             demo = client("demo_credential")
             demo.exchange_token()
             replay = None
-            for i in range(64):
+            for i in range(seed_claims):
                 key = f"benchmark-seed--{i:012d}"
                 body = dict(template, receipt=key, contest_path=f"demo://benchmark/{key}")
                 headers = STRESS.claim_headers(bootstrap, key)
@@ -768,14 +794,18 @@ def trial(binary, after, container, endpoint, directory, bootstrap, port, number
                 title = data.get("title") if isinstance(data, dict) else None
                 require(status == 200, f"seed status {status} type={problem} title={title}")
                 replay = body, headers, data
+            if stable_statistics:
+                # Fixture administration, outside timing and outside the serving
+                # role. Invalidate plans retained from empty bootstrap tables.
+                sql(container, db, "ANALYZE;")
             for _ in range(32):
-                status, _, _ = demo.request("GET", STRESS.passport_path(bootstrap, bootstrap["demo_subject_handle"]))
+                status, _, _ = demo.request("GET", STRESS.passport_path(bootstrap, bootstrap["demo_subject_handle"], read_limit))
                 require(status == 200, f"warmup status {status}")
             before_metrics = work_metrics(demo)
             safe_checkpoint(checkpoint)
             if scenario == "slow-body":
                 enter("timed-load")
-                record.update(slow_case(demo, bootstrap, processes[-1].pid, expected_write_slots, record))
+                record.update(slow_case(demo, bootstrap, processes[-1].pid, expected_write_slots, record, read_limit))
                 writes = 0
             else:
                 clients = [client("demo_credential") for _ in range(workers)]
@@ -784,14 +814,14 @@ def trial(binary, after, container, endpoint, directory, bootstrap, port, number
                     c.conn.connect()  # Independent connections prepared outside timing.
                 enter("timed-load")
                 with Monitor(processes[-1].pid) as monitor:
-                    record.update(load(demo, clients, count, scenario, bootstrap, template))
+                    record.update(load(demo, clients, count, scenario, bootstrap, template, arrival_rate, read_limit))
                 record["resources"] = monitor.result
                 writes = sum(r["kind"] == "write" and r["status"] == 200 for r in record["raw"])
             safe_checkpoint(checkpoint)
             enter("verification")
             record["work_metrics_delta"] = {key: value - before_metrics.get(key, 0)
                                             for key, value in work_metrics(demo).items()}
-            record["checks"] = verify(demo, bootstrap, 64 + writes, replay)
+            record["checks"] = verify(demo, bootstrap, seed_claims + writes, replay)
             record["snapshot_preflight"] = json.loads(sql(container, db,
                 (ROOT / "scripts/production-consumer/snapshot-capacity-preflight.sql").read_text()))
             require(record["snapshot_preflight"]["snapshot_rows"] == 1, "expected one service snapshot")
@@ -822,7 +852,7 @@ def trial(binary, after, container, endpoint, directory, bootstrap, port, number
             processes.append(spawn(binary, env, events, "restart"))
             wait_ready(processes[-1], port)
             record["restart_ready_seconds"] = time.perf_counter() - started
-            record["restart_checks"] = verify(demo, bootstrap, 64 + writes, replay)
+            record["restart_checks"] = verify(demo, bootstrap, seed_claims + writes, replay)
             record["healthy_ok"] = scenario == "slow-body" or record["successful"] == count
             safe_checkpoint(checkpoint)
         return record
@@ -838,6 +868,14 @@ def parser():
     p.add_argument("--write-slots", type=int, default=32, help="expected held writes in candidate slow-body check")
     p.add_argument("--output", type=Path)
     p.add_argument("--requests", type=int, default=1000)
+    p.add_argument("--arrival-rate", type=float,
+                   help="requests/s scheduled at a fixed rate; report latency from scheduled arrival including backlog")
+    p.add_argument("--stable-statistics", action="store_true",
+                   help="ANALYZE seeded fixture before warmup; disable autovacuum on disposable benchmark PostgreSQL")
+    p.add_argument("--seed-claims", type=int, default=64,
+                   help="claims installed before warmup/timing; increase explicitly for a warm-ledger comparison")
+    p.add_argument("--read-limit", type=int, default=200,
+                   help="Passport page size for timed and warmup reads; seed at least this many to hold page size constant")
     p.add_argument("--repetitions", type=int, default=4)
     p.add_argument("--workers", default="8,32")
     p.add_argument("--cases", help="optional ordered scenario:workers pairs, e.g. write:64,mix:8")
@@ -1000,6 +1038,33 @@ def self_test():
             and all(sum(example["worker"] == worker for example in examples) == WORKER_DIAGNOSTICS
                     for worker in range(4)), "per-worker example bounds")
     require(secret not in json.dumps(loaded), "load diagnostics leaked a response string")
+    # A deliberately slow connection must retain its scheduled arrivals and
+    # report backlog instead of hiding it by reducing the offered rate.
+    class BackloggedClient:
+        diagnostic = None
+
+        def request(self, *_):
+            time.sleep(.01)
+            return 200, b"", .01
+
+    paced = load(None, [BackloggedClient(), BackloggedClient()], 8, "mix", bootstrap,
+                 {"subject": "0" * 32}, arrival_rate=1000)
+    require(paced["successful"] == 8 and len(paced["raw"]) == 8, "paced request lost")
+    require([r["scheduled_seconds"] for r in paced["raw"]] == [i / 1000 for i in range(8)],
+            "paced schedule changed with backlog")
+    require(all(r["start_delay_seconds"] >= 0 and r["scheduled_latency_seconds"] >= .01
+                for r in paced["raw"]), "paced latency omitted backlog or response time")
+    require(max(r["start_delay_seconds"] for r in paced["raw"]) >= .005,
+            "deliberately backlogged worker was not measured")
+    require(paced["per_kind"]["read"]["offered"] == paced["per_kind"]["write"]["offered"] == 4,
+            "paced mix is not exactly half reads/writes")
+    for invalid_rate in (0, -1, float("nan"), float("inf")):
+        try:
+            load(None, [], 8, "mix", bootstrap, {}, arrival_rate=invalid_rate)
+        except RuntimeError:
+            pass
+        else:
+            require(False, "invalid arrival rate accepted")
     log("parse/helper/diagnostic self-tests passed")
 
 
@@ -1020,25 +1085,34 @@ def main():
         args.requests, args.repetitions = 64, 1
     require(args.requests > 0 and args.requests % 2 == 0 and args.repetitions > 0 and workers and min(workers) > 0,
             "positive counts and even requests required for exact 50:50 mix")
+    require(args.seed_claims > 0, "at least one seed claim is required for replay verification")
+    require(1 <= args.read_limit <= 200, "read limit must be within the API bound 1..200")
     require(max(workers) <= args.requests, "workers must not exceed requests")
     scenarios = [(s, w) for s in ("read", "write", "mix") for w in workers] + [("slow-body", 32)]
     if args.cases:
         scenarios = [(s, int(w)) for s, w in (case.split(":") for case in args.cases.split(","))]
         require(all(s in ("read", "write", "mix", "slow-body") and 0 < w <= args.requests for s, w in scenarios), "invalid case selector")
         require(all(s != "slow-body" or w == 32 for s, w in scenarios), "slow-body uses exactly 32 read workers")
-    log("Fixture: shared after-binary offline init; fresh DB, 64 seeds, 32 warmup reads per trial; synthetic loopback only")
+    require(args.arrival_rate is None or (math.isfinite(args.arrival_rate) and args.arrival_rate > 0
+            and all(s != "slow-body" for s, _ in scenarios)),
+            "--arrival-rate requires a finite positive rate and explicit ordinary --cases")
+    log(f"Fixture: shared after-binary offline init; fresh DB, {args.seed_claims} seeds, 32 warmup reads per trial; synthetic loopback only")
     report = {"platform": platform.platform(), "python": sys.version, "build_settings": args.build_settings,
               "harness_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
               "binaries": {name: {"path": str(Path(value)), "sha256": hashlib.sha256(Path(value).read_bytes()).hexdigest()}
                            for name, value in binaries.items()},
               "settings": {"requests": args.requests, "workers": workers, "repetitions": args.repetitions,
-                           "cases": scenarios, "seeds": 64, "warmup_reads": 32, "postgres": IMAGE, "transport": "loopback HTTP, no retries",
+                           "cases": scenarios, "seeds": args.seed_claims, "warmup_reads": 32, "postgres": IMAGE, "transport": "loopback HTTP, no retries",
                            "latencies": "nearest-rank, all statuses, request through full response body",
                            "goodput": "HTTP 200 / wall seconds including worker completion",
                            "mix": "even index read, odd index write; equal-size write bodies",
                            "slow_body": "520 headers-only POSTs, Content-Length 4096; 64 GETs over 32 workers; <25s",
                            "expected_write_slots": args.write_slots if args.candidate else None,
                            "order": "single candidate" if args.candidate else "AB,BA alternating per scenario/concurrency",
+                           "arrival_rate_per_second": args.arrival_rate,
+                           "statistics": ("ANALYZE after seeds; autovacuum disabled on disposable server"
+                                          if args.stable_statistics else "default autovacuum; no explicit ANALYZE"),
+                           "read_limit": args.read_limit,
                            "migration_binary": "candidate" if args.candidate else "after"}, "trials": []}
     require(args.candidate or report["binaries"]["before"]["sha256"] != report["binaries"]["after"]["sha256"],
             "before and after binaries have identical SHA256")
@@ -1046,7 +1120,7 @@ def main():
         args.output.write_text(json.dumps(report, indent=2) + "\n")
 
     try:
-        with tempfile.TemporaryDirectory(prefix="ratahq-benchmark-") as temp, postgres() as (container, endpoint):
+        with tempfile.TemporaryDirectory(prefix="ratahq-benchmark-") as temp, postgres(args.stable_statistics) as (container, endpoint):
             report["postgres_image_id"] = run(["docker", "inspect", "--format", "{{.Image}}", container]).strip()
             sql(container, "postgres", f"CREATE ROLE bench_runtime LOGIN PASSWORD '{RUNTIME_PASSWORD}';")
             with socket.socket() as reservation:
@@ -1070,7 +1144,8 @@ def main():
                         checkpoint()
                         trial(binaries[variant], after, container, endpoint, directory, bootstrap, port,
                               record["trial"], scenario, concurrency, args.requests, template,
-                              args.write_slots if args.candidate else None, record, checkpoint)
+                              args.write_slots if args.candidate else None, record, checkpoint,
+                              args.arrival_rate, args.stable_statistics, args.seed_claims, args.read_limit)
                         record["complete"] = True
                         checkpoint()
                         require(record["healthy_ok"], "healthy workload returned non-200 responses")

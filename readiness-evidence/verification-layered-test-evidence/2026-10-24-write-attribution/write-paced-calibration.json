@@ -1,0 +1,57 @@
+{
+  "rule": "min(80, 75% of lowest median saturation goodput among both variants write/mix at8/32), rounded down to5 if>=5",
+  "inputs": [
+    {
+      "scenario": "write",
+      "workers": 8,
+      "variant": "before",
+      "median_goodput": 134.9217024218487
+    },
+    {
+      "scenario": "write",
+      "workers": 8,
+      "variant": "after",
+      "median_goodput": 138.77462809264597
+    },
+    {
+      "scenario": "write",
+      "workers": 32,
+      "variant": "before",
+      "median_goodput": 134.43160310289096
+    },
+    {
+      "scenario": "write",
+      "workers": 32,
+      "variant": "after",
+      "median_goodput": 136.4052865252611
+    },
+    {
+      "scenario": "mix",
+      "workers": 8,
+      "variant": "before",
+      "median_goodput": 212.55862451856152
+    },
+    {
+      "scenario": "mix",
+      "workers": 8,
+      "variant": "after",
+      "median_goodput": 249.17150677720429
+    },
+    {
+      "scenario": "mix",
+      "workers": 32,
+      "variant": "before",
+      "median_goodput": 212.1629451896029
+    },
+    {
+      "scenario": "mix",
+      "workers": 32,
+      "variant": "after",
+      "median_goodput": 257.04259800012557
+    }
+  ],
+  "lowest_goodput": 134.43160310289096,
+  "selected_arrival_rate_per_second": 80.0,
+  "recorded_before_paced_measurement": "2026-10-24T01:31:30.326530+00:00",
+  "saturation_sha256": "19cc27420a7edab32e81df127c84bd33e5a4fba7d48ed116f90ee48c0a5c89bc"
+}

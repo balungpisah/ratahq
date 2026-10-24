@@ -291,8 +291,8 @@ for test_name in "${tests[@]}"; do
     test_status=${PIPESTATUS[0]}
     set -e
     [ "$test_status" -eq 0 ] || fail "$test_name failed with status $test_status"
-    grep -Eq "test ${test_name}( \.\.\.|\.\.\.) ok" "$output" || \
-        fail "$test_name did not execute successfully"
+    grep -Fqx "PRODUCTION_CONSUMER_NAMED_TEST_OK: $test_name" "$output" || \
+        fail "$test_name emitted no named-test admission"
     grep -Eq 'test result: ok\. 1 passed; 0 failed; 0 ignored;' "$output" || \
         fail "$test_name emitted no exact non-skipped summary"
     if grep -Eiq 'skipp(ed|ing)|database.*unavailable|0 passed;|[1-9][0-9]* ignored;' "$output"; then

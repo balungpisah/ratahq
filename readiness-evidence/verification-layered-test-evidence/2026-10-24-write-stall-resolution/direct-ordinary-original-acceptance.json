@@ -1,0 +1,43 @@
+{
+  "protocol": "direct-ordinary-decision.md",
+  "all_declared_original_margins_pass": true,
+  "qualification": "The common final-analysis script also emits current-comparison mixed-write -10% checks. Those do not apply to the original comparison; this record and the campaign supervisor evaluate its unchanged +5% original margin explicitly.",
+  "cases": [
+    {
+      "scenario": "write",
+      "workers": 8,
+      "checks": {
+        "goodput_at_least_minus3_percent": true,
+        "write_p99_at_most_plus5_percent": true,
+        "read_p99_at_most_plus5_percent": true
+      }
+    },
+    {
+      "scenario": "write",
+      "workers": 32,
+      "checks": {
+        "goodput_at_least_minus3_percent": true,
+        "write_p99_at_most_plus5_percent": true,
+        "read_p99_at_most_plus5_percent": true
+      }
+    },
+    {
+      "scenario": "mix",
+      "workers": 8,
+      "checks": {
+        "goodput_at_least_minus3_percent": true,
+        "write_p99_at_most_plus5_percent": true,
+        "read_p99_at_most_plus5_percent": true
+      }
+    },
+    {
+      "scenario": "mix",
+      "workers": 32,
+      "checks": {
+        "goodput_at_least_minus3_percent": true,
+        "write_p99_at_most_plus5_percent": true,
+        "read_p99_at_most_plus5_percent": true
+      }
+    }
+  ]
+}

@@ -1,0 +1,54 @@
+from pathlib import Path
+import shutil
+import hashlib
+import json
+
+repo = Path('/workspace/ratahq')
+source = Path('/workspace/scratch/ratahq-debt-evidence-20261024/baseline-source')
+dest = Path('/workspace/scratch/write-profile-baseline')
+shutil.copytree(source, dest, ignore=shutil.ignore_patterns('target'))
+service = dest / 'engine/ratahq-service/src'
+original = (service / 'persistence.rs').read_text()
+text = original
+
+def insert_once(text, needle, value):
+    assert text.count(needle) == 1, (needle, text.count(needle))
+    return text.replace(needle, value + needle, 1)
+
+def mark(phase, indent='        '):
+    return f'{indent}#[cfg(ratahq_write_path_profile)]\n{indent}timing.mark("{phase}");\n'
+
+start = text.index('    pub async fn submit_typed_claim(')
+end = text.index('    pub async fn submit_contribution_lifecycle_event(', start)
+body = text[start:end]
+body = insert_once(body, '        self.ensure_command_ready()?;',
+    '        #[cfg(ratahq_write_path_profile)]\n        let mut timing = crate::write_timing::WriteTiming::start("typed-claim");\n')
+body = insert_once(body, '        let (existing, (claim_outcome, subject_outcome)) = join_reads(', mark('prepare'))
+body = insert_once(body, '        if let Some(original) = existing? {', mark('pre-read'))
+text = text[:start] + body + text[end:]
+start = text.index('    async fn run_with_capacity<Outcome>(')
+end = text.index('    async fn reject_existing_history_identity(', start)
+body = text[start:end]
+body = insert_once(body, '        self.ensure_not_poisoned()?;',
+    '        #[cfg(ratahq_write_path_profile)]\n        let mut timing = crate::write_timing::WriteTiming::start("persist-command");\n')
+for needle, phase in [
+ ('        let staged = match &mut self.checkpoint {', 'capacity'),
+ ('        let (candidate, pending_operation) = match &staged {', 'stage'),
+ ('        if let Some(pending) = &pending_operation {', 'serialize-preflight'),
+ ('        let _in_flight = self.begin_commit();', 'history-probe'),
+ ('        let revision = persisted.map_err(|error| self.settle_failed_write(error))?;', 'store-commit'),
+]:
+    body = insert_once(body, needle, mark(phase))
+text = text[:start] + body + text[end:]
+(service / 'persistence.rs').write_text(text)
+lib = (service / 'lib.rs').read_text()
+assert lib.count('pub mod persistence;') == 1
+(service / 'lib.rs').write_text(lib.replace('pub mod persistence;',
+    'pub mod persistence;\n#[cfg(ratahq_write_path_profile)]\nmod write_timing;'))
+shutil.copy2(repo / 'engine/ratahq-service/src/write_timing.rs', service / 'write_timing.rs')
+files = {}
+for path in sorted((dest / 'engine').rglob('*')):
+    if path.is_file():
+        files[str(path.relative_to(dest))] = hashlib.sha256(path.read_bytes()).hexdigest()
+Path('/workspace/scratch/write-profile-baseline-sources.json').write_text(json.dumps(files, indent=2)+'\n')
+print('Prepared baseline with matching timing marks; source hashes retained')

@@ -1130,13 +1130,13 @@ async fn runtime_readiness_refuses_definer_functions_ownership_and_maintain() {
         (
             "runtime owns a migration function",
             vec![format!(
-                "ALTER FUNCTION \"{schema}\".contribution_projection_apply(TEXT, BIGINT, BIGINT) \
+                "ALTER FUNCTION \"{schema}\".contribution_projection_apply(operator_key TEXT, first_sequence BIGINT, last_sequence BIGINT) \
                  OWNER TO \"{role}\""
             )],
             // The owner change rewrites the ACL, so the exact EXECUTE grant is restored too.
             vec![
                 format!(
-                    "ALTER FUNCTION \"{schema}\".contribution_projection_apply(TEXT, BIGINT, BIGINT) \
+                    "ALTER FUNCTION \"{schema}\".contribution_projection_apply(operator_key TEXT, first_sequence BIGINT, last_sequence BIGINT) \
                      OWNER TO CURRENT_USER"
                 ),
                 format!(
@@ -2061,6 +2061,312 @@ async fn business_history_reads_apply_retention_cutoff_against_postgres() {
     harness.teardown().await;
 }
 
+#[tokio::test]
+async fn history_batch_conflict_rolls_back_events_and_cursor_reservation() {
+    let harness = required_harness().await;
+    let operator = OperatorPrincipal::new("history-reservation-rollback").unwrap();
+    let event = history_event(
+        "history-reserved-event",
+        "tenant-history-reservation",
+        100,
+        "operation-history-reservation",
+        BusinessEventKind::ClaimSubmitted,
+    );
+    let result = harness
+        .store
+        .append_business_history(&operator, &[event.clone(), event.clone()], 0)
+        .await;
+    assert!(
+        matches!(result, Err(StoreError::IdempotencyConflict { key }) if key == event.event_id)
+    );
+    let scope = HistoryScope::Tenant {
+        tenant_id: "tenant-history-reservation".to_owned(),
+    };
+    assert!(
+        harness
+            .store
+            .business_history_detail(&operator, &scope, &event.event_id, 0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    harness
+        .store
+        .append_business_history(&operator, std::slice::from_ref(&event), 0)
+        .await
+        .unwrap();
+    let stored = harness
+        .store
+        .business_history_detail(&operator, &scope, &event.event_id, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.event_position, 1,
+        "failed batch must not consume positions"
+    );
+    let mut fresh = event.clone();
+    fresh.event_id = "fresh-around-conflict".to_owned();
+    let mut later = event.clone();
+    later.event_id = "later-around-conflict".to_owned();
+    let result = harness
+        .store
+        .append_business_history(&operator, &[fresh.clone(), event.clone(), later.clone()], 0)
+        .await;
+    assert!(
+        matches!(result, Err(StoreError::IdempotencyConflict { key }) if key == event.event_id)
+    );
+    for item in [&fresh, &later] {
+        assert!(
+            harness
+                .store
+                .business_history_detail(&operator, &scope, &item.event_id, 0)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    harness
+        .store
+        .append_business_history(&operator, &[fresh.clone(), later.clone()], 0)
+        .await
+        .unwrap();
+    for (item, position) in [(&fresh, 2), (&later, 3)] {
+        assert_eq!(
+            harness
+                .store
+                .business_history_detail(&operator, &scope, &item.event_id, 0)
+                .await
+                .unwrap()
+                .unwrap()
+                .event_position,
+            position
+        );
+    }
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn atomic_history_retention_sees_new_rows_in_every_projection_path() {
+    let harness = required_harness().await;
+    let operator = OperatorPrincipal::new("history-retention-paths").unwrap();
+    harness
+        .store
+        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .await
+        .unwrap();
+    let scope = HistoryScope::Tenant {
+        tenant_id: "history-retention-tenant".to_owned(),
+    };
+    let mut previous_records = 0;
+    // Missing partition, fresh claim, existing claim, and no contribution.
+    for (index, key) in [Some("seed"), Some("fresh"), Some("seed"), None]
+        .into_iter()
+        .enumerate()
+    {
+        let revision = index as u64 + 1;
+        let records = key
+            .map(|key| vec![projection_claim(key, "scope", 100)])
+            .unwrap_or_default();
+        let mut next = operation();
+        next.key.idempotency_key = format!("history-retention-{index}");
+        next.operation_id = next.key.idempotency_key.clone();
+        let events: Vec<_> = [50, 200, 200]
+            .into_iter()
+            .enumerate()
+            .map(|(offset, time)| {
+                history_event(
+                    &format!("history-{index}-{offset}"),
+                    "history-retention-tenant",
+                    time,
+                    &next.operation_id,
+                    BusinessEventKind::ClaimSubmitted,
+                )
+            })
+            .collect();
+        harness
+            .store
+            .put_service_snapshot_and_operation_with_history(
+                &operator,
+                ServiceOperationWrite {
+                    snapshot: &service_snapshot(b"committed"),
+                    expected: SnapshotRevision(revision),
+                    operation: &next,
+                    prune_before_unix_seconds: 0,
+                    records: &records,
+                    expected_record_count: previous_records,
+                },
+                &BusinessHistoryWrite {
+                    events: events.clone(),
+                    retention_before_unix_seconds: 100,
+                    registration_archive: None,
+                },
+            )
+            .await
+            .unwrap();
+        previous_records += records.len() as u64;
+        assert!(
+            harness
+                .store
+                .business_history_detail(&operator, &scope, &events[0].event_id, 0)
+                .await
+                .unwrap()
+                .is_none(),
+            "newly inserted expired row must already be physically purged"
+        );
+        for (offset, source) in events.iter().enumerate().skip(1) {
+            let mut expected = source.clone();
+            expected.event_position = index as u64 * 3 + offset as u64 + 1;
+            expected.service_revision = revision + 1;
+            expected.coverage_revision = revision + 1;
+            assert_eq!(
+                harness
+                    .store
+                    .business_history_detail(&operator, &scope, &source.event_id, 0)
+                    .await
+                    .unwrap(),
+                Some(expected)
+            );
+        }
+        let high_water: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT event_position FROM \"{}\".business_history_high_water WHERE operator_principal = $1",
+            harness.schema))).bind(operator.as_str()).fetch_one(&harness.admin).await.unwrap();
+        assert_eq!(high_water, (index as i64 + 1) * 3);
+    }
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn history_cursor_exhaustion_refuses_without_partial_append() {
+    let harness = required_harness().await;
+    let operator = OperatorPrincipal::new("history-reservation-exhaustion").unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO \"{}\".business_history_high_water VALUES ($1, $2)",
+        harness.schema
+    )))
+    .bind(operator.to_string())
+    .bind(i64::MAX - 1)
+    .execute(&harness.admin)
+    .await
+    .unwrap();
+    let first = history_event(
+        "history-final-position",
+        "tenant-history-exhaustion",
+        100,
+        "operation-history-final",
+        BusinessEventKind::ClaimSubmitted,
+    );
+    let second = history_event(
+        "history-past-final-position",
+        "tenant-history-exhaustion",
+        100,
+        "operation-history-past-final",
+        BusinessEventKind::ClaimSubmitted,
+    );
+    let result = harness
+        .store
+        .append_business_history(&operator, &[first.clone(), second.clone()], 0)
+        .await;
+    assert!(
+        matches!(result, Err(StoreError::Backend { reason }) if reason.contains("numbering is exhausted"))
+    );
+    harness
+        .store
+        .append_business_history(&operator, std::slice::from_ref(&first), 0)
+        .await
+        .unwrap();
+    let scope = HistoryScope::Tenant {
+        tenant_id: "tenant-history-exhaustion".to_owned(),
+    };
+    let stored = harness
+        .store
+        .business_history_detail(&operator, &scope, &first.event_id, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.event_position, i64::MAX as u64);
+    harness
+        .store
+        .append_business_history(&operator, &[], 0)
+        .await
+        .unwrap();
+    let result = harness
+        .store
+        .append_business_history(&operator, std::slice::from_ref(&second), 0)
+        .await;
+    assert!(
+        matches!(result, Err(StoreError::Backend { reason }) if reason.contains("numbering is exhausted"))
+    );
+    assert!(
+        harness
+            .store
+            .business_history_detail(&operator, &scope, &second.event_id, 0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn concurrent_history_appends_recover_legacy_fence_without_reusing_positions() {
+    let harness = required_harness().await;
+    let operator = OperatorPrincipal::new("history-reservation-concurrency").unwrap();
+    let events: Vec<_> = (0..3)
+        .map(|index| {
+            history_event(
+                &format!("history-concurrent-{index}"),
+                "tenant-history-concurrency",
+                100,
+                &format!("operation-history-concurrent-{index}"),
+                BusinessEventKind::ClaimSubmitted,
+            )
+        })
+        .collect();
+    harness
+        .store
+        .append_business_history(&operator, &events[..1], 0)
+        .await
+        .unwrap();
+    // Model a pre-fence operator; initialization must start after its retained history.
+    sqlx::query(AssertSqlSafe(format!(
+        "DELETE FROM \"{}\".business_history_high_water WHERE operator_principal = $1",
+        harness.schema
+    )))
+    .bind(operator.to_string())
+    .execute(&harness.admin)
+    .await
+    .unwrap();
+    let (left, right) = tokio::join!(
+        harness
+            .store
+            .append_business_history(&operator, &events[1..2], 0),
+        harness
+            .store
+            .append_business_history(&operator, &events[2..3], 0),
+    );
+    left.unwrap();
+    right.unwrap();
+    let scope = HistoryScope::Tenant {
+        tenant_id: "tenant-history-concurrency".to_owned(),
+    };
+    let mut positions = Vec::new();
+    for event in &events {
+        positions.push(
+            harness
+                .store
+                .business_history_detail(&operator, &scope, &event.event_id, 0)
+                .await
+                .unwrap()
+                .unwrap()
+                .event_position,
+        );
+    }
+    positions.sort_unstable();
+    assert_eq!(positions, [1, 2, 3]);
+    harness.teardown().await;
+}
+
 /// The atomic write path row-locks the operator's service snapshot with `SELECT ... FOR UPDATE`
 /// while the owning service holds its mutex. A lock held by another session must fail that
 /// write closed within the pool's `lock_timeout` (SQLSTATE 55P03, not retried), not wait
@@ -2397,6 +2703,262 @@ fn projection_claim(key: &str, scope: &str, activity: u64) -> ContributionRecord
             ..projection_fields()
         }),
     }
+}
+
+#[tokio::test]
+async fn fresh_projection_path_matches_reference_without_general_update() {
+    let harness = required_harness().await;
+    let memory = ratahq_store::InMemoryStore::new();
+    let operator = OperatorPrincipal::new("fresh-projection-parity").unwrap();
+    harness
+        .store
+        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .await
+        .unwrap();
+    memory
+        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .await
+        .unwrap();
+    let mut count = 0;
+    // Each first claim must use the general path to create its partition.
+    for purpose in ["living_record", "standing_evidence", "safety"] {
+        let mut record = projection_claim(&format!("seed-{purpose}"), "scope", 100);
+        record.projection.as_mut().unwrap().purpose = purpose.to_owned();
+        append_projection_batch(
+            &harness.store,
+            &operator,
+            count + 1,
+            count,
+            &[record.clone()],
+        )
+        .await;
+        append_projection_batch(&memory, &operator, count + 1, count, &[record]).await;
+        count += 1;
+    }
+    // A test-local sentinel proves the following commits take the fresh path;
+    // silently falling back to the general updater would make this test fail.
+    sqlx::query(AssertSqlSafe(format!(
+        "CREATE OR REPLACE FUNCTION \"{}\".contribution_projection_apply(operator_key TEXT, first_sequence BIGINT, last_sequence BIGINT) \
+         RETURNS VOID LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'general updater sentinel'; END $$",
+        harness.schema,
+    ))).execute(&harness.admin).await.unwrap();
+    for purpose in ["living_record", "standing_evidence", "safety"] {
+        for state in [
+            ContributionProjectionState::Active,
+            ContributionProjectionState::Disputed,
+            ContributionProjectionState::Ineligible,
+        ] {
+            for confidential in [false, true] {
+                for activity in [0, u64::MAX] {
+                    let mut record = projection_claim(&format!("fresh-{count}"), "scope", activity);
+                    let fields = record.projection.as_mut().unwrap();
+                    fields.purpose = purpose.to_owned();
+                    fields.state = state;
+                    fields.confidential = confidential;
+                    append_projection_batch(
+                        &harness.store,
+                        &operator,
+                        count + 1,
+                        count,
+                        &[record.clone()],
+                    )
+                    .await;
+                    append_projection_batch(&memory, &operator, count + 1, count, &[record]).await;
+                    count += 1;
+                    let mut query = projection_query("scope");
+                    query.purpose = purpose.to_owned();
+                    for (start, end) in [(0, u64::MAX), (0, 0), (u64::MAX, u64::MAX)] {
+                        query.period_start = start;
+                        query.period_end = end;
+                        assert_eq!(
+                            harness
+                                .store
+                                .contribution_projection(&operator, &query)
+                                .await
+                                .unwrap(),
+                            memory
+                                .contribution_projection(&operator, &query)
+                                .await
+                                .unwrap()
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let snapshot = harness.store.get_service_snapshot(&operator).await.unwrap();
+    let ledger = harness
+        .store
+        .list_contribution_records(&operator)
+        .await
+        .unwrap();
+    let journal = harness.store.journal(0, 1000).await.unwrap();
+    // Existing keys and missing partitions must reach the sentinel and roll back.
+    for record in [
+        projection_claim("seed-living_record", "scope", 200),
+        projection_claim("missing-partition", "other-scope", 200),
+    ] {
+        let mut next = operation();
+        next.key.idempotency_key = format!("fallback-{}", record.record_key);
+        next.operation_id = next.key.idempotency_key.clone();
+        assert!(matches!(
+            harness
+                .store
+                .put_service_snapshot_and_operation(
+                    &operator,
+                    ServiceOperationWrite {
+                        snapshot: &service_snapshot(b"rejected"),
+                        expected: SnapshotRevision(count + 1),
+                        operation: &next,
+                        prune_before_unix_seconds: 0,
+                        records: &[record],
+                        expected_record_count: count,
+                    }
+                )
+                .await,
+            Err(StoreError::NotCommitted { .. })
+        ));
+        assert_eq!(
+            harness
+                .store
+                .get_operation(&operator, &next.key)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            harness.store.get_service_snapshot(&operator).await.unwrap(),
+            snapshot
+        );
+        assert_eq!(
+            harness
+                .store
+                .list_contribution_records(&operator)
+                .await
+                .unwrap(),
+            ledger
+        );
+        assert_eq!(harness.store.journal(0, 1000).await.unwrap(), journal);
+    }
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn fresh_projection_failure_rolls_back_counts_members_receipt_and_journal() {
+    let harness = required_harness().await;
+    let operator = OperatorPrincipal::new("fresh-projection-rollback").unwrap();
+    harness
+        .store
+        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .await
+        .unwrap();
+    append_projection_batch(
+        &harness.store,
+        &operator,
+        1,
+        0,
+        &[projection_claim("seed", "scope", 100)],
+    )
+    .await;
+    let query = projection_query("scope");
+    let projection = harness
+        .store
+        .contribution_projection(&operator, &query)
+        .await
+        .unwrap();
+    let snapshot = harness.store.get_service_snapshot(&operator).await.unwrap();
+    let ledger = harness
+        .store
+        .list_contribution_records(&operator)
+        .await
+        .unwrap();
+    let journal = harness.store.journal(0, 100).await.unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "ALTER TABLE \"{}\".contribution_projection_current ADD CONSTRAINT reject_fresh \
+         CHECK (record_key <> 'rejected')",
+        harness.schema,
+    )))
+    .execute(&harness.admin)
+    .await
+    .unwrap();
+    let next = operation();
+    assert!(matches!(
+        harness
+            .store
+            .put_service_snapshot_and_operation(
+                &operator,
+                ServiceOperationWrite {
+                    snapshot: &service_snapshot(b"rejected"),
+                    expected: SnapshotRevision(2),
+                    operation: &next,
+                    prune_before_unix_seconds: 0,
+                    records: &[projection_claim("rejected", "scope", 100)],
+                    expected_record_count: 1,
+                }
+            )
+            .await,
+        Err(StoreError::NotCommitted { .. })
+    ));
+    assert_eq!(
+        harness
+            .store
+            .get_operation(&operator, &next.key)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        harness.store.get_service_snapshot(&operator).await.unwrap(),
+        snapshot
+    );
+    assert_eq!(
+        harness
+            .store
+            .list_contribution_records(&operator)
+            .await
+            .unwrap(),
+        ledger
+    );
+    assert_eq!(harness.store.journal(0, 100).await.unwrap(), journal);
+    assert_eq!(
+        harness
+            .store
+            .contribution_projection(&operator, &query)
+            .await
+            .unwrap(),
+        projection
+    );
+    // A subsequent successful fresh append shares all radix count nodes with
+    // the rejected write: exact reference parity detects leaked positive deltas.
+    append_projection_batch(
+        &harness.store,
+        &operator,
+        2,
+        1,
+        &[projection_claim("accepted", "scope", 100)],
+    )
+    .await;
+    let after = harness
+        .store
+        .contribution_projection(&operator, &query)
+        .await
+        .unwrap();
+    assert_eq!(after.records.len(), 2);
+    let member_keys: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT DISTINCT record_key FROM \"{}\".contribution_projection_members ORDER BY record_key",
+        harness.schema,
+    ))).fetch_all(&harness.admin).await.unwrap();
+    assert_eq!(member_keys, ["accepted", "seed"]);
+    let totals: Vec<(i64, i64)> = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT active, disputed FROM \"{}\".contribution_projection_counts",
+        harness.schema,
+    )))
+    .fetch_all(&harness.admin)
+    .await
+    .unwrap();
+    assert_eq!(totals.len(), 17);
+    assert!(totals.iter().all(|total| *total == (2, 0)));
+    harness.teardown().await;
 }
 
 #[tokio::test]
@@ -5242,6 +5804,123 @@ async fn expired_operation_key_neither_replays_nor_conflicts() {
 }
 
 #[tokio::test]
+async fn replay_does_not_release_an_unrelated_expired_operation_id() {
+    let harness = required_harness().await;
+    let store = &harness.store;
+    let operator = OperatorPrincipal::new("operator-replay-retention").unwrap();
+    let snapshot = service_snapshot(b"candidate");
+    store
+        .put_service_snapshot(&operator, &snapshot, None)
+        .await
+        .unwrap();
+    let expired = operation();
+    let active = OperationRecord {
+        key: OperationKey {
+            idempotency_key: "active-key".to_owned(),
+            ..expired.key.clone()
+        },
+        operation_id: "operation.active".to_owned(),
+        created_at_unix_seconds: 10_000,
+        ..expired.clone()
+    };
+    for (index, record) in [&expired, &active].into_iter().enumerate() {
+        store
+            .put_service_snapshot_and_operation(
+                &operator,
+                ServiceOperationWrite {
+                    snapshot: &snapshot,
+                    expected: SnapshotRevision(index as u64 + 1),
+                    operation: record,
+                    prune_before_unix_seconds: 0,
+                    records: &[],
+                    expected_record_count: 0,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let journal_before = store.journal_head().await.unwrap();
+    // Exact replay is resolved from the committed key and semantic fingerprint. The incoming
+    // operation id and stale fences cannot change its outcome or trigger unrelated retention.
+    let replay = OperationRecord {
+        operation_id: expired.operation_id.clone(),
+        ..active.clone()
+    };
+    let outcome = store
+        .put_service_snapshot_and_operation(
+            &operator,
+            ServiceOperationWrite {
+                snapshot: &snapshot,
+                expected: SnapshotRevision(99),
+                operation: &replay,
+                prune_before_unix_seconds: 5_000,
+                records: &[],
+                expected_record_count: 99,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, AtomicServiceOperationOutcome::Existing { revision: SnapshotRevision(3), operation } if *operation == active)
+    );
+    assert_eq!(
+        store
+            .get_operation_by_id(&operator, &expired.operation_id)
+            .await
+            .unwrap(),
+        Some(expired.clone())
+    );
+    assert_eq!(store.journal_head().await.unwrap(), journal_before);
+    // A fresh key may subsequently reclaim that expired identifier inside its atomic commit.
+    let fresh = OperationRecord {
+        key: OperationKey {
+            idempotency_key: "fresh-key".to_owned(),
+            ..active.key.clone()
+        },
+        operation_id: expired.operation_id.clone(),
+        ..active.clone()
+    };
+    assert!(matches!(
+        store
+            .put_service_snapshot_and_operation(
+                &operator,
+                ServiceOperationWrite {
+                    snapshot: &snapshot,
+                    expected: SnapshotRevision(3),
+                    operation: &fresh,
+                    prune_before_unix_seconds: 5_000,
+                    records: &[],
+                    expected_record_count: 0,
+                }
+            )
+            .await
+            .unwrap(),
+        AtomicServiceOperationOutcome::Committed {
+            revision: SnapshotRevision(4)
+        }
+    ));
+    assert_eq!(
+        store.get_operation(&operator, &expired.key).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .get_operation_by_id(&operator, &fresh.operation_id)
+            .await
+            .unwrap(),
+        Some(fresh)
+    );
+    assert_eq!(
+        store
+            .get_operation_by_id(&operator, &active.operation_id)
+            .await
+            .unwrap(),
+        Some(active)
+    );
+    harness.teardown().await;
+}
+
+#[tokio::test]
 async fn journal_head_reports_the_last_sequence_without_gap_verification() {
     let Some(harness) = harness().await else {
         return;
@@ -6324,6 +7003,187 @@ async fn tenant_journal_streams_partition_fence_and_refuse_holes_against_postgre
         1
     );
 
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn terminated_writer_sessions_never_acknowledge_an_uncommitted_snapshot() {
+    let harness = required_harness().await;
+    let url = env::var("RATAHQ_TEST_DATABASE_URL").unwrap();
+    for (index, idle) in [
+        std::time::Duration::from_millis(20),
+        std::time::Duration::from_millis(1200),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let application_name = format!("{}_{index}", harness.schema);
+        let options = PgConnectOptions::from_str(&url)
+            .unwrap()
+            .options([("search_path", harness.schema.as_str())])
+            .application_name(&application_name);
+        let store = PostgresStore::connect_runtime_with_options(options)
+            .await
+            .unwrap();
+        let operator = OperatorPrincipal::new(format!("terminated-writer-{index}")).unwrap();
+        assert_eq!(
+            store
+                .get_operation(&operator, &operation().key)
+                .await
+                .unwrap(),
+            None
+        );
+        // Let the mandatory return-time validation complete. The second case also exceeds
+        // the writer's one-second idle interval, exercising checkout revalidation.
+        tokio::time::sleep(idle).await;
+        let pids: Vec<i32> = sqlx::query_scalar(
+            "SELECT pid FROM pg_stat_activity WHERE application_name = $1 \
+             AND state = 'idle' AND query LIKE '%FROM operations%'",
+        )
+        .bind(&application_name)
+        .fetch_all(&harness.admin)
+        .await
+        .unwrap();
+        assert_eq!(
+            pids.len(),
+            1,
+            "identify only this fresh store's writer session"
+        );
+        let killed: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
+            .bind(pids[0])
+            .fetch_one(&harness.admin)
+            .await
+            .unwrap();
+        assert!(killed);
+        let head = harness.store.journal_head().await.unwrap();
+        let snapshot = service_snapshot(b"after-session-termination");
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            store.put_service_snapshot(&operator, &snapshot, None),
+        )
+        .await
+        .unwrap();
+        match outcome {
+            Ok(revision) => assert_eq!(revision, SnapshotRevision(1)),
+            Err(StoreError::NotCommitted { .. }) if index == 0 => {
+                // A hot connection can die after validation, just as it can after a ping.
+                // Before COMMIT this must be a decided refusal with no durable effect.
+                assert_eq!(
+                    harness.store.get_service_snapshot(&operator).await.unwrap(),
+                    None
+                );
+                assert_eq!(harness.store.journal_head().await.unwrap(), head);
+                assert_eq!(
+                    store
+                        .put_service_snapshot(&operator, &snapshot, None)
+                        .await
+                        .unwrap(),
+                    SnapshotRevision(1)
+                );
+            }
+            other => panic!("unexpected outcome after killing idle writer: {other:?}"),
+        }
+        let persisted = harness
+            .store
+            .get_service_snapshot(&operator)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.revision, SnapshotRevision(1));
+        assert_eq!(persisted.snapshot, snapshot);
+        assert_eq!(harness.store.journal_head().await.unwrap(), head + 1);
+        store.close().await;
+    }
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn cancelled_writer_queries_retain_capacity_until_return_validation_finishes() {
+    let harness = required_harness().await;
+    let operator = OperatorPrincipal::new("cancelled-writer-capacity").unwrap();
+    harness
+        .store
+        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .await
+        .unwrap();
+    let mut blocker = harness.admin.begin().await.unwrap();
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    // The generated schema identifier is restricted to lowercase ASCII, digits and underscores.
+    sqlx::query(AssertSqlSafe(format!(
+        "LOCK TABLE \"{}\".operations IN ACCESS EXCLUSIVE MODE",
+        harness.schema
+    )))
+    .execute(&mut *blocker)
+    .await
+    .unwrap();
+    let readers: Vec<_> = (0..3)
+        .map(|_| {
+            let store = harness.store.clone();
+            let operator = operator.clone();
+            tokio::spawn(async move { store.get_operation(&operator, &operation().key).await })
+        })
+        .collect();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
+    loop {
+        let blocked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+        )
+        .bind(blocker_pid)
+        .fetch_one(&harness.admin)
+        .await
+        .unwrap();
+        if blocked == 3 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "all reserved writer connections must be occupied"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    for reader in &readers {
+        reader.abort();
+    }
+    for reader in readers {
+        assert!(reader.await.unwrap_err().is_cancelled());
+    }
+    // Cancellation cannot make a still-busy session available for another query, even
+    // when that next checkout would skip the redundant hot-connection ping.
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            harness.store.get_service_snapshot(&operator)
+        )
+        .await
+        .is_err()
+    );
+    blocker.rollback().await.unwrap();
+    let snapshot = service_snapshot(b"after-cancelled-queries");
+    assert_eq!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            harness
+                .store
+                .put_service_snapshot(&operator, &snapshot, Some(SnapshotRevision(1)))
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        SnapshotRevision(2)
+    );
+    assert_eq!(
+        harness
+            .store
+            .get_service_snapshot(&operator)
+            .await
+            .unwrap()
+            .unwrap()
+            .snapshot,
+        snapshot
+    );
     harness.teardown().await;
 }
 

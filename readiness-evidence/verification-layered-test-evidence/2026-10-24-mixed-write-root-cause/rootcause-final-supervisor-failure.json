@@ -1,0 +1,6 @@
+{
+  "observed_at": "2026-10-24T04:49:18.383843+00:00",
+  "finding": "Original nohup supervisor, Cargo and rustc observed defunct before completion/status update. No completed test result claimed. Cause not established; memory OOM counters remained zero. Retain partial status/logs.",
+  "action": "Restart checks using explicit new process session, preserving all earlier partial files.",
+  "timed_campaigns_affected": false
+}

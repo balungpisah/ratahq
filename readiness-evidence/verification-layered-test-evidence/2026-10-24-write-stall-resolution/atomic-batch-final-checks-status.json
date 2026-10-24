@@ -1,0 +1,45 @@
+{
+  "started_at": "2026-10-24T07:25:27.604558+00:00",
+  "source_commit": "0642cef907950e6ca49132970eaa7276f17cc7ae",
+  "checks": [
+    {
+      "name": "format",
+      "command": [
+        "cargo",
+        "fmt",
+        "--all",
+        "--",
+        "--check"
+      ],
+      "started_at": "2026-10-24T07:25:27.606597+00:00",
+      "state": "completed",
+      "pid": 421247,
+      "returncode": 0,
+      "finished_at": "2026-10-24T07:25:28.824785+00:00"
+    },
+    {
+      "name": "clippy",
+      "command": [
+        "cargo",
+        "clippy",
+        "--locked",
+        "-p",
+        "ratahq-store-postgres",
+        "-p",
+        "ratahq-service",
+        "-p",
+        "ratahq-api",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "started_at": "2026-10-24T07:25:28.825172+00:00",
+      "state": "completed",
+      "pid": 421258,
+      "returncode": 101,
+      "finished_at": "2026-10-24T07:25:30.182676+00:00"
+    }
+  ],
+  "finished_at": "2026-10-24T07:25:30.182947+00:00"
+}

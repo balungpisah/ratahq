@@ -133,6 +133,8 @@ mod registration;
 mod registry;
 mod rows;
 mod service_operations;
+#[cfg(ratahq_write_path_profile)]
+mod timing;
 mod transaction;
 
 #[cfg(test)]

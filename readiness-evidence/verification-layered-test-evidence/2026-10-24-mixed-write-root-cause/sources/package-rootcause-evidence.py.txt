@@ -1,0 +1,82 @@
+"""Run only after all timed campaigns stop. Stage new evidence, never rewrite records."""
+import gzip,hashlib,json,shutil,subprocess,sys
+from pathlib import Path
+root=Path('/workspace/ratahq');scratch=Path('/workspace/scratch')
+dest=root/'readiness-evidence/verification-layered-test-evidence/2026-10-24-mixed-write-root-cause'
+stage=scratch/'rootcause-evidence-stage';assert not stage.exists();stage.mkdir();sources=stage/'sources';sources.mkdir()
+sha=lambda b:hashlib.sha256(b).hexdigest()
+raw_names=['rootcause-diagnostic','rootcause-event1-profile','rootcause-transaction','rootcause-native','rootcause-worker-budget','rootcause-shared-decode-exploratory','rootcause-shared-profile-comparison','rootcause-shared-response-exploratory','rootcause-log-drain','rootcause-native-http','rootcause-native-confirmation','rootcause-native-original-comparison','rootcause-final-binary-smoke']
+assert json.loads((scratch/'rootcause-native-confirmation-status.json').read_text()).get('finished_at'),'timing still active'
+raw_provenance=[];totals={'complete_trials':0,'timed_successful':0}
+for name in raw_names:
+ p=scratch/(name+'.json');data=p.read_bytes();r=json.loads(data)
+ assert r.get('ok'),name
+ for t in r['trials']:
+  assert t.get('complete') and t['healthy_ok'] and t['offered']==t['successful'],(name,t['trial'])
+  assert t['checks']['identical_replay'] and t['checks']['divergent_replay_409']
+  assert t['restart_checks']['identical_replay'] and t['restart_checks']['divergent_replay_409']
+  assert all(v==0 for k,v in t['snapshot_preflight'].items() if k.endswith('refusals'))
+  if 'native_http' in t:
+   assert t['server_events']['server_http_dropped']==0
+   logs={x['request_id']:x for x in t['server_events']['server_http'] if 'request_id' in x}
+   assert all(x['request_id'] in logs and x['header_attempts']==1 and x['prereq_calls']==1 and x['curl_code']==0 for x in t['raw'])
+ (stage/(name+'.json.gz')).write_bytes(gzip.compress(data,mtime=0))
+ entry={'file':name+'.json.gz','raw_sha256':sha(data),'raw_bytes':len(data),'trials':len(r['trials']),'successful':sum(t['successful'] for t in r['trials'])}
+ raw_provenance.append(entry);totals['complete_trials']+=entry['trials'];totals['timed_successful']+=entry['successful']
+ if set(r['binaries'])=={'before','after'}:
+  subprocess.run([sys.executable,str(scratch/'summarize-write-campaign.py'),str(p),str(stage/(name+'-summary'))],check=True,stdout=subprocess.DEVNULL)
+(stage/'raw-provenance.json').write_text(json.dumps(raw_provenance,indent=2)+'\n')
+(stage/'campaign-totals.json').write_text(json.dumps(totals,indent=2)+'\n')
+logs=[]
+for p in sorted(scratch.glob('rootcause-*.log')):
+ data=p.read_bytes();target=p.name+'.gz';(stage/target).write_bytes(gzip.compress(data,mtime=0));logs.append({'file':target,'raw_sha256':sha(data),'raw_bytes':len(data)})
+(stage/'log-provenance.json').write_text(json.dumps(logs,indent=2)+'\n')
+# Only summaries/identities/status files, never raw private request input or fixture directories.
+suffixes=('-status.json','-identities.json','-identity.json','-outcome.json','-rejection.json','-observation.json','-analysis.json','-memory.json','-memory-advice.json','-preflight-memory.json','-build-command.json','-source-identities.json','-failure.json','-restoration.json','-disposition.json')
+for p in sorted(scratch.glob('rootcause-*.json')):
+ if p.name.endswith(suffixes):shutil.copy2(p,stage/p.name)
+# Prove checkpoint duplication instead of retaining a second copy of every native sample.
+duplicates=[]
+for name,sidecar in [('rootcause-native-http',scratch/'rootcause-native-http-attempts.json'),('rootcause-native-confirmation',scratch/'rootcause-native-confirmation-native-attempts.json'),('rootcause-native-original-comparison',scratch/'rootcause-native-original-comparison-native-attempts.json')]:
+ r=json.loads((scratch/(name+'.json')).read_text())
+ rebuilt=[{'wall_seconds':t['wall_seconds'],'cpu_seconds':t['native_http']['client_cpu_seconds'],'rows':sorted(t['raw'],key=lambda x:(x['worker'],x['index']))} for t in r['trials'] if 'native_http' in t]
+ original=json.loads(sidecar.read_text());assert rebuilt==original,sidecar.name
+ duplicates.append({'checkpoint':sidecar.name,'original_sha256':sha(sidecar.read_bytes()),'canonical_sha256':sha(json.dumps(original,sort_keys=True,separators=(',',':')).encode()),'parent_report':name+'.json.gz','exact_data_reconstruction':'For trials with native_http: wall_seconds, cpu_seconds=native_http.client_cpu_seconds, rows sorted by (worker,index). Preserve trial order.','all_samples_present':True})
+r=json.loads((scratch/'rootcause-native.json').read_text());original=json.loads((scratch/'rootcause-native-probe-attempts.json').read_text());rebuilt=[t['attribution']['native_sql_probe'] for t in r['trials']];assert rebuilt==original
+duplicates.append({'checkpoint':'rootcause-native-probe-attempts.json','original_sha256':sha((scratch/'rootcause-native-probe-attempts.json').read_bytes()),'canonical_sha256':sha(json.dumps(original,sort_keys=True,separators=(',',':')).encode()),'parent_report':'rootcause-native.json.gz','exact_data_reconstruction':'Read attribution.native_sql_probe from each trial in order.','all_samples_present':True})
+(stage/'duplicate-checkpoints.json').write_text(json.dumps(duplicates,indent=2)+'\n')
+# Archive every exact core/observer digest recorded by a campaign.
+commits=subprocess.check_output(['git','rev-list','59580ff..HEAD'],cwd=root,text=True).split()+['59580ff']
+paths=['scripts/production-consumer/benchmark-concurrency.py','scripts/production-consumer/profile-concurrency.py','engine/ratahq-api/src/profile.rs','engine/ratahq-api/src/consumer.rs','engine/ratahq-service/src/persistence.rs','engine/ratahq-service/src/consumer/projection.rs','engine/ratahq-service/src/error.rs','engine/ratahq-store-postgres/src/transaction.rs','engine/ratahq-store-postgres/src/service_operations.rs','engine/ratahq-store-postgres/src/timing.rs']
+identities={}
+for commit in commits:
+ for path in paths:
+  result=subprocess.run(['git','show',commit+':'+path],cwd=root,capture_output=True)
+  if result.returncode:continue
+  digest=sha(result.stdout)
+  if digest in identities:continue
+  name=digest[:12]+'-'+Path(path).name+'.txt';(sources/name).write_bytes(result.stdout);identities[digest]={'commit':commit,'path':path,'archived_as':'sources/'+name}
+for name in raw_names:
+ r=json.loads((scratch/(name+'.json')).read_text());assert r['harness_sha256'] in identities
+ observer=r.get('attribution_settings',{}).get('source_sha256')
+ if observer:assert observer in identities,(name,observer)
+(stage/'git-source-identities.json').write_text(json.dumps(identities,indent=2)+'\n')
+# One-off orchestration/native code is retained as source, never as executables.
+source_files=set(scratch.glob('*rootcause*.py'))|set(scratch.glob('rootcause*.rs'))
+for name in ['rootcause-native-http.c','native-http-confirm.c','native_http_support.py','test-native-http.py','test-native-http-confirm.py','benchmark-native-http.py','benchmark-native-confirm.py','analyze-native-http.py','summarize-write-campaign.py']:
+ source_files.add(scratch/name)
+source_files.discard(scratch/'package-rootcause-evidence.py')
+local=[]
+for p in sorted(source_files):
+ if p.is_file():
+  target=sources/(p.name+'.txt');shutil.copy2(p,target);local.append({'file':str(target.relative_to(stage)),'sha256':sha(p.read_bytes())})
+shutil.copy2(scratch/'package-rootcause-evidence.py',sources/'package-rootcause-evidence.py.txt')
+for name in ['lib.rs','consumer.rs','profile.rs']:
+ p=scratch/'write-profile-baseline/engine/ratahq-api/src'/name;shutil.copy2(p,sources/('baseline-api-'+name+'.txt'))
+for path in ['engine/Cargo.lock','scripts/requirements.txt','scripts/production-consumer/test_profile_concurrency.py']:
+ p=root/path;shutil.copy2(p,sources/Path(path).name)
+(stage/'local-source-identities.json').write_text(json.dumps(local,indent=2)+'\n')
+(stage/'commit-log.txt').write_text(subprocess.check_output(['git','log','--oneline','59580ff..HEAD'],cwd=root,text=True))
+for p in dest.iterdir():
+ if p.is_file():shutil.copy2(p,stage/p.name)
+print(json.dumps({'stage':str(stage),'totals':totals,'raw_reports':len(raw_provenance),'logs':len(logs)},indent=2))

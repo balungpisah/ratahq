@@ -1,0 +1,16 @@
+import datetime,json,os,subprocess
+from pathlib import Path
+s=Path('/workspace/scratch');r=Path('/workspace/ratahq');env=os.environ.copy()
+for k in ['DOCKER_HOST','DOCKER_CONTEXT','DOCKER_TLS','DOCKER_TLS_VERIFY','DOCKER_CERT_PATH']:env.pop(k,None)
+env.update(RATAHQ_BENCH_REPO=str(r),RATAHQ_BENCH_SCRATCH=str(s),RATAHQ_NATIVE_HTTP_BINARY=str(s/'rootcause-binaries/native-http-confirm'),RATAHQ_NATIVE_HTTP_SOURCE=str(s/'native-http-confirm.c'),RATAHQ_AFFINITY_API_BINARY=str(s/'rootcause-binaries/read-cpu-final-profile'),TOKIO_WORKER_THREADS='4')
+status={'started_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'trials':[]}
+for w in [8,32]:
+ for rep in [1,2]:
+  for condition in (['overlap','separate'] if rep==1 else ['separate','overlap']):
+   name=f'client-affinity-mix{w}-rep{rep}-{condition}';out=s/(name+'.json');assert not out.exists();env['RATAHQ_CLIENT_CPUS']='0-3' if condition=='overlap' else '4'
+   cmd=[str(s/'write-measurement-venv/bin/python'),str(s/'profile-client-affinity.py'),'--candidate',env['RATAHQ_AFFINITY_API_BINARY'],'--requests','1000','--stable-statistics','--seed-claims','256','--read-limit','64','--repetitions','1','--cases',f'mix:{w}','--output',str(out),'--build-settings',f'Prospective 325c165 affinity diagnostic; same frozen ec81a13 profile7db1; API PG CPUs0-3 fourworkers default61 writer3; native client {condition} CPUs'+env['RATAHQ_CLIENT_CPUS']+'; total CPUquota4; same analyzed256seed fixed64page; no competing builds or measurements']
+   entry={'workers':w,'repetition':rep,'condition':condition,'command':cmd,'started_at':datetime.datetime.now(datetime.timezone.utc).isoformat()};status['trials'].append(entry);print('START '+name,flush=True)
+   with out.with_suffix('.log').open('w') as f:code=subprocess.call(cmd,cwd=r,env=env,stdout=f,stderr=subprocess.STDOUT)
+   entry.update(returncode=code,finished_at=datetime.datetime.now(datetime.timezone.utc).isoformat());(s/'client-affinity-status.json').write_text(json.dumps(status,indent=2)+'\n');print('END '+name+' '+str(code),flush=True)
+   if code:raise SystemExit(code)
+status['finished_at']=datetime.datetime.now(datetime.timezone.utc).isoformat();(s/'client-affinity-status.json').write_text(json.dumps(status,indent=2)+'\n')

@@ -1,0 +1,29 @@
+{
+  "started_at": "2026-10-24T04:56:49.629929+00:00",
+  "pid": 343257,
+  "command": [
+    "/workspace/scratch/write-measurement-venv/bin/python",
+    "scripts/production-consumer/benchmark-concurrency.py",
+    "--before",
+    "/workspace/scratch/rootcause-binaries/final-reverted-ordinary",
+    "--after",
+    "/workspace/scratch/rootcause-binaries/final-reverted-ordinary",
+    "--cases",
+    "mix:8",
+    "--requests",
+    "64",
+    "--repetitions",
+    "1",
+    "--stable-statistics",
+    "--seed-claims",
+    "256",
+    "--read-limit",
+    "64",
+    "--output",
+    "/workspace/scratch/rootcause-final-binary-smoke.json",
+    "--build-settings",
+    "Correctness smoke only on actual final reverted-source ordinary rebuild c864; before and after are the same binary; no performance acceptance/equivalence claim; matched fixture and all replay restart preflight checks; timings separate from confirmation"
+  ],
+  "qualification": "Correctness smoke, not performance comparison; final actual rebuilt binary independently pinned.",
+  "sha256": "c864982f1acbdb4aa680cd69c631e9d2d88dbaf33a35eae55fb6e574961b8205"
+}

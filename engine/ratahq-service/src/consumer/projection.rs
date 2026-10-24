@@ -325,10 +325,11 @@ impl ReadCore {
     pub(crate) fn project_contribution_page(
         request: &OwnerPresentedProjectionRequest,
         query: &ratahq_store::ContributionProjectionQuery,
-        page: ratahq_store::ContributionProjectionPage,
+        page: &ratahq_store::ContributionProjectionPage,
+        standalone_authorized: bool,
     ) -> Result<PassportProjection, ServiceError> {
         let request_limit = request.limit.unwrap_or(DEFAULT_PASSPORT_LIMIT);
-        if !page.matched_grant {
+        if !page.matched_grant && !standalone_authorized {
             return consumer_refusal(
                 "owner-presentation-refused",
                 "no admitted claim binds this subject, purpose, recipient, period, and owner-presented grant",
@@ -350,10 +351,10 @@ impl ReadCore {
                 .map_err(|_| invalid_page())?;
         let counts_by_type = page
             .counts_by_type
-            .into_iter()
+            .iter()
             .map(|(signal_type, counts)| {
                 Ok((
-                    signal_type,
+                    signal_type.clone(),
                     SignalTypeCounts {
                         active: projection_count(counts.active)?,
                         disputed: projection_count(counts.disputed)?,

@@ -1,0 +1,670 @@
+diff --git a/engine/ratahq-store-postgres/src/business_history.rs b/engine/ratahq-store-postgres/src/business_history.rs
+index da07bef..7f79356 100644
+--- a/engine/ratahq-store-postgres/src/business_history.rs
++++ b/engine/ratahq-store-postgres/src/business_history.rs
+@@ -13,45 +13,40 @@ use ratahq_store::{
+ use sqlx::PgConnection;
+ use sqlx::Row;
+ 
+-/// Lock and return the durable per-operator history cursor fence.  It is separate from the
++/// Reserve a range after the durable per-operator history cursor fence. It is separate from the
+ /// payload table so retention can erase every visible event without allowing a later append to
+ /// reuse an old cursor position.
+-pub(crate) async fn lock_business_history_high_water(
++/// The caller's serializable transaction rolls the reservation back if any event fails.
++pub(crate) async fn reserve_business_history_positions(
+     connection: &mut PgConnection,
+     operator: &str,
++    count: usize,
+ ) -> Result<i64, AttemptError> {
+-    sqlx::query(
++    let count = i64::try_from(count).map_err(|_| StoreError::Backend {
++        reason: "business history position numbering is exhausted".to_owned(),
++    })?;
++    let last_start = i64::MAX - count;
++    sqlx::query_scalar(
+         "INSERT INTO business_history_high_water (operator_principal, event_position)
+-         SELECT $1, COALESCE(MAX(event_position), 0)
+-         FROM business_history WHERE operator_principal = $1
+-         ON CONFLICT (operator_principal) DO NOTHING",
+-    )
+-    .bind(operator)
+-    .execute(&mut *connection)
+-    .await?;
+-    Ok(sqlx::query_scalar(
+-        "SELECT event_position FROM business_history_high_water
+-         WHERE operator_principal = $1 FOR UPDATE",
+-    )
+-    .bind(operator)
+-    .fetch_one(&mut *connection)
+-    .await?)
+-}
+-
+-async fn update_business_history_high_water(
+-    connection: &mut PgConnection,
+-    operator: &str,
+-    event_position: i64,
+-) -> Result<(), AttemptError> {
+-    sqlx::query(
+-        "UPDATE business_history_high_water SET event_position = $2
+-         WHERE operator_principal = $1",
++         SELECT $1, position + $2 FROM (
++             SELECT COALESCE(MAX(event_position), 0) AS position
++             FROM business_history WHERE operator_principal = $1) AS initial
++         WHERE position <= $3
++         ON CONFLICT (operator_principal) DO UPDATE
++         SET event_position = business_history_high_water.event_position + $2
++         WHERE business_history_high_water.event_position <= $3
++         RETURNING event_position - $2",
+     )
+     .bind(operator)
+-    .bind(event_position)
+-    .execute(&mut *connection)
+-    .await?;
+-    Ok(())
++    .bind(count)
++    .bind(last_start)
++    .fetch_optional(connection)
++    .await?
++    .ok_or_else(|| {
++        AttemptError::Refused(StoreError::Backend {
++            reason: "business history position numbering is exhausted".to_owned(),
++        })
++    })
+ }
+ 
+ async fn insert_business_history_row(
+@@ -132,8 +127,8 @@ async fn insert_business_history_row(
+     Ok(())
+ }
+ 
+-/// Append `events` after the locked `high_water` position and advance the fence past them.
+-/// The caller holds the fence from [`lock_business_history_high_water`].
++/// Insert `events` into the range reserved by [`reserve_business_history_positions`].
++/// The caller holds its row lock and must roll back the whole transaction on failure.
+ pub(crate) async fn insert_business_history_rows(
+     connection: &mut PgConnection,
+     operator: &str,
+@@ -157,7 +152,7 @@ pub(crate) async fn insert_business_history_rows(
+         )
+         .await?;
+     }
+-    update_business_history_high_water(connection, operator, position).await
++    Ok(())
+ }
+ 
+ /// Bounded, oldest-first business-history retention: each transaction erases at most
+@@ -262,7 +257,7 @@ impl PostgresStore {
+             let events = events.to_vec();
+             Box::pin(async move {
+                 let high_water =
+-                    lock_business_history_high_water(&mut *connection, &operator).await?;
++                    reserve_business_history_positions(&mut *connection, &operator, events.len()).await?;
+                 let service_revision: i64 = sqlx::query_scalar(
+                     "SELECT COALESCE(revision, 0) FROM service_snapshots WHERE operator_principal = $1",
+                 )
+diff --git a/engine/ratahq-store-postgres/src/connection.rs b/engine/ratahq-store-postgres/src/connection.rs
+index 3b5f4a4..d048941 100644
+--- a/engine/ratahq-store-postgres/src/connection.rs
++++ b/engine/ratahq-store-postgres/src/connection.rs
+@@ -1,6 +1,7 @@
+ //! Pool construction, migrations, and least-privilege runtime readiness.
+ 
+ use ratahq_store::StoreError;
++use sqlx::Connection;
+ use sqlx::PgConnection;
+ use sqlx::Row;
+ use sqlx::postgres::PgConnectOptions;
+@@ -401,6 +402,11 @@ const WRITER_POOL_MAX_CONNECTIONS: u32 = 3;
+ /// Writer-pool connections opened eagerly at build, so the first write does not handshake.
+ const WRITER_POOL_MIN_WARM_CONNECTIONS: u32 = 1;
+ 
++/// SQLx validates and drains every connection before returning it to the idle pool.
++/// Reuse that result briefly on the reserved writer path; check again after idle time.
++/// This does not change on-release validation, cancellation draining, or error semantics.
++const WRITER_IDLE_PROBE_INTERVAL: Duration = Duration::from_secs(1);
++
+ /// Whether a pool serves requests (bounded sessions) or only applies migrations. Migration DDL
+ /// runs once under deployment authority with the service stopped, and SQLx serialises migrators
+ /// on an advisory lock, so its sessions keep PostgreSQL's unbounded statement, lock and idle
+@@ -438,11 +444,23 @@ pub(crate) async fn connect_pool(
+         ),
+         PoolPurpose::Migration => (POOL_MAX_CONNECTIONS, 0),
+     };
+-    PgPoolOptions::new()
++    let mut pool = PgPoolOptions::new()
+         .max_connections(max_connections)
+         .min_connections(min_connections)
+-        .acquire_timeout(POOL_ACQUIRE_TIMEOUT)
+-        .connect_with(options)
++        .acquire_timeout(POOL_ACQUIRE_TIMEOUT);
++    if purpose == PoolPurpose::Writer {
++        pool = pool
++            .test_before_acquire(false)
++            .before_acquire(|connection, metadata| {
++                Box::pin(async move {
++                    if metadata.idle_for >= WRITER_IDLE_PROBE_INTERVAL {
++                        connection.ping().await?;
++                    }
++                    Ok(true)
++                })
++            });
++    }
++    pool.connect_with(options)
+         .await
+         .map_err(|error| StoreError::Backend {
+             reason: format!("postgres connection failed: {error}"),
+diff --git a/engine/ratahq-store-postgres/src/registration.rs b/engine/ratahq-store-postgres/src/registration.rs
+index 328b975..70cd724 100644
+--- a/engine/ratahq-store-postgres/src/registration.rs
++++ b/engine/ratahq-store-postgres/src/registration.rs
+@@ -5,8 +5,8 @@ use crate::rows::{from_json, read_failed, to_json};
+ use crate::transaction::AttemptError;
+ use ratahq_engine::OperatorPrincipal;
+ use ratahq_store::{
+-    MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT, RegistrationArchiveRecord, StatusChallengeRecord,
+-    StoreError, check_registration_archive, check_status_challenge, check_store_key,
++    RegistrationArchiveRecord, StatusChallengeRecord, StoreError, check_registration_archive,
++    check_status_challenge, check_store_key,
+ };
+ use serde_json::Value;
+ use sqlx::PgConnection;
+@@ -123,43 +123,6 @@ pub(crate) async fn persist_registration_archive(
+     Ok(())
+ }
+ 
+-/// Bounded physical cleanup of expired registration archives and status challenges. Both have
+-/// logical expiry at the service boundary; this keeps the durable tables from growing forever.
+-/// The ctid batches are part of the commit transaction, so a later refusal rolls them back.
+-pub(crate) async fn purge_expired_auxiliary_rows(
+-    connection: &mut PgConnection,
+-    operator: &str,
+-    now: i64,
+-) -> Result<(), AttemptError> {
+-    let purge_limit =
+-        i64::try_from(MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT).map_err(|_| StoreError::Backend {
+-            reason: "auxiliary retention purge bound is not PostgreSQL-representable".to_owned(),
+-        })?;
+-    sqlx::query(
+-        "DELETE FROM registration_archives WHERE ctid IN (
+-             SELECT ctid FROM registration_archives
+-             WHERE operator_principal = $1 AND retention_deadline_unix_seconds < $2
+-             ORDER BY retention_deadline_unix_seconds, request_id LIMIT $3)",
+-    )
+-    .bind(operator)
+-    .bind(now)
+-    .bind(purge_limit)
+-    .execute(&mut *connection)
+-    .await?;
+-    sqlx::query(
+-        "DELETE FROM status_challenges WHERE ctid IN (
+-             SELECT ctid FROM status_challenges
+-             WHERE operator_principal = $1 AND expires_at_unix_seconds < $2
+-             ORDER BY expires_at_unix_seconds, challenge_id LIMIT $3)",
+-    )
+-    .bind(operator)
+-    .bind(now)
+-    .bind(purge_limit)
+-    .execute(connection)
+-    .await?;
+-    Ok(())
+-}
+-
+ impl PostgresStore {
+     pub(crate) async fn get_registration_archive_impl(
+         &self,
+diff --git a/engine/ratahq-store-postgres/src/service_operations.rs b/engine/ratahq-store-postgres/src/service_operations.rs
+index 0c85453..214a56d 100644
+--- a/engine/ratahq-store-postgres/src/service_operations.rs
++++ b/engine/ratahq-store-postgres/src/service_operations.rs
+@@ -2,13 +2,13 @@
+ 
+ use crate::PostgresStore;
+ use crate::business_history::{
+-    insert_business_history_rows, lock_business_history_high_water, purge_business_history,
++    insert_business_history_rows, purge_business_history, reserve_business_history_positions,
+ };
+ use crate::contribution::{
+     contribution_kind_name, contribution_projection_state_name, contribution_row,
+ };
+ use crate::journal::append_journal;
+-use crate::registration::{persist_registration_archive, purge_expired_auxiliary_rows};
++use crate::registration::persist_registration_archive;
+ use crate::rows::{
+     now_unix_seconds, read_failed, revision_for_row, revision_from_row, to_json,
+     verify_bytes_digest,
+@@ -17,12 +17,13 @@ use crate::transaction::AttemptError;
+ use ratahq_engine::OperatorPrincipal;
+ use ratahq_store::{
+     AtomicServiceOperationOutcome, BusinessHistoryEvent, BusinessHistoryWrite,
+-    ContributionRecordWrite, MAX_OPERATION_PURGE_PER_COMMIT, OperationKey, OperationRecord,
+-    RegistrationArchiveRecord, SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore,
+-    SnapshotRevision, StoreError, StoreEvent, StoredServiceSnapshot, bytes_sha256,
+-    check_business_history_event, check_contribution_record, check_operation, check_operation_key,
+-    check_registration_archive, check_sealed_service_snapshot, check_store_key,
+-    contribution_chain_genesis_sha256, contribution_chain_step_sha256, contribution_record_sha256,
++    ContributionRecordWrite, MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT, MAX_OPERATION_PURGE_PER_COMMIT,
++    OperationKey, OperationRecord, RegistrationArchiveRecord, SealedServiceSnapshot,
++    ServiceOperationWrite, ServiceStateStore, SnapshotRevision, StoreError, StoreEvent,
++    StoredServiceSnapshot, bytes_sha256, check_business_history_event, check_contribution_record,
++    check_operation, check_operation_key, check_registration_archive,
++    check_sealed_service_snapshot, check_store_key, contribution_chain_genesis_sha256,
++    contribution_chain_step_sha256, contribution_record_sha256,
+ };
+ use sqlx::PgConnection;
+ use sqlx::Row;
+@@ -76,7 +77,10 @@ enum OperationDisposition {
+ /// not reached it, so it neither replays nor conflicts and the key binds fresh. Sibling WITH
+ /// queries share one snapshot and do not see that DELETE, so `existing` excludes expired rows
+ /// itself — the key is the primary key, so this is exactly the row a read after the release
+-/// would find. Operation disposition is still decided before the revision fence, so a
++/// would find. The active operation-id binding is read in the same statement and checked
++/// only for a fresh operation. Expired identifier bindings are released later, with snapshot
++/// replacement, so replay cannot purge unrelated expired rows. Operation disposition is still
++/// decided before the revision fence, so a
+ /// committed request stays retryable with its original exact result even after unrelated
+ /// operator state has advanced. The service snapshot row lock serializes this operator's
+ /// appends, including the empty ledger. Do not lock contribution rows: FOR UPDATE would
+@@ -95,6 +99,9 @@ async fn read_operation_disposition(
+              DELETE FROM operations WHERE operator_principal = $1 AND client_id = $2 AND application_id = $3 \
+              AND tenant_id = $4 AND api_major = $5 AND operation_kind = $6 AND idempotency_key = $7 \
+              AND created_at_unix_seconds < $8), \
++         id_binding AS ( \
++             SELECT operation_id FROM operations WHERE operator_principal = $1 \
++             AND operation_id = $9 AND created_at_unix_seconds >= $8 FOR UPDATE), \
+          existing AS ( \
+              SELECT operation_id, semantic_fingerprint_sha256, created_at_unix_seconds, result_bytes, result_sha256 \
+              FROM operations WHERE operator_principal = $1 AND client_id = $2 AND application_id = $3 \
+@@ -110,8 +117,10 @@ async fn read_operation_disposition(
+              projection_activity_at::text AS projection_activity_at, \
+              projection_confidential, projection_signal_type, projection_state \
+              FROM contribution_records WHERE operator_principal = $1 ORDER BY sequence DESC LIMIT 1) \
+-         SELECT existing.*, current_revision.revision, last_record.* FROM (SELECT) AS one \
+-         LEFT JOIN existing ON TRUE LEFT JOIN current_revision ON TRUE LEFT JOIN last_record ON TRUE",
++         SELECT existing.*, current_revision.revision, last_record.*, \
++                id_binding.operation_id AS bound_operation_id FROM (SELECT) AS one \
++         LEFT JOIN existing ON TRUE LEFT JOIN current_revision ON TRUE LEFT JOIN last_record ON TRUE \
++         LEFT JOIN id_binding ON TRUE",
+     )
+     .bind(operator)
+     .bind(&key.client_id)
+@@ -121,6 +130,7 @@ async fn read_operation_disposition(
+     .bind(&key.operation_kind)
+     .bind(&key.idempotency_key)
+     .bind(cutoff)
++    .bind(&operation.operation_id)
+     .fetch_one(&mut *connection)
+     .await?;
+     let current: Option<i64> = disposition.try_get("revision").map_err(read_failed)?;
+@@ -163,26 +173,52 @@ async fn read_operation_disposition(
+             found: Some(actual),
+         }));
+     }
++    if disposition
++        .try_get::<Option<String>, _>("bound_operation_id")
++        .map_err(read_failed)?
++        .is_some()
++    {
++        return Err(AttemptError::Refused(StoreError::RecordRefused {
++            reason: "operation id is already bound to a different operation key".to_owned(),
++        }));
++    }
+     let chain_head = last.map_or_else(contribution_chain_genesis_sha256, |row| row.chain_sha256);
+     Ok(OperationDisposition::Fresh { chain_head })
+ }
+ 
+-/// Amortized operation retention and the service snapshot replacement, in one round trip.
++struct CommitRetention<'a> {
++    cutoff: i64,
++    recorded_at: i64,
++    operation_id: &'a str,
++}
++
++/// Bounded operation/auxiliary retention and snapshot replacement in one round trip.
+ ///
+ /// Mirroring the in-memory reference, each commit purges at most
+ /// [`MAX_OPERATION_PURGE_PER_COMMIT`] expired rows, oldest first via the retention index, so
+ /// the first commit after a long idle gap cannot turn the purge into an O(backlog) statement
+-/// inside the latency path. Later commits drain the remainder. The purge and the replacement
++/// inside the latency path. Later commits drain the remainder. The purge also
++/// includes an expired binding for this operation id even outside the amortized purge window.
++/// Each auxiliary table retains its own original bound/order. These deletes and the replacement
+ /// touch different tables; the snapshot row exists and is locked (the disposition fence found
+ /// it), so the replacement is an in-place UPDATE of exactly that row.
+ async fn replace_service_snapshot(
+     connection: &mut PgConnection,
+     operator: &str,
+-    cutoff: i64,
+     snapshot_bytes: &[u8],
+     snapshot_digest: &str,
+     next: SnapshotRevision,
++    retention: CommitRetention<'_>,
+ ) -> Result<(), AttemptError> {
++    let CommitRetention {
++        cutoff,
++        recorded_at,
++        operation_id,
++    } = retention;
++    let auxiliary_limit =
++        i64::try_from(MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT).map_err(|_| StoreError::Backend {
++            reason: "auxiliary retention purge bound is not PostgreSQL-representable".to_owned(),
++        })?;
+     let purge_limit =
+         i64::try_from(MAX_OPERATION_PURGE_PER_COMMIT).map_err(|_| StoreError::Backend {
+             reason: "operation purge bound is not PostgreSQL-representable".to_owned(),
+@@ -190,9 +226,21 @@ async fn replace_service_snapshot(
+     let replaced = sqlx::query(
+         "WITH purged AS ( \
+              DELETE FROM operations WHERE ctid IN ( \
+-             SELECT ctid FROM operations \
+-             WHERE operator_principal = $1 AND created_at_unix_seconds < $2 \
+-             ORDER BY created_at_unix_seconds LIMIT $3)) \
++             (SELECT ctid FROM operations \
++              WHERE operator_principal = $1 AND created_at_unix_seconds < $2 \
++              ORDER BY created_at_unix_seconds LIMIT $3) \
++             UNION SELECT ctid FROM operations WHERE operator_principal = $1 \
++             AND operation_id = $9 AND created_at_unix_seconds < $2)), \
++         purged_archives AS ( \
++             DELETE FROM registration_archives WHERE ctid IN ( \
++             SELECT ctid FROM registration_archives WHERE operator_principal = $1 \
++             AND retention_deadline_unix_seconds < $7 \
++             ORDER BY retention_deadline_unix_seconds, request_id LIMIT $8)), \
++         purged_challenges AS ( \
++             DELETE FROM status_challenges WHERE ctid IN ( \
++             SELECT ctid FROM status_challenges WHERE operator_principal = $1 \
++             AND expires_at_unix_seconds < $7 \
++             ORDER BY expires_at_unix_seconds, challenge_id LIMIT $8)) \
+          UPDATE service_snapshots SET snapshot_bytes = $4, snapshot_sha256 = $5, revision = $6 \
+          WHERE operator_principal = $1",
+     )
+@@ -202,6 +250,9 @@ async fn replace_service_snapshot(
+     .bind(snapshot_bytes)
+     .bind(snapshot_digest)
+     .bind(revision_for_row(next)?)
++    .bind(recorded_at)
++    .bind(auxiliary_limit)
++    .bind(operation_id)
+     .execute(connection)
+     .await?;
+     if replaced.rows_affected() != 1 {
+@@ -215,43 +266,6 @@ async fn replace_service_snapshot(
+     Ok(())
+ }
+ 
+-/// Identifier reuse does not wait for the amortized purge: probe the id binding first, so an
+-/// id whose only binding is expired rebinds on this commit instead of tripping the unique index
+-/// on a row a later commit would purge. An unexpired binding to another key is refused. The
+-/// unique-violation catch in [`insert_operation_and_ledger`] stays as the race backstop.
+-async fn release_expired_operation_id(
+-    connection: &mut PgConnection,
+-    operator: &str,
+-    operation_id: &str,
+-    cutoff: i64,
+-) -> Result<(), AttemptError> {
+-    let bound_created_at: Option<i64> = sqlx::query_scalar(
+-        "SELECT created_at_unix_seconds FROM operations \
+-         WHERE operator_principal = $1 AND operation_id = $2 FOR UPDATE",
+-    )
+-    .bind(operator)
+-    .bind(operation_id)
+-    .fetch_optional(&mut *connection)
+-    .await?;
+-    let Some(created_at) = bound_created_at else {
+-        return Ok(());
+-    };
+-    if created_at >= cutoff {
+-        return Err(AttemptError::Refused(StoreError::RecordRefused {
+-            reason: "operation id is already bound to a different operation key".to_owned(),
+-        }));
+-    }
+-    sqlx::query(
+-        "DELETE FROM operations \
+-         WHERE operator_principal = $1 AND operation_id = $2",
+-    )
+-    .bind(operator)
+-    .bind(operation_id)
+-    .execute(connection)
+-    .await?;
+-    Ok(())
+-}
+-
+ /// Sequence numbers and chain heads for one atomic contribution ledger batch.
+ struct LedgerBatch {
+     sequences: Vec<i64>,
+@@ -414,7 +428,8 @@ async fn append_commit_history(
+     if events.is_empty() {
+         return Ok(());
+     }
+-    let high_water = lock_business_history_high_water(&mut *connection, operator).await?;
++    let high_water =
++        reserve_business_history_positions(&mut *connection, operator, events.len()).await?;
+     insert_business_history_rows(
+         &mut *connection,
+         operator,
+@@ -674,29 +689,21 @@ impl PostgresStore {
+                         reason: "service snapshot revision numbering is exhausted".to_owned(),
+                     }
+                 })?);
+-                purge_expired_auxiliary_rows(&mut *connection, &operator, recorded_at).await?;
+-                #[cfg(ratahq_write_path_profile)]
+-                timing.mark("purge-auxiliary");
+                 replace_service_snapshot(
+                     &mut *connection,
+                     &operator,
+-                    cutoff,
+                     &bytes,
+                     &snapshot_digest,
+                     next,
++                    CommitRetention {
++                        cutoff,
++                        recorded_at,
++                        operation_id: &operation.operation_id,
++                    },
+                 )
+                 .await?;
+                 #[cfg(ratahq_write_path_profile)]
+                 timing.mark("snapshot-replace");
+-                release_expired_operation_id(
+-                    &mut *connection,
+-                    &operator,
+-                    &operation.operation_id,
+-                    cutoff,
+-                )
+-                .await?;
+-                #[cfg(ratahq_write_path_profile)]
+-                timing.mark("release-operation-id");
+                 let created_at =
+                     i64::try_from(operation.created_at_unix_seconds).map_err(|_| {
+                         StoreError::RecordRefused {
+diff --git a/engine/ratahq-store-postgres/tests/postgres_semantics.rs b/engine/ratahq-store-postgres/tests/postgres_semantics.rs
+index bf4c82f..c914cfe 100644
+--- a/engine/ratahq-store-postgres/tests/postgres_semantics.rs
++++ b/engine/ratahq-store-postgres/tests/postgres_semantics.rs
+@@ -6622,6 +6622,187 @@ async fn tenant_journal_streams_partition_fence_and_refuse_holes_against_postgre
+     harness.teardown().await;
+ }
+ 
++#[tokio::test]
++async fn terminated_writer_sessions_never_acknowledge_an_uncommitted_snapshot() {
++    let harness = required_harness().await;
++    let url = env::var("RATAHQ_TEST_DATABASE_URL").unwrap();
++    for (index, idle) in [
++        std::time::Duration::from_millis(20),
++        std::time::Duration::from_millis(1200),
++    ]
++    .into_iter()
++    .enumerate()
++    {
++        let application_name = format!("{}_{index}", harness.schema);
++        let options = PgConnectOptions::from_str(&url)
++            .unwrap()
++            .options([("search_path", harness.schema.as_str())])
++            .application_name(&application_name);
++        let store = PostgresStore::connect_runtime_with_options(options)
++            .await
++            .unwrap();
++        let operator = OperatorPrincipal::new(&format!("terminated-writer-{index}")).unwrap();
++        assert_eq!(
++            store
++                .get_operation(&operator, &operation().key)
++                .await
++                .unwrap(),
++            None
++        );
++        // Let the mandatory return-time validation complete. The second case also exceeds
++        // the writer's one-second idle interval, exercising checkout revalidation.
++        tokio::time::sleep(idle).await;
++        let pids: Vec<i32> = sqlx::query_scalar(
++            "SELECT pid FROM pg_stat_activity WHERE application_name = $1 \
++             AND state = 'idle' AND query LIKE '%FROM operations%'",
++        )
++        .bind(&application_name)
++        .fetch_all(&harness.admin)
++        .await
++        .unwrap();
++        assert_eq!(
++            pids.len(),
++            1,
++            "identify only this fresh store's writer session"
++        );
++        let killed: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
++            .bind(pids[0])
++            .fetch_one(&harness.admin)
++            .await
++            .unwrap();
++        assert!(killed);
++        let head = harness.store.journal_head().await.unwrap();
++        let snapshot = service_snapshot(b"after-session-termination");
++        let outcome = tokio::time::timeout(
++            std::time::Duration::from_secs(10),
++            store.put_service_snapshot(&operator, &snapshot, None),
++        )
++        .await
++        .unwrap();
++        match outcome {
++            Ok(revision) => assert_eq!(revision, SnapshotRevision(1)),
++            Err(StoreError::NotCommitted { .. }) if index == 0 => {
++                // A hot connection can die after validation, just as it can after a ping.
++                // Before COMMIT this must be a decided refusal with no durable effect.
++                assert_eq!(
++                    harness.store.get_service_snapshot(&operator).await.unwrap(),
++                    None
++                );
++                assert_eq!(harness.store.journal_head().await.unwrap(), head);
++                assert_eq!(
++                    store
++                        .put_service_snapshot(&operator, &snapshot, None)
++                        .await
++                        .unwrap(),
++                    SnapshotRevision(1)
++                );
++            }
++            other => panic!("unexpected outcome after killing idle writer: {other:?}"),
++        }
++        let persisted = harness
++            .store
++            .get_service_snapshot(&operator)
++            .await
++            .unwrap()
++            .unwrap();
++        assert_eq!(persisted.revision, SnapshotRevision(1));
++        assert_eq!(persisted.snapshot, snapshot);
++        assert_eq!(harness.store.journal_head().await.unwrap(), head + 1);
++        store.close().await;
++    }
++    harness.teardown().await;
++}
++
++#[tokio::test]
++async fn cancelled_writer_queries_retain_capacity_until_return_validation_finishes() {
++    let harness = required_harness().await;
++    let operator = OperatorPrincipal::new("cancelled-writer-capacity").unwrap();
++    harness
++        .store
++        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
++        .await
++        .unwrap();
++    let mut blocker = harness.admin.begin().await.unwrap();
++    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
++        .fetch_one(&mut *blocker)
++        .await
++        .unwrap();
++    // The generated schema identifier is restricted to lowercase ASCII, digits and underscores.
++    sqlx::query(AssertSqlSafe(format!(
++        "LOCK TABLE \"{}\".operations IN ACCESS EXCLUSIVE MODE",
++        harness.schema
++    )))
++    .execute(&mut *blocker)
++    .await
++    .unwrap();
++    let readers: Vec<_> = (0..3)
++        .map(|_| {
++            let store = harness.store.clone();
++            let operator = operator.clone();
++            tokio::spawn(async move { store.get_operation(&operator, &operation().key).await })
++        })
++        .collect();
++    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
++    loop {
++        let blocked: i64 = sqlx::query_scalar(
++            "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
++        )
++        .bind(blocker_pid)
++        .fetch_one(&harness.admin)
++        .await
++        .unwrap();
++        if blocked == 3 {
++            break;
++        }
++        assert!(
++            tokio::time::Instant::now() < deadline,
++            "all reserved writer connections must be occupied"
++        );
++        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
++    }
++    for reader in &readers {
++        reader.abort();
++    }
++    for reader in readers {
++        assert!(reader.await.unwrap_err().is_cancelled());
++    }
++    // Cancellation cannot make a still-busy session available for another query, even
++    // when that next checkout would skip the redundant hot-connection ping.
++    assert!(
++        tokio::time::timeout(
++            std::time::Duration::from_millis(100),
++            harness.store.get_service_snapshot(&operator)
++        )
++        .await
++        .is_err()
++    );
++    blocker.rollback().await.unwrap();
++    let snapshot = service_snapshot(b"after-cancelled-queries");
++    assert_eq!(
++        tokio::time::timeout(
++            std::time::Duration::from_secs(5),
++            harness
++                .store
++                .put_service_snapshot(&operator, &snapshot, Some(SnapshotRevision(1)))
++        )
++        .await
++        .unwrap()
++        .unwrap(),
++        SnapshotRevision(2)
++    );
++    assert_eq!(
++        harness
++            .store
++            .get_service_snapshot(&operator)
++            .await
++            .unwrap()
++            .unwrap()
++            .snapshot,
++        snapshot
++    );
++    harness.teardown().await;
++}
++
+ /// Writes and their reconciliation reads have a reserved pool. Saturate every serving-pool
+ /// connection with reads parked behind another session's table lock (plus as many again
+ /// queued for a connection); mutation pre-reads, a fenced snapshot write and its exact

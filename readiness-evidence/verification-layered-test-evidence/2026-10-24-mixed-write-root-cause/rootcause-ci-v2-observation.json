@@ -1,0 +1,95 @@
+{
+  "observed_at": "2026-10-24 04:43:08 UTC",
+  "run_id": 40061856331,
+  "head": "69e045512fa48b36613c37df02ce591cfa088675",
+  "url": "https://github.com/balungpisah/ratahq/actions/runs/40061856331",
+  "jobs": [
+    {
+      "id": 120776890869,
+      "name": "Prepare disposable CI environment",
+      "status": "completed",
+      "conclusion": "success",
+      "failed_steps": []
+    },
+    {
+      "id": 120776975981,
+      "name": "Isolated Docker (2)",
+      "status": "completed",
+      "conclusion": "success",
+      "failed_steps": []
+    },
+    {
+      "id": 120776976008,
+      "name": "Isolated Docker (1)",
+      "status": "completed",
+      "conclusion": "success",
+      "failed_steps": []
+    },
+    {
+      "id": 120777194496,
+      "name": "app-network-isolation",
+      "status": "completed",
+      "conclusion": "success",
+      "failed_steps": []
+    },
+    {
+      "id": 120777268355,
+      "name": "static-and-documentation",
+      "status": "completed",
+      "conclusion": "failure",
+      "failed_steps": [
+        {
+          "name": "Rust dependency vulnerability audit",
+          "status": "completed",
+          "conclusion": "failure",
+          "number": 8
+        }
+      ]
+    },
+    {
+      "id": 120777268363,
+      "name": "sdk-elixir",
+      "status": "completed",
+      "conclusion": "success",
+      "failed_steps": []
+    },
+    {
+      "id": 120777268364,
+      "name": "production-consumer",
+      "status": "completed",
+      "conclusion": "success",
+      "failed_steps": []
+    },
+    {
+      "id": 120777268377,
+      "name": "contextual-passport",
+      "status": "in_progress",
+      "conclusion": null,
+      "failed_steps": []
+    },
+    {
+      "id": 120777268386,
+      "name": "coverage",
+      "status": "completed",
+      "conclusion": "success",
+      "failed_steps": []
+    },
+    {
+      "id": 120777268425,
+      "name": "readiness",
+      "status": "in_progress",
+      "conclusion": null,
+      "failed_steps": []
+    }
+  ],
+  "verified_failure": {
+    "job_id": 120777268355,
+    "step": "Rust dependency vulnerability audit",
+    "at": "2026-10-24T04:29:36Z",
+    "advisory": "RUSTSEC-2026-0387",
+    "package": "crypto-bigint",
+    "version": "0.5.5",
+    "solution": ">=0.7.6"
+  },
+  "qualification": "V2 source head: audit failed; other unfinished jobs remain in progress. Earlier-head success is not substituted."
+}

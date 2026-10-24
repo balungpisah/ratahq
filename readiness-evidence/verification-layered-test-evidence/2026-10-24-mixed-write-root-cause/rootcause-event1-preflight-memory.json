@@ -1,0 +1,8 @@
+{
+  "started_at": "2026-10-24T02:45:27.173170+00:00",
+  "memory_current_before": "12627984384",
+  "action": "POSIX_FADV_DONTNEED on task Cargo outputs only; no files deleted",
+  "files": 35294,
+  "bytes": 14974848153,
+  "memory_current_after": "11309862912"
+}

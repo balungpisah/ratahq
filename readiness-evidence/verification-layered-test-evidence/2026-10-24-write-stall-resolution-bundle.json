@@ -1,0 +1,70 @@
+{
+  "verified_at": "2026-10-24T10:04:33.833030+00:00",
+  "source_adoption_commit": "312d429c312d7d4f8d5d9d9fb23e683aa6787e66",
+  "archive_file": "ratahq-write-stall-resolution-evidence-20261024.tar.gz",
+  "archive_sha256": "e6588486442108ce7640af379d08d845d213965bfd5c897da051092f927d1d2f",
+  "archive_bytes": 126082416,
+  "archive_sidecar_verified": true,
+  "fresh_extraction_sha256sums_verified": true,
+  "verified_payload_files": 535,
+  "verified_raw_payload_identities": 347,
+  "prior_committed_protocols_byte_identical": 15,
+  "supplementary_files": {
+    "docs/performance-measurement.md": "af4c89b04b250691281377920436245ca2cae2d12cb45a13b49c394d1b8a63b4",
+    "docs/architecture.md": "467e58efd1d26fb099ae125c538e64c66bea11ca9825941ead6a9b43708efaa6",
+    "audit/2026-10-24-crypto-bigint-public-verification.md": "8f3c5c7ba4426d9566bd63ebfb77e0ae53c09b7ece273febcf728ede5716e8d3",
+    "audit/2026-10-24-crypto-bigint-public-verification-graph.json": "1cb2e8b058197fc4f5104de1a22e95f32548f02015594940386c84e6ef84bb83",
+    ".cargo/audit.toml": "91bae45d8431d7c1e3accad77f85f55c5522f033090fe1402c6643cb3d45a917",
+    "scripts/security/check_crypto_bigint_exposure.py": "ad6dc350c27d8625d45ade030e2ec301878bc026ec60040681dc640f6a2954b4",
+    "scripts/security/test_crypto_bigint_exposure.py": "e1a8294f99e23b01860a028aa6d7447c70eabdb59102db3594f786972a116dd1"
+  },
+  "qualification": "Separate post-seal verification record: not embedded inside the archive whose digest it records. All raw payloads, source identities and extracted file checksums verified. No executable or private fixture is included.",
+  "staged_diff_review": {
+    "full_check_exit": 2,
+    "full_check_output": [
+      "readiness-evidence/verification-layered-test-evidence/2026-10-24-write-stall-resolution/sources/crypto-bigint-advisory-upstream.md.txt:40: new blank line at EOF.",
+      "readiness-evidence/verification-layered-test-evidence/2026-10-24-write-stall-resolution/sources/openidconnect-upstream-Cargo.toml.txt.txt:80: new blank line at EOF.",
+      "readiness-evidence/verification-layered-test-evidence/2026-10-24-write-stall-resolution/writer-reuse-uncommitted-source.patch:8: trailing whitespace.",
+      "+ ",
+      "readiness-evidence/verification-layered-test-evidence/2026-10-24-write-stall-resolution/writer-reuse-uncommitted-source.patch:75: trailing whitespace.",
+      "+ ",
+      "readiness-evidence/verification-layered-test-evidence/2026-10-24-write-stall-resolution/writer-reuse-uncommitted-source.patch:80: trailing whitespace.",
+      "+ ",
+      "readiness-evidence/verification-layered-test-evidence/2026-10-24-write-stall-resolution/writer-reuse-uncommitted-source.patch:95: trailing whitespace.",
+      "+ ",
+      "readiness-evidence/verification-layered-test-evidence/2026-10-24-write-stall-resolution/writer-reuse-uncommitted-source.patch:112: trailing whitespace.",
+      "+ ",
+      "readiness-evidence/verification-layered-test-evidence/2026-10-24-write-stall-resolution/writer-reuse-uncommitted-source.patch:121: trailing whitespace.",
+      "+ ",
+      "readiness-evidence/verification-layered-test-evidence/2026-10-24-write-stall-resolution/writer-reuse-uncommitted-source.patch:175: trailing whitespace.",
+      "+ ",
+      "readiness-evidence/verification-layered-test-evidence/2026-10-24-write-stall-resolution/writer-reuse-uncommitted-source.patch:221: trailing whitespace.",
+      "+ ",
+      "readiness-evidence/verification-layered-test-evidence/2026-10-24-write-stall-resolution/writer-reuse-uncommitted-source.patch:315: trailing whitespace.",
+      "+ ",
+      "readiness-evidence/verification-layered-test-evidence/2026-10-24-write-stall-resolution/writer-reuse-uncommitted-source.patch:393: trailing whitespace.",
+      "+ ",
+      "readiness-evidence/verification-layered-test-evidence/2026-10-24-write-stall-resolution/writer-reuse-uncommitted-source.patch:486: trailing whitespace.",
+      "+ "
+    ],
+    "qualification": "Warnings are confined to preserved upstream blank EOF lines and context-space lines in an exact historical source patch. Do not alter sealed source bytes to satisfy whitespace formatting. All other staged files pass.",
+    "excluded_exact_evidence_files": [
+      "readiness-evidence/verification-layered-test-evidence/2026-10-24-write-stall-resolution/sources/crypto-bigint-advisory-upstream.md.txt",
+      "readiness-evidence/verification-layered-test-evidence/2026-10-24-write-stall-resolution/sources/openidconnect-upstream-Cargo.toml.txt.txt",
+      "readiness-evidence/verification-layered-test-evidence/2026-10-24-write-stall-resolution/writer-reuse-uncommitted-source.patch"
+    ],
+    "remaining_staged_check_command": [
+      "git",
+      "diff",
+      "--cached",
+      "--check",
+      "--",
+      ".",
+      ":(exclude)readiness-evidence/verification-layered-test-evidence/2026-10-24-write-stall-resolution/sources/crypto-bigint-advisory-upstream.md.txt",
+      ":(exclude)readiness-evidence/verification-layered-test-evidence/2026-10-24-write-stall-resolution/sources/openidconnect-upstream-Cargo.toml.txt.txt",
+      ":(exclude)readiness-evidence/verification-layered-test-evidence/2026-10-24-write-stall-resolution/writer-reuse-uncommitted-source.patch"
+    ],
+    "remaining_staged_check_exit": 0,
+    "markdown_link_check": "All repository relative Markdown targets resolve."
+  }
+}

@@ -1,0 +1,43 @@
+import datetime
+import json
+import os
+from pathlib import Path
+import subprocess
+
+root=Path('/workspace/ratahq')
+scratch=Path('/workspace/scratch')
+python='/workspace/scratch/write-measurement-venv/bin/python'
+profile='scripts/production-consumer/profile-concurrency.py'
+bins=scratch/'write-profile-binaries'
+env=os.environ.copy()
+for key in ('DOCKER_HOST','DOCKER_CONTEXT','DOCKER_TLS','DOCKER_TLS_VERIFY','DOCKER_CERT_PATH'):
+    env.pop(key,None)
+jobs=[
+ ('receipt-plan-reproduction', [python,profile,'--candidate',str(bins/'candidate-profile'),
+  '--cases','write:32','--requests','2000','--repetitions','1','--disable-autovacuum',
+  '--analyze-after-writes','500','--output',str(scratch/'write-receipt-plan-reproduction.json'),
+  '--build-settings','Current3 profile cbc9a; separate observer prepared receipt plan; analyze after500 writes; no competing builds']),
+ ('stable-pool-comparison',[python,profile,'--before',str(bins/'candidate-profile'),
+  '--after',str(bins/'candidate-pool4-profile'),'--cases','write:32,mix:32','--requests','2000',
+  '--repetitions','4','--stable-statistics','--output',str(scratch/'write-stable-pool-comparison.json'),
+  '--build-settings','Current3 cbc9a versus current4 6f5f17; matched Rust1.97.1 release locked cfg builds; fixture ANALYZE before warmup; autovacuum disabled; no competing builds']),
+]
+status={'started_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'pid':os.getpid(),'checks':[]}
+path=scratch/'write-controlled-diagnostics-status.json'
+for name,command in jobs:
+    entry={'name':name,'command':command,'started_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'state':'running'}
+    status['checks'].append(entry)
+    path.write_text(json.dumps(status,indent=2)+'\n')
+    print('START '+name,flush=True)
+    with (scratch/(name+'.log')).open('w') as log:
+        child=subprocess.Popen(command,cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT)
+        entry['child_pid']=child.pid
+        path.write_text(json.dumps(status,indent=2)+'\n')
+        code=child.wait()
+    entry.update(state='completed',returncode=code,finished_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
+    path.write_text(json.dumps(status,indent=2)+'\n')
+    print('END '+name+' '+str(code),flush=True)
+    if code:
+        break
+status['finished_at']=datetime.datetime.now(datetime.timezone.utc).isoformat()
+path.write_text(json.dumps(status,indent=2)+'\n')

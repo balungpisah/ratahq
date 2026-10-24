@@ -1,0 +1,61 @@
+{
+  "started_at": "2026-10-24T00:53:59.186982+00:00",
+  "pid": 186470,
+  "checks": [
+    {
+      "name": "receipt-plan-reproduction",
+      "command": [
+        "/workspace/scratch/write-measurement-venv/bin/python",
+        "scripts/production-consumer/profile-concurrency.py",
+        "--candidate",
+        "/workspace/scratch/write-profile-binaries/candidate-profile",
+        "--cases",
+        "write:32",
+        "--requests",
+        "2000",
+        "--repetitions",
+        "1",
+        "--disable-autovacuum",
+        "--analyze-after-writes",
+        "500",
+        "--output",
+        "/workspace/scratch/write-receipt-plan-reproduction.json",
+        "--build-settings",
+        "Current3 profile cbc9a; separate observer prepared receipt plan; analyze after500 writes; no competing builds"
+      ],
+      "started_at": "2026-10-24T00:53:59.186997+00:00",
+      "state": "completed",
+      "child_pid": 186471,
+      "returncode": 0,
+      "finished_at": "2026-10-24T00:54:23.088918+00:00"
+    },
+    {
+      "name": "stable-pool-comparison",
+      "command": [
+        "/workspace/scratch/write-measurement-venv/bin/python",
+        "scripts/production-consumer/profile-concurrency.py",
+        "--before",
+        "/workspace/scratch/write-profile-binaries/candidate-profile",
+        "--after",
+        "/workspace/scratch/write-profile-binaries/candidate-pool4-profile",
+        "--cases",
+        "write:32,mix:32",
+        "--requests",
+        "2000",
+        "--repetitions",
+        "4",
+        "--stable-statistics",
+        "--output",
+        "/workspace/scratch/write-stable-pool-comparison.json",
+        "--build-settings",
+        "Current3 cbc9a versus current4 6f5f17; matched Rust1.97.1 release locked cfg builds; fixture ANALYZE before warmup; autovacuum disabled; no competing builds"
+      ],
+      "started_at": "2026-10-24T00:54:23.089141+00:00",
+      "state": "completed",
+      "child_pid": 187077,
+      "returncode": 0,
+      "finished_at": "2026-10-24T00:59:59.017838+00:00"
+    }
+  ],
+  "finished_at": "2026-10-24T00:59:59.018109+00:00"
+}
