@@ -1,0 +1,108 @@
+{
+  "observed_at": "2026-10-24 04:33:04 UTC",
+  "run_id": 40057833345,
+  "head": "d3532386a84e65029f84789bcdd7de33e1560792",
+  "url": "https://github.com/balungpisah/ratahq/actions/runs/40057833345",
+  "conclusion": "failure",
+  "jobs_success": 9,
+  "jobs": [
+    {
+      "id": 120764642158,
+      "name": "Prepare disposable CI environment",
+      "status": "completed",
+      "conclusion": "success",
+      "failed_steps": []
+    },
+    {
+      "id": 120764733083,
+      "name": "Isolated Docker (1)",
+      "status": "completed",
+      "conclusion": "success",
+      "failed_steps": []
+    },
+    {
+      "id": 120764733111,
+      "name": "Isolated Docker (2)",
+      "status": "completed",
+      "conclusion": "success",
+      "failed_steps": []
+    },
+    {
+      "id": 120764977013,
+      "name": "app-network-isolation",
+      "status": "completed",
+      "conclusion": "success",
+      "failed_steps": []
+    },
+    {
+      "id": 120765051313,
+      "name": "contextual-passport",
+      "status": "completed",
+      "conclusion": "success",
+      "failed_steps": []
+    },
+    {
+      "id": 120765051326,
+      "name": "coverage",
+      "status": "completed",
+      "conclusion": "success",
+      "failed_steps": []
+    },
+    {
+      "id": 120765051342,
+      "name": "production-consumer",
+      "status": "completed",
+      "conclusion": "success",
+      "failed_steps": []
+    },
+    {
+      "id": 120765051371,
+      "name": "static-and-documentation",
+      "status": "completed",
+      "conclusion": "failure",
+      "failed_steps": [
+        {
+          "name": "Rust dependency vulnerability audit",
+          "status": "completed",
+          "conclusion": "failure",
+          "number": 8
+        }
+      ]
+    },
+    {
+      "id": 120765051394,
+      "name": "readiness",
+      "status": "completed",
+      "conclusion": "success",
+      "failed_steps": []
+    },
+    {
+      "id": 120765051413,
+      "name": "sdk-elixir",
+      "status": "completed",
+      "conclusion": "success",
+      "failed_steps": []
+    }
+  ],
+  "failure": {
+    "advisory": "RUSTSEC-2026-0387",
+    "package": "crypto-bigint",
+    "installed": "0.5.5",
+    "patched": ">=0.7.6",
+    "advisory_url": "https://github.com/RustSec/advisory-db/blob/main/crates/crypto-bigint/RUSTSEC-2026-0387.md",
+    "chain": [
+      "ratahq-shell 0.1.0",
+      "openidconnect 4.0.1",
+      "p256 0.13.2 / p384 0.13.1",
+      "elliptic-curve 0.13.8",
+      "crypto-bigint 0.5.5"
+    ],
+    "disposition": "Unresolved independent dependency blocker. No audit waiver, crypto fork or OIDC behavior removal adopted. Current openidconnect 4.0.1 and upstream manifest still require the old elliptic-curve family; crypto-bigint 0.7.6 is not a compatible direct lockfile update."
+  },
+  "latest_observed_run": {
+    "id": 40061856331,
+    "head": "69e045512fa48b36613c37df02ce591cfa088675",
+    "status": "queued",
+    "conclusion": null
+  }
+}

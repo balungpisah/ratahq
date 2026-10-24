@@ -1,0 +1,19 @@
+import json,math,statistics as st,sys
+from pathlib import Path
+source=Path(sys.argv[1]);r=json.loads(source.read_text());assert r['ok'];out=[]
+pct=lambda a,p:sorted(a)[max(0,math.ceil(len(a)*p)-1)] if a else None
+for t in r['trials']:
+ logs={x['request_id']:x for x in t['server_events']['server_http'] if 'request_id' in x}
+ assert not t['server_events']['server_http_dropped'];row={'trial':t['trial'],'variant':t['variant'],'case':t['scenario'],'workers':t['workers'],'repetition':t['repetition'],'goodput':t['goodput_successful_per_second'],'native_cpu':t['native_http']['client_cpu_seconds'],'kinds':{}}
+ for kind in t['per_kind']:
+  samples=[x for x in t['raw'] if x['kind']==kind];assert all(x['request_id'] in logs and x['header_attempts']==1 and x['prereq_calls']==1 for x in samples)
+  server=[logs[x['request_id']]['duration_ms'] for x in samples];residual=[x['seconds']*1000-logs[x['request_id']]['duration_ms'] for x in samples]
+  row['kinds'][kind]={'n':len(samples),'client_p50_ms':t['per_kind'][kind]['p50_ms'],'client_p99_ms':t['per_kind'][kind]['p99_ms'],'server_p50_ms':pct(server,.5),'server_p99_ms':pct(server,.99),'client_minus_handler_mean_ms':st.mean(residual),'client_minus_handler_p99_ms':pct(residual,.99)}
+ out.append(row)
+Path(str(source).replace('.json','-analysis.json')).write_text(json.dumps(out,indent=2)+'\n')
+for x in out:print(json.dumps(x))
+print('MEDIANS')
+for case,w in r['settings']['cases']:
+ for v in ['before','after']:
+  rows=[x for x in out if x['variant']==v and x['case']==case and x['workers']==w]
+  print(case,w,v,'gput',round(st.median(x['goodput'] for x in rows),2),'kinds',{k:{q:round(st.median(x['kinds'][k][q] for x in rows),3) for q in ['client_p99_ms','server_p99_ms','client_minus_handler_mean_ms']} for k in rows[0]['kinds']})

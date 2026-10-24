@@ -1,0 +1,7 @@
+{
+  "native_binary_sha256": "4993878fd3f6d4e5cea2a52772f459c3200c1791c00bd86d62d3c4449d1b7d1f",
+  "native_source_sha256": "1292ff5dee171c0a9c6bf9878393ab4f93ba0279a100bf41921892bbe47bba11",
+  "wrapper_sha256": "5c179dedca7989ff88eea0e81891fd9444a24cfcda1168ce02942fd6577ab2e8",
+  "libcurl": "8.14.1",
+  "gcc": "14.2.0"
+}

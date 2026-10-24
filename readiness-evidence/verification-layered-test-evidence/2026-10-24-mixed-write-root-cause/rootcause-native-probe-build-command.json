@@ -1,0 +1,14 @@
+[
+  "rustc",
+  "--edition=2024",
+  "-O",
+  "/workspace/scratch/rootcause-native-probe.rs",
+  "-L",
+  "dependency=/workspace/scratch/ratahq-debt-profiler-target/release/deps",
+  "-o",
+  "/workspace/scratch/rootcause-binaries/native-probe",
+  "--extern",
+  "sqlx=/workspace/scratch/ratahq-debt-profiler-target/release/deps/libsqlx-305e2470151f2086.rlib",
+  "--extern",
+  "tokio=/workspace/scratch/ratahq-debt-profiler-target/release/deps/libtokio-712ae3b56f47dd62.rlib"
+]

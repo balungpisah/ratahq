@@ -1,0 +1,44 @@
+{
+  "started_at": "2026-10-24T02:44:05.152198+00:00",
+  "pid": 257113,
+  "checks": [
+    {
+      "name": "event1-queue-wake-intervention",
+      "started_at": "2026-10-24T02:45:27.747388+00:00",
+      "command": [
+        "/workspace/scratch/write-measurement-venv/bin/python",
+        "scripts/production-consumer/profile-concurrency.py",
+        "--before",
+        "/workspace/scratch/rootcause-binaries/candidate-profile",
+        "--after",
+        "/workspace/scratch/rootcause-binaries/event1-profile",
+        "--cases",
+        "write:32,mix:8,mix:32",
+        "--requests",
+        "1000",
+        "--repetitions",
+        "2",
+        "--stable-statistics",
+        "--seed-claims",
+        "256",
+        "--read-limit",
+        "64",
+        "--output",
+        "/workspace/scratch/rootcause-event1-profile.json",
+        "--build-settings",
+        "Matched Linux Rust1.97.1 release locked build-override stripnone; identical current queue/wake profiling builds; only Tokio event_interval default61 versus1; worker and pool counts unchanged; analyzed256seed fixed64row; no competing builds; diagnostics separate from ordinary acceptance"
+      ],
+      "state": "completed",
+      "pid": 257230,
+      "returncode": 0,
+      "finished_at": "2026-10-24T02:48:51.594506+00:00"
+    }
+  ],
+  "source_commit": "7bc3762e5517c2f6c4efe75a77f884acfe97d568",
+  "sources": {
+    "engine/ratahq-api/src/profile.rs": "eadb39664074222193426aa0ab0e8bb2433c98fb414dbc7207831356dfd31e9c",
+    "scripts/production-consumer/profile-concurrency.py": "88d7f24d071a18bc5eb1f0ee3eb19a97fe0b2a6e3e9617fd39f98ce109f7f295",
+    "scripts/production-consumer/benchmark-concurrency.py": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+  },
+  "finished_at": "2026-10-24T02:48:51.594541+00:00"
+}

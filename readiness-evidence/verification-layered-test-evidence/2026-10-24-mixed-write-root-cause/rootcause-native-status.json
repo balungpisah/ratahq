@@ -1,0 +1,28 @@
+{
+  "started_at": "2026-10-24T03:03:09.816959+00:00",
+  "command": [
+    "/workspace/scratch/write-measurement-venv/bin/python",
+    "/workspace/scratch/profile-with-native-probe.py",
+    "--candidate",
+    "/workspace/scratch/rootcause-binaries/transaction-profile",
+    "--cases",
+    "write:32,mix:8,mix:32",
+    "--requests",
+    "1000",
+    "--repetitions",
+    "2",
+    "--stable-statistics",
+    "--seed-claims",
+    "256",
+    "--read-limit",
+    "64",
+    "--output",
+    "/workspace/scratch/rootcause-native.json",
+    "--build-settings",
+    "Current0d3f0db default61-cadence PG/API profiling, same transaction-profile binary; independent native SQLx SELECT1 probe currentthread10ms; same endpoint/machine; extra connection/process are diagnostic overhead; analyzed256seed fixed64row; no builds"
+  ],
+  "state": "completed",
+  "pid": 262832,
+  "returncode": 0,
+  "finished_at": "2026-10-24T03:04:38.176654+00:00"
+}

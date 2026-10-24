@@ -1,0 +1,21 @@
+import datetime,hashlib,json,os,shutil,subprocess
+from pathlib import Path
+root=Path('/workspace/ratahq');scratch=Path('/workspace/scratch');bins=scratch/'rootcause-binaries';bins.mkdir(exist_ok=True)
+env=os.environ.copy();env.pop('CARGO_ENCODED_RUSTFLAGS',None)
+env.update(PATH='/workspace/.ratahq-env/cargo/bin:'+env['PATH'],CARGO_HOME='/workspace/.ratahq-env/cargo',RUSTUP_HOME='/workspace/.ratahq-env/rustup',RUSTFLAGS='--cfg ratahq_write_path_profile',CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP='none',CARGO_TARGET_DIR='/workspace/scratch/ratahq-debt-profiler-target',CARGO_BUILD_JOBS='2')
+status={'started_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'checks':[]}
+path=scratch/'rootcause-build-status.json'
+for name,cwd,args in [
+ ('api-clippy',root/'engine',['cargo','clippy','--locked','-p','ratahq-api','--all-targets','--','-D','warnings']),
+ ('candidate-profile',root/'engine',['cargo','build','--release','--locked','-p','ratahq-api']),
+ ('baseline-profile',scratch/'write-profile-baseline/engine',['cargo','build','--release','--locked','-p','ratahq-api'])]:
+ entry={'name':name,'started_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'command':args,'state':'running'};status['checks'].append(entry);path.write_text(json.dumps(status,indent=2)+'\n')
+ print('START '+name,flush=True)
+ with (scratch/('rootcause-'+name+'.log')).open('w') as log:
+  p=subprocess.Popen(args,cwd=cwd,env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT);entry['pid']=p.pid;path.write_text(json.dumps(status,indent=2)+'\n');code=p.wait()
+ entry.update(returncode=code,state='completed',finished_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
+ if code==0 and name.endswith('-profile'):
+  target=bins/name;assert not target.exists();shutil.copy2('/workspace/scratch/ratahq-debt-profiler-target/release/ratahq-api',target);target.chmod(0o500);entry.update(binary=str(target),sha256=hashlib.sha256(target.read_bytes()).hexdigest())
+ path.write_text(json.dumps(status,indent=2)+'\n');print('END '+name+' '+str(code),flush=True)
+ if code:break
+status['finished_at']=datetime.datetime.now(datetime.timezone.utc).isoformat();path.write_text(json.dumps(status,indent=2)+'\n')

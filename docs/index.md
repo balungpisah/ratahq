@@ -27,6 +27,11 @@ The [write-performance assessment](../readiness-evidence/verification-layered-te
 records subsequent controlled saturation and paced comparisons, database attribution, rejected experiments
 and the unresolved saturated mixed-write tail. Its [evidence bundle](../readiness-evidence/verification-layered-test-evidence/2026-10-24-write-attribution/README.md)
 retains every completed trial, interrupted attempt, source identity and checksum.
+The [mixed-write root-cause investigation](../readiness-evidence/verification-layered-test-evidence/2026-10-24-mixed-write-root-cause/assessment.md)
+adds writer queue/wake and transaction-boundary diagnostics, independent native
+SQL/HTTP probes, controlled interventions and fresh comparison results. Its
+[evidence guide](../readiness-evidence/verification-layered-test-evidence/2026-10-24-mixed-write-root-cause/README.md)
+includes source identities, all paired losses and the separate CI advisory blocker.
 
 ## The repository map, once
 

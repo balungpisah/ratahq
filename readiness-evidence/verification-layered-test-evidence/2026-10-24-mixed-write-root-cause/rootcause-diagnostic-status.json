@@ -1,0 +1,44 @@
+{
+  "started_at": "2026-10-24T02:36:34.858098+00:00",
+  "pid": 253631,
+  "checks": [
+    {
+      "name": "controlled-queue-wake-diagnostics",
+      "started_at": "2026-10-24T02:36:45.719599+00:00",
+      "command": [
+        "/workspace/scratch/write-measurement-venv/bin/python",
+        "scripts/production-consumer/profile-concurrency.py",
+        "--before",
+        "/workspace/scratch/rootcause-binaries/baseline-profile",
+        "--after",
+        "/workspace/scratch/rootcause-binaries/candidate-profile",
+        "--cases",
+        "write:32,mix:8,mix:32",
+        "--requests",
+        "1000",
+        "--repetitions",
+        "2",
+        "--stable-statistics",
+        "--seed-claims",
+        "256",
+        "--read-limit",
+        "64",
+        "--output",
+        "/workspace/scratch/rootcause-diagnostic.json",
+        "--build-settings",
+        "Matched Linux Rust1.97.1 release locked build-override stripnone; existing write cfg plus identical API queue/wake instrumentation on original/current API; analyzed256seed fixed64row; no competing builds; diagnostics separate from ordinary acceptance"
+      ],
+      "state": "completed",
+      "pid": 253646,
+      "returncode": 0,
+      "finished_at": "2026-10-24T02:40:13.117799+00:00"
+    }
+  ],
+  "source_commit": "962a57a8cac64ac75f7170982f9ebd76069e6f0b",
+  "sources": {
+    "engine/ratahq-api/src/profile.rs": "eadb39664074222193426aa0ab0e8bb2433c98fb414dbc7207831356dfd31e9c",
+    "scripts/production-consumer/profile-concurrency.py": "88d7f24d071a18bc5eb1f0ee3eb19a97fe0b2a6e3e9617fd39f98ce109f7f295",
+    "scripts/production-consumer/benchmark-concurrency.py": "0fc43daf204857451d85303d4307522ef914d38e14dc217515b811866acd659e"
+  },
+  "finished_at": "2026-10-24T02:40:13.117942+00:00"
+}
