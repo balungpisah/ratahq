@@ -6641,7 +6641,7 @@ async fn terminated_writer_sessions_never_acknowledge_an_uncommitted_snapshot() 
         let store = PostgresStore::connect_runtime_with_options(options)
             .await
             .unwrap();
-        let operator = OperatorPrincipal::new(&format!("terminated-writer-{index}")).unwrap();
+        let operator = OperatorPrincipal::new(format!("terminated-writer-{index}")).unwrap();
         assert_eq!(
             store
                 .get_operation(&operator, &operation().key)
