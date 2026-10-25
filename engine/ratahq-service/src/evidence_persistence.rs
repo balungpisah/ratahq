@@ -3188,7 +3188,16 @@ where
         let deliveries = store.list_evidence_deliveries(tenant_id.as_str()).await?;
         let witnesses = read_journal_witnesses(store, tenant_id).await?;
         let roster = open_continuity_roster(store, keys, tenant_id).await?;
-        let coordinates = compute_state_coordinates(before, &records, &transitions, &deliveries);
+        let record_coordinates: Vec<ratahq_store::StoredEvidenceRecordCoordinate> =
+            records.iter().map(Into::into).collect();
+        let transition_coordinates: Vec<ratahq_store::StoredEvidenceTransitionCoordinate> =
+            transitions.iter().map(Into::into).collect();
+        let coordinates = compute_state_coordinates(
+            before,
+            &record_coordinates,
+            &transition_coordinates,
+            &deliveries,
+        );
         let mut view = UnifiedEvidenceLedger::new();
         let rebuilt = rebuild_read_only_from_loaded(
             store,
@@ -4001,6 +4010,22 @@ mod tests {
                 }
             }
             Ok(rows)
+        }
+
+        async fn list_evidence_record_coordinates(
+            &self,
+            tenant_id: &str,
+        ) -> Result<Vec<ratahq_store::StoredEvidenceRecordCoordinate>, StoreError> {
+            let rows = self.list_evidence_records(tenant_id).await?;
+            Ok(rows.iter().map(Into::into).collect())
+        }
+
+        async fn list_evidence_transition_coordinates(
+            &self,
+            tenant_id: &str,
+        ) -> Result<Vec<ratahq_store::StoredEvidenceTransitionCoordinate>, StoreError> {
+            let rows = self.list_evidence_transitions(tenant_id).await?;
+            Ok(rows.iter().map(Into::into).collect())
         }
 
         async fn put_evidence_transition(

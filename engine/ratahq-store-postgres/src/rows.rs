@@ -58,7 +58,16 @@ pub(crate) fn verify_bytes_digest(
     expected: &str,
     label: &str,
 ) -> Result<(), StoreError> {
-    let recomputed = bytes_sha256(bytes);
+    verify_recomputed_digest(&bytes_sha256(bytes), expected, label)
+}
+
+/// Compare a digest the database recomputed over stored bytes against the row's witness,
+/// failing closed exactly like [`verify_bytes_digest`] without moving the bytes.
+pub(crate) fn verify_recomputed_digest(
+    recomputed: &str,
+    expected: &str,
+    label: &str,
+) -> Result<(), StoreError> {
     if recomputed == expected {
         Ok(())
     } else {
