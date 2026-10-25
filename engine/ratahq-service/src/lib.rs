@@ -92,7 +92,6 @@ pub mod client_auth;
 pub mod consumer;
 pub mod context_contracts;
 pub mod contextual_evidence;
-pub mod contextual_release;
 pub mod custody;
 pub mod error;
 pub mod evidence_contracts;
@@ -117,12 +116,6 @@ mod registry_persistence_tests;
 pub use client_auth::{
     MAX_CONSUMER_IDENTIFIER_BYTES, MAX_IDEMPOTENCY_KEY_BYTES, MIN_IDEMPOTENCY_KEY_BYTES,
     RetentionPolicy, validate_consumer_identifier, validate_idempotency_key,
-};
-
-pub use contextual_release::{
-    ContextualReleaseAuthority, ContextualReleaseRefusal, ExternalAuthorizationLifecycle,
-    ExternalProductionAuthorization, FrozenTechnicalAdvancement, TWO_CHANNEL_CANDIDATE_ID,
-    TWO_CHANNEL_PREREGISTRATION_SCHEMA,
 };
 
 pub use contextual_evidence::{
