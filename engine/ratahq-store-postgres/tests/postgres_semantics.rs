@@ -1852,6 +1852,143 @@ async fn business_history_identifier_search_is_literal_across_adapters_and_pages
     harness.teardown().await;
 }
 
+/// A selective filter must not make one page walk the whole tenant history: each page examines
+/// at most `MAX_BUSINESS_HISTORY_SCAN_WINDOW` tenant rows, may come back short or empty with a
+/// continuation cursor, and the concatenated pages still equal the reference adapter's matches.
+#[tokio::test]
+async fn business_history_selective_filters_page_through_bounded_scan_windows() {
+    let harness = required_harness().await;
+    let postgres = &harness.store;
+    let memory = ratahq_store::InMemoryStore::new();
+    let operator = OperatorPrincipal::new("operator-history-scan-window").unwrap();
+    let window = ratahq_store::MAX_BUSINESS_HISTORY_SCAN_WINDOW;
+    let mut events = Vec::new();
+    for index in 0..(2 * window + 50) {
+        let foreign = index % 7 == 3;
+        let mut event = history_event(
+            &format!("window-{index}"),
+            if foreign {
+                "tenant.window.other"
+            } else {
+                "tenant.window"
+            },
+            200,
+            "operation.window",
+            if index % 500 == 499 {
+                BusinessEventKind::LifecycleChanged
+            } else {
+                BusinessEventKind::ClaimSubmitted
+            },
+        );
+        if index == 1_234 || index == 2 * window + 10 {
+            event.summary.idempotency_key = Some(format!("needle-{index}"));
+        }
+        events.push(event);
+    }
+    let snapshot = service_snapshot(b"history-scan-window-snapshot");
+    postgres
+        .put_service_snapshot(&operator, &snapshot, None)
+        .await
+        .unwrap();
+    memory
+        .put_service_snapshot(&operator, &snapshot, None)
+        .await
+        .unwrap();
+    for chunk in events.chunks(400) {
+        postgres
+            .append_business_history(&operator, chunk, 0)
+            .await
+            .unwrap();
+        memory
+            .append_business_history(&operator, chunk, 0)
+            .await
+            .unwrap();
+    }
+    let base = BusinessHistoryQuery {
+        scope: HistoryScope::Tenant {
+            tenant_id: "tenant.window".to_owned(),
+        },
+        cursor_position: None,
+        upper_revision: None,
+        limit: 20,
+        kind: None,
+        state: None,
+        from_unix_seconds: None,
+        to_unix_seconds: None,
+        identifier: None,
+        retention_before_unix_seconds: 0,
+    };
+    let tenant_rows = events
+        .iter()
+        .filter(|event| event.scope.tenant_id() == "tenant.window")
+        .count();
+    for (query, expected) in [
+        (
+            BusinessHistoryQuery {
+                identifier: Some("needle".to_owned()),
+                ..base.clone()
+            },
+            vec![
+                "window-1234".to_owned(),
+                format!("window-{}", 2 * window + 10),
+            ],
+        ),
+        (
+            BusinessHistoryQuery {
+                identifier: Some("no-such-identifier".to_owned()),
+                ..base.clone()
+            },
+            Vec::new(),
+        ),
+        (
+            BusinessHistoryQuery {
+                kind: Some(BusinessEventKind::LifecycleChanged),
+                ..base.clone()
+            },
+            events
+                .iter()
+                .filter(|event| {
+                    event.scope.tenant_id() == "tenant.window"
+                        && event.kind == BusinessEventKind::LifecycleChanged
+                })
+                .map(|event| event.event_id.clone())
+                .collect(),
+        ),
+    ] {
+        let mut query = query;
+        let mut actual = Vec::new();
+        let mut pages = 0;
+        loop {
+            let reference = memory.business_history(&operator, &query).await.unwrap();
+            let page = postgres.business_history(&operator, &query).await.unwrap();
+            assert_eq!(page, reference, "cursor {:?}", query.cursor_position);
+            pages += 1;
+            actual.extend(page.events.iter().map(|event| event.event_id.clone()));
+            let Some(cursor) = page.next_cursor_position else {
+                break;
+            };
+            assert!(cursor > query.cursor_position.unwrap_or(0));
+            query.cursor_position = Some(cursor);
+            query.upper_revision = Some(page.upper_revision);
+        }
+        assert_eq!(actual, expected, "{:?}", query.identifier);
+        assert!(pages <= tenant_rows.div_ceil(window) + 1, "{pages} pages");
+    }
+    let first = postgres
+        .business_history(
+            &operator,
+            &BusinessHistoryQuery {
+                identifier: Some("no-such-identifier".to_owned()),
+                ..base.clone()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(first.events.is_empty());
+    assert!(first.next_cursor_position.is_some());
+    harness.teardown().await;
+}
+
 #[tokio::test]
 async fn operation_history_backfill_pages_by_stable_cursor_against_postgres() {
     let harness = required_harness().await;

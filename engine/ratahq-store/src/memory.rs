@@ -1093,9 +1093,19 @@ impl ServiceStateStore for InMemoryStore {
                     })
             });
             let after = query.cursor_position.unwrap_or(0);
-            let mut matching = rows.into_iter().filter(|event| {
-                event.event_position > after
-                    && event.service_revision <= upper_revision
+            let scan_window = rows
+                .into_iter()
+                .filter(|event| {
+                    event.event_position > after
+                        && event.scope.tenant_id() == query.scope.tenant_id()
+                })
+                .take(crate::MAX_BUSINESS_HISTORY_SCAN_WINDOW)
+                .collect::<Vec<_>>();
+            let last_examined = (scan_window.len() == crate::MAX_BUSINESS_HISTORY_SCAN_WINDOW)
+                .then(|| scan_window.last().map(|event| event.event_position))
+                .flatten();
+            let mut matching = scan_window.into_iter().filter(|event| {
+                event.service_revision <= upper_revision
                     && event.recorded_at_unix_seconds >= query.retention_before_unix_seconds
                     && history_scope_matches(&event.scope, &query.scope)
                     && query.kind.is_none_or(|kind| event.kind == kind)
@@ -1128,8 +1138,11 @@ impl ServiceStateStore for InMemoryStore {
                 .by_ref()
                 .take(query.limit as usize + 1)
                 .collect::<Vec<_>>();
-            let next_cursor_position = (events.len() > query.limit as usize)
-                .then(|| events[query.limit as usize - 1].event_position);
+            let next_cursor_position = if events.len() > query.limit as usize {
+                Some(events[query.limit as usize - 1].event_position)
+            } else {
+                last_examined
+            };
             events.truncate(query.limit as usize);
             Ok(BusinessHistoryPage {
                 events,
@@ -2543,6 +2556,87 @@ mod tests {
         assert_eq!(second.events.len(), 1);
         assert_eq!(second.events[0].event_id, "event-history-2");
         assert_eq!(second.next_cursor_position, None);
+    }
+
+    #[tokio::test]
+    async fn business_history_selective_filter_scans_a_bounded_window_per_page() {
+        let store = InMemoryStore::new();
+        let principal = operator("operator-history-window");
+        let workload = HistoryScope::Workload {
+            client_id: "client-window".to_owned(),
+            application_id: "application-window".to_owned(),
+            tenant_id: "tenant-window".to_owned(),
+        };
+        let window = crate::MAX_BUSINESS_HISTORY_SCAN_WINDOW;
+        let mut events = (0..window)
+            .map(|index| {
+                history_event(
+                    &format!("event-filler-{index}"),
+                    workload.clone(),
+                    100,
+                    &format!("idem-filler-{index}"),
+                )
+            })
+            .collect::<Vec<_>>();
+        events.push(history_event(
+            "event-needle",
+            workload.clone(),
+            100,
+            "idem-needle",
+        ));
+        store
+            .append_business_history(&principal, &events, 0)
+            .await
+            .unwrap();
+        let query = BusinessHistoryQuery {
+            scope: workload,
+            cursor_position: None,
+            upper_revision: None,
+            limit: 50,
+            kind: None,
+            state: None,
+            from_unix_seconds: None,
+            to_unix_seconds: None,
+            identifier: Some("needle".to_owned()),
+            retention_before_unix_seconds: 0,
+        };
+        let first = store.business_history(&principal, &query).await.unwrap();
+        assert!(first.events.is_empty());
+        assert_eq!(first.next_cursor_position, Some(window as u64));
+        let second = store
+            .business_history(
+                &principal,
+                &BusinessHistoryQuery {
+                    cursor_position: first.next_cursor_position,
+                    upper_revision: Some(first.upper_revision),
+                    ..query.clone()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.events.len(), 1);
+        assert_eq!(second.events[0].event_id, "event-needle");
+        assert_eq!(second.next_cursor_position, None);
+
+        let unfiltered = store
+            .business_history(
+                &principal,
+                &BusinessHistoryQuery {
+                    identifier: None,
+                    limit: crate::MAX_BUSINESS_HISTORY_PAGE,
+                    ..query
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            unfiltered.events.len(),
+            crate::MAX_BUSINESS_HISTORY_PAGE as usize
+        );
+        assert_eq!(
+            unfiltered.next_cursor_position,
+            Some(u64::from(crate::MAX_BUSINESS_HISTORY_PAGE))
+        );
     }
 
     #[tokio::test]

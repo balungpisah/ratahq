@@ -1921,6 +1921,12 @@ pub const DEFAULT_BUSINESS_HISTORY_PAGE: u16 = 50;
 pub const DEFAULT_BUSINESS_HISTORY_RETENTION_SECONDS: u64 = 365 * 24 * 60 * 60;
 pub const MAX_BUSINESS_HISTORY_RETENTION_SECONDS: u64 = 10 * 365 * 24 * 60 * 60;
 pub const MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT: usize = 1_000;
+/// Tenant-scoped history rows one list page examines, in position order, before the
+/// kind/state/time/workload/identifier filters apply. A selective filter therefore costs at most
+/// this many rows per page: when the window fills before `limit + 1` rows match, the page is
+/// short (possibly empty) and its continuation cursor resumes after the last examined row.
+pub const MAX_BUSINESS_HISTORY_SCAN_WINDOW: usize = 1_000;
+const _: () = assert!(MAX_BUSINESS_HISTORY_SCAN_WINDOW > MAX_BUSINESS_HISTORY_PAGE as usize);
 /// Maximum number of surviving operation receipts inspected in one upgrade-history page.
 /// Startup backfill advances this cursor across bounded transactions so a large receipt table
 /// cannot monopolize the service process.

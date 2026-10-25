@@ -1837,7 +1837,7 @@ async function loadHistory(event, mode = "first") {
   setText(el.historyPageStatus, `${events.length} committed action${events.length === 1 ? "" : "s"}${state.history.cursor ? " · next page available" : " · final page"}${state.history.upperRevision ? ` · at ledger revision ${state.history.upperRevision}` : ""}`);
   renderHistoryList(events);
   const unresolved = reconcileHistory(events);
-  renderComplete(el.historyResult, "ok", events.length ? "History loaded." : "History is empty.", [["Records", events.length], ["Scope", credential.clientId], ["Retention", "Configured by the operator"]], result.data);
+  renderComplete(el.historyResult, "ok", events.length ? "History loaded." : state.history.cursor ? "No matching actions on this page; continue to the next page." : "History is empty.", [["Records", events.length], ["Scope", credential.clientId], ["Retention", "Configured by the operator"]], result.data);
   if (unresolved.length > 0) {
     const note = document.createElement("p");
     note.className = "field-note";

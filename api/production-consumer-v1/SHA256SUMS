@@ -1,5 +1,5 @@
 1f13cebff290dbce7b399ea85647fedb1a4f52a35aec64a0a9bef27126b39595  api/production-consumer-v1/GETTING-STARTED.md
-a32e6420ae7694fd68127d59bafbe61269276f21b62ecbce7e9944c7aa8c648a  api/production-consumer-v1/README.md
+95160120660081bfbbb3965607adb15198c04e9cce9c4770769a0fe71d910936  api/production-consumer-v1/README.md
 b04e1808ba085fc51488da2a2e6cf14620d8f5bc1ea3652c62a083b40dca8fc5  api/production-consumer-v1/fixtures/boundary/client-lifecycle-request-disable.json
 16b2741800e15c2177ad1eaa5b2aef0358aca4e856a631b79dca32ffca50e1f3  api/production-consumer-v1/fixtures/boundary/typed-claim-request-context-utf8-512.json
 497920ddce657ac3ceeeddd5dbe4e6311c22500a0739a432ce0a1fd13cd1063f  api/production-consumer-v1/fixtures/negative/client-lifecycle-request-padded-key.json
@@ -21,7 +21,7 @@ f926ebabe97ab3bb17ff2e275af33ac94a500126767731fbd8c5ea1e78da9629  api/production
 7e81b938f1ae66abaf4599d0d93da21891dacd604f4b94579d82d0bb62c30290  api/production-consumer-v1/fixtures/positive/registration-filing-request.json
 f328c163cee79a4843e61119703490ee9ac6ceb20d5a8953d741f56cde078136  api/production-consumer-v1/fixtures/positive/token-request.json
 9696e074de6991ca32822818a565ef3eacee59058556d4d9b6ef1e85d5f10824  api/production-consumer-v1/fixtures/positive/token-response.json
-ba35718957a83b1b5bdf3c2f75addf9f2a8da4954194c1438d5ea0641747c761  api/production-consumer-v1/openapi.json
+7e428cf447c6fe52cce8404cb799301d28de2bebc745bcd7871a42c575f4da00  api/production-consumer-v1/openapi.json
 b893e6b0c0fffb5cb0a70a2ac8f2d4fdc5d442a3bede700e1c548fc844a565f1  api/production-consumer-v1/problem-types.json
 de56970146ae0771a7294072dc992746c3fed9a583a4c094d73301e0d7012893  api/production-consumer-v1/schemas/application-roster-response.schema.json
 5ecac887ed2befdb32feb29abaf7246eb6e546331b80c36f7847d413c0c4481b  api/production-consumer-v1/schemas/business-history-detail-request.schema.json
