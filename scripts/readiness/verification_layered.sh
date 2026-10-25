@@ -10,9 +10,9 @@
 #      Names in the map's `## Retired test names` section must instead be
 #      absent, and every successor they name must exist.
 #
-# It does NOT re-run static analysis (cargo fmt / clippy / doc): those are owned
-# by the existing scripts/check_v6_*_regressions.sh gates, and duplicating them
-# here would let two gates disagree about the same evidence.
+# It does NOT re-run static analysis (cargo fmt / clippy / doc): scripts/verify.sh
+# owns those, and duplicating them here would let two gates disagree about the
+# same evidence.
 set -eu
 
 repository_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
@@ -55,18 +55,12 @@ fi
 # Chosen because each completes in well under a second of test time and together
 # they touch every load-bearing family: the oracle recurrence contract, world
 # construction, the first-party control roster counterexample, receipt-based
-# control-evidence admission, the end-to-end consumer pipeline, and the frozen
-# v6 preregistration. Measured wall time for the six together: ~21 s including
-# compilation, ~0.1 s of actual test execution.
+# control-evidence admission, and the end-to-end consumer pipeline.
 #
 # Deliberately EXCLUDED, with reasons:
 #   --test successor_runner_contract : exceeds 10 minutes on this machine (it
 #       walks nine methods across sixty targets). Covered by its own programme
 #       gates, not by a fast readiness gate.
-#   --lib                            : ~385 s (successor_v6_run's owning-path
-#       tests publish real bundles and successor_v5_run opens seeds). Covered by
-#       scripts/check_v6_capability_regressions.sh, which already runs
-#       --lib successor_v6_audit and --lib successor_v6_publication.
 # Excluding them means this gate does NOT evidence those suites. That is stated
 # in the evidence object's limitations rather than papered over here.
 # ---------------------------------------------------------------------------
@@ -76,8 +70,7 @@ cargo test --locked --manifest-path "$experiment_manifest" \
   --test experiment_world_contract \
   --test first_party_control_roster_contract \
   --test control_evidence_admission_contract \
-  --test consumer_pipeline_contract \
-  --test successor_v6_preregistration_contract
+  --test consumer_pipeline_contract
 
 # ---------------------------------------------------------------------------
 # 3. Map integrity: every live test-function name the map names must still

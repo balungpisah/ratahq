@@ -441,60 +441,6 @@ impl<S: Store> PersistedService<S> {
             self.health.clone(),
         )
     }
-
-    /// Issue one public applicant-status challenge.  The response is deliberately identical in
-    /// shape for a valid unknown identity, a known identity, and a known identity with a wrong
-    /// key.  Only the later proof check can discover whether the identity has an archive.
-    pub async fn registration_status_challenge(
-        &self,
-        application_id: &str,
-        key_id: &str,
-        verifying_key: [u8; 32],
-        now: u64,
-    ) -> Result<RegistrationStatusChallengeView, ServiceError> {
-        self.registration_status_authority()
-            .issue_challenge(application_id, key_id, verifying_key, now)
-            .await
-    }
-
-    /// Verify and consume one applicant status proof, then return the latest durable archive for
-    /// the identity bound by that proof.  Invalid proofs never consume the challenge; concurrent
-    /// valid proofs race at the store's atomic consume and only one can observe a status.
-    pub async fn registration_status(
-        &self,
-        challenge_id: &str,
-        proof: &str,
-        now: u64,
-    ) -> Result<Option<RegistrationStatusView>, ServiceError> {
-        self.registration_status_authority()
-            .check_status(challenge_id, proof, now)
-            .await
-    }
-
-    /// Alias used by API adapters that name the operation after its public route.
-    pub async fn issue_registration_status_challenge(
-        &self,
-        application_id: &str,
-        key_id: &str,
-        verifying_key: [u8; 32],
-        now: u64,
-    ) -> Result<RegistrationStatusChallengeView, ServiceError> {
-        self.registration_status_authority()
-            .issue_challenge(application_id, key_id, verifying_key, now)
-            .await
-    }
-
-    /// Alias used by API adapters that name the operation after its public route.
-    pub async fn check_registration_status(
-        &self,
-        challenge_id: &str,
-        proof: &str,
-        now: u64,
-    ) -> Result<Option<RegistrationStatusView>, ServiceError> {
-        self.registration_status_authority()
-            .check_status(challenge_id, proof, now)
-            .await
-    }
 }
 
 #[cfg(test)]

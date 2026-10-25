@@ -52,10 +52,6 @@ def parse_requirements(text: str) -> list[tuple[str, str]]:
     return declared
 
 
-def normalize_name(name: str) -> str:
-    return re.sub(r"[-_.]+", "-", name).lower()
-
-
 def specifier_matches(installed: str, spec: str) -> bool:
     return SpecifierSet(spec).contains(installed)
 

@@ -12,7 +12,6 @@ use crate::{
         REPORT_JSON_MAX_BYTES, WORLD_JSON_MAX_BYTES,
     },
     rational::{MAX_RATIONAL_ENCODED_LEN, MAX_RATIONAL_INTEGER_DIGITS},
-    successor_authority::{SIGNATURE_DOMAIN_V4, SIGNED_AUTHORIZATION_SCHEMA_V4},
     successor_runner::{
         MAX_METHOD_EXECUTIONS_PER_CELL, MAX_ROWS_PER_CELL, RunnerBinding,
         SUCCESSOR_REPORT_SCHEMA_V4, SUCCESSOR_RUNNER_IMPLEMENTATION_V2, SUCCESSOR_RUNNER_SCHEMA_V4,
@@ -23,6 +22,9 @@ use crate::{
     },
 };
 
+pub const SIGNED_AUTHORIZATION_SCHEMA_V4: &str =
+    "ratahq.standing-successor-signed-authorization.v4";
+pub const SIGNATURE_DOMAIN_V4: &str = "ratahq/standing-successor/v4/held-out-authorization";
 pub const REPLACEMENT_PREREGISTRATION_SCHEMA_V4: &str =
     "ratahq.standing-successor-replacement-preregistration.v4";
 pub const FROZEN_V4_IMPLEMENTATION_BASELINE: &str = "e3ae6cf0880c0d30c9d1781900fd0ca2b217928d";

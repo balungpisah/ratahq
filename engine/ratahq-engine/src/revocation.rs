@@ -24,7 +24,7 @@
 //! **The normalization consequence (P7).** Anchor weights are normalized to sum one, so
 //! revoking one anchor rescales every surviving group's restart share by exactly the
 //! normalization ratio: revoking one of three equal anchors scales survivors by exactly
-//! `(1/2) / (1/3) = 3/2`. [`normalization_ratio`] computes that ratio from two artifacts
+//! `(1/2) / (1/3) = 3/2`. `normalization_ratio` computes that ratio from two artifacts
 //! so the consumer-facing consequence is checkable rather than asserted.
 //!
 //! **The stable score (P9), and how far it is proven.** The ledger records, and this
@@ -57,9 +57,11 @@ use crate::{
 
 /// The prefix the pipeline gives every designated anchor's group, from
 /// [`crate::pipeline::ObservationSnapshot::to_mechanism_manifest`].
+#[cfg(test)]
 pub const ANCHOR_GROUP_PREFIX: &str = "anchor-group:";
 
 /// The anchor group a designated subject originates mass under.
+#[cfg(test)]
 pub fn anchor_group_of(subject: &SubjectId) -> String {
     format!("{ANCHOR_GROUP_PREFIX}{subject}")
 }
@@ -234,6 +236,7 @@ impl AnchorRelativeScores {
     /// One subject's anchor-relative vector, or `None` when the artifact had no terminal
     /// ledger for that subject at all. A subject present with no mass yields an all-zero
     /// vector, which is a different fact and is reported as such.
+    #[cfg(test)]
     pub fn for_subject(&self, subject: &SubjectId) -> Option<&BTreeMap<String, Rational>> {
         self.scores.get(subject)
     }
@@ -327,6 +330,7 @@ pub fn anchor_relative_scores(
 /// anchor vectors, or the request refuses with [`EngineError::AnchorGroupAbsent`] naming
 /// which side lacked it. There is no ratio for a group that was itself revoked, and
 /// returning one would invite the reader to treat a revoked group as merely rescaled.
+#[cfg(test)]
 pub fn normalization_ratio(
     before: &ExecutionArtifact,
     after: &ExecutionArtifact,

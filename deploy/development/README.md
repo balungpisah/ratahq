@@ -458,6 +458,22 @@ admissions. It creates its own schema and drops it by default; `--keep-schema` r
 execution plans. Read gates remain 32/s and 1,000 ms p95. Use the HTTP stress tool separately
 to exercise authentication, API locking, domain decoding and the pinned-TLS edge.
 
+### Chaos drill
+
+`scripts/development/drill-chaos-battery.py` is an opt-in drill, not a gate. It drives mixed
+read/write load through the edge of a development consumer stack while it injects backend faults
+(API SIGKILL, Postgres restart, 30 s API↔Postgres partition, 40 s API freeze, restart loop). After
+each phase it checks readiness, exact-byte replay of every non-200 write key, Passport accounting,
+one byte-identical replay, one divergent 409, and container logs for panics. It kills and restarts
+containers, so point it only at a development stack with a throwaway ledger. The script docstring
+lists every flag; `--help` prints them.
+
+```sh
+scripts/development/drill-chaos-battery.py --ssh-target <host> --edge-host <edge-name> \
+  --edge-ca <edge-root.crt> --credential <demo-credential.json> \
+  --bootstrap <bootstrap-summary.json> --evidence /tmp/chaos-evidence.json
+```
+
 ## Rolling a new image
 
 The host holds only `deploy/` and `scripts/development/`, not a checkout, and has no swap, so the

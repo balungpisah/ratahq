@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ratahq_standing_propagation_oracle as oracle;
-pub use ratahq_standing_propagation_oracle::{successor_authority, successor_v6_custody};
 
 mod rational {
     pub use ratahq_standing_propagation_oracle::rational::*;

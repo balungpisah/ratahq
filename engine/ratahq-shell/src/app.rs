@@ -220,12 +220,6 @@ impl ShellState {
     pub fn login_allowed(&self, ip: std::net::IpAddr) -> bool {
         self.inner.login_limiter.allow(ip)
     }
-    pub fn join_allowed(&self, ip: std::net::IpAddr) -> bool {
-        self.inner.join_limiter.allow(ip)
-    }
-    pub fn status_allowed(&self, ip: std::net::IpAddr) -> bool {
-        self.inner.status_limiter.allow(ip)
-    }
     pub fn trusted_proxies(&self) -> &Arc<TrustedProxies> {
         &self.inner.trusted_proxies
     }

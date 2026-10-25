@@ -529,11 +529,6 @@ impl AuthorityPolicy {
         self.wire.required_distinct_authority_groups
     }
 
-    /// The configured authority group of an issuer, or `None` if it is not an authority.
-    pub fn authority_group_of(&self, issuer: &IssuerId) -> Option<&AuthorityGroupId> {
-        self.issuers.get(issuer).map(|(group, _)| group)
-    }
-
     /// The only path from an actor-supplied receipt to a [`VerifiedControlReceipt`].
     ///
     /// The verification key comes from the policy, never from the receipt, so a receipt
@@ -997,6 +992,7 @@ impl AdmissionPolicySet {
         &self.operator_principal
     }
 
+    #[cfg(test)]
     pub fn policy_for(&self, subject: &SubjectId) -> Option<&AuthorityPolicy> {
         self.policies.get(subject)
     }

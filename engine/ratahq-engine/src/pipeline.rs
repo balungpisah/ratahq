@@ -150,7 +150,7 @@ impl Observation {
 
     /// Why this observation is not support. `None` when it is.
     fn exclusion_reason(&self) -> Option<ExclusionReason> {
-        if self.affirmative > self.adverse {
+        if self.is_supported() {
             None
         } else if self.affirmative == self.adverse {
             Some(ExclusionReason::TiedNotSupport)

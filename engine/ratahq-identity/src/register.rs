@@ -42,7 +42,7 @@ use crate::{
         ParticipationEpochId, ProofClass, ProviderAdapter, ProviderAdapterConfig, ProviderIssuer,
         ProviderKind, ProviderSubject, ResolutionCaseId, StoredProviderAdapter, TenantId,
     },
-    error::{IdentityError, REASON_INFLUENCE_SUBJECT_UNKNOWN},
+    error::IdentityError,
     event::{DependencyFence, IdentityActorRole, IdentityEvent, IdentityEventKind},
     membership::{
         ApplicationMembershipView, BindingCause, BindingRecord, BindingState, BindingTransition,
@@ -51,8 +51,7 @@ use crate::{
     },
     person::{
         ControlState, ParticipationEpochRecord, ParticipationEpochStatus, PersonDisposition,
-        PersonRecord, PortableInfluenceEligibility, ResolutionState, StoredPersonRecord,
-        UncertaintyState,
+        PersonRecord, ResolutionState, StoredPersonRecord, UncertaintyState,
     },
     snapshot::{SealedRegisterSnapshot, SnapshotSigner, SnapshotVerifyingKey},
 };
@@ -1122,27 +1121,6 @@ impl IdentityRegister {
     }
 
     // -----------------------------------------------------------------------------------
-    // Portable influence
-    // -----------------------------------------------------------------------------------
-
-    /// The fail-closed portable-influence query the trust side calls.
-    ///
-    /// An unknown subject refuses with its own reason class rather than falling through to a
-    /// generic lookup error, so a caller can never read absence as eligibility.
-    pub fn influence_eligibility(
-        &self,
-        subject: &SubjectId,
-    ) -> Result<PortableInfluenceEligibility, IdentityError> {
-        match self.persons.get(subject) {
-            None => Err(IdentityError::InfluenceIneligible {
-                subject: subject.to_string(),
-                reason_class: REASON_INFLUENCE_SUBJECT_UNKNOWN,
-            }),
-            Some(person) => person.influence_eligibility(),
-        }
-    }
-
-    // -----------------------------------------------------------------------------------
     // Resolution
     // -----------------------------------------------------------------------------------
 
@@ -1832,8 +1810,7 @@ impl IdentityRegister {
         Ok(())
     }
 
-    /// Close the person's open case. The person returns to `settled`; portable influence
-    /// becomes available again only if every other predicate also passes.
+    /// Close the person's open case. The person returns to `settled`.
     ///
     /// The person and journal counters are preflighted before the case change, so a typed
     /// refusal cannot publish either half of the state-plus-event transaction.
@@ -3649,98 +3626,6 @@ mod tests {
         );
     }
 
-    // -------------------------------------------------------------------------------
-    // Influence eligibility
-    // -------------------------------------------------------------------------------
-
-    #[test]
-    fn influence_eligibility_refuses_for_every_uncertain_identity() {
-        let mut register = register();
-        // Absence is a refusal with its own reason class, never a pass.
-        assert_eq!(
-            register
-                .influence_eligibility(&subject("ghost"))
-                .unwrap_err(),
-            IdentityError::InfluenceIneligible {
-                subject: "ghost".into(),
-                reason_class: "influence-subject-unknown",
-            }
-        );
-        let membership = direct_signup(&mut register, "alice", APP_A, "user-1")
-            .membership
-            .unwrap();
-        assert_eq!(
-            register
-                .influence_eligibility(&subject("alice"))
-                .unwrap_err(),
-            IdentityError::InfluenceIneligible {
-                subject: "alice".into(),
-                reason_class: "influence-person-provisional",
-            }
-        );
-        activate_person(&mut register, "alice", &membership);
-        assert!(register.influence_eligibility(&subject("alice")).is_ok());
-
-        register
-            .open_resolution_case(
-                &adjudicator(),
-                &subject("alice"),
-                case("case-1"),
-                DuplicateRiskDecision::SuspectedDuplicate,
-            )
-            .unwrap();
-        assert_eq!(
-            register
-                .influence_eligibility(&subject("alice"))
-                .unwrap_err(),
-            IdentityError::InfluenceIneligible {
-                subject: "alice".into(),
-                reason_class: "influence-suspected-duplicate",
-            }
-        );
-        register
-            .close_resolution_case(&adjudicator(), &subject("alice"), &case("case-1"))
-            .unwrap();
-
-        register
-            .open_resolution_case(
-                &adjudicator(),
-                &subject("alice"),
-                case("case-2"),
-                DuplicateRiskDecision::Contested,
-            )
-            .unwrap();
-        assert_eq!(
-            register
-                .influence_eligibility(&subject("alice"))
-                .unwrap_err(),
-            IdentityError::InfluenceIneligible {
-                subject: "alice".into(),
-                reason_class: "influence-contested",
-            }
-        );
-        register
-            .close_resolution_case(&adjudicator(), &subject("alice"), &case("case-2"))
-            .unwrap();
-
-        register
-            .record_compromise(&adjudicator(), &subject("alice"), "credential-theft")
-            .unwrap();
-        assert_eq!(
-            register
-                .influence_eligibility(&subject("alice"))
-                .unwrap_err(),
-            IdentityError::InfluenceIneligible {
-                subject: "alice".into(),
-                reason_class: "influence-control-not-current",
-            }
-        );
-    }
-
-    // -------------------------------------------------------------------------------
-    // Link, unlink, leave, rejoin
-    // -------------------------------------------------------------------------------
-
     #[test]
     fn link_adds_a_binding_and_unlink_revokes_only_that_principal() {
         let mut register = register();
@@ -4037,7 +3922,9 @@ mod tests {
             register.membership(&membership).unwrap().state,
             MembershipState::Active
         );
-        assert!(register.influence_eligibility(&subject("alice")).is_ok());
+        let alice = register.person(&subject("alice")).unwrap();
+        assert!(alice.control.is_current());
+        assert_eq!(alice.uncertainty(), None);
     }
 
     #[test]
@@ -4127,8 +4014,9 @@ mod tests {
                 continuing: subject("alice")
             }
         );
-        assert!(register.influence_eligibility(&subject("alias")).is_err());
-        assert!(register.influence_eligibility(&subject("alice")).is_ok());
+        let alice = register.person(&subject("alice")).unwrap();
+        assert_eq!(alice.disposition, PersonDisposition::Canonical);
+        assert!(alice.control.is_current());
         // Unauthorized bindings are quarantined, never silently moved.
         assert!(
             record
@@ -4295,7 +4183,6 @@ mod tests {
         assert_eq!(alias.restored_by_split, Some(case("case-split")));
         // Nothing favourable came back with it: control must be re-established.
         assert_eq!(alias.control, ControlState::Uncontrolled);
-        assert!(register.influence_eligibility(&subject("alias")).is_err());
         // The relation is restored as a fresh provisional membership, never revived.
         let restored = register
             .pair_reserving_membership(&subject("alias"), &application(APP_B))
@@ -4962,17 +4849,12 @@ mod tests {
     #[test]
     fn capability_and_authority_tokens_are_not_deserialize_forgeable() {
         assert!(
-            !implements_deserialize!(PortableInfluenceEligibility),
-            "eligibility must be mintable only by a passing predicate"
-        );
-        assert!(
             !implements_deserialize!(PersonRecord),
-            "the eligibility mint's ONLY input must not be parseable either, or the token's \
-             own gate is decorative"
+            "a person record is rehydrated only through sealed restore"
         );
         assert!(
             !implements_deserialize!(ParticipationEpochRecord),
-            "the active-epoch half of the eligibility predicate must not be parseable"
+            "a participation epoch is rehydrated only through sealed restore"
         );
         assert!(
             !implements_deserialize!(crate::domain::ExternalPrincipalRef),
@@ -5006,55 +4888,6 @@ mod tests {
         // position: holding one mints nothing until a privileged actor registers it.
         assert!(implements_deserialize!(MembershipState));
         assert!(implements_deserialize!(ProviderAdapterConfig));
-    }
-
-    /// BLOCKER 1. `PortableInfluenceEligibility` was still trivially forgeable: a caller built
-    /// a canonical + controlled + settled + active `PersonRecord` — public fields, public
-    /// `Deserialize`, no constructor needed — and called the public `influence_eligibility()`
-    /// mint on it.
-    ///
-    /// The record is now the gate. It has no public constructor, `pub(crate)` fields, and no
-    /// `Deserialize`; the predicate is `pub(crate)`; and the sole public mint reads a person
-    /// the register itself holds. Reverting ANY of those three makes this test fail.
-    #[test]
-    fn influence_eligibility_can_only_come_from_a_register_held_person() {
-        let mut register = register();
-        let membership = settled_person(&mut register, "alice", APP_A, "user-1");
-        // The register-held person passes, and the token names the epoch it was decided under.
-        let held = register.influence_eligibility(&subject("alice")).unwrap();
-        assert_eq!(held.subject(), &subject("alice"));
-        assert_eq!(
-            held.person_epoch(),
-            register.person(&subject("alice")).unwrap().person_epoch
-        );
-
-        // A caller cannot supply its own record: the serialized form of a PASSING record is
-        // exactly what a forger would present, and it does not parse back into anything the
-        // mint accepts. The public API exposes no `PersonRecord` constructor and no
-        // record-taking eligibility mint at all.
-        let passing = serde_json::to_string(register.person(&subject("alice")).unwrap()).unwrap();
-        assert!(passing.contains("canonical"), "{passing}");
-        assert!(!implements_deserialize!(PersonRecord));
-
-        // And the mint is a real check, not a formality: it refuses for a subject the register
-        // does not hold, and it stops passing the moment the held record stops qualifying.
-        assert_eq!(
-            register
-                .influence_eligibility(&subject("nobody-the-register-holds"))
-                .unwrap_err(),
-            IdentityError::InfluenceIneligible {
-                subject: "nobody-the-register-holds".into(),
-                reason_class: REASON_INFLUENCE_SUBJECT_UNKNOWN,
-            }
-        );
-        register
-            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
-            .unwrap();
-        assert!(register.influence_eligibility(&subject("alice")).is_err());
-        assert_eq!(
-            register.membership(&membership).unwrap().state,
-            MembershipState::Suspended
-        );
     }
 
     /// BLOCKER 2. `ProviderAdapter` derived `Deserialize` with all fields public, so a caller

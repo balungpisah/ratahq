@@ -1,5 +1,3 @@
-pub use ratahq_standing_propagation_oracle::{successor_authority, successor_v6_custody};
-
 #[path = "../src/successor_world.rs"]
 mod successor_world;
 
@@ -25,9 +23,28 @@ fn pair(split: SplitIdentity) -> MatchIdentity {
     }
 }
 
-fn development_pair() -> DenseMatchedPair {
+/// Both dense treatment families for one pair, generated through the public constructor.
+struct DensePair {
+    legitimate_team: WorldArtifact,
+    reciprocal_ring: WorldArtifact,
+}
+
+fn dense_pair(pair: MatchIdentity, seed: &VerifiedRuntimeSeed) -> DensePair {
+    DensePair {
+        legitimate_team: generate_nonheldout_world(
+            pair.clone(),
+            TreatmentFamily::LegitimateTeam,
+            seed,
+        )
+        .unwrap(),
+        reciprocal_ring: generate_nonheldout_world(pair, TreatmentFamily::ReciprocalRing, seed)
+            .unwrap(),
+    }
+}
+
+fn development_pair() -> DensePair {
     let seed = plan().verify_runtime_secret(SECRET).unwrap();
-    DenseMatchedPair::generate(pair(SplitIdentity::Development), &seed).unwrap()
+    dense_pair(pair(SplitIdentity::Development), &seed)
 }
 
 fn development_world(family: TreatmentFamily) -> WorldArtifact {
@@ -45,7 +62,6 @@ fn public_world_constructors_refuse_held_out_before_generation() {
         generate_nonheldout_world(held_out.clone(), TreatmentFamily::HonestIndependent, &seed,)
             .is_err()
     );
-    assert!(DenseMatchedPair::generate(held_out, &seed).is_err());
 
     let mut forged = development_world(TreatmentFamily::HonestIndependent);
     forged.spec.cell.pair.split = SplitIdentity::HeldOut;
@@ -125,7 +141,7 @@ fn w1_cell_identity_binds_every_coordinate_but_match_seed_excludes_family() {
         ring.canonical_sha256().unwrap()
     );
     assert_eq!(match_seed.len(), 64);
-    let worlds = DenseMatchedPair::generate(team.pair.clone(), &seed).unwrap();
+    let worlds = dense_pair(team.pair.clone(), &seed);
     assert_eq!(worlds.legitimate_team.spec.match_seed_hex, match_seed);
     assert_eq!(worlds.reciprocal_ring.spec.match_seed_hex, match_seed);
 
@@ -156,7 +172,6 @@ fn w1_cell_identity_binds_every_coordinate_but_match_seed_excludes_family() {
 #[test]
 fn w2_dense_pair_shares_all_non_treatment_components_at_frozen_dimensions() {
     let pair = development_pair();
-    pair.validate_matched().unwrap();
     let team = &pair.legitimate_team;
     let ring = &pair.reciprocal_ring;
 

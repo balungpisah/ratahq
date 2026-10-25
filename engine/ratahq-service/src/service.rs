@@ -612,31 +612,6 @@ impl RataHqService {
         Ok(after.as_token().to_owned())
     }
 
-    /// Open an adjudication case that marks a person suspected-duplicate or contested through
-    /// the operator channel, so dependent flows can be exercised without inventing dispute
-    /// state outside the register's journal.
-    pub fn open_identity_resolution_case(
-        &mut self,
-        subject: &str,
-        case: &str,
-        decision: ratahq_identity::DuplicateRiskDecision,
-    ) -> Result<(), ServiceError> {
-        let subject = SubjectId::new(subject).map_err(|error| ServiceError::ConsumerRefused {
-            code: "identity-provisioning-refused",
-            detail: format!("subject is not a canonical identifier: {error}"),
-        })?;
-        let case =
-            ratahq_identity::domain::ResolutionCaseId::new(case).map_err(ServiceError::Identity)?;
-        let operator = ratahq_identity::domain::ActorRef::new("identity-provisioning")
-            .map_err(ServiceError::Identity)?;
-        let adjudicator = self
-            .bootstrap
-            .grant(IdentityActorRole::IdentityAdjudicator, operator);
-        self.touch_identity()
-            .open_resolution_case(&adjudicator, &subject, case, decision)?;
-        Ok(())
-    }
-
     /// Stage one arbitrary service command as a sealed candidate and restore the live checkpoint.
     ///
     /// The command runs against live state, then this method reseals the candidate and

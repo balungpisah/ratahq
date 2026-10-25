@@ -30,31 +30,6 @@ struct ProblemBody {
     request_id: String,
 }
 
-/// A shell-level failure with an explicit closed-vocabulary code.
-pub struct ShellProblem {
-    pub status: StatusCode,
-    pub code: &'static str,
-    pub detail: String,
-}
-
-impl ShellProblem {
-    pub fn new(status: StatusCode, code: &'static str, detail: impl Into<String>) -> Self {
-        Self {
-            status,
-            code,
-            detail: detail.into(),
-        }
-    }
-
-    pub fn malformed(detail: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, "malformed-request", detail)
-    }
-
-    pub fn into_response_with_id(self, request_id: &str) -> Response {
-        problem_response(self.status, self.code, self.detail, request_id)
-    }
-}
-
 /// Map a consumer-client error onto a closed-vocabulary problem. Known
 /// upstream codes pass through with the table's canonical status (not the
 /// upstream status, so a weird upstream still fails closed to our table).

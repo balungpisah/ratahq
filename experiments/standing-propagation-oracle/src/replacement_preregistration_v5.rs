@@ -13,18 +13,18 @@ use crate::{
     },
     comparators::MAX_PATH_EXPANSIONS,
     rational::{MAX_RATIONAL_ENCODED_LEN, MAX_RATIONAL_INTEGER_DIGITS},
-    successor_authority::{SIGNATURE_DOMAIN, SIGNED_AUTHORIZATION_SCHEMA},
     successor_runner::{
         MAX_COMBINED_CELLS, MAX_METHOD_EXECUTIONS_PER_CELL, MAX_ROWS_PER_CELL, MAX_TOTAL_ROWS,
         SUCCESSOR_REPORT_SCHEMA, SUCCESSOR_RUNNER_IMPLEMENTATION, SUCCESSOR_RUNNER_SCHEMA,
     },
-    successor_v5_run::{HELDOUT_RUN_ENVELOPE_SCHEMA, HeldOutRunPaths},
     successor_world::{
         ImplementationIdentity, SUCCESSOR_CELL_SCHEMA, SUCCESSOR_WORLD_SCHEMA,
         canonical_heldout_cell_set_sha256,
     },
 };
 
+pub const SIGNED_AUTHORIZATION_SCHEMA: &str = "ratahq.standing-successor-signed-authorization.v5";
+pub const SIGNATURE_DOMAIN: &str = "ratahq/standing-successor/v5/held-out-authorization";
 pub const REPLACEMENT_PREREGISTRATION_SCHEMA_V5: &str =
     "ratahq.standing-successor-replacement-preregistration.v5";
 pub const FROZEN_V5_IMPLEMENTATION_BASELINE: &str = "b19d47b64154f3732d23fba21fd3165e22deda5b";
@@ -40,6 +40,8 @@ pub const V5_AUTHORITY_POLICY_SHA256: &str =
 pub const HELDOUT_CELL_KEYS_SHA256: &str =
     "47c4ccd274beacaa490dbb875aa310f783117971d22a4f2b225b28ffcbf5b9e9";
 
+/// The held-out envelope schema the frozen v5 fixture pins.
+const HELDOUT_RUN_ENVELOPE_SCHEMA: &str = "ratahq.standing-successor-held-out-envelope.v5";
 const FROZEN_FIXTURE: &[u8] =
     include_bytes!("../fixtures/falsification-pilot-v5.preregistration.json");
 
@@ -391,17 +393,6 @@ impl ReplacementPreregistrationV5 {
         }
         Ok(())
     }
-}
-
-/// Historical v5 entry point retained for API/audit compatibility but permanently fail-closed.
-///
-/// Exact-target review rejected v5's operator-owned custody. The path argument is intentionally
-/// ignored: this function must refuse before opening authorization, seed, ledger, or output files.
-#[deprecated(note = "v5 custody was rejected; no held-out execution is authorized")]
-pub fn execute_one_descriptive_heldout(_paths: &HeldOutRunPaths) -> Result<String, OracleError> {
-    Err(OracleError::Refused(
-        "standing successor v5 is permanently disabled after exact-target custody refusal".into(),
-    ))
 }
 
 fn sha256(bytes: &[u8]) -> String {

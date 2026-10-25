@@ -18,7 +18,6 @@ grep -Fq 'ALL MET (12 met)' "$test_root/leaves.out"
 cargo fmt --check --manifest-path "$crate_manifest"
 cargo clippy --locked --manifest-path "$crate_manifest" --all-targets -- -D warnings
 cargo test --release --locked --manifest-path "$crate_manifest" \
-  --test successor_authority_contract \
   --test bounded_artifact_contract \
   --test successor_world_contract \
   --test candidate_world_adapter_contract \

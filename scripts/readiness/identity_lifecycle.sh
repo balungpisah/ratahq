@@ -69,14 +69,10 @@ an_application_has_exactly_one_immutable_owning_tenant"
 required_tests="$required_tests
 provisional_entry_and_exit_are_explicit_and_never_silent
 suspected_duplicate_entry_and_exit_are_explicit
-contested_entry_and_exit_are_explicit
-every_uncertainty_state_refuses_portable_influence"
+contested_entry_and_exit_are_explicit"
 
-# influence-eligibility refusal under uncertainty
-required_tests="$required_tests
-influence_eligibility_refuses_for_every_uncertain_identity
-non_current_control_and_inactive_epochs_refuse_portable_influence
-a_superseded_or_retired_root_is_not_a_current_canonical_human"
+# The portable-influence eligibility gate was retired on 2026-10-26: no trust-side caller
+# existed, so its tests were removed with it.
 
 # link / unlink / leave / rejoin
 required_tests="$required_tests

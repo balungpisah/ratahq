@@ -18,6 +18,10 @@ done
 python3 scripts/check_gate_wiring.py --wiring-only >"$TEST_ROOT/wiring.out"
 grep -Fq 'GATE WIRING: noncircular' "$TEST_ROOT/wiring.out"
 
+# SEC-RISK-03: engine secrets use subtle::ConstantTimeEq and base64 uses URL_SAFE_NO_PAD.
+python3 scripts/check_security_primitives.py >"$TEST_ROOT/security-primitives.out"
+grep -Fq 'SECURITY_PRIMITIVES_OK' "$TEST_ROOT/security-primitives.out"
+
 # Validate the successor AI-review rule and refusal cases, without treating test
 # evidence as an actual campaign approval or requiring a review before local development.
 python3 scripts/check_standing_successor_ai_review.py --policy-only >"$TEST_ROOT/ai-review-policy.out"

@@ -590,6 +590,7 @@ An external dependency never excuses leaving safe local preparation undone insid
   CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-v4/leaf-authority-boundary.md
   EXPECT: /ALL MET/
   EVIDENCE: all four authority gates pass: strict Ed25519 claims, system-time expiry, atomic durable single-use nonce consumption, noncloneable permit checks at every held-out seam, unguarded refusal and a capability-typed full path compiled without seed access or held-out instantiation.
+ABANDON: G106 Retired 2026-10-26: the dead v5/v6 held-out execution code this gate evidences was removed (no binary or live module reached it); every public path still refuses a held-out world, and git history before this date holds the code.
 
 - [x] G107: Every execution and report is recomputed from exact world-bearing inputs and exact frozen bindings rather than accepted through self-hashes.
   CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-v4/leaf-provenance-recompute.md
@@ -645,22 +646,26 @@ Successor reviewer eligibility now follows the [v7 AI technical-review policy](k
   EXPECT: /ALL MET/
   EVIDENCE: exact target `5a00ba1…` was refused. The execution-boundary, capability-containment and trust-anchor-candidate leaves are each 4/4: external callers cannot construct generic v6 trust/tracker/claim capabilities or legacy seed/held-out capabilities, execution evidence remains explicitly unverified, and a canonical countersigned candidate can prove possession of declared role keys. Candidate identities remain self-asserted and have no bridge to custody or execution. The internal stored-byte replay witness still passes, while no real frozen independent identities, provider verifier, authority, transport or owning execution path exist; C1, C2 and C4 therefore remain open.
 ABANDON: G115 Deferred release dependency, not a local-development blocker. Reopen before integrating independent custody/execution services, accepting real administrative identities or accessing protected state.
+ABANDON: G115 Retired 2026-10-26: the dead v5/v6 held-out execution code this gate evidences was removed (no binary or live module reached it); every public path still refuses a held-out world, and git history before this date holds the code. Rebuild custody from that history if independent custody is ever pursued.
 
 - [x] G116: Descriptor-relative publication has a precise expiry-sensitive commit point and the saved result is self-contained, bounded and independently recomputable.
   CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-v6/leaf-publication-audit.md
   EXPECT: /ALL MET/
   EVIDENCE: the leaf reports ALL MET (5 met) after the deferred owning-path track resumed. `run_claimed_campaign` in `src/successor_v6_run.rs` is now the single frozen constructor path for `PreparedV6AuditPayload`: custody verifies before the seed, the approved lineage supplies every binding, and the full loop run → external payload-digest commit → proof-bearing envelope → bounded parse → exact offline recomputation → local replica passes positively, including the ambiguous-commit recovery branch. This closes the local evidence boundary only: authority is synthetic conformance custody, so independently administered receipts and a real externally committed envelope remain required before held-out execution or production publication.
+ABANDON: G116 Retired 2026-10-26: the dead v5/v6 held-out execution code this gate evidences was removed (no binary or live module reached it); every public path still refuses a held-out world, and git history before this date holds the code.
 
 - [x] G117: A complete frozen interpretation manifest prevents selective descriptive overclaiming while retaining exact scientific semantics.
   CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-v6/leaf-interpretation.md
   EXPECT: /ALL MET/
   EVIDENCE: the interpretation leaf is 3/3 and its five contracts bind all ten report metrics, exact estimands/denominators/pooling/roles, canonical digest and nine prohibited-claim families.
+ABANDON: G117 Retired 2026-10-26: the dead v5/v6 held-out execution code this gate evidences was removed (no binary or live module reached it); every public path still refuses a held-out world, and git history before this date holds the code.
 
 - [ ] G118: V6 closes every v5 review finding and receives a fresh exact-target review without repository-owned approval/custody or protected-state access.
   CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-v6/node-integration.md
   EXPECT: /ALL MET/
   EVIDENCE: 0/4 met, with real findings recorded in place of `pending`. I1 is partial: V6R-BLK-03/04/05 and every Major and Minor are repaired at the mechanism level; execution-wire, capability-containment and trust-anchor-candidate leaves each pass 4/4, but BLK-01/02 remain at the independent system boundary and the unchanged internal replay witness preserves BLK-02 evidence. I2 is partial: v6 custody 7/7, execution wire 3/3, trust-anchor candidate 3/3, world 12/12 and interpretation 5/5 pass, but no positive end-to-end branch exists. I3 is absent: the candidate schema can bind approver, custodian, executor and witness claims, yet there is no v6 fixture or real pinned independent key. I4 is absent: self-declared distinct organizations plus valid signatures prove key possession, not administrative independence or fresh exact-target approval. Refusal is preserved in the v6 leaf ledgers even when the root workflow defers this release track.
 ABANDON: G118 Deferred release-integration gate, not a blanket coding prerequisite. Reopen after a local owning path and fixture exist, run an isolated exact-commit subagent review on-box, and require real external evidence only for the custody/administration claims.
+ABANDON: G118 Retired 2026-10-26: the dead v5/v6 held-out execution code this gate evidences was removed (no binary or live module reached it); every public path still refuses a held-out world, and git history before this date holds the code.
 
 ## Production Consumer Path v1
 

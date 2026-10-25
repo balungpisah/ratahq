@@ -28,16 +28,11 @@ impl Rational {
     }
 
     /// Construct from small integer components. Intended for compile-time-known values;
-    /// panics on a zero denominator. Runtime-derived denominators must use
-    /// [`Rational::checked_new`].
+    /// panics on a zero denominator. Runtime-derived quotients must use
+    /// [`Rational::checked_div`].
     pub fn new(numerator: i64, denominator: i64) -> Self {
         assert_ne!(denominator, 0, "rational denominator must be nonzero");
         Self(BigRational::new(numerator.into(), denominator.into()))
-    }
-
-    /// Fail-closed construction: a zero denominator is `None`, never a panic.
-    pub fn checked_new(numerator: i64, denominator: i64) -> Option<Self> {
-        (denominator != 0).then(|| Self(BigRational::new(numerator.into(), denominator.into())))
     }
 
     /// Fail-closed division: a zero divisor is `None`, never a panic.

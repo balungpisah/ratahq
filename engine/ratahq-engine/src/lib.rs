@@ -71,7 +71,6 @@ pub use pipeline::{
 };
 pub use rational::Rational;
 pub use revocation::{
-    ANCHOR_GROUP_PREFIX, AnchorRelativeScores, anchor_group_of, anchor_relative_scores,
-    normalization_ratio, revoke_anchor, verify_residue_free,
+    AnchorRelativeScores, anchor_relative_scores, revoke_anchor, verify_residue_free,
 };
 pub use roster::{ControlDispositionSet, FirstPartyControlRoster};

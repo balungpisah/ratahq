@@ -8,32 +8,9 @@
 
 use thiserror::Error;
 
-/// Reason classes for a refused portable-influence query. They are stable operator-facing
-/// tokens so a trust-side refusal can be compared against the identity fact that caused it.
-///
-/// The subject has no person record at all.
-pub const REASON_INFLUENCE_SUBJECT_UNKNOWN: &str = "influence-subject-unknown";
-/// The person root is still `provisional`: creation happened, adjudication did not.
-pub const REASON_INFLUENCE_PERSON_PROVISIONAL: &str = "influence-person-provisional";
-/// An open resolution case holds the person as a suspected duplicate.
-pub const REASON_INFLUENCE_SUSPECTED_DUPLICATE: &str = "influence-suspected-duplicate";
-/// An open resolution case holds the person as contested.
-pub const REASON_INFLUENCE_CONTESTED: &str = "influence-contested";
-/// The person root is superseded, refused, or retired: it is not a current canonical human.
-pub const REASON_INFLUENCE_PERSON_NOT_CANONICAL: &str = "influence-person-not-canonical";
-/// Person control is held for recovery, compromised, or absent.
-pub const REASON_INFLUENCE_CONTROL_NOT_CURRENT: &str = "influence-control-not-current";
-/// The person's current participation epoch is not active.
-pub const REASON_INFLUENCE_EPOCH_NOT_ACTIVE: &str = "influence-participation-epoch-not-active";
-
-/// Reason classes recorded on a refused or deferred create-or-bind ceremony.
-///
-/// The caller declined the ceremony or the participant abandoned it.
-pub const REASON_CEREMONY_CANCELLED: &str = "ceremony-cancelled";
-/// Proof was missing, stale, or below the policy's admissible class.
+/// Reason class recorded on a refused create-or-bind ceremony: proof was missing, stale, or
+/// below the policy's admissible class.
 pub const REASON_CEREMONY_INSUFFICIENT_PROOF: &str = "ceremony-insufficient-proof";
-/// The provider adapter could not answer; nothing may be guessed from its silence.
-pub const REASON_CEREMONY_PROVIDER_UNAVAILABLE: &str = "ceremony-provider-unavailable";
 
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
 pub enum IdentityError {
@@ -145,13 +122,6 @@ pub enum IdentityError {
         action: &'static str,
         required: &'static str,
         presented: &'static str,
-    },
-    /// A portable-influence query refused. Uncertainty never multiplies portable influence,
-    /// and the refusal is the answer rather than a zeroed or defaulted eligibility.
-    #[error("subject {subject} is not eligible for portable influence ({reason_class})")]
-    InfluenceIneligible {
-        subject: String,
-        reason_class: &'static str,
     },
     /// The person has no participation-epoch record, so no membership can bind an epoch.
     #[error("subject {subject} has no participation-epoch record")]

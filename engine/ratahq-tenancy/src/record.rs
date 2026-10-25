@@ -36,12 +36,6 @@
 //!   presented as one. Which epoch is active, whether it is revoked, and whether a reference is
 //!   shared across applications or environments is `credential`'s contract.
 //!
-//! - **The narrowing check is arithmetic, not authority.**
-//!   [`ApplicationRecord::check_narrows`] compares a declaration against a
-//!   [`SuperiorConstraint`] the caller supplies. Whoever supplies the constraint decides what
-//!   "superior" means. This module cannot tell a platform control from a value the caller
-//!   invented, and it does not resolve the effective policy conjunction the contract describes.
-//!
 //! - **No clock.** Every time is caller-supplied [`UnixSeconds`]. A `created_at` in the future
 //!   or before its tenant's is accepted here; nothing in this module can tell.
 
@@ -181,91 +175,6 @@ impl QuotaProfile {
     }
 }
 
-/// A superior constraint an application's own declaration must sit inside.
-///
-/// Supplied by the caller from platform risk controls or tenant restrictions. This type holds
-/// what is comparable; it is not the effective policy conjunction.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(try_from = "SuperiorConstraintWire", into = "SuperiorConstraintWire")]
-pub struct SuperiorConstraint {
-    wire: SuperiorConstraintWire,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct SuperiorConstraintWire {
-    pub consequence_ceiling: ConsequenceClass,
-    pub permitted_capabilities: BTreeSet<IntegrationCapabilityId>,
-}
-
-impl From<SuperiorConstraint> for SuperiorConstraintWire {
-    fn from(constraint: SuperiorConstraint) -> Self {
-        constraint.wire
-    }
-}
-
-impl TryFrom<SuperiorConstraintWire> for SuperiorConstraint {
-    type Error = TenancyError;
-
-    fn try_from(wire: SuperiorConstraintWire) -> Result<Self, Self::Error> {
-        Self::new(wire)
-    }
-}
-
-impl SuperiorConstraint {
-    pub fn new(wire: SuperiorConstraintWire) -> Result<Self, TenancyError> {
-        bound(
-            wire.permitted_capabilities.len(),
-            MAX_DECLARED_CAPABILITIES,
-            "permitted capabilities",
-        )?;
-        Ok(Self { wire })
-    }
-
-    pub fn consequence_ceiling(&self) -> ConsequenceClass {
-        self.wire.consequence_ceiling
-    }
-
-    pub fn permitted_capabilities(&self) -> &BTreeSet<IntegrationCapabilityId> {
-        &self.wire.permitted_capabilities
-    }
-
-    /// Whether a declaration narrows this constraint on every dimension.
-    ///
-    /// Narrowing is fine on any dimension and widening is never fine on any: a declaration that
-    /// is broader on the consequence ceiling or that names one capability this constraint does
-    /// not permit is refused whole.
-    pub fn admits(&self, declaration: &ApplicationDeclaration<'_>) -> Result<(), TenancyError> {
-        if declaration.consequence_ceiling > self.wire.consequence_ceiling {
-            return Err(TenancyError::PolicyWidensSuperiorAuthority {
-                detail: format!(
-                    "declared consequence ceiling {} exceeds the superior ceiling {}",
-                    declaration.consequence_ceiling, self.wire.consequence_ceiling
-                ),
-            });
-        }
-        if let Some(widened) = declaration
-            .capabilities
-            .difference(&self.wire.permitted_capabilities)
-            .next()
-        {
-            return Err(TenancyError::PolicyWidensSuperiorAuthority {
-                detail: format!(
-                    "declared capability {widened} is not permitted by the superior constraint"
-                ),
-            });
-        }
-        Ok(())
-    }
-}
-
-/// What an application declares, viewed for comparison against a [`SuperiorConstraint`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ApplicationDeclaration<'a> {
-    pub consequence_ceiling: ConsequenceClass,
-    pub capabilities: &'a BTreeSet<IntegrationCapabilityId>,
-}
-
 /// A tenant: the mandatory administrative and isolation namespace for one or more applications.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(try_from = "TenantRecordWire", into = "TenantRecordWire")]
@@ -322,14 +231,6 @@ impl TenantRecord {
 
     pub fn created_at(&self) -> UnixSeconds {
         self.wire.created_at
-    }
-
-    /// Whether this tenant was created by the system to own exactly one standalone application.
-    ///
-    /// That it owns exactly one is the registry's invariant, not this record's; the mark is
-    /// here so no caller has to infer a singleton from an absence.
-    pub fn is_system_created_singleton(&self) -> bool {
-        matches!(self.wire.kind, TenantKind::SystemCreatedSingleton)
     }
 }
 
@@ -503,48 +404,9 @@ impl ApplicationRecord {
         self.wire.predecessor.as_ref()
     }
 
-    /// Refuse a consequence class above the declared ceiling.
-    pub fn permits_consequence(&self, requested: ConsequenceClass) -> Result<(), TenancyError> {
-        if requested > self.wire.consequence_ceiling {
-            return Err(TenancyError::ConsequenceCeilingExceeded {
-                ceiling: self.wire.consequence_ceiling,
-                requested,
-            });
-        }
-        Ok(())
-    }
-
-    /// Refuse a capability this application did not declare.
-    pub fn permits_capability(
-        &self,
-        capability: &IntegrationCapabilityId,
-    ) -> Result<(), TenancyError> {
-        if self.wire.declared_capabilities.contains(capability) {
-            return Ok(());
-        }
-        Err(TenancyError::CapabilityNotDeclared {
-            application: self.wire.application.clone(),
-            capability: capability.to_string(),
-        })
-    }
-
     /// The declared ceiling for one quota class. Total: construction proved all are declared.
     pub fn quota_ceiling(&self, class: QuotaClass) -> u64 {
         self.wire.quota_profile.ceiling(class)
-    }
-
-    pub fn declaration(&self) -> ApplicationDeclaration<'_> {
-        ApplicationDeclaration {
-            consequence_ceiling: self.wire.consequence_ceiling,
-            capabilities: &self.wire.declared_capabilities,
-        }
-    }
-
-    /// Refuse this record's own declaration where it is broader than a superior constraint.
-    ///
-    /// Configuration may narrow superior authority and may never widen it, on any dimension.
-    pub fn check_narrows(&self, superior: &SuperiorConstraint) -> Result<(), TenancyError> {
-        superior.admits(&self.declaration())
     }
 
     /// Whether this is the same registration installed by genesis, allowing only the lifecycle
@@ -685,14 +547,6 @@ mod tests {
         }
     }
 
-    fn superior(ceiling: ConsequenceClass, permitted: &[&str]) -> SuperiorConstraint {
-        SuperiorConstraint::new(SuperiorConstraintWire {
-            consequence_ceiling: ceiling,
-            permitted_capabilities: capabilities(permitted),
-        })
-        .unwrap()
-    }
-
     #[test]
     fn a_fully_declared_application_record_is_constructed_and_reports_every_contract_field() {
         let record = ApplicationRecord::new(application_wire()).unwrap();
@@ -775,102 +629,6 @@ mod tests {
     }
 
     #[test]
-    fn a_consequence_class_above_the_declared_ceiling_is_refused() {
-        let record = ApplicationRecord::new(application_wire()).unwrap();
-        assert!(
-            record
-                .permits_consequence(ConsequenceClass::Informational)
-                .is_ok()
-        );
-        assert!(
-            record
-                .permits_consequence(ConsequenceClass::Ordinary)
-                .is_ok()
-        );
-        let error = record
-            .permits_consequence(ConsequenceClass::Grave)
-            .unwrap_err();
-        assert_eq!(
-            error,
-            TenancyError::ConsequenceCeilingExceeded {
-                ceiling: ConsequenceClass::Ordinary,
-                requested: ConsequenceClass::Grave
-            }
-        );
-    }
-
-    #[test]
-    fn an_undeclared_capability_is_refused_and_the_refusal_names_the_application() {
-        let record = ApplicationRecord::new(application_wire()).unwrap();
-        assert!(
-            record
-                .permits_capability(&capability("claim.submit"))
-                .is_ok()
-        );
-        let error = record
-            .permits_capability(&capability("passport.read"))
-            .unwrap_err();
-        assert_eq!(
-            error,
-            TenancyError::CapabilityNotDeclared {
-                application: ApplicationId::new("app.front-desk").unwrap(),
-                capability: "passport.read".to_owned()
-            }
-        );
-    }
-
-    #[test]
-    fn a_declaration_that_widens_the_superior_consequence_ceiling_is_refused() {
-        let record = ApplicationRecord::new(application_wire()).unwrap();
-        let error = record
-            .check_narrows(&superior(
-                ConsequenceClass::Informational,
-                &["claim.submit", "query.standing"],
-            ))
-            .unwrap_err();
-        assert!(
-            matches!(error, TenancyError::PolicyWidensSuperiorAuthority { .. }),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    fn a_declaration_that_widens_the_superior_capability_set_is_refused() {
-        let record = ApplicationRecord::new(application_wire()).unwrap();
-        let error = record
-            .check_narrows(&superior(ConsequenceClass::Grave, &["claim.submit"]))
-            .unwrap_err();
-        match error {
-            TenancyError::PolicyWidensSuperiorAuthority { detail } => {
-                assert!(detail.contains("query.standing"), "{detail}");
-            }
-            other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_declaration_that_narrows_on_both_dimensions_is_accepted() {
-        let record = ApplicationRecord::new(application_wire()).unwrap();
-        record
-            .check_narrows(&superior(
-                ConsequenceClass::Grave,
-                &["claim.submit", "query.standing", "delivery.subscribe"],
-            ))
-            .unwrap();
-    }
-
-    #[test]
-    fn a_declaration_equal_to_the_superior_constraint_is_accepted() {
-        let record = ApplicationRecord::new(application_wire()).unwrap();
-        record
-            .check_narrows(&superior(
-                ConsequenceClass::Ordinary,
-                &["claim.submit", "query.standing"],
-            ))
-            .unwrap();
-    }
-
-    #[test]
     fn a_record_round_trips_through_its_wire_form_and_is_revalidated_on_the_way_back() {
         let record = ApplicationRecord::new(application_wire()).unwrap();
         let encoded = serde_json::to_string(&record).unwrap();
@@ -947,9 +705,9 @@ mod tests {
         );
         assert_eq!(record.owning_tenant().as_str(), "tenant.acme");
         assert!(
-            record
-                .permits_capability(&capability("passport.read"))
-                .is_err()
+            !record
+                .declared_capabilities()
+                .contains(&capability("passport.read"))
         );
     }
 
@@ -963,7 +721,6 @@ mod tests {
             created_at: UnixSeconds(1_700_000_000),
         })
         .unwrap();
-        assert!(!ordinary.is_system_created_singleton());
         assert_eq!(ordinary.created_at(), UnixSeconds(1_700_000_000));
         assert_eq!(ordinary.kind(), TenantKind::Ordinary);
         assert_eq!(
@@ -979,7 +736,7 @@ mod tests {
             created_at: UnixSeconds(1_700_000_001),
         })
         .unwrap();
-        assert!(singleton.is_system_created_singleton());
+        assert_eq!(singleton.kind(), TenantKind::SystemCreatedSingleton);
     }
 
     #[test]

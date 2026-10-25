@@ -26,7 +26,7 @@ FORBIDDEN = (
 def production_sources() -> list[Path]:
     files = []
     for path in ENGINE.rglob("*.rs"):
-        if "/target/" in str(path) or "/tests/" in str(path) or path.name == "test_support.rs":
+        if "/target/" in str(path) or "/tests/" in str(path) or path.name in ("test_support.rs", "test_fixtures.rs"):
             continue
         files.append(path)
     return sorted(files)

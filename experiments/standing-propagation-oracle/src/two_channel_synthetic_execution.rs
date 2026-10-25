@@ -23,8 +23,8 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::{
+    publication::{PublicationDirectory, PublicationError},
     rational::Rational,
-    successor_v6_publication::{PublicationDirectory, PublicationError},
     two_channel_passport::run_selected_synthetic_heldout,
     two_channel_preregistration::TwoChannelPreregistration,
 };

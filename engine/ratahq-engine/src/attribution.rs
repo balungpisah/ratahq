@@ -10,7 +10,7 @@
 //!
 //! - it never infers a contribution, and never subtracts one run from another. An insider
 //!   anchor's injection is read DIRECTLY from the artifact it was measured in
-//!   ([`AttributionSet::contribution_of`]), which is the P5 reading "the attributed
+//!   (`AttributionSet::contribution_of`), which is the P5 reading "the attributed
 //!   contribution equals the measured captured gain";
 //! - it never estimates, rounds, or absorbs a remainder. Conservation is exact and
 //!   fail-closed: if a terminal's per-group contributions do not sum to exactly that
@@ -76,6 +76,7 @@ pub struct TerminalAttribution {
 impl TerminalAttribution {
     /// The exact contribution of one anchor group, or zero when the group contributed
     /// nothing to this terminal. Zero and absent are the same fact here.
+    #[cfg(test)]
     pub fn contribution(&self, anchor_group: &str) -> Rational {
         self.contributions
             .get(anchor_group)
@@ -104,6 +105,7 @@ impl AttributionSet {
     /// all — an absent subject and a subject measured at zero are different facts, and a
     /// typo must not read as "no influence". `Some(zero)` means the terminal exists and
     /// this group bought none of it, which is itself an answer the artifact supports.
+    #[cfg(test)]
     pub fn contribution_of(&self, subject: &SubjectId, anchor_group: &str) -> Option<Rational> {
         self.subjects
             .get(subject)
@@ -111,6 +113,7 @@ impl AttributionSet {
     }
 
     /// The same reading for a sink terminal.
+    #[cfg(test)]
     pub fn sink_contribution_of(&self, sink: &str, anchor_group: &str) -> Option<Rational> {
         self.sinks
             .get(sink)
@@ -120,6 +123,7 @@ impl AttributionSet {
     /// True when no node atom, sink atom or contribution anywhere names this anchor group.
     /// This is the residue question gate P6 asks after a revocation, asked of both nodes
     /// and sinks because mass that reached no node is parked in a sink.
+    #[cfg(test)]
     pub fn names_anchor_group(&self, anchor_group: &str) -> bool {
         self.subjects
             .values()

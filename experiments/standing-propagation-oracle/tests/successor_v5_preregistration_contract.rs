@@ -1,13 +1,8 @@
-#![allow(deprecated)]
-
 use ratahq_standing_propagation_oracle::{
-    OracleError,
     bounded_artifact::{ArtifactClass, parse_bounded_json},
     replacement_preregistration_v5::{
         FROZEN_V5_IMPLEMENTATION_BASELINE, ReplacementPreregistrationV5,
-        execute_one_descriptive_heldout,
     },
-    successor_v5_run::HeldOutRunPaths,
 };
 use sha2::{Digest, Sha256};
 
@@ -16,7 +11,6 @@ fn sha(bytes: &[u8]) -> String {
 }
 
 #[test]
-#[allow(deprecated)]
 fn frozen_v5_fixture_is_strict_pre_result_and_binds_exact_core() {
     let fixture = ReplacementPreregistrationV5::from_frozen_fixture().unwrap();
     fixture.validate().unwrap();
@@ -36,22 +30,6 @@ fn frozen_v5_fixture_is_strict_pre_result_and_binds_exact_core() {
         ReplacementPreregistrationV5::frozen_fixture_sha256(),
         sha(ReplacementPreregistrationV5::frozen_fixture_bytes())
     );
-    let _sole_entry: fn(&HeldOutRunPaths) -> Result<String, OracleError> =
-        execute_one_descriptive_heldout;
-}
-
-#[test]
-#[allow(deprecated)]
-fn rejected_v5_entry_refuses_before_any_path_access() {
-    let impossible = std::path::PathBuf::from("/must-not-be-opened/ratahq-v5");
-    let paths = HeldOutRunPaths {
-        authorization_json: impossible.join("authorization.json"),
-        seed_file: impossible.join("seed"),
-        output_json: impossible.join("result.json"),
-    };
-    let error = execute_one_descriptive_heldout(&paths).unwrap_err();
-    assert!(matches!(error, OracleError::Refused(_)));
-    assert!(error.to_string().contains("permanently disabled"));
 }
 
 #[test]

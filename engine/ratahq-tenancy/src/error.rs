@@ -8,8 +8,8 @@
 //! credential, so it is safe to print in a refusal. No variant carries credential bytes.
 
 use crate::domain::{
-    ApplicationId, ApplicationLifecycleState, AttemptId, ConsequenceClass, CredentialEpoch,
-    Environment, QuotaClass, RegistryRole, TenantId, UnixSeconds,
+    ApplicationId, ApplicationLifecycleState, AttemptId, CredentialEpoch, Environment, QuotaClass,
+    RegistryRole, TenantId, UnixSeconds,
 };
 
 /// Why the registry refused.
@@ -256,24 +256,8 @@ pub enum TenancyError {
     #[error("no effective policy version resolves for {application}")]
     PolicyVersionUnresolved { application: ApplicationId },
 
-    /// Tenant or application configuration may narrow but never widen superior authority.
-    #[error("configuration would widen superior authority: {detail}")]
-    PolicyWidensSuperiorAuthority { detail: String },
-
     #[error("quota profile does not declare the {missing:?} class")]
     QuotaProfileIncomplete { missing: QuotaClass },
-
-    #[error("requested consequence class {requested:?} exceeds the declared ceiling {ceiling:?}")]
-    ConsequenceCeilingExceeded {
-        ceiling: ConsequenceClass,
-        requested: ConsequenceClass,
-    },
-
-    #[error("application {application} has not declared the capability {capability}")]
-    CapabilityNotDeclared {
-        application: ApplicationId,
-        capability: String,
-    },
 
     // -- roles ---------------------------------------------------------------------------
     #[error("the role {presented:?} is not competent for {action}")]

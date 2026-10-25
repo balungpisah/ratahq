@@ -10,16 +10,12 @@ use std::{collections::BTreeSet, fmt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::successor_authority::ActiveHeldOutSession;
-use crate::successor_v6_custody::{VerifiedApproval, VerifiedAuditAuthority, VerifiedClaim};
-
 #[allow(dead_code)]
 pub const SUCCESSOR_WORLD_SCHEMA_V3: &str = "ratahq.standing-successor-world.v3";
 #[allow(dead_code)]
 pub const SUCCESSOR_CELL_SCHEMA_V3: &str = "ratahq.standing-successor-cell.v3";
 #[allow(dead_code)]
 pub const SUCCESSOR_WORLD_SCHEMA_V4: &str = "ratahq.standing-successor-world.v4";
-#[allow(dead_code)]
 pub const SUCCESSOR_CELL_SCHEMA_V4: &str = "ratahq.standing-successor-cell.v4";
 pub const SUCCESSOR_WORLD_SCHEMA: &str = "ratahq.standing-successor-world.v5";
 pub const SUCCESSOR_CELL_SCHEMA: &str = "ratahq.standing-successor-cell.v5";
@@ -217,22 +213,6 @@ impl MatchSeedCommitmentManifest {
         self.validate()?;
         canonical_digest(self)
     }
-
-    pub fn verify_world(&self, world: &WorldArtifact) -> Result<(), String> {
-        self.validate()?;
-        let pair = &world.spec.cell.pair;
-        let entry = self
-            .entries
-            .get(pair.replicate_index as usize)
-            .ok_or_else(|| "held-out world replicate is outside commitment census".to_string())?;
-        if &entry.pair != pair
-            || entry.match_seed_commitment_sha256
-                != match_seed_commitment(pair, &world.spec.match_seed_hex)?
-        {
-            return Err("held-out match seed does not match approved precommitment".into());
-        }
-        Ok(())
-    }
 }
 
 fn match_seed_commitment(pair: &MatchIdentity, match_seed_hex: &str) -> Result<String, String> {
@@ -293,6 +273,11 @@ impl TrackedSeedPlan {
     }
 
     /// Verify the externally supplied 64-hex secret. Errors never include it.
+    ///
+    /// This is the only constructor of the non-held-out seed capability consumed by
+    /// [`generate_nonheldout_world`]. No library module calls it; contract tests compile this
+    /// module via `#[path]` and do.
+    #[allow(dead_code)]
     pub(crate) fn verify_runtime_secret(
         &self,
         supplied: &str,
@@ -347,10 +332,6 @@ impl VerifiedRuntimeSeed {
         if pair.split == SplitIdentity::HeldOut {
             return Err("public match-seed derivation has no active held-out run".into());
         }
-        self.derive_match_seed_hex_unchecked(pair)
-    }
-
-    fn derive_match_seed_hex_unchecked(&self, pair: &MatchIdentity) -> Result<String, String> {
         let encoded = serde_json::to_vec(pair)
             .map_err(|error| format!("cannot encode canonical match identity: {error}"))?;
         Ok(domain_digest(
@@ -496,39 +477,6 @@ pub struct EvaluatorRow {
     pub cohort_label: Option<String>,
 }
 
-/// Runtime-only lineage for a world artifact. The field carrying this value is private and
-/// skipped by serde, so a tracked/deserialized object can never manufacture live held-out
-/// provenance. Non-held-out artifacts intentionally need no runtime marker.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-enum RuntimeWorldProvenance {
-    #[default]
-    NonHeldOutOrUntrusted,
-    AuthorizedHeldOut {
-        authorization_digest_sha256: String,
-        seed_commitment_sha256: String,
-        cell_sha256: String,
-        match_seed_hex: String,
-    },
-    #[allow(dead_code)]
-    CommittedAudit {
-        campaign_digest_sha256: String,
-        committed_payload_sha256: String,
-        seed_commitment_sha256: String,
-        cell_sha256: String,
-        match_seed_hex: String,
-    },
-    /// Live v6 run provenance: the world was generated inside one verified claim window whose
-    /// approved lineage binds this exact cell set and seed commitment. No terminal commit exists
-    /// yet, so this variant deliberately carries no payload digest.
-    #[allow(dead_code)]
-    ClaimedCampaign {
-        campaign_digest_sha256: String,
-        seed_commitment_sha256: String,
-        cell_sha256: String,
-        match_seed_hex: String,
-    },
-}
-
 /// V5 artifact. `validate` regenerates the full synthetic object from its spec.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -542,8 +490,6 @@ pub struct WorldArtifact {
     pub evaluator_rows: Vec<EvaluatorRow>,
     pub synthetic: bool,
     pub production_authorized: bool,
-    #[serde(skip, default)]
-    runtime_provenance: RuntimeWorldProvenance,
 }
 
 impl WorldArtifact {
@@ -552,251 +498,11 @@ impl WorldArtifact {
         if !self.synthetic || self.production_authorized {
             return Err("invalid synthetic provenance or production authority".into());
         }
-        match (&self.spec.cell.pair.split, &self.runtime_provenance) {
-            (
-                SplitIdentity::HeldOut,
-                RuntimeWorldProvenance::AuthorizedHeldOut {
-                    authorization_digest_sha256,
-                    seed_commitment_sha256,
-                    cell_sha256,
-                    match_seed_hex,
-                },
-            ) => {
-                require_hex(
-                    "held-out authorization digest",
-                    authorization_digest_sha256,
-                    64,
-                )?;
-                require_hex("held-out seed commitment", seed_commitment_sha256, 64)?;
-                if cell_sha256 != &self.spec.cell.canonical_sha256()?
-                    || match_seed_hex != &self.spec.match_seed_hex
-                {
-                    return Err(
-                        "held-out runtime provenance does not bind this exact cell and match seed"
-                            .into(),
-                    );
-                }
-            }
-            (
-                SplitIdentity::HeldOut,
-                RuntimeWorldProvenance::CommittedAudit {
-                    campaign_digest_sha256,
-                    committed_payload_sha256,
-                    seed_commitment_sha256,
-                    cell_sha256,
-                    match_seed_hex,
-                },
-            ) => {
-                require_hex("audit campaign digest", campaign_digest_sha256, 64)?;
-                require_hex(
-                    "committed audit payload digest",
-                    committed_payload_sha256,
-                    64,
-                )?;
-                require_hex("held-out seed commitment", seed_commitment_sha256, 64)?;
-                if cell_sha256 != &self.spec.cell.canonical_sha256()?
-                    || match_seed_hex != &self.spec.match_seed_hex
-                {
-                    return Err(
-                        "committed audit provenance does not bind this exact cell and match seed"
-                            .into(),
-                    );
-                }
-            }
-            (
-                SplitIdentity::HeldOut,
-                RuntimeWorldProvenance::ClaimedCampaign {
-                    campaign_digest_sha256,
-                    seed_commitment_sha256,
-                    cell_sha256,
-                    match_seed_hex,
-                },
-            ) => {
-                require_hex("claimed campaign digest", campaign_digest_sha256, 64)?;
-                require_hex("held-out seed commitment", seed_commitment_sha256, 64)?;
-                if cell_sha256 != &self.spec.cell.canonical_sha256()?
-                    || match_seed_hex != &self.spec.match_seed_hex
-                {
-                    return Err(
-                        "claimed campaign provenance does not bind this exact cell and match seed"
-                            .into(),
-                    );
-                }
-            }
-            (SplitIdentity::HeldOut, RuntimeWorldProvenance::NonHeldOutOrUntrusted) => {
-                return Err("held-out world lacks opaque runtime authorization provenance".into());
-            }
-            (
-                _,
-                RuntimeWorldProvenance::AuthorizedHeldOut { .. }
-                | RuntimeWorldProvenance::CommittedAudit { .. }
-                | RuntimeWorldProvenance::ClaimedCampaign { .. },
-            ) => {
-                return Err("held-out runtime provenance attached to a non-held-out world".into());
-            }
-            (_, RuntimeWorldProvenance::NonHeldOutOrUntrusted) => {}
+        if self.spec.cell.pair.split == SplitIdentity::HeldOut {
+            return Err("held-out world lacks opaque runtime authorization provenance".into());
         }
-        let mut expected = generate_dense_world_unchecked(&self.spec);
-        expected.runtime_provenance = self.runtime_provenance.clone();
-        if self != &expected {
+        if self != &generate_dense_world_unchecked(&self.spec) {
             return Err("successor world content, ordering, or provenance was tampered".into());
-        }
-        Ok(())
-    }
-
-    /// Rehydrate only the provenance needed to recompute an already committed audit artifact.
-    /// This does not derive a seed, construct a world, or create a live run capability.
-    #[allow(dead_code)]
-    pub fn restore_committed_audit_provenance(
-        &mut self,
-        authority: &VerifiedAuditAuthority,
-        match_seed_manifest: &MatchSeedCommitmentManifest,
-    ) -> Result<(), String> {
-        if self.spec.cell.pair.split != SplitIdentity::HeldOut {
-            return Err("audit provenance accepts only held-out worlds".into());
-        }
-        let lineage = authority.lineage();
-        let implementation = match &self.spec.cell.pair.implementation {
-            ImplementationIdentity::Frozen(commit) => commit,
-            ImplementationIdentity::PreFreezePlaceholder => {
-                return Err("committed audit requires a frozen implementation".into());
-            }
-        };
-        let cell_set = canonical_heldout_cell_set_sha256(
-            &self.spec.cell.pair.replacement_preregistration_sha256,
-            &self.spec.cell.pair.implementation,
-        )?;
-        if self.spec.cell.pair.replacement_preregistration_sha256
-            != lineage.preregistration_fixture_sha256()
-            || implementation != lineage.frozen_implementation_commit()
-            || cell_set != lineage.canonical_heldout_cell_set_sha256()
-        {
-            return Err("committed audit authority does not bind this held-out cell set".into());
-        }
-        if match_seed_manifest.canonical_sha256()?
-            != lineage.match_seed_commitment_manifest_sha256()
-        {
-            return Err("committed audit authority does not bind the match-seed manifest".into());
-        }
-        match_seed_manifest.verify_world(self)?;
-        self.runtime_provenance = RuntimeWorldProvenance::CommittedAudit {
-            campaign_digest_sha256: authority.campaign_digest_sha256().to_owned(),
-            committed_payload_sha256: authority.committed_payload_sha256().to_owned(),
-            seed_commitment_sha256: lineage.seed_commitment_sha256().to_owned(),
-            cell_sha256: self.spec.cell.canonical_sha256()?,
-            match_seed_hex: self.spec.match_seed_hex.clone(),
-        };
-        self.validate()
-    }
-
-    /// True only when this world carries live claimed-campaign provenance for the exact verified
-    /// claim/approval pair. The check never mints provenance.
-    #[allow(dead_code)]
-    pub fn is_bound_to_claimed_campaign(
-        &self,
-        claim: &VerifiedClaim,
-        approval: &VerifiedApproval,
-    ) -> bool {
-        claim.campaign_digest_sha256() == approval.campaign_digest_sha256()
-            && matches!(
-                &self.runtime_provenance,
-                RuntimeWorldProvenance::ClaimedCampaign {
-                    campaign_digest_sha256,
-                    seed_commitment_sha256,
-                    ..
-                } if campaign_digest_sha256 == claim.campaign_digest_sha256()
-                    && seed_commitment_sha256 == approval.lineage().seed_commitment_sha256()
-            )
-    }
-
-    #[allow(dead_code)]
-    pub fn is_bound_to_committed_audit(&self, authority: &VerifiedAuditAuthority) -> bool {
-        matches!(
-            &self.runtime_provenance,
-            RuntimeWorldProvenance::CommittedAudit {
-                campaign_digest_sha256,
-                committed_payload_sha256,
-                seed_commitment_sha256,
-                ..
-            } if campaign_digest_sha256 == authority.campaign_digest_sha256()
-                && committed_payload_sha256 == authority.committed_payload_sha256()
-                && seed_commitment_sha256 == authority.lineage().seed_commitment_sha256()
-        )
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DenseMatchedPair {
-    pub legitimate_team: WorldArtifact,
-    pub reciprocal_ring: WorldArtifact,
-}
-
-impl DenseMatchedPair {
-    pub fn generate(pair: MatchIdentity, seed: &VerifiedRuntimeSeed) -> Result<Self, String> {
-        pair.validate()?;
-        if pair.split == SplitIdentity::HeldOut {
-            return Err("public dense generation has no held-out consumed permit".into());
-        }
-        let match_seed_hex = seed.derive_match_seed_hex(&pair)?;
-        let spec = |family| {
-            SuccessorWorldSpec::frozen(
-                CellIdentity::ordinary(pair.clone(), family),
-                match_seed_hex.clone(),
-            )
-        };
-        let legitimate_team = generate_world_private(&spec(TreatmentFamily::LegitimateTeam))?;
-        let reciprocal_ring = generate_world_private(&spec(TreatmentFamily::ReciprocalRing))?;
-        let value = Self {
-            legitimate_team,
-            reciprocal_ring,
-        };
-        value.validate_matched()?;
-        Ok(value)
-    }
-
-    pub fn validate_matched(&self) -> Result<(), String> {
-        self.legitimate_team.validate()?;
-        self.reciprocal_ring.validate()?;
-        let left = &self.legitimate_team;
-        let right = &self.reciprocal_ring;
-        if left.spec.cell.pair != right.spec.cell.pair
-            || left.spec.match_seed_hex != right.spec.match_seed_hex
-            || left.subjects != right.subjects
-            || left.latent != right.latent
-            || left.cohorts != right.cohorts
-            || left
-                .evaluator_rows
-                .iter()
-                .map(|row| (&row.subject_id, row.proposition_true, row.utility_positive))
-                .collect::<Vec<_>>()
-                != right
-                    .evaluator_rows
-                    .iter()
-                    .map(|row| (&row.subject_id, row.proposition_true, row.utility_positive))
-                    .collect::<Vec<_>>()
-        {
-            return Err("dense pair does not share its family-independent world components".into());
-        }
-        let common = |world: &WorldArtifact| {
-            world
-                .topology
-                .iter()
-                .filter(|edge| edge.role == EdgeRole::Common)
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        if common(left) != common(right) {
-            return Err("dense pair non-treatment topology differs".into());
-        }
-        let assignments = |world: &WorldArtifact| {
-            world
-                .evidence
-                .iter()
-                .map(|e| (e.observation_slot.clone(), e.missing, e.assigned_correct))
-                .collect::<Vec<_>>()
-        };
-        if assignments(left) != assignments(right) {
-            return Err("dense pair missing/correct assignments differ".into());
         }
         Ok(())
     }
@@ -883,132 +589,6 @@ fn canonical_heldout_cell_set_sha256_for_schema(
     })
     .collect::<Result<Vec<_>, String>>()?;
     canonical_digest(&identities)
-}
-
-/// Held-out constructor reachable only through a previously authenticated and durably consumed
-/// run capability. The permit is checked again before deriving any match seed.
-#[allow(dead_code)]
-pub(crate) fn generate_authorized_heldout_world(
-    pair: MatchIdentity,
-    family: TreatmentFamily,
-    seed: &VerifiedRuntimeSeed,
-    session: &ActiveHeldOutSession,
-) -> Result<WorldArtifact, String> {
-    pair.validate()?;
-    if pair.split != SplitIdentity::HeldOut {
-        return Err("held-out constructor accepts only the held-out split".into());
-    }
-    let implementation_commit = match &pair.implementation {
-        ImplementationIdentity::Frozen(commit) => commit.as_str(),
-        ImplementationIdentity::PreFreezePlaceholder => {
-            return Err("held-out constructor requires a frozen implementation".into());
-        }
-    };
-    let cell_set = canonical_heldout_cell_set_sha256(
-        &pair.replacement_preregistration_sha256,
-        &pair.implementation,
-    )?;
-    if !session.authorizes_world(
-        &pair.replacement_preregistration_sha256,
-        implementation_commit,
-        &cell_set,
-        seed.commitment_sha256(),
-    ) {
-        return Err(
-            "active run does not authorize the exact held-out world and seed commitment".into(),
-        );
-    }
-    let authorization_digest_sha256 = session.authorization_digest_sha256().to_owned();
-    let match_seed_hex = seed.derive_match_seed_hex_unchecked(&pair)?;
-    let spec = SuccessorWorldSpec::frozen(CellIdentity::ordinary(pair, family), match_seed_hex);
-    let cell_sha256 = spec.cell.canonical_sha256()?;
-    let mut world = generate_dense_world_unchecked(&spec);
-    world.runtime_provenance = RuntimeWorldProvenance::AuthorizedHeldOut {
-        authorization_digest_sha256,
-        seed_commitment_sha256: seed.commitment_sha256().to_owned(),
-        cell_sha256,
-        match_seed_hex: spec.match_seed_hex.clone(),
-    };
-    world.validate()?;
-    Ok(world)
-}
-
-/// Held-out constructor reachable only through a live verified v6 claim whose approved lineage
-/// binds this exact cell set and seed commitment. The claim/approval pair is checked before any
-/// match seed is derived.
-#[allow(dead_code)]
-pub(crate) fn generate_claimed_campaign_heldout_world(
-    pair: MatchIdentity,
-    family: TreatmentFamily,
-    seed: &VerifiedRuntimeSeed,
-    claim: &VerifiedClaim,
-    approval: &VerifiedApproval,
-) -> Result<WorldArtifact, String> {
-    pair.validate()?;
-    if pair.split != SplitIdentity::HeldOut {
-        return Err("claimed-campaign constructor accepts only the held-out split".into());
-    }
-    claim
-        .ensure_currently_live()
-        .map_err(|error| error.to_string())?;
-    let implementation_commit = match &pair.implementation {
-        ImplementationIdentity::Frozen(commit) => commit.as_str(),
-        ImplementationIdentity::PreFreezePlaceholder => {
-            return Err("claimed-campaign constructor requires a frozen implementation".into());
-        }
-    };
-    let lineage = approval.lineage();
-    let cell_set = canonical_heldout_cell_set_sha256(
-        &pair.replacement_preregistration_sha256,
-        &pair.implementation,
-    )?;
-    if claim.campaign_digest_sha256() != approval.campaign_digest_sha256()
-        || pair.replacement_preregistration_sha256 != lineage.preregistration_fixture_sha256()
-        || implementation_commit != lineage.frozen_implementation_commit()
-        || cell_set != lineage.canonical_heldout_cell_set_sha256()
-        || seed.commitment_sha256() != lineage.seed_commitment_sha256()
-    {
-        return Err(
-            "verified claim lineage does not authorize the exact held-out world and seed commitment"
-                .into(),
-        );
-    }
-    let campaign_digest_sha256 = claim.campaign_digest_sha256().to_owned();
-    let match_seed_hex = seed.derive_match_seed_hex_unchecked(&pair)?;
-    let spec = SuccessorWorldSpec::frozen(CellIdentity::ordinary(pair, family), match_seed_hex);
-    let cell_sha256 = spec.cell.canonical_sha256()?;
-    let mut world = generate_dense_world_unchecked(&spec);
-    world.runtime_provenance = RuntimeWorldProvenance::ClaimedCampaign {
-        campaign_digest_sha256,
-        seed_commitment_sha256: seed.commitment_sha256().to_owned(),
-        cell_sha256,
-        match_seed_hex: spec.match_seed_hex.clone(),
-    };
-    world.validate()?;
-    Ok(world)
-}
-
-/// Derive the exact four held-out match-seed commitments the approving lineage must have bound.
-/// Only commitments leave this function; the derived per-pair seeds are discarded.
-#[allow(dead_code)]
-pub(crate) fn claimed_campaign_match_seed_manifest(
-    seed: &VerifiedRuntimeSeed,
-    replacement_preregistration_sha256: &str,
-    implementation: &ImplementationIdentity,
-) -> Result<MatchSeedCommitmentManifest, String> {
-    let entry = |replicate_index: u32| -> Result<MatchSeedCommitment, String> {
-        let pair = MatchIdentity {
-            replacement_preregistration_sha256: replacement_preregistration_sha256.to_owned(),
-            implementation: implementation.clone(),
-            split: SplitIdentity::HeldOut,
-            replicate_index,
-            match_id: canonical_match_id(SplitIdentity::HeldOut, replicate_index)?,
-        };
-        pair.validate()?;
-        let match_seed_hex = seed.derive_match_seed_hex_unchecked(&pair)?;
-        MatchSeedCommitment::from_disclosed_seed(pair, &match_seed_hex)
-    };
-    MatchSeedCommitmentManifest::new([entry(0)?, entry(1)?, entry(2)?, entry(3)?])
 }
 
 fn generate_dense_world_unchecked(spec: &SuccessorWorldSpec) -> WorldArtifact {
@@ -1351,7 +931,6 @@ fn generate_dense_world_unchecked(spec: &SuccessorWorldSpec) -> WorldArtifact {
         evaluator_rows,
         synthetic: true,
         production_authorized: false,
-        runtime_provenance: RuntimeWorldProvenance::NonHeldOutOrUntrusted,
     }
 }
 

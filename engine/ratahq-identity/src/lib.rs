@@ -48,15 +48,6 @@
 //!   issuer, and canonicalization version are that operator's declaration, never a per-login
 //!   input, and the tenant a `tenant`-scoped namespace uses is the register's own resolved
 //!   owning tenant.
-//! - **Uncertainty cannot multiply portable influence.**
-//!   [`person::PortableInfluenceEligibility`] has no public constructor and no `Deserialize`,
-//!   AND neither does its sole input: [`person::PersonRecord`] has `pub(crate)` fields, no
-//!   public constructor, and no `Deserialize`, and the predicate that reads it is
-//!   `pub(crate)`. The single public mint is
-//!   [`register::IdentityRegister::influence_eligibility`], which reads a person the register
-//!   itself holds. Provisional, suspected duplicate, contested, non-current control, a
-//!   non-active participation epoch, and an unknown subject each refuse with their own reason
-//!   class.
 //! - **Invalid lifecycle transitions do not exist.** [`membership::next_membership_state`]
 //!   and [`membership::next_binding_state`] are total functions over the card's tables; an
 //!   edge that is not in the table returns `None` and the command refuses. A binding
@@ -214,7 +205,7 @@ pub use membership::{
 };
 pub use person::{
     ControlState, ParticipationEpochRecord, ParticipationEpochStatus, PersonDisposition,
-    PersonRecord, PortableInfluenceEligibility, ResolutionState, UncertaintyState,
+    PersonRecord, ResolutionState, UncertaintyState,
 };
 pub use register::{
     CeremonyBranch, CeremonyRecord, CreateOrBindRequest, DuplicateRiskDecision, IdentityRegister,

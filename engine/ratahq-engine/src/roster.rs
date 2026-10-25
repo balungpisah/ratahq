@@ -179,10 +179,6 @@ impl CanonicalControlAuthority {
         }
         .dispositions(requested)
     }
-
-    pub fn installed_snapshot(&self) -> Option<&ControlAuthoritySnapshot> {
-        self.installed.as_ref()
-    }
 }
 
 fn control_refusal(reason: &str) -> EngineError {

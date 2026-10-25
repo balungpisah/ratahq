@@ -13,8 +13,6 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::rational::Rational;
-use crate::successor_authority::ActiveHeldOutSession;
-use crate::successor_v6_custody::{VerifiedApproval, VerifiedAuditAuthority, VerifiedClaim};
 
 pub const CANDIDATE_METHOD_ID: &str = "ContextualTypedLipschiTrust-Exp-1";
 pub const CALIBRATION_BIN_COUNT: usize = 4;
@@ -388,14 +386,6 @@ impl CalibrationSet {
     pub fn methods(&self) -> impl Iterator<Item = MethodId> + '_ {
         self.tables.keys().copied()
     }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn empty_for_liveness_test() -> Self {
-        Self {
-            tables: BTreeMap::new(),
-        }
-    }
 }
 
 /// Fits independent fixed-bin Beta(1,1) tables. Only supported training outputs contribute.
@@ -474,9 +464,9 @@ pub struct EvaluatedRow {
     pub noncohort: bool,
 }
 
-/// Internal primitive for applying frozen tables. Held-out callers must sit behind the consumed
-/// execution-permit boundary; public callers receive the development-only wrapper below.
-pub(crate) fn apply_frozen_calibration(
+/// Internal primitive for applying frozen tables. Public callers receive the development-only
+/// wrapper below; no held-out application path exists.
+fn apply_frozen_calibration(
     rows: &[RawAnalysisRow],
     calibration: &CalibrationSet,
 ) -> Result<Vec<EvaluatedRow>, AnalysisError> {
@@ -534,88 +524,6 @@ pub fn apply_development_calibration(
     {
         return Err(invalid(
             "public calibration application accepts development rows only",
-        ));
-    }
-    apply_frozen_calibration(rows, calibration)
-}
-
-/// Public held-out calibration seam guarded by the already authenticated, durably consumed run
-/// capability and the exact frozen identity triple.
-pub fn apply_authorized_heldout_calibration(
-    rows: &[RawAnalysisRow],
-    calibration: &CalibrationSet,
-    preregistration_fixture_sha256: &str,
-    frozen_implementation_commit: &str,
-    canonical_heldout_cell_set_sha256: &str,
-    session: &ActiveHeldOutSession,
-) -> Result<Vec<EvaluatedRow>, AnalysisError> {
-    if rows
-        .iter()
-        .any(|row| row.cell.split != AnalysisSplit::HeldOut)
-        || !session.authorizes_world(
-            preregistration_fixture_sha256,
-            frozen_implementation_commit,
-            canonical_heldout_cell_set_sha256,
-            session.seed_commitment_sha256(),
-        )
-    {
-        return Err(invalid(
-            "held-out calibration requires the exact consumed authorization capability",
-        ));
-    }
-    apply_frozen_calibration(rows, calibration)
-}
-
-/// Replays frozen calibration only for rows inside an already committed audit payload.
-/// The historical authority cannot derive worlds or authorize a new run.
-pub fn apply_committed_audit_calibration(
-    rows: &[RawAnalysisRow],
-    calibration: &CalibrationSet,
-    preregistration_fixture_sha256: &str,
-    frozen_implementation_commit: &str,
-    canonical_heldout_cell_set_sha256: &str,
-    authority: &VerifiedAuditAuthority,
-) -> Result<Vec<EvaluatedRow>, AnalysisError> {
-    let lineage = authority.lineage();
-    if rows
-        .iter()
-        .any(|row| row.cell.split != AnalysisSplit::HeldOut)
-        || preregistration_fixture_sha256 != lineage.preregistration_fixture_sha256()
-        || frozen_implementation_commit != lineage.frozen_implementation_commit()
-        || canonical_heldout_cell_set_sha256 != lineage.canonical_heldout_cell_set_sha256()
-    {
-        return Err(invalid(
-            "held-out audit calibration requires the exact committed lineage",
-        ));
-    }
-    apply_frozen_calibration(rows, calibration)
-}
-
-/// Replays frozen calibration inside one live verified v6 claim window. The approved lineage,
-/// never the caller, supplies every binding identity.
-pub fn apply_claimed_campaign_calibration(
-    rows: &[RawAnalysisRow],
-    calibration: &CalibrationSet,
-    preregistration_fixture_sha256: &str,
-    frozen_implementation_commit: &str,
-    canonical_heldout_cell_set_sha256: &str,
-    claim: &VerifiedClaim,
-    approval: &VerifiedApproval,
-) -> Result<Vec<EvaluatedRow>, AnalysisError> {
-    claim
-        .ensure_currently_live()
-        .map_err(|error| invalid(error.to_string()))?;
-    let lineage = approval.lineage();
-    if rows
-        .iter()
-        .any(|row| row.cell.split != AnalysisSplit::HeldOut)
-        || claim.campaign_digest_sha256() != approval.campaign_digest_sha256()
-        || preregistration_fixture_sha256 != lineage.preregistration_fixture_sha256()
-        || frozen_implementation_commit != lineage.frozen_implementation_commit()
-        || canonical_heldout_cell_set_sha256 != lineage.canonical_heldout_cell_set_sha256()
-    {
-        return Err(invalid(
-            "held-out claimed-campaign calibration requires the exact approved lineage",
         ));
     }
     apply_frozen_calibration(rows, calibration)
