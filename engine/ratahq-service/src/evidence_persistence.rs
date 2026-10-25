@@ -1472,8 +1472,11 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
 
     /// The tenant stream is gapless and append-only and this handle's view was reconciled at
     /// `observed_tenant_evidence_revision`, so when the only event past that water is exactly
-    /// `expected`, durable truth is the reconciled view plus this one write. Returns the new
-    /// water in that case and `None` whenever any other writer appended to the partition.
+    /// `expected`, durable truth is the reconciled view plus this one write. The verified
+    /// `tenant_journal_high_water` then confirms the stream beneath the new water is still
+    /// gapless: a deleted earlier event lowers the row count under the same maximum, and a
+    /// concurrent append pushes the water past this write. Returns the new water in that
+    /// case and `None` whenever anything else happened to the partition.
     async fn sole_journal_delta(
         &self,
         expected: &StoreEvent,
@@ -1490,7 +1493,16 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
             )
             .await?;
         Ok(match delta.as_slice() {
-            [only] if only.tenant_sequence == next && &only.record.event == expected => Some(next),
+            [only] if only.tenant_sequence == next && &only.record.event == expected => {
+                match self
+                    .store
+                    .tenant_journal_high_water(self.tenant_id.as_str())
+                    .await
+                {
+                    Ok(high_water) if high_water == next => Some(next),
+                    _ => None,
+                }
+            }
             _ => None,
         })
     }
@@ -8838,9 +8850,11 @@ mod tests {
                 .unwrap(),
             LifecycleStatus::Disputed
         );
+        // Each confirmed write runs exactly one verified journal probe; a full stable
+        // rebuild costs at least two high-water calls plus the whole-ledger lists.
         assert_eq!(
             store.high_water_calls.load(Ordering::SeqCst),
-            high_water_calls,
+            high_water_calls + 6,
             "a sole-writer admit or transition must not rebuild the tenant ledger"
         );
         assert!(!ledger.is_poisoned());
