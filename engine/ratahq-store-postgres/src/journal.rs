@@ -187,7 +187,8 @@ impl PostgresStore {
     ) -> Result<u64, StoreError> {
         // One aggregate probe over the tenant stream's unique index: row count equals the
         // high water if and only if that tenant's stream is gapless from 1, and neither
-        // events nor other tenants' rows are ever touched.
+        // events nor other tenants' rows are ever touched. The COUNT visits every index
+        // entry of the tenant stream, so read-path staleness checks use the MAX-only head.
         let row: (i64, Option<i64>) = sqlx::query_as(
             r#"SELECT COUNT(*), MAX(tenant_sequence) FROM journal WHERE tenant_id = $1"#,
         )

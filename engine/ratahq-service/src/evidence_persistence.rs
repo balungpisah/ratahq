@@ -2087,11 +2087,12 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
     ) -> Result<Vec<DerivationLedgerRecord>, EvidencePersistenceError> {
         self.require_usable()?;
         for _ in 0..3 {
-            // Stability guard on the tenant stream's high water: the stream is gapless
-            // and append-only, so equal waters mean the identical tenant history.
+            // Stability guard on the unverified tenant head: the tenant stream is
+            // append-only, so equal heads mean the identical tenant history. The loaded
+            // journal witnesses below are checked gapless from 1 by the rebuild.
             let before = self
                 .store
-                .tenant_journal_high_water(self.tenant_id.as_str())
+                .tenant_journal_head(self.tenant_id.as_str())
                 .await?;
             let records = self
                 .store
@@ -2121,7 +2122,7 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
             if before
                 != self
                     .store
-                    .tenant_journal_high_water(self.tenant_id.as_str())
+                    .tenant_journal_head(self.tenant_id.as_str())
                     .await?
             {
                 continue;
@@ -3233,7 +3234,9 @@ where
     ))
 }
 
-/// Reuse a tenant's authenticated cut only while its gapless journal revision is unchanged.
+/// Reuse a tenant's authenticated cut only while its tenant journal head is unchanged. The
+/// stream is append-only, so an equal head means the cut still describes the current tenant
+/// history; every refresh opens a new cut through the verified gapless probe and witness replay.
 pub(crate) async fn open_authenticated_derivation_cut_cached<S, F>(
     store: &S,
     cache: &DerivationCutCache,
@@ -3245,14 +3248,14 @@ where
     S: EvidenceV2Store,
     F: FnOnce(&[u8]) -> String,
 {
-    let high_water = store.tenant_journal_high_water(tenant_id.as_str()).await?;
+    let head = store.tenant_journal_head(tenant_id.as_str()).await?;
     {
         let entries = cache
             .entries
             .lock()
             .map_err(|_| corrupt("authenticated derivation cut cache lock poisoned".to_owned()))?;
         if let Some(cached) = entries.get(tenant_id)
-            && cached.tenant_evidence_revision == high_water
+            && cached.tenant_evidence_revision == head
         {
             return Ok(Arc::clone(cached));
         }
@@ -3719,6 +3722,7 @@ mod tests {
         inner: InMemoryStore,
         list_calls: Arc<AtomicUsize>,
         high_water_calls: Arc<AtomicUsize>,
+        head_calls: Arc<AtomicUsize>,
         fail_list_records: bool,
         fail_erasure: bool,
         stale_roster_read: bool,
@@ -3742,6 +3746,7 @@ mod tests {
                 inner,
                 list_calls: Arc::new(AtomicUsize::new(0)),
                 high_water_calls: Arc::new(AtomicUsize::new(0)),
+                head_calls: Arc::new(AtomicUsize::new(0)),
                 fail_list_records: false,
                 fail_erasure: false,
                 stale_roster_read: false,
@@ -4132,6 +4137,7 @@ mod tests {
         }
 
         async fn tenant_journal_head(&self, tenant_id: &str) -> Result<u64, StoreError> {
+            self.head_calls.fetch_add(1, Ordering::SeqCst);
             self.inner.tenant_journal_head(tenant_id).await
         }
     }
@@ -6262,6 +6268,11 @@ mod tests {
                 .await,
             Err(EvidencePersistenceError::CorruptLedger { .. })
         ));
+        assert!(matches!(
+            ledger.derivation_records().await,
+            Err(EvidencePersistenceError::CorruptLedger { reason })
+                if reason.contains("not gapless")
+        ));
     }
 
     /// W-G: a state manifest is authenticated under the tenant's governor key before any
@@ -8188,6 +8199,7 @@ mod tests {
         );
         assert_eq!(first.records[0].record.record_ref(), event_ref("event-1"));
         let high_water_calls = store.high_water_calls.load(Ordering::SeqCst);
+        let head_calls = store.head_calls.load(Ordering::SeqCst);
         let hit =
             open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), |_| {
                 panic!("cache hit signed")
@@ -8198,8 +8210,9 @@ mod tests {
         assert_eq!(store.list_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             store.high_water_calls.load(Ordering::SeqCst),
-            high_water_calls + 1
+            high_water_calls
         );
+        assert_eq!(store.head_calls.load(Ordering::SeqCst), head_calls + 1);
 
         let (wire, signature) =
             signed_event_wire("event-2", "actor-1", "idem-2", "fact-2", &signing);
@@ -8567,13 +8580,16 @@ mod tests {
             .remove_journal_record_for_test(first_journal[0].record.sequence)
             .unwrap();
         let list_calls = store.list_calls.load(Ordering::SeqCst);
+        let cold = DerivationCutCache::default();
         assert!(matches!(
-            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), |_| panic!(
+            open_authenticated_derivation_cut_cached(&store, &cold, &keys, &tenant(), |_| panic!(
                 "journal gap signed"
             ),)
             .await,
-            Err(EvidencePersistenceError::CorruptLedger { .. })
+            Err(EvidencePersistenceError::CorruptLedger { reason })
+                if reason.contains("not gapless")
         ));
         assert_eq!(store.list_calls.load(Ordering::SeqCst), list_calls);
+        assert!(cold.entries.lock().unwrap().is_empty());
     }
 }
