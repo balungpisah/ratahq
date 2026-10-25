@@ -34,4 +34,4 @@ No preregistered successor held-out cell has been executed and no successor resu
 
 ## Verification
 
-`scripts/test_standing_comparator_readiness.sh` checks all 29 leaf gates, 41 Rust tests, warning-denied Clippy, the exact commit/fixture binding, both digests, absence of a successor report and production authorization, OKF/index coverage and diff hygiene. It validates the preregistration but contains no successor outcome execution path.
+`scripts/test_standing_comparator_readiness.sh` checks all 29 leaf gates, 41 Rust tests, warning-denied Clippy, the exact commit/fixture binding, both digests, absence of a successor report and production authorization, OKF/index coverage and diff hygiene. It validates the preregistration but contains no successor outcome execution path. Retired 2026-10-26: that script and the successor Rust code were removed as dead code; the frozen fixtures remain.

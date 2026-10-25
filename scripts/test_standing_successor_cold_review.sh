@@ -24,9 +24,6 @@ python3 "$gate_check" --status \
   gates/standing-successor-cold-review/leaf-protocol-audit.md >"$test_root/leaves.out"
 grep -Fq 'ALL MET (14 met)' "$test_root/leaves.out"
 
-bash scripts/test_standing_comparator_readiness.sh >"$test_root/readiness.out"
-grep -Fq 'ALL_STANDING_COMPARATOR_READINESS_GATES_OK' "$test_root/readiness.out"
-
 python3 scripts/okf_lint.py knowledge --check-index-coverage >"$test_root/okf.out"
 grep -Fq 'OKF 0.2 VALID' "$test_root/okf.out"
 grep -Fq 'INDEX COVERAGE: complete' "$test_root/okf.out"

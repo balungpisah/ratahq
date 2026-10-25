@@ -57,12 +57,8 @@ fi
 # construction, the first-party control roster counterexample, receipt-based
 # control-evidence admission, and the end-to-end consumer pipeline.
 #
-# Deliberately EXCLUDED, with reasons:
-#   --test successor_runner_contract : exceeds 10 minutes on this machine (it
-#       walks nine methods across sixty targets). Covered by its own programme
-#       gates, not by a fast readiness gate.
-# Excluding them means this gate does NOT evidence those suites. That is stated
-# in the evidence object's limitations rather than papered over here.
+# The other experiment suites are not evidenced by this gate; scripts/test_all_gates.sh
+# runs the whole crate.
 # ---------------------------------------------------------------------------
 echo "--- experiments contract suites (representative fast subset) ---"
 cargo test --locked --manifest-path "$experiment_manifest" \

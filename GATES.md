@@ -534,6 +534,7 @@ An external dependency never excuses leaving safe local preparation undone insid
   CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-comparator-readiness/node-integration.md
   EXPECT: /ALL MET/
   EVIDENCE: All six integration gates close. Focused aggregate `ALL_STANDING_COMPARATOR_READINESS_GATES_OK` and historical aggregate `ALL_STANDING_PROPAGATION_GATES_OK` pass. Pre-result freeze `89658b3797c4587da0fc0e6294c0e92ecfff7ab2` and readiness-evidence baseline `b290be1539e4bee138703095a7b873a59ab51a60` preserve exact chronology, digests, no-result scans, 41 tests and the no-production boundary.
+ABANDON: G96 Retired 2026-10-26: the dead successor research code this gate evidences (runner, worlds, v2-v5 preregistration validators and their scripts) was removed; the frozen fixture JSON and review records remain, and git history before this date holds the code.
 
 ## Standing successor independent cold review
 
@@ -573,16 +574,19 @@ An external dependency never excuses leaving safe local preparation undone insid
   CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-replacement/leaf-world-lineage.md
   EXPECT: /ALL MET/
   EVIDENCE: all six world/lineage gates pass with nine focused tests across all five families. Dense pairs prove identical nontreatment material, the tracked plan contains only a commitment, runtime seed material is redacted/nonserializable/zeroized, and ordinary/control tampering refuses.
+ABANDON: G103 Retired 2026-10-26: the dead successor research code this gate evidences (runner, worlds, v2-v5 preregistration validators and their scripts) was removed; the frozen fixture JSON and review records remain, and git history before this date holds the code.
 
 - [x] G104: One typed nine-method runner and strict quarantined report execute training/development coordinates only in tests and enforce exact work/resource limits.
   CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-replacement/leaf-runner-report.md
   EXPECT: /ALL MET/
   EVIDENCE: all six runner gates and four resource-hardening gates pass. The exact 20 Training + 20 Development census emits 21,600 rows through one nine-method path, report/cell mutations refuse, path work is capped, and public/test held-out execution refuses.
+ABANDON: G104 Retired 2026-10-26: the dead successor research code this gate evidences (runner, worlds, v2-v5 preregistration validators and their scripts) was removed; the frozen fixture JSON and review records remain, and git history before this date holds the code.
 
 - [x] G105: A replacement preregistration binds the complete implementation before secret reveal, all rejected-review findings are re-audited, and held-out execution stays blocked pending independent custody/review.
   CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-replacement/node-integration.md
   EXPECT: /ALL MET/
   EVIDENCE: all six integration gates pass. Exact target `ae3bf0c…` received three isolated reviews; all reject execution. The consolidated 6 Blocker, 4 Major, 1 Minor and 4 Note register expires v3 before reveal, preserves the concealed commitment and orders a new additive repair. No held-out or production authority exists.
+ABANDON: G105 Retired 2026-10-26: the dead successor research code this gate evidences (runner, worlds, v2-v5 preregistration validators and their scripts) was removed; the frozen fixture JSON and review records remain, and git history before this date holds the code.
 
 ## Standing successor v4 authorization and provenance repair
 
@@ -596,11 +600,13 @@ ABANDON: G106 Retired 2026-10-26: the dead v5/v6 held-out execution code this ga
   CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-v4/leaf-provenance-recompute.md
   EXPECT: /ALL MET/
   EVIDENCE: all four provenance gates pass. Analysis reruns every world/view/method before calibration, the v4 fixture supplies the sole exact binding, report validity rebuilds the entire report from exact bundles, and coordinated world/row/report rehash mutations refuse.
+ABANDON: G107 Retired 2026-10-26: the dead successor research code this gate evidences (runner, worlds, v2-v5 preregistration validators and their scripts) was removed; the frozen fixture JSON and review records remain, and git history before this date holds the code.
 
 - [x] G108: Canonical match IDs, full-population dense pairing, an applied evaluator control and descriptive-only thresholds remove the remaining protocol ambiguity.
   CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-v4/leaf-protocol-controls.md
   EXPECT: /ALL MET/
   EVIDENCE: all four protocol gates pass: canonical split/replicate IDs, 60-target dense means with unavailable=`1/2` and support asymmetry, typed non-no-op evaluator joins over unchanged method outputs, and zero-field descriptive-only decision semantics.
+ABANDON: G108 Retired 2026-10-26: the dead successor research code this gate evidences (runner, worlds, v2-v5 preregistration validators and their scripts) was removed; the frozen fixture JSON and review records remain, and git history before this date holds the code.
 
 - [x] G109: Bounded decoding/rational work and immutable v1/v2/v3 evidence close artifact-resource gaps without rewriting history.
   CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-v4/leaf-bounded-artifacts.md
@@ -611,6 +617,7 @@ ABANDON: G106 Retired 2026-10-26: the dead v5/v6 held-out execution code this ga
   CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-v4/node-integration.md
   EXPECT: /ALL MET/
   EVIDENCE: freeze `6b58b7c…` disposes all v3 findings and exact target `41e1694e588b5201e0d8f297f01be4ffdd65eb8e` receives three unanimous refusal reviews. Strongest consolidation is 6 Blocker, 4 Major, 1 Note. V4 expires without seed access, held-out generation, nonce, authorization or result; repair must be additive v5.
+ABANDON: G110 Retired 2026-10-26: the dead successor research code this gate evidences (runner, worlds, v2-v5 preregistration validators and their scripts) was removed; the frozen fixture JSON and review records remain, and git history before this date holds the code.
 
 ## Standing successor v5 sealed-session repair
 
@@ -619,11 +626,13 @@ ABANDON: G106 Retired 2026-10-26: the dead v5/v6 held-out execution code this ga
   EXPECT: /ALL MET/
   EVIDENCE: REFUSED: exact review finds self-derived approval trust, per-nonce rather than campaign-wide single-use, rollbackable ledger custody, macOS path races and finalization expiry.
 ABANDON: G111 Historical refused v5 design; its public executor is permanently fail-closed and additive v6 supersedes it. Retain for audit, never as an active local-development task.
+ABANDON: G111 Retired 2026-10-26: the dead successor research code this gate evidences (runner, worlds, v2-v5 preregistration validators and their scripts) was removed; the frozen fixture JSON and review records remain, and git history before this date holds the code.
 
 - [x] G112: Exact seed-commitment lineage and capability checks close every held-out world/computation bypass.
   CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-v5/leaf-seed-computation.md
   EXPECT: /ALL MET/
   EVIDENCE: S1–S4 all close: verified commitment is retained, held-out provenance is opaque and exact, public lower seams refuse, and adversarial mutations pass without external seed access or held-out instantiation.
+ABANDON: G112 Retired 2026-10-26: the dead successor research code this gate evidences (runner, worlds, v2-v5 preregistration validators and their scripts) was removed; the frozen fixture JSON and review records remain, and git history before this date holds the code.
 
 - [ ] G113: Held-out report validity is session-bound recomputation and evaluator permutation produces a real descriptive control statistic.
   CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-v5/leaf-report-control.md
