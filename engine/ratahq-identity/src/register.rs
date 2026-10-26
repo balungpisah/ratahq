@@ -1764,6 +1764,7 @@ impl IdentityRegister {
     ///
     /// The person and journal counters are preflighted before the case change, so a typed
     /// refusal cannot publish either half of the state-plus-event transaction.
+    #[cfg(test)]
     pub fn open_resolution_case(
         &mut self,
         cap: &RoleCapability,
@@ -1814,6 +1815,7 @@ impl IdentityRegister {
     ///
     /// The person and journal counters are preflighted before the case change, so a typed
     /// refusal cannot publish either half of the state-plus-event transaction.
+    #[cfg(test)]
     pub fn close_resolution_case(
         &mut self,
         cap: &RoleCapability,

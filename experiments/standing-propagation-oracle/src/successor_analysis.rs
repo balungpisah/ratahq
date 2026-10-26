@@ -382,10 +382,6 @@ impl CalibrationSet {
     pub fn table(&self, method: MethodId) -> Option<&MethodCalibration> {
         self.tables.get(&method)
     }
-
-    pub fn methods(&self) -> impl Iterator<Item = MethodId> + '_ {
-        self.tables.keys().copied()
-    }
 }
 
 /// Fits independent fixed-bin Beta(1,1) tables. Only supported training outputs contribute.
