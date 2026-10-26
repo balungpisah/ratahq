@@ -731,6 +731,8 @@ pub enum BusinessEventKind {
     IdentityProviderRouteRegistered,
     IdentityProviderRouteKeysRotated,
     IdentityProviderRouteWithdrawn,
+    IdentityInvitationRedeemed,
+    IdentityInvitationIssued,
 }
 
 impl BusinessEventKind {
@@ -755,6 +757,8 @@ impl BusinessEventKind {
             Self::IdentityProviderRouteRegistered => "identity-provider-route-registered",
             Self::IdentityProviderRouteKeysRotated => "identity-provider-route-keys-rotated",
             Self::IdentityProviderRouteWithdrawn => "identity-provider-route-withdrawn",
+            Self::IdentityInvitationRedeemed => "identity-invitation-redeemed",
+            Self::IdentityInvitationIssued => "identity-invitation-issued",
         }
     }
 }
@@ -908,6 +912,35 @@ pub struct StatusChallengeRecord {
     pub nonce_digest: String,
     pub issued_at_unix_seconds: u64,
     pub expires_at_unix_seconds: u64,
+}
+
+/// Longest absolute lifetime any adapter accepts for one subject session.
+pub const MAX_SUBJECT_SESSION_LIFETIME_SECONDS: u64 = 24 * 60 * 60;
+/// Bytes of the opaque, tamper-evident session anchor the service persists.
+pub const MAX_SUBJECT_SESSION_ANCHOR_BYTES: usize = 4096;
+
+/// One durable end-person session (`docs/plans/end-person-authentication.md` §3, P2).
+///
+/// Keyed by `verifier`, an HMAC-SHA-256 of the raw cookie handle under a service custody key
+/// identified by `verifier_key_version`; the raw handle never reaches a store. `family` is the
+/// membership the session belongs to, so a membership-wide revocation is one statement.
+/// `anchor` is the identity crate's tamper-evident anchor, opaque here.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubjectSessionRecord {
+    pub operator_principal: String,
+    pub verifier: String,
+    pub verifier_key_version: u16,
+    pub family: String,
+    pub application_id: String,
+    pub class: String,
+    pub anchor: Vec<u8>,
+    pub issued_at_unix_seconds: u64,
+    pub last_used_at_unix_seconds: u64,
+    pub idle_timeout_seconds: u64,
+    pub absolute_expires_at_unix_seconds: u64,
+    pub revoked_at_unix_seconds: Option<u64>,
+    pub revocation_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1525,6 +1558,102 @@ pub trait ServiceStateStore: Send + Sync {
             })
         }
     }
+
+    /// Store a new subject session. A duplicate verifier is an `IdempotencyConflict`.
+    fn put_subject_session(
+        &self,
+        operator: &OperatorPrincipal,
+        session: &SubjectSessionRecord,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        async move {
+            let _ = (self, operator, session);
+            Err(StoreError::Backend {
+                reason: "subject sessions are not supported by this store implementation"
+                    .to_owned(),
+            })
+        }
+    }
+
+    /// Read one session by verifier, revoked or not.
+    fn get_subject_session(
+        &self,
+        operator: &OperatorPrincipal,
+        verifier: &str,
+    ) -> impl Future<Output = Result<Option<SubjectSessionRecord>, StoreError>> + Send {
+        async move {
+            let _ = (self, operator, verifier);
+            Err(StoreError::Backend {
+                reason: "subject sessions are not supported by this store implementation"
+                    .to_owned(),
+            })
+        }
+    }
+
+    /// Record a use of a live session. Returns `false` when the session is unknown or revoked.
+    fn touch_subject_session(
+        &self,
+        operator: &OperatorPrincipal,
+        verifier: &str,
+        last_used_at_unix_seconds: u64,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        async move {
+            let _ = (self, operator, verifier, last_used_at_unix_seconds);
+            Err(StoreError::Backend {
+                reason: "subject sessions are not supported by this store implementation"
+                    .to_owned(),
+            })
+        }
+    }
+
+    /// Revoke one live session. Returns `false` when it is unknown or already revoked.
+    fn revoke_subject_session(
+        &self,
+        operator: &OperatorPrincipal,
+        verifier: &str,
+        reason: &str,
+        now_unix_seconds: u64,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        async move {
+            let _ = (self, operator, verifier, reason, now_unix_seconds);
+            Err(StoreError::Backend {
+                reason: "subject sessions are not supported by this store implementation"
+                    .to_owned(),
+            })
+        }
+    }
+
+    /// Revoke every live session of one family. Returns how many were revoked.
+    fn revoke_subject_session_family(
+        &self,
+        operator: &OperatorPrincipal,
+        family: &str,
+        reason: &str,
+        now_unix_seconds: u64,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send {
+        async move {
+            let _ = (self, operator, family, reason, now_unix_seconds);
+            Err(StoreError::Backend {
+                reason: "subject sessions are not supported by this store implementation"
+                    .to_owned(),
+            })
+        }
+    }
+
+    /// Delete sessions whose absolute expiry is before `before_unix_seconds`, at most
+    /// `MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT` per call. Returns how many were deleted.
+    fn purge_subject_sessions(
+        &self,
+        operator: &OperatorPrincipal,
+        before_unix_seconds: u64,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send {
+        async move {
+            let _ = (self, operator, before_unix_seconds);
+            Err(StoreError::Backend {
+                reason: "subject sessions are not supported by this store implementation"
+                    .to_owned(),
+            })
+        }
+    }
 }
 
 /// Domain sub-trait for append-only contribution records and Passport projection reads.
@@ -2123,6 +2252,46 @@ pub fn check_registration_archive(record: &RegistrationArchiveRecord) -> Result<
         if decision.decided_at_unix_seconds < record.filed_at_unix_seconds {
             return refused("registration archive decision predates filing");
         }
+    }
+    Ok(())
+}
+
+/// The gate every adapter applies before storing a subject session.
+pub fn check_subject_session(record: &SubjectSessionRecord) -> Result<(), StoreError> {
+    check_key(&record.operator_principal, "subject session operator")?;
+    check_sha256_hex(&record.verifier, "subject session verifier")?;
+    check_key(&record.family, "subject session family")?;
+    check_key(&record.application_id, "subject session application id")?;
+    check_key(&record.class, "subject session class")?;
+    if record.anchor.is_empty() || record.anchor.len() > MAX_SUBJECT_SESSION_ANCHOR_BYTES {
+        return refused("subject session anchor is out of bounds");
+    }
+    if record.absolute_expires_at_unix_seconds <= record.issued_at_unix_seconds
+        || record.absolute_expires_at_unix_seconds - record.issued_at_unix_seconds
+            > MAX_SUBJECT_SESSION_LIFETIME_SECONDS
+        || record.idle_timeout_seconds == 0
+        || record.idle_timeout_seconds > MAX_SUBJECT_SESSION_LIFETIME_SECONDS
+        || record.last_used_at_unix_seconds < record.issued_at_unix_seconds
+        || record.absolute_expires_at_unix_seconds > i64::MAX as u64
+    {
+        return refused("subject session lifetime is out of bounds");
+    }
+    if let Some(reason) = &record.revocation_reason {
+        check_key(reason, "subject session revocation reason")?;
+    }
+    if record.revoked_at_unix_seconds.is_some() != record.revocation_reason.is_some() {
+        return refused("subject session revocation time and reason must appear together");
+    }
+    Ok(())
+}
+
+fn check_sha256_hex(value: &str, label: &str) -> Result<(), StoreError> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return refused(format!("{label} must be 64 lowercase hex characters"));
     }
     Ok(())
 }

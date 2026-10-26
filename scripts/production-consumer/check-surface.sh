@@ -68,6 +68,12 @@ expected_methods = {
     "/management/identity/applications/{application}/provider-routes/{route}": "get",
     "/management/identity/applications/{application}/provider-routes/{route}/keys": "post",
     "/management/identity/applications/{application}/provider-routes/{route}/withdraw": "post",
+    "/memberships/{handle}/invitations": "post",
+    "/subject/login": "post",
+    "/subject/invitations/redeem": "post",
+    "/subject/login/callback": "get",
+    "/subject/session": "get",
+    "/subject/logout": "post",
 }
 expected = set(expected_methods)
 documented = set(openapi.get("paths", {}))
@@ -101,8 +107,18 @@ for path, method in expected_methods.items():
             f"PRODUCTION_CONSUMER_SURFACE_REFUSED: router method drift: {method.upper()} {path}"
         )
 
-    is_public = path in {"/token", "/registration-status/challenge", "/registration-status"}
-    expected_security = [] if is_public else [{"workloadBearer": []}]
+    is_public = path in {
+        "/token",
+        "/registration-status/challenge",
+        "/registration-status",
+        "/subject/login",
+        "/subject/invitations/redeem",
+        "/subject/login/callback",
+    }
+    if path in {"/subject/session", "/subject/logout"}:
+        expected_security = [{"subjectSession": []}]
+    else:
+        expected_security = [] if is_public else [{"workloadBearer": []}]
     if operation.get("security", []) != expected_security:
         raise SystemExit(
             f"PRODUCTION_CONSUMER_SURFACE_REFUSED: security drift: {method.upper()} {path} "

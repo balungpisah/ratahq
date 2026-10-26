@@ -13,6 +13,7 @@ members = [
     "ratahq-contract",
     "ratahq-consumer-client",
     "ratahq-shell",
+    "ratahq-test-idp",
 ]
 
 [workspace.package]

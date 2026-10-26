@@ -54,5 +54,8 @@ GRANT SELECT, INSERT, DELETE ON TABLE :"ratahq_schema".business_history TO :"rat
 GRANT SELECT, INSERT, UPDATE ON TABLE :"ratahq_schema".business_history_high_water TO :"ratahq_runtime_role";
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE :"ratahq_schema".registration_archives TO :"ratahq_runtime_role";
 GRANT SELECT, INSERT, DELETE ON TABLE :"ratahq_schema".status_challenges TO :"ratahq_runtime_role";
+-- End-person sessions (docs/plans/end-person-authentication.md P2): issued, touched, revoked
+-- and purged by the runtime.
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE :"ratahq_schema".subject_sessions TO :"ratahq_runtime_role";
 GRANT SELECT ON TABLE :"ratahq_schema"._sqlx_migrations TO :"ratahq_runtime_role";
 REVOKE INSERT, UPDATE, DELETE ON TABLE :"ratahq_schema"._sqlx_migrations FROM :"ratahq_runtime_role";

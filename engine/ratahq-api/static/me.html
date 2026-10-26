@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Sign in to see your own RataHQ membership session, or redeem the invitation your application gave you.">
+  <title>RataHQ · your session</title>
+</head>
+<body class="workbench me-surface">
+  <a class="skip-link" href="#main">Skip to your session</a>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/me" aria-label="RataHQ · your session">
+        <svg class="icon brand-mark" viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="2.5" width="15" height="15" rx="3"/><circle cx="10" cy="10" r="2.6" fill="currentColor" stroke="none"/></svg>
+        <span>RataHQ</span>
+      </a>
+    </div>
+  </header>
+  <main id="main" class="layout">
+    <section class="panel" aria-labelledby="me-title">
+      <h1 id="me-title">Your session</h1>
+      <p class="muted">Sign-in goes to the identity provider your application registered.
+        RataHQ shows you only your own membership handle; it never acts for you.</p>
+      <p id="me-outcome" role="status" aria-live="polite"></p>
+      <form id="me-route" class="stack" autocomplete="off">
+        <label>Application <input id="me-application" name="application" required maxlength="128"></label>
+        <label>Provider route <input id="me-route-id" name="route" required maxlength="128" value="primary"></label>
+        <button type="submit" id="me-signin">Sign in</button>
+      </form>
+      <form id="me-redeem" class="stack" autocomplete="off">
+        <label>Invitation from your application <input id="me-invitation" name="invitation" maxlength="48" spellcheck="false"></label>
+        <button type="submit">Redeem invitation and sign in</button>
+      </form>
+      <dl id="me-session" hidden>
+        <dt>Application</dt><dd id="me-session-application"></dd>
+        <dt>Membership handle</dt><dd id="me-session-handle"></dd>
+        <dt>Session class</dt><dd id="me-session-class"></dd>
+        <dt>Ends at the latest</dt><dd id="me-session-expires"></dd>
+      </dl>
+      <button type="button" id="me-logout" hidden>Sign out</button>
+    </section>
+  </main>
+  <script src="/static/me.js"></script>
+</body>
+</html>

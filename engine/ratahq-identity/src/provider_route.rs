@@ -131,6 +131,11 @@ pub struct ProviderRouteConfig {
     pub client_id: String,
     /// The exact registered redirect URI the code flow binds (enforced at code exchange).
     pub redirect_uri: String,
+    /// The provider's authorization endpoint the browser is sent to.
+    pub authorization_endpoint: String,
+    /// The provider's token endpoint. The only URL the service ever sends a request to for
+    /// this route; nothing from a request selects or alters it.
+    pub token_endpoint: String,
     /// `application` or `tenant`. Cross-tenant namespaces are refused.
     pub namespace_scope_kind: NamespaceScopeKind,
     /// Canonicalization version of `sub` within the route's namespace.
@@ -149,6 +154,8 @@ pub struct ProviderRoute {
     issuer: String,
     client_id: String,
     redirect_uri: String,
+    authorization_endpoint: String,
+    token_endpoint: String,
     namespace_scope_kind: NamespaceScopeKind,
     namespace_version: NamespaceVersion,
     canonical_issuer: ProviderIssuer,
@@ -167,6 +174,8 @@ pub(crate) struct StoredProviderRoute {
     issuer: String,
     client_id: String,
     redirect_uri: String,
+    authorization_endpoint: String,
+    token_endpoint: String,
     namespace_scope_kind: NamespaceScopeKind,
     namespace_version: NamespaceVersion,
     canonical_issuer: ProviderIssuer,
@@ -186,6 +195,8 @@ impl StoredProviderRoute {
                 issuer: self.issuer,
                 client_id: self.client_id,
                 redirect_uri: self.redirect_uri,
+                authorization_endpoint: self.authorization_endpoint,
+                token_endpoint: self.token_endpoint,
                 namespace_scope_kind: self.namespace_scope_kind,
                 namespace_version: self.namespace_version,
                 keys: self.keys,
@@ -209,6 +220,12 @@ impl ProviderRoute {
         validate_url("issuer", &config.issuer, false)?;
         validate_text("client id", &config.client_id)?;
         validate_url("redirect URI", &config.redirect_uri, true)?;
+        validate_url(
+            "authorization endpoint",
+            &config.authorization_endpoint,
+            true,
+        )?;
+        validate_url("token endpoint", &config.token_endpoint, true)?;
         if !matches!(
             config.namespace_scope_kind,
             NamespaceScopeKind::Application | NamespaceScopeKind::Tenant
@@ -224,6 +241,8 @@ impl ProviderRoute {
             issuer: config.issuer,
             client_id: config.client_id,
             redirect_uri: config.redirect_uri,
+            authorization_endpoint: config.authorization_endpoint,
+            token_endpoint: config.token_endpoint,
             namespace_scope_kind: config.namespace_scope_kind,
             namespace_version: config.namespace_version,
             canonical_issuer,
@@ -259,6 +278,14 @@ impl ProviderRoute {
 
     pub fn redirect_uri(&self) -> &str {
         &self.redirect_uri
+    }
+
+    pub fn authorization_endpoint(&self) -> &str {
+        &self.authorization_endpoint
+    }
+
+    pub fn token_endpoint(&self) -> &str {
+        &self.token_endpoint
     }
 
     pub fn namespace_scope_kind(&self) -> NamespaceScopeKind {
@@ -380,7 +407,67 @@ fn validate_text(field: &str, value: &str) -> Result<(), IdentityError> {
 
 /// `https`, or `http` only on a loopback host (the local test issuer). No userinfo, query or
 /// fragment; the issuer additionally carries no path query semantics beyond exact equality.
+/// Whether loopback `http` provider URLs are accepted. Only this crate's own tests and
+/// builds with the `loopback-routes` feature (development, the local test IdP) accept them;
+/// `scripts/security/check_release_features.py` refuses the feature in release graphs.
+pub const LOOPBACK_ROUTES_ALLOWED: bool = cfg!(any(test, feature = "loopback-routes"));
+
+/// Whether an IP address is public unicast: not loopback, private, link-local, unique-local,
+/// shared (CGNAT), documentation, benchmarking, unspecified, broadcast or multicast. The
+/// service only ever sends a request to a public token endpoint.
+pub fn is_public_ip(address: std::net::IpAddr) -> bool {
+    match address.to_canonical() {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || a == 0
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 198 && (18..=19).contains(&b))
+                || a >= 240)
+        }
+        std::net::IpAddr::V6(v6) => {
+            let segments = v6.segments();
+            let first = segments[0];
+            // Transition and translation ranges are refused outright: each embeds or relays
+            // to an IPv4 destination (possibly private) that the IPv4 rules would otherwise
+            // never see. IPv4-mapped addresses were already folded to IPv4 above.
+            let ipv4_compatible = segments[..6].iter().all(|segment| *segment == 0);
+            let nat64 = (first == 0x0064 && segments[1] == 0xff9b)
+                && (segments[2..6].iter().all(|segment| *segment == 0) || segments[2] == 0x0001);
+            let six_to_four = first == 0x2002;
+            let teredo = first == 0x2001 && segments[1] == 0x0000;
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || ipv4_compatible
+                || nat64
+                || six_to_four
+                || teredo
+                || (first & 0xfe00) == 0xfc00
+                || (first & 0xffc0) == 0xfe80
+                || (first & 0xffc0) == 0xfec0
+                || first == 0x2001 && segments[1] == 0x0db8)
+        }
+    }
+}
+
 fn validate_url(field: &str, value: &str, path_required: bool) -> Result<(), IdentityError> {
+    validate_url_with(field, value, path_required, LOOPBACK_ROUTES_ALLOWED)
+}
+
+fn validate_url_with(
+    field: &str,
+    value: &str,
+    path_required: bool,
+    loopback_allowed: bool,
+) -> Result<(), IdentityError> {
     validate_text(field, value)?;
     let parsed =
         url::Url::parse(value).map_err(|_| route_error(&format!("{field} is not a URL")))?;
@@ -391,13 +478,27 @@ fn validate_url(field: &str, value: &str, path_required: bool) -> Result<(), Ide
             | Some(url::Host::Ipv6(std::net::Ipv6Addr::LOCALHOST))
     );
     match parsed.scheme() {
-        "https" => {}
-        "http" if loopback => {}
+        "https" if !loopback || loopback_allowed => {}
+        "http" if loopback && loopback_allowed => {}
         _ => {
             return Err(route_error(&format!(
-                "{field} must use https (http only on a loopback host)"
+                "{field} must use https on a public host"
             )));
         }
+    }
+    // An IP-literal host must be public unicast, except loopback where development allows it.
+    let literal = match parsed.host() {
+        Some(url::Host::Ipv4(v4)) => Some(std::net::IpAddr::V4(v4)),
+        Some(url::Host::Ipv6(v6)) => Some(std::net::IpAddr::V6(v6)),
+        _ => None,
+    };
+    if let Some(address) = literal
+        && !is_public_ip(address)
+        && !(loopback && loopback_allowed)
+    {
+        return Err(route_error(&format!(
+            "{field} must not name a non-public address"
+        )));
     }
     if parsed.host().is_none()
         || !parsed.username().is_empty()
@@ -451,6 +552,8 @@ mod tests {
             issuer: "https://issuer.example".to_owned(),
             client_id: "client-1".to_owned(),
             redirect_uri: "https://app.example/me/callback".to_owned(),
+            authorization_endpoint: "https://issuer.example/authorize".to_owned(),
+            token_endpoint: "https://issuer.example/token".to_owned(),
             namespace_scope_kind: NamespaceScopeKind::Application,
             namespace_version: NamespaceVersion::new("v1").unwrap(),
             keys: vec![ed_key("k1")],
@@ -505,9 +608,104 @@ mod tests {
         let mut declared = config();
         declared.redirect_uri = "https://app.example/".to_owned();
         assert!(refused(declared));
+        for endpoint in [
+            "http://idp.example/token",
+            "https://idp.example/token?x=1",
+            "",
+        ] {
+            let mut declared = config();
+            declared.token_endpoint = endpoint.to_owned();
+            assert!(refused(declared), "{endpoint}");
+            let mut declared = config();
+            declared.authorization_endpoint = endpoint.to_owned();
+            assert!(refused(declared), "{endpoint}");
+        }
         let mut loopback = config();
         loopback.issuer = "http://127.0.0.1:8899".to_owned();
         assert!(ProviderRoute::from_config(loopback, tenant()).is_ok());
+    }
+
+    #[test]
+    fn non_public_and_ipv4_embedding_addresses_are_never_public() {
+        for refused in [
+            "::ffff:10.0.0.1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::10.0.0.1",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::8.8.8.8",
+            "64:ff9b:1::1",
+            "2002:0a00:0001::",
+            "2002:0808:0808::1",
+            "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+            "fec0::1",
+            "fe80::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "::1",
+            "::",
+            "ff02::1",
+            "2001:db8::1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.0.1",
+            "127.0.0.1",
+            "0.0.0.0",
+            "255.255.255.255",
+            "224.0.0.1",
+            "192.0.0.8",
+            "198.18.0.1",
+            "203.0.113.5",
+            "240.0.0.1",
+        ] {
+            let address: std::net::IpAddr = refused.parse().unwrap();
+            assert!(!is_public_ip(address), "{refused} must not be public");
+        }
+        for public in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "93.184.216.34",
+            "::ffff:8.8.8.8",
+            "2606:4700:4700::1111",
+            "2001:4860:4860::8888",
+            "2a00:1450:4001:80b::200e",
+        ] {
+            let address: std::net::IpAddr = public.parse().unwrap();
+            assert!(is_public_ip(address), "{public} must be public");
+        }
+    }
+
+    #[test]
+    fn production_validation_refuses_loopback_and_non_public_endpoints() {
+        for endpoint in [
+            "http://127.0.0.1:8899/token",
+            "https://127.0.0.1/token",
+            "https://localhost/token",
+            "https://10.0.0.5/token",
+            "https://192.168.1.1/token",
+            "https://169.254.169.254/latest/meta-data",
+            "https://100.64.0.1/token",
+            "https://[::1]/token",
+            "https://[fe80::1]/token",
+            "https://[fd00::1]/token",
+            "https://0.0.0.0/token",
+        ] {
+            assert!(
+                validate_url_with("token endpoint", endpoint, true, false).is_err(),
+                "{endpoint}"
+            );
+        }
+        assert!(
+            validate_url_with("token endpoint", "https://idp.example/token", true, false).is_ok()
+        );
+        assert!(validate_url_with("token endpoint", "https://8.8.8.8/token", true, false).is_ok());
+        // Development accepts loopback only, never another private range.
+        assert!(
+            validate_url_with("token endpoint", "http://127.0.0.1:1/token", true, true).is_ok()
+        );
+        assert!(validate_url_with("token endpoint", "https://10.0.0.5/token", true, true).is_err());
     }
 
     #[test]

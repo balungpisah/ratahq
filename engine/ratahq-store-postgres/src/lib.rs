@@ -140,6 +140,7 @@ mod registration;
 mod registry;
 mod rows;
 mod service_operations;
+mod subject_sessions;
 mod transaction;
 
 #[cfg(test)]
@@ -495,6 +496,63 @@ impl ServiceStateStore for PostgresStore {
         challenge_id: &str,
     ) -> Result<Option<StatusChallengeRecord>, StoreError> {
         self.get_status_challenge_impl(operator, challenge_id).await
+    }
+
+    async fn put_subject_session(
+        &self,
+        operator: &OperatorPrincipal,
+        session: &ratahq_store::SubjectSessionRecord,
+    ) -> Result<(), StoreError> {
+        self.put_subject_session_impl(operator, session).await
+    }
+
+    async fn get_subject_session(
+        &self,
+        operator: &OperatorPrincipal,
+        verifier: &str,
+    ) -> Result<Option<ratahq_store::SubjectSessionRecord>, StoreError> {
+        self.get_subject_session_impl(operator, verifier).await
+    }
+
+    async fn touch_subject_session(
+        &self,
+        operator: &OperatorPrincipal,
+        verifier: &str,
+        last_used_at_unix_seconds: u64,
+    ) -> Result<bool, StoreError> {
+        self.touch_subject_session_impl(operator, verifier, last_used_at_unix_seconds)
+            .await
+    }
+
+    async fn revoke_subject_session(
+        &self,
+        operator: &OperatorPrincipal,
+        verifier: &str,
+        reason: &str,
+        now_unix_seconds: u64,
+    ) -> Result<bool, StoreError> {
+        self.revoke_subject_session_impl(operator, verifier, reason, now_unix_seconds)
+            .await
+    }
+
+    async fn revoke_subject_session_family(
+        &self,
+        operator: &OperatorPrincipal,
+        family: &str,
+        reason: &str,
+        now_unix_seconds: u64,
+    ) -> Result<u64, StoreError> {
+        self.revoke_subject_session_family_impl(operator, family, reason, now_unix_seconds)
+            .await
+    }
+
+    async fn purge_subject_sessions(
+        &self,
+        operator: &OperatorPrincipal,
+        before_unix_seconds: u64,
+    ) -> Result<u64, StoreError> {
+        self.purge_subject_sessions_impl(operator, before_unix_seconds)
+            .await
     }
 
     async fn get_operation(

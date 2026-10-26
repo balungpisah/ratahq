@@ -185,6 +185,7 @@ pub mod capability;
 pub mod domain;
 pub mod error;
 pub mod event;
+pub mod invitation;
 pub mod membership;
 pub mod person;
 pub mod provider_route;
@@ -205,6 +206,7 @@ pub use error::IdentityError;
 pub use event::{
     DependencyFence, IdentityActor, IdentityActorRole, IdentityEvent, IdentityEventKind,
 };
+pub use invitation::{InvitationRecord, InvitationRedemption, InvitationSecret};
 pub use membership::{
     ApplicationMembershipView, BindingCause, BindingRecord, BindingState, BindingTransition,
     BoundedParticipationStatus, CreationRoute, MembershipRecord, MembershipState,
@@ -228,4 +230,4 @@ pub use register::{
 pub use snapshot::{
     REGISTER_SNAPSHOT_SIGNING_DOMAIN, SealedRegisterSnapshot, SnapshotSigner, SnapshotVerifyingKey,
 };
-pub use subject::{SubjectCapability, SubjectSessionClass};
+pub use subject::{SubjectCapability, SubjectSessionAnchor, SubjectSessionClass};

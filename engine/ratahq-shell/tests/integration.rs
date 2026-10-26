@@ -1757,3 +1757,20 @@ async fn consumer_surface_is_absent_without_demo_routes() {
         "absent consumer never reaches upstream"
     );
 }
+
+/// The end-person surface is not the shell's (P2 review, M3): `/me`, its script and the
+/// subject API live on the dedicated subject host and are served by the API, so the shell
+/// never receives the `__Host-` session cookie and no shell page shares its origin.
+#[tokio::test]
+async fn the_shell_serves_no_end_person_surface() {
+    let fx = fixture(false, true).await;
+    let http = client();
+    for path in ["/me", "/static/me.js", "/api/v1/subject/session"] {
+        let response = http
+            .get(format!("{}{path}", fx.shell_base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 404, "{path}");
+    }
+}

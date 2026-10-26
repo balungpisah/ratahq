@@ -141,6 +141,15 @@
 		reverse_proxy ratahq:8791
 	}
 
+	# First-binding invitations: the application's own workload credential (owner decision 1).
+	@membership_invitation {
+		method POST
+		path_regexp membership_invitation ^/api/v1/memberships/[^/]+/invitations$
+	}
+	handle @membership_invitation {
+		reverse_proxy ratahq:8791
+	}
+
 	handle {
 		respond 404
 	}
@@ -200,6 +209,49 @@
 	handle {
 		header Content-Type "text/html; charset=utf-8"
 		respond "<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Not available here · RataHQ</title><link rel=stylesheet href='/static/app.css'></head><body class=landing><main><section class=hero><div class=hero-copy><h1>Not available here.</h1><p class=lede>This address serves the landing page, join, and console. The workbench stays on the private network.</p><p class=hero-ctas><a class='primary-action aligned-action landing-cta' href='/'>Back to the landing page</a></p></div></section></main></body></html>" 404
+	}
+}
+
+# End-person site (docs/plans/end-person-authentication.md P2 review): /me and the subject
+# sign-in API on their own host, served by the API only. The __Host- session cookie is scoped
+# to this host, so it never reaches the shell and no shell page shares its origin. Register
+# provider routes with redirect_uri https://$SUBJECT_HOST/api/v1/subject/login/callback.
+# Management stays tunnel-only and is not matched here.
+{$SUBJECT_HOST} {
+	request_body {
+		max_size 64KiB
+	}
+	header {
+		-Server
+		Cache-Control "no-store"
+		Referrer-Policy "no-referrer"
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+	}
+
+	@subject_oversized expression `{http.request.header.Content-Length} != "" && int({http.request.header.Content-Length}) > 65536`
+	handle @subject_oversized {
+		respond 413
+	}
+
+	@subject_document {
+		method GET
+		path /me /static/me.js /api/v1/subject/login/callback /api/v1/subject/session
+	}
+	handle @subject_document {
+		reverse_proxy ratahq:8791
+	}
+
+	@subject_write {
+		method POST
+		path /api/v1/subject/login /api/v1/subject/invitations/redeem /api/v1/subject/logout
+	}
+	handle @subject_write {
+		reverse_proxy ratahq:8791
+	}
+
+	handle {
+		respond 404
 	}
 }
 

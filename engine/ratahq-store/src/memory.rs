@@ -27,15 +27,17 @@ use crate::{
     ServiceOperationWrite, ServiceStateStore, SnapshotRevision, StatusChallengeRecord, StoreError,
     StoreEvent, StoredContinuityRoster, StoredContributionRecord, StoredEvidenceRecord,
     StoredEvidenceRecordCoordinate, StoredEvidenceTransition, StoredEvidenceTransitionCoordinate,
-    StoredServiceSnapshot, TenantJournalRecord, bytes_sha256, check_business_history_event,
-    check_business_history_query, check_continuity_roster, check_contribution_projection_query,
-    check_contribution_record, check_contribution_record_chain, check_contribution_record_key,
-    check_evidence_delivery_key, check_evidence_erasure_request, check_evidence_record_envelope,
+    StoredServiceSnapshot, SubjectSessionRecord, TenantJournalRecord, bytes_sha256,
+    check_business_history_event, check_business_history_query, check_continuity_roster,
+    check_contribution_projection_query, check_contribution_record,
+    check_contribution_record_chain, check_contribution_record_key, check_evidence_delivery_key,
+    check_evidence_erasure_request, check_evidence_record_envelope,
     check_evidence_transition_envelope, check_history_scope, check_operation, check_operation_key,
     check_registration_archive, check_sealed_service_snapshot, check_sha256,
-    check_status_challenge, check_store_key, check_stored_contribution_record, content_sha256,
-    contribution_chain_genesis_sha256, contribution_chain_step_sha256,
-    contribution_projection_row_admitted, contribution_record_sha256,
+    check_status_challenge, check_store_key, check_stored_contribution_record,
+    check_subject_session, content_sha256, contribution_chain_genesis_sha256,
+    contribution_chain_step_sha256, contribution_projection_row_admitted,
+    contribution_record_sha256,
 };
 #[derive(Clone)]
 struct MemoryOperation {
@@ -76,6 +78,8 @@ struct State {
     business_history_high_water: BTreeMap<String, u64>,
     registration_archives: BTreeMap<(String, String), RegistrationArchiveRecord>,
     status_challenges: BTreeMap<(String, String), StatusChallengeRecord>,
+    /// `(operator, verifier)`.
+    subject_sessions: BTreeMap<(String, String), SubjectSessionRecord>,
     journal: Vec<JournalRecord>,
     /// Tenant-scoped evidence streams: `tenant_id` → `tenant_sequence` → journal record.
     /// Populated in the same locked mutation as the `journal` push, so a tenant's
@@ -1313,6 +1317,132 @@ impl ServiceStateStore for InMemoryStore {
             state.registration_archives.insert(key, archive.clone());
             Ok(())
         })?
+    }
+
+    async fn put_subject_session(
+        &self,
+        operator: &OperatorPrincipal,
+        session: &SubjectSessionRecord,
+    ) -> Result<(), StoreError> {
+        check_subject_session(session)?;
+        if session.operator_principal != operator.as_str() {
+            return Err(StoreError::RecordRefused {
+                reason: "subject session operator does not match its store partition".to_owned(),
+            });
+        }
+        self.with_state(|state| {
+            let key = (operator.to_string(), session.verifier.clone());
+            if state.subject_sessions.contains_key(&key) {
+                return Err(StoreError::IdempotencyConflict {
+                    key: "subject-session".to_owned(),
+                });
+            }
+            state.subject_sessions.insert(key, session.clone());
+            Ok(())
+        })?
+    }
+
+    async fn get_subject_session(
+        &self,
+        operator: &OperatorPrincipal,
+        verifier: &str,
+    ) -> Result<Option<SubjectSessionRecord>, StoreError> {
+        self.with_state(|state| {
+            state
+                .subject_sessions
+                .get(&(operator.to_string(), verifier.to_owned()))
+                .cloned()
+        })
+    }
+
+    async fn touch_subject_session(
+        &self,
+        operator: &OperatorPrincipal,
+        verifier: &str,
+        last_used_at_unix_seconds: u64,
+    ) -> Result<bool, StoreError> {
+        self.with_state(|state| {
+            match state
+                .subject_sessions
+                .get_mut(&(operator.to_string(), verifier.to_owned()))
+            {
+                Some(session) if session.revoked_at_unix_seconds.is_none() => {
+                    session.last_used_at_unix_seconds = session
+                        .last_used_at_unix_seconds
+                        .max(last_used_at_unix_seconds);
+                    true
+                }
+                _ => false,
+            }
+        })
+    }
+
+    async fn revoke_subject_session(
+        &self,
+        operator: &OperatorPrincipal,
+        verifier: &str,
+        reason: &str,
+        now_unix_seconds: u64,
+    ) -> Result<bool, StoreError> {
+        self.with_state(|state| {
+            match state
+                .subject_sessions
+                .get_mut(&(operator.to_string(), verifier.to_owned()))
+            {
+                Some(session) if session.revoked_at_unix_seconds.is_none() => {
+                    session.revoked_at_unix_seconds = Some(now_unix_seconds);
+                    session.revocation_reason = Some(reason.to_owned());
+                    true
+                }
+                _ => false,
+            }
+        })
+    }
+
+    async fn revoke_subject_session_family(
+        &self,
+        operator: &OperatorPrincipal,
+        family: &str,
+        reason: &str,
+        now_unix_seconds: u64,
+    ) -> Result<u64, StoreError> {
+        self.with_state(|state| {
+            let mut revoked = 0;
+            for ((owner, _), session) in state.subject_sessions.iter_mut() {
+                if owner == operator.as_str()
+                    && session.family == family
+                    && session.revoked_at_unix_seconds.is_none()
+                {
+                    session.revoked_at_unix_seconds = Some(now_unix_seconds);
+                    session.revocation_reason = Some(reason.to_owned());
+                    revoked += 1;
+                }
+            }
+            revoked
+        })
+    }
+
+    async fn purge_subject_sessions(
+        &self,
+        operator: &OperatorPrincipal,
+        before_unix_seconds: u64,
+    ) -> Result<u64, StoreError> {
+        self.with_state(|state| {
+            let expired = state
+                .subject_sessions
+                .iter()
+                .filter(|((owner, _), session)| {
+                    owner == operator.as_str()
+                        && session.absolute_expires_at_unix_seconds < before_unix_seconds
+                })
+                .map(|(key, _)| key.clone())
+                .take(crate::MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT)
+                .collect::<Vec<_>>();
+            for key in &expired {
+                state.subject_sessions.remove(key);
+            }
+            expired.len() as u64
+        })
     }
 
     async fn put_status_challenge(

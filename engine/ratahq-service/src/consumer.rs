@@ -17,6 +17,7 @@ mod projection;
 mod proposals;
 mod provider_routes;
 mod registration;
+mod subject_invitations;
 
 #[cfg(test)]
 pub(crate) use adjudication::case_embeds_subject as adjudication_case_embeds_subject;
@@ -87,6 +88,13 @@ pub use registration::{
     RegistrationDecision, RegistrationDecisionCommand, RegistrationDecisionResult,
     RegistrationFilingCommand, RegistrationFilingResult, RegistrationRequestListView,
     RegistrationRequestView,
+};
+pub use subject_invitations::{
+    InvitationIssuedResult, InvitationRedeemedResult, IssueInvitationCommand,
+    RedeemInvitationCommand, SUBJECT_ACTOR_CLIENT_ID, SubjectLoginRoute,
+};
+pub(crate) use subject_invitations::{
+    parse_route_coordinates as subject_invitations_coordinates, subject_refused,
 };
 
 pub const MANAGEMENT_SCOPE: &str = "management-onboard";

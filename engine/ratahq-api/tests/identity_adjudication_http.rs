@@ -1189,3 +1189,29 @@ async fn the_router_has_no_recovery_routes_even_for_the_adjudicator() {
         assert_eq!(status, StatusCode::NOT_FOUND, "GET {path} {problem}");
     }
 }
+
+/// Owner decision 1: only the application's own workload issues first-binding invitations.
+/// The adjudicator and management credentials are refused before any secret exists.
+#[tokio::test]
+async fn neither_the_adjudicator_nor_management_can_issue_an_invitation() {
+    let (app, handle) = app().await;
+    let adjudicator = token(&app, ADJUDICATOR_CLIENT, ADJUDICATOR_KEY, ADJUDICATOR_SEED).await;
+    let manager = token(&app, MANAGEMENT_CLIENT, "management-http-key", 11).await;
+    for (credential, key) in [
+        (&adjudicator, "adjudicator-invite"),
+        (&manager, "manager-invite"),
+    ] {
+        let (status, _, problem) = send(
+            &app,
+            command_request(
+                &format!("/api/v1/memberships/{handle}/invitations"),
+                json!({"idempotency_key": key, "created_at_unix_seconds": now()}),
+                credential,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+        assert_eq!(problem["code"], "access_token_scope_insufficient");
+        assert!(!problem.to_string().contains("inv1_"), "{problem}");
+    }
+}

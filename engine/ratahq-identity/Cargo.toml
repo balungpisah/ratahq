@@ -9,6 +9,9 @@ description = "Canonical human identity, application membership and conflict lif
 # Test-only forging of subject capabilities for other workspace crates' tests. Never enable
 # outside `[dev-dependencies]`: it bypasses the verified-login mint.
 test-support = []
+# DEVELOPMENT ONLY: accept loopback `http` provider routes for the local test IdP. Refused in
+# release graphs by scripts/security/check_release_features.py.
+loopback-routes = []
 
 [dependencies]
 base64.workspace = true

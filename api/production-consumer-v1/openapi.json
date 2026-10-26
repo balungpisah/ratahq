@@ -211,6 +211,24 @@
     "/management/identity/split-proposals/{proposal_id}/refuse": {
       "post":{"operationId":"refuseSplitProposal","description":"Identity adjudicator only. Another adjudicator ends a pending proposal without effect.","security":[{"workloadBearer":[]}],"parameters":[{"$ref":"#/components/parameters/ProposalId"},{"$ref":"#/components/parameters/IdempotencyKey"}],"requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"schemas/identity-proposal-decision-request.schema.json"}}}},"responses":{"200":{"$ref":"#/components/responses/IdentityProposalOperation"},"400":{"$ref":"#/components/responses/Problem"},"401":{"$ref":"#/components/responses/Problem"},"403":{"$ref":"#/components/responses/Problem"},"404":{"$ref":"#/components/responses/Problem"},"409":{"$ref":"#/components/responses/Problem"},"413":{"$ref":"#/components/responses/Problem"},"415":{"$ref":"#/components/responses/Problem"},"422":{"$ref":"#/components/responses/Problem"},"429":{"$ref":"#/components/responses/Problem"},"503":{"$ref":"#/components/responses/Problem"}}}
     },
+    "/memberships/{handle}/invitations": {
+      "post":{"operationId":"issueMembershipInvitation","description":"The application's own workload (trust-submit scope) issues, or replaces, the single-use first-binding invitation (24 h) of one membership of its own application, named by handle. The secret appears once, in this response only; it is never stored, never in history and absent on an exact replay. A handle outside the caller's application is 422 membership-not-admitted; management and adjudicator credentials are refused.","security":[{"workloadBearer":[]}],"parameters":[{"name":"handle","in":"path","required":true,"schema":{"type":"string","pattern":"^[0-9a-f]{32}$"}},{"$ref":"#/components/parameters/IdempotencyKey"}],"requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"schemas/membership-invitation-request.schema.json"}}}},"responses":{"200":{"$ref":"#/components/responses/MembershipInvitationOperation"},"400":{"$ref":"#/components/responses/Problem"},"401":{"$ref":"#/components/responses/Problem"},"403":{"$ref":"#/components/responses/Problem"},"404":{"$ref":"#/components/responses/Problem"},"409":{"$ref":"#/components/responses/Problem"},"413":{"$ref":"#/components/responses/Problem"},"415":{"$ref":"#/components/responses/Problem"},"422":{"$ref":"#/components/responses/Problem"},"429":{"$ref":"#/components/responses/Problem"},"503":{"$ref":"#/components/responses/Problem"}}}
+    },
+    "/subject/login": {
+      "post":{"operationId":"beginSubjectLogin","description":"End-person sign-in through the application's registered provider route: authorization code with PKCE S256, state and nonce. Sets a __Host- browser-binding cookie. Every refusal is the collapsed 401 invalid-token.","security":[],"requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"schemas/subject-login-request.schema.json"}}}},"responses":{"200":{"$ref":"#/components/responses/SubjectLoginStart"},"400":{"$ref":"#/components/responses/Problem"},"401":{"$ref":"#/components/responses/Problem"},"413":{"$ref":"#/components/responses/Problem"},"415":{"$ref":"#/components/responses/Problem"},"503":{"$ref":"#/components/responses/Problem"}}}
+    },
+    "/subject/invitations/redeem": {
+      "post":{"operationId":"beginInvitationRedemption","description":"Begin redeeming a single-use first-binding invitation with a fresh provider sign-in; the callback links that principal into exactly the invited membership. Every refusal is the collapsed 401 invalid-token.","security":[],"requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"schemas/subject-invitation-request.schema.json"}}}},"responses":{"200":{"$ref":"#/components/responses/SubjectLoginStart"},"400":{"$ref":"#/components/responses/Problem"},"401":{"$ref":"#/components/responses/Problem"},"413":{"$ref":"#/components/responses/Problem"},"415":{"$ref":"#/components/responses/Problem"},"503":{"$ref":"#/components/responses/Problem"}}}
+    },
+    "/subject/login/callback": {
+      "get":{"operationId":"subjectLoginCallback","description":"The provider's redirect back. Single-use transaction, browser-binding cookie, iss mix-up check, code exchange with the route's registered token endpoint only, offline ID-token verification. Always 303 to /me with signin=ok, redeemed or failed; on ok a __Host- session cookie (HttpOnly, Secure, SameSite=Strict) replaces any presented session.","security":[],"parameters":[{"name":"state","in":"query","required":true,"schema":{"type":"string","maxLength":128}},{"name":"code","in":"query","required":true,"schema":{"type":"string","maxLength":2048}},{"name":"iss","in":"query","required":false,"schema":{"type":"string","maxLength":255}}],"responses":{"303":{"description":"Redirect to /me with the sign-in outcome"}}}
+    },
+    "/subject/session": {
+      "get":{"operationId":"getSubjectSession","description":"The caller's own session, revalidated against current person, membership and binding state at this use; any change revokes the membership's whole session family. Membership handle only.","security":[{"subjectSession":[]}],"responses":{"200":{"$ref":"#/components/responses/SubjectSession"},"401":{"$ref":"#/components/responses/Problem"},"503":{"$ref":"#/components/responses/Problem"}}}
+    },
+    "/subject/logout": {
+      "post":{"operationId":"subjectLogout","description":"Revoke the caller's session. Requires the session's x-csrf-token.","security":[{"subjectSession":[]}],"parameters":[{"name":"x-csrf-token","in":"header","required":true,"schema":{"type":"string","pattern":"^[A-Za-z0-9_-]{43}$"}}],"responses":{"204":{"description":"Session revoked; cookie cleared"},"401":{"$ref":"#/components/responses/Problem"},"503":{"$ref":"#/components/responses/Problem"}}}
+    },
     "/contribution/typed-claims": {
       "post": {
         "operationId":"submitTypedContributionClaim","security":[{"workloadBearer":[]}],
@@ -393,7 +411,7 @@
     }
   },
   "components": {
-    "securitySchemes": {"workloadBearer": {"type": "http", "scheme": "bearer"}},
+    "securitySchemes": {"workloadBearer": {"type": "http", "scheme": "bearer"}, "subjectSession": {"type": "apiKey", "in": "cookie", "name": "__Host-ratahq-subject"}},
     "parameters": {
       "IdempotencyKey": {"name": "Idempotency-Key", "in": "header", "required": true, "description": "Opaque client-generated key with at least 128 bits from a CSPRNG; syntax alone cannot establish entropy.", "schema": {"type": "string", "minLength": 22, "maxLength": 128, "pattern": "^[A-Za-z0-9_-]+$"}},
       "ExpectedParticipationEpoch": {"name":"Expected-Participation-Epoch","in":"header","required":true,"description":"Current positive participation epoch for the subject claim stream.","schema":{"type":"integer","minimum":1,"maximum":18446744073709551615}},
@@ -422,7 +440,10 @@
       "IdentityProposalOperation":{"description":"Completed durable dual-control proposal write","content":{"application/json":{"schema":{"$ref":"schemas/identity-proposal-operation-response.schema.json"}}}},
       "IdentityProposal":{"description":"One dual-control identity proposal","content":{"application/json":{"schema":{"$ref":"schemas/identity-proposal-response.schema.json"}}}},
       "ProviderRouteOperation":{"description":"Completed durable provider-route write","content":{"application/json":{"schema":{"$ref":"schemas/identity-provider-route-operation-response.schema.json"}}}},
-      "ProviderRoute":{"description":"One provider route","content":{"application/json":{"schema":{"$ref":"schemas/identity-provider-route-response.schema.json"}}}}
+      "ProviderRoute":{"description":"One provider route","content":{"application/json":{"schema":{"$ref":"schemas/identity-provider-route-response.schema.json"}}}},
+      "SubjectLoginStart":{"description":"A started sign-in transaction","content":{"application/json":{"schema":{"$ref":"schemas/subject-login-start-response.schema.json"}}}},
+      "SubjectSession":{"description":"The caller's own session","content":{"application/json":{"schema":{"$ref":"schemas/subject-session-response.schema.json"}}}},
+      "MembershipInvitationOperation":{"description":"Issued first-binding invitation","content":{"application/json":{"schema":{"$ref":"schemas/membership-invitation-operation-response.schema.json"}}}}
     }
   }
 }

@@ -509,6 +509,8 @@ fn register_body(idempotency: &str, route: &str) -> Value {
         "issuer": "https://idp.example",
         "client_id": "ratahq-app-consumer",
         "redirect_uri": "https://ratahq.test/me/callback",
+        "authorization_endpoint": "https://idp.example/authorize",
+        "token_endpoint": "https://idp.example/token",
         "namespace_scope_kind": "application",
         "namespace_version": "v1",
         "keys": [key("idp-key-1")]

@@ -16,6 +16,7 @@
 //! | `ratahq-api evidence retention --file query.json` | Read one record's retention/erasure disposition. |
 //! | `ratahq-api grouping sign --file content.json` | Sign a `RoomInfluenceGroupingContent` under the tenant's custody governor seed and emit the POST-ready wire (the request body's `grouping` field). |
 //! | `ratahq-api roster publish --file roster.json` | Resolve a roster's entries through the live identity register (tenant-checked), sign under custody, publish durably. |
+//! | `ratahq-api membership invite --file invite.json` | DEVELOPMENT BUILDS ONLY (`dev-identity`): issue or replace one membership's first-binding invitation, printed once. Release builds refuse: applications issue invitations through `POST /api/v1/memberships/{handle}/invitations`. |
 //! | `ratahq-api membership transition --file transition.json` | Apply one operator membership lifecycle transition (never `leave` or `close-termination`, which are subject actions) through the sealed service commit path. |
 
 use std::{
@@ -58,7 +59,7 @@ const READINESS_AUDIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// grow one journal entry without limit.
 const MAX_REASON_CLASS_BYTES: usize = 512;
 
-pub(crate) const OPERATOR_USAGE: &str = "trusted offline commands:\n  ratahq-api evidence admit --file <bundle.json>\n  ratahq-api evidence transition --file <transitions.json>\n  ratahq-api evidence retention --file <query.json>\n  ratahq-api grouping sign --file <content.json>\n  ratahq-api roster publish --file <roster.json>\n  ratahq-api membership transition --file <transition.json>";
+pub(crate) const OPERATOR_USAGE: &str = "trusted offline commands:\n  ratahq-api evidence admit --file <bundle.json>\n  ratahq-api evidence transition --file <transitions.json>\n  ratahq-api evidence retention --file <query.json>\n  ratahq-api grouping sign --file <content.json>\n  ratahq-api roster publish --file <roster.json>\n  ratahq-api membership transition --file <transition.json>\n  ratahq-api membership invite --file <invite.json>";
 
 /// One parsed operator invocation. `main::parse_mode` recognizes the leading tokens and hands
 /// the whole argument vector here; only `parse` knows the subcommand grammar.
@@ -70,6 +71,7 @@ pub(crate) enum OperatorCommand {
     GroupingSign(PathBuf),
     RosterPublish(PathBuf),
     MembershipTransition(PathBuf),
+    MembershipInvite(PathBuf),
     Help,
 }
 
@@ -119,6 +121,9 @@ pub(crate) fn parse(arguments: &[String]) -> Result<OperatorCommand, &'static st
             [sub, tail @ ..] if sub == "transition" => {
                 file_only(tail).map(OperatorCommand::MembershipTransition)
             }
+            [sub, tail @ ..] if sub == "invite" => {
+                file_only(tail).map(OperatorCommand::MembershipInvite)
+            }
             _ if helpish(rest) => Ok(OperatorCommand::Help),
             _ => Err(OPERATOR_USAGE),
         },
@@ -136,6 +141,7 @@ pub(crate) async fn run(runtime: LoadedRuntime, command: OperatorCommand) -> Res
         OperatorCommand::GroupingSign(path) => grouping_sign(&runtime, &path).await,
         OperatorCommand::RosterPublish(path) => roster_publish(runtime, &path).await,
         OperatorCommand::MembershipTransition(path) => membership_transition(runtime, &path).await,
+        OperatorCommand::MembershipInvite(path) => membership_invite(runtime, &path).await,
         OperatorCommand::Help => Ok(()),
     }
 }
@@ -855,6 +861,65 @@ async fn membership_transition(runtime: LoadedRuntime, path: &Path) -> Result<()
         "membership": membership_id,
         "transition": transition.as_token(),
         "state": state,
+    }))
+}
+
+/// Issue (or replace) one membership's first-binding invitation. The same addressing shapes
+/// as `membership transition`, without a transition or reason.
+#[cfg(feature = "dev-identity")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MembershipInviteFile {
+    #[serde(default)]
+    membership: Option<String>,
+    #[serde(default)]
+    application: Option<String>,
+    #[serde(default)]
+    subject: Option<String>,
+}
+
+/// Release builds refuse: owner decision 1 sends an invitation secret only to the
+/// application's own workload credential, never to an operator.
+#[cfg(not(feature = "dev-identity"))]
+async fn membership_invite(_runtime: LoadedRuntime, _path: &Path) -> Result<(), String> {
+    Err(
+        "membership invite is available in dev-identity development builds only; an \
+         application issues invitations with POST /api/v1/memberships/{handle}/invitations"
+            .to_owned(),
+    )
+}
+
+/// DEVELOPMENT ONLY (`dev-identity`): print one invitation for local work.
+#[cfg(feature = "dev-identity")]
+async fn membership_invite(runtime: LoadedRuntime, path: &Path) -> Result<(), String> {
+    let file: MembershipInviteFile = read_input(path)?;
+    let addressing = MembershipTransitionFile {
+        membership: file.membership,
+        application: file.application,
+        subject: file.subject,
+        transition: ratahq_identity::MembershipTransition::Activate,
+        reason_class: "invitation".to_owned(),
+    };
+    let mut service = open_started_service(runtime).await?.0;
+    let membership_id = resolve_membership_id(service.service().identity(), &addressing)?;
+    let mut bytes = [0_u8; 32];
+    getrandom::fill(&mut bytes).map_err(|_| "the operating-system CSPRNG is unavailable")?;
+    let secret = ratahq_identity::InvitationSecret::from_csprng_bytes(bytes);
+    let shown = secret.expose_once();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| "system clock is before the unix epoch")?
+        .as_secs();
+    let resolved = membership_id.clone();
+    let expires_at = service
+        .commit(move |owner| owner.issue_identity_invitation(&resolved, &secret, now))
+        .await
+        .map_err(|error| format!("membership invitation refused: {error}"))?;
+    // Shown once: deliver it through the application; it is not stored anywhere readable.
+    print_receipt(serde_json::json!({
+        "membership": membership_id,
+        "invitation": shown,
+        "expires_at_unix_seconds": expires_at,
     }))
 }
 

@@ -92,7 +92,43 @@ namespaces are refused) and 1–8 public keys (`OKP`/`Ed25519` for `EdDSA`, `RSA
 is terminal. Responses and business history carry key ids, never key material. Refusals:
 `identity-provider-route-unknown` (404, also for an application of another tenant),
 `identity-provider-route-conflict` (409: route id taken, route withdrawn, key set unchanged) and
-`identity-provider-route-invalid` (422). No subject login route exists yet (P2).
+`identity-provider-route-invalid` (422). A route also pins its exact `authorization_endpoint` and
+`token_endpoint`; the token endpoint is the only URL a code exchange is ever sent to.
+
+First-binding invitations (owner decision 1): `POST /api/v1/memberships/{handle}/invitations`
+(`{created_at_unix_seconds}`, `Idempotency-Key`) is called by the application's **own** workload
+(`trust-submit`) for a membership of its own application. The response to the issuing request
+carries `invitation` (`inv1_…`, 24 h) once; it is never stored, never in history, and absent on an
+exact replay (issue again under a new key). Issuing again replaces the previous invitation. A
+handle outside the caller's application is `422 membership-not-admitted`; management and
+adjudicator credentials are refused. History records `identity-invitation-issued` by handle.
+Recovering a lost issuing response: if the response never reached you (timeout, dropped
+connection), the invitation it carried cannot be retrieved — replaying the same
+`Idempotency-Key` returns the receipt without `invitation`. Issue again with a **new**
+`Idempotency-Key`; that issue replaces the undeliverable invitation, which stops working, and
+returns a fresh one to deliver.
+
+End-person sign-in (`/api/v1/subject/*`, P2) and the `/me` page are served by the API on a
+dedicated subject host (`SUBJECT_HOST`), never on the API host or the tenant site, so the session
+cookie shares no origin with the shell. `POST /subject/login` (`{application, route}`) starts an
+authorization-code flow with PKCE `S256`, `state` and `nonce` and returns `authorization_url` plus
+a `__Host-ratahq-subject-login` browser-binding cookie; it also revokes any session the browser
+presents (rotation at sign-in). `POST /subject/invitations/redeem` (`{application, route,
+invitation}`) does the same for an invitation, which stays server-side. Starts are limited per
+client address (8 pending, 10-start burst), per route (512 pending) and globally (4096), pending
+5 min. The provider redirects to `GET /subject/login/callback`, which always answers
+`303 /me?signin=ok|redeemed|failed`: single-use transaction, browser-cookie binding, a required
+`iss` equal to the route's issuer (RFC 9207), and a code exchange sent only to the route's token
+endpoint at a public address (no redirects, no proxy, 10 s, 64 KiB, 16 at once), then offline
+ID-token verification. On `ok` a `__Host-ratahq-subject` session cookie (`HttpOnly`, `Secure`,
+`SameSite=Strict`, 15 min idle, 8 h absolute) is set. `GET /subject/session` returns the caller's
+membership handle, class, expiries and `csrf_token`, revalidated against current identity state;
+any person, membership or binding change revokes the membership's whole session family.
+`POST /subject/logout` requires `x-csrf-token`. Every refusal is the collapsed `401 invalid-token`
+(starts beyond a limit: `503`): an unbound IdP account is indistinguishable from a refused one.
+Redemption writes `identity-invitation-redeemed`, by handle only. Release builds accept only
+`https` provider endpoints on public addresses; loopback routes exist in `dev-identity`
+development builds only.
 
 Contribution claims enter through `/contribution/typed-claims` as a platform-neutral flat signal
 wire and complete fifteen-field envelope. `signal_type` is the submitting platform's bounded,

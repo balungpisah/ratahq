@@ -189,6 +189,13 @@ pub enum IdentityEventKind {
         key_set_version: u64,
         key_ids: Vec<String>,
     },
+    /// A single-use first-binding invitation was issued for the membership. Records the
+    /// expiry only; the secret and its verifier never enter the journal.
+    InvitationIssued {
+        expires_at: u64,
+    },
+    /// An invitation was redeemed with a fresh verified login; the binding event follows.
+    InvitationRedeemed,
     /// A route was withdrawn. Terminal: no login verifies against it again.
     ProviderRouteWithdrawn {
         route: String,

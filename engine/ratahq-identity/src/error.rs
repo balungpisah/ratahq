@@ -232,6 +232,10 @@ pub enum IdentityError {
     /// manage another tenant's provider trust material.
     #[error("application {application} is not owned by the caller's tenant")]
     ProviderRouteForeignTenant { application: String },
+    /// An invitation could not be issued or redeemed. Non-enumerating: an unknown, expired,
+    /// consumed or foreign invitation all refuse with the same shape.
+    #[error("invitation refused: {reason}")]
+    InvitationRefused { reason: &'static str },
     /// An ID token failed offline verification against the route's pinned trust material.
     #[error("provider login refused: {reason}")]
     ProviderLoginRefused { reason: &'static str },

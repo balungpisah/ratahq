@@ -267,8 +267,8 @@ def parse_site_blocks(text: str) -> list[tuple[str, str]]:
     if without_tls.split() != alias_inner.split():
         fail("the public operator alias drifted from the operator site")
     blocks = [(a, i) for a, i in expanded if a != "{$OPERATOR_PUBLIC_HOST}"]
-    if len(blocks) != 5:
-        fail(f"expected five Caddy site blocks, found {len(blocks)}")
+    if len(blocks) != 6:
+        fail(f"expected six Caddy site blocks, found {len(blocks)}")
     return blocks
 
 
@@ -285,15 +285,40 @@ def site_named(blocks: list[tuple[str, str]], *, site: str) -> str:
         ]
     elif site == "www":
         matches = [inner for addr, inner in blocks if addr.startswith("www.")]
+    elif site == "subject":
+        matches = [inner for addr, inner in blocks if addr == "{$SUBJECT_HOST}"]
     else:
         matches = [
             inner
             for addr, inner in blocks
-            if "shell." not in addr and "operator." not in addr and "PUBLIC_HOST" not in addr
+            if "shell." not in addr
+            and "operator." not in addr
+            and "PUBLIC_HOST" not in addr
+            and "SUBJECT_HOST" not in addr
         ]
     if len(matches) != 1:
         fail("could not distinguish API, shell, operator, public, and www Caddy sites")
     return matches[0]
+
+
+# End-person login routes and the /me document live on their own site (`{$SUBJECT_HOST}`),
+# served by the API only, so the session cookie never shares an origin with the shell.
+SUBJECT_API_PREFIX = "/api/v1/subject/"
+SUBJECT_DOCUMENT_ROUTES = (("GET", "/me"), ("GET", "/static/me.js"))
+
+
+def subject_api_routes() -> list[tuple[str, str]]:
+    routes = [route for route in api_routes() if route[1].startswith(SUBJECT_API_PREFIX)]
+    if not routes:
+        fail("OpenAPI has no end-person subject routes")
+    return routes
+
+
+def api_site_routes() -> list[tuple[str, str]]:
+    return [route for route in api_routes() if not route[1].startswith(SUBJECT_API_PREFIX)]
+
+
+KNOWN_UPSTREAMS = ("ratahq:8791", "shell:8890", "ratahq:8890")
 
 
 def api_routes(*, management: bool = False) -> list[tuple[str, str]]:
@@ -359,7 +384,12 @@ def proxy_rules(inner: str, upstream: str) -> list[tuple[set[str], re.Pattern[st
             rules.append((set(HTTP_METHODS), re.compile("^" + re.escape(matcher).replace(r"\*", ".*") + "$")))
         else:
             fail("unconditional upstream forwarding is not allowed")
-    if forwarded != len(re.findall(r"\breverse_proxy\b", inner)):
+    targets = re.findall(r"(?m)^\s*reverse_proxy\s+(\S+)\s*$", inner)
+    if len(targets) != len(re.findall(r"\breverse_proxy\b", inner)) or any(
+        target not in KNOWN_UPSTREAMS for target in targets
+    ):
+        fail("unrecognized reverse_proxy configuration")
+    if forwarded != targets.count(upstream):
         fail("unrecognized reverse_proxy configuration")
     if not rules:
         fail(f"no proxy rules for {upstream}")
@@ -383,11 +413,13 @@ def static_caddy_contract() -> None:
     if PUBLIC_DENY_MESSAGE not in public_inner:
         fail("the public site must carry the friendly denial page")
 
+    subject_paths = {example_path(path) for _, path in subject_api_routes()}
     for site, upstream, routes in (
-        ("api", "ratahq:8791", api_routes()),
+        ("api", "ratahq:8791", api_site_routes()),
         ("shell", "shell:8890", SHELL_ROUTES),
         ("operator", "ratahq:8890", OPERATOR_ROUTES),
         ("public", "shell:8890", PUBLIC_ROUTES),
+        ("subject", "ratahq:8791", [*SUBJECT_DOCUMENT_ROUTES, *subject_api_routes()]),
     ):
         rules = proxy_rules(site_named(blocks, site=site), upstream)
 
@@ -417,12 +449,26 @@ def static_caddy_contract() -> None:
         if site == "shell":
             denied.extend(example_path(path) for _, path in api_routes())
             denied.extend(OPERATOR_DENY_PATHS)
+            denied.append("/me")
         elif site == "api":
             denied.extend(example_path(path) for _, path in SHELL_ROUTES if path.startswith("/demo/"))
+            denied.extend(OPERATOR_DENY_PATHS)
+            # Subject login never runs on the API host: its cookie is the subject site's.
+            denied.extend(subject_paths)
+            denied.extend(path for _, path in SUBJECT_DOCUMENT_ROUTES)
+        elif site == "subject":
+            denied.extend(("/", "/workbench", "/healthz", "/readyz", "/join", "/consumer"))
+            denied.extend(
+                path
+                for path in (example_path(path) for _, path in api_routes())
+                if path not in subject_paths
+            )
+            denied.extend(example_path(path) for _, path in SHELL_ROUTES)
             denied.extend(OPERATOR_DENY_PATHS)
         elif site == "public":
             denied.extend(("/workbench", "/healthz", "/readyz"))
             denied.extend(example_path(path) for _, path in api_routes())
+            denied.extend(path for _, path in SUBJECT_DOCUMENT_ROUTES if path == "/me")
             denied.extend(
                 example_path(path)
                 for _, path in SHELL_ROUTES
@@ -445,7 +491,7 @@ def static_caddy_contract() -> None:
                     fail(f"{upstream} forwards forbidden {method} {path}")
 
         # Every configured rule must belong to the declared surface (API probes included).
-        allowed = [*routes, ("GET", "/healthz"), ("GET", "/readyz")]
+        allowed = [*routes, ("GET", "/healthz"), ("GET", "/readyz")] if site != "subject" else list(routes)
         for methods, pattern in rules:
             if not any(method in methods and pattern.search(example_path(path, decoded=True)) for method, path in allowed):
                 fail(f"{upstream} has an undeclared forwarding rule: {pattern.pattern}")
@@ -598,6 +644,7 @@ def http_caddy_contract() -> None:
     shell_mock, shell_hits, shell_up_port = start_mock("shell")
     operator_mock, operator_hits, operator_up_port = start_mock("operator")
     public_mock, public_hits, public_up_port = start_mock("public")
+    subject_edge = free_port()
     api_edge = free_port()
     shell_edge = free_port()
     operator_edge = free_port()
@@ -635,6 +682,8 @@ def http_caddy_contract() -> None:
                 listen = operator_edge
             elif "shell." in address:
                 listen = shell_edge
+            elif address == "{$SUBJECT_HOST}":
+                listen = subject_edge
             elif "{$PUBLIC_HOST}" not in address:
                 listen = api_edge
             rendered.append(f"http://:{listen} {{\n{inner}\n}}\n")
@@ -654,6 +703,8 @@ def http_caddy_contract() -> None:
                 f"127.0.0.1:{operator_edge}:{operator_edge}",
                 "-p",
                 f"127.0.0.1:{public_edge}:{public_edge}",
+                "-p",
+                f"127.0.0.1:{subject_edge}:{subject_edge}",
                 "-v",
                 f"{test_caddy}:/etc/caddy/Caddyfile:ro",
                 "caddy:2.10-alpine",
@@ -668,7 +719,7 @@ def http_caddy_contract() -> None:
 
         # Send the client wire form (colon kept, slashes as %2F). Go/Caddy decode
         # %2F for matching; do not send a raw `scheme://` request-target.
-        api_allow = request_cases(api_routes())
+        api_allow = request_cases(api_site_routes())
         for method, path, body in api_allow:
             api_hits.clear()
             status, headers, payload = raw_request(
@@ -699,6 +750,7 @@ def http_caddy_contract() -> None:
                 None,
             ),
             *request_cases(api_routes(management=True)),
+            *request_cases(subject_api_routes()),
         ]
         for method, path, body in api_deny:
             api_hits.clear()
@@ -828,7 +880,48 @@ def http_caddy_contract() -> None:
                     f"upstream={headers.get('x-mock-upstream')})"
                 )
 
+        # The subject site reaches the API upstream only, for exactly its routes.
+        for method, path, body in request_cases([*SUBJECT_DOCUMENT_ROUTES, *subject_api_routes()]):
+            api_hits.clear()
+            public_hits.clear()
+            shell_hits.clear()
+            status, headers, payload = raw_request(
+                "127.0.0.1", subject_edge, method, path, body
+            )
+            if status == 404 or not api_hits or public_hits or shell_hits:
+                fail(
+                    f"subject edge does not forward {method} {path} to the API only "
+                    f"(status {status}, upstream={headers.get('x-mock-upstream')}): {payload!r}"
+                )
+        for method, path, body in [
+            ("GET", "/", None),
+            ("GET", "/join", None),
+            ("GET", "/static/app.js", None),
+            ("POST", "/api/v1/token", b"{}"),
+            ("GET", "/api/v1/subject/logout", None),
+            ("POST", "/api/v1/subject/session", b"{}"),
+            ("POST", "/api/v1/memberships/x/invitations", b"{}"),
+            ("POST", "/api/v1/management/identity/applications/x/provider-routes", b"{}"),
+            ("GET", "/operator", None),
+            ("GET", "/healthz", None),
+        ]:
+            api_hits.clear()
+            public_hits.clear()
+            shell_hits.clear()
+            status, _headers, payload = raw_request(
+                "127.0.0.1", subject_edge, method, path, body
+            )
+            if status != 404 or api_hits or public_hits or shell_hits:
+                fail(f"subject edge should deny {method} {path} with 404, got {status}: {payload!r}")
+
         public_deny = [
+            ("GET", "/me", None),
+            ("POST", "/api/v1/subject/login", b"{}"),
+            ("GET", "/api/v1/subject/session", None),
+            ("GET", "/api/v1/subject/logout", None),
+            ("POST", "/api/v1/subject/session", b"{}"),
+            ("GET", "/api/v1/subject/not-a-route", None),
+            ("POST", "/api/v1/management/identity/applications/x/provider-routes", b"{}"),
             ("GET", "/workbench", None),
             ("POST", "/workbench", b"{}"),
             ("GET", "/healthz", None),

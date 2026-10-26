@@ -10,7 +10,9 @@ pub mod consumer;
 pub mod dto;
 pub mod error;
 pub mod extract;
+pub mod peer;
 pub mod security;
+mod subject_page;
 pub mod telemetry;
 
 #[cfg(test)]
@@ -19,5 +21,7 @@ mod derivation_http_tests;
 mod passport_concurrency;
 #[cfg(test)]
 mod remediation;
+#[cfg(test)]
+mod subject_http_tests;
 #[cfg(test)]
 mod test_support;

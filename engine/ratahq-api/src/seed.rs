@@ -165,6 +165,16 @@ pub(crate) async fn seed(
     let provisioned = provision_memberships(&mut service, &seed.memberships)
         .await
         .map_err(|_| "membership provisioning failed")?;
+    // Owner decision 1: an invitation secret goes to the application's own workload
+    // credential (`POST /api/v1/memberships/{handle}/invitations`), never to the operator.
+    // Only a `dev-identity` development build lets `seed` print them, once, for local work;
+    // they are never written to the bootstrap summary file.
+    #[cfg(feature = "dev-identity")]
+    let invitations = issue_invitations(&mut service, &provisioned, now)
+        .await
+        .map_err(|_| "membership invitation issue failed")?;
+    #[cfg(not(feature = "dev-identity"))]
+    let invitations: Vec<Value> = Vec::new();
     let roster_report = match &seed.continuity_roster {
         None => Value::Null,
         Some(roster) => {
@@ -229,6 +239,7 @@ pub(crate) async fn seed(
 
     let output = serde_json::to_string_pretty(&serde_json::json!({
         "memberships": provisioned,
+        "invitations": invitations,
         "continuity_roster": roster_report,
     }))
     .map_err(|_| "seed receipt encoding failed")?;
@@ -287,6 +298,46 @@ pub(crate) async fn provision_memberships<S: ratahq_store::Store>(
                 }));
             }
             Ok(provisioned)
+        })
+        .await
+}
+
+/// DEVELOPMENT ONLY (`dev-identity`). Issue one invitation per provisioned membership in a
+/// single commit. Secrets come from
+/// the operating-system CSPRNG before the commit so staging stays deterministic.
+#[cfg(feature = "dev-identity")]
+pub(crate) async fn issue_invitations<S: ratahq_store::Store>(
+    service: &mut ratahq_service::PersistedService<S>,
+    provisioned: &[Value],
+    now: u64,
+) -> Result<Vec<Value>, ratahq_service::ServiceError> {
+    let mut batch = Vec::with_capacity(provisioned.len());
+    for record in provisioned {
+        let mut bytes = [0_u8; 32];
+        getrandom::fill(&mut bytes).map_err(|_| ratahq_service::ServiceError::StartRefused {
+            detail: "the operating-system CSPRNG is unavailable".to_owned(),
+        })?;
+        batch.push((
+            record["membership"].as_str().unwrap_or_default().to_owned(),
+            record["handle"].as_str().unwrap_or_default().to_owned(),
+            ratahq_identity::InvitationSecret::from_csprng_bytes(bytes),
+        ));
+    }
+    if batch.is_empty() {
+        return Ok(Vec::new());
+    }
+    service
+        .commit(move |owner| {
+            let mut issued = Vec::with_capacity(batch.len());
+            for (membership, handle, secret) in batch {
+                let expires_at = owner.issue_identity_invitation(&membership, &secret, now)?;
+                issued.push(serde_json::json!({
+                    "handle": handle,
+                    "invitation": secret.expose_once(),
+                    "expires_at_unix_seconds": expires_at,
+                }));
+            }
+            Ok(issued)
         })
         .await
 }

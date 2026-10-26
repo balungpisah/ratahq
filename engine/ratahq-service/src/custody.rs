@@ -114,6 +114,11 @@ pub struct ServiceCustody {
     /// custody; the owning service exposes only the narrow API seam that needs to verify
     /// its cursors.
     history_cursor_key: [u8; 32],
+    /// Keys the HMAC-SHA-256 lookup verifier of subject-session cookie handles (and their
+    /// per-session CSRF tokens). HKDF-SHA-256 from the history-cursor custody secret with a
+    /// distinct `info`, versioned by [`SUBJECT_SESSION_KEY_VERSION`]; never serialized or
+    /// returned.
+    subject_session_key: [u8; 32],
     /// The metadata attestation secret for the served derivation boundary's evidence
     /// ledger. `None` when the boundary is not configured.
     evidence_attestation: Option<[u8; 32]>,
@@ -246,12 +251,14 @@ impl ServiceCustody {
         let registry_snapshot =
             RegistrySnapshotSigner::from_custody_secret(material.registry_snapshot);
         let history_cursor_key = derive_history_cursor_key(material.history_cursor_secret);
+        let subject_session_key = derive_subject_session_key(material.history_cursor_secret);
 
         Ok(Self {
             identity_snapshot,
             state_binding,
             registry_snapshot,
             history_cursor_key,
+            subject_session_key,
             evidence_attestation: material.evidence.attestation_secret,
             evidence_governors,
         })
@@ -287,6 +294,26 @@ impl ServiceCustody {
     /// custody material, so every replica configured with the same custody can verify a cursor
     /// emitted by another replica. Rotation of that custody material intentionally invalidates
     /// outstanding cursors, just like rotation of the other service-held secrets.
+    /// The stored lookup verifier of one raw subject-session handle.
+    pub(crate) fn subject_session_verifier(&self, raw_handle: &[u8]) -> String {
+        hex::encode(hmac_sha256(
+            &self.subject_session_key,
+            &[
+                b"ratahq:subject-session-verifier:v1:".as_slice(),
+                raw_handle,
+            ]
+            .concat(),
+        ))
+    }
+
+    /// The CSRF token bound to one raw subject-session handle. Recomputed, never stored.
+    pub(crate) fn subject_session_csrf(&self, raw_handle: &[u8]) -> [u8; 32] {
+        hmac_sha256(
+            &self.subject_session_key,
+            &[b"ratahq:subject-session-csrf:v1:".as_slice(), raw_handle].concat(),
+        )
+    }
+
     pub(crate) fn history_cursor_mac(&self) -> ConsumerHistoryCursorMac {
         ConsumerHistoryCursorMac::from_key(self.history_cursor_key)
     }
@@ -323,6 +350,59 @@ impl ServiceCustody {
 }
 
 const HISTORY_CURSOR_MAC_DOMAIN: &[u8] = b"ratahq:consumer-history-cursor-mac:v1";
+
+#[cfg(test)]
+mod subject_session_key_tests {
+    use super::*;
+
+    /// RFC 5869 Appendix A.1 test vector (L = 32), proving the HKDF construction.
+    #[test]
+    fn hkdf_matches_rfc5869_case_one() {
+        let ikm = [0x0b_u8; 22];
+        let salt: Vec<u8> = (0x00_u8..=0x0c).collect();
+        let info: Vec<u8> = (0xf0_u8..=0xf9).collect();
+        let prk = hmac_sha256(&salt, &ikm);
+        let okm = hmac_sha256(&prk, &[info.as_slice(), &[1_u8]].concat());
+        assert_eq!(
+            hex::encode(okm),
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf"
+        );
+    }
+
+    #[test]
+    fn the_session_key_differs_from_the_cursor_key_of_the_same_secret() {
+        let secret = [7_u8; 32];
+        assert_ne!(
+            derive_subject_session_key(secret),
+            derive_history_cursor_key(secret)
+        );
+        assert_ne!(
+            derive_subject_session_key(secret),
+            derive_subject_session_key([8_u8; 32])
+        );
+    }
+}
+
+/// Version of the subject-session verifier key, stored with every session row.
+pub const SUBJECT_SESSION_KEY_VERSION: u16 = 1;
+const SUBJECT_SESSION_HKDF_SALT: &[u8] = b"ratahq:custody-hkdf-salt:v1";
+const SUBJECT_SESSION_HKDF_INFO: &[u8] = b"ratahq:subject-session-key:v1";
+
+/// RFC 5869 HKDF-SHA-256 with one output block: extract under a fixed domain salt, expand
+/// under a purpose-distinct `info`. The input is the history-cursor custody secret; the
+/// distinct `info` makes the session key independent of the cursor key derived from it.
+///
+/// Rotation impact: rotating `history_cursor_secret` changes this key, so every live subject
+/// session stops verifying (everyone signs in again) and every outstanding history cursor
+/// stops verifying. [`SUBJECT_SESSION_KEY_VERSION`] is stored per session; a dual-key window
+/// is not implemented.
+fn derive_subject_session_key(history_cursor_secret: [u8; 32]) -> [u8; 32] {
+    let pseudorandom = hmac_sha256(SUBJECT_SESSION_HKDF_SALT, &history_cursor_secret);
+    hmac_sha256(
+        &pseudorandom,
+        &[SUBJECT_SESSION_HKDF_INFO, &[1_u8]].concat(),
+    )
+}
 
 fn derive_history_cursor_key(history_cursor_secret: [u8; 32]) -> [u8; 32] {
     let mut digest = Sha256::new();

@@ -301,6 +301,9 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
             "GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".registration_archives TO \"{role}\""
         ),
         format!("GRANT SELECT, INSERT, DELETE ON \"{schema}\".status_challenges TO \"{role}\""),
+        format!(
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".subject_sessions TO \"{role}\""
+        ),
     ] {
         sqlx::query(AssertSqlSafe(statement))
             .execute(&admin)
@@ -564,6 +567,10 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
         ("status_challenges", "SELECT"),
         ("status_challenges", "INSERT"),
         ("status_challenges", "DELETE"),
+        ("subject_sessions", "SELECT"),
+        ("subject_sessions", "INSERT"),
+        ("subject_sessions", "UPDATE"),
+        ("subject_sessions", "DELETE"),
     ] {
         sqlx::query(AssertSqlSafe(format!(
             "REVOKE {privilege} ON \"{schema}\".{table} FROM \"{role}\""
@@ -634,6 +641,7 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
             "business_history_high_water",
             "registration_archives",
             "status_challenges",
+            "subject_sessions",
         ]
         .into_iter()
         .flat_map(|table| {
@@ -845,6 +853,9 @@ async fn runtime_readiness_refuses_column_grants_role_membership_and_database_cr
              \"{schema}\".status_challenges TO \"{role}\""
         ),
         format!(
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".subject_sessions TO \"{role}\""
+        ),
+        format!(
             "GRANT SELECT, INSERT, UPDATE ON \"{schema}\".business_history_high_water TO \"{role}\""
         ),
         format!(
@@ -1038,6 +1049,9 @@ async fn runtime_readiness_refuses_definer_functions_ownership_and_maintain() {
         format!(
             "GRANT SELECT, INSERT, DELETE ON \"{schema}\".business_history, \
              \"{schema}\".status_challenges TO \"{role}\""
+        ),
+        format!(
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".subject_sessions TO \"{role}\""
         ),
         format!(
             "GRANT SELECT, INSERT, UPDATE ON \"{schema}\".business_history_high_water TO \"{role}\""
@@ -1693,6 +1707,14 @@ async fn identity_adjudication_history_kinds_persist_and_filter_like_memory() {
         (
             BusinessEventKind::IdentityProviderRouteWithdrawn,
             "identity-provider-route-withdraw",
+        ),
+        (
+            BusinessEventKind::IdentityInvitationRedeemed,
+            "identity-invitation-redeem",
+        ),
+        (
+            BusinessEventKind::IdentityInvitationIssued,
+            "identity-invitation-issue",
         ),
     ];
     let events = kinds
@@ -8240,4 +8262,161 @@ async fn migration_0004_backfills_and_partitions_populated_legacy_evidence() {
         .await
         .unwrap();
     admin.close().await;
+}
+
+/// Subject sessions (end-person authentication P2) persist, touch, revoke one, revoke a family
+/// and purge in PostgreSQL exactly as in the reference adapter.
+#[tokio::test]
+async fn subject_sessions_persist_revoke_and_purge_like_memory() {
+    use ratahq_store::SubjectSessionRecord;
+    let harness = required_harness().await;
+    let postgres = &harness.store;
+    let memory = ratahq_store::InMemoryStore::new();
+    let operator = OperatorPrincipal::new("operator-subject-sessions").unwrap();
+    let session = |verifier_byte: char, family: &str, expires: u64| SubjectSessionRecord {
+        operator_principal: operator.as_str().to_owned(),
+        verifier: verifier_byte.to_string().repeat(64),
+        verifier_key_version: 1,
+        family: family.to_owned(),
+        application_id: "app.one".to_owned(),
+        class: "ordinary".to_owned(),
+        anchor: b"{\"opaque\":true}".to_vec(),
+        issued_at_unix_seconds: 1_000,
+        last_used_at_unix_seconds: 1_000,
+        idle_timeout_seconds: 900,
+        absolute_expires_at_unix_seconds: expires,
+        revoked_at_unix_seconds: None,
+        revocation_reason: None,
+    };
+    let a = session('a', "membership.one", 1_000 + 8 * 3_600);
+    let b = session('b', "membership.one", 1_000 + 8 * 3_600);
+    let c = session('c', "membership.two", 1_100);
+    async fn exercise<S: ratahq_store::ServiceStateStore>(
+        store: &S,
+        operator: &OperatorPrincipal,
+        sessions: [&SubjectSessionRecord; 3],
+    ) -> Vec<String> {
+        let mut trace = Vec::new();
+        for session in sessions {
+            store.put_subject_session(operator, session).await.unwrap();
+        }
+        trace.push(format!(
+            "duplicate={:?}",
+            store
+                .put_subject_session(operator, sessions[0])
+                .await
+                .is_err()
+        ));
+        let mut bad = sessions[0].clone();
+        bad.verifier = "not-hex".to_owned();
+        trace.push(format!(
+            "malformed={:?}",
+            store.put_subject_session(operator, &bad).await.is_err()
+        ));
+        trace.push(format!(
+            "touch={:?}",
+            store
+                .touch_subject_session(operator, &sessions[0].verifier, 1_200)
+                .await
+                .unwrap()
+        ));
+        trace.push(format!(
+            "touch-back={:?}",
+            store
+                .touch_subject_session(operator, &sessions[0].verifier, 1_100)
+                .await
+                .unwrap()
+        ));
+        trace.push(format!(
+            "after-touch={:?}",
+            store
+                .get_subject_session(operator, &sessions[0].verifier)
+                .await
+                .unwrap()
+                .map(|s| s.last_used_at_unix_seconds)
+        ));
+        trace.push(format!(
+            "revoke-one={:?}/{:?}",
+            store
+                .revoke_subject_session(operator, &sessions[2].verifier, "logout", 1_150)
+                .await
+                .unwrap(),
+            store
+                .revoke_subject_session(operator, &sessions[2].verifier, "logout", 1_151)
+                .await
+                .unwrap()
+        ));
+        trace.push(format!(
+            "touch-revoked={:?}",
+            store
+                .touch_subject_session(operator, &sessions[2].verifier, 1_160)
+                .await
+                .unwrap()
+        ));
+        trace.push(format!(
+            "family={:?}",
+            store
+                .revoke_subject_session_family(operator, "membership.one", "epoch-changed", 1_300)
+                .await
+                .unwrap()
+        ));
+        let revoked = store
+            .get_subject_session(operator, &sessions[1].verifier)
+            .await
+            .unwrap()
+            .unwrap();
+        trace.push(format!(
+            "family-row={:?}/{:?}",
+            revoked.revoked_at_unix_seconds, revoked.revocation_reason
+        ));
+        trace.push(format!(
+            "purge={:?}",
+            store.purge_subject_sessions(operator, 2_000).await.unwrap()
+        ));
+        trace.push(format!(
+            "purged-gone={:?} kept={:?}",
+            store
+                .get_subject_session(operator, &sessions[2].verifier)
+                .await
+                .unwrap()
+                .is_none(),
+            store
+                .get_subject_session(operator, &sessions[0].verifier)
+                .await
+                .unwrap()
+                .is_some()
+        ));
+        trace.push(format!(
+            "other-operator={:?}",
+            store
+                .get_subject_session(
+                    &OperatorPrincipal::new("operator-other").unwrap(),
+                    &sessions[0].verifier
+                )
+                .await
+                .unwrap()
+                .is_none()
+        ));
+        trace
+    }
+    let expected = exercise(&memory, &operator, [&a, &b, &c]).await;
+    assert_eq!(exercise(postgres, &operator, [&a, &b, &c]).await, expected);
+    assert_eq!(
+        expected,
+        vec![
+            "duplicate=true",
+            "malformed=true",
+            "touch=true",
+            "touch-back=true",
+            "after-touch=Some(1200)",
+            "revoke-one=true/false",
+            "touch-revoked=false",
+            "family=2",
+            "family-row=Some(1300)/Some(\"epoch-changed\")",
+            "purge=1",
+            "purged-gone=true kept=true",
+            "other-operator=true",
+        ]
+    );
+    harness.teardown().await;
 }

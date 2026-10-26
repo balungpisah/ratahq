@@ -13,6 +13,12 @@ path = "src/lib.rs"
 name = "ratahq-api"
 path = "src/main.rs"
 
+[features]
+# DEVELOPMENT ONLY: loopback provider routes and token endpoints (the local test IdP), and the
+# operator-channel invitation commands (`seed` invitations, `membership invite`). Refused in
+# release graphs and in the Dockerfile by scripts/security/check_release_features.py.
+dev-identity = ["ratahq-identity/loopback-routes"]
+
 [dependencies]
 ratahq-telemetry.workspace = true
 ratahq-engine.workspace = true
@@ -31,17 +37,23 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["service", "tokio"] }
 # Already in the graph through axum; names the frame type for the body-read deadline wrapper.
 http-body = "1"
+# Subject-login code exchange only: rustls, no redirects, bounded (src/subject.rs).
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
+url.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "signal", "sync", "time"] }
 
 [dev-dependencies]
 num-rational.workspace = true
+# DEV/TEST ONLY local OpenID provider for subject-login tests; never a normal dependency.
+ratahq-test-idp = { path = "../ratahq-test-idp" }
 sqlx.workspace = true
-ratahq-identity.workspace = true
+# Tests register loopback routes for the local test IdP.
+ratahq-identity = { workspace = true, features = ["loopback-routes"] }
 ratahq-tenancy.workspace = true
 tower.workspace = true
 

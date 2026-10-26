@@ -62,6 +62,10 @@ const REQUIRED_TABLE_PRIVILEGES: &[(&str, &[&str])] = &[
     ),
     ("status_challenges", &["SELECT", "INSERT", "DELETE"]),
     (
+        "subject_sessions",
+        &["SELECT", "INSERT", "UPDATE", "DELETE"],
+    ),
+    (
         "business_history_high_water",
         &["SELECT", "INSERT", "UPDATE"],
     ),

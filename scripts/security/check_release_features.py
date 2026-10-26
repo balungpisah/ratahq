@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Refuse a release feature graph that enables test-only capability forging.
+"""Refuse a release graph that reaches test-only code.
+
+Two things are test-only: `ratahq-identity`'s `test-support` feature and the dev/test
+OpenID provider crate `ratahq-test-idp`.
 
 `ratahq-identity`'s `test-support` feature compiles `IdentityRegister::test_subject_capability`,
 which mints a subject capability with no verified login. It may only be enabled from
@@ -7,19 +10,51 @@ which mints a subject capability with no verified login. It may only be enabled 
 normal and build feature graphs of every release binary crate and refuses if the feature is
 reachable from any of them.
 """
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-RELEASE_CRATES = ("ratahq-api", "ratahq-shell")
-FORBIDDEN = ('ratahq-identity feature "test-support"',)
+RELEASE_CRATES = ("ratahq-api", "ratahq-shell", "ratahq-consumer-client")
+FORBIDDEN = (
+    'ratahq-identity feature "test-support"',
+    # Development-only loopback provider routes / token endpoints and operator invitations.
+    'ratahq-identity feature "loopback-routes"',
+    'ratahq-api feature "dev-identity"',
+)
+# The dev/test OpenID provider must never be reachable from a shipped binary.
+FORBIDDEN_PACKAGES = ("ratahq-test-idp",)
+RELEASE_BINARIES = ("ratahq-api", "ratahq-shell", "ratahq-consumer")
 
 
 def offending(tree_output: str) -> list[str]:
-    """Return the forbidden feature nodes present in one `cargo tree -e features` output."""
+    """Return the forbidden feature and package nodes in one `cargo tree -e features` output."""
     lines = {line.strip() for line in tree_output.splitlines()}
-    return [node for node in FORBIDDEN if node in lines]
+    found = [node for node in FORBIDDEN if node in lines]
+    for package in FORBIDDEN_PACKAGES:
+        if any(line == package or line.startswith(package + " ") for line in lines):
+            found.append(package)
+    return found
+
+
+def dockerfile_offending(dockerfile: str) -> list[str]:
+    """The container build must name exactly the shipped binaries, and never a dev tool."""
+    builds = [line for line in dockerfile.splitlines() if "cargo build" in line]
+    if len(builds) != 1:
+        return ["the Dockerfile must have exactly one cargo build"]
+    named = set(re.findall(r"--bin\s+(\S+)", builds[0]))
+    problems = []
+    if named != set(RELEASE_BINARIES):
+        problems.append(f"the Dockerfile builds {sorted(named)}, not {sorted(RELEASE_BINARIES)}")
+    if "--workspace" in builds[0] or "--all" in builds[0].split():
+        problems.append("the Dockerfile builds the whole workspace")
+    if "--features" in builds[0] or "--all-features" in builds[0]:
+        problems.append("the Dockerfile enables cargo features")
+    for package in FORBIDDEN_PACKAGES:
+        if package in dockerfile:
+            problems.append(f"the Dockerfile names {package}")
+    return problems
 
 
 def release_tree(crate: str, manifest: Path) -> str:
@@ -30,9 +65,17 @@ def release_tree(crate: str, manifest: Path) -> str:
     ).stdout
 
 
-def main(manifest: Path = ROOT / "engine/Cargo.toml") -> int:
+def main(
+    manifest: Path = ROOT / "engine/Cargo.toml", dockerfile: Path | None = ROOT / "Dockerfile"
+) -> int:
     failures = []
-    for crate in RELEASE_CRATES:
+    if dockerfile is not None:
+        failures += dockerfile_offending(dockerfile.read_text(encoding="utf-8"))
+    crates = [crate for crate in RELEASE_CRATES if (manifest.parent / crate).is_dir()]
+    if not crates:
+        print("RELEASE_FEATURES_REFUSED: no release crate found", file=sys.stderr)
+        return 1
+    for crate in crates:
         try:
             tree = release_tree(crate, manifest)
         except subprocess.CalledProcessError as error:
@@ -44,7 +87,7 @@ def main(manifest: Path = ROOT / "engine/Cargo.toml") -> int:
             return 1
         failures += [f"{crate}: {node}" for node in offending(tree)]
     if failures:
-        print("RELEASE_FEATURES_REFUSED: test-only features in a release graph: "
+        print("RELEASE_FEATURES_REFUSED: test-only code in a release graph: "
               + "; ".join(failures), file=sys.stderr)
         return 1
     print("RELEASE_FEATURES_OK")

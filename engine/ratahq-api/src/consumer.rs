@@ -222,6 +222,18 @@ pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_IN_FLIGHT_REQUESTS: usize = 64;
 pub const DEFAULT_HISTORY_LIMIT: u16 = ratahq_store::DEFAULT_BUSINESS_HISTORY_PAGE;
 
+#[path = "subject.rs"]
+mod subject;
+pub use subject::{
+    CSRF_HEADER as SUBJECT_CSRF_HEADER, LOGIN_COOKIE as SUBJECT_LOGIN_COOKIE,
+    SESSION_COOKIE as SUBJECT_SESSION_COOKIE,
+};
+pub use subject::{
+    MAX_PENDING_PER_PEER as SUBJECT_MAX_PENDING_PER_PEER,
+    MAX_PENDING_PER_ROUTE as SUBJECT_MAX_PENDING_PER_ROUTE,
+    STARTS_BURST_PER_ROUTE as SUBJECT_STARTS_BURST_PER_ROUTE,
+};
+
 pub(crate) fn consumer_problem_status(code: &str) -> Option<StatusCode> {
     ratahq_contract::problem::canonical_status(code)
         .and_then(|status| StatusCode::from_u16(status).ok())
@@ -246,6 +258,7 @@ pub struct ConsumerAppState<S: Store> {
     registration_status:
         ratahq_service::persistence::registration_status::RegistrationStatusAuthority<S>,
     reads: ReadAuthorityHandle<S>,
+    subject: Arc<subject::SubjectLogins>,
     #[cfg(test)]
     test_unix_now: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
@@ -272,6 +285,7 @@ impl<S: Store> ConsumerAppState<S> {
             history_cursor_mac,
             registration_status,
             reads,
+            subject: Arc::new(subject::SubjectLogins::new()?),
             #[cfg(test)]
             test_unix_now: None,
         })
@@ -314,9 +328,31 @@ impl<S: Store> ConsumerAppState<S> {
             history_cursor_mac,
             registration_status,
             reads,
+            subject: Arc::new(subject::SubjectLogins::new()?),
             #[cfg(test)]
             test_unix_now: None,
         })
+    }
+
+    /// Believe `X-Forwarded-For` for subject-login rate keys from exactly this proxy.
+    pub fn with_subject_trusted_proxy(
+        mut self,
+        trusted: Arc<crate::peer::TrustedProxies>,
+    ) -> Result<Self, &'static str> {
+        self.subject = Arc::new(subject::SubjectLogins::with_trusted_proxy(trusted)?);
+        Ok(self)
+    }
+
+    /// Test-only: a different per-route start bucket for subject logins.
+    #[cfg(test)]
+    pub(crate) fn with_subject_route_bucket(
+        mut self,
+        burst: u32,
+        per_second: f64,
+    ) -> Result<Self, &'static str> {
+        self.subject =
+            Arc::new(subject::SubjectLogins::new()?.with_route_bucket(burst, per_second));
+        Ok(self)
     }
 
     pub fn shared_service(&self) -> &Arc<Mutex<PersistedService<S>>> {
@@ -350,6 +386,7 @@ impl<S: Store> ConsumerAppState<S> {
             history_cursor_mac,
             registration_status,
             reads,
+            subject: Arc::new(subject::SubjectLogins::new()?),
             test_unix_now: Some(unix_now),
         })
     }
@@ -577,6 +614,7 @@ impl<S: Store> Clone for ConsumerAppState<S> {
             history_cursor_mac: Arc::clone(&self.history_cursor_mac),
             registration_status: self.registration_status.clone(),
             reads: self.reads.clone(),
+            subject: Arc::clone(&self.subject),
             #[cfg(test)]
             test_unix_now: self.test_unix_now.clone(),
         }
@@ -740,6 +778,22 @@ fn build_consumer_router<S: Store + Clone + 'static>(
             "/management/identity/split-proposals/{proposal_id}/refuse",
             post(refuse_identity_split_proposal::<S>),
         )
+        // End-person login (P2). Public on the consumer site; the session is a `__Host-`
+        // cookie, never a bearer token, and no management credential is involved.
+        // First-binding invitations (owner decision 1): the application's own workload
+        // credential only; the secret is shown once to that workload and never stored.
+        .route(
+            "/memberships/{handle}/invitations",
+            post(issue_membership_invitation::<S>),
+        )
+        .route("/subject/login", post(subject::begin_login::<S>))
+        .route(
+            "/subject/invitations/redeem",
+            post(subject::begin_redemption::<S>),
+        )
+        .route("/subject/login/callback", get(subject::login_callback::<S>))
+        .route("/subject/session", get(subject::session_info::<S>))
+        .route("/subject/logout", post(subject::logout::<S>))
         .route("/contribution/typed-claims", post(submit_typed_claim::<S>))
         .route(
             "/contribution/lifecycle-events",
@@ -805,6 +859,8 @@ fn build_consumer_router<S: Store + Clone + 'static>(
 
     Router::new()
         .nest("/api/v1", token.merge(protected).merge(status))
+        // The end-person document lives outside the versioned API, on the subject host only.
+        .merge(crate::subject_page::router())
         .fallback(|| async {
             ApiError::NotFound {
                 resource: "route".to_owned(),
@@ -2046,6 +2102,50 @@ async fn get_provider_route<S: Store>(
     read.provider_route_view(token.expose_to_service(), &application, &route, now)
         .map(Json)
         .map_err(map_protected_error)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IssueInvitationRequest {
+    created_at_unix_seconds: u64,
+}
+
+async fn issue_membership_invitation<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    ApiPath(handle): ApiPath<String>,
+    idempotency_key: IdempotencyKey,
+    StrictJson(request): StrictJson<IssueInvitationRequest>,
+) -> Result<Response, ApiError> {
+    let command = ratahq_service::IssueInvitationCommand {
+        idempotency_key: idempotency_key.into_inner(),
+        created_at_unix_seconds: request.created_at_unix_seconds,
+        membership_handle: handle,
+    };
+    let (view, invitation) = state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                service
+                    .issue_membership_invitation(token, command, now)
+                    .await
+                    .map_err(map_protected_error)
+            })
+        })
+        .await?;
+    let mut result: serde_json::Value =
+        serde_json::from_slice(&view.result_bytes).map_err(|_| ApiError::DependencyUnavailable)?;
+    // Shown once: only the response to the issuing request carries the secret. An exact
+    // replay returns the durable result, which never held it.
+    if let (Some(invitation), Some(object)) = (invitation, result.as_object_mut()) {
+        object.insert(
+            "invitation".to_owned(),
+            serde_json::Value::String(invitation),
+        );
+    }
+    Ok(Json(serde_json::json!({ "result": result })).into_response())
 }
 
 async fn get_identity_person_state<S: Store>(

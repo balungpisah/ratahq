@@ -1800,6 +1800,8 @@ dependencies = [
  "ratahq-store-postgres",
  "ratahq-telemetry",
  "ratahq-tenancy",
+ "ratahq-test-idp",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1808,6 +1810,7 @@ dependencies = [
  "thiserror 2.0.20",
  "tokio",
  "tower",
+ "url",
 ]
 
 [[package]]
@@ -1974,6 +1977,20 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "ratahq-test-idp"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "ed25519-dalek 3.0.0",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "url",
 ]
 
 [[package]]

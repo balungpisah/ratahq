@@ -495,6 +495,7 @@ GRANT SELECT, INSERT, DELETE ON business_history TO bench_runtime;
 GRANT SELECT, INSERT, UPDATE ON business_history_high_water TO bench_runtime;
 GRANT SELECT, INSERT, UPDATE, DELETE ON registration_archives TO bench_runtime;
 GRANT SELECT, INSERT, DELETE ON status_challenges TO bench_runtime;
+GRANT SELECT, INSERT, UPDATE, DELETE ON subject_sessions TO bench_runtime;
 GRANT SELECT, INSERT, UPDATE ON evidence_records TO bench_runtime;
 GRANT SELECT, INSERT ON evidence_transitions, evidence_deliveries TO bench_runtime;
 GRANT SELECT ON _sqlx_migrations TO bench_runtime;

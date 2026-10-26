@@ -826,6 +826,22 @@ impl AuthenticatedPrincipal {
         }
     }
 
+    /// Mint the login result of an invitation redemption: a verified provider principal whose
+    /// first binding is authorized by the redeemed invitation, recorded under
+    /// [`ProofClass::InvitationRedemption`].
+    pub(crate) fn from_invitation_redemption(
+        principal: ExternalPrincipalRef,
+        application: ApplicationId,
+        authenticated_at: u64,
+    ) -> Self {
+        Self {
+            key: BindingKey::ExternalPrincipal(principal),
+            application,
+            proof_class: ProofClass::InvitationRedemption,
+            authenticated_at: Some(authenticated_at),
+        }
+    }
+
     /// Mint the login result of an ID token that
     /// [`crate::provider_verify::verify_id_token`] verified against a registered route.
     pub(crate) fn from_provider_login(

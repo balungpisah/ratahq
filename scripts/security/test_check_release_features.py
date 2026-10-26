@@ -13,6 +13,25 @@ SPEC.loader.exec_module(MODULE)
 
 
 class OffendingTests(unittest.TestCase):
+    def test_development_identity_features_refuse(self):
+        for node in ('ratahq-api feature "dev-identity"', 'ratahq-identity feature "loopback-routes"'):
+            self.assertEqual(MODULE.offending(f"ratahq-api v0.1.0\n{node}\n"), [node])
+
+    def test_the_test_idp_package_refuses(self):
+        tree = 'ratahq-api v0.1.0\nratahq-test-idp v0.1.0 (/x/ratahq-test-idp)\n'
+        self.assertEqual(MODULE.offending(tree), ["ratahq-test-idp"])
+
+    def test_the_dockerfile_must_build_exactly_the_shipped_binaries(self):
+        good = "RUN cargo build --release --bin ratahq-api --bin ratahq-shell --bin ratahq-consumer"
+        self.assertEqual(MODULE.dockerfile_offending(good), [])
+        for bad in (
+            good + " --bin ratahq-test-idp",
+            "RUN cargo build --release --workspace --bin ratahq-api --bin ratahq-shell --bin ratahq-consumer",
+            good + "\nRUN cargo build --bin other",
+            good + " --features ratahq-api/dev-identity",
+        ):
+            self.assertNotEqual(MODULE.dockerfile_offending(bad), [], bad)
+
     def test_a_clean_release_graph_passes(self):
         tree = 'ratahq-api v0.1.0\nratahq-identity v0.1.0\nratahq-identity feature "default"\n'
         self.assertEqual(MODULE.offending(tree), [])
@@ -27,15 +46,21 @@ class OffendingTests(unittest.TestCase):
 
 
 
-def write_workspace(root: Path, api_identity_features: str) -> Path:
+def write_workspace(root: Path, api_identity_features: str, shell_uses_test_idp: bool = False) -> Path:
     """A throwaway three-crate workspace shaped like the release graph. No real manifest is
     read or written."""
     (root / "Cargo.toml").write_text(
-        '[workspace]\nresolver = "2"\nmembers = ["ratahq-identity", "ratahq-api", "ratahq-shell"]\n')
+        '[workspace]\nresolver = "2"\n'
+        'members = ["ratahq-identity", "ratahq-api", "ratahq-shell", "ratahq-test-idp"]\n')
+    test_idp_dependency = (
+        '[dependencies]\nratahq-test-idp = { path = "../ratahq-test-idp" }\n'
+        if shell_uses_test_idp else ""
+    )
     crates = {
         "ratahq-identity": '[features]\ntest-support = []\n',
         "ratahq-api": f'[dependencies]\nratahq-identity = {{ path = "../ratahq-identity"{api_identity_features} }}\n',
-        "ratahq-shell": "",
+        "ratahq-test-idp": "",
+        "ratahq-shell": test_idp_dependency,
     }
     for name, extra in crates.items():
         (root / name / "src").mkdir(parents=True)
@@ -48,15 +73,18 @@ def write_workspace(root: Path, api_identity_features: str) -> Path:
 
 
 class ReleaseGraphControls(unittest.TestCase):
-    def run_guard(self, features: str) -> int:
+    def run_guard(self, features: str, shell_uses_test_idp: bool = False) -> int:
         with tempfile.TemporaryDirectory() as directory:
-            manifest = write_workspace(Path(directory), features)
+            manifest = write_workspace(Path(directory), features, shell_uses_test_idp)
             with contextlib.redirect_stdout(io.StringIO()), \
                     contextlib.redirect_stderr(io.StringIO()):
-                return MODULE.main(manifest)
+                return MODULE.main(manifest, None)
 
     def test_negative_control_a_release_graph_with_test_support_exits_non_zero(self):
         self.assertEqual(self.run_guard(', features = ["test-support"]'), 1)
+
+    def test_negative_control_a_release_crate_depending_on_the_test_idp_exits_non_zero(self):
+        self.assertEqual(self.run_guard("", shell_uses_test_idp=True), 1)
 
     def test_positive_control_the_same_graph_without_it_passes(self):
         self.assertEqual(self.run_guard(""), 0)

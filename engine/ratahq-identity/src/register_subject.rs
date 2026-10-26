@@ -147,6 +147,110 @@ impl IdentityRegister {
         })
     }
 
+    fn anchor_key(&self) -> ring::hmac::Key {
+        ring::hmac::Key::new(ring::hmac::HMAC_SHA256, self.handle_key.as_str().as_bytes())
+    }
+
+    /// The durable anchor for a session minted from `cap`. Requires a login capability: an
+    /// ordinary class minted through an active binding.
+    pub fn session_anchor(
+        &self,
+        cap: &SubjectCapability,
+    ) -> Result<SubjectSessionAnchor, IdentityError> {
+        let unanchorable = || refused("the capability cannot anchor a session");
+        let relation = cap.relation.as_ref().ok_or_else(unanchorable)?;
+        let binding_id = relation.binding.clone().ok_or_else(unanchorable)?;
+        let binding = self.bindings.get(&binding_id).ok_or_else(unanchorable)?;
+        if cap.class != SubjectSessionClass::Ordinary
+            || binding.membership_id != relation.membership
+        {
+            return Err(unanchorable());
+        }
+        let mut anchor = SubjectSessionAnchor {
+            subject: cap.subject.clone(),
+            application: relation.application.clone(),
+            membership: relation.membership.clone(),
+            binding: binding_id,
+            person_epoch: cap.person_epoch,
+            membership_epoch: relation.membership_epoch,
+            binding_epoch: binding.binding_epoch,
+            class: cap.class,
+            authenticated_at: cap.authenticated_at,
+            tag: String::new(),
+        };
+        anchor.tag = hex::encode(ring::hmac::sign(
+            &self.anchor_key(),
+            &anchor.signing_message(),
+        ));
+        Ok(anchor)
+    }
+
+    /// Re-derive the session's capability at use. Refuses (`session-stale`) when the tag does
+    /// not verify, or the binding, membership or person no longer matches the anchor exactly
+    /// or no longer admits the session class. The caller revokes the session on refusal.
+    pub fn capability_from_anchor(
+        &self,
+        anchor: &SubjectSessionAnchor,
+    ) -> Result<SubjectCapability, IdentityError> {
+        let stale = || refused("session-stale");
+        let tag = hex::decode(&anchor.tag).map_err(|_| stale())?;
+        ring::hmac::verify(&self.anchor_key(), &anchor.signing_message(), &tag)
+            .map_err(|_| stale())?;
+        let binding = self.bindings.get(&anchor.binding).ok_or_else(stale)?;
+        let membership = self.memberships.get(&anchor.membership).ok_or_else(stale)?;
+        let person = self.persons.get(&anchor.subject).ok_or_else(stale)?;
+        let class_admits = match anchor.class {
+            SubjectSessionClass::Ordinary => {
+                binding.state == BindingState::Active
+                    && matches!(
+                        membership.state,
+                        MembershipState::Active
+                            | MembershipState::Provisional
+                            | MembershipState::Restricted
+                    )
+                    && person.control.is_current()
+                    && !matches!(
+                        person.disposition,
+                        PersonDisposition::Superseded { .. }
+                            | PersonDisposition::Refused
+                            | PersonDisposition::Retired
+                    )
+                    && !matches!(
+                        person.uncertainty(),
+                        Some(UncertaintyState::SuspectedDuplicate | UncertaintyState::Contested)
+                    )
+            }
+            // Departure and rights-recovery sessions have no durable mint in P2.
+            SubjectSessionClass::Departure | SubjectSessionClass::RightsRecovery => false,
+        };
+        if !class_admits
+            || binding.membership_id != anchor.membership
+            || binding.binding_epoch != anchor.binding_epoch
+            || membership.subject != anchor.subject
+            || membership.application != anchor.application
+            || membership.membership_epoch != anchor.membership_epoch
+            || person.person_epoch != anchor.person_epoch
+        {
+            return Err(stale());
+        }
+        Ok(SubjectCapability {
+            role: RoleCapability::subject_controller(ActorRef::new(format!(
+                "subject-session-{}",
+                &anchor.tag[..32]
+            ))?),
+            subject: anchor.subject.clone(),
+            person_epoch: anchor.person_epoch,
+            relation: Some(SubjectRelation {
+                application: anchor.application.clone(),
+                membership: anchor.membership.clone(),
+                binding: Some(anchor.binding.clone()),
+                membership_epoch: anchor.membership_epoch,
+            }),
+            class: anchor.class,
+            authenticated_at: anchor.authenticated_at,
+        })
+    }
+
     /// Degrade the ordinary capability that just left its membership into the departure
     /// class, which permits only [`Self::close_departure`] for that membership. Consumes the
     /// ordinary capability.

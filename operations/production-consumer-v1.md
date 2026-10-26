@@ -90,6 +90,18 @@ each declaration. It does not install workload authority; normal `serve` startup
 the configured management bootstrap. Repeating a membership declaration returns the same
 handle.
 
+First-binding invitations go to the application, never to the operator (owner decision 1):
+the application's workload calls `POST /api/v1/memberships/{handle}/invitations` and delivers the
+once-shown secret to the person, who redeems it at `https://$SUBJECT_HOST/me` with a fresh sign-in.
+Release builds of `seed` print no invitations and `ratahq-api membership invite` refuses; both
+work only in a `dev-identity` development build (`cargo build -p ratahq-api --features
+dev-identity`), for local work with the dev-only `ratahq-test-idp`. The API process makes the code
+exchange itself: it needs direct HTTPS egress to each route's public token endpoint (no proxy is
+used, so the address check sees the real destination). The subject-session key is HKDF-derived
+from `history_cursor_secret`; rotating that secret signs every person out and invalidates history
+cursors. Set `RATAHQ_API_TRUSTED_PROXY` to the edge (for example `caddy`) so per-client sign-in
+limits key on the real client address.
+
 An optional continuity roster declares `tenant_id`, an advancing `roster_version`, and
 `entries` containing `application`, `subject`, `control_group_id`, and `disposition`.
 Every entry must refer to a membership declaration in the same file **under the roster's

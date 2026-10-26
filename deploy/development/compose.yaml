@@ -159,6 +159,8 @@ services:
       RATAHQ_CONFIG_PATH: /run/config/ratahq/runtime.json
       RATAHQ_HISTORY_RETENTION_SECONDS: ${RATAHQ_HISTORY_RETENTION_SECONDS:-31536000}
       RATAHQ_DATABASE_URL: postgresql://ratahq_runtime:${RATAHQ_RUNTIME_PASSWORD:?set RATAHQ_RUNTIME_PASSWORD}@postgres:5432/ratahq
+      # Believe X-Forwarded-For from the edge only, for per-client end-person sign-in limits.
+      RATAHQ_API_TRUSTED_PROXY: caddy
     volumes:
       - ./runtime/runtime.json:/run/config/ratahq/runtime.json:ro
       - ./runtime/genesis-plan.json:/run/config/ratahq/genesis-plan.json:ro
@@ -306,6 +308,9 @@ services:
       # Public tenant site (landing, join, console). Same .invalid default
       # convention: without a public name the site stays unroutable.
       PUBLIC_HOST: ${PUBLIC_HOST:-public.invalid}
+      # End-person site (/me and /api/v1/subject/*), its own host so the session cookie never
+      # shares an origin with the shell. Same .invalid default convention.
+      SUBJECT_HOST: ${SUBJECT_HOST:-subject.invalid}
     ports:
       - "80:80"
       - "443:443"

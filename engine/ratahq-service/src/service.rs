@@ -149,6 +149,16 @@ pub struct IdentityMembershipProvisioning {
     pub account_user: String,
 }
 
+/// A provisioned membership with its one-time invitation. `invitation` is shown once and
+/// is never stored or logged by the service.
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+pub struct ProvisionedInvitation {
+    pub membership: String,
+    pub handle: String,
+    pub invitation: String,
+    pub invitation_expires_at: u64,
+}
+
 /// The provisioned membership as the outside world may name it: the membership id for
 /// lifecycle commands and the derived handle for claims and projection subjects.
 #[derive(Clone, Debug)]
@@ -729,6 +739,77 @@ impl RataHqService {
             .bootstrap
             .grant(IdentityActorRole::IdentityAdjudicator, actor)?;
         Ok((capability, self.touch_identity()))
+    }
+
+    /// Provision a membership exactly as [`Self::provision_identity_membership`] does, then
+    /// issue its single-use first-binding invitation (owner decision 1). The secret comes from
+    /// the caller's CSPRNG *outside* the commit, so staging stays deterministic, and is
+    /// returned once: only its verifier is stored.
+    pub fn provision_identity_membership_with_invitation(
+        &mut self,
+        provisioning: IdentityMembershipProvisioning,
+        secret: ratahq_identity::InvitationSecret,
+        now: u64,
+    ) -> Result<ProvisionedInvitation, ServiceError> {
+        let provisioned = self.provision_identity_membership(provisioning)?;
+        let expires_at = self.issue_identity_invitation(&provisioned.membership, &secret, now)?;
+        Ok(ProvisionedInvitation {
+            membership: provisioned.membership,
+            handle: provisioned.handle,
+            invitation: secret.expose_once(),
+            invitation_expires_at: expires_at,
+        })
+    }
+
+    /// Issue (or replace) the first-binding invitation of one membership through the operator
+    /// provisioning channel. Returns the expiry.
+    pub fn issue_identity_invitation(
+        &mut self,
+        membership: &str,
+        secret: &ratahq_identity::InvitationSecret,
+        now: u64,
+    ) -> Result<u64, ServiceError> {
+        let membership = ratahq_identity::domain::MembershipId::new(membership)
+            .map_err(ServiceError::Identity)?;
+        let operator = ratahq_identity::domain::ActorRef::new("identity-provisioning")
+            .map_err(ServiceError::Identity)?;
+        let provisioner = self
+            .bootstrap
+            .grant(IdentityActorRole::IdentityProvisioner, operator)?;
+        Ok(self
+            .touch_identity()
+            .issue_invitation(&provisioner, &membership, secret, now)?)
+    }
+
+    /// Issue an invitation on behalf of the application workload `client_id`: journalled under
+    /// the provisioning role with the workload client as the accountable reference.
+    pub(crate) fn issue_workload_invitation(
+        &mut self,
+        client_id: &str,
+        membership: &ratahq_identity::domain::MembershipId,
+        secret: &ratahq_identity::InvitationSecret,
+        now: u64,
+    ) -> Result<u64, ServiceError> {
+        let actor = ratahq_identity::domain::ActorRef::new(client_id.to_owned())
+            .map_err(ServiceError::Identity)?;
+        let provisioner = self
+            .bootstrap
+            .grant(IdentityActorRole::IdentityProvisioner, actor)?;
+        Ok(self
+            .touch_identity()
+            .issue_invitation(&provisioner, membership, secret, now)?)
+    }
+
+    /// Redeem a first-binding invitation with a fresh verified login (P2).
+    pub(crate) fn redeem_identity_invitation(
+        &mut self,
+        invitation: &str,
+        verified: ratahq_identity::VerifiedProviderLogin,
+        now: u64,
+    ) -> Result<ratahq_identity::InvitationRedemption, ServiceError> {
+        Ok(self
+            .touch_identity()
+            .redeem_invitation(invitation, verified, now)?)
     }
 
     /// Mint the tenant-administrator capability for one authenticated management workload

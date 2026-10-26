@@ -211,6 +211,10 @@ pub use consumer::{
     ProposeSplitCommand,
 };
 pub use consumer::{
+    InvitationIssuedResult, InvitationRedeemedResult, IssueInvitationCommand,
+    RedeemInvitationCommand, SUBJECT_ACTOR_CLIENT_ID, SubjectLoginRoute,
+};
+pub use consumer::{
     ProviderRouteKeysRotatedResult, ProviderRouteOutcome, ProviderRouteRegisteredResult,
     ProviderRouteView, ProviderRouteWithdrawnResult, RegisterProviderRouteCommand,
     RotateProviderRouteKeysCommand, WithdrawProviderRouteCommand,
@@ -250,8 +254,8 @@ pub use room_moderation_projection::{
     project_room_moderation, verify_room_moderation_projection,
 };
 pub use service::{
-    IdentityMembershipProvisioning, InstanceId, LocalGenesisApproval, ProvisionedMembership,
-    RataHqService, SealedServiceState, ServiceConfig,
+    IdentityMembershipProvisioning, InstanceId, LocalGenesisApproval, ProvisionedInvitation,
+    ProvisionedMembership, RataHqService, SealedServiceState, ServiceConfig,
 };
 
 pub mod snapshot_capacity;

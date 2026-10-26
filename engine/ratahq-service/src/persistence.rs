@@ -126,6 +126,7 @@ use ratahq_tenancy::{
 };
 
 pub mod registration_status;
+pub mod subject;
 
 /// How many times a durable write is attempted before the service gives up.
 ///

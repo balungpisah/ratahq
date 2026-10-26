@@ -372,8 +372,17 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
 
     let persistence_health = service.health();
 
+    let trusted_proxy = ratahq_api::peer::TrustedProxy::from_env()?;
+    let trusted_proxies = if matches!(trusted_proxy, ratahq_api::peer::TrustedProxy::Host(_)) {
+        tokio::task::spawn_blocking(move || ratahq_api::peer::TrustedProxies::new(trusted_proxy))
+            .await
+            .map_err(|_| "trusted proxy resolution failed")?
+    } else {
+        ratahq_api::peer::TrustedProxies::new(trusted_proxy)
+    };
     let state = ConsumerAppState::new(service, &runtime.public_issuer)
-        .map_err(|_| "configured public issuer is invalid")?;
+        .map_err(|_| "configured public issuer is invalid")?
+        .with_subject_trusted_proxy(trusted_proxies)?;
     let accepting = Arc::new(AtomicBool::new(false));
     let database_healthy = Arc::new(AtomicBool::new(false));
     let clock_healthy = Arc::new(AtomicBool::new(true));
@@ -754,7 +763,7 @@ async fn serve_http_bounded(
                 continue;
             }
             accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => stream,
+                Ok((stream, peer)) => (stream, peer),
                 Err(_) => {
                     tokio::select! {
                         _ = &mut shutdown => break,
@@ -768,7 +777,12 @@ async fn serve_http_bounded(
             drop(stream);
             continue;
         }
-        let service = hyper_util::service::TowerToHyperService::new(app.clone());
+        let (stream, peer) = stream;
+        // The connection peer, for per-client limits on unauthenticated routes.
+        let service = hyper_util::service::TowerToHyperService::new(
+            app.clone()
+                .layer(axum::Extension(ratahq_api::peer::PeerAddress(peer))),
+        );
         let mut stop = stop_receiver.clone();
         connections.spawn(async move {
             let mut builder = hyper::server::conn::http1::Builder::new();

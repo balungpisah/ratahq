@@ -472,6 +472,8 @@ pub(crate) mod test_tokens {
             issuer: ISSUER.to_owned(),
             client_id: CLIENT.to_owned(),
             redirect_uri: "https://app.example/me/callback".to_owned(),
+            authorization_endpoint: format!("{ISSUER}/authorize"),
+            token_endpoint: format!("{ISSUER}/token"),
             namespace_scope_kind: NamespaceScopeKind::Application,
             namespace_version: NamespaceVersion::new("v1").unwrap(),
             keys: vec![ed_pinned(ED_KID, 7), rsa_pinned(RSA_KID)],

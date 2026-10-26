@@ -105,6 +105,12 @@ def main(root: pathlib.Path) -> None:
         "identity-provider-route-withdraw-request": "identity-provider-route-withdraw-request.schema.json",
         "identity-provider-route-response": "identity-provider-route-response.schema.json",
         "identity-provider-route-operation-response": "identity-provider-route-operation-response.schema.json",
+        "subject-login-request": "subject-login-request.schema.json",
+        "subject-invitation-request": "subject-invitation-request.schema.json",
+        "subject-login-start-response": "subject-login-start-response.schema.json",
+        "subject-session-response": "subject-session-response.schema.json",
+        "membership-invitation-request": "membership-invitation-request.schema.json",
+        "membership-invitation-operation-response": "membership-invitation-operation-response.schema.json",
     }
 
     def max_utf8_bytes(validator: Any, maximum: int, instance: Any, schema: Any) -> Iterator[Any]:
@@ -160,6 +166,16 @@ def main(root: pathlib.Path) -> None:
         raise SystemExit(
             "PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: workload bearer scheme drift"
         )
+    # End-person sessions are a host-only cookie, never a bearer token.
+    if components.get("securitySchemes", {}).get("subjectSession") != {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "__Host-ratahq-subject",
+    }:
+        raise SystemExit(
+            "PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: subject session scheme drift"
+        )
+    subject_session_routes = {"/subject/session", "/subject/logout"}
     for route, path_item in openapi["paths"].items():
         for method, operation in path_item.items():
             if method not in {"get", "post", "put", "patch", "delete"}:
@@ -169,13 +185,27 @@ def main(root: pathlib.Path) -> None:
                 "/registration-status/challenge",
                 "/registration-status",
             }
-            expected_security = None if route in public_routes else [{"workloadBearer": []}]
+            subject_public_routes = {
+                "/subject/login",
+                "/subject/invitations/redeem",
+                "/subject/login/callback",
+            }
+            if route in subject_public_routes:
+                expected_security = []
+            elif route in subject_session_routes:
+                expected_security = [{"subjectSession": []}]
+            else:
+                expected_security = None if route in public_routes else [{"workloadBearer": []}]
             if operation.get("security") != expected_security:
                 raise SystemExit(
                     "PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: "
                     f"authorization requirement drift at {method.upper()} {route}"
                 )
-            if route not in public_routes and "401" not in operation.get("responses", {}):
+            if (
+                route not in public_routes
+                and route != "/subject/login/callback"
+                and "401" not in operation.get("responses", {})
+            ):
                 raise SystemExit(
                     "PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: "
                     f"authenticated operation lacks 401 response at {method.upper()} {route}"
