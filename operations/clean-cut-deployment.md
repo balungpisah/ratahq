@@ -261,7 +261,46 @@ application, so a clean cut does not leave you locked out:
 | `demo-credential.json` | Same shape, for the pre-created demo application. Secret |
 | `bootstrap-summary.json` | Every generated id: tenant, application, client, key, demo subject, participation epoch |
 
-The three credential files hold seeds. They are secrets. `deploy/development/runtime/` is
+`init --with-adjudicator` also provisions the separately accountable identity adjudicator
+(development and pilot only; see `docs/plans/identity-adjudication-api.md`). It writes one more
+secret, `adjudicator-credential.json` (`client-local-adjudicator` / `key-local-adjudicator`), adds
+an `adjudicator` entry to `management-bootstrap.json`, and records `adjudicator_client_id` in the
+summary. That client holds only the `identity-adjudication` scope and is installed at startup
+right after the management authority. It is the only principal that may call
+`/api/v1/management/identity/persons/{subject}…`. The manager cannot grant, rotate or disable
+it, and no onboarding package or registration approval can carry the scope. Client ids whose
+`-`/`_`/`.` tokens include `adjudicator` are reserved for it: registrations and packages using
+them are refused. Without the flag there is no adjudicator, and those routes refuse every caller.
+Like the other management routes, they are tunnel-only.
+
+The adjudicator's whole lifecycle is the `adjudicator` entry in `management-bootstrap.json`,
+applied at the next startup. After any edit, repin that file's `sha256` in `runtime.json`.
+
+- **Revoke:** delete the `adjudicator` entry and restart. The installed adjudicator is
+  disabled: its tokens stop working and it cannot obtain new ones.
+- **Renew only** (same key): keep `key_id`, `verifying_key` and `key_epoch`, and set a strictly
+  later `grant.expires_at`. Restart. The expiry is extended, and existing tokens keep working,
+  because the key did not change and so no epoch needs to advance. This does not re-enable a
+  revoked adjudicator.
+- **Rotate** (also re-enables a revoked adjudicator): generate a new Ed25519 key, then set
+  `registration.key_id`, `registration.verifying_key` and a `registration.key_epoch` strictly
+  higher than the installed one, optionally with a new `grant.expires_at`. Restart. The old key
+  and all its tokens are refused. Hand over the new seed as a 0600 credential file.
+- **Unchanged entry, or an already-revoked adjudicator with no entry:** startup changes nothing
+  and publishes no new durable revision.
+- **Refused (startup fails closed):** a different key at an equal or lower `key_epoch`, the same
+  key at a higher epoch, the same key with an earlier `grant.expires_at` (to cut access short,
+  revoke instead), re-adding a revoked adjudicator's old key, changed coordinates
+  (workload, application, tenant, audience, purpose, scope), or reusing the management or a
+  package client's key or id.
+
+Adjudication writes are recorded in business history with the caller's `reason_class` and the
+adjudicator client id. Tenant management reads that history, so it never contains the canonical
+person id: the target is the operation id plus the adjudicator-chosen case id. Choose case ids
+that are opaque (for example random). Opening a case whose id equals or contains the subject id
+is refused.
+
+The credential files hold seeds. They are secrets. `deploy/development/runtime/` is
 gitignored; keep it that way and copy credentials out over a private channel.
 
 Redistribute credentials and the `edge-root.crt` per

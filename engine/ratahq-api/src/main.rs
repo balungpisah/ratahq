@@ -50,7 +50,7 @@ const STARTUP_AUDIT_TIMEOUT: Duration = Duration::from_secs(10);
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Includes sockets still receiving headers, before request admission.
 const MAX_CONNECTIONS: usize = 1024;
-const USAGE: &str = "usage:\n  ratahq-api [serve]\n  ratahq-api migrate-only\n  ratahq-api --migrate-only\n  ratahq-api seed --file <seed.json> [--bootstrap-summary <summary.json>]\n  ratahq-api init --directory <path> --public-origin <https-origin> [--listen <address>] [--container-paths]\n  ratahq-api evidence admit --file <bundle.json>\n  ratahq-api evidence transition --file <transitions.json>\n  ratahq-api evidence retention --file <query.json>\n  ratahq-api grouping sign --file <content.json>\n  ratahq-api roster publish --file <roster.json>\n  ratahq-api membership transition --file <transition.json>\n";
+const USAGE: &str = "usage:\n  ratahq-api [serve]\n  ratahq-api migrate-only\n  ratahq-api --migrate-only\n  ratahq-api seed --file <seed.json> [--bootstrap-summary <summary.json>]\n  ratahq-api init --directory <path> --public-origin <https-origin> [--listen <address>] [--container-paths] [--with-adjudicator]\n  ratahq-api evidence admit --file <bundle.json>\n  ratahq-api evidence transition --file <transitions.json>\n  ratahq-api evidence retention --file <query.json>\n  ratahq-api grouping sign --file <content.json>\n  ratahq-api roster publish --file <roster.json>\n  ratahq-api membership transition --file <transition.json>\n";
 
 #[derive(Debug, Eq, PartialEq)]
 enum Mode {
@@ -194,6 +194,7 @@ fn parse_init_mode(arguments: &[String]) -> Result<Mode, &'static str> {
     let mut public_origin = None;
     let mut listen_address = None;
     let mut container_paths = false;
+    let mut with_adjudicator = false;
     let mut index = 0;
     while index < arguments.len() {
         let flag = arguments[index].as_str();
@@ -202,6 +203,14 @@ fn parse_init_mode(arguments: &[String]) -> Result<Mode, &'static str> {
                 return Err(USAGE);
             }
             container_paths = true;
+            index += 1;
+            continue;
+        }
+        if flag == "--with-adjudicator" {
+            if with_adjudicator {
+                return Err(USAGE);
+            }
+            with_adjudicator = true;
             index += 1;
             continue;
         }
@@ -228,6 +237,7 @@ fn parse_init_mode(arguments: &[String]) -> Result<Mode, &'static str> {
         public_origin: public_origin.ok_or(USAGE)?,
         listen_address,
         container_paths,
+        with_adjudicator,
     }))
 }
 
@@ -337,6 +347,21 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
         .await
         .map_err(|_| "management bootstrap failed")?;
     telemetry::log(Level::Info, "startup-management-bootstrap-settled", &[]);
+    // The adjudicator's only lifecycle: configured => installed, kept, renewed or rotated;
+    // absent from configuration => any installed adjudicator is disabled. Committed only when
+    // the reconcile would change sealed authority (or refuse, which fails startup), so an
+    // unchanged restart publishes no extra revision.
+    let adjudication = runtime.adjudication_bootstrap;
+    if service
+        .service()
+        .adjudication_reconcile_needed(adjudication.as_ref())
+    {
+        service
+            .commit(move |owner| owner.reconcile_adjudication_authority(adjudication))
+            .await
+            .map_err(|_| "identity adjudication bootstrap failed")?;
+        telemetry::log(Level::Info, "startup-adjudication-bootstrap-settled", &[]);
+    }
 
     let persistence_health = service.health();
 

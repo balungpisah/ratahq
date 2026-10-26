@@ -17,8 +17,8 @@ use ratahq_api::security::ProblemTypeBase;
 use ratahq_engine::{AdmissionPolicySet, FirstPartyControlRoster, OperatorPrincipal};
 use ratahq_identity::domain::HandleDerivationKey;
 use ratahq_service::{
-    ApplicationActivationDecision, ApprovedConsumerPackage, InitialManagementAuthority,
-    LocalGenesisApproval, ServiceConfig,
+    ApplicationActivationDecision, ApprovedConsumerPackage, InitialAdjudicationAuthority,
+    InitialManagementAuthority, LocalGenesisApproval, ServiceConfig,
     client_auth::{RegisteredWorkloadClient, RetentionPolicy, WorkloadGrant},
     custody::CustodyMaterial,
     service::InstanceId,
@@ -71,6 +71,8 @@ pub(crate) struct LoadedRuntime {
     pub genesis_plan: GenesisRegistryPlan,
     pub genesis_attempt: AttemptId,
     pub management_bootstrap: InitialManagementAuthority,
+    /// The optional, separately accountable identity adjudicator installed after management.
+    pub adjudication_bootstrap: Option<InitialAdjudicationAuthority>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -201,6 +203,27 @@ pub(crate) struct ManagementBootstrap {
     pub(crate) approved_packages: Vec<ApprovedConsumerPackageWire>,
     pub(crate) management_activation: ApplicationActivationDecision,
     pub(crate) retention_policy: RetentionPolicy,
+    /// Optional identity adjudicator client (`identity-adjudication` scope only). Absent unless
+    /// the operator provisioned one; omitted from the file when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) adjudicator: Option<AdjudicatorBootstrap>,
+}
+
+/// The startup-installed identity adjudicator: one registration and its grant.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AdjudicatorBootstrap {
+    pub(crate) registration: RegisteredWorkloadClient,
+    pub(crate) grant: WorkloadGrant,
+}
+
+impl From<AdjudicatorBootstrap> for InitialAdjudicationAuthority {
+    fn from(value: AdjudicatorBootstrap) -> Self {
+        Self {
+            registration: value.registration,
+            grant: value.grant,
+        }
+    }
 }
 
 impl From<&InitialManagementAuthority> for ManagementBootstrap {
@@ -215,6 +238,7 @@ impl From<&InitialManagementAuthority> for ManagementBootstrap {
                 .collect(),
             management_activation: value.management_activation.clone(),
             retention_policy: value.retention_policy.clone(),
+            adjudicator: None,
         }
     }
 }
@@ -331,7 +355,11 @@ fn load(config_path: &Path, database_url: String) -> Result<LoadedRuntime, Runti
         BOOTSTRAP_MAX_BYTES,
         "management bootstrap",
     )?;
-    let management: ManagementBootstrap = parse_json(&bootstrap_bytes, "management bootstrap")?;
+    let mut management: ManagementBootstrap = parse_json(&bootstrap_bytes, "management bootstrap")?;
+    let adjudication_bootstrap = management
+        .adjudicator
+        .take()
+        .map(InitialAdjudicationAuthority::from);
     if management.approved_packages.is_empty()
         || management.approved_packages.len() > MAX_APPROVED_ONBOARDING_PACKAGES
     {
@@ -416,6 +444,25 @@ fn load(config_path: &Path, database_url: String) -> Result<LoadedRuntime, Runti
             "management bootstrap coordinates do not match genesis plan",
         ));
     }
+    if let Some(adjudicator) = adjudication_bootstrap.as_ref()
+        && (adjudicator.registration.token_endpoint_audience != expected_token_audience
+            || adjudicator.grant.audience != config.public_audience
+            || adjudicator.grant.scopes != [ratahq_service::ADJUDICATION_SCOPE]
+            || adjudicator.registration.client_id == management_bootstrap.registration.client_id
+            || adjudicator.registration.verifying_key
+                == management_bootstrap.registration.verifying_key
+            || management_bootstrap
+                .approved_packages
+                .iter()
+                .any(|package| {
+                    package.registration.verifying_key == adjudicator.registration.verifying_key
+                        || package.registration.client_id == adjudicator.registration.client_id
+                }))
+    {
+        return Err(RuntimeConfigError::new(
+            "adjudicator bootstrap must be a distinct client and key holding only identity-adjudication",
+        ));
+    }
 
     Ok(LoadedRuntime {
         config_path: config_path.to_path_buf(),
@@ -447,6 +494,7 @@ fn load(config_path: &Path, database_url: String) -> Result<LoadedRuntime, Runti
         genesis_plan,
         genesis_attempt: config.genesis_plan.attempt,
         management_bootstrap,
+        adjudication_bootstrap,
     })
 }
 
@@ -616,4 +664,165 @@ fn secret_error(label: &'static str) -> RuntimeConfigError {
 
 fn sha256_hex(bytes: &[u8]) -> String {
     crate::hex::encode(&Sha256::digest(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    fn temporary_directory(label: &str) -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        env::temp_dir().join(format!(
+            "ratahq-runtime-{label}-{}-{nonce}",
+            std::process::id()
+        ))
+    }
+
+    fn initialize(directory: &Path, with_adjudicator: bool) {
+        crate::bootstrap::initialize(crate::bootstrap::InitOptions {
+            directory: directory.to_path_buf(),
+            public_origin: "https://api.local.test".to_owned(),
+            listen_address: None,
+            container_paths: false,
+            with_adjudicator,
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn init_with_adjudicator_loads_a_distinct_adjudication_only_principal() {
+        let directory = temporary_directory("adjudicator");
+        initialize(&directory, true);
+        let loaded = load(
+            &directory.join("runtime.json"),
+            "postgres://unused.invalid/ratahq".to_owned(),
+        )
+        .unwrap();
+        let adjudicator = loaded
+            .adjudication_bootstrap
+            .expect("adjudicator provisioned");
+        assert_eq!(
+            adjudicator.grant.scopes,
+            vec![ratahq_service::ADJUDICATION_SCOPE.to_owned()]
+        );
+        let management = &loaded.management_bootstrap;
+        assert_ne!(
+            adjudicator.registration.client_id,
+            management.registration.client_id
+        );
+        assert_ne!(
+            adjudicator.registration.verifying_key,
+            management.registration.verifying_key
+        );
+        assert!(
+            !management
+                .grant
+                .scopes
+                .iter()
+                .chain(
+                    management
+                        .approved_packages
+                        .iter()
+                        .flat_map(|package| package.grant.scopes.iter())
+                )
+                .any(|scope| scope == ratahq_service::ADJUDICATION_SCOPE)
+        );
+        let credential: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(directory.join("adjudicator-credential.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(credential["client_id"], "client-local-adjudicator");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(directory.join("adjudicator-credential.json"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// Rewrite the adjudicator entry of an initialized management bootstrap and repin it.
+    fn patch_adjudicator(directory: &Path, patch: impl FnOnce(&mut serde_json::Value)) {
+        let path = directory.join("management-bootstrap.json");
+        let mut bootstrap: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        patch(&mut bootstrap);
+        let bytes = serde_json::to_vec(&bootstrap).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let runtime_path = directory.join("runtime.json");
+        let mut runtime: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&runtime_path).unwrap()).unwrap();
+        runtime["management_bootstrap"]["sha256"] = serde_json::json!(sha256_hex(&bytes));
+        std::fs::write(&runtime_path, serde_json::to_vec(&runtime).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_loader_refuses_an_adjudicator_reusing_another_clients_key_or_id() {
+        type Patch = fn(&mut serde_json::Value);
+        let cases: [(&str, Patch); 3] = [
+            ("management key", |bootstrap| {
+                bootstrap["adjudicator"]["registration"]["verifying_key"] =
+                    bootstrap["registration"]["verifying_key"].clone();
+            }),
+            ("package key", |bootstrap| {
+                bootstrap["adjudicator"]["registration"]["verifying_key"] =
+                    bootstrap["approved_packages"][0]["registration"]["verifying_key"].clone();
+            }),
+            ("package client id", |bootstrap| {
+                let id = bootstrap["approved_packages"][0]["registration"]["client_id"].clone();
+                bootstrap["adjudicator"]["registration"]["client_id"] = id.clone();
+                bootstrap["adjudicator"]["grant"]["client_id"] = id;
+            }),
+        ];
+        for (label, patch) in cases {
+            let directory = temporary_directory("adjudicator-reuse");
+            initialize(&directory, true);
+            // The unpatched bootstrap loads, so each refusal below is the patched reuse.
+            assert!(
+                load(
+                    &directory.join("runtime.json"),
+                    "postgres://unused.invalid/ratahq".to_owned()
+                )
+                .is_ok()
+            );
+            patch_adjudicator(&directory, patch);
+            assert!(
+                load(
+                    &directory.join("runtime.json"),
+                    "postgres://unused.invalid/ratahq".to_owned()
+                )
+                .is_err(),
+                "{label}"
+            );
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    #[test]
+    fn default_init_provisions_no_adjudicator() {
+        let directory = temporary_directory("no-adjudicator");
+        initialize(&directory, false);
+        let loaded = load(
+            &directory.join("runtime.json"),
+            "postgres://unused.invalid/ratahq".to_owned(),
+        )
+        .unwrap();
+        assert!(loaded.adjudication_bootstrap.is_none());
+        assert!(!directory.join("adjudicator-credential.json").exists());
+        let management =
+            std::fs::read_to_string(directory.join("management-bootstrap.json")).unwrap();
+        assert!(!management.contains("adjudicator"));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 }

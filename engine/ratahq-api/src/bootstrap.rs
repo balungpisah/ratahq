@@ -43,8 +43,8 @@ use serde::Serialize;
 
 use crate::hex;
 use crate::runtime_config::{
-    BootstrapReferences, CustodyBundle, FileReference, GenesisReference, ManagementBootstrap,
-    PUBLIC_AUDIENCE, RuntimeConfigFile, canonical_public_origin,
+    AdjudicatorBootstrap, BootstrapReferences, CustodyBundle, FileReference, GenesisReference,
+    ManagementBootstrap, PUBLIC_AUDIENCE, RuntimeConfigFile, canonical_public_origin,
 };
 
 pub(crate) const DEFAULT_LISTEN_ADDRESS: &str = "127.0.0.1:8791";
@@ -60,6 +60,7 @@ const MANAGEMENT_BOOTSTRAP_FILE: &str = "management-bootstrap.json";
 const CUSTODY_FILE: &str = "custody.json";
 const MANAGER_CREDENTIAL_FILE: &str = "manager-credential.json";
 const DEMO_CREDENTIAL_FILE: &str = "demo-credential.json";
+const ADJUDICATOR_CREDENTIAL_FILE: &str = "adjudicator-credential.json";
 const SUMMARY_FILE: &str = "bootstrap-summary.json";
 const OPERATOR_ID: &str = "operator-local-bootstrap";
 const TENANT_ID: &str = "tenant-local-demo";
@@ -67,6 +68,9 @@ const MANAGEMENT_APPLICATION_ID: &str = "application-local-management";
 const MANAGEMENT_CLIENT_ID: &str = "client-local-management";
 const MANAGEMENT_KEY_ID: &str = "key-local-management";
 const MANAGEMENT_CREDENTIAL_REFERENCE: &str = "credential-local-management";
+const ADJUDICATOR_CLIENT_ID: &str = "client-local-adjudicator";
+const ADJUDICATOR_KEY_ID: &str = "key-local-adjudicator";
+const ADJUDICATOR_WORKLOAD_ID: &str = "workload-local-adjudicator";
 const DEMO_APPLICATION_ID: &str = "application-local-demo";
 const DEMO_CLIENT_ID: &str = "client-local-demo";
 const DEMO_KEY_ID: &str = "key-local-demo";
@@ -86,6 +90,9 @@ pub(crate) struct InitOptions {
     pub(crate) public_origin: String,
     pub(crate) listen_address: Option<String>,
     pub(crate) container_paths: bool,
+    /// Also provision the separately accountable identity adjudicator client. Off by
+    /// default: a deployment gains identity adjudication authority only when asked.
+    pub(crate) with_adjudicator: bool,
 }
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct BootstrapSummary {
@@ -110,6 +117,10 @@ pub(crate) struct BootstrapSummary {
     demo_context_ref: &'static str,
     demo_period_starts_at_unix_seconds: u64,
     demo_period_ends_at_unix_seconds: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    adjudicator_client_id: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    adjudicator_key_id: Option<&'static str>,
     files: BootstrapFiles,
 }
 
@@ -121,6 +132,8 @@ struct BootstrapFiles {
     custody: &'static str,
     manager_credential: &'static str,
     demo_credential: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    adjudicator_credential: Option<&'static str>,
     bootstrap_summary: &'static str,
 }
 
@@ -216,6 +229,18 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
         if public != manager_public {
             break (credential, public);
         }
+    };
+    let adjudicator = if options.with_adjudicator {
+        Some(loop {
+            let (credential, public) =
+                generate_bootstrap_credential(ADJUDICATOR_CLIENT_ID, ADJUDICATOR_KEY_ID)
+                    .map_err(|_| BootstrapError::new("adjudicator credential generation failed"))?;
+            if public != manager_public && public != demo_public {
+                break (credential, public);
+            }
+        })
+    } else {
+        None
     };
 
     let operator = domain(OperatorPrincipal::new(OPERATOR_ID))?;
@@ -326,10 +351,40 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
         }),
     };
     let genesis_bytes = json_bytes(&genesis_plan)?;
-    let management_bytes = json_bytes(&ManagementBootstrap::from(&initial_authority))?;
+    let mut management_bootstrap = ManagementBootstrap::from(&initial_authority);
+    // The adjudicator shares the management application's registry credential so it resolves
+    // as serving, but it is its own client, key and workload with only the
+    // identity-adjudication scope. Management cannot rotate or disable it.
+    management_bootstrap.adjudicator =
+        adjudicator
+            .as_ref()
+            .map(|(_, adjudicator_public)| AdjudicatorBootstrap {
+                registration: registration(
+                    ADJUDICATOR_CLIENT_ID,
+                    ADJUDICATOR_KEY_ID,
+                    *adjudicator_public,
+                    MANAGEMENT_APPLICATION_ID,
+                    MANAGEMENT_CREDENTIAL_REFERENCE,
+                    &token_audience,
+                    ADJUDICATOR_WORKLOAD_ID,
+                ),
+                grant: grant(
+                    ADJUDICATOR_CLIENT_ID,
+                    MANAGEMENT_APPLICATION_ID,
+                    ADJUDICATOR_WORKLOAD_ID,
+                    "identity-adjudication",
+                    ratahq_service::ADJUDICATION_SCOPE,
+                    times.credential_expires_at,
+                ),
+            });
+    let management_bytes = json_bytes(&management_bootstrap)?;
     let custody_bytes = json_bytes(&custody)?;
     let manager_credential_bytes = json_bytes(&manager_credential)?;
     let demo_credential_bytes = json_bytes(&demo_credential)?;
+    let adjudicator_credential_bytes = adjudicator
+        .as_ref()
+        .map(|(credential, _)| json_bytes(credential))
+        .transpose()?;
     let attempt = domain(ratahq_tenancy::domain::AttemptId::new(format!(
         "attempt-{suffix}"
     )))?;
@@ -380,6 +435,8 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
         demo_context_ref: DEMO_CONTEXT,
         demo_period_starts_at_unix_seconds: times.demo_period_starts_at,
         demo_period_ends_at_unix_seconds: times.demo_period_ends_at,
+        adjudicator_client_id: options.with_adjudicator.then_some(ADJUDICATOR_CLIENT_ID),
+        adjudicator_key_id: options.with_adjudicator.then_some(ADJUDICATOR_KEY_ID),
         files: BootstrapFiles {
             runtime: RUNTIME_FILE,
             genesis_plan: GENESIS_FILE,
@@ -387,6 +444,9 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
             custody: CUSTODY_FILE,
             manager_credential: MANAGER_CREDENTIAL_FILE,
             demo_credential: DEMO_CREDENTIAL_FILE,
+            adjudicator_credential: options
+                .with_adjudicator
+                .then_some(ADJUDICATOR_CREDENTIAL_FILE),
             bootstrap_summary: SUMMARY_FILE,
         },
     };
@@ -403,6 +463,9 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
         (SUMMARY_FILE, summary_bytes),
     ] {
         owned.write_private(name, &bytes)?;
+    }
+    if let Some(bytes) = adjudicator_credential_bytes {
+        owned.write_private(ADJUDICATOR_CREDENTIAL_FILE, &bytes)?;
     }
     owned.finish()?;
     Ok(summary)

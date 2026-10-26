@@ -1,0 +1,1270 @@
+//! Service tests for the identity adjudication principal (Phase A of
+//! `docs/plans/identity-adjudication-api.md`): the role comes from the authenticated
+//! `identity-adjudication` scope, every write journals an identity event naming the
+//! adjudicator client, writes are exactly-once, and management never implies the scope.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use super::*;
+use crate::{
+    client_auth::{ClientAuthError, RegisteredWorkloadClient, WorkloadGrant},
+    consumer::{
+        ADJUDICATION_SCOPE, CanonicalizePersonCommand, ClientLifecycleAction,
+        ClientLifecycleCommand, CloseResolutionCaseCommand, InitialAdjudicationAuthority,
+        OpenResolutionCaseCommand,
+    },
+    persistence::PersistedService,
+    test_fixtures::*,
+};
+use ratahq_identity::{DuplicateRiskDecision, IdentityEventKind};
+use ratahq_store::InMemoryStore;
+
+const ADJUDICATOR_CLIENT: &str = "client-adjudicator-write-path";
+const ADJUDICATOR_KEY: &str = "adjudicator-write-path-key";
+const ADJUDICATOR_SEED: u8 = 23;
+
+fn adjudication_authority() -> InitialAdjudicationAuthority {
+    InitialAdjudicationAuthority {
+        registration: RegisteredWorkloadClient {
+            client_id: ADJUDICATOR_CLIENT.to_owned(),
+            token_endpoint_audience: "https://api.ratahq.test/v1/token".to_owned(),
+            key_id: ADJUDICATOR_KEY.to_owned(),
+            verifying_key: signing_key(ADJUDICATOR_SEED).verifying_key().to_bytes(),
+            enabled: true,
+            client_epoch: 1,
+            key_epoch: 1,
+            workload_id: "workload-adjudicator-write-path".to_owned(),
+            application_id: "application-management".to_owned(),
+            tenant_id: "tenant-management".to_owned(),
+            environment: "production".to_owned(),
+            credential_reference: "credential-management-v1".to_owned(),
+        },
+        grant: WorkloadGrant {
+            client_id: ADJUDICATOR_CLIENT.to_owned(),
+            workload_id: "workload-adjudicator-write-path".to_owned(),
+            application_id: "application-management".to_owned(),
+            tenant_id: "tenant-management".to_owned(),
+            environment: "production".to_owned(),
+            audience: "ratahq-consumer-api".to_owned(),
+            purpose: "identity-adjudication".to_owned(),
+            scopes: vec![ADJUDICATION_SCOPE.to_owned()],
+            mandate_epoch: 1,
+            grant_epoch: 1,
+            policy_root_epoch: 1,
+            expires_at: 3_000,
+        },
+    }
+}
+
+async fn seeded(store: InMemoryStore) -> PersistedService<InMemoryStore> {
+    let mut service = PersistedService::start(config(), store).await.unwrap();
+    service
+        .genesis(
+            plan(),
+            ratahq_tenancy::domain::AttemptId::new(ATTEMPT).unwrap(),
+            ratahq_tenancy::domain::UnixSeconds(NOW),
+        )
+        .await
+        .unwrap();
+    service
+        .commit(|owner| owner.install_initial_management_authority(initial_management_authority()))
+        .await
+        .unwrap();
+    service
+        .commit(|owner| owner.install_initial_adjudication_authority(adjudication_authority()))
+        .await
+        .unwrap();
+    service
+}
+
+async fn token(
+    service: &mut PersistedService<InMemoryStore>,
+    client: &str,
+    kid: &str,
+    seed: u8,
+    nonce: &str,
+    entropy: u8,
+) -> String {
+    let jwt = assertion(client, kid, seed, nonce);
+    service
+        .exchange_client_assertion(
+            crate::client_auth::ClientAssertionRequest {
+                client_id: client,
+                client_assertion_type: crate::client_auth::CLIENT_ASSERTION_TYPE,
+                client_assertion: &jwt,
+            },
+            crate::client_auth::TokenEntropy::from_csprng([entropy; 32]).unwrap(),
+            NOW,
+        )
+        .await
+        .unwrap()
+        .access_token
+}
+
+async fn provision_alice(service: &mut PersistedService<InMemoryStore>) {
+    service
+        .commit(|owner| {
+            owner.provision_identity_membership(IdentityMembershipProvisioning {
+                application: CONSUMER_APPLICATION.to_owned(),
+                tenant: "tenant-management".to_owned(),
+                subject: "alice".to_owned(),
+                participation_epoch: "epoch-alice".to_owned(),
+                account_user: "user-alice".to_owned(),
+            })
+        })
+        .await
+        .unwrap();
+}
+
+/// A provisional person exists only through a ceremony the service never finishes on its own,
+/// so this fixture drives the register directly with service-held grants.
+async fn provisional_carol(service: &mut PersistedService<InMemoryStore>) {
+    service
+        .commit(|owner| {
+            use ratahq_identity::domain::{
+                AccountNamespace, ActorRef, ApplicationAccountRef, ApplicationId,
+                ApplicationUserId, NamespaceVersion, ParticipationEpochId, TenantId,
+            };
+            let actor = ActorRef::new("test-provisioning").unwrap();
+            let admin = owner
+                .bootstrap
+                .grant(IdentityActorRole::TenantAdministrator, actor.clone());
+            let controller = owner
+                .bootstrap
+                .grant(IdentityActorRole::SubjectController, actor);
+            let application = ApplicationId::new(CONSUMER_APPLICATION).unwrap();
+            let identity = owner.touch_identity();
+            identity.register_application(
+                &admin,
+                application.clone(),
+                TenantId::new("tenant-management").unwrap(),
+            )?;
+            let authenticated = identity.authenticate_account_login(
+                &controller,
+                ApplicationAccountRef::new(
+                    application.clone(),
+                    AccountNamespace::new("local").unwrap(),
+                    ApplicationUserId::new("user-carol").unwrap(),
+                    NamespaceVersion::new("v1").unwrap(),
+                ),
+                &application,
+                ratahq_identity::ProofClass::ApplicationCredential,
+            )?;
+            identity.create_or_bind(
+                &controller,
+                ratahq_identity::CreateOrBindRequest {
+                    authenticated,
+                    application,
+                    route: ratahq_identity::CreationRoute::DirectSignup,
+                    branch: ratahq_identity::CeremonyBranch::CreateProvisionalPerson {
+                        subject: SubjectId::new("carol").unwrap(),
+                        participation_epoch: ParticipationEpochId::new("epoch-carol").unwrap(),
+                    },
+                },
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+fn open_command(key: &str, case: &str) -> OpenResolutionCaseCommand {
+    OpenResolutionCaseCommand {
+        idempotency_key: format!("adjudication_{key:_<22}"),
+        created_at_unix_seconds: NOW,
+        subject: "alice".to_owned(),
+        case: case.to_owned(),
+        decision: DuplicateRiskDecision::Contested,
+        reason_class: "continuity-contested".to_owned(),
+        operator_principal: String::new(),
+    }
+}
+
+fn close_command(key: &str, case: &str) -> CloseResolutionCaseCommand {
+    CloseResolutionCaseCommand {
+        idempotency_key: format!("adjudication_{key:_<22}"),
+        created_at_unix_seconds: NOW,
+        subject: "alice".to_owned(),
+        case: case.to_owned(),
+        reason_class: "contest-dismissed".to_owned(),
+        operator_principal: String::new(),
+    }
+}
+
+fn refusal_code(error: ServiceError) -> &'static str {
+    match error {
+        ServiceError::ConsumerRefused { code, .. } => code,
+        other => panic!("expected a typed refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_adjudication_scope_grants_the_adjudicator_role_and_each_case_write_is_journalled() {
+    let mut service = seeded(InMemoryStore::new()).await;
+    provision_alice(&mut service).await;
+    let adjudicator = token(
+        &mut service,
+        ADJUDICATOR_CLIENT,
+        ADJUDICATOR_KEY,
+        ADJUDICATOR_SEED,
+        "adjudicator-jti-1",
+        41,
+    )
+    .await;
+    let events_before = service.service().identity().events().len();
+
+    let opened = service
+        .open_identity_resolution_case(&adjudicator, open_command("open-1", "case-1"), NOW)
+        .await
+        .unwrap();
+    let outcome = &opened.result.0;
+    assert_eq!(outcome.subject, "alice");
+    assert_eq!(outcome.case.as_deref(), Some("case-1"));
+    assert_eq!(outcome.resolution, "contested");
+    assert_eq!(outcome.open_case.as_deref(), Some("case-1"));
+    assert_eq!(outcome.adjudicator_client_id, ADJUDICATOR_CLIENT);
+    assert_eq!(outcome.operator_principal, OPERATOR);
+    assert_eq!(outcome.reason_class, "continuity-contested");
+
+    // Exactly one identity event, minted under the identity-adjudicator role and naming the
+    // adjudicator client as the accountable actor. The role was never on the wire.
+    let events = service.service().identity().events();
+    assert_eq!(events.len(), events_before + 1);
+    let event = events.last().unwrap();
+    assert!(matches!(
+        &event.kind,
+        IdentityEventKind::ResolutionCaseOpened { case, state }
+            if case.as_str() == "case-1" && state == "contested"
+    ));
+    assert_eq!(event.actor.role, IdentityActorRole::IdentityAdjudicator);
+    assert_eq!(event.actor.actor_ref.as_str(), ADJUDICATOR_CLIENT);
+    // The journal records the caller's reason, not a fixed register string.
+    assert_eq!(event.reason_class, "continuity-contested");
+
+    let state = service
+        .read_authority()
+        .identity_person_state(&adjudicator, "alice", NOW)
+        .unwrap();
+    assert_eq!(state.disposition, "canonical");
+    assert_eq!(state.control, "controlled");
+    assert_eq!(state.uncertainty.as_deref(), Some("contested"));
+    assert_eq!(state.open_case.as_deref(), Some("case-1"));
+
+    // A second case while one is open is refused with its registered code.
+    assert_eq!(
+        refusal_code(
+            service
+                .open_identity_resolution_case(&adjudicator, open_command("open-2", "case-2"), NOW)
+                .await
+                .unwrap_err()
+        ),
+        "identity-case-already-open"
+    );
+    // Closing a case that is not the open one is refused; closing the open one settles.
+    assert_eq!(
+        refusal_code(
+            service
+                .close_identity_resolution_case(
+                    &adjudicator,
+                    close_command("close-0", "case-2"),
+                    NOW
+                )
+                .await
+                .unwrap_err()
+        ),
+        "identity-case-absent"
+    );
+    let closed = service
+        .close_identity_resolution_case(&adjudicator, close_command("close-1", "case-1"), NOW)
+        .await
+        .unwrap();
+    assert_eq!(closed.result.0.resolution, "settled");
+    assert_eq!(closed.result.0.open_case, None);
+    let event = service.service().identity().events().last().unwrap();
+    assert!(matches!(
+        &event.kind,
+        IdentityEventKind::ResolutionCaseClosed { case, state }
+            if case.as_str() == "case-1" && state == "contested"
+    ));
+    assert_eq!(event.actor.actor_ref.as_str(), ADJUDICATOR_CLIENT);
+    assert_eq!(event.reason_class, "contest-dismissed");
+    assert_eq!(
+        service
+            .read_authority()
+            .identity_person_state(&adjudicator, "alice", NOW)
+            .unwrap()
+            .uncertainty,
+        None
+    );
+
+    // An unknown person is a typed 404 code, for reads and writes alike.
+    assert_eq!(
+        refusal_code(
+            service
+                .read_authority()
+                .identity_person_state(&adjudicator, "nobody", NOW)
+                .unwrap_err()
+        ),
+        "identity-subject-unknown"
+    );
+
+    // Each committed write is a business-history entry carrying the caller's reason and the
+    // adjudicator client. Tenant management reads that history, so the canonical subject is
+    // never in it: no field of any adjudication event names "alice".
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        MANAGEMENT_KEY,
+        MANAGEMENT_SEED,
+        "manager-jti-1",
+        42,
+    )
+    .await;
+    let page = service
+        .read_authority_handle()
+        .management_business_history(&manager, crate::BusinessHistoryRequest::default(), NOW)
+        .await
+        .unwrap();
+    let adjudications: Vec<_> = page
+        .events
+        .iter()
+        .filter(|event| event.actor_client_id == ADJUDICATOR_CLIENT)
+        .collect();
+    let summary = |kind| {
+        adjudications
+            .iter()
+            .find(|event| event.kind == kind)
+            .map(|event| {
+                (
+                    event.summary.reason_class.clone(),
+                    event.summary.adjudicator_client_id.clone(),
+                    event.target.secondary_id.clone(),
+                )
+            })
+            .expect("adjudication history event")
+    };
+    assert_eq!(
+        summary(ratahq_store::BusinessEventKind::IdentityCaseOpened),
+        (
+            Some("continuity-contested".to_owned()),
+            Some(ADJUDICATOR_CLIENT.to_owned()),
+            Some("case-1".to_owned())
+        )
+    );
+    assert_eq!(
+        summary(ratahq_store::BusinessEventKind::IdentityCaseClosed),
+        (
+            Some("contest-dismissed".to_owned()),
+            Some(ADJUDICATOR_CLIENT.to_owned()),
+            Some("case-1".to_owned())
+        )
+    );
+    for event in &adjudications {
+        let encoded = serde_json::to_string(event).unwrap();
+        assert!(!encoded.contains("alice"), "{encoded}");
+    }
+}
+
+#[tokio::test]
+async fn adjudication_writes_replay_exactly_and_refuse_a_changed_meaning() {
+    let mut service = seeded(InMemoryStore::new()).await;
+    provision_alice(&mut service).await;
+    let adjudicator = token(
+        &mut service,
+        ADJUDICATOR_CLIENT,
+        ADJUDICATOR_KEY,
+        ADJUDICATOR_SEED,
+        "adjudicator-jti-2",
+        43,
+    )
+    .await;
+    let first = service
+        .open_identity_resolution_case(&adjudicator, open_command("replay", "case-r"), NOW)
+        .await
+        .unwrap();
+    let events = service.service().identity().events().len();
+    let replay = service
+        .open_identity_resolution_case(&adjudicator, open_command("replay", "case-r"), NOW)
+        .await
+        .unwrap();
+    assert_eq!(replay.result_bytes, first.result_bytes);
+    assert_eq!(service.service().identity().events().len(), events);
+
+    let mut changed = open_command("replay", "case-r");
+    changed.decision = DuplicateRiskDecision::SuspectedDuplicate;
+    assert_eq!(
+        refusal_code(
+            service
+                .open_identity_resolution_case(&adjudicator, changed, NOW)
+                .await
+                .unwrap_err()
+        ),
+        "idempotency-conflict"
+    );
+}
+
+#[tokio::test]
+async fn canonicalize_adjudicates_only_a_provisional_person() {
+    let mut service = seeded(InMemoryStore::new()).await;
+    provisional_carol(&mut service).await;
+    let adjudicator = token(
+        &mut service,
+        ADJUDICATOR_CLIENT,
+        ADJUDICATOR_KEY,
+        ADJUDICATOR_SEED,
+        "adjudicator-jti-3",
+        44,
+    )
+    .await;
+    let before = service
+        .read_authority()
+        .identity_person_state(&adjudicator, "carol", NOW)
+        .unwrap();
+    assert_eq!(before.disposition, "provisional");
+    assert_eq!(before.uncertainty.as_deref(), Some("provisional"));
+
+    let command = |key: &str| CanonicalizePersonCommand {
+        idempotency_key: format!("adjudication_{key:_<22}"),
+        created_at_unix_seconds: NOW,
+        subject: "carol".to_owned(),
+        reason_class: "duplicate-review-complete".to_owned(),
+        operator_principal: String::new(),
+    };
+    let canonical = service
+        .canonicalize_identity_person(&adjudicator, command("canonical-1"), NOW)
+        .await
+        .unwrap();
+    assert_eq!(canonical.result.0.disposition, "canonical");
+    assert_eq!(canonical.result.0.case, None);
+    let event = service.service().identity().events().last().unwrap();
+    assert!(matches!(
+        &event.kind,
+        IdentityEventKind::PersonDispositionChanged { before, after }
+            if before == "provisional" && after == "canonical"
+    ));
+    assert_eq!(event.actor.role, IdentityActorRole::IdentityAdjudicator);
+    assert_eq!(event.actor.actor_ref.as_str(), ADJUDICATOR_CLIENT);
+    assert_eq!(event.reason_class, "duplicate-review-complete");
+
+    // A canonical person cannot be canonicalized again.
+    assert_eq!(
+        refusal_code(
+            service
+                .canonicalize_identity_person(&adjudicator, command("canonical-2"), NOW)
+                .await
+                .unwrap_err()
+        ),
+        "identity-transition-refused"
+    );
+}
+
+#[tokio::test]
+async fn management_scope_never_implies_identity_adjudication() {
+    let mut service = seeded(InMemoryStore::new()).await;
+    provision_alice(&mut service).await;
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        MANAGEMENT_KEY,
+        MANAGEMENT_SEED,
+        "manager-jti-2",
+        45,
+    )
+    .await;
+    assert!(matches!(
+        service
+            .open_identity_resolution_case(&manager, open_command("manager-open", "case-m"), NOW)
+            .await
+            .unwrap_err(),
+        ServiceError::ClientAuth(ClientAuthError::InsufficientScope)
+    ));
+    assert!(matches!(
+        service
+            .read_authority()
+            .identity_person_state(&manager, "alice", NOW)
+            .unwrap_err(),
+        ServiceError::ClientAuth(ClientAuthError::InsufficientScope)
+    ));
+
+    // The manager cannot retarget the adjudicator's key or authority either.
+    let rotate = ClientLifecycleCommand {
+        idempotency_key: "adjudication_rotate_adjudicator".to_owned(),
+        created_at_unix_seconds: NOW,
+        client_id: ADJUDICATOR_CLIENT.to_owned(),
+        expected_client_epoch: 1,
+        expected_key_epoch: 1,
+        expected_grant_epoch: 1,
+        action: ClientLifecycleAction::RotateKey {
+            key_id: "stolen-key".to_owned(),
+            verifying_key: signing_key(MANAGEMENT_SEED).verifying_key().to_bytes(),
+        },
+    };
+    assert_eq!(
+        refusal_code(
+            service
+                .manage_client_lifecycle(&manager, rotate, NOW)
+                .await
+                .unwrap_err()
+        ),
+        "identity-authority-insufficient"
+    );
+}
+
+#[tokio::test]
+async fn startup_refuses_any_grant_but_the_adjudicators_to_carry_the_scope() {
+    // A management grant that also carries identity adjudication is refused at startup.
+    let mut service = PersistedService::start(config(), InMemoryStore::new())
+        .await
+        .unwrap();
+    service
+        .genesis(
+            plan(),
+            ratahq_tenancy::domain::AttemptId::new(ATTEMPT).unwrap(),
+            ratahq_tenancy::domain::UnixSeconds(NOW),
+        )
+        .await
+        .unwrap();
+    let mut widened = initial_management_authority();
+    widened.grant.scopes.push(ADJUDICATION_SCOPE.to_owned());
+    assert_eq!(
+        refusal_code(
+            service
+                .commit(|owner| owner.install_initial_management_authority(widened))
+                .await
+                .unwrap_err()
+        ),
+        "identity-authority-insufficient"
+    );
+    // So is an onboarding package that carries it.
+    let mut package = initial_management_authority();
+    package.approved_packages[0]
+        .grant
+        .scopes
+        .push(ADJUDICATION_SCOPE.to_owned());
+    assert_eq!(
+        refusal_code(
+            service
+                .commit(|owner| owner.install_initial_management_authority(package))
+                .await
+                .unwrap_err()
+        ),
+        "identity-authority-insufficient"
+    );
+    service
+        .commit(|owner| owner.install_initial_management_authority(initial_management_authority()))
+        .await
+        .unwrap();
+    // An adjudicator grant that carries anything beyond the adjudication scope is refused.
+    let mut broad = adjudication_authority();
+    broad.grant.scopes.push("management-onboard".to_owned());
+    assert_eq!(
+        refusal_code(
+            service
+                .commit(|owner| owner.install_initial_adjudication_authority(broad))
+                .await
+                .unwrap_err()
+        ),
+        "identity-authority-insufficient"
+    );
+    // The adjudicator cannot reuse the management client's identifier.
+    let mut collide = adjudication_authority();
+    collide.registration.client_id = MANAGEMENT_CLIENT.to_owned();
+    collide.grant.client_id = MANAGEMENT_CLIENT.to_owned();
+    assert!(
+        service
+            .commit(|owner| owner.install_initial_adjudication_authority(collide))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn an_installed_adjudicator_survives_restart_and_reinstalls_idempotently() {
+    let store = InMemoryStore::new();
+    let mut service = seeded(store.clone()).await;
+    provision_alice(&mut service).await;
+    let adjudicator = token(
+        &mut service,
+        ADJUDICATOR_CLIENT,
+        ADJUDICATOR_KEY,
+        ADJUDICATOR_SEED,
+        "adjudicator-jti-4",
+        46,
+    )
+    .await;
+    service
+        .open_identity_resolution_case(&adjudicator, open_command("restart", "case-s"), NOW)
+        .await
+        .unwrap();
+    drop(service);
+
+    // Restore validates the sealed adjudicator set; the same startup authority reinstalls as
+    // a no-op, and the recorded case is still open.
+    let mut restarted = seeded(store).await;
+    let adjudicator = token(
+        &mut restarted,
+        ADJUDICATOR_CLIENT,
+        ADJUDICATOR_KEY,
+        ADJUDICATOR_SEED,
+        "adjudicator-jti-5",
+        47,
+    )
+    .await;
+    assert_eq!(
+        restarted
+            .read_authority()
+            .identity_person_state(&adjudicator, "alice", NOW)
+            .unwrap()
+            .open_case
+            .as_deref(),
+        Some("case-s")
+    );
+    // A different adjudicator authority for the installed client refuses.
+    let mut substituted = adjudication_authority();
+    substituted.registration.key_id = "substituted-key".to_owned();
+    assert!(
+        restarted
+            .commit(|owner| owner.install_initial_adjudication_authority(substituted))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn restore_refuses_an_adjudication_scope_outside_the_installed_adjudicator_set() {
+    use crate::client_auth::{ClientAuthAuthority, ClientAuthState};
+
+    let service = seeded(InMemoryStore::new()).await;
+    let sealed =
+        serde_json::to_value(service.service().core.client_authority().snapshot()).unwrap();
+    let restore = |value: &serde_json::Value| {
+        ClientAuthAuthority::restore(
+            serde_json::from_value::<ClientAuthState>(value.clone()).unwrap(),
+        )
+    };
+    assert_eq!(
+        sealed["adjudication_clients"],
+        serde_json::json!([ADJUDICATOR_CLIENT])
+    );
+    assert!(restore(&sealed).is_ok());
+
+    // Dropping the adjudicator from its set leaves an unexplained second unapproved client.
+    let mut forgotten = sealed.clone();
+    forgotten["adjudication_clients"] = serde_json::json!([]);
+    assert!(restore(&forgotten).is_err());
+
+    // The management grant can never carry the adjudication scope.
+    let mut widened = sealed.clone();
+    widened["grants"][MANAGEMENT_CLIENT]["scopes"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!(ADJUDICATION_SCOPE));
+    assert!(restore(&widened).is_err());
+
+    // Nor can the management client be relabelled as an adjudicator.
+    let mut relabelled = sealed.clone();
+    relabelled["adjudication_clients"] = serde_json::json!([ADJUDICATOR_CLIENT, MANAGEMENT_CLIENT]);
+    assert!(restore(&relabelled).is_err());
+
+    // A state without an adjudicator seals without the field, keeping earlier bytes exact.
+    let mut plain = PersistedService::start(config(), InMemoryStore::new())
+        .await
+        .unwrap();
+    plain
+        .genesis(
+            plan(),
+            ratahq_tenancy::domain::AttemptId::new(ATTEMPT).unwrap(),
+            ratahq_tenancy::domain::UnixSeconds(NOW),
+        )
+        .await
+        .unwrap();
+    plain
+        .commit(|owner| owner.install_initial_management_authority(initial_management_authority()))
+        .await
+        .unwrap();
+    let plain = serde_json::to_value(plain.service().core.client_authority().snapshot()).unwrap();
+    assert!(plain.get("adjudication_clients").is_none());
+}
+
+async fn try_token(
+    service: &mut PersistedService<InMemoryStore>,
+    client: &str,
+    kid: &str,
+    seed: u8,
+    nonce: &str,
+    entropy: u8,
+) -> Result<String, ServiceError> {
+    let jwt = assertion(client, kid, seed, nonce);
+    service
+        .exchange_client_assertion(
+            crate::client_auth::ClientAssertionRequest {
+                client_id: client,
+                client_assertion_type: crate::client_auth::CLIENT_ASSERTION_TYPE,
+                client_assertion: &jwt,
+            },
+            crate::client_auth::TokenEntropy::from_csprng([entropy; 32]).unwrap(),
+            NOW,
+        )
+        .await
+        .map(|outcome| outcome.access_token)
+}
+
+/// The configured adjudicator with a new key at `key_epoch`.
+fn rotated_authority(key_id: &str, seed: u8, key_epoch: u64) -> InitialAdjudicationAuthority {
+    let mut authority = adjudication_authority();
+    authority.registration.key_id = key_id.to_owned();
+    authority.registration.verifying_key = signing_key(seed).verifying_key().to_bytes();
+    authority.registration.key_epoch = key_epoch;
+    authority
+}
+
+#[tokio::test]
+async fn a_startup_without_the_adjudicator_disables_it_and_only_a_rotation_re_enables_it() {
+    let mut service = seeded(InMemoryStore::new()).await;
+    provision_alice(&mut service).await;
+    let old = token(
+        &mut service,
+        ADJUDICATOR_CLIENT,
+        ADJUDICATOR_KEY,
+        ADJUDICATOR_SEED,
+        "lifecycle-jti-1",
+        51,
+    )
+    .await;
+    service
+        .commit(|owner| owner.reconcile_adjudication_authority(None))
+        .await
+        .unwrap();
+    // A disabled adjudicator's existing token and scope stop working, and it gets no new one.
+    assert!(matches!(
+        service
+            .read_authority()
+            .identity_person_state(&old, "alice", NOW)
+            .unwrap_err(),
+        ServiceError::ClientAuth(_)
+    ));
+    assert!(
+        try_token(
+            &mut service,
+            ADJUDICATOR_CLIENT,
+            ADJUDICATOR_KEY,
+            ADJUDICATOR_SEED,
+            "lifecycle-jti-2",
+            52,
+        )
+        .await
+        .is_err()
+    );
+    // Disabling is idempotent.
+    service
+        .commit(|owner| owner.reconcile_adjudication_authority(None))
+        .await
+        .unwrap();
+    // Re-adding the same, possibly compromised, key does not re-enable it.
+    assert!(
+        service
+            .commit(|owner| owner.install_initial_adjudication_authority(adjudication_authority()))
+            .await
+            .is_err()
+    );
+    // A rotation (new key, higher key epoch) re-enables it under the new key only.
+    service
+        .commit(|owner| {
+            owner.install_initial_adjudication_authority(rotated_authority(
+                "adjudicator-key-2",
+                24,
+                2,
+            ))
+        })
+        .await
+        .unwrap();
+    let fresh = token(
+        &mut service,
+        ADJUDICATOR_CLIENT,
+        "adjudicator-key-2",
+        24,
+        "lifecycle-jti-3",
+        53,
+    )
+    .await;
+    assert_eq!(
+        service
+            .read_authority()
+            .identity_person_state(&fresh, "alice", NOW)
+            .unwrap()
+            .subject,
+        "alice"
+    );
+}
+
+#[tokio::test]
+async fn a_rotation_refuses_the_old_key_and_its_tokens() {
+    let mut service = seeded(InMemoryStore::new()).await;
+    provision_alice(&mut service).await;
+    let old = token(
+        &mut service,
+        ADJUDICATOR_CLIENT,
+        ADJUDICATOR_KEY,
+        ADJUDICATOR_SEED,
+        "rotate-jti-1",
+        54,
+    )
+    .await;
+    let mut rotated = rotated_authority("adjudicator-key-2", 24, 2);
+    rotated.grant.expires_at = 2_900;
+    service
+        .commit(|owner| owner.install_initial_adjudication_authority(rotated.clone()))
+        .await
+        .unwrap();
+    assert!(
+        service
+            .read_authority()
+            .identity_person_state(&old, "alice", NOW)
+            .is_err()
+    );
+    assert!(
+        try_token(
+            &mut service,
+            ADJUDICATOR_CLIENT,
+            ADJUDICATOR_KEY,
+            ADJUDICATOR_SEED,
+            "rotate-jti-2",
+            55,
+        )
+        .await
+        .is_err()
+    );
+    let fresh = token(
+        &mut service,
+        ADJUDICATOR_CLIENT,
+        "adjudicator-key-2",
+        24,
+        "rotate-jti-3",
+        56,
+    )
+    .await;
+    assert!(
+        service
+            .read_authority()
+            .identity_person_state(&fresh, "alice", NOW)
+            .is_ok()
+    );
+    assert_eq!(
+        service
+            .service()
+            .core
+            .client_authority()
+            .grant(ADJUDICATOR_CLIENT)
+            .unwrap()
+            .expires_at,
+        2_900
+    );
+    // The rotated configuration is now the idempotent one.
+    service
+        .commit(|owner| owner.install_initial_adjudication_authority(rotated))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_adjudicator_key_downgrade_or_reuse_refuses_startup() {
+    let mut service = seeded(InMemoryStore::new()).await;
+    service
+        .commit(|owner| {
+            owner.install_initial_adjudication_authority(rotated_authority(
+                "adjudicator-key-3",
+                25,
+                3,
+            ))
+        })
+        .await
+        .unwrap();
+    for (label, refused) in [
+        ("lower epoch", rotated_authority("adjudicator-key-4", 26, 2)),
+        ("equal epoch", rotated_authority("adjudicator-key-4", 26, 3)),
+        (
+            "same key, higher epoch",
+            rotated_authority("adjudicator-key-3", 25, 4),
+        ),
+        (
+            "the management key",
+            rotated_authority("adjudicator-key-5", MANAGEMENT_SEED, 5),
+        ),
+    ] {
+        assert!(
+            service
+                .commit(|owner| owner.install_initial_adjudication_authority(refused))
+                .await
+                .is_err(),
+            "{label}"
+        );
+    }
+    // A first install with the management client's key is refused as well. (Keys of
+    // not-yet-onboarded packages are refused by the runtime loader, which sees the packages.)
+    let mut fresh = seeded_without_adjudicator().await;
+    let mut reused = adjudication_authority();
+    reused.registration.verifying_key = signing_key(MANAGEMENT_SEED).verifying_key().to_bytes();
+    assert!(
+        fresh
+            .commit(|owner| owner.install_initial_adjudication_authority(reused))
+            .await
+            .is_err()
+    );
+    // And the adjudicator client id must be in the reserved namespace.
+    let mut unreserved = adjudication_authority();
+    unreserved.registration.client_id = "client-plain-write-path".to_owned();
+    unreserved.grant.client_id = "client-plain-write-path".to_owned();
+    assert!(
+        fresh
+            .commit(|owner| owner.install_initial_adjudication_authority(unreserved))
+            .await
+            .is_err()
+    );
+}
+
+async fn seeded_without_adjudicator() -> PersistedService<InMemoryStore> {
+    let mut service = PersistedService::start(config(), InMemoryStore::new())
+        .await
+        .unwrap();
+    service
+        .genesis(
+            plan(),
+            ratahq_tenancy::domain::AttemptId::new(ATTEMPT).unwrap(),
+            ratahq_tenancy::domain::UnixSeconds(NOW),
+        )
+        .await
+        .unwrap();
+    service
+        .commit(|owner| owner.install_initial_management_authority(initial_management_authority()))
+        .await
+        .unwrap();
+    service
+}
+
+/// Defence in depth behind the startup checks: the shared registration tail (onboarding and
+/// registration approval) refuses an adjudication-scope grant and the reserved client-id
+/// namespace even when reached directly.
+#[tokio::test]
+async fn the_shared_registration_tail_refuses_adjudication_authority_when_reached_directly() {
+    let mut service = seeded_without_adjudicator().await;
+    let registration = |client_id: &str| RegisteredWorkloadClient {
+        client_id: client_id.to_owned(),
+        token_endpoint_audience: "https://api.ratahq.test/v1/token".to_owned(),
+        key_id: "direct-key".to_owned(),
+        verifying_key: signing_key(27).verifying_key().to_bytes(),
+        enabled: true,
+        client_epoch: 1,
+        key_epoch: 1,
+        workload_id: "workload-direct".to_owned(),
+        application_id: "application-direct".to_owned(),
+        tenant_id: "tenant-management".to_owned(),
+        environment: "production".to_owned(),
+        credential_reference: "credential-direct".to_owned(),
+    };
+    let grant = |client_id: &str, scope: &str| WorkloadGrant {
+        client_id: client_id.to_owned(),
+        workload_id: "workload-direct".to_owned(),
+        application_id: "application-direct".to_owned(),
+        tenant_id: "tenant-management".to_owned(),
+        environment: "production".to_owned(),
+        audience: "ratahq-consumer-api".to_owned(),
+        purpose: "trust-computation".to_owned(),
+        scopes: vec![scope.to_owned()],
+        mandate_epoch: 1,
+        grant_epoch: 1,
+        policy_root_epoch: 1,
+        expires_at: 3_000,
+    };
+    let scoped = service
+        .commit(|owner| {
+            owner
+                .client_authority_mut()
+                .register(
+                    registration("client-direct"),
+                    grant("client-direct", ADJUDICATION_SCOPE),
+                )
+                .map_err(ServiceError::from)
+        })
+        .await;
+    assert!(
+        matches!(
+            scoped,
+            Err(ServiceError::ClientAuth(ClientAuthError::InvalidGrant))
+        ),
+        "{scoped:?}"
+    );
+    let squatted = service
+        .commit(|owner| {
+            owner
+                .client_authority_mut()
+                .register(
+                    registration("client-local-adjudicator"),
+                    grant("client-local-adjudicator", "trust-submit"),
+                )
+                .map_err(ServiceError::from)
+        })
+        .await;
+    assert!(
+        matches!(
+            squatted,
+            Err(ServiceError::ClientAuth(
+                ClientAuthError::InvalidRegistration
+            ))
+        ),
+        "{squatted:?}"
+    );
+    // The same registration under an ordinary id and scope is accepted, so the refusals above
+    // are the guards and not an unrelated precondition.
+    service
+        .commit(|owner| {
+            owner
+                .client_authority_mut()
+                .register(
+                    registration("client-direct"),
+                    grant("client-direct", "trust-submit"),
+                )
+                .map_err(ServiceError::from)
+        })
+        .await
+        .unwrap();
+}
+
+/// Defence in depth behind scope authorization: minting the adjudicator role re-checks that the
+/// workload is an installed adjudicator, even for a workload that claims the scope.
+#[tokio::test]
+async fn the_adjudicator_role_is_minted_only_for_an_installed_adjudicator() {
+    let mut service = seeded(InMemoryStore::new()).await;
+    let workload = |client_id: &str, scope: &str| crate::client_auth::AuthorizedWorkload {
+        client_id: client_id.to_owned(),
+        workload_id: "workload-management-write-path".to_owned(),
+        application_id: "application-management".to_owned(),
+        tenant_id: "tenant-management".to_owned(),
+        environment: "production".to_owned(),
+        audience: "ratahq-consumer-api".to_owned(),
+        purpose: "identity-adjudication".to_owned(),
+        scope: scope.to_owned(),
+    };
+    for forged in [
+        workload(MANAGEMENT_CLIENT, ADJUDICATION_SCOPE),
+        workload(ADJUDICATOR_CLIENT, "management-onboard"),
+    ] {
+        let refused = service
+            .commit(|owner| owner.identity_adjudication(&forged).map(|_| ()))
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(ServiceError::ConsumerRefused {
+                    code: "identity-authority-insufficient",
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+    }
+    service
+        .commit(|owner| {
+            owner
+                .identity_adjudication(&workload(ADJUDICATOR_CLIENT, ADJUDICATION_SCOPE))
+                .map(|_| ())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_revoked_adjudicator_stays_revoked_across_restart_without_a_new_revision() {
+    let store = InMemoryStore::new();
+    let mut service = seeded(store.clone()).await;
+    provision_alice(&mut service).await;
+    let old = token(
+        &mut service,
+        ADJUDICATOR_CLIENT,
+        ADJUDICATOR_KEY,
+        ADJUDICATOR_SEED,
+        "revoke-restart-jti-1",
+        61,
+    )
+    .await;
+    // Revoke: the startup decision says a reconcile is needed, and it seals a disabled client.
+    assert!(service.service().adjudication_reconcile_needed(None));
+    service
+        .commit(|owner| owner.reconcile_adjudication_authority(None))
+        .await
+        .unwrap();
+    assert!(!service.service().adjudication_reconcile_needed(None));
+    let sealed_revision = service.revision();
+    drop(service);
+
+    // Restart from the same store exactly as `main` does: genesis, management, then the
+    // adjudicator decision with no adjudicator configured.
+    let mut restarted = PersistedService::start(config(), store).await.unwrap();
+    restarted
+        .genesis(
+            plan(),
+            ratahq_tenancy::domain::AttemptId::new(ATTEMPT).unwrap(),
+            ratahq_tenancy::domain::UnixSeconds(NOW),
+        )
+        .await
+        .unwrap();
+    restarted
+        .commit(|owner| owner.install_initial_management_authority(initial_management_authority()))
+        .await
+        .unwrap();
+    let before_reconcile = restarted.revision();
+    // Nothing to reconcile, so startup commits nothing and publishes no revision.
+    assert!(!restarted.service().adjudication_reconcile_needed(None));
+    assert_eq!(restarted.revision(), before_reconcile);
+    assert!(sealed_revision.is_some());
+
+    // The restored client is still disabled, and its old token is still refused.
+    let registration = restarted
+        .service()
+        .core
+        .client_authority()
+        .registration(ADJUDICATOR_CLIENT)
+        .unwrap()
+        .clone();
+    assert!(!registration.enabled);
+    assert!(
+        restarted
+            .service()
+            .core
+            .client_authority()
+            .is_adjudication_client(ADJUDICATOR_CLIENT)
+    );
+    assert!(matches!(
+        restarted
+            .read_authority()
+            .identity_person_state(&old, "alice", NOW)
+            .unwrap_err(),
+        ServiceError::ClientAuth(_)
+    ));
+    assert!(
+        try_token(
+            &mut restarted,
+            ADJUDICATOR_CLIENT,
+            ADJUDICATOR_KEY,
+            ADJUDICATOR_SEED,
+            "revoke-restart-jti-2",
+            62,
+        )
+        .await
+        .is_err()
+    );
+    // Re-adding the revoked key is still refused after the restart.
+    assert!(
+        restarted
+            .service()
+            .adjudication_reconcile_needed(Some(&adjudication_authority()))
+    );
+    assert!(
+        restarted
+            .commit(|owner| owner.install_initial_adjudication_authority(adjudication_authority()))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn the_same_key_renews_only_to_a_later_expiry() {
+    let mut service = seeded(InMemoryStore::new()).await;
+    provision_alice(&mut service).await;
+    let existing = token(
+        &mut service,
+        ADJUDICATOR_CLIENT,
+        ADJUDICATOR_KEY,
+        ADJUDICATOR_SEED,
+        "renew-jti-1",
+        63,
+    )
+    .await;
+    // An unchanged configuration needs no reconcile.
+    assert!(
+        !service
+            .service()
+            .adjudication_reconcile_needed(Some(&adjudication_authority()))
+    );
+    let mut renewed = adjudication_authority();
+    renewed.grant.expires_at = 4_000;
+    assert!(
+        service
+            .service()
+            .adjudication_reconcile_needed(Some(&renewed))
+    );
+    service
+        .commit(|owner| owner.install_initial_adjudication_authority(renewed.clone()))
+        .await
+        .unwrap();
+    let grant = service
+        .service()
+        .core
+        .client_authority()
+        .grant(ADJUDICATOR_CLIENT)
+        .unwrap()
+        .clone();
+    assert_eq!(grant.expires_at, 4_000);
+    assert_eq!(grant.grant_epoch, 1);
+    let registration = service
+        .service()
+        .core
+        .client_authority()
+        .registration(ADJUDICATOR_CLIENT)
+        .unwrap()
+        .clone();
+    assert_eq!(registration.key_epoch, 1);
+    // The key is unchanged, so an existing token keeps working.
+    assert!(
+        service
+            .read_authority()
+            .identity_person_state(&existing, "alice", NOW)
+            .is_ok()
+    );
+    // The renewed configuration is now the idempotent one; an earlier expiry is refused.
+    assert!(
+        !service
+            .service()
+            .adjudication_reconcile_needed(Some(&renewed))
+    );
+    assert!(
+        service
+            .commit(|owner| owner.install_initial_adjudication_authority(adjudication_authority()))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn a_new_case_id_may_not_embed_the_subject_id() {
+    let mut service = seeded(InMemoryStore::new()).await;
+    provision_alice(&mut service).await;
+    let adjudicator = token(
+        &mut service,
+        ADJUDICATOR_CLIENT,
+        ADJUDICATOR_KEY,
+        ADJUDICATOR_SEED,
+        "opaque-case-jti-1",
+        64,
+    )
+    .await;
+    for (key, case) in [
+        ("embed-1", "alice"),
+        ("embed-2", "case-ALICE-2"),
+        ("embed-3", "alice.review"),
+    ] {
+        assert_eq!(
+            refusal_code(
+                service
+                    .open_identity_resolution_case(&adjudicator, open_command(key, case), NOW)
+                    .await
+                    .unwrap_err()
+            ),
+            "malformed-request",
+            "{case}"
+        );
+    }
+    // An opaque case id opens.
+    service
+        .open_identity_resolution_case(&adjudicator, open_command("opaque-1", "case-7f3a"), NOW)
+        .await
+        .unwrap();
+}

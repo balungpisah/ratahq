@@ -123,6 +123,12 @@ a_pairwise_adapter_without_a_sector_fails_closed
 handles_are_per_application_and_unpredictable_without_the_key
 an_authenticated_principal_carries_bounded_control_only"
 
+# provider-adapter registry facts are journalled, and an open case is visible by its id
+required_tests="$required_tests
+registering_a_provider_adapter_journals_its_declaration
+advancing_a_provider_namespace_version_journals_before_and_after
+an_opened_case_is_visible_through_the_person_resolution_and_closes_by_its_id"
+
 missing=0
 required_count=0
 for name in $required_tests; do

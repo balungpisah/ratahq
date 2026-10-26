@@ -720,6 +720,9 @@ pub enum BusinessEventKind {
     RegistrationFiled,
     RegistrationApproved,
     RegistrationRefused,
+    IdentityCaseOpened,
+    IdentityCaseClosed,
+    IdentityPersonCanonicalized,
 }
 
 impl BusinessEventKind {
@@ -733,6 +736,9 @@ impl BusinessEventKind {
             Self::RegistrationFiled => "registration-filed",
             Self::RegistrationApproved => "registration-approved",
             Self::RegistrationRefused => "registration-refused",
+            Self::IdentityCaseOpened => "identity-case-opened",
+            Self::IdentityCaseClosed => "identity-case-closed",
+            Self::IdentityPersonCanonicalized => "identity-person-canonicalized",
         }
     }
 }
@@ -771,6 +777,12 @@ pub struct BusinessEventSummary {
     pub purpose: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipient: Option<String>,
+    /// The caller's mandatory reason category, for identity adjudication writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_class: Option<String>,
+    /// The adjudicator client that made an identity adjudication write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adjudicator_client_id: Option<String>,
 }
 
 /// A committed, secret-free business history row. `event_position` is assigned by the store;
@@ -1996,6 +2008,15 @@ pub fn check_business_history_event(event: &BusinessHistoryEvent) -> Result<(), 
     }
     if let Some(recipient) = event.summary.recipient.as_deref() {
         check_key(recipient, "business history summary recipient")?;
+    }
+    if let Some(reason_class) = event.summary.reason_class.as_deref() {
+        check_key(reason_class, "business history summary reason class")?;
+    }
+    if let Some(adjudicator) = event.summary.adjudicator_client_id.as_deref() {
+        check_key(
+            adjudicator,
+            "business history summary adjudicator client id",
+        )?;
     }
     let bytes = canonical_bytes(event)?;
     if bytes.len() > MAX_BUSINESS_HISTORY_EVENT_BYTES {

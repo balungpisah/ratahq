@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AffectedHistoryScope, ConsumerOperationResult, MANAGEMENT_SCOPE, OperationHistoryDescriptor,
-    OperationView, PreparedConsumerOperation,
+    ADJUDICATION_SCOPE, AffectedHistoryScope, ConsumerOperationResult, MANAGEMENT_SCOPE,
+    OperationHistoryDescriptor, OperationView, PreparedConsumerOperation,
     operation::{
         ConsumerOperationIntent, check_command, consumer_refusal, decode, encode, fingerprint,
         store_view,
@@ -39,6 +39,18 @@ pub struct InitialManagementAuthority {
     /// transition. The service never accepts these from the onboarding request.
     pub management_activation: ApplicationActivationDecision,
     pub retention_policy: RetentionPolicy,
+}
+
+/// Process-local startup configuration for the separately accountable identity adjudicator.
+///
+/// It is installed after the management authority and, like it, is never an HTTP request. The
+/// grant must carry exactly the `identity-adjudication` scope. The registration resolves
+/// through an already-serving registry application (the development bootstrap reuses the
+/// management application's credential reference); it holds no contribution ledger.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InitialAdjudicationAuthority {
+    pub registration: RegisteredWorkloadClient,
+    pub grant: WorkloadGrant,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -116,6 +128,11 @@ pub(crate) fn validate_onboarding_package(
         && package.application_registration_at < package.activation.effective_at
         && package.application_credential_expires_at
             > package.activation.effective_at.saturating_add(1)
+        && !package
+            .grant
+            .scopes
+            .iter()
+            .any(|scope| scope == ADJUDICATION_SCOPE)
         && ratahq_tenancy::record::TenantRecord::new(package.tenant_template.clone()).is_ok()
         && ratahq_tenancy::record::ApplicationRecord::new(package.application_template.clone())
             .is_ok()
@@ -301,6 +318,30 @@ impl RataHqService {
                 "the initial grant lacks the fixed management onboarding scope",
             );
         }
+        // Management never implies identity adjudication, and no onboarding package may
+        // carry it: the adjudicator is a separately installed principal.
+        if initial
+            .grant
+            .scopes
+            .iter()
+            .chain(
+                initial
+                    .approved_packages
+                    .iter()
+                    .flat_map(|package| package.grant.scopes.iter()),
+            )
+            .any(|scope| scope == ADJUDICATION_SCOPE)
+            || initial.approved_packages.iter().any(|package| {
+                crate::client_auth::reserved_for_adjudicator(&package.registration.client_id)
+            })
+            || crate::client_auth::reserved_for_adjudicator(&initial.registration.client_id)
+        {
+            return consumer_refusal(
+                "identity-authority-insufficient",
+                "management and onboarding grants must not carry identity adjudication or \
+                 use the reserved adjudicator client namespace",
+            );
+        }
         if initial.registration.application_id != initial.grant.application_id
             || initial.registration.tenant_id != initial.grant.tenant_id
         {
@@ -425,6 +466,89 @@ impl RataHqService {
             initial.retention_policy,
         )?;
         Ok(())
+    }
+
+    /// Install the process-configured identity adjudicator after the management authority.
+    /// Shorthand for [`Self::reconcile_adjudication_authority`] with a configured authority.
+    pub fn install_initial_adjudication_authority(
+        &mut self,
+        initial: InitialAdjudicationAuthority,
+    ) -> Result<(), ServiceError> {
+        self.reconcile_adjudication_authority(Some(initial))
+    }
+
+    /// Reconcile the startup configuration's identity adjudicator with sealed authority: the
+    /// adjudicator's only lifecycle. Startup work only, run after the management authority.
+    ///
+    /// `None` disables any installed adjudicator. A configured adjudicator is installed, kept
+    /// (identical configuration), or rotated (a different key at a strictly higher
+    /// `key_epoch`, which also re-enables a disabled one). Every other change refuses, so
+    /// startup fails closed rather than silently downgrading the key.
+    pub fn reconcile_adjudication_authority(
+        &mut self,
+        configured: Option<InitialAdjudicationAuthority>,
+    ) -> Result<(), ServiceError> {
+        if let Some(initial) = configured.as_ref() {
+            if initial.grant.scopes != [ADJUDICATION_SCOPE] {
+                return consumer_refusal(
+                    "identity-authority-insufficient",
+                    "the adjudicator grant must carry exactly the identity adjudication scope",
+                );
+            }
+            if initial.registration.application_id != initial.grant.application_id
+                || initial.registration.tenant_id != initial.grant.tenant_id
+            {
+                return consumer_refusal(
+                    "management-authority-incoherent",
+                    "startup adjudication authority coordinates disagree",
+                );
+            }
+        }
+        if configured.is_none()
+            && self
+                .core
+                .client_authority()
+                .adjudication_clients()
+                .next()
+                .is_none()
+        {
+            return Ok(());
+        }
+        self.client_authority_mut().reconcile_adjudicator(
+            configured.map(|initial| (initial.registration, initial.grant)),
+        )?;
+        Ok(())
+    }
+
+    /// Whether [`Self::reconcile_adjudication_authority`] would change sealed authority or
+    /// refuse. Startup commits the reconcile only then, so an unchanged adjudicator (or an
+    /// already-disabled one with no configuration) publishes no new durable revision. The probe
+    /// runs the real reconcile on a detached copy and compares; it never mutates live state.
+    pub fn adjudication_reconcile_needed(
+        &self,
+        configured: Option<&InitialAdjudicationAuthority>,
+    ) -> bool {
+        if configured.is_none() && !self.has_installed_adjudicator() {
+            return false;
+        }
+        let current = self.core.client_authority();
+        let mut probe = current.clone();
+        match probe.reconcile_adjudicator(
+            configured.map(|initial| (initial.registration.clone(), initial.grant.clone())),
+        ) {
+            Ok(()) => probe != *current,
+            Err(_) => true,
+        }
+    }
+
+    /// True when sealed authority holds an installed adjudicator (enabled or not), so a
+    /// startup without one in its configuration must reconcile to disable it.
+    pub fn has_installed_adjudicator(&self) -> bool {
+        self.core
+            .client_authority()
+            .adjudication_clients()
+            .next()
+            .is_some()
     }
 
     pub(crate) fn onboard_workload(
@@ -657,6 +781,17 @@ impl ReadCore {
             return consumer_refusal(
                 "client-lifecycle-self-refused",
                 "a bearer cannot rotate or revoke its own authority",
+            );
+        }
+        // Rotating the adjudicator's key would hand its authority to the manager; management
+        // has no lifecycle authority over the separately accountable adjudicator.
+        if self
+            .client_authority()
+            .is_adjudication_client(&command.client_id)
+        {
+            return consumer_refusal(
+                "identity-authority-insufficient",
+                "management cannot change the identity adjudicator's authority",
             );
         }
         let intent = ConsumerOperationIntent::new(

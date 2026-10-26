@@ -227,6 +227,80 @@ impl RegistrationDecisionRequest {
     }
 }
 
+/// Body of `POST /management/identity/persons/{subject}/resolution-cases`. The subject is a
+/// path coordinate only; the role is never on the wire.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenResolutionCaseRequest {
+    pub created_at_unix_seconds: u64,
+    #[serde(deserialize_with = "consumer_identifier::deserialize")]
+    pub case: String,
+    pub decision: ratahq_identity::DuplicateRiskDecision,
+    #[serde(deserialize_with = "reason_class::deserialize")]
+    pub reason_class: String,
+}
+
+impl OpenResolutionCaseRequest {
+    pub fn into_command(
+        self,
+        idempotency_key: String,
+        subject: String,
+    ) -> ratahq_service::OpenResolutionCaseCommand {
+        ratahq_service::OpenResolutionCaseCommand {
+            idempotency_key,
+            created_at_unix_seconds: self.created_at_unix_seconds,
+            subject,
+            case: self.case,
+            decision: self.decision,
+            reason_class: self.reason_class,
+            // The persistence layer fills the service operator; the request never carries it.
+            operator_principal: String::new(),
+        }
+    }
+}
+
+/// Body of the identity adjudication writes that name no further coordinate: closing the
+/// person's open case and canonicalizing a provisional person.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityAdjudicationRequest {
+    pub created_at_unix_seconds: u64,
+    #[serde(deserialize_with = "reason_class::deserialize")]
+    pub reason_class: String,
+}
+
+impl IdentityAdjudicationRequest {
+    pub fn into_close_command(
+        self,
+        idempotency_key: String,
+        subject: String,
+        case: String,
+    ) -> ratahq_service::CloseResolutionCaseCommand {
+        ratahq_service::CloseResolutionCaseCommand {
+            idempotency_key,
+            created_at_unix_seconds: self.created_at_unix_seconds,
+            subject,
+            case,
+            reason_class: self.reason_class,
+            operator_principal: String::new(),
+        }
+    }
+
+    pub fn into_canonicalize_command(
+        self,
+        idempotency_key: String,
+        subject: String,
+    ) -> ratahq_service::CanonicalizePersonCommand {
+        ratahq_service::CanonicalizePersonCommand {
+            idempotency_key,
+            created_at_unix_seconds: self.created_at_unix_seconds,
+            subject,
+            reason_class: self.reason_class,
+            operator_principal: String::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct RegistrationListQuery {
@@ -243,6 +317,21 @@ pub enum ClientLifecycleActionRequest {
         verifying_key: [u8; 32],
     },
     DisableAuthority,
+}
+
+mod reason_class {
+    use serde::{Deserialize, Deserializer, de::Error as _};
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<String, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        if !ratahq_service::valid_reason_class(&value) {
+            return Err(D::Error::custom("reason_class is not a bounded category"));
+        }
+        Ok(value)
+    }
 }
 
 mod consumer_identifier {

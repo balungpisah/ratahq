@@ -530,7 +530,7 @@ impl RataHqService {
                 },
             )?;
             identity.activate_participation_epoch(&policy, &subject)?;
-            identity.canonicalize_person(&adjudicator, &subject)?;
+            identity.canonicalize_person(&adjudicator, &subject, "duplicate-review-complete")?;
             record
                 .membership
                 .clone()
@@ -610,6 +610,42 @@ impl RataHqService {
                 .reclaim_owner_grants_for_membership(&tenant, &application, &handle)?;
         }
         Ok(after.as_token().to_owned())
+    }
+
+    /// Mint the identity-adjudicator capability for one authenticated adjudication workload and
+    /// return it with the mutable register.
+    ///
+    /// The role is derived from the authenticated `identity-adjudication` scope the caller
+    /// already proved, and re-checked here against the startup-installed adjudicator set; no
+    /// request field can select it. The capability's accountable reference is the
+    /// adjudicator's client id, so every journalled event names who adjudicated.
+    pub(crate) fn identity_adjudication(
+        &mut self,
+        adjudicator: &crate::client_auth::AuthorizedWorkload,
+    ) -> Result<
+        (
+            ratahq_identity::capability::RoleCapability,
+            &mut IdentityRegister,
+        ),
+        ServiceError,
+    > {
+        if adjudicator.scope != crate::consumer::ADJUDICATION_SCOPE
+            || !self
+                .core
+                .client_authority()
+                .is_adjudication_client(&adjudicator.client_id)
+        {
+            return Err(ServiceError::ConsumerRefused {
+                code: "identity-authority-insufficient",
+                detail: "the caller lacks identity adjudication authority".to_owned(),
+            });
+        }
+        let actor = ratahq_identity::domain::ActorRef::new(adjudicator.client_id.clone())
+            .map_err(ServiceError::Identity)?;
+        let capability = self
+            .bootstrap
+            .grant(IdentityActorRole::IdentityAdjudicator, actor);
+        Ok((capability, self.touch_identity()))
     }
 
     /// Stage one arbitrary service command as a sealed candidate and restore the live checkpoint.
@@ -1647,6 +1683,10 @@ mod tests {
 #[cfg(test)]
 #[path = "snapshot_capacity_tests.rs"]
 mod snapshot_capacity_tests;
+
+#[cfg(test)]
+#[path = "adjudication_tests.rs"]
+mod adjudication_tests;
 
 impl ReadCore {
     /// The public verification halves of the service's keys, for an operator to record.

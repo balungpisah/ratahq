@@ -277,6 +277,12 @@ pub struct ClientAuthState {
     /// tells restore which non-package registrations are legitimate authority.
     #[serde(default)]
     registration_approved_clients: BTreeSet<String>,
+    /// Clients installed at startup as the separately accountable identity adjudicator. They
+    /// are the only registrations whose grant may carry the identity-adjudication scope, and
+    /// no management, onboarding or registration path can create or retarget one. Omitted
+    /// from the seal when empty so states without an adjudicator keep their exact bytes.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    adjudication_clients: BTreeSet<String>,
 }
 
 impl Default for ClientAuthState {
@@ -302,6 +308,7 @@ impl Default for ClientAuthState {
             tokens: BTreeMap::new(),
             registration_requests: BTreeMap::new(),
             registration_approved_clients: BTreeSet::new(),
+            adjudication_clients: BTreeSet::new(),
         }
     }
 }
@@ -499,6 +506,11 @@ impl ClientAuthAuthority {
     ) -> Result<(), ClientAuthError> {
         validate_registration(&registration)?;
         validate_grant_pair(&grant, &registration)?;
+        // Onboarding and registration approval share this tail. Neither may mint identity
+        // adjudication authority: that principal is installed only at startup.
+        if grant_carries_adjudication(&grant) {
+            return Err(ClientAuthError::InvalidGrant);
+        }
         if let (Some(existing_registration), Some(existing_grant)) = (
             self.state.registrations.get(&registration.client_id),
             self.state.grants.get(&registration.client_id),
@@ -508,6 +520,13 @@ impl ClientAuthAuthority {
             } else {
                 Err(ClientAuthError::RegistrationConflict)
             };
+        }
+        // The adjudicator client-id namespace is reserved, so no NEW ordinary client can squat
+        // the identifier a later adjudicator install would need. It is checked after the
+        // idempotent branch above, so an identical re-registration of a client that predates
+        // the reservation stays a no-op.
+        if reserved_for_adjudicator(&registration.client_id) {
+            return Err(ClientAuthError::InvalidRegistration);
         }
         // Contribution records are namespaced by (tenant, application): a second client on
         // an occupied pair would share one ledger's claim-identifier space, so the pair may
@@ -699,6 +718,7 @@ impl ClientAuthAuthority {
         // hold a registration, so the union is exact.
         let mut expected_eligible = eligible_clients;
         expected_eligible.extend(self.state.registration_approved_clients.iter().cloned());
+        expected_eligible.extend(self.state.adjudication_clients.iter().cloned());
         if self.state.registrations.get(&client_id) == Some(&registration)
             && self.state.grants.get(&client_id) == Some(&grant)
             && self.state.onboarding_packages == onboarding_packages
@@ -708,6 +728,172 @@ impl ClientAuthAuthority {
             return Ok(());
         }
         Err(ClientAuthError::BootstrapMismatch)
+    }
+
+    /// Reconcile the startup-configured identity adjudicator with sealed authority. It runs
+    /// only after the management authority is installed, never through a consumer request,
+    /// and it is the adjudicator's only lifecycle: management cannot touch it.
+    ///
+    /// - `None`: every installed adjudicator is disabled (its tokens and scope stop working).
+    /// - A client not yet installed: installed. The grant must carry exactly the
+    ///   identity-adjudication scope, the client id must be in the reserved adjudicator
+    ///   namespace, and its key must not be any other registered client's key.
+    /// - The installed client with identical configuration and key: a no-op, provided it is
+    ///   enabled; a strictly later `grant.expires_at` with the same key and epoch renews it.
+    ///   A disabled adjudicator is re-enabled only by a rotation.
+    /// - The installed client with a different key and a strictly higher `key_epoch`: rotated
+    ///   (old key and tokens refused) and enabled, with the configured grant expiry.
+    /// - Anything else (a different key at an equal or lower epoch, the same key at a higher
+    ///   epoch, or changed coordinates): refused, so startup fails closed.
+    ///
+    /// The adjudicator may share the management application's credential reference (it
+    /// resolves through the same registry application) because it writes no contribution
+    /// records, so the one-client-per-ledger rule in [`Self::register`] does not apply.
+    pub(crate) fn reconcile_adjudicator(
+        &mut self,
+        configured: Option<(RegisteredWorkloadClient, WorkloadGrant)>,
+    ) -> Result<(), ClientAuthError> {
+        let keep = configured
+            .as_ref()
+            .map(|(registration, _)| registration.client_id.clone());
+        let retired: Vec<String> = self
+            .state
+            .adjudication_clients
+            .iter()
+            .filter(|client| Some(*client) != keep.as_ref())
+            .cloned()
+            .collect();
+        for client in retired {
+            self.disable_adjudicator(&client)?;
+        }
+        let Some((registration, grant)) = configured else {
+            return Ok(());
+        };
+        validate_registration(&registration)?;
+        validate_grant_pair(&grant, &registration)?;
+        if grant.scopes != [crate::consumer::ADJUDICATION_SCOPE]
+            || !reserved_for_adjudicator(&registration.client_id)
+        {
+            return Err(ClientAuthError::InvalidGrant);
+        }
+        let client_id = registration.client_id.clone();
+        if self.state.registrations.iter().any(|(other, existing)| {
+            other != &client_id && existing.verifying_key == registration.verifying_key
+        }) {
+            return Err(ClientAuthError::RegistrationConflict);
+        }
+        match (
+            self.state.registrations.get(&client_id).cloned(),
+            self.state.grants.get(&client_id).cloned(),
+        ) {
+            (Some(existing), Some(existing_grant)) => {
+                if !self.state.adjudication_clients.contains(&client_id)
+                    || !same_adjudicator_coordinates(&existing, &registration)
+                    || !same_adjudicator_grant(&existing_grant, &grant)
+                {
+                    return Err(ClientAuthError::RegistrationConflict);
+                }
+                let same_key = existing.key_id == registration.key_id
+                    && existing.verifying_key == registration.verifying_key;
+                if same_key && existing.key_epoch == registration.key_epoch {
+                    // A disabled adjudicator is re-enabled only by a rotated key.
+                    if !existing.enabled {
+                        return Err(ClientAuthError::RegistrationConflict);
+                    }
+                    // Idempotent restart, or renewal only: the key is unchanged, so no key
+                    // epoch needs to advance and no token is invalidated. Only a strictly later
+                    // expiry renews; shortening or rewinding it refuses (revoke by removal).
+                    if grant.expires_at < existing_grant.expires_at {
+                        return Err(ClientAuthError::RegistrationConflict);
+                    }
+                    if grant.expires_at > existing_grant.expires_at {
+                        self.state
+                            .grants
+                            .get_mut(&client_id)
+                            .ok_or(ClientAuthError::InvalidGrant)?
+                            .expires_at = grant.expires_at;
+                    }
+                    return Ok(());
+                }
+                if same_key || registration.key_epoch <= existing.key_epoch {
+                    return Err(ClientAuthError::RegistrationConflict);
+                }
+                let stored = self
+                    .state
+                    .registrations
+                    .get_mut(&client_id)
+                    .ok_or(ClientAuthError::UnknownClient)?;
+                stored.key_id = registration.key_id;
+                stored.verifying_key = registration.verifying_key;
+                stored.key_epoch = registration.key_epoch;
+                stored.enabled = true;
+                let stored_grant = self
+                    .state
+                    .grants
+                    .get_mut(&client_id)
+                    .ok_or(ClientAuthError::InvalidGrant)?;
+                stored_grant.expires_at = grant.expires_at;
+                Ok(())
+            }
+            (None, None) => {
+                let Some(policy) = self.state.retention_policy.as_ref() else {
+                    return Err(ClientAuthError::RetentionPolicyMissing);
+                };
+                if self.state.registrations.is_empty()
+                    || [policy.max_assertion_replays, policy.max_tokens]
+                        .into_iter()
+                        .any(|capacity| capacity <= self.state.eligible_clients.len())
+                {
+                    return Err(ClientAuthError::InvalidOperation);
+                }
+                self.state.grants.insert(client_id.clone(), grant);
+                self.state
+                    .registrations
+                    .insert(client_id.clone(), registration);
+                self.state.eligible_clients.insert(client_id.clone());
+                self.state.adjudication_clients.insert(client_id);
+                Ok(())
+            }
+            _ => Err(ClientAuthError::InvalidOperation),
+        }
+    }
+
+    /// Disable one installed adjudicator: its client and grant epochs advance, so every token
+    /// it holds is stale, and authentication refuses the disabled registration.
+    fn disable_adjudicator(&mut self, client_id: &str) -> Result<(), ClientAuthError> {
+        let registration = self
+            .state
+            .registrations
+            .get_mut(client_id)
+            .ok_or(ClientAuthError::UnknownClient)?;
+        if !registration.enabled {
+            return Ok(());
+        }
+        registration.enabled = false;
+        registration.client_epoch = registration
+            .client_epoch
+            .checked_add(1)
+            .ok_or(ClientAuthError::LifecycleEpochExhausted)?;
+        let grant = self
+            .state
+            .grants
+            .get_mut(client_id)
+            .ok_or(ClientAuthError::InvalidGrant)?;
+        grant.grant_epoch = grant
+            .grant_epoch
+            .checked_add(1)
+            .ok_or(ClientAuthError::LifecycleEpochExhausted)?;
+        Ok(())
+    }
+
+    /// Installed adjudicator client ids, enabled or not.
+    pub(crate) fn adjudication_clients(&self) -> impl Iterator<Item = &String> {
+        self.state.adjudication_clients.iter()
+    }
+
+    /// True for a startup-installed identity adjudicator client.
+    pub(crate) fn is_adjudication_client(&self, client_id: &str) -> bool {
+        self.state.adjudication_clients.contains(client_id)
     }
 
     pub(crate) fn grant(&self, client_id: &str) -> Option<&WorkloadGrant> {
@@ -1635,6 +1821,49 @@ fn validate_retention_policy(policy: &RetentionPolicy) -> Result<(), ClientAuthE
 
 /// Validate a decoded sealed authority: every retained collection must be one live admission
 /// could have produced.
+/// Client ids whose `-`, `_` or `.`-separated tokens include `adjudicator` are reserved for
+/// the startup-installed identity adjudicator.
+pub(crate) fn reserved_for_adjudicator(client_id: &str) -> bool {
+    client_id
+        .split(['-', '_', '.'])
+        .any(|token| token.eq_ignore_ascii_case("adjudicator"))
+}
+
+/// The adjudicator's stable coordinates: everything but its key material, epochs and state.
+fn same_adjudicator_coordinates(
+    existing: &RegisteredWorkloadClient,
+    configured: &RegisteredWorkloadClient,
+) -> bool {
+    existing.client_id == configured.client_id
+        && existing.token_endpoint_audience == configured.token_endpoint_audience
+        && existing.workload_id == configured.workload_id
+        && existing.application_id == configured.application_id
+        && existing.tenant_id == configured.tenant_id
+        && existing.environment == configured.environment
+        && existing.credential_reference == configured.credential_reference
+}
+
+/// The adjudicator grant's stable terms: everything but its epoch and expiry.
+fn same_adjudicator_grant(existing: &WorkloadGrant, configured: &WorkloadGrant) -> bool {
+    existing.client_id == configured.client_id
+        && existing.workload_id == configured.workload_id
+        && existing.application_id == configured.application_id
+        && existing.tenant_id == configured.tenant_id
+        && existing.environment == configured.environment
+        && existing.audience == configured.audience
+        && existing.purpose == configured.purpose
+        && existing.scopes == configured.scopes
+        && existing.mandate_epoch == configured.mandate_epoch
+        && existing.policy_root_epoch == configured.policy_root_epoch
+}
+
+fn grant_carries_adjudication(grant: &WorkloadGrant) -> bool {
+    grant
+        .scopes
+        .iter()
+        .any(|scope| scope == crate::consumer::ADJUDICATION_SCOPE)
+}
+
 fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthError> {
     if !valid_sha256(&state.contribution_chain.head_sha256)
         || (state.contribution_chain.length == 0
@@ -1652,7 +1881,8 @@ fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthErro
         || !state.replay.is_empty()
         || !state.tokens.is_empty()
         || !state.registration_requests.is_empty()
-        || !state.registration_approved_clients.is_empty();
+        || !state.registration_approved_clients.is_empty()
+        || !state.adjudication_clients.is_empty();
     let policy = match state.retention_policy.as_ref() {
         Some(policy) => {
             validate_retention_policy(policy)?;
@@ -1703,13 +1933,37 @@ fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthErro
             .filter(|client| !package_clients.contains(*client))
             .cloned()
             .collect::<Vec<_>>();
-        // The management client is the one non-package registration no approval created.
+        // The management client is the one non-package registration no approval created and
+        // that is not a startup-installed identity adjudicator.
         let unapproved = non_package_clients
             .iter()
-            .filter(|client| !state.registration_approved_clients.contains(*client))
+            .filter(|client| {
+                !state.registration_approved_clients.contains(*client)
+                    && !state.adjudication_clients.contains(*client)
+            })
             .count();
         if unapproved != 1 {
             return Err(ClientAuthError::InvalidOperation);
+        }
+        // An adjudicator is a registered, non-package, non-approval client whose grant is
+        // exactly the adjudication scope; no other grant may carry that scope.
+        for client in &state.adjudication_clients {
+            let exact = state
+                .grants
+                .get(client)
+                .is_some_and(|grant| grant.scopes == [crate::consumer::ADJUDICATION_SCOPE]);
+            if !exact
+                || !state.registrations.contains_key(client)
+                || package_clients.contains(client)
+                || state.registration_approved_clients.contains(client)
+            {
+                return Err(ClientAuthError::InvalidOperation);
+            }
+        }
+        if state.grants.iter().any(|(client, grant)| {
+            grant_carries_adjudication(grant) && !state.adjudication_clients.contains(client)
+        }) {
+            return Err(ClientAuthError::InvalidGrant);
         }
         if !state
             .registration_approved_clients
@@ -2089,6 +2343,49 @@ mod retention_tests {
             .registrations
             .insert("client-one".to_owned(), registration);
         state.grants.insert("client-one".to_owned(), grant);
+    }
+
+    #[test]
+    fn an_identical_reregistration_of_a_client_predating_the_adjudicator_reservation_is_a_no_op() {
+        let mut state = ClientAuthState::default();
+        state.retention_policy = Some(policy());
+        install_manager_shape(&mut state);
+        // A client registered before the reservation existed, under a now-reserved id.
+        let mut registration = state.registrations["client-one"].clone();
+        let mut grant = state.grants["client-one"].clone();
+        registration.client_id = "client-old-adjudicator".to_owned();
+        grant.client_id = "client-old-adjudicator".to_owned();
+        registration.application_id = "application-old".to_owned();
+        grant.application_id = "application-old".to_owned();
+        registration.verifying_key = [8; 32];
+        state
+            .registrations
+            .insert(registration.client_id.clone(), registration.clone());
+        state.grants.insert(grant.client_id.clone(), grant.clone());
+        let mut authority = ClientAuthAuthority {
+            state,
+            pending_records: Vec::new(),
+        };
+        authority
+            .register(registration.clone(), grant.clone())
+            .unwrap();
+        // A changed re-registration still conflicts, and a new reserved id is refused.
+        let mut changed = registration.clone();
+        changed.key_id = "key-changed".to_owned();
+        assert_eq!(
+            authority.register(changed, grant.clone()),
+            Err(ClientAuthError::RegistrationConflict)
+        );
+        let mut fresh = registration;
+        fresh.client_id = "client-new-adjudicator".to_owned();
+        fresh.application_id = "application-new".to_owned();
+        let mut fresh_grant = grant;
+        fresh_grant.client_id = "client-new-adjudicator".to_owned();
+        fresh_grant.application_id = "application-new".to_owned();
+        assert_eq!(
+            authority.register(fresh, fresh_grant),
+            Err(ClientAuthError::InvalidRegistration)
+        );
     }
 
     #[test]

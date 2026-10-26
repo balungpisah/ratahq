@@ -251,6 +251,11 @@ impl PersonRecord {
         self.control
     }
 
+    /// The person's resolution state, including the open case identifier if one is open.
+    pub fn resolution(&self) -> &ResolutionState {
+        &self.resolution
+    }
+
     pub fn participation(&self) -> &ParticipationEpochRecord {
         &self.participation
     }

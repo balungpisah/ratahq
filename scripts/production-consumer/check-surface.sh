@@ -49,6 +49,10 @@ expected_methods = {
     "/management/registration-requests/{request_id}": "get",
     "/management/registration-requests/{request_id}/approve": "post",
     "/management/registration-requests/{request_id}/refuse": "post",
+    "/management/identity/persons/{subject}": "get",
+    "/management/identity/persons/{subject}/resolution-cases": "post",
+    "/management/identity/persons/{subject}/resolution-cases/{case}/close": "post",
+    "/management/identity/persons/{subject}/canonicalize": "post",
 }
 expected = set(expected_methods)
 documented = set(openapi.get("paths", {}))

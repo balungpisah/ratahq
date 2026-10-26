@@ -889,6 +889,13 @@ fn validate_registration_application_id(application_id: &str) -> Result<(), Serv
             "application identifier is not canonical or exceeds 64 bytes",
         );
     }
+    // Approval derives `client-{application_id}`; the adjudicator client namespace is reserved.
+    if crate::client_auth::reserved_for_adjudicator(application_id) {
+        return consumer_refusal(
+            "registration-request-invalid",
+            "application identifier uses the reserved adjudicator namespace",
+        );
+    }
     Ok(())
 }
 

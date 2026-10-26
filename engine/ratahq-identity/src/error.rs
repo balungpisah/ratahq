@@ -145,7 +145,6 @@ pub enum IdentityError {
     #[error("resolution case {case} is already open for subject {subject}")]
     ResolutionCaseOpen { case: String, subject: String },
     /// A close named a resolution case that is not the person's open one.
-    #[cfg(test)]
     #[error("subject {subject} has no open resolution case {case}")]
     ResolutionCaseAbsent { case: String, subject: String },
     /// A merge case identifier was reused, or a split named a merge that never happened.

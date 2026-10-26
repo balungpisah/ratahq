@@ -913,6 +913,18 @@ impl<S: Store> ReadAuthority<S> {
             .registration_request_views(presented_token, status, now)
     }
 
+    /// One canonical person's identity state, for the identity adjudicator only.
+    pub fn identity_person_state(
+        &self,
+        presented_token: &str,
+        subject: &str,
+        now: u64,
+    ) -> Result<crate::consumer::IdentityPersonState, ServiceError> {
+        self.ensure_not_poisoned()?;
+        self.core
+            .identity_person_state(presented_token, subject, now)
+    }
+
     pub fn prepare_consumer_business_history(
         &self,
         presented_token: &str,
@@ -2960,6 +2972,57 @@ impl<S: Store> PersistedService<S> {
             }
         }
         self.run_consumer_operation(prepared, now, RataHqService::decide_registration_request)
+            .await
+    }
+
+    /// Open an identity resolution case as the separately accountable adjudicator.
+    pub async fn open_identity_resolution_case(
+        &mut self,
+        presented_token: &str,
+        command: crate::consumer::OpenResolutionCaseCommand,
+        now: u64,
+    ) -> Result<OperationView<crate::consumer::ResolutionCaseOpenedResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let prepared = self.service.core.prepare_open_resolution_case(
+            presented_token,
+            command.with_operator_principal(self.operator.to_string()),
+            now,
+        )?;
+        self.run_consumer_operation(prepared, now, RataHqService::open_identity_resolution_case)
+            .await
+    }
+
+    /// Close the person's open identity resolution case as the adjudicator.
+    pub async fn close_identity_resolution_case(
+        &mut self,
+        presented_token: &str,
+        command: crate::consumer::CloseResolutionCaseCommand,
+        now: u64,
+    ) -> Result<OperationView<crate::consumer::ResolutionCaseClosedResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let prepared = self.service.core.prepare_close_resolution_case(
+            presented_token,
+            command.with_operator_principal(self.operator.to_string()),
+            now,
+        )?;
+        self.run_consumer_operation(prepared, now, RataHqService::close_identity_resolution_case)
+            .await
+    }
+
+    /// Canonicalize a provisional person as the adjudicator.
+    pub async fn canonicalize_identity_person(
+        &mut self,
+        presented_token: &str,
+        command: crate::consumer::CanonicalizePersonCommand,
+        now: u64,
+    ) -> Result<OperationView<crate::consumer::PersonCanonicalizedResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let prepared = self.service.core.prepare_canonicalize_person(
+            presented_token,
+            command.with_operator_principal(self.operator.to_string()),
+            now,
+        )?;
+        self.run_consumer_operation(prepared, now, RataHqService::canonicalize_identity_person)
             .await
     }
 

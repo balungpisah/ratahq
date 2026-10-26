@@ -7,6 +7,7 @@
 //! output.
 
 mod access;
+mod adjudication;
 mod claims;
 mod grants;
 mod history;
@@ -15,6 +16,12 @@ mod operation;
 mod projection;
 mod registration;
 
+pub use adjudication::{
+    CanonicalizePersonCommand, CloseResolutionCaseCommand, IdentityAdjudicationOutcome,
+    IdentityPersonState, OpenResolutionCaseCommand, PersonCanonicalizedResult,
+    ResolutionCaseClosedResult, ResolutionCaseOpenedResult, identity_problem_code,
+    valid_reason_class,
+};
 pub(crate) use claims::{
     AdmittedTypedClaimCommand, LifecycleEventRows, TypedClaimRows, contribution_key,
     contribution_prefix_from, contribution_scope_key, parse_contribution_key,
@@ -36,15 +43,15 @@ pub use grants::{
     SupersedeOwnerPresentationGrantCommand, WithdrawOwnerPresentationGrantCommand,
 };
 pub use history::{
-    AffectedHistoryScope, BusinessHistoryPageView, BusinessHistoryRequest,
+    AdjudicationSummary, AffectedHistoryScope, BusinessHistoryPageView, BusinessHistoryRequest,
     OperationHistoryDescriptor,
 };
 pub(crate) use history::{ClaimSummaryBindings, registration_history_scope};
 pub use onboarding::{
     ApplicationActivationDecision, ApplicationRosterView, ApprovedConsumerPackage,
     ClientInventoryRow, ClientInventoryView, ClientLifecycleAction, ClientLifecycleCommand,
-    ClientLifecycleResult, InitialManagementAuthority, ManagementOnboardingCommand,
-    OnboardingResult,
+    ClientLifecycleResult, InitialAdjudicationAuthority, InitialManagementAuthority,
+    ManagementOnboardingCommand, OnboardingResult,
 };
 pub(crate) use onboarding::{
     OnboardingPackageSummary, application_authority_is_valid, validate_onboarding_package,
@@ -67,4 +74,8 @@ pub use registration::{
 };
 
 pub const MANAGEMENT_SCOPE: &str = "management-onboard";
+/// The separately accountable identity adjudicator's scope. Only a startup-installed
+/// adjudicator client holds it; `management-onboard` never implies it and no onboarding or
+/// registration path can grant it.
+pub const ADJUDICATION_SCOPE: &str = "identity-adjudication";
 pub const SUBMISSION_SCOPE: &str = "trust-submit";

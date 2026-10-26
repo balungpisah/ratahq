@@ -24,6 +24,29 @@ Management dispute reads require the application explicitly:
 The service selects one tenant/application/claim key and reauthorizes that selection before
 release. It does not scan applications or retry under contribution credentials.
 
+Identity adjudication (`/api/v1/management/identity/persons/{subject}`, its `resolution-cases`,
+`resolution-cases/{case}/close` and `canonicalize`) is a development and pilot surface for the
+separately accountable identity adjudicator. Only a startup-provisioned adjudicator client holding
+the `identity-adjudication` scope may call it; a `management-onboard` token is refused with `403
+access_token_scope_insufficient`, and no onboarding or registration flow can grant the scope.
+`{subject}` is the canonical person identifier; a consumer membership handle names no person there.
+Every write takes `Idempotency-Key` and a mandatory `reason_class` category. The adjudicator
+client id and `reason_class` are recorded in the identity journal event (as its actor reference
+under the identity-adjudicator role, and as its reason) and in the business-history event (as
+`actor_client_id` plus `summary.adjudicator_client_id` and `summary.reason_class`). The service
+operator principal is not a field there: both are held under the service's operator, and history
+rows are keyed by it. The operation receipt's `result` carries all three
+(`adjudicator_client_id`, `operator_principal`, `reason_class`), but receipts are pruned after
+the idempotency window. A new `case` id must be opaque: it appears in tenant management history,
+so an id that equals or contains the subject id is refused as `400 malformed-request`. Refusals use `identity-subject-unknown` (404),
+`identity-case-already-open` and `identity-case-absent` (409), `identity-transition-refused`
+(422) and `identity-authority-insufficient` (403). Malformed `{subject}` or `{case}` path ids are `400
+malformed-request`. Each write's business-history entry carries `reason_class` and
+`adjudicator_client_id` in its summary, and never the canonical person id. The adjudicator is
+revoked by removing it from startup configuration, and rotated by a new key at a strictly higher
+`key_epoch` (see `operations/clean-cut-deployment.md`); management cannot change it. There is no
+step-up or human operator identity yet, so this surface is not a production adjudication path.
+
 Contribution claims enter through `/contribution/typed-claims` as a platform-neutral flat signal
 wire and complete fifteen-field envelope. `signal_type` is the submitting platform's bounded,
 versioned semantic identifier; `category` is one of the reusable source/evidence categories. RataHQ

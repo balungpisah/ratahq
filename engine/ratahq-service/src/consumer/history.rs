@@ -56,6 +56,12 @@ pub enum AffectedHistoryScope {
     },
 }
 
+#[doc(hidden)]
+pub struct AdjudicationSummary {
+    pub reason_class: String,
+    pub adjudicator_client_id: String,
+}
+
 pub(crate) struct ClaimSummaryBindings {
     pub signal_type: String,
     pub subject: String,
@@ -139,6 +145,8 @@ pub(super) fn build_operation_history_event(
                 .map(|b| b.owner_presentation_grant_id.clone()),
             purpose: claim_bindings.as_ref().map(|b| b.purpose.clone()),
             recipient: claim_bindings.as_ref().map(|b| b.recipient.clone()),
+            reason_class: None,
+            adjudicator_client_id: None,
         },
         provenance: "atomic-operation".to_owned(),
         coverage_revision: 0,

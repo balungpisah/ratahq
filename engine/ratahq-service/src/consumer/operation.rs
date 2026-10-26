@@ -65,6 +65,12 @@ pub trait ConsumerOperationResult: DeserializeOwned {
     const OPERATION_KIND: &'static str;
     #[doc(hidden)]
     fn history_descriptor(&self) -> OperationHistoryDescriptor;
+    /// Identity adjudication writes record the caller's reason and the adjudicator client in
+    /// the durable business-history summary. Every other operation records neither.
+    #[doc(hidden)]
+    fn history_adjudication(&self) -> Option<super::history::AdjudicationSummary> {
+        None
+    }
 }
 
 pub(super) struct ConsumerOperationIntent {
@@ -135,7 +141,7 @@ pub(super) fn store_view_with_summary<T: Serialize + ConsumerOperationResult>(
 ) -> Result<OperationView<T>, ServiceError> {
     let bytes = encode(&result)?;
     let descriptor = result.history_descriptor();
-    let event = build_operation_history_event(
+    let mut event = build_operation_history_event(
         service,
         &intent.operation_id,
         &intent.key,
@@ -143,6 +149,10 @@ pub(super) fn store_view_with_summary<T: Serialize + ConsumerOperationResult>(
         now,
         claim_bindings,
     );
+    if let Some(adjudication) = result.history_adjudication() {
+        event.summary.reason_class = Some(adjudication.reason_class);
+        event.summary.adjudicator_client_id = Some(adjudication.adjudicator_client_id);
+    }
     let prune_before_unix_seconds = service
         .client_authority_mut()
         .prepare_operation(created_at_unix_seconds, now)?;

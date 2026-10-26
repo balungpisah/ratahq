@@ -995,7 +995,24 @@ impl IdentityRegister {
                 canonical_issuer: adapter.canonical_issuer().to_string(),
             });
         }
+        // Journal budget proved BEFORE the declaration is installed: a sequence-ceiling
+        // refusal must not leave an adapter registered that was never journalled.
+        self.require_sequence_headroom(1)?;
+        let kind = IdentityEventKind::ProviderAdapterRegistered {
+            provider_kind: adapter.provider_kind().clone(),
+            canonical_issuer: adapter.canonical_issuer().clone(),
+            namespace_scope_kind: adapter.namespace_scope_kind(),
+            namespace_version: adapter.namespace_version().clone(),
+            sector: adapter.sector().cloned(),
+        };
         self.provider_adapters.insert(key, adapter);
+        self.append(
+            cap,
+            kind,
+            EventRefs::default(),
+            "provider-adapter-registered",
+            DependencyFence::NONE,
+        )?;
         Ok(())
     }
 
@@ -1024,8 +1041,24 @@ impl IdentityRegister {
                 canonical_issuer: canonical_issuer.to_string(),
             }
         })?;
-        let advanced = adapter.with_namespace_version(namespace_version);
+        // Journal budget proved BEFORE the version advances: a sequence-ceiling refusal must
+        // not leave a re-versioned adapter that was never journalled.
+        self.require_sequence_headroom(1)?;
+        let before = adapter.namespace_version().clone();
+        let advanced = adapter.with_namespace_version(namespace_version.clone());
         self.provider_adapters.insert(key, advanced);
+        self.append(
+            cap,
+            IdentityEventKind::ProviderNamespaceVersionAdvanced {
+                provider_kind: provider_kind.clone(),
+                canonical_issuer: canonical_issuer.clone(),
+                before,
+                after: namespace_version,
+            },
+            EventRefs::default(),
+            "provider-namespace-version-advanced",
+            DependencyFence::NONE,
+        )?;
         Ok(())
     }
 
@@ -1713,6 +1746,7 @@ impl IdentityRegister {
         &mut self,
         cap: &RoleCapability,
         subject: &SubjectId,
+        reason_class: &str,
     ) -> Result<(), IdentityError> {
         require_capability(
             cap,
@@ -1752,7 +1786,7 @@ impl IdentityRegister {
                 person_epoch: Some(person_epoch),
                 ..EventRefs::default()
             },
-            "duplicate-review-complete",
+            reason_class,
             DependencyFence::NONE,
         )?;
         Ok(())
@@ -1764,13 +1798,13 @@ impl IdentityRegister {
     ///
     /// The person and journal counters are preflighted before the case change, so a typed
     /// refusal cannot publish either half of the state-plus-event transaction.
-    #[cfg(test)]
     pub fn open_resolution_case(
         &mut self,
         cap: &RoleCapability,
         subject: &SubjectId,
         case: ResolutionCaseId,
         decision: DuplicateRiskDecision,
+        reason_class: &str,
     ) -> Result<(), IdentityError> {
         require_capability(
             cap,
@@ -1805,7 +1839,7 @@ impl IdentityRegister {
                 person_epoch: Some(person_epoch),
                 ..EventRefs::default()
             },
-            "identity-resolution-case-opened",
+            reason_class,
             DependencyFence::EXHAUSTIVE,
         )?;
         Ok(())
@@ -1815,12 +1849,12 @@ impl IdentityRegister {
     ///
     /// The person and journal counters are preflighted before the case change, so a typed
     /// refusal cannot publish either half of the state-plus-event transaction.
-    #[cfg(test)]
     pub fn close_resolution_case(
         &mut self,
         cap: &RoleCapability,
         subject: &SubjectId,
         case: &ResolutionCaseId,
+        reason_class: &str,
     ) -> Result<(), IdentityError> {
         require_capability(
             cap,
@@ -1850,7 +1884,7 @@ impl IdentityRegister {
                 person_epoch: Some(person_epoch),
                 ..EventRefs::default()
             },
-            "identity-resolution-case-closed",
+            reason_class,
             DependencyFence::EXHAUSTIVE,
         )?;
         Ok(())
@@ -3109,7 +3143,7 @@ mod tests {
             .activate_participation_epoch(&policy(), &subject(who))
             .unwrap();
         harness
-            .canonicalize_person(&adjudicator(), &subject(who))
+            .canonicalize_person(&adjudicator(), &subject(who), "duplicate-review-complete")
             .unwrap();
         harness
             .transition_membership(
@@ -3576,7 +3610,12 @@ mod tests {
         );
         // Exit is an adjudicated case closure, never a timeout or an activity signal.
         register
-            .close_resolution_case(&adjudicator(), &subject("bob"), &case("case-dup-1"))
+            .close_resolution_case(
+                &adjudicator(),
+                &subject("bob"),
+                &case("case-dup-1"),
+                "identity-resolution-case-closed",
+            )
             .unwrap();
         assert_eq!(
             register.person(&subject("bob")).unwrap().uncertainty(),
@@ -3594,6 +3633,7 @@ mod tests {
                 &subject("alice"),
                 case("case-contest-1"),
                 DuplicateRiskDecision::Contested,
+                "identity-resolution-case-opened",
             )
             .unwrap();
         assert_eq!(
@@ -3608,6 +3648,7 @@ mod tests {
                     &subject("alice"),
                     case("case-contest-2"),
                     DuplicateRiskDecision::Contested,
+                    "identity-resolution-case-opened"
                 )
                 .unwrap_err(),
             IdentityError::ResolutionCaseOpen { .. }
@@ -3615,12 +3656,22 @@ mod tests {
         // Closing a case that is not the open one refuses.
         assert!(matches!(
             register
-                .close_resolution_case(&adjudicator(), &subject("alice"), &case("case-other"))
+                .close_resolution_case(
+                    &adjudicator(),
+                    &subject("alice"),
+                    &case("case-other"),
+                    "identity-resolution-case-closed"
+                )
                 .unwrap_err(),
             IdentityError::ResolutionCaseAbsent { .. }
         ));
         register
-            .close_resolution_case(&adjudicator(), &subject("alice"), &case("case-contest-1"))
+            .close_resolution_case(
+                &adjudicator(),
+                &subject("alice"),
+                &case("case-contest-1"),
+                "identity-resolution-case-closed",
+            )
             .unwrap();
         assert_eq!(
             register.person(&subject("alice")).unwrap().uncertainty(),
@@ -3974,6 +4025,7 @@ mod tests {
                 &subject("alias"),
                 case("case-merge"),
                 DuplicateRiskDecision::SuspectedDuplicate,
+                "identity-resolution-case-opened",
             )
             .unwrap();
         (register, alice_a, alice_b, alias_b)
@@ -4056,6 +4108,7 @@ mod tests {
                 &subject("alias"),
                 case("case-merge"),
                 DuplicateRiskDecision::SuspectedDuplicate,
+                "identity-resolution-case-opened",
             )
             .unwrap();
         let source_binding = register
@@ -4369,6 +4422,7 @@ mod tests {
                 &subject("alias"),
                 case("case-merge"),
                 DuplicateRiskDecision::SuspectedDuplicate,
+                "identity-resolution-case-opened",
             )
             .unwrap();
         let record = merge(&mut register, BTreeSet::new());
@@ -4493,7 +4547,11 @@ mod tests {
             .membership
             .unwrap();
         register
-            .canonicalize_person(&adjudicator(), &subject("alice"))
+            .canonicalize_person(
+                &adjudicator(),
+                &subject("alice"),
+                "duplicate-review-complete",
+            )
             .unwrap();
         // Canonical, controlled, settled — but the epoch is still proposed.
         assert_eq!(
@@ -4892,6 +4950,169 @@ mod tests {
         assert!(implements_deserialize!(ProviderAdapterConfig));
     }
 
+    #[test]
+    fn registering_a_provider_adapter_journals_its_declaration() {
+        let mut register = register();
+        let before = register.events().len();
+        let config = ProviderAdapterConfig {
+            provider_kind: provider_kind(),
+            canonical_issuer: ProviderIssuer::new("second-issuer.example").unwrap(),
+            namespace_scope_kind: NamespaceScopeKind::Tenant,
+            namespace_version: NamespaceVersion::new("v1").unwrap(),
+            sector: None,
+        };
+        register
+            .register_provider_adapter(&policy(), config.clone())
+            .unwrap();
+        assert_eq!(register.events().len(), before + 1);
+        let event = register.events().last().unwrap().clone();
+        assert_eq!(
+            event.kind,
+            IdentityEventKind::ProviderAdapterRegistered {
+                provider_kind: provider_kind(),
+                canonical_issuer: ProviderIssuer::new("second-issuer.example").unwrap(),
+                namespace_scope_kind: NamespaceScopeKind::Tenant,
+                namespace_version: NamespaceVersion::new("v1").unwrap(),
+                sector: None,
+            }
+        );
+        assert_eq!(
+            event.actor,
+            IdentityActor::new(
+                IdentityActorRole::ConstitutionalPolicyAuthority,
+                ActorRef::new(TEST_ACTOR_REF).unwrap()
+            )
+        );
+        assert_eq!(event.reason_class, "provider-adapter-registered");
+        assert_eq!(event.dependency_fence, DependencyFence::NONE);
+        assert_eq!(event.subject, None);
+
+        // Refusals journal nothing: neither an unauthorized role nor a re-declaration.
+        let journalled = register.events().len();
+        assert!(matches!(
+            register
+                .register_provider_adapter(&controller(), config.clone())
+                .unwrap_err(),
+            IdentityError::AuthorityInsufficient { .. }
+        ));
+        assert!(matches!(
+            register
+                .register_provider_adapter(&registry(), config)
+                .unwrap_err(),
+            IdentityError::ProviderAdapterAlreadyRegistered { .. }
+        ));
+        assert_eq!(register.events().len(), journalled);
+
+        // The journalled declaration survives a sealed restore unchanged.
+        let restored = restore_sealed_roundtrip(&register);
+        assert_eq!(restored.events(), register.events());
+    }
+
+    #[test]
+    fn advancing_a_provider_namespace_version_journals_before_and_after() {
+        let mut register = register();
+        let before = register.events().len();
+        register
+            .advance_provider_namespace_version(
+                &registry(),
+                &provider_kind(),
+                &provider_issuer(),
+                NamespaceVersion::new("v2").unwrap(),
+            )
+            .unwrap();
+        assert_eq!(register.events().len(), before + 1);
+        let event = register.events().last().unwrap().clone();
+        assert_eq!(
+            event.kind,
+            IdentityEventKind::ProviderNamespaceVersionAdvanced {
+                provider_kind: provider_kind(),
+                canonical_issuer: provider_issuer(),
+                before: NamespaceVersion::new("v1").unwrap(),
+                after: NamespaceVersion::new("v2").unwrap(),
+            }
+        );
+        assert_eq!(event.actor.role, IdentityActorRole::TenantAdministrator);
+        assert_eq!(event.reason_class, "provider-namespace-version-advanced");
+
+        // Refusals journal nothing: an unauthorized role and an unregistered adapter.
+        let journalled = register.events().len();
+        assert!(matches!(
+            register
+                .advance_provider_namespace_version(
+                    &controller(),
+                    &provider_kind(),
+                    &provider_issuer(),
+                    NamespaceVersion::new("v3").unwrap(),
+                )
+                .unwrap_err(),
+            IdentityError::AuthorityInsufficient { .. }
+        ));
+        assert!(matches!(
+            register
+                .advance_provider_namespace_version(
+                    &registry(),
+                    &provider_kind(),
+                    &ProviderIssuer::new("unregistered.example").unwrap(),
+                    NamespaceVersion::new("v3").unwrap(),
+                )
+                .unwrap_err(),
+            IdentityError::ProviderAdapterNotRegistered { .. }
+        ));
+        assert_eq!(register.events().len(), journalled);
+
+        // The event JSON is the closed kebab-case vocabulary and round-trips exactly.
+        let encoded = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            encoded["kind"]["kind"],
+            "provider-namespace-version-advanced"
+        );
+        assert_eq!(
+            serde_json::from_value::<IdentityEvent>(encoded).unwrap(),
+            event
+        );
+    }
+
+    #[test]
+    fn an_opened_case_is_visible_through_the_person_resolution_and_closes_by_its_id() {
+        let mut register = register();
+        settled_person(&mut register, "alice", APP_A, "user-1");
+        register
+            .open_resolution_case(
+                &adjudicator(),
+                &subject("alice"),
+                case("case-visible-1"),
+                DuplicateRiskDecision::Contested,
+                "identity-resolution-case-opened",
+            )
+            .unwrap();
+        let person = register.person(&subject("alice")).unwrap();
+        assert_eq!(person.resolution().case(), Some(&case("case-visible-1")));
+        assert_eq!(person.resolution().as_token(), "contested");
+        assert!(matches!(
+            register
+                .close_resolution_case(
+                    &adjudicator(),
+                    &subject("alice"),
+                    &case("case-other"),
+                    "identity-resolution-case-closed"
+                )
+                .unwrap_err(),
+            IdentityError::ResolutionCaseAbsent { .. }
+        ));
+        register
+            .close_resolution_case(
+                &adjudicator(),
+                &subject("alice"),
+                &case("case-visible-1"),
+                "identity-resolution-case-closed",
+            )
+            .unwrap();
+        assert_eq!(
+            register.person(&subject("alice")).unwrap().resolution(),
+            &ResolutionState::Settled
+        );
+    }
+
     /// BLOCKER 2. `ProviderAdapter` derived `Deserialize` with all fields public, so a caller
     /// picked its own namespace scope kind, issuer, and version, called `principal`, and fed
     /// the result to the public `from_provider_assertion` mint. `from_account_login` likewise
@@ -5113,6 +5334,7 @@ mod tests {
                 &subject("alias"),
                 case("case-merge"),
                 DuplicateRiskDecision::SuspectedDuplicate,
+                "identity-resolution-case-opened",
             )
             .unwrap();
 
@@ -5623,6 +5845,7 @@ mod tests {
                 &subject("alice"),
                 case("case-1"),
                 DuplicateRiskDecision::Contested,
+                "identity-resolution-case-opened",
             )
             .unwrap();
         assert_eq!(
@@ -5633,7 +5856,12 @@ mod tests {
         let before = serde_json::to_vec(&*register).unwrap();
         assert_eq!(
             register
-                .close_resolution_case(&adjudicator(), &subject("alice"), &case("case-1"))
+                .close_resolution_case(
+                    &adjudicator(),
+                    &subject("alice"),
+                    &case("case-1"),
+                    "identity-resolution-case-closed"
+                )
                 .unwrap_err(),
             IdentityError::OrdinalCeilingReached {
                 counter: "person-epoch"
@@ -5896,6 +6124,7 @@ mod tests {
                     &subject("alice"),
                     case("case-ceiling"),
                     DuplicateRiskDecision::Contested,
+                    "identity-resolution-case-opened",
                 )
                 .unwrap_err(),
             register
@@ -6301,7 +6530,12 @@ mod tests {
             let before = register.register.clone();
             let error = match counter {
                 "person-epoch" => register
-                    .close_resolution_case(&adjudicator(), &subject("alice"), &case("case-1"))
+                    .close_resolution_case(
+                        &adjudicator(),
+                        &subject("alice"),
+                        &case("case-1"),
+                        "identity-resolution-case-closed",
+                    )
                     .unwrap_err(),
                 "membership-epoch" => {
                     let membership_id = register
@@ -6446,6 +6680,7 @@ mod tests {
                         &subject("alice"),
                         case("case-1"),
                         DuplicateRiskDecision::Contested,
+                        "identity-resolution-case-opened",
                     )
                     .unwrap();
                 assert_eq!(

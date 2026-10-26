@@ -74,7 +74,12 @@
   "contextual-evidence-unconfigured",
   "context-catalog-refused",
   "derivation-refused",
-  "projection-refused"
+  "projection-refused",
+  "identity-subject-unknown",
+  "identity-case-already-open",
+  "identity-case-absent",
+  "identity-transition-refused",
+  "identity-authority-insufficient"
  ],
  "collapsed_non_enumerating_codes": [
   "invalid-client",

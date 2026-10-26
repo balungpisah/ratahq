@@ -150,7 +150,8 @@ use crate::{
     dto::{
         BusinessHistoryDetailRequest, BusinessHistoryDetailResponse, BusinessHistoryRequest,
         BusinessHistoryResponse, CanonicalOperationResponse, ClientInventoryResponse,
-        ManagementOnboardingRequest, NarrowOwnerPresentationGrantRequest,
+        IdentityAdjudicationRequest, ManagementOnboardingRequest,
+        NarrowOwnerPresentationGrantRequest, OpenResolutionCaseRequest,
         OwnerPresentationGrantInspectQuery, PassportProjectionQuery,
         RegisterOwnerPresentationGrantRequest, RegistrationDecisionRequest,
         RegistrationFilingRequest, RegistrationListQuery, RegistrationStatusChallengeRequest,
@@ -656,6 +657,25 @@ fn build_consumer_router<S: Store + Clone + 'static>(
         .route(
             "/management/registration-requests/{request_id}/refuse",
             post(refuse_registration_request::<S>),
+        )
+        // Identity adjudication: the separately accountable adjudicator principal only
+        // (`identity-adjudication` scope). Management-tier paths, so the edge never forwards
+        // them. `{subject}` is the canonical person id, never a membership handle.
+        .route(
+            "/management/identity/persons/{subject}",
+            get(get_identity_person_state::<S>),
+        )
+        .route(
+            "/management/identity/persons/{subject}/resolution-cases",
+            post(open_identity_resolution_case::<S>),
+        )
+        .route(
+            "/management/identity/persons/{subject}/resolution-cases/{case}/close",
+            post(close_identity_resolution_case::<S>),
+        )
+        .route(
+            "/management/identity/persons/{subject}/canonicalize",
+            post(canonicalize_identity_person::<S>),
         )
         .route("/contribution/typed-claims", post(submit_typed_claim::<S>))
         .route(
@@ -1628,6 +1648,89 @@ async fn manage_client_lifecycle<S: Store + 'static>(
         .await
 }
 
+async fn open_identity_resolution_case<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    ApiPath(subject): ApiPath<String>,
+    idempotency_key: IdempotencyKey,
+    StrictJson(request): StrictJson<OpenResolutionCaseRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    let command = request.into_command(idempotency_key.into_inner(), subject);
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                service
+                    .open_identity_resolution_case(token, command, now)
+                    .await
+                    .map(CanonicalOperationResponse::from)
+                    .map_err(map_protected_error)
+            })
+        })
+        .await
+}
+
+async fn close_identity_resolution_case<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    ApiPath((subject, case)): ApiPath<(String, String)>,
+    idempotency_key: IdempotencyKey,
+    StrictJson(request): StrictJson<IdentityAdjudicationRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    let command = request.into_close_command(idempotency_key.into_inner(), subject, case);
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                service
+                    .close_identity_resolution_case(token, command, now)
+                    .await
+                    .map(CanonicalOperationResponse::from)
+                    .map_err(map_protected_error)
+            })
+        })
+        .await
+}
+
+async fn canonicalize_identity_person<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    ApiPath(subject): ApiPath<String>,
+    idempotency_key: IdempotencyKey,
+    StrictJson(request): StrictJson<IdentityAdjudicationRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    let command = request.into_canonicalize_command(idempotency_key.into_inner(), subject);
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                service
+                    .canonicalize_identity_person(token, command, now)
+                    .await
+                    .map(CanonicalOperationResponse::from)
+                    .map_err(map_protected_error)
+            })
+        })
+        .await
+}
+
+async fn get_identity_person_state<S: Store>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    ApiPath(subject): ApiPath<String>,
+) -> Result<Json<ratahq_service::IdentityPersonState>, ApiError> {
+    let (read, now) = state.read_for_authorized_now()?;
+    read.identity_person_state(token.expose_to_service(), &subject, now)
+        .map(Json)
+        .map_err(map_protected_error)
+}
+
 async fn file_registration_request<S: Store + 'static>(
     State(state): State<ConsumerAppState<S>>,
     axum::Extension(admission): axum::Extension<Admission>,
@@ -2142,6 +2245,25 @@ fn map_protected_error(error: ServiceError) -> ApiError {
         | ServiceError::DurableStateUnreadable { .. }
         | ServiceError::StartRefused { .. } => ApiError::DependencyUnavailable,
         ServiceError::PersistenceRetryable { .. } => ApiError::DependencyRetryable,
+        // The listed identity refusals carry their registered code; every other identity
+        // error stays the opaque `request-refused`. The detail is fixed text: identity error
+        // messages can name canonical identifiers, which never reach a problem body.
+        ServiceError::Identity(error) => {
+            match ratahq_service::identity_problem_code(&error)
+                .and_then(|code| consumer_problem_status(code).map(|status| (code, status)))
+            {
+                Some((code, status)) => ApiError::TypedRefusal {
+                    status,
+                    code,
+                    detail: "identity request refused".to_owned(),
+                },
+                None => ApiError::TypedRefusal {
+                    status: StatusCode::UNPROCESSABLE_ENTITY,
+                    code: "request-refused",
+                    detail: "request refused".to_owned(),
+                },
+            }
+        }
         ServiceError::CustodyRefused { .. }
         | ServiceError::StateBindingInvalid { .. }
         | ServiceError::StaleSealedState { .. } => ApiError::DependencyUnavailable,
@@ -2151,7 +2273,6 @@ fn map_protected_error(error: ServiceError) -> ApiError {
         | ServiceError::GenesisCapabilityMismatch
         | ServiceError::GenesisPublicationRevisionMismatch { .. }
         | ServiceError::GenesisDispositionChanged
-        | ServiceError::Identity(_)
         | ServiceError::Tenancy(_) => ApiError::TypedRefusal {
             status: StatusCode::UNPROCESSABLE_ENTITY,
             code: "request-refused",

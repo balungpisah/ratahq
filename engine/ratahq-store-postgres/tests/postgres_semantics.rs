@@ -1641,6 +1641,94 @@ async fn registration_archive_pending_row_transitions_to_decision() {
     harness.teardown().await;
 }
 
+/// Identity adjudication writes (Phase A) commit three new business-history kinds. They must
+/// persist and filter in PostgreSQL exactly as in the reference adapter.
+#[tokio::test]
+async fn identity_adjudication_history_kinds_persist_and_filter_like_memory() {
+    let harness = required_harness().await;
+    let postgres = &harness.store;
+    let memory = ratahq_store::InMemoryStore::new();
+    let operator = OperatorPrincipal::new("operator-identity-history").unwrap();
+    let kinds = [
+        (
+            BusinessEventKind::IdentityCaseOpened,
+            "identity-resolution-case-open",
+        ),
+        (
+            BusinessEventKind::IdentityCaseClosed,
+            "identity-resolution-case-close",
+        ),
+        (
+            BusinessEventKind::IdentityPersonCanonicalized,
+            "identity-person-canonicalize",
+        ),
+    ];
+    let events = kinds
+        .iter()
+        .enumerate()
+        .map(|(index, (kind, operation_kind))| {
+            let mut event = history_event(
+                &format!("identity-history-{index}"),
+                "tenant.one",
+                200 + index as u64,
+                &format!("operation.identity.{index}"),
+                *kind,
+            );
+            event.target = HistoryTarget {
+                resource_type: (*operation_kind).to_owned(),
+                resource_id: "subject.one".to_owned(),
+                secondary_id: Some("case.one".to_owned()),
+            };
+            event
+        })
+        .collect::<Vec<_>>();
+    let snapshot = service_snapshot(b"identity-history-snapshot");
+    postgres
+        .put_service_snapshot(&operator, &snapshot, None)
+        .await
+        .unwrap();
+    memory
+        .put_service_snapshot(&operator, &snapshot, None)
+        .await
+        .unwrap();
+    postgres
+        .append_business_history(&operator, &events, 0)
+        .await
+        .unwrap();
+    memory
+        .append_business_history(&operator, &events, 0)
+        .await
+        .unwrap();
+    for (kind, _) in kinds {
+        let query = BusinessHistoryQuery {
+            scope: HistoryScope::Tenant {
+                tenant_id: "tenant.one".to_owned(),
+            },
+            cursor_position: None,
+            upper_revision: None,
+            limit: 10,
+            kind: Some(kind),
+            state: None,
+            from_unix_seconds: None,
+            to_unix_seconds: None,
+            identifier: None,
+            retention_before_unix_seconds: 0,
+        };
+        let page = postgres.business_history(&operator, &query).await.unwrap();
+        assert_eq!(
+            page,
+            memory.business_history(&operator, &query).await.unwrap()
+        );
+        assert_eq!(page.events.len(), 1, "{kind:?}");
+        assert_eq!(page.events[0].kind, kind);
+        assert_eq!(
+            page.events[0].target.secondary_id.as_deref(),
+            Some("case.one")
+        );
+    }
+    harness.teardown().await;
+}
+
 #[tokio::test]
 async fn business_history_identifier_search_is_literal_across_adapters_and_pages() {
     let harness = required_harness().await;
