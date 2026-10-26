@@ -115,6 +115,24 @@
 		reverse_proxy ratahq:8791
 	}
 
+	# Owner-presentation grant lifecycle (inspect, withdraw, supersede, narrow) is part of the
+	# published workload contract; grant ids are a single opaque path segment.
+	@passport_grant_inspect {
+		method GET
+		path_regexp passport_grant_inspect ^/api/v1/passport/grants/[^/]+$
+	}
+	handle @passport_grant_inspect {
+		reverse_proxy ratahq:8791
+	}
+
+	@passport_grant_commands {
+		method POST
+		path_regexp passport_grant_commands ^/api/v1/passport/grants/[^/]+/(withdraw|supersede|narrow)$
+	}
+	handle @passport_grant_commands {
+		reverse_proxy ratahq:8791
+	}
+
 	@claim_dispute {
 		method GET
 		path_regexp claim_dispute ^/api/v1/contribution/claims/.+/dispute-state$
