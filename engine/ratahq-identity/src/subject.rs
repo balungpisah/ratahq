@@ -10,8 +10,10 @@
 //! [`crate::error::IdentityError::SubjectMismatch`] when its arguments name another person,
 //! membership or binding, or when an epoch has moved since minting.
 //!
-//! What this does not establish: freshness for step-up. The capability records
-//! `authenticated_at`; enforcing a step-up bound per action is P3 of the plan.
+//! Step-up (plan §4, P3): leave, close-departure, link and unlink additionally need a
+//! step-up proof for exactly that action, minted only from a `purpose=step-up` login whose
+//! `auth_time` is present, no earlier than the step-up transaction's start, and no older than
+//! [`STEP_UP_MAX_AGE_SECONDS`] at use. A plain session refresh never carries one.
 
 use ratahq_engine::SubjectId;
 use serde::{Deserialize, Serialize};
@@ -20,6 +22,47 @@ use crate::{
     capability::RoleCapability,
     domain::{ApplicationId, BindingId, MembershipId},
 };
+
+/// How long a step-up stays usable after the provider authenticated the holder.
+pub const STEP_UP_MAX_AGE_SECONDS: u64 = 300;
+
+/// The one action a step-up was performed for. Close-departure is the second half of leave
+/// and is covered by a `Leave` step-up.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StepUpAction {
+    Leave,
+    Link,
+    Unlink,
+}
+
+impl StepUpAction {
+    pub fn as_token(self) -> &'static str {
+        match self {
+            Self::Leave => "leave",
+            Self::Link => "link",
+            Self::Unlink => "unlink",
+        }
+    }
+
+    pub fn from_token(token: &str) -> Option<Self> {
+        match token {
+            "leave" => Some(Self::Leave),
+            "link" => Some(Self::Link),
+            "unlink" => Some(Self::Unlink),
+            _ => None,
+        }
+    }
+}
+
+/// A completed step-up recorded in a session anchor: the action and the provider's
+/// `auth_time` for it.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StepUp {
+    pub action: StepUpAction,
+    pub authenticated_at: u64,
+}
 
 /// What a durable subject session stores to re-derive its capability at every use
 /// (`docs/plans/end-person-authentication.md` §3, P2).
@@ -44,14 +87,24 @@ pub struct SubjectSessionAnchor {
     pub binding_epoch: u64,
     pub class: SubjectSessionClass,
     pub authenticated_at: u64,
+    /// The last completed step-up of this session, if any. Covered by `tag`.
+    #[serde(default)]
+    pub step_up: Option<StepUp>,
     pub tag: String,
 }
 
 impl SubjectSessionAnchor {
     /// The exact bytes the tag covers.
     pub(crate) fn signing_message(&self) -> Vec<u8> {
+        let (step_up_action, step_up_at) = match self.step_up {
+            Some(step_up) => (
+                step_up.action.as_token(),
+                step_up.authenticated_at.to_string(),
+            ),
+            None => ("-", "-".to_owned()),
+        };
         let fields = [
-            "ratahq:identity:subject-session-anchor:v1",
+            "ratahq:identity:subject-session-anchor:v2",
             self.subject.as_str(),
             self.application.as_str(),
             self.membership.as_str(),
@@ -61,6 +114,8 @@ impl SubjectSessionAnchor {
             &self.binding_epoch.to_string(),
             self.class.as_token(),
             &self.authenticated_at.to_string(),
+            step_up_action,
+            &step_up_at,
         ];
         let mut message = Vec::new();
         for field in fields {
@@ -79,8 +134,11 @@ pub enum SubjectSessionClass {
     Ordinary,
     /// The membership is `leaving` after the holder's own leave; permits only closing it.
     Departure,
-    /// Suspended, compromised or recovery-held control. Mintable only from a recovery-code
-    /// origin (plan P4); no production mint exists yet.
+    /// Read-only rights class (plan §5): the login resolved through an active binding, but the
+    /// membership is suspended, or person control is recovery-held, or an uncertainty case is
+    /// open (never compromised control: that reaches this class only from a recovery code). It reads the person's own record and logs out; it performs
+    /// no step-up action. A recovery-code origin (plan P4) is the other mint, and only that
+    /// origin may begin recovery.
     RightsRecovery,
 }
 
@@ -94,13 +152,56 @@ impl SubjectSessionClass {
     }
 }
 
+/// Where a capability's authentication came from. Only a recovery-code origin (plan P4) may
+/// begin recovery; no production mint of it exists yet.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SubjectOrigin {
+    ProviderLogin,
+    #[cfg(any(test, feature = "test-support"))]
+    TestSupport,
+}
+
+/// The step-up a capability carries, checked fresh at mint against `now`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StepUpProof {
+    None,
+    Fresh(StepUp),
+    /// The single-use first-binding invitation redemption (owner decision 1): the redeemed
+    /// invitation plus its fresh login is the consent ceremony for exactly that one link.
+    InvitationRedemption,
+    /// Test-support capabilities satisfy every step-up so pre-P3 command tests keep
+    /// exercising the commands themselves.
+    #[cfg(any(test, feature = "test-support"))]
+    TestSupport,
+}
+
+impl StepUpProof {
+    pub(crate) fn permits(self, action: StepUpAction) -> bool {
+        match self {
+            Self::None => false,
+            Self::Fresh(step_up) => step_up.action == action,
+            Self::InvitationRedemption => action == StepUpAction::Link,
+            #[cfg(any(test, feature = "test-support"))]
+            Self::TestSupport => true,
+        }
+    }
+
+    pub(crate) fn recorded(self) -> Option<StepUp> {
+        match self {
+            Self::Fresh(step_up) => Some(step_up),
+            _ => None,
+        }
+    }
+}
+
 /// The one relation a capability was minted through.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct SubjectRelation {
     pub(crate) application: ApplicationId,
     pub(crate) membership: MembershipId,
-    /// The binding the login resolved through. `None` only for a departure capability, whose
-    /// bindings the leave itself revoked.
+    /// The binding the login resolved through. A departure capability keeps the binding its
+    /// leave revoked, so a departure session can still name the account that left. `None`
+    /// only for test-support capabilities of a relation with no active binding.
     pub(crate) binding: Option<BindingId>,
     pub(crate) membership_epoch: u64,
 }
@@ -118,6 +219,8 @@ pub struct SubjectCapability {
     pub(crate) relation: Option<SubjectRelation>,
     pub(crate) class: SubjectSessionClass,
     pub(crate) authenticated_at: u64,
+    pub(crate) step_up: StepUpProof,
+    pub(crate) origin: SubjectOrigin,
 }
 
 impl SubjectCapability {
@@ -141,5 +244,17 @@ impl SubjectCapability {
 
     pub fn membership(&self) -> Option<&MembershipId> {
         self.relation.as_ref().map(|relation| &relation.membership)
+    }
+
+    /// The binding the capability's session resolved through, if any.
+    pub fn binding(&self) -> Option<&BindingId> {
+        self.relation
+            .as_ref()
+            .and_then(|relation| relation.binding.as_ref())
+    }
+
+    /// Whether the capability carries a fresh step-up for `action`.
+    pub fn stepped_up_for(&self, action: StepUpAction) -> bool {
+        self.step_up.permits(action)
     }
 }

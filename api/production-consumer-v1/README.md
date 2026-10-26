@@ -130,6 +130,57 @@ Redemption writes `identity-invitation-redeemed`, by handle only. Release builds
 `https` provider endpoints on public addresses; loopback routes exist in `dev-identity`
 development builds only.
 
+End-person actions and self-view (P3). A sign-in at a suspended membership, recovery-held
+control or an open uncertainty case earns a read-only `rights-recovery` session instead of an
+ordinary one (never at compromised control). A sign-in by the account a leave fenced, while
+that membership is still `leaving`, earns only a `departure` session (so a lost leave response
+can still be closed); an ended membership earns none.
+Leave, close-departure, link and unlink need a **step-up** for exactly that action:
+`POST /subject/step-up` (`{route, action}`, `action` one of `leave | link | unlink`, with
+`x-csrf-token`) starts a sign-in with `prompt=login&max_age=0` bound to the live session; the
+callback requires `auth_time` present and no earlier than that start, answers
+`303 /me?stepup=<action>|failed` and rotates the session cookie. A step-up is **single use**
+and expires after 300 s (`GET /subject/session` shows `step_up_action` and
+`step_up_expires_at_unix_seconds`): the action it authorises consumes it — leave hands over a
+departure session without it, and link and unlink rotate the session (new cookie) without it —
+so a second action needs a new step-up.
+Without one the action is `401 subject-step-up-required`; the wrong session class is
+`403 subject-session-class-insufficient`. Close-departure is covered by a `leave` step-up; a
+departure session steps up again with the account that left.
+
+- `POST /subject/memberships/current/leave` (ordinary, `x-csrf-token`, `Idempotency-Key`):
+  every session of the membership is revoked and its bindings fenced; the response sets a
+  `departure` session, which alone may `POST /subject/memberships/current/close-departure`
+  (`terminated`; every session ends) after its own `leave` step-up (the departure re-proves the
+  account it was issued for). Both write `subject-left` by handle (`leaving`, then
+  `terminated`). A lost leave response is recovered either way: replaying the same request
+  (the same, now revoked, session cookie, its `x-csrf-token` and the same `Idempotency-Key`)
+  within 5 minutes returns the original receipt with a fresh departure session (any earlier
+  departure session is revoked), or signing in again with that account opens a departure
+  session.
+- Link takes two transactions: a `link` step-up, then `POST /subject/bindings/link`
+  (`{route}`), the new account's own fresh sign-in. The callback answers
+  `/me?link=ok|conflict|failed`; `conflict` means that account is already bound somewhere and
+  nothing changed — no person, membership or application is revealed. `ok` writes
+  `subject-binding-linked` by handle.
+- `GET /subject/bindings` lists the membership's provider sign-in methods by a per-session
+  `binding_ref` (never a binding id) with `unlink_consequence`: `removes-last-sign-in`,
+  `ends-this-session` or `removes-one-sign-in`. `POST /subject/bindings/unlink`
+  (`{binding_ref, acknowledged_consequence}`, `unlink` step-up, `Idempotency-Key`) must
+  acknowledge exactly the current consequence (`409 subject-confirmation-required`); a
+  reference not shown in this session is `404 not-found`. It writes `subject-binding-unlinked`
+  by handle; `session_ended` says whether this session ended (otherwise the response sets the
+  rotated session cookie).
+- `GET /subject/record` (ordinary or rights session; read-only; no step-up) is the person's own
+  record at the application they signed in through: exactly that one membership (never the
+  person's memberships in another application or tenant), with its state and, unless
+  terminated, superseded or tombstoned, its claims with their lifecycle state and
+  `contest_path`, newest first (activity time, then latest change), at most 200
+  (`truncated` marks that older ones were left out). Confidential claims are shown to the
+  person, marked `confidential: true`; they stay hidden from other platforms. It names no other
+  person (no actor, witness or affected party), carries no canonical id, and is not journaled.
+  Filing a contest from `/me` is not offered yet.
+
 Contribution claims enter through `/contribution/typed-claims` as a platform-neutral flat signal
 wire and complete fifteen-field envelope. `signal_type` is the submitting platform's bounded,
 versioned semantic identifier; `category` is one of the reusable source/evidence categories. RataHQ

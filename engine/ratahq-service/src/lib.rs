@@ -219,6 +219,12 @@ pub use consumer::{
     ProviderRouteView, ProviderRouteWithdrawnResult, RegisterProviderRouteCommand,
     RotateProviderRouteKeysCommand, WithdrawProviderRouteCommand,
 };
+pub use consumer::{
+    SELF_VIEW_CLAIM_LIMIT, SubjectActionCommand, SubjectBindingLinkedResult,
+    SubjectBindingUnlinkedResult, SubjectDepartureClosedResult, SubjectLeftResult,
+    SubjectRecordClaim, SubjectRecordCounts, SubjectRecordMembership, SubjectRecordProjection,
+    SubjectRecordView,
+};
 pub use custody::{ConsumerHistoryCursorMac, EvidenceCustodyMaterial, GovernorSeedMaterial};
 pub use error::ServiceError;
 pub use persistence::registration_status::{

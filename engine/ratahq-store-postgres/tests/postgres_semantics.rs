@@ -1716,6 +1716,15 @@ async fn identity_adjudication_history_kinds_persist_and_filter_like_memory() {
             BusinessEventKind::IdentityInvitationIssued,
             "identity-invitation-issue",
         ),
+        (BusinessEventKind::SubjectLeft, "subject-leave"),
+        (
+            BusinessEventKind::SubjectBindingLinked,
+            "subject-binding-link",
+        ),
+        (
+            BusinessEventKind::SubjectBindingUnlinked,
+            "subject-binding-unlink",
+        ),
     ];
     let events = kinds
         .iter()
@@ -4197,6 +4206,15 @@ async fn projection_revision_counts_and_payload_share_one_snapshot_under_writes(
 async fn contribution_projection_matches_reference_contract() {
     let harness = required_harness().await;
     ratahq_store::conformance::check_contribution_projection_store_conformance(&harness.store)
+        .await
+        .unwrap();
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn contribution_scope_claims_match_reference_contract() {
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_contribution_scope_claims_conformance(&harness.store)
         .await
         .unwrap();
     harness.teardown().await;

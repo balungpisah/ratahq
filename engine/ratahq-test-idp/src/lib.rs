@@ -4,7 +4,7 @@
 //! `EdDSA` ID tokens so no RSA private-key code enters the dependency graph. It speaks
 //! Discovery, authorize, token and JWKS on loopback, enforces PKCE `S256`, exact
 //! `redirect_uri`/`client_id` and single-use codes, and exposes knobs for the negative cases a
-//! relying party must refuse: a wrong nonce, a shifted `auth_time`, key rotation, an error or
+//! relying party must refuse: a wrong nonce, a shifted or missing `auth_time`, key rotation, an error or
 //! redirect from the token endpoint, and an oversized token response.
 //!
 //! It is excluded from every release build: the container builds name only the shipped
@@ -37,6 +37,8 @@ pub struct Knobs {
     pub wrong_nonce: Option<String>,
     /// Seconds added to `iat` to form `auth_time` (negative = earlier).
     pub auth_time_offset: i64,
+    /// Leave `auth_time` out of the ID token entirely.
+    pub omit_auth_time: bool,
     /// Respond to the token endpoint with this status and no token.
     pub token_error_status: Option<u16>,
     /// Respond to the token endpoint with a redirect to this URL.
@@ -293,7 +295,7 @@ async fn token(State(inner): State<Shared>, Form(form): Form<TokenForm>) -> Resp
     } else {
         now.saturating_sub(state.knobs.auth_time_offset.unsigned_abs())
     };
-    let claims = json!({
+    let mut claims = json!({
         "iss": state.issuer,
         "aud": pending.client_id,
         "sub": pending.subject,
@@ -302,6 +304,11 @@ async fn token(State(inner): State<Shared>, Form(form): Form<TokenForm>) -> Resp
         "auth_time": auth_time,
         "nonce": state.knobs.wrong_nonce.clone().unwrap_or(pending.nonce),
     });
+    if state.knobs.omit_auth_time
+        && let Some(object) = claims.as_object_mut()
+    {
+        object.remove("auth_time");
+    }
     let header = json!({"alg": "EdDSA", "kid": state.kid, "typ": "JWT"});
     let encode = |value: &Value| URL_SAFE_NO_PAD.encode(value.to_string());
     let input = format!("{}.{}", encode(&header), encode(&claims));

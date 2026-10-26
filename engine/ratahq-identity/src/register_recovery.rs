@@ -96,6 +96,14 @@ impl IdentityRegister {
                 reason: "a rights-recovery session class is required",
             });
         }
+        // A rights-recovery session minted from a provider login (plan §5) only reads; the
+        // recovery-code origin (plan P4) alone may begin recovery.
+        if cap.origin == crate::subject::SubjectOrigin::ProviderLogin {
+            return Err(IdentityError::SubjectMismatch {
+                action: "begin-recovery",
+                reason: "only a recovery-code origin may begin recovery",
+            });
+        }
         let cap = &cap.role;
         require_capability(
             cap,

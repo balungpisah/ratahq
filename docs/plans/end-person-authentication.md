@@ -309,6 +309,17 @@ The person can read their own record directly at `/me`, not only through a platf
   terminated with no live projection; no canonical id of another subject appears; HTTP and
   PostgreSQL parity tests.
 
+### Owner decisions — 2026-10-26 (P3 review)
+
+1. **Scope: the signed-in membership only.** `GET /api/v1/subject/record` shows only the
+   membership the session was signed in through (its own application). It never shows the
+   person's memberships, claims, handles or counts in any other application or tenant. This
+   narrows "lists only the memberships the session's subject holds" above to that one
+   membership. A consequence: a terminated membership issues no session, so its "terminated,
+   no live projection" form is never reachable through this route; the response shape keeps it.
+2. **Confidential claims are shown to the person themself**, marked `confidential: true`.
+   Confidential still means hidden from other platforms; nothing else changes.
+
 ## Phases
 
 | Phase | Scope | Acceptance |

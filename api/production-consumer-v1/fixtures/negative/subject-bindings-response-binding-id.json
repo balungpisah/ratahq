@@ -1,0 +1,1 @@
+{"bindings":[{"binding_id":"binding-0001","binding_ref":"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC","current_session":true,"issuer":"https://idp.example","unlink_consequence":"ends-this-session"}]}

@@ -17,6 +17,7 @@ mod projection;
 mod proposals;
 mod provider_routes;
 mod registration;
+mod subject_actions;
 mod subject_invitations;
 
 #[cfg(test)]
@@ -88,6 +89,16 @@ pub use registration::{
     RegistrationDecision, RegistrationDecisionCommand, RegistrationDecisionResult,
     RegistrationFilingCommand, RegistrationFilingResult, RegistrationRequestListView,
     RegistrationRequestView,
+};
+pub use subject_actions::{
+    SELF_VIEW_CLAIM_LIMIT, SubjectActionCommand, SubjectBindingLinkedResult,
+    SubjectBindingUnlinkedResult, SubjectDepartureClosedResult, SubjectLeftResult,
+    SubjectRecordClaim, SubjectRecordCounts, SubjectRecordMembership, SubjectRecordProjection,
+    SubjectRecordView,
+};
+pub(crate) use subject_actions::{
+    binding_not_found, class_insufficient, confirmation_required, self_view_projection,
+    self_view_scope_key, step_up_required, subject_action_refusal,
 };
 pub use subject_invitations::{
     InvitationIssuedResult, InvitationRedeemedResult, IssueInvitationCommand,

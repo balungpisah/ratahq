@@ -1,34 +1,73 @@
 // The end-person surface. It talks only to /api/v1/subject/* on this origin with the
 // browser's own host-only session cookie. It holds no credential, never calls an operator or
-// management route, and never sends a bearer credential.
+// management route, and never sends a bearer credential. Every value from the server is
+// rendered as text; nothing is parsed as markup.
 "use strict";
 (() => {
   const $ = (id) => document.getElementById(id);
   const params = new URLSearchParams(window.location.search);
   const outcomes = {
-    ok: "Signed in.",
-    redeemed: "Invitation redeemed. Sign in once more to open your session.",
-    failed: "Sign-in could not be completed.",
+    signin: {
+      ok: "Signed in.",
+      redeemed: "Invitation redeemed. Sign in once more to open your session.",
+      failed: "Sign-in could not be completed.",
+    },
+    stepup: {
+      leave: "Confirmed. You can now leave (for five minutes).",
+      link: "Confirmed. Now sign in with the account you want to link.",
+      unlink: "Confirmed. You can now remove a sign-in method (for five minutes).",
+      failed: "Confirmation could not be completed. Nothing was changed.",
+    },
+    link: {
+      ok: "The account is linked.",
+      conflict: "That account is already linked elsewhere. Nothing was changed.",
+      failed: "Linking could not be completed. Nothing was changed.",
+    },
   };
-  const outcome = params.get("signin");
-  if (outcome && Object.hasOwn(outcomes, outcome)) {
-    $("me-outcome").textContent = outcomes[outcome];
+  for (const [flow, messages] of Object.entries(outcomes)) {
+    const outcome = params.get(flow);
+    if (outcome && Object.hasOwn(messages, outcome)) {
+      $("me-outcome").textContent = messages[outcome];
+    }
   }
+  const consequences = {
+    "removes-last-sign-in": "This is your only sign-in method: after removing it you cannot sign in to this membership until your application gives you a new invitation.",
+    "ends-this-session": "You signed in with this method: removing it ends this session. Your other methods keep working.",
+    "removes-one-sign-in": "This method stops working. This session and your other methods keep working.",
+  };
   // Never prefilled from the URL: a crafted link must not choose which application's provider
   // the person is sent to. Only the person's own earlier entry is remembered.
-  const application = window.localStorage.getItem("ratahq-me-application") || "";
-  $("me-application").value = application;
-  let csrf = null;
+  $("me-application").value = window.localStorage.getItem("ratahq-me-application") || "";
+  $("me-route-id").value = window.localStorage.getItem("ratahq-me-route") || "primary";
+  let session = null;
+  let pending = null;
 
-  async function start(path, body) {
+  function say(message) {
+    $("me-outcome").textContent = message;
+  }
+
+  function idempotencyKey() {
+    const bytes = new Uint8Array(24);
+    window.crypto.getRandomValues(bytes);
+    return btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+  }
+
+  function route() {
+    return $("me-route-id").value.trim();
+  }
+
+  async function begin(path, body, headers) {
     const response = await fetch(path, {
       method: "POST",
       credentials: "same-origin",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...headers },
       body: JSON.stringify(body),
     });
     if (!response.ok) {
-      $("me-outcome").textContent = outcomes.failed;
+      const problem = await response.json().catch(() => ({}));
+      say(problem.code === "subject-step-up-required"
+        ? "Please confirm it's you first."
+        : "That could not be started.");
       return;
     }
     const started = await response.json();
@@ -36,46 +75,210 @@
   }
 
   function coordinates() {
-    const value = { application: $("me-application").value.trim(), route: $("me-route-id").value.trim() };
+    const value = { application: $("me-application").value.trim(), route: route() };
     window.localStorage.setItem("ratahq-me-application", value.application);
+    window.localStorage.setItem("ratahq-me-route", value.route);
     return value;
   }
 
   $("me-route").addEventListener("submit", (event) => {
     event.preventDefault();
-    start("/api/v1/subject/login", coordinates());
+    begin("/api/v1/subject/login", coordinates(), {});
   });
   $("me-redeem").addEventListener("submit", (event) => {
     event.preventDefault();
     const invitation = $("me-invitation").value.trim();
     $("me-invitation").value = "";
-    start("/api/v1/subject/invitations/redeem", { ...coordinates(), invitation });
+    begin("/api/v1/subject/invitations/redeem", { ...coordinates(), invitation }, {});
   });
+
+  function stepUp(action) {
+    begin("/api/v1/subject/step-up", { route: route(), action }, { "x-csrf-token": session.csrf_token });
+  }
+
+  function steppedUpFor(action) {
+    return session && session.step_up_action === action
+      && session.step_up_expires_at_unix_seconds * 1000 > Date.now();
+  }
+
+  async function act(path, body) {
+    const init = {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "x-csrf-token": session.csrf_token, "idempotency-key": idempotencyKey() },
+    };
+    if (body) {
+      init.headers["content-type"] = "application/json";
+      init.body = JSON.stringify(body);
+    }
+    const response = await fetch(path, init);
+    const answer = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const messages = {
+        "subject-step-up-required": "Please confirm it's you again first.",
+        "subject-confirmation-required": "What this does has changed. Review it and confirm again.",
+        "subject-session-class-insufficient": "This session cannot do that.",
+      };
+      say(messages[answer.code] || "That could not be completed. Nothing was changed.");
+    }
+    await refresh();
+    return response.ok ? answer : null;
+  }
+
+  function confirm(text, run) {
+    pending = run;
+    $("me-confirm-text").textContent = text;
+    $("me-confirm-check").checked = false;
+    $("me-confirm").hidden = false;
+  }
+  $("me-confirm-cancel").addEventListener("click", () => {
+    pending = null;
+    $("me-confirm").hidden = true;
+  });
+  $("me-confirm-go").addEventListener("click", async () => {
+    if (!pending || !$("me-confirm-check").checked) return;
+    const run = pending;
+    pending = null;
+    $("me-confirm").hidden = true;
+    await run();
+  });
+
+  function text(tag, content) {
+    const node = document.createElement(tag);
+    node.textContent = content;
+    return node;
+  }
+
+  function renderRecord(record) {
+    const container = $("me-record");
+    container.replaceChildren();
+    for (const membership of record.memberships) {
+      const block = document.createElement("article");
+      block.append(text("h3", `${membership.application}${membership.current_session ? " (this session)" : ""}`));
+      block.append(text("p", `Membership ${membership.membership_handle}: ${membership.state}`));
+      if (!membership.projection) {
+        block.append(text("p", "Ended: no live record is shown."));
+      } else if (membership.projection.claims.length === 0) {
+        block.append(text("p", "Nothing recorded yet."));
+      } else {
+        const list = document.createElement("ul");
+        for (const claim of membership.projection.claims) {
+          const item = document.createElement("li");
+          item.append(text("span", `${claim.signal_type} · ${claim.state}${claim.finalized ? " (final)" : ""}${claim.confidential ? " · confidential (only you see this)" : ""} · `));
+          if (/^https:\/\//.test(claim.contest_path)) {
+            const contest = document.createElement("a");
+            contest.href = claim.contest_path;
+            contest.rel = "noopener noreferrer";
+            contest.textContent = "contest this";
+            item.append(contest);
+          } else {
+            item.append(text("span", `contest at: ${claim.contest_path}`));
+          }
+          list.append(item);
+        }
+        block.append(list);
+        if (membership.projection.truncated) {
+          block.append(text("p", "More records exist than are shown here."));
+        }
+      }
+      container.append(block);
+    }
+  }
+
+  function renderBindings(view) {
+    const list = $("me-bindings");
+    list.replaceChildren();
+    for (const binding of view.bindings) {
+      const item = document.createElement("li");
+      item.append(text("span", `${binding.issuer}${binding.current_session ? " (this session)" : ""} `));
+      const remove = text("button", "Remove");
+      remove.type = "button";
+      remove.addEventListener("click", () => {
+        if (!steppedUpFor("unlink")) {
+          stepUp("unlink");
+          return;
+        }
+        confirm(consequences[binding.unlink_consequence] || binding.unlink_consequence, () =>
+          act("/api/v1/subject/bindings/unlink", {
+            binding_ref: binding.binding_ref,
+            acknowledged_consequence: binding.unlink_consequence,
+          }));
+      });
+      item.append(remove);
+      list.append(item);
+    }
+  }
+
+  $("me-link").addEventListener("click", () => stepUp("link"));
+  $("me-link-continue").addEventListener("click", () => {
+    begin("/api/v1/subject/bindings/link", { route: route() }, { "x-csrf-token": session.csrf_token });
+  });
+  $("me-leave").addEventListener("click", () => {
+    if (!steppedUpFor("leave")) {
+      stepUp("leave");
+      return;
+    }
+    confirm("Leaving ends every session and sign-in method of this membership.", () =>
+      act("/api/v1/subject/memberships/current/leave", null));
+  });
+  $("me-close").addEventListener("click", () => {
+    if (!steppedUpFor("leave")) {
+      stepUp("leave");
+      return;
+    }
+    confirm("Closing makes this membership terminated. It cannot be undone.", () =>
+      act("/api/v1/subject/memberships/current/close-departure", null));
+  });
+
+  function hideAll() {
+    for (const id of ["me-session", "me-logout", "me-record-panel", "me-signins-panel", "me-leave-panel", "me-departure-panel"]) {
+      $(id).hidden = true;
+    }
+  }
 
   async function refresh() {
     const response = await fetch("/api/v1/subject/session", { credentials: "same-origin" });
     if (!response.ok) {
-      $("me-session").hidden = true;
-      $("me-logout").hidden = true;
-      csrf = null;
+      hideAll();
+      session = null;
       return;
     }
-    const session = await response.json();
-    csrf = session.csrf_token;
+    session = await response.json();
     $("me-session-application").textContent = session.application;
     $("me-session-handle").textContent = session.membership_handle;
     $("me-session-class").textContent = session.class;
     $("me-session-expires").textContent = new Date(session.absolute_expires_at_unix_seconds * 1000).toISOString();
+    $("me-session-stepup").textContent = session.step_up_action
+      ? `${session.step_up_action} until ${new Date(session.step_up_expires_at_unix_seconds * 1000).toISOString()}`
+      : "nothing yet";
     $("me-session").hidden = false;
     $("me-logout").hidden = false;
+    const ordinary = session.class === "ordinary";
+    $("me-signins-panel").hidden = !ordinary;
+    $("me-leave-panel").hidden = !ordinary;
+    $("me-departure-panel").hidden = session.class !== "departure";
+    $("me-link-continue").hidden = !steppedUpFor("link");
+    if (ordinary || session.class === "rights-recovery") {
+      const record = await fetch("/api/v1/subject/record", { credentials: "same-origin" });
+      if (record.ok) {
+        renderRecord(await record.json());
+        $("me-record-panel").hidden = false;
+      }
+    } else {
+      $("me-record-panel").hidden = true;
+    }
+    if (ordinary) {
+      const bindings = await fetch("/api/v1/subject/bindings", { credentials: "same-origin" });
+      if (bindings.ok) renderBindings(await bindings.json());
+    }
   }
 
   $("me-logout").addEventListener("click", async () => {
-    if (!csrf) return;
+    if (!session) return;
     await fetch("/api/v1/subject/logout", {
       method: "POST",
       credentials: "same-origin",
-      headers: { "x-csrf-token": csrf },
+      headers: { "x-csrf-token": session.csrf_token },
     });
     await refresh();
   });

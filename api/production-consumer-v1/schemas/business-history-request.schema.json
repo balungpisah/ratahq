@@ -8,7 +8,7 @@
     "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
     "from_unix_seconds": {"type": ["integer", "null"], "minimum": 0},
     "to_unix_seconds": {"type": ["integer", "null"], "minimum": 0},
-    "kind": {"type": ["string", "null"], "enum": ["claim-submitted", "lifecycle-changed", "client-onboarded", "client-rotated", "client-disabled", "registration-filed", "registration-approved", "registration-refused", "identity-case-opened", "identity-case-closed", "identity-person-canonicalized", "identity-person-compromised", "identity-proposal-filed", "identity-proposal-approved", "identity-proposal-withdrawn", "identity-proposal-refused", "identity-provider-route-registered", "identity-provider-route-keys-rotated", "identity-provider-route-withdrawn", "identity-invitation-redeemed", "identity-invitation-issued", null]},
+    "kind": {"type": ["string", "null"], "enum": ["claim-submitted", "lifecycle-changed", "client-onboarded", "client-rotated", "client-disabled", "registration-filed", "registration-approved", "registration-refused", "identity-case-opened", "identity-case-closed", "identity-person-canonicalized", "identity-person-compromised", "identity-proposal-filed", "identity-proposal-approved", "identity-proposal-withdrawn", "identity-proposal-refused", "identity-provider-route-registered", "identity-provider-route-keys-rotated", "identity-provider-route-withdrawn", "identity-invitation-redeemed", "identity-invitation-issued", "subject-left", "subject-binding-linked", "subject-binding-unlinked", null]},
     "state": {"type": ["string", "null"], "minLength": 1, "maxLength": 512},
     "query": {"type": ["string", "null"], "minLength": 1, "maxLength": 512}
   }

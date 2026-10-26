@@ -134,6 +134,8 @@ impl IdentityRegister {
             }),
             class: SubjectSessionClass::Ordinary,
             authenticated_at: verified.authenticated_at,
+            step_up: crate::subject::StepUpProof::InvitationRedemption,
+            origin: crate::subject::SubjectOrigin::ProviderLogin,
         };
         let principal = AuthenticatedPrincipal::from_invitation_redemption(
             verified.principal,

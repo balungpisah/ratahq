@@ -675,6 +675,28 @@ impl RataHqService {
         Ok(after.as_token().to_owned())
     }
 
+    /// The subject links the principal of a fresh verified login into its own membership.
+    /// Only that subject's capability with a fresh `Link` step-up reaches the register.
+    pub(crate) fn subject_link_binding(
+        &mut self,
+        cap: &ratahq_identity::SubjectCapability,
+        verified: ratahq_identity::VerifiedProviderLogin,
+        now: u64,
+    ) -> Result<ratahq_identity::domain::BindingId, ratahq_identity::IdentityError> {
+        let subject = cap.subject().clone();
+        self.touch_identity()
+            .link_binding_from_login(cap, &subject, verified, now)
+    }
+
+    /// The subject unlinks one binding of its own membership (fresh `Unlink` step-up).
+    pub(crate) fn subject_unlink_binding(
+        &mut self,
+        cap: &ratahq_identity::SubjectCapability,
+        binding: &ratahq_identity::domain::BindingId,
+    ) -> Result<(), ratahq_identity::IdentityError> {
+        self.touch_identity().unlink_binding(cap, binding)
+    }
+
     fn membership_consent_scope(
         &self,
         membership_id: &ratahq_identity::domain::MembershipId,

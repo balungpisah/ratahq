@@ -733,6 +733,9 @@ pub enum BusinessEventKind {
     IdentityProviderRouteWithdrawn,
     IdentityInvitationRedeemed,
     IdentityInvitationIssued,
+    SubjectLeft,
+    SubjectBindingLinked,
+    SubjectBindingUnlinked,
 }
 
 impl BusinessEventKind {
@@ -759,6 +762,9 @@ impl BusinessEventKind {
             Self::IdentityProviderRouteWithdrawn => "identity-provider-route-withdrawn",
             Self::IdentityInvitationRedeemed => "identity-invitation-redeemed",
             Self::IdentityInvitationIssued => "identity-invitation-issued",
+            Self::SubjectLeft => "subject-left",
+            Self::SubjectBindingLinked => "subject-binding-linked",
+            Self::SubjectBindingUnlinked => "subject-binding-unlinked",
         }
     }
 }
@@ -1705,6 +1711,24 @@ pub trait ContributionLedgerStore: Send + Sync {
     ) -> impl Future<Output = Result<Option<StoredContributionRecord>, StoreError>> + Send {
         async move {
             let _ = (self, operator, kind, scope_key);
+            Err(contribution_ledger_unsupported())
+        }
+    }
+
+    /// The person's own self-view read (`docs/plans/end-person-authentication.md`, Self-view):
+    /// the latest version of every claim in exactly one scope, whatever its grant, purpose,
+    /// eligibility or confidentiality, newest first — by activity time descending, then by the
+    /// latest version's sequence descending — and bounded to `limit + 1` rows so the caller
+    /// can tell a truncated list (the oldest are the ones left out). Verify every returned
+    /// payload's digest.
+    fn contribution_scope_claims(
+        &self,
+        operator: &OperatorPrincipal,
+        scope_key: &str,
+        limit: u16,
+    ) -> impl Future<Output = Result<Vec<StoredContributionRecord>, StoreError>> + Send {
+        async move {
+            let _ = (self, operator, scope_key, limit);
             Err(contribution_ledger_unsupported())
         }
     }

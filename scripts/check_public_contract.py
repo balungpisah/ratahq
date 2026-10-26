@@ -111,6 +111,13 @@ def main(root: pathlib.Path) -> None:
         "subject-session-response": "subject-session-response.schema.json",
         "membership-invitation-request": "membership-invitation-request.schema.json",
         "membership-invitation-operation-response": "membership-invitation-operation-response.schema.json",
+        "subject-step-up-request": "subject-step-up-request.schema.json",
+        "subject-link-request": "subject-link-request.schema.json",
+        "subject-unlink-request": "subject-unlink-request.schema.json",
+        "subject-unlink-response": "subject-unlink-response.schema.json",
+        "subject-action-operation-response": "subject-action-operation-response.schema.json",
+        "subject-bindings-response": "subject-bindings-response.schema.json",
+        "subject-record-response": "subject-record-response.schema.json",
     }
 
     def max_utf8_bytes(validator: Any, maximum: int, instance: Any, schema: Any) -> Iterator[Any]:
@@ -175,7 +182,17 @@ def main(root: pathlib.Path) -> None:
         raise SystemExit(
             "PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: subject session scheme drift"
         )
-    subject_session_routes = {"/subject/session", "/subject/logout"}
+    subject_session_routes = {
+        "/subject/session",
+        "/subject/logout",
+        "/subject/step-up",
+        "/subject/record",
+        "/subject/bindings",
+        "/subject/bindings/link",
+        "/subject/bindings/unlink",
+        "/subject/memberships/current/leave",
+        "/subject/memberships/current/close-departure",
+    }
     for route, path_item in openapi["paths"].items():
         for method, operation in path_item.items():
             if method not in {"get", "post", "put", "patch", "delete"}:

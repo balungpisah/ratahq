@@ -3,14 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Sign in to see your own RataHQ membership session, or redeem the invitation your application gave you.">
-  <title>RataHQ · your session</title>
+  <meta name="description" content="Sign in to see your own RataHQ record, manage how you sign in, or leave an application.">
+  <title>RataHQ · your record</title>
 </head>
 <body class="workbench me-surface">
-  <a class="skip-link" href="#main">Skip to your session</a>
+  <a class="skip-link" href="#main">Skip to your record</a>
   <header class="topbar">
     <div class="topbar-inner">
-      <a class="brand" href="/me" aria-label="RataHQ · your session">
+      <a class="brand" href="/me" aria-label="RataHQ · your record">
         <svg class="icon brand-mark" viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="2.5" width="15" height="15" rx="3"/><circle cx="10" cy="10" r="2.6" fill="currentColor" stroke="none"/></svg>
         <span>RataHQ</span>
       </a>
@@ -20,7 +20,7 @@
     <section class="panel" aria-labelledby="me-title">
       <h1 id="me-title">Your session</h1>
       <p class="muted">Sign-in goes to the identity provider your application registered.
-        RataHQ shows you only your own membership handle; it never acts for you.</p>
+        RataHQ shows you only your own record; it never acts for you.</p>
       <p id="me-outcome" role="status" aria-live="polite"></p>
       <form id="me-route" class="stack" autocomplete="off">
         <label>Application <input id="me-application" name="application" required maxlength="128"></label>
@@ -36,8 +36,45 @@
         <dt>Membership handle</dt><dd id="me-session-handle"></dd>
         <dt>Session class</dt><dd id="me-session-class"></dd>
         <dt>Ends at the latest</dt><dd id="me-session-expires"></dd>
+        <dt>Confirmed for</dt><dd id="me-session-stepup">nothing yet</dd>
       </dl>
       <button type="button" id="me-logout" hidden>Sign out</button>
+    </section>
+
+    <section class="panel" id="me-record-panel" aria-labelledby="me-record-title" hidden>
+      <h2 id="me-record-title">Your record</h2>
+      <p class="muted">What this application has recorded about you, newest first. Each record
+        names where to contest it. Confidential records are shown only to you.</p>
+      <div id="me-record"></div>
+    </section>
+
+    <section class="panel" id="me-signins-panel" aria-labelledby="me-signins-title" hidden>
+      <h2 id="me-signins-title">How you sign in</h2>
+      <p class="muted">Changing these asks you to sign in again first.</p>
+      <ul id="me-bindings"></ul>
+      <button type="button" id="me-link">Link another account</button>
+      <button type="button" id="me-link-continue" hidden>Now sign in with the account to link</button>
+    </section>
+
+    <section class="panel" id="me-leave-panel" aria-labelledby="me-leave-title" hidden>
+      <h2 id="me-leave-title">Leave this application</h2>
+      <p class="muted">Leaving ends every session and sign-in method of this membership. Your
+        record at other applications is not changed.</p>
+      <button type="button" id="me-leave">Leave</button>
+    </section>
+
+    <section class="panel" id="me-departure-panel" aria-labelledby="me-departure-title" hidden>
+      <h2 id="me-departure-title">Finish leaving</h2>
+      <p class="muted">You have left. Closing makes the membership terminated; it cannot be undone.</p>
+      <button type="button" id="me-close">Close the membership</button>
+    </section>
+
+    <section class="panel" id="me-confirm" aria-labelledby="me-confirm-title" hidden>
+      <h2 id="me-confirm-title">Confirm</h2>
+      <p id="me-confirm-text"></p>
+      <label><input type="checkbox" id="me-confirm-check"> I understand what this does</label>
+      <button type="button" id="me-confirm-go">Confirm</button>
+      <button type="button" id="me-confirm-cancel">Cancel</button>
     </section>
   </main>
   <script src="/static/me.js"></script>

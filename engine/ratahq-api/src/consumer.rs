@@ -794,6 +794,21 @@ fn build_consumer_router<S: Store + Clone + 'static>(
         .route("/subject/login/callback", get(subject::login_callback::<S>))
         .route("/subject/session", get(subject::session_info::<S>))
         .route("/subject/logout", post(subject::logout::<S>))
+        // End-person actions (P3): session cookie plus CSRF; leave, close-departure and
+        // unlink also take an `Idempotency-Key`. Step-up and link start session-bound sign-ins.
+        .route("/subject/step-up", post(subject::begin_step_up::<S>))
+        .route("/subject/record", get(subject::record::<S>))
+        .route("/subject/bindings", get(subject::bindings::<S>))
+        .route("/subject/bindings/link", post(subject::begin_link::<S>))
+        .route("/subject/bindings/unlink", post(subject::unlink::<S>))
+        .route(
+            "/subject/memberships/current/leave",
+            post(subject::leave::<S>),
+        )
+        .route(
+            "/subject/memberships/current/close-departure",
+            post(subject::close_departure::<S>),
+        )
         .route("/contribution/typed-claims", post(submit_typed_claim::<S>))
         .route(
             "/contribution/lifecycle-events",

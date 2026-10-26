@@ -314,6 +314,21 @@ impl ServiceCustody {
         )
     }
 
+    /// The opaque, per-session reference to one binding shown to its person: never the
+    /// `BindingId`, and different in every session (plan §7). Recomputed, never stored.
+    pub(crate) fn subject_binding_ref(&self, raw_handle: &[u8], binding_id: &str) -> [u8; 32] {
+        hmac_sha256(
+            &self.subject_session_key,
+            &[
+                b"ratahq:subject-binding-ref:v1:".as_slice(),
+                raw_handle,
+                b":",
+                binding_id.as_bytes(),
+            ]
+            .concat(),
+        )
+    }
+
     pub(crate) fn history_cursor_mac(&self) -> ConsumerHistoryCursorMac {
         ConsumerHistoryCursorMac::from_key(self.history_cursor_key)
     }

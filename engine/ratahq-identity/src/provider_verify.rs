@@ -140,6 +140,9 @@ pub struct VerifiedProviderLogin {
     pub(crate) key_set_version: u64,
     pub(crate) principal: ExternalPrincipalRef,
     pub(crate) authenticated_at: u64,
+    /// Whether the token carried `auth_time`. Step-up requires it: an `iat` fallback proves
+    /// only when the token was issued, not when the person last authenticated.
+    pub(crate) auth_time_present: bool,
     /// `now` at verification; bounds how long the login stays usable.
     pub(crate) verified_at: u64,
 }
@@ -155,6 +158,17 @@ impl VerifiedProviderLogin {
 
     pub fn authenticated_at(&self) -> u64 {
         self.authenticated_at
+    }
+
+    /// Whether the token proves an authentication performed for a transaction that started
+    /// at `started_at`: `auth_time` present, no earlier than the start (less clock skew), not
+    /// after `now` (plus skew), and no older than
+    /// [`crate::subject::STEP_UP_MAX_AGE_SECONDS`] at `now` (plan §4).
+    pub fn authenticated_since(&self, started_at: u64, now: u64) -> bool {
+        self.auth_time_present
+            && self.authenticated_at.saturating_add(CLOCK_SKEW_SECONDS) >= started_at
+            && self.authenticated_at <= now.saturating_add(CLOCK_SKEW_SECONDS)
+            && now.saturating_sub(self.authenticated_at) <= crate::subject::STEP_UP_MAX_AGE_SECONDS
     }
 }
 
@@ -390,6 +404,7 @@ fn check_claims(
         key_set_version: route.key_set_version(),
         principal,
         authenticated_at: auth_time.unwrap_or(issued),
+        auth_time_present: auth_time.is_some(),
         verified_at: now,
     })
 }
@@ -831,6 +846,29 @@ mod tests {
                 R::NonceTooShort
             );
         }
+    }
+
+    #[test]
+    fn authenticated_since_needs_a_present_auth_time_after_the_start_and_inside_the_window() {
+        let verified = |claims: serde_json::Value| {
+            verify_id_token(
+                &route(),
+                &ed_token(&ed_header(ED_KID), &claims, 7),
+                &expectation(),
+            )
+            .unwrap()
+        };
+        // auth_time is NOW - 10 in the default claims.
+        assert!(verified(claims("user-1")).authenticated_since(NOW - 60, NOW));
+        // An iat fallback never counts.
+        assert!(!verified(without("auth_time")).authenticated_since(NOW - 60, NOW));
+        // Before the start, beyond skew.
+        assert!(
+            !verified(claims("user-1")).authenticated_since(NOW - 10 + CLOCK_SKEW_SECONDS + 1, NOW)
+        );
+        // Older than the step-up window at use.
+        let late = NOW - 10 + crate::subject::STEP_UP_MAX_AGE_SECONDS + 1;
+        assert!(!verified(claims("user-1")).authenticated_since(NOW - 60, late));
     }
 
     #[test]

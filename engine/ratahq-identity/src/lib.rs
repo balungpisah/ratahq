@@ -230,4 +230,7 @@ pub use register::{
 pub use snapshot::{
     REGISTER_SNAPSHOT_SIGNING_DOMAIN, SealedRegisterSnapshot, SnapshotSigner, SnapshotVerifyingKey,
 };
-pub use subject::{SubjectCapability, SubjectSessionAnchor, SubjectSessionClass};
+pub use subject::{
+    STEP_UP_MAX_AGE_SECONDS, StepUp, StepUpAction, SubjectCapability, SubjectSessionAnchor,
+    SubjectSessionClass,
+};

@@ -1,0 +1,458 @@
+//! The person's own actions and self-view (`docs/plans/end-person-authentication.md` §4–§5
+//! and "Self-view", P3).
+//!
+//! Leave, close-departure, link and unlink run as consumer operations of the synthetic
+//! [`SUBJECT_ACTOR_CLIENT_ID`] workload of the membership's own application and tenant, so
+//! each writes one tenant business-history event addressed by membership handle only. The
+//! durable idempotency key is derived from the membership and the presented key, so two
+//! people can never replay or conflict with each other's operations. The capability for every
+//! action is re-derived inside the mutation from the session's anchor, with the step-up for
+//! exactly that action checked fresh at `now`.
+//!
+//! The self-view reads only the session's own person's memberships and claims, and records
+//! nothing: reads are not business events.
+
+use std::collections::BTreeMap;
+
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use ratahq_identity::{
+    IdentityError, LoginExpectation, MembershipRecord, STEP_UP_MAX_AGE_SECONDS, StepUpAction,
+    SubjectSessionAnchor,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::{
+    AffectedHistoryScope, ConsumerOperationResult, OperationHistoryDescriptor, OperationView,
+    PreparedConsumerOperation, SUBJECT_ACTOR_CLIENT_ID,
+    claims::{
+        ContributionClaimState, ContributionClaimType, ContributionPurpose, contribution_scope_key,
+        decode_contribution_claim,
+    },
+    operation::{ConsumerOperationIntent, check_command, fingerprint, store_view},
+    subject_invitations::{parse_route_coordinates, subject_refused},
+};
+use crate::{
+    client_auth::AuthorizedWorkload,
+    error::ServiceError,
+    service::{RataHqService, ReadCore},
+};
+
+/// Claims listed per membership in one self-view read.
+pub const SELF_VIEW_CLAIM_LIMIT: u16 = 200;
+
+pub(crate) fn step_up_required() -> ServiceError {
+    ServiceError::ConsumerRefused {
+        code: "subject-step-up-required",
+        detail: "this action needs a fresh step-up for exactly this action".to_owned(),
+    }
+}
+
+pub(crate) fn class_insufficient() -> ServiceError {
+    ServiceError::ConsumerRefused {
+        code: "subject-session-class-insufficient",
+        detail: "this session class does not permit this action".to_owned(),
+    }
+}
+
+pub(crate) fn confirmation_required() -> ServiceError {
+    ServiceError::ConsumerRefused {
+        code: "subject-confirmation-required",
+        detail: "acknowledge the action's current consequence to proceed".to_owned(),
+    }
+}
+
+pub(crate) fn binding_not_found() -> ServiceError {
+    ServiceError::ConsumerRefused {
+        code: "not-found",
+        detail: "no such sign-in method in this session".to_owned(),
+    }
+}
+
+/// Identity refusals of subject actions: a missing or stale step-up keeps its own code;
+/// anything that means the session no longer matches identity state collapses into the
+/// non-enumerating `invalid-token`.
+pub(crate) fn subject_action_refusal(error: IdentityError) -> ServiceError {
+    match error {
+        IdentityError::SubjectStepUpRequired { .. } => step_up_required(),
+        IdentityError::SubjectMismatch { .. } | IdentityError::SubjectCapabilityRefused { .. } => {
+            subject_refused()
+        }
+        other => ServiceError::Identity(other),
+    }
+}
+
+/// One subject action's canonical command. It names the membership by handle and the target
+/// by its per-session reference, never by an internal id.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubjectActionCommand {
+    pub action: String,
+    pub application: String,
+    pub membership_handle: String,
+    pub target: Option<String>,
+}
+
+macro_rules! subject_result {
+    ($name:ident, $kind:literal, $history:ident) => {
+        /// The durable, tenant-visible result of one subject action: membership handle only.
+        #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct $name {
+            pub operation_id: String,
+            pub application: String,
+            pub membership_handle: String,
+            pub state: String,
+        }
+
+        impl ConsumerOperationResult for $name {
+            const OPERATION_KIND: &'static str = $kind;
+
+            fn history_descriptor(&self) -> OperationHistoryDescriptor {
+                OperationHistoryDescriptor {
+                    kind: ratahq_store::BusinessEventKind::$history,
+                    target_id: Some(self.membership_handle.clone()),
+                    target_secondary_id: None,
+                    state: history_state(&self.state),
+                    epoch: None,
+                    affected_scope: AffectedHistoryScope::CallerWorkload,
+                }
+            }
+        }
+    };
+}
+
+subject_result!(SubjectLeftResult, "subject-leave", SubjectLeft);
+subject_result!(
+    SubjectDepartureClosedResult,
+    "subject-close-departure",
+    SubjectLeft
+);
+subject_result!(
+    SubjectBindingLinkedResult,
+    "subject-binding-link",
+    SubjectBindingLinked
+);
+subject_result!(
+    SubjectBindingUnlinkedResult,
+    "subject-binding-unlink",
+    SubjectBindingUnlinked
+);
+
+fn history_state(state: &str) -> &'static str {
+    match state {
+        "leaving" => "leaving",
+        "terminated" => "terminated",
+        "linked" => "linked",
+        "unlinked" => "unlinked",
+        _ => "recorded",
+    }
+}
+
+/// The durable idempotency key of one subject action: scoped to the membership and action,
+/// so no other person's key can replay or conflict with it.
+fn subject_operation_key(anchor: &SubjectSessionAnchor, action: &str, presented: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(
+        format!(
+            "ratahq:subject-operation:v1:{}:{action}:{presented}",
+            anchor.membership
+        )
+        .as_bytes(),
+    ))
+}
+
+/// The scope coordinate of one membership's contribution claims.
+pub(crate) fn self_view_scope_key(membership: &MembershipRecord) -> String {
+    contribution_scope_key(
+        membership.tenant.as_str(),
+        membership.application.as_str(),
+        membership.handle.as_str(),
+    )
+}
+
+impl ReadCore {
+    /// Prepare one subject action against the session's anchor. The presented idempotency
+    /// key must be canonical; a derived key (link) is canonical by construction.
+    pub(crate) fn prepare_subject_action(
+        &self,
+        anchor: &SubjectSessionAnchor,
+        kind: &'static str,
+        action: StepUpAction,
+        idempotency_key: &str,
+        target: Option<String>,
+    ) -> Result<PreparedConsumerOperation<SubjectActionCommand>, ServiceError> {
+        let membership = self
+            .identity()
+            .membership(&anchor.membership)
+            .ok_or_else(subject_refused)?;
+        let command = SubjectActionCommand {
+            action: kind.to_owned(),
+            application: membership.application.to_string(),
+            membership_handle: membership.handle.as_str().to_owned(),
+            target,
+        };
+        check_command(idempotency_key, &command)?;
+        let workload = AuthorizedWorkload {
+            client_id: SUBJECT_ACTOR_CLIENT_ID.to_owned(),
+            workload_id: SUBJECT_ACTOR_CLIENT_ID.to_owned(),
+            application_id: membership.application.to_string(),
+            tenant_id: membership.tenant.to_string(),
+            environment: "subject".to_owned(),
+            audience: "subject".to_owned(),
+            purpose: action.as_token().to_owned(),
+            scope: "subject".to_owned(),
+        };
+        let key = subject_operation_key(anchor, kind, idempotency_key);
+        let intent = ConsumerOperationIntent::new(workload, kind, &key, fingerprint(&command)?);
+        Ok(PreparedConsumerOperation {
+            command,
+            intent,
+            replay_fingerprint: None,
+        })
+    }
+}
+
+impl RataHqService {
+    fn subject_result_parts(
+        &self,
+        anchor: &SubjectSessionAnchor,
+    ) -> Result<(String, String, String), ServiceError> {
+        let membership = self
+            .identity()
+            .membership(&anchor.membership)
+            .ok_or_else(subject_refused)?;
+        Ok((
+            membership.application.to_string(),
+            membership.handle.as_str().to_owned(),
+            membership.state.as_token().to_owned(),
+        ))
+    }
+
+    /// Leave the session's membership with a fresh `Leave` step-up; returns the departure
+    /// anchor that alone may close it.
+    pub(crate) fn subject_leave_operation(
+        &mut self,
+        prepared: PreparedConsumerOperation<SubjectActionCommand>,
+        anchor: &SubjectSessionAnchor,
+        now: u64,
+    ) -> Result<(OperationView<SubjectLeftResult>, SubjectSessionAnchor), ServiceError> {
+        let PreparedConsumerOperation { intent, .. } = prepared;
+        self.client_authority_mut().observe_service_time(now)?;
+        let cap = self
+            .identity()
+            .stepped_up_capability_from_anchor(anchor, StepUpAction::Leave, now)
+            .map_err(subject_action_refusal)?;
+        let departure = self.subject_leave_application(cap)?;
+        let departure_anchor = self
+            .identity()
+            .session_anchor(&departure)
+            .map_err(subject_action_refusal)?;
+        let (application, membership_handle, state) = self.subject_result_parts(anchor)?;
+        let result = SubjectLeftResult {
+            operation_id: intent.operation_id.clone(),
+            application,
+            membership_handle,
+            state,
+        };
+        let view = store_view(self, intent, now, now, result)?;
+        Ok((view, departure_anchor))
+    }
+
+    /// Close the departure of the session's membership as `terminated`.
+    pub(crate) fn subject_close_departure_operation(
+        &mut self,
+        prepared: PreparedConsumerOperation<SubjectActionCommand>,
+        anchor: &SubjectSessionAnchor,
+        now: u64,
+    ) -> Result<OperationView<SubjectDepartureClosedResult>, ServiceError> {
+        let PreparedConsumerOperation { intent, .. } = prepared;
+        self.client_authority_mut().observe_service_time(now)?;
+        let cap = self
+            .identity()
+            .stepped_up_capability_from_anchor(anchor, StepUpAction::Leave, now)
+            .map_err(subject_action_refusal)?;
+        let state = self.subject_close_departure(&cap)?;
+        let (application, membership_handle, _) = self.subject_result_parts(anchor)?;
+        let result = SubjectDepartureClosedResult {
+            operation_id: intent.operation_id.clone(),
+            application,
+            membership_handle,
+            state,
+        };
+        store_view(self, intent, now, now, result)
+    }
+
+    /// Link the principal of a fresh `purpose=link` login into the session's membership. The
+    /// session must carry a fresh `Link` step-up and the new login must have authenticated for
+    /// its own transaction (`authenticated_since`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn subject_link_operation(
+        &mut self,
+        prepared: PreparedConsumerOperation<SubjectActionCommand>,
+        anchor: &SubjectSessionAnchor,
+        route: &str,
+        id_token: &str,
+        nonce: &str,
+        started_at: u64,
+        now: u64,
+    ) -> Result<OperationView<SubjectBindingLinkedResult>, ServiceError> {
+        let PreparedConsumerOperation { intent, .. } = prepared;
+        self.client_authority_mut().observe_service_time(now)?;
+        let cap = self
+            .identity()
+            .stepped_up_capability_from_anchor(anchor, StepUpAction::Link, now)
+            .map_err(subject_action_refusal)?;
+        let (application, route) = parse_route_coordinates(anchor.application.as_str(), route)?;
+        let verified = self
+            .identity()
+            .verify_provider_login(
+                &application,
+                &route,
+                id_token,
+                &LoginExpectation {
+                    nonce,
+                    now_unix_seconds: now,
+                    max_age_seconds: Some(STEP_UP_MAX_AGE_SECONDS),
+                },
+            )
+            .map_err(|_| subject_refused())?;
+        if !verified.authenticated_since(started_at, now) {
+            return Err(subject_refused());
+        }
+        self.subject_link_binding(&cap, verified, now)
+            .map_err(subject_action_refusal)?;
+        let (application, membership_handle, _) = self.subject_result_parts(anchor)?;
+        let result = SubjectBindingLinkedResult {
+            operation_id: intent.operation_id.clone(),
+            application,
+            membership_handle,
+            state: "linked".to_owned(),
+        };
+        store_view(self, intent, now, now, result)
+    }
+
+    /// Unlink one binding of the session's membership with a fresh `Unlink` step-up.
+    pub(crate) fn subject_unlink_operation(
+        &mut self,
+        prepared: PreparedConsumerOperation<SubjectActionCommand>,
+        anchor: &SubjectSessionAnchor,
+        binding: &ratahq_identity::domain::BindingId,
+        now: u64,
+    ) -> Result<OperationView<SubjectBindingUnlinkedResult>, ServiceError> {
+        let PreparedConsumerOperation { intent, .. } = prepared;
+        self.client_authority_mut().observe_service_time(now)?;
+        let cap = self
+            .identity()
+            .stepped_up_capability_from_anchor(anchor, StepUpAction::Unlink, now)
+            .map_err(subject_action_refusal)?;
+        self.subject_unlink_binding(&cap, binding)
+            .map_err(subject_action_refusal)?;
+        let (application, membership_handle, _) = self.subject_result_parts(anchor)?;
+        let result = SubjectBindingUnlinkedResult {
+            operation_id: intent.operation_id.clone(),
+            application,
+            membership_handle,
+            state: "unlinked".to_owned(),
+        };
+        store_view(self, intent, now, now, result)
+    }
+}
+
+/// The person's own record at the application the session signed in through.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubjectRecordView {
+    pub memberships: Vec<SubjectRecordMembership>,
+}
+
+/// One membership as its person sees it. A terminal membership has no live projection.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubjectRecordMembership {
+    pub application: String,
+    pub membership_handle: String,
+    pub state: String,
+    /// Whether this is the membership the current session signed in through.
+    pub current_session: bool,
+    pub projection: Option<SubjectRecordProjection>,
+}
+
+/// The membership's claims as the platform records them: the same lifecycle states, each with
+/// the platform's `contest_path`. Confidential claims are shown to the person themself,
+/// marked `confidential`; they stay hidden from other platforms.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubjectRecordProjection {
+    pub claims: Vec<SubjectRecordClaim>,
+    pub counts_by_type: BTreeMap<String, SubjectRecordCounts>,
+    /// More claims exist than one read lists ([`SELF_VIEW_CLAIM_LIMIT`]).
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubjectRecordCounts {
+    pub active: u32,
+    pub disputed: u32,
+}
+
+/// One claim about the person. Deliberately without the envelope's actor, witnesses,
+/// affected parties or assisting subjects: nothing here names another person.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubjectRecordClaim {
+    pub claim_id: String,
+    pub signal_type: String,
+    pub category: ContributionClaimType,
+    pub state: ContributionClaimState,
+    pub finalized: bool,
+    pub purpose: ContributionPurpose,
+    pub activity_at_unix_seconds: u64,
+    pub claimed_at_unix_seconds: u64,
+    pub contest_path: String,
+    /// The claim is confidential: shown here to its person, hidden from other platforms.
+    pub confidential: bool,
+}
+
+/// Decode one membership's scope read into its self-view projection.
+pub(crate) fn self_view_projection(
+    rows: &[ratahq_store::StoredContributionRecord],
+) -> Result<SubjectRecordProjection, ServiceError> {
+    let limit = usize::from(SELF_VIEW_CLAIM_LIMIT);
+    let mut claims = Vec::new();
+    let mut counts_by_type: BTreeMap<String, SubjectRecordCounts> = BTreeMap::new();
+    for row in rows.iter().take(limit) {
+        let confidential = row
+            .projection
+            .as_ref()
+            .is_some_and(|fields| fields.confidential);
+        let stored = decode_contribution_claim(row)?;
+        let claim = &stored.claim;
+        let counts = counts_by_type.entry(claim.signal_type.clone()).or_default();
+        match stored.state {
+            ContributionClaimState::Active => counts.active = counts.active.saturating_add(1),
+            ContributionClaimState::Disputed => {
+                counts.disputed = counts.disputed.saturating_add(1);
+            }
+            _ => {}
+        }
+        claims.push(SubjectRecordClaim {
+            claim_id: claim.claim_id.clone(),
+            signal_type: claim.signal_type.clone(),
+            category: claim.category,
+            state: stored.state,
+            finalized: stored.finalized,
+            purpose: claim.envelope.audience_purpose,
+            activity_at_unix_seconds: claim.envelope.activity_at_unix_seconds,
+            claimed_at_unix_seconds: claim.envelope.claimed_at_unix_seconds,
+            contest_path: claim.envelope.contest_path.clone(),
+            confidential,
+        });
+    }
+    counts_by_type.retain(|_, counts| counts.active > 0 || counts.disputed > 0);
+    Ok(SubjectRecordProjection {
+        claims,
+        counts_by_type,
+        truncated: rows.len() > limit,
+    })
+}

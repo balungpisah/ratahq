@@ -2323,6 +2323,7 @@ impl IdentityRegister {
                 membership: pair_key(subject, application),
             })?;
         self.require_relation(cap, "leave", &membership_id, SubjectSessionClass::Ordinary)?;
+        self.require_step_up(cap, crate::subject::StepUpAction::Leave)?;
         self.transition_membership(
             &cap.role,
             &membership_id,
@@ -2356,6 +2357,8 @@ impl IdentityRegister {
             membership_id,
             SubjectSessionClass::Departure,
         )?;
+        // Close is the second half of leave: the same `Leave` step-up covers it.
+        self.require_step_up(cap, crate::subject::StepUpAction::Leave)?;
         self.transition_membership(
             &cap.role,
             membership_id,
@@ -2421,6 +2424,7 @@ impl IdentityRegister {
                 membership: pair_key(subject, application),
             })?;
         self.require_relation(cap, "link", &reserved, SubjectSessionClass::Ordinary)?;
+        self.require_step_up(cap, crate::subject::StepUpAction::Link)?;
         let cap = &cap.role;
         require_capability(cap, &[IdentityActorRole::SubjectController], "link")?;
         authenticated.require_application(application)?;
@@ -2478,6 +2482,7 @@ impl IdentityRegister {
             })?;
         self.require_subject(cap, "unlink", &subject)?;
         self.require_relation(cap, "unlink", &membership_id, SubjectSessionClass::Ordinary)?;
+        self.require_step_up(cap, crate::subject::StepUpAction::Unlink)?;
         require_capability(&cap.role, &[IdentityActorRole::SubjectController], "unlink")?;
         self.transition_binding(&cap.role, binding_id, BindingTransition::Revoke, "unlinked")
     }
@@ -2907,28 +2912,54 @@ impl IdentityRegister {
             })
             .map(|membership| membership.membership_id.clone())
             .collect();
-        for membership_id in affected {
+        for membership_id in &affected {
             self.transition_membership(
                 cap,
-                &membership_id,
+                membership_id,
                 MembershipTransition::Suspend,
                 reason_class,
             )?;
             if quarantine_bindings {
-                for binding_id in self.live_bindings_of(&membership_id) {
-                    if self
-                        .bindings
-                        .get(&binding_id)
-                        .is_some_and(|binding| binding.state == BindingState::Active)
-                    {
-                        self.transition_binding(
-                            cap,
-                            &binding_id,
-                            BindingTransition::Quarantine,
-                            reason_class,
-                        )?;
-                    }
-                }
+                self.quarantine_active_bindings_of(cap, membership_id, reason_class)?;
+            }
+        }
+        if quarantine_bindings {
+            // Every live binding of the person, whatever its membership's state: a membership
+            // that was already suspended (so not re-suspended above) keeps no login-resolving
+            // binding after a compromise either.
+            let remaining: Vec<MembershipId> = self
+                .memberships
+                .values()
+                .filter(|membership| {
+                    &membership.subject == subject && !affected.contains(&membership.membership_id)
+                })
+                .map(|membership| membership.membership_id.clone())
+                .collect();
+            for membership_id in &remaining {
+                self.quarantine_active_bindings_of(cap, membership_id, reason_class)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn quarantine_active_bindings_of(
+        &mut self,
+        cap: &RoleCapability,
+        membership_id: &MembershipId,
+        reason_class: &str,
+    ) -> Result<(), IdentityError> {
+        for binding_id in self.live_bindings_of(membership_id) {
+            if self
+                .bindings
+                .get(&binding_id)
+                .is_some_and(|binding| binding.state == BindingState::Active)
+            {
+                self.transition_binding(
+                    cap,
+                    &binding_id,
+                    BindingTransition::Quarantine,
+                    reason_class,
+                )?;
             }
         }
         Ok(())
@@ -2964,12 +2995,12 @@ impl IdentityRegister {
     fn fence_event_budget(&self, subject: &SubjectId, quarantine_bindings: bool) -> u64 {
         self.memberships
             .values()
-            .filter(|membership| {
-                &membership.subject == subject
-                    && next_membership_state(membership.state, MembershipTransition::Suspend)
-                        .is_some()
-            })
+            .filter(|membership| &membership.subject == subject)
             .map(|membership| {
+                let suspends = u64::from(
+                    next_membership_state(membership.state, MembershipTransition::Suspend)
+                        .is_some(),
+                );
                 let bindings = if quarantine_bindings {
                     self.bindings
                         .values()
@@ -2981,7 +3012,7 @@ impl IdentityRegister {
                 } else {
                     0
                 };
-                1 + bindings
+                suspends + bindings
             })
             .sum()
     }
@@ -3014,11 +3045,16 @@ impl IdentityRegister {
                 subject: subject.to_string(),
             })?;
         checked_advance(person.person_epoch, "person-epoch")?;
-        for membership in self.memberships.values().filter(|membership| {
-            &membership.subject == subject
-                && next_membership_state(membership.state, MembershipTransition::Suspend).is_some()
-        }) {
-            checked_advance(membership.membership_epoch, "membership-epoch")?;
+        // Every membership of the person: suspendable ones advance their epoch, and every one
+        // with a live binding (an already-suspended one included) advances binding counters.
+        for membership in self
+            .memberships
+            .values()
+            .filter(|membership| &membership.subject == subject)
+        {
+            if next_membership_state(membership.state, MembershipTransition::Suspend).is_some() {
+                checked_advance(membership.membership_epoch, "membership-epoch")?;
+            }
             let mut binding_epoch = membership.binding_epoch;
             for binding_id in self.live_bindings_of(&membership.membership_id) {
                 let Some(binding) = self.bindings.get(&binding_id) else {
@@ -3283,6 +3319,8 @@ mod tests {
                         relation: None,
                         class,
                         authenticated_at: 0,
+                        step_up: crate::subject::StepUpProof::TestSupport,
+                        origin: crate::subject::SubjectOrigin::TestSupport,
                     }
                 })
         }
@@ -7418,6 +7456,42 @@ mod tests {
             .unwrap()
     }
 
+    /// The step-up transaction started a minute before [`tokens::NOW`]; the test token's
+    /// `auth_time` is `NOW - 10`.
+    const STEP_UP_STARTED: u64 = tokens::NOW - 60;
+
+    /// Step a departure capability up again with alice's account (the leave consumed its own).
+    fn step_up_departure(
+        register: &IdentityRegister,
+        departure: SubjectCapability,
+    ) -> SubjectCapability {
+        register
+            .step_up(
+                departure,
+                fresh_login(register, APP_A, "sub-alice"),
+                crate::subject::StepUpAction::Leave,
+                STEP_UP_STARTED,
+                tokens::NOW,
+            )
+            .unwrap()
+    }
+
+    /// Alice's login capability, stepped up for `action` with a fresh login (P3).
+    fn alice_stepped_up(
+        register: &IdentityRegister,
+        action: crate::subject::StepUpAction,
+    ) -> SubjectCapability {
+        register
+            .step_up(
+                alice_cap(register),
+                fresh_login(register, APP_A, "sub-alice"),
+                action,
+                STEP_UP_STARTED,
+                tokens::NOW,
+            )
+            .unwrap()
+    }
+
     #[test]
     fn a_tenant_administrator_registers_routes_only_for_its_own_applications() {
         let mut register = register();
@@ -7600,7 +7674,7 @@ mod tests {
             }
         ));
         // A fresh login after the change still works: restricted admits an ordinary session.
-        let fresh = alice_cap(&register);
+        let fresh = alice_stepped_up(&register, crate::subject::StepUpAction::Leave);
         register
             .leave_application(&fresh, &subject("alice"), &application(APP_A))
             .unwrap();
@@ -7851,7 +7925,7 @@ mod tests {
     fn only_the_departing_subject_closes_its_departure() {
         let mut register = register();
         let membership = login_settled_alice(&mut register);
-        let cap = alice_cap(&register);
+        let cap = alice_stepped_up(&register, crate::subject::StepUpAction::Leave);
         register
             .leave_application(&cap, &subject("alice"), &application(APP_A))
             .unwrap();
@@ -7862,6 +7936,8 @@ mod tests {
         ));
         let departure = register.departure_capability(cap).unwrap();
         assert_eq!(departure.class(), SubjectSessionClass::Departure);
+        // The leave consumed its step-up; the departure steps up again to close.
+        let departure = step_up_departure(&register, departure);
         register.close_departure(&departure, &membership).unwrap();
         assert_eq!(
             register.membership(&membership).unwrap().state,
@@ -7949,7 +8025,7 @@ mod tests {
             )
         };
         let link = |register: &mut RegisterHarness, login, now| {
-            let cap = alice_cap(register);
+            let cap = alice_stepped_up(register, crate::subject::StepUpAction::Link);
             register.link_binding_from_login(&cap, &subject("alice"), login, now)
         };
         let stale_now = tokens::NOW + crate::provider_verify::MAX_LOGIN_AGE_SECONDS + 1;
@@ -8291,5 +8367,715 @@ mod tests {
         // A test-support capability without a binding cannot anchor a session.
         let unbound = register.cap_for(&subject("alice"), None, SubjectSessionClass::Ordinary);
         assert!(register.session_anchor(&unbound).is_err());
+    }
+
+    // -------------------------------------------------------------------------------
+    // End-person authentication P3: step-up, departure, link/unlink, rights, self-view
+    // -------------------------------------------------------------------------------
+
+    use crate::subject::{StepUp, StepUpAction, StepUpProof};
+
+    /// A login of `sub` through APP_A's route whose claims `change` adjusts.
+    fn login_with(
+        register: &IdentityRegister,
+        sub: &str,
+        change: impl FnOnce(&mut serde_json::Value),
+    ) -> VerifiedProviderLogin {
+        let mut claims = tokens::claims(sub);
+        change(&mut claims);
+        register
+            .verify_provider_login(
+                &application(APP_A),
+                &ProviderRouteId::new("primary").unwrap(),
+                &tokens::ed_token(&tokens::ed_header(tokens::ED_KID), &claims, 7),
+                &login_expectation(),
+            )
+            .unwrap()
+    }
+
+    /// A second person who signs up through APP_A's (already registered) route.
+    fn login_settled(register: &mut RegisterHarness, who: &str, sub: &str) -> MembershipId {
+        let login = fresh_login(register, APP_A, sub);
+        let record = register
+            .create_or_bind_from_login(
+                login,
+                tokens::NOW,
+                CreationRoute::Oauth,
+                CeremonyBranch::CreateProvisionalPerson {
+                    subject: subject(who),
+                    participation_epoch: epoch(&format!("epoch-{who}")),
+                },
+            )
+            .unwrap();
+        let membership = record.membership.unwrap();
+        activate_person(register, who, &membership);
+        membership
+    }
+
+    fn step_up_required(action: &'static str) -> IdentityError {
+        IdentityError::SubjectStepUpRequired { action }
+    }
+
+    fn alice_binding(register: &IdentityRegister, membership: &MembershipId) -> BindingId {
+        register
+            .bindings
+            .values()
+            .find(|binding| {
+                &binding.membership_id == membership && binding.state == BindingState::Active
+            })
+            .unwrap()
+            .binding_id
+            .clone()
+    }
+
+    #[test]
+    fn every_subject_action_needs_a_fresh_step_up_for_exactly_that_action() {
+        let mut register = register();
+        let membership = login_settled_alice(&mut register);
+        let binding = alice_binding(&register, &membership);
+        let before = register.register.clone();
+        let plain = alice_cap(&register);
+        assert!(!plain.stepped_up_for(StepUpAction::Leave));
+        assert_eq!(
+            register
+                .leave_application(&plain, &subject("alice"), &application(APP_A))
+                .unwrap_err(),
+            step_up_required("leave")
+        );
+        let second = fresh_login(&register, APP_A, "sub-alice-second");
+        assert_eq!(
+            register
+                .link_binding_from_login(&plain, &subject("alice"), second, tokens::NOW)
+                .unwrap_err(),
+            step_up_required("link")
+        );
+        assert_eq!(
+            register.unlink_binding(&plain, &binding).unwrap_err(),
+            step_up_required("unlink")
+        );
+        // A step-up for one action never satisfies another.
+        let for_link = alice_stepped_up(&register, StepUpAction::Link);
+        assert_eq!(
+            register
+                .leave_application(&for_link, &subject("alice"), &application(APP_A))
+                .unwrap_err(),
+            step_up_required("leave")
+        );
+        assert_eq!(
+            register.unlink_binding(&for_link, &binding).unwrap_err(),
+            step_up_required("unlink")
+        );
+        let for_unlink = alice_stepped_up(&register, StepUpAction::Unlink);
+        let second = fresh_login(&register, APP_A, "sub-alice-second");
+        assert_eq!(
+            register
+                .link_binding_from_login(&for_unlink, &subject("alice"), second, tokens::NOW)
+                .unwrap_err(),
+            step_up_required("link")
+        );
+        assert_whole_state_eq(&before, &register);
+        // The leave step-up leaves and, carried into the departure class, closes.
+        let for_leave = alice_stepped_up(&register, StepUpAction::Leave);
+        register
+            .leave_application(&for_leave, &subject("alice"), &application(APP_A))
+            .unwrap();
+        // Single use: the leave consumed its step-up, so the departure must step up again.
+        let departure = register.departure_capability(for_leave).unwrap();
+        assert!(!departure.stepped_up_for(StepUpAction::Leave));
+        assert_eq!(
+            register
+                .close_departure(&departure, &membership)
+                .unwrap_err(),
+            step_up_required("leave")
+        );
+        let mut departure = step_up_departure(&register, departure);
+        let fresh = departure.step_up;
+        departure.step_up = StepUpProof::Fresh(StepUp {
+            action: StepUpAction::Link,
+            authenticated_at: tokens::NOW - 10,
+        });
+        assert_eq!(
+            register
+                .close_departure(&departure, &membership)
+                .unwrap_err(),
+            step_up_required("leave")
+        );
+        departure.step_up = fresh;
+        register.close_departure(&departure, &membership).unwrap();
+        assert_eq!(
+            register.membership(&membership).unwrap().state,
+            MembershipState::Terminated
+        );
+    }
+
+    #[test]
+    fn a_step_up_needs_a_present_fresh_auth_time_after_its_start_from_the_same_account() {
+        let mut register = register();
+        let membership = login_settled_alice(&mut register);
+        login_settled(&mut register, "bob", "sub-bob");
+        let step_up = |register: &IdentityRegister, login, started_at, now| {
+            register.step_up(
+                alice_cap(register),
+                login,
+                StepUpAction::Leave,
+                started_at,
+                now,
+            )
+        };
+        // No auth_time: an iat fallback never proves a step-up.
+        let login = login_with(&register, "sub-alice", |claims| {
+            claims.as_object_mut().unwrap().remove("auth_time");
+        });
+        assert_eq!(
+            step_up(&register, login, STEP_UP_STARTED, tokens::NOW).unwrap_err(),
+            step_up_required("leave")
+        );
+        // An authentication from before the step-up started (beyond skew): a silent SSO.
+        let login = login_with(&register, "sub-alice", |claims| {
+            claims["auth_time"] =
+                serde_json::json!(STEP_UP_STARTED - crate::provider_verify::CLOCK_SKEW_SECONDS - 1);
+        });
+        assert_eq!(
+            step_up(&register, login, STEP_UP_STARTED, tokens::NOW).unwrap_err(),
+            step_up_required("leave")
+        );
+        // Older than the step-up window at use.
+        let login = fresh_login(&register, APP_A, "sub-alice");
+        let late = tokens::NOW - 10 + crate::subject::STEP_UP_MAX_AGE_SECONDS + 1;
+        assert_eq!(
+            step_up(&register, login, STEP_UP_STARTED, late).unwrap_err(),
+            step_up_required("leave")
+        );
+        // Another person's fresh login, an unbound principal, and another application's
+        // route never step up alice's session.
+        let refused = IdentityError::SubjectCapabilityRefused {
+            reason: "step-up-refused",
+        };
+        for sub in ["sub-bob", "sub-nobody"] {
+            let login = fresh_login(&register, APP_A, sub);
+            assert_eq!(
+                step_up(&register, login, STEP_UP_STARTED, tokens::NOW).unwrap_err(),
+                refused
+            );
+        }
+        with_route(&mut register, APP_B);
+        let login = fresh_login(&register, APP_B, "sub-alice");
+        assert_eq!(
+            step_up(&register, login, STEP_UP_STARTED, tokens::NOW).unwrap_err(),
+            refused
+        );
+        // The rights class never steps up; a departure steps up only for its close.
+        register
+            .transition_membership(
+                &mint(required_membership_roles(MembershipTransition::Suspend)[0]),
+                &membership,
+                MembershipTransition::Suspend,
+                "policy",
+            )
+            .unwrap();
+        let rights = register
+            .login_session_capability(fresh_login(&register, APP_A, "sub-alice"), tokens::NOW)
+            .unwrap();
+        assert_eq!(rights.class(), SubjectSessionClass::RightsRecovery);
+        let login = fresh_login(&register, APP_A, "sub-alice");
+        assert_eq!(
+            register
+                .step_up(
+                    rights,
+                    login,
+                    StepUpAction::Leave,
+                    STEP_UP_STARTED,
+                    tokens::NOW
+                )
+                .unwrap_err(),
+            refused
+        );
+    }
+
+    #[test]
+    fn a_session_anchor_carries_a_step_up_only_into_a_fresh_use_for_its_action() {
+        let mut register = register();
+        login_settled_alice(&mut register);
+        let anchor = register
+            .session_anchor(&alice_stepped_up(&register, StepUpAction::Leave))
+            .unwrap();
+        assert_eq!(
+            anchor.step_up,
+            Some(StepUp {
+                action: StepUpAction::Leave,
+                authenticated_at: tokens::NOW - 10
+            })
+        );
+        // A plain refresh carries none; a use checked fresh for its action carries it.
+        let refreshed = register.capability_from_anchor(&anchor).unwrap();
+        assert!(!refreshed.stepped_up_for(StepUpAction::Leave));
+        let used = register
+            .stepped_up_capability_from_anchor(&anchor, StepUpAction::Leave, tokens::NOW)
+            .unwrap();
+        assert!(used.stepped_up_for(StepUpAction::Leave));
+        assert!(!used.stepped_up_for(StepUpAction::Link));
+        assert_eq!(
+            register
+                .stepped_up_capability_from_anchor(&anchor, StepUpAction::Link, tokens::NOW)
+                .unwrap_err(),
+            step_up_required("link")
+        );
+        let late = tokens::NOW - 10 + crate::subject::STEP_UP_MAX_AGE_SECONDS + 1;
+        assert_eq!(
+            register
+                .stepped_up_capability_from_anchor(&anchor, StepUpAction::Leave, late)
+                .unwrap_err(),
+            step_up_required("leave")
+        );
+        // The tag covers the step-up: moving it forward forges nothing.
+        let mut forged = anchor.clone();
+        forged.step_up = Some(StepUp {
+            action: StepUpAction::Leave,
+            authenticated_at: late,
+        });
+        assert_eq!(
+            register.capability_from_anchor(&forged).unwrap_err(),
+            IdentityError::SubjectCapabilityRefused {
+                reason: "session-stale"
+            }
+        );
+        let plain = register.session_anchor(&alice_cap(&register)).unwrap();
+        assert_eq!(plain.step_up, None);
+        assert_eq!(
+            register
+                .stepped_up_capability_from_anchor(&plain, StepUpAction::Leave, tokens::NOW)
+                .unwrap_err(),
+            step_up_required("leave")
+        );
+    }
+
+    #[test]
+    fn leave_turns_the_session_into_a_departure_that_only_closes() {
+        let mut register = register();
+        let membership = login_settled_alice(&mut register);
+        let ordinary_anchor = register.session_anchor(&alice_cap(&register)).unwrap();
+        let cap = alice_stepped_up(&register, StepUpAction::Leave);
+        register
+            .leave_application(&cap, &subject("alice"), &application(APP_A))
+            .unwrap();
+        // Leave fences every ordinary session of the membership.
+        assert!(register.capability_from_anchor(&ordinary_anchor).is_err());
+        let departure = register.departure_capability(cap).unwrap();
+        let anchor = register.session_anchor(&departure).unwrap();
+        assert_eq!(anchor.class, SubjectSessionClass::Departure);
+        let resumed = register.capability_from_anchor(&anchor).unwrap();
+        assert_eq!(resumed.class(), SubjectSessionClass::Departure);
+        // The departure class cannot leave, link or unlink, even stepped up.
+        let binding = anchor.binding.clone();
+        let second = fresh_login(&register, APP_A, "sub-alice-second");
+        let wrong_class = |result: Result<(), IdentityError>| {
+            assert!(
+                matches!(result, Err(IdentityError::SubjectMismatch { .. })),
+                "{result:?}"
+            );
+        };
+        // The leave's step-up was consumed: the departure anchor carries none.
+        assert_eq!(anchor.step_up, None);
+        assert_eq!(
+            register
+                .stepped_up_capability_from_anchor(&anchor, StepUpAction::Leave, tokens::NOW)
+                .unwrap_err(),
+            step_up_required("leave")
+        );
+        let mut stepped = step_up_departure(&register, resumed);
+        wrong_class(
+            register
+                .leave_application(&stepped, &subject("alice"), &application(APP_A))
+                .map(|_| ()),
+        );
+        stepped.step_up = StepUpProof::Fresh(StepUp {
+            action: StepUpAction::Link,
+            authenticated_at: tokens::NOW - 10,
+        });
+        wrong_class(
+            register
+                .link_binding_from_login(&stepped, &subject("alice"), second, tokens::NOW)
+                .map(|_| ()),
+        );
+        wrong_class(register.unlink_binding(&stepped, &binding));
+        // A departure session re-proves the account that left for its close, even after the
+        // first step-up aged out.
+        let later = tokens::NOW + crate::subject::STEP_UP_MAX_AGE_SECONDS;
+        assert_eq!(
+            register
+                .stepped_up_capability_from_anchor(&anchor, StepUpAction::Leave, later)
+                .unwrap_err(),
+            step_up_required("leave")
+        );
+        let relogin = register
+            .step_up(
+                register.capability_from_anchor(&anchor).unwrap(),
+                fresh_login(&register, APP_A, "sub-alice"),
+                StepUpAction::Leave,
+                STEP_UP_STARTED,
+                tokens::NOW,
+            )
+            .unwrap();
+        let close_anchor = register.session_anchor(&relogin).unwrap();
+        let close = register
+            .stepped_up_capability_from_anchor(&close_anchor, StepUpAction::Leave, tokens::NOW)
+            .unwrap();
+        register.close_departure(&close, &membership).unwrap();
+        assert!(register.capability_from_anchor(&close_anchor).is_err());
+        assert_eq!(
+            register.membership(&membership).unwrap().state,
+            MembershipState::Terminated
+        );
+    }
+
+    #[test]
+    fn a_login_earns_a_read_only_rights_session_only_while_a_restriction_blocks_ordinary() {
+        let mut register = register();
+        let membership = login_settled_alice(&mut register);
+        let login = |register: &IdentityRegister| {
+            register
+                .login_session_capability(fresh_login(register, APP_A, "sub-alice"), tokens::NOW)
+        };
+        assert_eq!(
+            login(&register).unwrap().class(),
+            SubjectSessionClass::Ordinary
+        );
+        register
+            .transition_membership(
+                &mint(required_membership_roles(MembershipTransition::Suspend)[0]),
+                &membership,
+                MembershipTransition::Suspend,
+                "policy",
+            )
+            .unwrap();
+        let rights = login(&register).unwrap();
+        assert_eq!(rights.class(), SubjectSessionClass::RightsRecovery);
+        // The plain ordinary mint still refuses the suspended membership.
+        assert!(
+            register
+                .subject_capability(
+                    fresh_login(&register, APP_A, "sub-alice"),
+                    SubjectSessionClass::Ordinary,
+                    tokens::NOW
+                )
+                .is_err()
+        );
+        let anchor = register.session_anchor(&rights).unwrap();
+        let resumed = register.capability_from_anchor(&anchor).unwrap();
+        assert_eq!(resumed.class(), SubjectSessionClass::RightsRecovery);
+        assert_eq!(register.subject_memberships(&resumed).unwrap().len(), 1);
+        // It reads only: no leave, and a login-origin rights session never begins recovery.
+        let before = register.register.clone();
+        assert!(matches!(
+            register
+                .leave_application(&resumed, &subject("alice"), &application(APP_A))
+                .unwrap_err(),
+            IdentityError::SubjectMismatch { .. }
+        ));
+        assert_eq!(
+            register
+                .begin_recovery(&resumed, &subject("alice"))
+                .unwrap_err(),
+            IdentityError::SubjectMismatch {
+                action: "begin-recovery",
+                reason: "only a recovery-code origin may begin recovery",
+            }
+        );
+        assert_whole_state_eq(&before, &register);
+        // Recovery-held control (an attempt pending) also reads through the rights class.
+        let mut held = register.register.clone();
+        held.transition_membership(
+            &mint(required_membership_roles(MembershipTransition::Reactivate)[0]),
+            &membership,
+            MembershipTransition::Reactivate,
+            "policy",
+        )
+        .unwrap();
+        held.begin_recovery_as(&subject("alice")).unwrap();
+        assert_eq!(
+            held.login_session_capability(fresh_login(&held, APP_A, "sub-alice"), tokens::NOW)
+                .unwrap()
+                .class(),
+            SubjectSessionClass::RightsRecovery
+        );
+        // Compromised control earns no login session of any class, even through a binding of
+        // an already-suspended membership that the compromise fence did not quarantine.
+        let mut compromised = register.register.clone();
+        compromised
+            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
+            .unwrap();
+        assert!(
+            compromised
+                .login_session_capability(
+                    fresh_login(&compromised, APP_A, "sub-alice"),
+                    tokens::NOW
+                )
+                .is_err()
+        );
+        assert!(compromised.capability_from_anchor(&anchor).is_err());
+    }
+
+    #[test]
+    fn the_self_view_lists_only_the_holders_own_memberships_and_sign_in_bindings() {
+        let mut register = register();
+        let alice_a = login_settled_alice(&mut register);
+        let bob_a = login_settled(&mut register, "bob", "sub-bob");
+        let alice_b = register
+            .join_application(
+                &provisioner(),
+                &subject("alice"),
+                &application(APP_B),
+                CreationRoute::DirectSignup,
+            )
+            .unwrap();
+        settled_person(&mut register, "carol", APP_B, "user-carol");
+        let alice = alice_cap(&register);
+        let held: Vec<MembershipId> = register
+            .subject_memberships(&alice)
+            .unwrap()
+            .into_iter()
+            .map(|membership| membership.membership_id.clone())
+            .collect();
+        assert_eq!(held, vec![alice_a.clone(), alice_b]);
+        let bob = register
+            .subject_capability(
+                fresh_login(&register, APP_A, "sub-bob"),
+                SubjectSessionClass::Ordinary,
+                tokens::NOW,
+            )
+            .unwrap();
+        let held: Vec<MembershipId> = register
+            .subject_memberships(&bob)
+            .unwrap()
+            .into_iter()
+            .map(|membership| membership.membership_id.clone())
+            .collect();
+        assert_eq!(held, vec![bob_a.clone()]);
+        let bindings = register.subject_bindings(&alice).unwrap();
+        assert_eq!(bindings.len(), 1);
+        assert!(
+            bindings
+                .iter()
+                .all(|binding| binding.membership_id == alice_a
+                    && matches!(binding.key, BindingKey::ExternalPrincipal(_)))
+        );
+        // A capability from before a person-epoch change lists nothing.
+        register
+            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
+            .unwrap();
+        assert!(matches!(
+            register.subject_memberships(&alice).unwrap_err(),
+            IdentityError::SubjectMismatch { .. }
+        ));
+    }
+
+    #[test]
+    fn subject_actions_journal_a_session_digest_never_the_canonical_subject() {
+        let mut register = register();
+        let membership = login_settled_alice(&mut register);
+        let before = register.events().len();
+        let anchor = register
+            .session_anchor(&alice_stepped_up(&register, StepUpAction::Link))
+            .unwrap();
+        let link = register
+            .stepped_up_capability_from_anchor(&anchor, StepUpAction::Link, tokens::NOW)
+            .unwrap();
+        let second = fresh_login(&register, APP_A, "sub-alice-second");
+        let linked = register
+            .link_binding_from_login(&link, &subject("alice"), second, tokens::NOW)
+            .unwrap();
+        let unlink = alice_stepped_up(&register, StepUpAction::Unlink);
+        register.unlink_binding(&unlink, &linked).unwrap();
+        let leave = alice_stepped_up(&register, StepUpAction::Leave);
+        register
+            .leave_application(&leave, &subject("alice"), &application(APP_A))
+            .unwrap();
+        let departure = register.departure_capability(leave).unwrap();
+        let departure = step_up_departure(&register, departure);
+        register.close_departure(&departure, &membership).unwrap();
+        let actions: Vec<_> = register.events()[before..]
+            .iter()
+            .filter(|event| event.actor.role == IdentityActorRole::SubjectController)
+            .collect();
+        assert!(actions.len() >= 4, "{actions:?}");
+        for event in actions {
+            let actor = event.actor.actor_ref.as_str();
+            assert!(
+                actor.starts_with("subject-") && !actor.contains("alice"),
+                "{actor}"
+            );
+        }
+    }
+
+    /// Alice links a second provider account (`sub-alice-second`) with a link step-up.
+    fn alice_links_second(register: &mut RegisterHarness) -> BindingId {
+        let cap = alice_stepped_up(register, StepUpAction::Link);
+        let second = fresh_login(register, APP_A, "sub-alice-second");
+        register
+            .link_binding_from_login(&cap, &subject("alice"), second, tokens::NOW)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_compromise_quarantines_every_live_binding_even_of_an_already_suspended_membership() {
+        let mut register = register();
+        let membership = login_settled_alice(&mut register);
+        // A binding linked before the compromise, then the membership is suspended first.
+        let second = alice_links_second(&mut register);
+        register
+            .transition_membership(
+                &mint(required_membership_roles(MembershipTransition::Suspend)[0]),
+                &membership,
+                MembershipTransition::Suspend,
+                "policy",
+            )
+            .unwrap();
+        assert_eq!(
+            register.binding(&second).unwrap().state,
+            BindingState::Active
+        );
+        register
+            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
+            .unwrap();
+        let live: Vec<_> = register
+            .bindings
+            .values()
+            .filter(|binding| {
+                binding.membership_id == membership && binding.state == BindingState::Active
+            })
+            .collect();
+        assert!(live.is_empty(), "{live:?}");
+        assert_eq!(
+            register.binding(&second).unwrap().state,
+            BindingState::Quarantined
+        );
+        for sub in ["sub-alice", "sub-alice-second"] {
+            assert!(
+                register
+                    .login_session_capability(fresh_login(&register, APP_A, sub), tokens::NOW)
+                    .is_err(),
+                "{sub}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_departure_steps_up_only_with_the_account_its_session_was_issued_for() {
+        let mut register = register();
+        login_settled_alice(&mut register);
+        alice_links_second(&mut register);
+        let leave = alice_stepped_up(&register, StepUpAction::Leave);
+        register
+            .leave_application(&leave, &subject("alice"), &application(APP_A))
+            .unwrap();
+        let departure = register.departure_capability(leave).unwrap();
+        let anchor = register.session_anchor(&departure).unwrap();
+        // The other account the membership also had is not the one this departure names.
+        let other = register
+            .step_up(
+                register.capability_from_anchor(&anchor).unwrap(),
+                fresh_login(&register, APP_A, "sub-alice-second"),
+                StepUpAction::Leave,
+                STEP_UP_STARTED,
+                tokens::NOW,
+            )
+            .unwrap_err();
+        assert_eq!(
+            other,
+            IdentityError::SubjectCapabilityRefused {
+                reason: "step-up-refused"
+            }
+        );
+        step_up_departure(&register, register.capability_from_anchor(&anchor).unwrap());
+    }
+
+    #[test]
+    fn a_sign_in_into_a_leaving_membership_earns_only_a_departure_session() {
+        let mut register = register();
+        let membership = login_settled_alice(&mut register);
+        // An account unlinked before the leave never resumes the departure.
+        let second = alice_links_second(&mut register);
+        let unlink = alice_stepped_up(&register, StepUpAction::Unlink);
+        register.unlink_binding(&unlink, &second).unwrap();
+        let leave = alice_stepped_up(&register, StepUpAction::Leave);
+        register
+            .leave_application(&leave, &subject("alice"), &application(APP_A))
+            .unwrap();
+        assert!(
+            register
+                .login_session_capability(
+                    fresh_login(&register, APP_A, "sub-alice-second"),
+                    tokens::NOW
+                )
+                .is_err()
+        );
+        // The account the leave fenced signs in to a departure session, which only closes.
+        let departure = register
+            .login_session_capability(fresh_login(&register, APP_A, "sub-alice"), tokens::NOW)
+            .unwrap();
+        assert_eq!(departure.class(), SubjectSessionClass::Departure);
+        let anchor = register.session_anchor(&departure).unwrap();
+        assert_eq!(anchor.step_up, None);
+        let resumed = register.capability_from_anchor(&anchor).unwrap();
+        assert!(matches!(
+            register
+                .leave_application(&resumed, &subject("alice"), &application(APP_A))
+                .unwrap_err(),
+            IdentityError::SubjectMismatch { .. }
+        ));
+        assert_eq!(
+            register.close_departure(&resumed, &membership).unwrap_err(),
+            step_up_required("leave")
+        );
+        // Not while control is compromised.
+        let mut compromised = register.register.clone();
+        compromised
+            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
+            .unwrap();
+        assert!(
+            compromised
+                .login_session_capability(
+                    fresh_login(&compromised, APP_A, "sub-alice"),
+                    tokens::NOW
+                )
+                .is_err()
+        );
+        let close = step_up_departure(&register, resumed);
+        register.close_departure(&close, &membership).unwrap();
+        // A terminated membership earns no session at all.
+        assert!(
+            register
+                .login_session_capability(fresh_login(&register, APP_A, "sub-alice"), tokens::NOW)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn resume_departure_turns_only_an_ordinary_anchor_of_a_now_leaving_membership() {
+        let mut register = register();
+        let membership = login_settled_alice(&mut register);
+        let ordinary = register.session_anchor(&alice_cap(&register)).unwrap();
+        let refuse = IdentityError::SubjectCapabilityRefused {
+            reason: "no departure to resume",
+        };
+        assert_eq!(register.resume_departure(&ordinary).unwrap_err(), refuse);
+        let leave = alice_stepped_up(&register, StepUpAction::Leave);
+        register
+            .leave_application(&leave, &subject("alice"), &application(APP_A))
+            .unwrap();
+        let mut forged = ordinary.clone();
+        forged.tag = "00".repeat(32);
+        assert_eq!(register.resume_departure(&forged).unwrap_err(), refuse);
+        let resumed = register.resume_departure(&ordinary).unwrap();
+        assert_eq!(resumed.class, SubjectSessionClass::Departure);
+        assert_eq!(resumed.step_up, None);
+        // A departure anchor is not resumable again as if it were ordinary.
+        assert_eq!(register.resume_departure(&resumed).unwrap_err(), refuse);
+        let close = step_up_departure(
+            &register,
+            register.capability_from_anchor(&resumed).unwrap(),
+        );
+        register.close_departure(&close, &membership).unwrap();
+        assert_eq!(register.resume_departure(&ordinary).unwrap_err(), refuse);
     }
 }

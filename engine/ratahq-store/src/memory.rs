@@ -1632,6 +1632,49 @@ impl ContributionLedgerStore for InMemoryStore {
         })?
     }
 
+    async fn contribution_scope_claims(
+        &self,
+        operator: &OperatorPrincipal,
+        scope_key: &str,
+        limit: u16,
+    ) -> Result<Vec<StoredContributionRecord>, StoreError> {
+        check_contribution_record_key(scope_key)?;
+        if limit == 0 {
+            return Err(StoreError::Backend {
+                reason: "contribution scope read limit must be positive".to_owned(),
+            });
+        }
+        self.with_state(|state| {
+            let mut latest = BTreeMap::new();
+            if let Some(rows) = state.contribution_records.get(operator.as_str()) {
+                for row in rows.iter().filter(|row| {
+                    row.kind == ContributionRecordKind::Claim && row.scope_key == scope_key
+                }) {
+                    latest.insert(row.record_key.as_str(), row);
+                }
+            }
+            let mut newest: Vec<&StoredContributionRecord> = latest.into_values().collect();
+            newest.sort_by_key(|row| {
+                (
+                    std::cmp::Reverse(
+                        row.projection
+                            .as_ref()
+                            .map_or(0, |fields| fields.activity_at),
+                    ),
+                    std::cmp::Reverse(row.sequence),
+                )
+            });
+            newest
+                .into_iter()
+                .take(usize::from(limit) + 1)
+                .map(|row| {
+                    check_stored_contribution_record(row)?;
+                    Ok(row.clone())
+                })
+                .collect()
+        })?
+    }
+
     async fn contribution_projection(
         &self,
         operator: &OperatorPrincipal,
@@ -2310,6 +2353,13 @@ mod tests {
             after_record_key: None,
             limit: 200,
         }
+    }
+
+    #[tokio::test]
+    async fn contribution_scope_claims_obey_shared_store_contract() {
+        crate::conformance::check_contribution_scope_claims_conformance(&InMemoryStore::new())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

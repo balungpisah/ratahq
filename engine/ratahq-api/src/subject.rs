@@ -34,9 +34,9 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
 
-use super::{ApiError, ConsumerAppState};
+use super::{ApiError, ConsumerAppState, map_protected_error};
 use crate::{
-    extract::StrictJson,
+    extract::{IdempotencyKey, StrictJson},
     peer::{KeyedRateLimiter, PeerAddress, RateLimiter, TrustedProxies, TrustedProxy, client_key},
 };
 
@@ -77,7 +77,28 @@ const LOOPBACK_EGRESS_ALLOWED: bool = cfg!(any(test, feature = "dev-identity"));
 #[derive(Clone)]
 enum Purpose {
     Login,
-    Redeem { invitation: String },
+    Redeem {
+        invitation: String,
+    },
+    /// A step-up for one action, continuing exactly one live session (by verifier: the
+    /// provider's cross-site redirect back carries no `SameSite=Strict` session cookie).
+    StepUp {
+        action: ratahq_identity::StepUpAction,
+        session_verifier: String,
+    },
+    /// The second transaction of a link: the new principal's own fresh login, continuing the
+    /// stepped-up session.
+    Link {
+        session_verifier: String,
+    },
+}
+
+impl Purpose {
+    /// Session-bound flows force a fresh provider authentication (`prompt=login`,
+    /// `max_age=0`) and never end the session they continue.
+    fn session_bound(&self) -> bool {
+        matches!(self, Self::StepUp { .. } | Self::Link { .. })
+    }
 }
 
 struct Transaction {
@@ -312,6 +333,7 @@ fn authorization_url(
     state: &str,
     nonce: &str,
     code_verifier: &str,
+    fresh_authentication: bool,
 ) -> Result<String, ApiError> {
     let mut url = url::Url::parse(&route.authorization_endpoint)
         .map_err(|_| ApiError::DependencyUnavailable)?;
@@ -325,6 +347,11 @@ fn authorization_url(
         .append_pair("nonce", nonce)
         .append_pair("code_challenge", &challenge)
         .append_pair("code_challenge_method", "S256");
+    if fresh_authentication {
+        url.query_pairs_mut()
+            .append_pair("prompt", "login")
+            .append_pair("max_age", "0");
+    }
     Ok(url.to_string())
 }
 
@@ -360,7 +387,14 @@ async fn start<S: Store + 'static>(
         random_token()?,
         random_token()?,
     );
-    let url = authorization_url(&route, &transaction_state, &nonce, &code_verifier)?;
+    let session_bound = purpose.session_bound();
+    let url = authorization_url(
+        &route,
+        &transaction_state,
+        &nonce,
+        &code_verifier,
+        session_bound,
+    )?;
     state.subject.insert(
         transaction_state,
         Transaction {
@@ -377,8 +411,9 @@ async fn start<S: Store + 'static>(
     )?;
     // Session rotation: this start is a same-site fetch, so a presented `SameSite=Strict`
     // session cookie is visible here (it is not on the provider's cross-site redirect back).
-    // It is revoked before the new sign-in can complete.
-    let presented = cookie(headers, SESSION_COOKIE);
+    // It is revoked before the new sign-in can complete. A session-bound flow (step-up, link)
+    // continues that session instead; its callback rotates it.
+    let presented = cookie(headers, SESSION_COOKIE).filter(|_| !session_bound);
     if let Some(handle) = presented.clone() {
         state
             .run_mutation(move |service, now| {
@@ -454,9 +489,13 @@ pub struct CallbackQuery {
 }
 
 fn redirect_to_me(outcome: &str) -> Response {
+    redirect_to_me_with("signin", outcome)
+}
+
+fn redirect_to_me_with(flow: &str, outcome: &str) -> Response {
     let mut response = (
         StatusCode::SEE_OTHER,
-        [(header::LOCATION, format!("/me?signin={outcome}"))],
+        [(header::LOCATION, format!("/me?{flow}={outcome}"))],
     )
         .into_response();
     if let Some(cookie) = clear_cookie(LOGIN_COOKIE, "Lax") {
@@ -523,7 +562,16 @@ pub(crate) async fn login_callback<S: Store + 'static>(
     };
     match complete_callback(&state, &headers, query).await {
         Ok(response) => response,
-        Err(()) => redirect_to_me("failed"),
+        Err(flow) => redirect_to_me_with(flow, "failed"),
+    }
+}
+
+/// The outcome parameter a failed callback reports under: the flow it was, when known.
+fn flow_of(purpose: &Purpose) -> &'static str {
+    match purpose {
+        Purpose::Login | Purpose::Redeem { .. } => "signin",
+        Purpose::StepUp { .. } => "stepup",
+        Purpose::Link { .. } => "link",
     }
 }
 
@@ -531,31 +579,33 @@ async fn complete_callback<S: Store + 'static>(
     state: &ConsumerAppState<S>,
     headers: &HeaderMap,
     query: CallbackQuery,
-) -> Result<Response, ()> {
-    let now = state.trusted_unix_now().map_err(|_| ())?;
+) -> Result<Response, &'static str> {
+    let failed = "signin";
+    let now = state.trusted_unix_now().map_err(|_| failed)?;
     let transaction = state
         .subject
-        .take(query.state.as_deref().ok_or(())?, now)
-        .ok_or(())?;
-    let binding = cookie(headers, LOGIN_COOKIE).ok_or(())?;
+        .take(query.state.as_deref().ok_or(failed)?, now)
+        .ok_or(failed)?;
+    let flow = flow_of(&transaction.purpose);
+    let binding = cookie(headers, LOGIN_COOKIE).ok_or(flow)?;
     if !bool::from(digest(&binding).ct_eq(&transaction.binding_digest)) {
-        return Err(());
+        return Err(flow);
     }
     let code = query
         .code
         .filter(|code| !code.is_empty() && code.len() <= MAX_CODE_BYTES)
-        .ok_or(())?;
-    let (read, _) = state.read_for_authorized_now().map_err(|_| ())?;
+        .ok_or(flow)?;
+    let (read, _) = state.read_for_authorized_now().map_err(|_| flow)?;
     let route = read
         .subject_login_route(&transaction.application, &transaction.route)
-        .map_err(|_| ())?;
+        .map_err(|_| flow)?;
     // Mix-up defense (RFC 9207): the authorization response must carry `iss`, and it must be
     // the route's own issuer. A response without it is refused.
     if query.iss.as_deref() != Some(route.issuer.as_str()) {
-        return Err(());
+        return Err(flow);
     }
     if !egress_host_acceptable(&route.token_endpoint, state.subject.loopback_egress) {
-        return Err(());
+        return Err(flow);
     }
     let id_token = exchange_code(
         &state.subject.http,
@@ -564,7 +614,8 @@ async fn complete_callback<S: Store + 'static>(
         &transaction.code_verifier,
     )
     .await
-    .ok_or(())?;
+    .ok_or(flow)?;
+    let started_at = transaction.created_at;
     match transaction.purpose {
         Purpose::Login => {
             let previous = cookie(headers, SESSION_COOKIE);
@@ -590,16 +641,9 @@ async fn complete_callback<S: Store + 'static>(
                     })
                 })
                 .await
-                .map_err(|_| ())?;
+                .map_err(|_| flow)?;
             let mut response = redirect_to_me("ok");
-            if let Some(cookie) = set_cookie(
-                SESSION_COOKIE,
-                &issued.handle,
-                "Strict",
-                ratahq_service::persistence::subject::SUBJECT_SESSION_ABSOLUTE_SECONDS,
-            ) {
-                response.headers_mut().append(header::SET_COOKIE, cookie);
-            }
+            set_session_cookie(&mut response, &issued.handle);
             Ok(response)
         }
         Purpose::Redeem { invitation } => {
@@ -621,9 +665,89 @@ async fn complete_callback<S: Store + 'static>(
                     })
                 })
                 .await
-                .map_err(|_| ())?;
+                .map_err(|_| flow)?;
             Ok(redirect_to_me("redeemed"))
         }
+        Purpose::StepUp {
+            action,
+            session_verifier,
+        } => {
+            let (route_id, nonce) = (transaction.route, transaction.nonce);
+            let issued = state
+                .run_mutation(move |service, now| {
+                    Box::pin(async move {
+                        service
+                            .complete_subject_step_up(
+                                &session_verifier,
+                                &route_id,
+                                &id_token,
+                                &nonce,
+                                action,
+                                started_at,
+                                now,
+                            )
+                            .await
+                            .map_err(|_| refused())
+                    })
+                })
+                .await
+                .map_err(|_| flow)?;
+            let mut response = redirect_to_me_with("stepup", action.as_token());
+            set_session_cookie(&mut response, &issued.handle);
+            Ok(response)
+        }
+        Purpose::Link { session_verifier } => {
+            let (route_id, nonce, transaction_state) = (
+                transaction.route,
+                transaction.nonce,
+                query.state.unwrap_or_default(),
+            );
+            let outcome = state
+                .run_mutation(move |service, now| {
+                    Box::pin(async move {
+                        service
+                            .complete_subject_link(
+                                &session_verifier,
+                                &route_id,
+                                &id_token,
+                                &nonce,
+                                &transaction_state,
+                                started_at,
+                                now,
+                            )
+                            .await
+                            .map_err(|_| refused())
+                    })
+                })
+                .await
+                .map_err(|_| flow)?;
+            Ok(match outcome {
+                ratahq_service::persistence::subject::SubjectLinkOutcome::Linked { session } => {
+                    let mut response = redirect_to_me_with("link", "ok");
+                    // The link consumed the step-up: the session was rotated.
+                    if let Some(issued) = session {
+                        set_session_cookie(&mut response, &issued.handle);
+                    }
+                    response
+                }
+                // The person proved control of this account; that it is already bound
+                // elsewhere is all they learn — no person, membership or application.
+                ratahq_service::persistence::subject::SubjectLinkOutcome::AlreadyBound => {
+                    redirect_to_me_with("link", "conflict")
+                }
+            })
+        }
+    }
+}
+
+fn set_session_cookie(response: &mut Response, handle: &str) {
+    if let Some(cookie) = set_cookie(
+        SESSION_COOKIE,
+        handle,
+        "Strict",
+        ratahq_service::persistence::subject::SUBJECT_SESSION_ABSOLUTE_SECONDS,
+    ) {
+        response.headers_mut().append(header::SET_COOKIE, cookie);
     }
 }
 
@@ -674,5 +798,250 @@ pub(crate) async fn logout<S: Store + 'static>(
         response.headers_mut().insert(header::SET_COOKIE, cookie);
     }
     no_store(&mut response);
+    Ok(response)
+}
+
+/// The session cookie and CSRF header of a state-changing subject request.
+fn session_and_csrf(headers: &HeaderMap) -> Result<(String, String), ApiError> {
+    let handle = cookie(headers, SESSION_COOKIE).ok_or_else(refused)?;
+    let csrf = headers
+        .get(CSRF_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+        .ok_or_else(refused)?;
+    Ok((handle, csrf))
+}
+
+fn json_no_store(value: impl serde::Serialize) -> Response {
+    let mut response = Json(value).into_response();
+    no_store(&mut response);
+    response
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubjectStepUpRequest {
+    pub route: String,
+    pub action: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubjectLinkRequest {
+    pub route: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubjectUnlinkRequest {
+    pub binding_ref: String,
+    pub acknowledged_consequence: String,
+}
+
+/// `POST /subject/step-up`: begin a forced re-authentication (`prompt=login`, `max_age=0`)
+/// for one action, bound to the caller's live session. Requires the session's CSRF token.
+pub(crate) async fn begin_step_up<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    peer: Option<axum::Extension<PeerAddress>>,
+    headers: HeaderMap,
+    StrictJson(request): StrictJson<SubjectStepUpRequest>,
+) -> Result<Response, ApiError> {
+    let action = ratahq_identity::StepUpAction::from_token(&request.action).ok_or_else(|| {
+        ApiError::MalformedRequest {
+            reason: "action must be leave, link or unlink".to_owned(),
+        }
+    })?;
+    let (handle, csrf) = session_and_csrf(&headers)?;
+    let admitted = state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                service
+                    .begin_subject_step_up(&handle, &csrf, action, now)
+                    .await
+                    .map_err(map_protected_error)
+            })
+        })
+        .await?;
+    start(
+        &state,
+        &headers,
+        peer.map(|axum::Extension(peer)| peer),
+        admitted.application,
+        request.route,
+        Purpose::StepUp {
+            action,
+            session_verifier: admitted.session_verifier,
+        },
+    )
+    .await
+}
+
+/// `POST /subject/bindings/link`: begin the new principal's own fresh sign-in. The session
+/// must already carry a fresh `link` step-up.
+pub(crate) async fn begin_link<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    peer: Option<axum::Extension<PeerAddress>>,
+    headers: HeaderMap,
+    StrictJson(request): StrictJson<SubjectLinkRequest>,
+) -> Result<Response, ApiError> {
+    let (handle, csrf) = session_and_csrf(&headers)?;
+    let admitted = state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                service
+                    .begin_subject_link(&handle, &csrf, now)
+                    .await
+                    .map_err(map_protected_error)
+            })
+        })
+        .await?;
+    start(
+        &state,
+        &headers,
+        peer.map(|axum::Extension(peer)| peer),
+        admitted.application,
+        request.route,
+        Purpose::Link {
+            session_verifier: admitted.session_verifier,
+        },
+    )
+    .await
+}
+
+/// `GET /subject/record`: the person's own record (ordinary or rights session).
+pub(crate) async fn record<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let handle = cookie(&headers, SESSION_COOKIE).ok_or_else(refused)?;
+    let view = state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                service
+                    .subject_record(&handle, now)
+                    .await
+                    .map_err(map_protected_error)
+            })
+        })
+        .await?;
+    Ok(json_no_store(view))
+}
+
+/// `GET /subject/bindings`: the session's membership's sign-in methods, by per-session
+/// reference, each with what unlinking it would do now.
+pub(crate) async fn bindings<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let handle = cookie(&headers, SESSION_COOKIE).ok_or_else(refused)?;
+    let view = state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                service
+                    .subject_bindings(&handle, now)
+                    .await
+                    .map_err(map_protected_error)
+            })
+        })
+        .await?;
+    Ok(json_no_store(view))
+}
+
+/// `POST /subject/bindings/unlink`: unlink one sign-in method (fresh `unlink` step-up,
+/// acknowledged consequence, CSRF, `Idempotency-Key`).
+pub(crate) async fn unlink<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    headers: HeaderMap,
+    idempotency_key: IdempotencyKey,
+    StrictJson(request): StrictJson<SubjectUnlinkRequest>,
+) -> Result<Response, ApiError> {
+    if request.binding_ref.len() > 64 || request.acknowledged_consequence.len() > 64 {
+        return Err(ApiError::MalformedRequest {
+            reason: "binding_ref and acknowledged_consequence are bounded".to_owned(),
+        });
+    }
+    let (handle, csrf) = session_and_csrf(&headers)?;
+    let key = idempotency_key.into_inner();
+    let (view, ended, successor) = state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                service
+                    .subject_unlink(
+                        &handle,
+                        &csrf,
+                        &key,
+                        &request.binding_ref,
+                        &request.acknowledged_consequence,
+                        now,
+                    )
+                    .await
+                    .map_err(map_protected_error)
+            })
+        })
+        .await?;
+    let mut response = json_no_store(serde_json::json!({
+        "result": view.result,
+        "session_ended": ended,
+    }));
+    if let Some(issued) = successor {
+        // The unlink consumed the step-up: the session was rotated.
+        set_session_cookie(&mut response, &issued.handle);
+    } else if ended && let Some(cleared) = clear_cookie(SESSION_COOKIE, "Strict") {
+        response.headers_mut().append(header::SET_COOKIE, cleared);
+    }
+    Ok(response)
+}
+
+/// `POST /subject/memberships/current/leave`: leave the session's membership (fresh `leave`
+/// step-up, CSRF, `Idempotency-Key`). Every session of the membership is fenced; the caller
+/// receives a departure-class session that alone may close the departure.
+pub(crate) async fn leave<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    headers: HeaderMap,
+    idempotency_key: IdempotencyKey,
+) -> Result<Response, ApiError> {
+    let (handle, csrf) = session_and_csrf(&headers)?;
+    let key = idempotency_key.into_inner();
+    let (view, departure) = state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                service
+                    .subject_leave(&handle, &csrf, &key, now)
+                    .await
+                    .map_err(map_protected_error)
+            })
+        })
+        .await?;
+    let mut response = json_no_store(serde_json::json!({ "result": view.result }));
+    if let Some(issued) = departure {
+        set_session_cookie(&mut response, &issued.handle);
+    }
+    Ok(response)
+}
+
+/// `POST /subject/memberships/current/close-departure`: close the departure as `terminated`
+/// (departure session, fresh `leave` step-up, CSRF, `Idempotency-Key`). Every session of the
+/// membership ends.
+pub(crate) async fn close_departure<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    headers: HeaderMap,
+    idempotency_key: IdempotencyKey,
+) -> Result<Response, ApiError> {
+    let (handle, csrf) = session_and_csrf(&headers)?;
+    let key = idempotency_key.into_inner();
+    let view = state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                service
+                    .subject_close_departure(&handle, &csrf, &key, now)
+                    .await
+                    .map_err(map_protected_error)
+            })
+        })
+        .await?;
+    let mut response = json_no_store(serde_json::json!({ "result": view.result }));
+    if let Some(cleared) = clear_cookie(SESSION_COOKIE, "Strict") {
+        response.headers_mut().append(header::SET_COOKIE, cleared);
+    }
     Ok(response)
 }

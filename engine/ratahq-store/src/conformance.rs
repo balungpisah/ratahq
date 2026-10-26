@@ -875,6 +875,229 @@ pub async fn check_contribution_projection_store_conformance<S: Store>(
 /// Drive the projection byte budget through any [`Store`]: a page of large claims is split by
 /// stored payload bytes, not only by `limit`, always emits at least one item, and pages with the
 /// same exclusive cursor rule until every eligible claim is emitted exactly once.
+/// The self-view read: the latest version of every claim of exactly one scope, whatever its
+/// grant, purpose, eligibility or confidentiality; never another scope's, never an event row;
+/// newest first (activity time, then latest sequence) and bounded to `limit + 1`.
+#[doc(hidden)]
+pub async fn check_contribution_scope_claims_conformance<S: Store>(
+    store: &S,
+) -> Result<(), String> {
+    use ContributionProjectionState::{Active, Disputed, Ineligible};
+
+    const PREFIX: &str = "scope-tenant\u{1f}application\u{1f}";
+    let own = format!("{PREFIX}subject-own");
+    let other = format!("{PREFIX}subject-other");
+
+    fn write(
+        kind: ContributionRecordKind,
+        key: &str,
+        scope: &str,
+        version: &str,
+        projection: Option<ContributionProjectionFields>,
+    ) -> ContributionRecordWrite {
+        ContributionRecordWrite {
+            kind,
+            record_key: format!("{PREFIX}{key}"),
+            scope_key: scope.to_owned(),
+            record_bytes: format!("{key}:{version}").into_bytes(),
+            projection,
+        }
+    }
+    fn fields(
+        grant: &str,
+        purpose: &str,
+        state: ContributionProjectionState,
+        confidential: bool,
+        activity_at: u64,
+    ) -> ContributionProjectionFields {
+        ContributionProjectionFields {
+            grant_id: grant.to_owned(),
+            purpose: purpose.to_owned(),
+            recipient: "recipient".to_owned(),
+            consent_start: 0,
+            consent_end: 40,
+            activity_at,
+            confidential,
+            signal_type: "work:review".to_owned(),
+            state,
+        }
+    }
+    async fn append<S: Store>(
+        store: &S,
+        operator: &OperatorPrincipal,
+        records: &[ContributionRecordWrite],
+    ) -> Result<(), String> {
+        let snapshot = SealedServiceSnapshot {
+            snapshot_bytes: b"scope-claims-conformance".to_vec(),
+        };
+        let revision = match store
+            .get_service_snapshot(operator)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            Some(stored) => stored.revision,
+            None => store
+                .put_service_snapshot(operator, &snapshot, None)
+                .await
+                .map_err(|error| error.to_string())?,
+        };
+        let count = store
+            .contribution_chain_head(operator)
+            .await
+            .map_err(|error| error.to_string())?
+            .map_or(0, |head| head.sequence);
+        let operation = OperationRecord {
+            key: OperationKey {
+                client_id: "scope-claims-client".to_owned(),
+                application_id: "application".to_owned(),
+                tenant_id: "scope-tenant".to_owned(),
+                api_major: "v1".to_owned(),
+                operation_kind: "scope-claims-conformance".to_owned(),
+                idempotency_key: format!("scope-claims-{}", revision.0),
+            },
+            operation_id: format!("scope-claims-{}", revision.0),
+            semantic_fingerprint_sha256: bytes_sha256(&revision.0.to_be_bytes()),
+            created_at_unix_seconds: 100,
+            result_bytes: b"scope-claims-result".to_vec(),
+        };
+        match store
+            .put_service_snapshot_and_operation(
+                operator,
+                ServiceOperationWrite {
+                    snapshot: &snapshot,
+                    expected: revision,
+                    operation: &operation,
+                    prune_before_unix_seconds: 0,
+                    records,
+                    expected_record_count: count,
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            AtomicServiceOperationOutcome::Committed { .. } => Ok(()),
+            other => Err(format!("conformance append was not committed: {other:?}")),
+        }
+    }
+    async fn listed<S: Store>(
+        store: &S,
+        operator: &OperatorPrincipal,
+        scope: &str,
+        limit: u16,
+    ) -> Result<Vec<String>, String> {
+        let rows = store
+            .contribution_scope_claims(operator, scope, limit)
+            .await
+            .map_err(|error| error.to_string())?;
+        if rows.len() > usize::from(limit) + 1
+            || rows.iter().any(|row| {
+                row.kind != ContributionRecordKind::Claim
+                    || row.scope_key != scope
+                    || row.record_sha256 != bytes_sha256(&row.record_bytes)
+            })
+        {
+            return Err(format!(
+                "scope read returned a row outside its contract: {rows:?}"
+            ));
+        }
+        rows.into_iter()
+            .map(|row| String::from_utf8(row.record_bytes).map_err(|error| error.to_string()))
+            .collect()
+    }
+
+    let operator =
+        OperatorPrincipal::new("scope-claims-conformance").map_err(|error| error.to_string())?;
+    let other_operator =
+        OperatorPrincipal::new("scope-claims-other").map_err(|error| error.to_string())?;
+    if !listed(store, &operator, &own, 10).await?.is_empty() {
+        return Err("an empty ledger must list no claims".to_owned());
+    }
+    append(
+        store,
+        &operator,
+        &[
+            write(
+                ContributionRecordKind::Claim,
+                "claim-b",
+                &own,
+                "v1",
+                Some(fields("grant-1", "living_record", Active, false, 25)),
+            ),
+            write(
+                ContributionRecordKind::Claim,
+                "claim-a",
+                &own,
+                "v1",
+                Some(fields("grant-2", "safety", Ineligible, true, 10)),
+            ),
+            // Same activity time as claim-c below, but an earlier sequence.
+            write(
+                ContributionRecordKind::Claim,
+                "claim-d",
+                &own,
+                "v1",
+                Some(fields("grant-1", "living_record", Active, false, 30)),
+            ),
+            write(
+                ContributionRecordKind::Claim,
+                "claim-other",
+                &other,
+                "v1",
+                Some(fields("grant-1", "living_record", Active, false, 40)),
+            ),
+        ],
+    )
+    .await?;
+    append(
+        store,
+        &operator,
+        &[
+            write(
+                ContributionRecordKind::Claim,
+                "claim-b",
+                &own,
+                "v2",
+                Some(fields("grant-1", "living_record", Disputed, false, 25)),
+            ),
+            write(
+                ContributionRecordKind::Claim,
+                "claim-c",
+                &own,
+                "v1",
+                Some(fields("grant-3", "standing_evidence", Active, false, 30)),
+            ),
+            write(ContributionRecordKind::Event, "event-a", &own, "v1", None),
+        ],
+    )
+    .await?;
+    // Newest first: activity 30 (claim-c, the later sequence, before claim-d), then 25, 10.
+    let expected = ["claim-c:v1", "claim-d:v1", "claim-b:v2", "claim-a:v1"];
+    if listed(store, &operator, &own, 10).await? != expected {
+        return Err(format!(
+            "scope read must list every latest claim of its scope only, newest first: {:?}",
+            listed(store, &operator, &own, 10).await?
+        ));
+    }
+    // A truncated read keeps the newest and leaves out the oldest.
+    if listed(store, &operator, &own, 1).await? != expected[..2] {
+        return Err("scope read must stop at limit + 1 rows, newest first".to_owned());
+    }
+    if listed(store, &operator, &other, 10).await? != ["claim-other:v1"] {
+        return Err("scope read must list only the named scope".to_owned());
+    }
+    if !listed(store, &other_operator, &own, 10).await?.is_empty() {
+        return Err("scope read must stay inside its operator".to_owned());
+    }
+    if store
+        .contribution_scope_claims(&operator, &own, 0)
+        .await
+        .is_ok()
+    {
+        return Err("a zero scope read limit must refuse".to_owned());
+    }
+    Ok(())
+}
+
 #[doc(hidden)]
 pub async fn check_contribution_projection_byte_budget_conformance<S: Store>(
     store: &S,

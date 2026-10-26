@@ -88,7 +88,10 @@
   "identity-proposal-expired",
   "identity-proposal-closed",
   "identity-proposal-digest-mismatch",
-  "identity-proposal-capacity-exhausted"
+  "identity-proposal-capacity-exhausted",
+  "subject-step-up-required",
+  "subject-session-class-insufficient",
+  "subject-confirmation-required"
  ],
  "collapsed_non_enumerating_codes": [
   "invalid-client",

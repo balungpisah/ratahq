@@ -271,6 +271,47 @@ impl PostgresStore {
         row.as_ref().map(contribution_row).transpose()
     }
 
+    /// The self-view read: the current claim of every record key in one scope, newest first
+    /// (activity time, then latest sequence) from the `contribution_projection_current_scope_recency`
+    /// index, joined to its stored row by sequence and bounded to `limit + 1`.
+    pub(crate) async fn contribution_scope_claims_impl(
+        &self,
+        operator: &OperatorPrincipal,
+        scope_key: &str,
+        limit: u16,
+    ) -> Result<Vec<StoredContributionRecord>, StoreError> {
+        check_contribution_record_key(scope_key)?;
+        if limit == 0 {
+            return Err(StoreError::Backend {
+                reason: "contribution scope read limit must be positive".to_owned(),
+            });
+        }
+        let rows = sqlx::query(
+            r#"SELECT record.sequence, record.kind, record.record_key, record.scope_key,
+                record.record_bytes, record.record_sha256, record.chain_sha256,
+                record.projection_grant_id, record.projection_purpose, record.projection_recipient,
+                record.projection_consent_start::text, record.projection_consent_end::text,
+                record.projection_activity_at::text, record.projection_confidential,
+                record.projection_signal_type, record.projection_state
+            FROM contribution_projection_current AS current
+            CROSS JOIN LATERAL (
+                SELECT * FROM contribution_records
+                WHERE operator_principal = $1 AND sequence = current.sequence
+                LIMIT 1
+            ) AS record
+            WHERE current.operator_principal = $1 AND current.scope_key = $2
+            ORDER BY current.projection_activity_at DESC, current.sequence DESC
+            LIMIT $3"#,
+        )
+        .bind(operator.as_str())
+        .bind(scope_key)
+        .bind(i64::from(limit) + 1)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(read_failed)?;
+        rows.iter().map(contribution_row).collect()
+    }
+
     pub(crate) async fn contribution_projection_impl(
         &self,
         operator: &OperatorPrincipal,

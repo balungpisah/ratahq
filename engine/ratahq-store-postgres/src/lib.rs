@@ -607,6 +607,16 @@ impl ContributionLedgerStore for PostgresStore {
             .await
     }
 
+    async fn contribution_scope_claims(
+        &self,
+        operator: &OperatorPrincipal,
+        scope_key: &str,
+        limit: u16,
+    ) -> Result<Vec<StoredContributionRecord>, StoreError> {
+        self.contribution_scope_claims_impl(operator, scope_key, limit)
+            .await
+    }
+
     async fn contribution_projection(
         &self,
         operator: &OperatorPrincipal,

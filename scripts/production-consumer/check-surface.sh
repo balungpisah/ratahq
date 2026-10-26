@@ -74,6 +74,13 @@ expected_methods = {
     "/subject/login/callback": "get",
     "/subject/session": "get",
     "/subject/logout": "post",
+    "/subject/step-up": "post",
+    "/subject/record": "get",
+    "/subject/bindings": "get",
+    "/subject/bindings/link": "post",
+    "/subject/bindings/unlink": "post",
+    "/subject/memberships/current/leave": "post",
+    "/subject/memberships/current/close-departure": "post",
 }
 expected = set(expected_methods)
 documented = set(openapi.get("paths", {}))
@@ -115,7 +122,17 @@ for path, method in expected_methods.items():
         "/subject/invitations/redeem",
         "/subject/login/callback",
     }
-    if path in {"/subject/session", "/subject/logout"}:
+    if path in {
+        "/subject/session",
+        "/subject/logout",
+        "/subject/step-up",
+        "/subject/record",
+        "/subject/bindings",
+        "/subject/bindings/link",
+        "/subject/bindings/unlink",
+        "/subject/memberships/current/leave",
+        "/subject/memberships/current/close-departure",
+    }:
         expected_security = [{"subjectSession": []}]
     else:
         expected_security = [] if is_public else [{"workloadBearer": []}]

@@ -217,6 +217,11 @@ pub enum IdentityError {
     /// session class. Non-enumerating: the reason is a fixed class, never a record id.
     #[error("subject capability refused: {reason}")]
     SubjectCapabilityRefused { reason: &'static str },
+    /// A subject action that needs step-up (plan §4) was presented without a fresh step-up
+    /// for exactly that action: none, another action's, or older than
+    /// [`crate::subject::STEP_UP_MAX_AGE_SECONDS`].
+    #[error("subject action {action} requires a fresh step-up")]
+    SubjectStepUpRequired { action: &'static str },
     /// A per-application provider route declaration failed validation or conflicts with
     /// registered state.
     #[error("provider route refused: {reason}")]
