@@ -131,3 +131,55 @@ and `ResolutionCaseAbsent` in Phase A.
    `management-onboard` (simpler, but it contradicts `decision-rights.md`).
 2. **Scope of the first build.** Phase A only (proposed), or Phases A and B together. Phase C
    stays a separate design either way.
+
+## Phase B and C design — 2026-10-26
+
+Status: **approved 2026-10-26** by the owner ("list all phases … then do it").
+
+### Phase B: record compromise
+
+- Route: `POST management/identity/persons/{subject}/compromise` with `reason_class`, under the
+  `identity-adjudication` scope and the same idempotency rules as Phase A.
+- Calls `record_compromise` (narrowing only: control → `compromised`, every membership
+  suspended, every binding quarantined). One adjudicator suffices: emergency power may fence
+  or narrow (`knowledge/governance/decision-rights.md:45`).
+- `complete_recovery` is **not** exposed. Recovery must start with the subject's own recovery
+  ceremony (`begin_recovery`, SubjectController), and support staff may not both investigate and
+  approve a recovery (`knowledge/architecture/authentication-session-and-recovery.md`, Recovery
+  contract). Without subject authentication a compromised person stays fenced; that is the
+  fail-closed outcome. Both recovery steps move to the subject-authentication backlog.
+- Also: case ids are checked against the subject id as whole `-`/`_`/`.`/`:` separated tokens,
+  not as a substring, so short subject ids do not refuse harmless case ids.
+
+### Phase C: merge and split under dual control
+
+Merge and split need independent identity authority; step-up alone is insufficient. The design
+is propose-then-approve by two distinct adjudicators:
+
+- Startup config may install **several** adjudicator clients (each its own key, epoch and
+  lifecycle, reconciled as in Phase A). Two adjudicators are the minimum for Phase C routes to
+  succeed; with one, proposals can be made but never approved.
+- `POST management/identity/merge-proposals` (body: `case`, `continuing`, `duplicate`,
+  `rebind`, `reason_class`) and `POST management/identity/split-proposals` (body: `case`,
+  `merge_case`, `assignments`, `reason_class`) record a pending proposal with a frozen payload
+  digest, the proposer client id and an expiry. Nothing in the register changes.
+- `POST …/{proposal_id}/approve` by a **different** adjudicator client applies the exact frozen
+  payload through `merge_persons` / `split_merge`. Self-approval, approval after expiry,
+  approval of a payload whose preconditions changed, and a second approval are refused.
+- `POST …/{proposal_id}/withdraw` (proposer) and `…/refuse` (any other adjudicator) end a
+  proposal without effect. `GET …/{proposal_id}` reads it.
+- Journal and history record proposer, approver, both reasons and the case id; no canonical
+  subject id appears in tenant management history.
+- New problem codes as needed (for example `identity-proposal-self-approval`,
+  `identity-proposal-expired`, `identity-proposal-closed`).
+
+### Operator console
+
+`/operator` gains an identity section that calls the adjudication routes. It needs its own
+adjudicator credential file in the shell, separate from the management credential; without one,
+the section is absent (404), like the operator role today.
+
+### Still blocked (needs end-subject authentication)
+
+`begin_recovery`, `complete_recovery`, `leave_application`, `close_departure`, `link_binding`,
+`unlink_binding` and subject-initiated binding transitions.

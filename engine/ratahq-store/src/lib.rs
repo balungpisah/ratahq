@@ -723,6 +723,7 @@ pub enum BusinessEventKind {
     IdentityCaseOpened,
     IdentityCaseClosed,
     IdentityPersonCanonicalized,
+    IdentityPersonCompromised,
 }
 
 impl BusinessEventKind {
@@ -739,6 +740,7 @@ impl BusinessEventKind {
             Self::IdentityCaseOpened => "identity-case-opened",
             Self::IdentityCaseClosed => "identity-case-closed",
             Self::IdentityPersonCanonicalized => "identity-person-canonicalized",
+            Self::IdentityPersonCompromised => "identity-person-compromised",
         }
     }
 }

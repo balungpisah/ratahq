@@ -3026,6 +3026,23 @@ impl<S: Store> PersistedService<S> {
             .await
     }
 
+    /// Record a compromise of one person's control as the adjudicator (narrowing only).
+    pub async fn compromise_identity_person(
+        &mut self,
+        presented_token: &str,
+        command: crate::consumer::CompromisePersonCommand,
+        now: u64,
+    ) -> Result<OperationView<crate::consumer::PersonCompromisedResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let prepared = self.service.core.prepare_compromise_person(
+            presented_token,
+            command.with_operator_principal(self.operator.to_string()),
+            now,
+        )?;
+        self.run_consumer_operation(prepared, now, RataHqService::compromise_identity_person)
+            .await
+    }
+
     pub async fn manage_client_lifecycle(
         &mut self,
         presented_token: &str,

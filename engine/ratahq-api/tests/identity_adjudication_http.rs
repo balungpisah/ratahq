@@ -1044,3 +1044,148 @@ async fn a_registration_cannot_squat_the_reserved_adjudicator_client_namespace()
     .await;
     assert_eq!(status, StatusCode::OK, "{filed}");
 }
+
+#[tokio::test]
+async fn compromise_is_adjudicator_only_exactly_once_and_recorded_without_the_subject() {
+    let (app, _) = app().await;
+    let subject = "subject-adjudication-1";
+    let path = person(subject, "/compromise");
+    let manager = token(&app, MANAGEMENT_CLIENT, "management-http-key", 11).await;
+    let consumer = onboarded_consumer_token(&app).await;
+    for refused in [&manager, &consumer] {
+        let (status, _, problem) = send(
+            &app,
+            command_request(
+                &path,
+                adjudication_body("compromise-refused", "account-takeover-reported"),
+                refused,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+        assert_eq!(problem["code"], "access_token_scope_insufficient");
+    }
+
+    let adjudicator = token(&app, ADJUDICATOR_CLIENT, ADJUDICATOR_KEY, ADJUDICATOR_SEED).await;
+    let body = adjudication_body("compromise-one", "account-takeover-reported");
+    let (status, first) = send_raw(&app, command_request(&path, body.clone(), &adjudicator)).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&first)
+    );
+    let result: Value = serde_json::from_slice(&first).unwrap();
+    assert_eq!(result["result"]["control"], "compromised");
+    assert_eq!(
+        result["result"]["reason_class"],
+        "account-takeover-reported"
+    );
+    let (status, replay) = send_raw(&app, command_request(&path, body, &adjudicator)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replay, first);
+    let (status, _, problem) = send(
+        &app,
+        command_request(
+            &path,
+            adjudication_body("compromise-one", "credential-leak"),
+            &adjudicator,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+    assert_eq!(problem["code"], "idempotency-conflict");
+    let (status, _, problem) = send(
+        &app,
+        command_request(
+            &path,
+            adjudication_body("compromise-two", "credential-leak"),
+            &adjudicator,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+    assert_eq!(problem["code"], "identity-transition-refused");
+
+    let (status, _, state) = send(
+        &app,
+        request(
+            "GET",
+            &person(subject, ""),
+            Body::empty(),
+            Some(&adjudicator),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(state["control"], "compromised");
+
+    let (status, _, history) = send(
+        &app,
+        request(
+            "GET",
+            "/api/v1/management/history?kind=identity-person-compromised",
+            Body::empty(),
+            Some(&manager),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    let events = history["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1, "{history}");
+    assert_eq!(events[0]["actor_client_id"], ADJUDICATOR_CLIENT);
+    assert_eq!(
+        events[0]["summary"]["reason_class"],
+        "account-takeover-reported"
+    );
+    assert_eq!(
+        events[0]["target"]["resource_id"],
+        result["result"]["operation_id"]
+    );
+    assert!(!history.to_string().contains(subject), "{history}");
+}
+
+#[test]
+fn compromise_is_documented_and_recovery_is_not_exposed() {
+    let openapi: Value = serde_json::from_str(include_str!(
+        "../../../api/production-consumer-v1/openapi.json"
+    ))
+    .unwrap();
+    let paths = openapi["paths"].as_object().unwrap();
+    let compromise = &paths["/management/identity/persons/{subject}/compromise"]["post"];
+    assert!(
+        compromise["parameters"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"$ref": "#/components/parameters/IdempotencyKey"}))
+    );
+    assert!(!paths.keys().any(|path| path.contains("recovery")));
+}
+
+/// Recovery is not exposed (it must begin with the subject's own ceremony). This asserts the
+/// router, not just OpenAPI: a recovery route added to the router would be caught here.
+#[tokio::test]
+async fn the_router_has_no_recovery_routes_even_for_the_adjudicator() {
+    let (app, _) = app().await;
+    let adjudicator = token(&app, ADJUDICATOR_CLIENT, ADJUDICATOR_KEY, ADJUDICATOR_SEED).await;
+    let subject = "subject-adjudication-1";
+    for suffix in ["/recovery/complete", "/recovery/begin"] {
+        let path = person(subject, suffix);
+        let (status, _, problem) = send(
+            &app,
+            command_request(
+                &path,
+                adjudication_body(&format!("recovery{}", suffix.len()), "recovery-requested"),
+                &adjudicator,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "POST {path} {problem}");
+        let (status, _, problem) = send(
+            &app,
+            request("GET", &path, Body::empty(), Some(&adjudicator)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "GET {path} {problem}");
+    }
+}

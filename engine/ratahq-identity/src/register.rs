@@ -3864,6 +3864,34 @@ mod tests {
     // -------------------------------------------------------------------------------
 
     #[test]
+    fn a_second_compromise_of_a_compromised_person_is_refused_without_effect() {
+        let mut register = register();
+        settled_person(&mut register, "alice", APP_A, "user-1");
+        register
+            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
+            .unwrap();
+        let before = (*register).clone();
+        assert!(matches!(
+            register
+                .record_compromise(&adjudicator(), &subject("alice"), "credential-leak")
+                .unwrap_err(),
+            IdentityError::ControlNotCurrent {
+                control: "compromised",
+                ..
+            }
+        ));
+        // Nothing changed: no event, no epoch advance.
+        assert_whole_state_eq(&register, &before);
+        // The refusal does not mask the role gate.
+        assert!(matches!(
+            register
+                .record_compromise(&controller(), &subject("alice"), "credential-leak")
+                .unwrap_err(),
+            IdentityError::AuthorityInsufficient { .. }
+        ));
+    }
+
+    #[test]
     fn compromise_suspends_every_membership_and_quarantines_every_binding() {
         let mut register = register();
         let membership = settled_person(&mut register, "alice", APP_A, "user-1");

@@ -16,11 +16,13 @@ mod operation;
 mod projection;
 mod registration;
 
+#[cfg(test)]
+pub(crate) use adjudication::case_embeds_subject as adjudication_case_embeds_subject;
 pub use adjudication::{
-    CanonicalizePersonCommand, CloseResolutionCaseCommand, IdentityAdjudicationOutcome,
-    IdentityPersonState, OpenResolutionCaseCommand, PersonCanonicalizedResult,
-    ResolutionCaseClosedResult, ResolutionCaseOpenedResult, identity_problem_code,
-    valid_reason_class,
+    CanonicalizePersonCommand, CloseResolutionCaseCommand, CompromisePersonCommand,
+    IdentityAdjudicationOutcome, IdentityPersonState, OpenResolutionCaseCommand,
+    PersonCanonicalizedResult, PersonCompromisedResult, ResolutionCaseClosedResult,
+    ResolutionCaseOpenedResult, identity_problem_code, valid_reason_class,
 };
 pub(crate) use claims::{
     AdmittedTypedClaimCommand, LifecycleEventRows, TypedClaimRows, contribution_key,

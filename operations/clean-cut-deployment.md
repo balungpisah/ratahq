@@ -297,8 +297,14 @@ applied at the next startup. After any edit, repin that file's `sha256` in `runt
 Adjudication writes are recorded in business history with the caller's `reason_class` and the
 adjudicator client id. Tenant management reads that history, so it never contains the canonical
 person id: the target is the operation id plus the adjudicator-chosen case id. Choose case ids
-that are opaque (for example random). Opening a case whose id equals or contains the subject id
-is refused.
+that are opaque (for example random). Opening a case whose id carries the subject id as whole
+`-`/`_`/`.`/`:`-separated tokens is refused.
+
+`POST …/persons/{subject}/compromise` is the adjudicator's emergency fence. It moves control to
+`compromised`, suspends every membership and quarantines every binding, and it is journalled
+with the caller's `reason_class`. Nothing reverses it through this API: recovery needs the
+subject's own authenticated recovery ceremony, which is still on the subject-authentication
+backlog. Until then the person stays fenced.
 
 The credential files hold seeds. They are secrets. `deploy/development/runtime/` is
 gitignored; keep it that way and copy credentials out over a private channel.

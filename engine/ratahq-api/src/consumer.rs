@@ -677,6 +677,10 @@ fn build_consumer_router<S: Store + Clone + 'static>(
             "/management/identity/persons/{subject}/canonicalize",
             post(canonicalize_identity_person::<S>),
         )
+        .route(
+            "/management/identity/persons/{subject}/compromise",
+            post(compromise_identity_person::<S>),
+        )
         .route("/contribution/typed-claims", post(submit_typed_claim::<S>))
         .route(
             "/contribution/lifecycle-events",
@@ -1712,6 +1716,30 @@ async fn canonicalize_identity_person<S: Store + 'static>(
                 let token = token.expose_to_service();
                 service
                     .canonicalize_identity_person(token, command, now)
+                    .await
+                    .map(CanonicalOperationResponse::from)
+                    .map_err(map_protected_error)
+            })
+        })
+        .await
+}
+
+async fn compromise_identity_person<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    ApiPath(subject): ApiPath<String>,
+    idempotency_key: IdempotencyKey,
+    StrictJson(request): StrictJson<IdentityAdjudicationRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    let command = request.into_compromise_command(idempotency_key.into_inner(), subject);
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                service
+                    .compromise_identity_person(token, command, now)
                     .await
                     .map(CanonicalOperationResponse::from)
                     .map_err(map_protected_error)

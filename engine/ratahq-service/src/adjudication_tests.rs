@@ -1268,3 +1268,236 @@ async fn a_new_case_id_may_not_embed_the_subject_id() {
         .await
         .unwrap();
 }
+
+fn compromise_command(key: &str, reason_class: &str) -> crate::consumer::CompromisePersonCommand {
+    crate::consumer::CompromisePersonCommand {
+        idempotency_key: format!("adjudication_{key:_<22}"),
+        created_at_unix_seconds: NOW,
+        subject: "alice".to_owned(),
+        reason_class: reason_class.to_owned(),
+        operator_principal: String::new(),
+    }
+}
+
+#[tokio::test]
+async fn compromise_suspends_every_membership_quarantines_bindings_and_journals_the_reason() {
+    let mut service = seeded(InMemoryStore::new()).await;
+    let membership = service
+        .commit(|owner| {
+            owner.provision_identity_membership(IdentityMembershipProvisioning {
+                application: CONSUMER_APPLICATION.to_owned(),
+                tenant: "tenant-management".to_owned(),
+                subject: "alice".to_owned(),
+                participation_epoch: "epoch-alice".to_owned(),
+                account_user: "user-alice".to_owned(),
+            })
+        })
+        .await
+        .unwrap()
+        .membership;
+    let membership = ratahq_identity::domain::MembershipId::new(membership).unwrap();
+    let adjudicator = token(
+        &mut service,
+        ADJUDICATOR_CLIENT,
+        ADJUDICATOR_KEY,
+        ADJUDICATOR_SEED,
+        "compromise-jti-1",
+        71,
+    )
+    .await;
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        MANAGEMENT_KEY,
+        MANAGEMENT_SEED,
+        "compromise-jti-2",
+        72,
+    )
+    .await;
+    assert!(matches!(
+        service
+            .compromise_identity_person(&manager, compromise_command("manager", "takeover"), NOW)
+            .await
+            .unwrap_err(),
+        ServiceError::ClientAuth(ClientAuthError::InsufficientScope)
+    ));
+    let events_before = service.service().identity().events().len();
+
+    let compromised = service
+        .compromise_identity_person(
+            &adjudicator,
+            compromise_command("compromise-1", "account-takeover-reported"),
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert_eq!(compromised.result.0.control, "compromised");
+    assert_eq!(compromised.result.0.case, None);
+    assert_eq!(
+        compromised.result.0.reason_class,
+        "account-takeover-reported"
+    );
+
+    // Every membership is suspended and every live binding quarantined, all journalled under
+    // the adjudicator with the caller's reason.
+    let identity = service.service().identity();
+    assert_eq!(
+        identity.membership(&membership).unwrap().state,
+        ratahq_identity::MembershipState::Suspended
+    );
+    let new_events = &identity.events()[events_before..];
+    assert!(new_events.iter().any(|event| matches!(
+        &event.kind,
+        IdentityEventKind::PersonControlChanged { after, .. } if after == "compromised"
+    )));
+    assert!(new_events.iter().any(|event| matches!(
+        &event.kind,
+        IdentityEventKind::MembershipTransitioned { after, .. } if after == "suspended"
+    )));
+    assert!(new_events.iter().any(|event| matches!(
+        &event.kind,
+        IdentityEventKind::BindingTransitioned { after, .. } if after == "quarantined"
+    )));
+    for event in new_events {
+        assert_eq!(event.reason_class, "account-takeover-reported");
+        assert_eq!(event.actor.role, IdentityActorRole::IdentityAdjudicator);
+        assert_eq!(event.actor.actor_ref.as_str(), ADJUDICATOR_CLIENT);
+    }
+    assert_eq!(
+        service
+            .read_authority()
+            .identity_person_state(&adjudicator, "alice", NOW)
+            .unwrap()
+            .control,
+        "compromised"
+    );
+
+    // Exact replay returns the original bytes and journals nothing; a changed meaning under the
+    // same key conflicts; a second compromise under a new key is refused.
+    let journalled = service.service().identity().events().len();
+    let replay = service
+        .compromise_identity_person(
+            &adjudicator,
+            compromise_command("compromise-1", "account-takeover-reported"),
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.result_bytes, compromised.result_bytes);
+    assert_eq!(service.service().identity().events().len(), journalled);
+    assert_eq!(
+        refusal_code(
+            service
+                .compromise_identity_person(
+                    &adjudicator,
+                    compromise_command("compromise-1", "credential-leak"),
+                    NOW
+                )
+                .await
+                .unwrap_err()
+        ),
+        "idempotency-conflict"
+    );
+    assert_eq!(
+        refusal_code(
+            service
+                .compromise_identity_person(
+                    &adjudicator,
+                    compromise_command("compromise-2", "credential-leak"),
+                    NOW
+                )
+                .await
+                .unwrap_err()
+        ),
+        "identity-transition-refused"
+    );
+
+    // The history entry carries the reason and adjudicator, never the canonical subject.
+    let page = service
+        .read_authority_handle()
+        .management_business_history(&manager, crate::BusinessHistoryRequest::default(), NOW)
+        .await
+        .unwrap();
+    let event = page
+        .events
+        .iter()
+        .find(|event| event.kind == ratahq_store::BusinessEventKind::IdentityPersonCompromised)
+        .expect("compromise history event");
+    assert_eq!(
+        event.summary.reason_class.as_deref(),
+        Some("account-takeover-reported")
+    );
+    assert_eq!(
+        event.summary.adjudicator_client_id.as_deref(),
+        Some(ADJUDICATOR_CLIENT)
+    );
+    assert_eq!(event.result_state, "compromised");
+    assert!(!serde_json::to_string(event).unwrap().contains("alice"));
+}
+
+#[test]
+fn case_ids_are_checked_against_the_subject_as_whole_tokens() {
+    use crate::consumer::adjudication_case_embeds_subject as embeds;
+    // A short subject id no longer refuses harmless case ids that merely contain its letters.
+    assert!(!embeds("case-alpha-7", "al"));
+    assert!(!embeds("malice-review", "alice"));
+    assert!(!embeds("case-7f3a", "a"));
+    // An embedded whole token (case-insensitive, any of the separators) is still refused.
+    assert!(embeds("al", "al"));
+    assert!(embeds("case-AL-7", "al"));
+    assert!(embeds("case_alice.review", "alice"));
+    assert!(embeds("case:alice", "alice"));
+    // A multi-token subject is refused as a contiguous run of its tokens.
+    assert!(embeds(
+        "x-subject-adjudication-1-y",
+        "subject-adjudication-1"
+    ));
+    assert!(!embeds(
+        "subject-x-adjudication-1",
+        "subject-adjudication-1"
+    ));
+}
+
+#[tokio::test]
+async fn a_short_subject_id_does_not_refuse_a_harmless_case_id() {
+    let mut service = seeded(InMemoryStore::new()).await;
+    service
+        .commit(|owner| {
+            owner.provision_identity_membership(IdentityMembershipProvisioning {
+                application: CONSUMER_APPLICATION.to_owned(),
+                tenant: "tenant-management".to_owned(),
+                subject: "al".to_owned(),
+                participation_epoch: "epoch-al".to_owned(),
+                account_user: "user-al".to_owned(),
+            })
+        })
+        .await
+        .unwrap();
+    let adjudicator = token(
+        &mut service,
+        ADJUDICATOR_CLIENT,
+        ADJUDICATOR_KEY,
+        ADJUDICATOR_SEED,
+        "short-subject-jti-1",
+        73,
+    )
+    .await;
+    let open = |key: &str, case: &str| {
+        let mut command = open_command(key, case);
+        command.subject = "al".to_owned();
+        command
+    };
+    assert_eq!(
+        refusal_code(
+            service
+                .open_identity_resolution_case(&adjudicator, open("short-1", "case-AL-1"), NOW)
+                .await
+                .unwrap_err()
+        ),
+        "malformed-request"
+    );
+    service
+        .open_identity_resolution_case(&adjudicator, open("short-2", "case-alpha-1"), NOW)
+        .await
+        .unwrap();
+}

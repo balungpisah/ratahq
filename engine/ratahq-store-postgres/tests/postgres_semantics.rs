@@ -1662,6 +1662,10 @@ async fn identity_adjudication_history_kinds_persist_and_filter_like_memory() {
             BusinessEventKind::IdentityPersonCanonicalized,
             "identity-person-canonicalize",
         ),
+        (
+            BusinessEventKind::IdentityPersonCompromised,
+            "identity-person-compromise",
+        ),
     ];
     let events = kinds
         .iter()

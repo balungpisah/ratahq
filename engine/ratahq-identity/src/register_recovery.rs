@@ -25,6 +25,17 @@ impl IdentityRegister {
             ],
             "record-compromise",
         )?;
+        // A compromise is a real narrowing: recording it again for a person whose control is
+        // already compromised would only re-fence what is fenced and advance its epochs.
+        if let Some(person) = self.persons.get(subject)
+            && person.control == ControlState::Compromised
+        {
+            return Err(IdentityError::ControlNotCurrent {
+                subject: subject.to_string(),
+                control: person.control.as_token(),
+                action: "be recorded compromised again",
+            });
+        }
         let mut working = self.clone();
         working.apply_record_compromise(cap, subject, reason_class)?;
         *self = working;

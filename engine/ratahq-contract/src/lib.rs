@@ -29,6 +29,7 @@ pub const BUSINESS_EVENT_KINDS: &[&str] = &[
     "identity-case-opened",
     "identity-case-closed",
     "identity-person-canonicalized",
+    "identity-person-compromised",
 ];
 
 const MAX_HISTORY_EVENT_ID_BYTES: usize = 256;
@@ -278,7 +279,7 @@ mod tests {
         for kind in BUSINESS_EVENT_KINDS {
             assert!(valid_business_event_kind(kind), "{kind}");
         }
-        assert_eq!(BUSINESS_EVENT_KINDS.len(), 11);
+        assert_eq!(BUSINESS_EVENT_KINDS.len(), 12);
         assert!(!valid_business_event_kind("Claim-Submitted"));
         assert!(!valid_business_event_kind("CLAIM-SUBMITTED"));
         assert!(!valid_business_event_kind("claim-reinstated"));

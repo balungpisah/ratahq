@@ -25,7 +25,7 @@ The service selects one tenant/application/claim key and reauthorizes that selec
 release. It does not scan applications or retry under contribution credentials.
 
 Identity adjudication (`/api/v1/management/identity/persons/{subject}`, its `resolution-cases`,
-`resolution-cases/{case}/close` and `canonicalize`) is a development and pilot surface for the
+`resolution-cases/{case}/close`, `canonicalize` and `compromise`) is a development and pilot surface for the
 separately accountable identity adjudicator. Only a startup-provisioned adjudicator client holding
 the `identity-adjudication` scope may call it; a `management-onboard` token is refused with `403
 access_token_scope_insufficient`, and no onboarding or registration flow can grant the scope.
@@ -38,7 +38,12 @@ operator principal is not a field there: both are held under the service's opera
 rows are keyed by it. The operation receipt's `result` carries all three
 (`adjudicator_client_id`, `operator_principal`, `reason_class`), but receipts are pruned after
 the idempotency window. A new `case` id must be opaque: it appears in tenant management history,
-so an id that equals or contains the subject id is refused as `400 malformed-request`. Refusals use `identity-subject-unknown` (404),
+so an id that carries the subject id as whole `-`/`_`/`.`/`:`-separated tokens
+(case-insensitive) is refused as `400 malformed-request`. `compromise` is narrowing only:
+control becomes `compromised`, every membership is suspended and every binding quarantined. A
+second compromise of a compromised person is `422 identity-transition-refused`. Recovery is not
+exposed: it must begin with the subject's own authenticated ceremony, which does not exist yet,
+so a compromised person stays fenced. Refusals use `identity-subject-unknown` (404),
 `identity-case-already-open` and `identity-case-absent` (409), `identity-transition-refused`
 (422) and `identity-authority-insufficient` (403). Malformed `{subject}` or `{case}` path ids are `400
 malformed-request`. Each write's business-history entry carries `reason_class` and

@@ -81,10 +81,24 @@ macro_rules! with_operator_principal {
     )+};
 }
 
+/// Record a compromise of one person's control (Phase B): control becomes `compromised`, every
+/// membership is suspended and every binding quarantined. Narrowing only; recovery is not
+/// exposed here because it must begin with the subject's own authenticated ceremony.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompromisePersonCommand {
+    pub idempotency_key: String,
+    pub created_at_unix_seconds: u64,
+    pub subject: String,
+    pub reason_class: String,
+    pub operator_principal: String,
+}
+
 with_operator_principal!(
     OpenResolutionCaseCommand,
     CloseResolutionCaseCommand,
-    CanonicalizePersonCommand
+    CanonicalizePersonCommand,
+    CompromisePersonCommand
 );
 
 /// The durable result of one adjudication write: who adjudicated, under which operator and
@@ -160,6 +174,13 @@ adjudication_result!(
     "identity-person-canonicalize",
     IdentityPersonCanonicalized,
     "canonical"
+);
+adjudication_result!(
+    /// A person's control was recorded as compromised.
+    PersonCompromisedResult,
+    "identity-person-compromise",
+    IdentityPersonCompromised,
+    "compromised"
 );
 
 /// One person's identity state as the adjudicator sees it.
@@ -253,6 +274,26 @@ fn parse_case(case: &str) -> Result<ResolutionCaseId, ServiceError> {
     })
 }
 
+fn id_tokens(value: &str) -> Vec<String> {
+    value
+        .split(['-', '_', '.', ':'])
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+/// True when the case id carries the subject id as a run of whole `-`/`_`/`.`/`:`-separated
+/// tokens (case-insensitive). Whole-token matching keeps a short subject id from refusing a
+/// harmless case id that merely contains its letters.
+pub(crate) fn case_embeds_subject(case: &str, subject: &str) -> bool {
+    let case = id_tokens(case);
+    let subject = id_tokens(subject);
+    !subject.is_empty()
+        && subject.len() <= case.len()
+        && case
+            .windows(subject.len())
+            .any(|window| window == subject.as_slice())
+}
+
 /// `reason_class` is a bounded category token, never free text.
 pub fn valid_reason_class(reason_class: &str) -> bool {
     reason_class.len() <= MAX_REASON_CLASS_BYTES
@@ -303,11 +344,7 @@ impl ReadCore {
         parse_case(&command.case)?;
         // Case ids appear in tenant management history, which never sees canonical person
         // ids, so a new case id must be opaque: it may not equal or embed the subject id.
-        if command
-            .case
-            .to_ascii_lowercase()
-            .contains(&command.subject.to_ascii_lowercase())
-        {
+        if case_embeds_subject(&command.case, &command.subject) {
             return consumer_refusal(
                 "malformed-request",
                 "a resolution case id must be opaque and must not embed the subject id",
@@ -356,6 +393,25 @@ impl ReadCore {
         prepared(
             adjudicator,
             PersonCanonicalizedResult::OPERATION_KIND,
+            command,
+            &key,
+        )
+    }
+
+    pub(crate) fn prepare_compromise_person(
+        &self,
+        presented_token: &str,
+        command: CompromisePersonCommand,
+        now: u64,
+    ) -> Result<PreparedConsumerOperation<CompromisePersonCommand>, ServiceError> {
+        check_command(&command.idempotency_key, &command)?;
+        let adjudicator = self.authorize(presented_token, ADJUDICATION_SCOPE, now)?;
+        check_adjudication_fields(&command.reason_class, &command.operator_principal)?;
+        parse_subject(&command.subject)?;
+        let key = command.idempotency_key.clone();
+        prepared(
+            adjudicator,
+            PersonCompromisedResult::OPERATION_KIND,
             command,
             &key,
         )
@@ -483,6 +539,32 @@ impl RataHqService {
             .canonicalize_person(&capability, &subject, &command.reason_class)
             .map_err(identity_refusal)?;
         let result = PersonCanonicalizedResult(self.adjudication_outcome(
+            &intent,
+            &subject,
+            None,
+            &command.reason_class,
+            &command.operator_principal,
+        )?);
+        store_view(self, intent, command.created_at_unix_seconds, now, result)
+    }
+
+    pub(crate) fn compromise_identity_person(
+        &mut self,
+        prepared: PreparedConsumerOperation<CompromisePersonCommand>,
+        now: u64,
+    ) -> Result<OperationView<PersonCompromisedResult>, ServiceError> {
+        let PreparedConsumerOperation {
+            command, intent, ..
+        } = prepared;
+        self.client_authority_mut().observe_service_time(now)?;
+        let subject = parse_subject(&command.subject)?;
+        // The register refuses a second compromise (`ControlNotCurrent`), which maps to
+        // `identity-transition-refused`.
+        let (capability, identity) = self.identity_adjudication(&intent.workload)?;
+        identity
+            .record_compromise(&capability, &subject, &command.reason_class)
+            .map_err(identity_refusal)?;
+        let result = PersonCompromisedResult(self.adjudication_outcome(
             &intent,
             &subject,
             None,
