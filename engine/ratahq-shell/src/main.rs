@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use ratahq_shell::{
     app::{ShellState, build_router},
-    config::{DemoRoutes, ShellConfig, TrustedProxy},
+    config::{AdjudicatorCredential, DemoRoutes, ShellConfig, TrustedProxy},
     serve::{ServeLimits, Stopped, serve_bounded},
     telemetry::{Level, log},
 };
@@ -28,6 +28,7 @@ the upstream.";
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    install_panic_logging();
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     match arguments.as_slice() {
         [] => {}
@@ -72,6 +73,11 @@ async fn run() -> Result<(), &'static str> {
         eprintln!("ratahq-shell configuration refused: {error}");
         "configuration is invalid"
     })?;
+    let adjudicator = AdjudicatorCredential::from_env().map_err(|error| {
+        eprintln!("ratahq-shell configuration refused: {error}");
+        "configuration is invalid"
+    })?;
+    let identity_enabled = adjudicator.is_some();
     let trusted_proxy_configured = trusted_proxy != TrustedProxy::None;
     let listen = config.listen;
     let limits = ServeLimits::for_upstream_timeout(config.http_timeout);
@@ -80,12 +86,12 @@ async fn run() -> Result<(), &'static str> {
     // `TrustedProxies::new`: run only that branch on a blocking thread.
     let state = if matches!(&trusted_proxy, TrustedProxy::Host(_)) {
         tokio::task::spawn_blocking(move || {
-            ShellState::from_config_full(&config, demo_routes, trusted_proxy)
+            ShellState::from_config_adjudicated(&config, demo_routes, trusted_proxy, adjudicator)
         })
         .await
         .map_err(|_| "trusted proxy resolution thread failed")?
     } else {
-        ShellState::from_config_full(&config, demo_routes, trusted_proxy)
+        ShellState::from_config_adjudicated(&config, demo_routes, trusted_proxy, adjudicator)
     }
     .map_err(|error| {
         eprintln!("ratahq-shell startup refused: {error}");
@@ -98,6 +104,7 @@ async fn run() -> Result<(), &'static str> {
             ("version", Value::from(env!("CARGO_PKG_VERSION"))),
             ("management_enabled", Value::from(management_enabled)),
             ("demo_routes_enabled", Value::from(demo_routes.is_enabled())),
+            ("identity_console_enabled", Value::from(identity_enabled)),
             (
                 "trusted_proxy_configured",
                 Value::from(trusted_proxy_configured),
@@ -152,4 +159,35 @@ async fn shutdown_signal() {
     {
         let _ = tokio::signal::ctrl_c().await;
     }
+}
+
+/// Log every panic as one structured `panic` event (location and message only, which carry no
+/// request data by construction of the handlers) before the default hook prints it, so a
+/// panicking handler is never silent in the JSON log stream.
+fn install_panic_logging() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|text| (*text).to_owned())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "non-string panic payload".to_owned());
+        let location = info
+            .location()
+            .map(|location| format!("{}:{}", location.file(), location.line()))
+            .unwrap_or_default();
+        log(
+            Level::Error,
+            "panic",
+            &[
+                ("location", Value::from(location)),
+                (
+                    "message",
+                    Value::from(message.chars().take(512).collect::<String>()),
+                ),
+            ],
+        );
+        default(info);
+    }));
 }

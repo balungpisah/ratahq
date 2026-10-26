@@ -80,6 +80,11 @@ pub fn map_client_error(error: ratahq_consumer_client::Error) -> (StatusCode, St
             "application-context-invalid".to_owned(),
             "application id is invalid".to_owned(),
         ),
+        ratahq_consumer_client::Error::InvalidIdentityCoordinate => (
+            StatusCode::BAD_REQUEST,
+            "malformed-request".to_owned(),
+            "identity subject, case, proposal kind or decision is invalid".to_owned(),
+        ),
         ratahq_consumer_client::Error::InvalidRegistrationStatus => (
             StatusCode::BAD_REQUEST,
             "malformed-request".to_owned(),

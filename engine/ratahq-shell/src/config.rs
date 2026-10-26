@@ -331,6 +331,38 @@ impl DemoRoutes {
     }
 }
 
+/// The operator console's identity adjudicator credential, read from
+/// `RATAHQ_SHELL_ADJUDICATOR_CREDENTIAL_FILE`, separately from [`ShellConfig`] like
+/// [`DemoRoutes`]. It is a different workload credential from the management credential and
+/// must hold only the `identity-adjudication` scope upstream. Unset means the console has no
+/// identity section and every `/operator/identity/*` route is `404 not-found`. The file is
+/// loaded with the consumer client's owner-only (0600) check.
+pub struct AdjudicatorCredential;
+
+impl AdjudicatorCredential {
+    pub const ENV: &'static str = "RATAHQ_SHELL_ADJUDICATOR_CREDENTIAL_FILE";
+
+    pub fn from_env() -> Result<Option<Credential>, ConfigError> {
+        match std::env::var(Self::ENV) {
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => Err(ConfigError::Invalid(Self::ENV)),
+            Ok(path) => Self::load(&path).map(Some),
+        }
+    }
+
+    pub fn load(path: &str) -> Result<Credential, ConfigError> {
+        if path.is_empty() || path.chars().any(char::is_control) {
+            return Err(ConfigError::Invalid(Self::ENV));
+        }
+        let credential =
+            Credential::load(PathBuf::from(path)).map_err(|_| ConfigError::Invalid(Self::ENV))?;
+        credential
+            .public()
+            .map_err(|_| ConfigError::Invalid(Self::ENV))?;
+        Ok(credential)
+    }
+}
+
 /// The one reverse proxy whose `X-Forwarded-For` the demo rate limiter believes. Read from
 /// `RATAHQ_SHELL_TRUSTED_PROXY`, separately from [`ShellConfig`] like [`DemoRoutes`].
 ///

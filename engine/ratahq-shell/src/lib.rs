@@ -17,6 +17,7 @@ pub mod consumer;
 pub mod demo;
 pub mod error;
 mod extract;
+pub mod identity;
 pub mod join;
 pub mod oidc;
 pub mod operator;

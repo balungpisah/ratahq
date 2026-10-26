@@ -147,7 +147,7 @@ fn invalid_token(request_id: &RequestId) -> Response {
 /// The read gate: role absent is `404 not-found`; a missing or wrong bearer, or an
 /// expired session cookie, is `401 invalid-token`. The refusal is boxed because a
 /// `Response` is large.
-fn gate(
+pub(crate) fn gate(
     state: &ShellState,
     headers: &HeaderMap,
     request_id: &RequestId,
@@ -168,7 +168,7 @@ fn gate(
 /// The mutation gate: bearer as above, else a live session cookie plus the matching
 /// CSRF token. A dead or absent session is `401 invalid-token` (log in again);
 /// a live session with a missing or wrong CSRF token is `403 access-denied`.
-fn gate_mutation(
+pub(crate) fn gate_mutation(
     state: &ShellState,
     headers: &HeaderMap,
     request_id: &RequestId,

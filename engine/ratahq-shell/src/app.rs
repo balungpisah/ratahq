@@ -71,6 +71,9 @@ struct StateInner {
     public_client: Arc<ConsumerClient>,
     assertion_bearer: Arc<AssertionBearer>,
     management_client: Option<Arc<ConsumerClient>>,
+    /// The identity adjudicator client (its own credential, over the management origin).
+    adjudicator_client: Option<Arc<ConsumerClient>>,
+    adjudicator_client_id: Option<String>,
     operator_token: Option<Vec<u8>>,
     readiness_client: reqwest::Client,
     readiness_url: Arc<str>,
@@ -108,6 +111,18 @@ impl ShellState {
         demo_routes: DemoRoutes,
         trusted_proxy: TrustedProxy,
     ) -> Result<Self, &'static str> {
+        Self::from_config_adjudicated(config, demo_routes, trusted_proxy, None)
+    }
+
+    /// As [`Self::from_config_full`], plus the optional identity adjudicator credential for the
+    /// operator console. It needs the operator role (management origin and operator token) and
+    /// must be a different client and key from the process (management) credential.
+    pub fn from_config_adjudicated(
+        config: &ShellConfig,
+        demo_routes: DemoRoutes,
+        trusted_proxy: TrustedProxy,
+        adjudicator: Option<ratahq_consumer_client::Credential>,
+    ) -> Result<Self, &'static str> {
         let public_client = Arc::new(config.public_client().map_err(client_refusal)?);
         let assertion_bearer = Arc::new(config.assertion_bearer().map_err(client_refusal)?);
         let management_client = config
@@ -121,6 +136,38 @@ impl ShellState {
         if management_client.is_some() && demo_routes.is_enabled() {
             return Err("demo routes must be disabled when management is configured");
         }
+        let (adjudicator_client, adjudicator_client_id) = match adjudicator {
+            None => (None, None),
+            Some(credential) => {
+                let Some(management) = config.management_base_url.as_deref() else {
+                    return Err(
+                        "RATAHQ_SHELL_ADJUDICATOR_CREDENTIAL_FILE requires the operator role",
+                    );
+                };
+                let public = credential
+                    .public()
+                    .map_err(|_| "RATAHQ_SHELL_ADJUDICATOR_CREDENTIAL_FILE is invalid")?;
+                let process = config
+                    .credential
+                    .public()
+                    .map_err(|_| "RATAHQ_SHELL_CREDENTIAL is invalid")?;
+                if public.client_id == process.client_id
+                    || public.verifying_key == process.verifying_key
+                {
+                    return Err(
+                        "RATAHQ_SHELL_ADJUDICATOR_CREDENTIAL_FILE must not be the management credential",
+                    );
+                }
+                let client = ConsumerClient::new(
+                    management,
+                    Some(&config.token_audience),
+                    credential,
+                    config.http_timeout,
+                )
+                .map_err(|_| "RATAHQ_SHELL_ADJUDICATOR_CREDENTIAL_FILE client failed")?;
+                (Some(Arc::new(client)), Some(public.client_id))
+            }
+        };
         let oidc = match config.oidc.as_ref() {
             None => None,
             Some(oidc) => Some(
@@ -149,6 +196,8 @@ impl ShellState {
                 public_client,
                 assertion_bearer,
                 management_client,
+                adjudicator_client,
+                adjudicator_client_id,
                 operator_token: config.operator_token.clone(),
                 readiness_client,
                 readiness_url,
@@ -197,6 +246,13 @@ impl ShellState {
     }
     pub fn management_client(&self) -> Option<Arc<ConsumerClient>> {
         self.inner.management_client.as_ref().map(Arc::clone)
+    }
+    /// The identity adjudicator client, when the console was given its own credential.
+    pub fn adjudicator_client(&self) -> Option<Arc<ConsumerClient>> {
+        self.inner.adjudicator_client.as_ref().map(Arc::clone)
+    }
+    pub fn adjudicator_client_id(&self) -> Option<&str> {
+        self.inner.adjudicator_client_id.as_deref()
     }
     pub fn operator_token(&self) -> Option<&[u8]> {
         self.inner.operator_token.as_deref()
@@ -361,6 +417,50 @@ pub fn build_router(state: ShellState) -> axum::Router {
         .route(
             "/registration-requests/{request_id}/refuse",
             post(operator::refuse_registration),
+        )
+        // Identity adjudication (Phases A to C). Every route answers 404 unless the shell holds
+        // its own adjudicator credential; the operator gates apply on top.
+        .route("/identity", get(crate::identity::status))
+        .route("/identity/persons/{subject}", get(crate::identity::person))
+        .route(
+            "/identity/persons/{subject}/resolution-cases",
+            post(crate::identity::open_case),
+        )
+        .route(
+            "/identity/persons/{subject}/resolution-cases/{case}/close",
+            post(crate::identity::close_case),
+        )
+        .route(
+            "/identity/persons/{subject}/canonicalize",
+            post(crate::identity::canonicalize),
+        )
+        .route(
+            "/identity/persons/{subject}/compromise",
+            post(crate::identity::compromise),
+        )
+        .route(
+            "/identity/merge-proposals",
+            post(crate::identity::propose_merge),
+        )
+        .route(
+            "/identity/split-proposals",
+            post(crate::identity::propose_split),
+        )
+        .route(
+            "/identity/merge-proposals/{proposal_id}",
+            get(crate::identity::merge_proposal),
+        )
+        .route(
+            "/identity/split-proposals/{proposal_id}",
+            get(crate::identity::split_proposal),
+        )
+        .route(
+            "/identity/merge-proposals/{proposal_id}/{decision}",
+            post(crate::identity::decide_merge),
+        )
+        .route(
+            "/identity/split-proposals/{proposal_id}/{decision}",
+            post(crate::identity::decide_split),
         )
         .route(
             "/session",
@@ -703,6 +803,47 @@ async fn status_rate_limit(
     }
 }
 
+/// Logs `http-request-abandoned` when dropped while armed: the request future was dropped
+/// before the handler produced a response.
+struct AbandonedRequest {
+    request_id: String,
+    method: &'static str,
+    route: String,
+    started: Instant,
+    armed: bool,
+}
+
+impl AbandonedRequest {
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for AbandonedRequest {
+    fn drop(&mut self) {
+        if self.armed {
+            log(
+                Level::Warn,
+                "http-request-abandoned",
+                &[
+                    (
+                        "request_id",
+                        serde_json::Value::from(self.request_id.as_str()),
+                    ),
+                    ("method", serde_json::Value::from(self.method)),
+                    ("route", serde_json::Value::from(self.route.as_str())),
+                    (
+                        "duration_ms",
+                        serde_json::Value::from(
+                            u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        ),
+                    ),
+                ],
+            );
+        }
+    }
+}
+
 /// Outermost middleware: mints the request id once, stores it on the request,
 /// hardens headers, logs one line per request, and records the console activity
 /// event. Never reads bodies, auth headers, or caller-supplied `x-request-id`.
@@ -716,7 +857,17 @@ async fn observe(State(state): State<ShellState>, mut request: Request, next: Ne
         .map_or("unmatched".to_owned(), |m| m.as_str().to_owned());
     let request_id = RequestId::mint();
     request.extensions_mut().insert(request_id.clone());
+    // If the request is dropped before a response exists (client gone, connection deadline),
+    // no `http-request` line follows: log the abandonment instead, so it is never silent.
+    let abandoned = AbandonedRequest {
+        request_id: request_id.as_str().to_owned(),
+        method: recorded_method(&method),
+        route: route.clone(),
+        started,
+        armed: true,
+    };
     let mut response = next.run(request).await;
+    abandoned.disarm();
     let status = response.status();
     harden_headers(&mut response, &path, request_id.as_str());
     let is_problem = response

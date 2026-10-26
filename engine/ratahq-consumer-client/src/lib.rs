@@ -84,6 +84,8 @@ pub enum Error {
     InvalidRegistrationStatusRequest,
     #[error("invalid application id")]
     InvalidApplicationId,
+    #[error("invalid identity adjudication coordinate (subject, case, proposal kind or decision)")]
+    InvalidIdentityCoordinate,
     #[error("invalid idempotency key")]
     InvalidIdempotencyKey,
     #[error("invalid prepared onboarding request")]
@@ -1539,6 +1541,124 @@ impl ConsumerClient {
             .map_err(|_| Error::InvalidOrigin)?;
         self.get_with_retry(&url).await
     }
+    // ---------------------------------------------------------------------------------------
+    // Identity adjudication (requires a credential holding the `identity-adjudication` scope)
+    // ---------------------------------------------------------------------------------------
+
+    /// Read one canonical person's identity state. `subject` is the canonical person id, never
+    /// a membership handle.
+    pub async fn get_identity_person(&self, subject: &str) -> Result<Value, Error> {
+        let url = self.identity_url(&format!("persons/{}", identity_segment(subject)?))?;
+        self.get_with_retry(&url).await
+    }
+
+    /// Open a suspected-duplicate or contested resolution case against one person.
+    pub async fn open_identity_resolution_case(
+        &self,
+        subject: &str,
+        body: &Value,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        let url = self.identity_url(&format!(
+            "persons/{}/resolution-cases",
+            identity_segment(subject)?
+        ))?;
+        self.post_url(&url, body, idempotency, None, None).await
+    }
+
+    /// Close the person's open resolution case `case`.
+    pub async fn close_identity_resolution_case(
+        &self,
+        subject: &str,
+        case: &str,
+        body: &Value,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        let url = self.identity_url(&format!(
+            "persons/{}/resolution-cases/{}/close",
+            identity_segment(subject)?,
+            identity_segment(case)?
+        ))?;
+        self.post_url(&url, body, idempotency, None, None).await
+    }
+
+    /// Canonicalize a provisional person.
+    pub async fn canonicalize_identity_person(
+        &self,
+        subject: &str,
+        body: &Value,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        let url = self.identity_url(&format!(
+            "persons/{}/canonicalize",
+            identity_segment(subject)?
+        ))?;
+        self.post_url(&url, body, idempotency, None, None).await
+    }
+
+    /// Record a compromise of the person's control (the emergency fence).
+    pub async fn compromise_identity_person(
+        &self,
+        subject: &str,
+        body: &Value,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        let url = self.identity_url(&format!(
+            "persons/{}/compromise",
+            identity_segment(subject)?
+        ))?;
+        self.post_url(&url, body, idempotency, None, None).await
+    }
+
+    /// File a dual-control `merge` or `split` proposal.
+    pub async fn propose_identity_change(
+        &self,
+        kind: &str,
+        body: &Value,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        let url = self.identity_url(&format!("{}-proposals", proposal_kind(kind)?))?;
+        self.post_url(&url, body, idempotency, None, None).await
+    }
+
+    /// Read one dual-control proposal of `kind`.
+    pub async fn get_identity_proposal(
+        &self,
+        kind: &str,
+        proposal_id: &str,
+    ) -> Result<Value, Error> {
+        validate_operation_id(proposal_id)?;
+        let url =
+            self.identity_url(&format!("{}-proposals/{proposal_id}", proposal_kind(kind)?))?;
+        self.get_with_retry(&url).await
+    }
+
+    /// Approve, withdraw or refuse one dual-control proposal of `kind`.
+    pub async fn decide_identity_proposal(
+        &self,
+        kind: &str,
+        proposal_id: &str,
+        decision: &str,
+        body: &Value,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        validate_operation_id(proposal_id)?;
+        if !matches!(decision, "approve" | "withdraw" | "refuse") {
+            return Err(Error::InvalidIdentityCoordinate);
+        }
+        let url = self.identity_url(&format!(
+            "{}-proposals/{proposal_id}/{decision}",
+            proposal_kind(kind)?
+        ))?;
+        self.post_url(&url, body, idempotency, None, None).await
+    }
+
+    fn identity_url(&self, path: &str) -> Result<Url, Error> {
+        self.origin
+            .join(&format!("api/v1/management/identity/{path}"))
+            .map_err(|_| Error::InvalidOrigin)
+    }
+
     /// GET with exactly one retry: on a 401 the cached token is dropped only
     /// if that request's generation is still current, then the request is sent
     /// once more with a fresh token. Any other outcome, including a second
@@ -1906,6 +2026,24 @@ fn validate_projection_binding(value: &str) -> Result<(), Error> {
         return Err(Error::InvalidProjectionBinding);
     }
     Ok(())
+}
+
+/// A canonical identity path coordinate (subject or case id). The consumer identifier grammar
+/// has no `/`, `%`, `?` or `#`, so the value is one literal path segment.
+fn identity_segment(value: &str) -> Result<&str, Error> {
+    if ratahq_contract::valid_consumer_identifier(value) {
+        Ok(value)
+    } else {
+        Err(Error::InvalidIdentityCoordinate)
+    }
+}
+
+fn proposal_kind(kind: &str) -> Result<&str, Error> {
+    if matches!(kind, "merge" | "split") {
+        Ok(kind)
+    } else {
+        Err(Error::InvalidIdentityCoordinate)
+    }
 }
 
 fn validate_operation_id(operation_id: &str) -> Result<(), Error> {
@@ -3139,6 +3277,166 @@ mod tests {
             .unwrap();
         assert_eq!(result["result"]["operation_id"], "test-operation");
         server.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn identity_adjudication_methods_hit_the_management_identity_routes() {
+        let proposal = "a".repeat(64);
+        let expected = vec![
+            (
+                "GET",
+                "/api/v1/management/identity/persons/subject-one".to_owned(),
+            ),
+            (
+                "POST",
+                "/api/v1/management/identity/persons/subject-one/resolution-cases".to_owned(),
+            ),
+            (
+                "POST",
+                "/api/v1/management/identity/persons/subject-one/resolution-cases/case-7a/close"
+                    .to_owned(),
+            ),
+            (
+                "POST",
+                "/api/v1/management/identity/persons/subject-one/canonicalize".to_owned(),
+            ),
+            (
+                "POST",
+                "/api/v1/management/identity/persons/subject-one/compromise".to_owned(),
+            ),
+            (
+                "POST",
+                "/api/v1/management/identity/merge-proposals".to_owned(),
+            ),
+            (
+                "GET",
+                format!("/api/v1/management/identity/split-proposals/{proposal}"),
+            ),
+            (
+                "POST",
+                format!("/api/v1/management/identity/merge-proposals/{proposal}/approve"),
+            ),
+        ];
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let routes = expected.clone();
+        let server = std::thread::spawn(move || {
+            let (token_stream, _) = listener.accept().unwrap();
+            let (token_headers, _) = read_request(&token_stream);
+            assert!(token_headers.starts_with("POST /api/v1/token HTTP/1.1"));
+            respond(token_stream, "200 OK", token_body("rt1_adjudicator", 600));
+            // GETs carry no body, which `read_request` would try to parse as JSON.
+            fn read_head(mut stream: &TcpStream) -> String {
+                let mut bytes = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                while !bytes.windows(4).any(|part| part == b"\r\n\r\n") {
+                    let count = stream.read(&mut buffer).unwrap();
+                    assert_ne!(count, 0, "request ended before its headers");
+                    bytes.extend_from_slice(&buffer[..count]);
+                }
+                String::from_utf8_lossy(&bytes).into_owned()
+            }
+            for (method, path) in routes {
+                let (stream, _) = listener.accept().unwrap();
+                let headers = if method == "GET" {
+                    read_head(&stream)
+                } else {
+                    read_request(&stream).0
+                };
+                assert!(
+                    headers.starts_with(&format!("{method} {path} HTTP/1.1")),
+                    "{headers}"
+                );
+                let normalized = headers.to_ascii_lowercase();
+                assert!(normalized.contains("authorization: bearer rt1_adjudicator\r\n"));
+                if method == "POST" {
+                    assert!(
+                        normalized.contains("idempotency-key: adjudication-key-0000000001\r\n")
+                    );
+                }
+                respond(stream, "200 OK", json!({"result": {"path": path}}));
+            }
+        });
+        let client = ConsumerClient::new(
+            &format!("http://{address}"),
+            Some("https://public.example.test/api/v1/token"),
+            Credential::generate("client-local-adjudicator", "key-local-adjudicator").unwrap(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let body = json!({"created_at_unix_seconds": 1, "reason_class": "review"});
+        let key = Some("adjudication-key-0000000001");
+        client.get_identity_person("subject-one").await.unwrap();
+        client
+            .open_identity_resolution_case("subject-one", &body, key)
+            .await
+            .unwrap();
+        client
+            .close_identity_resolution_case("subject-one", "case-7a", &body, key)
+            .await
+            .unwrap();
+        client
+            .canonicalize_identity_person("subject-one", &body, key)
+            .await
+            .unwrap();
+        client
+            .compromise_identity_person("subject-one", &body, key)
+            .await
+            .unwrap();
+        client
+            .propose_identity_change("merge", &body, key)
+            .await
+            .unwrap();
+        client
+            .get_identity_proposal("split", &proposal)
+            .await
+            .unwrap();
+        client
+            .decide_identity_proposal("merge", &proposal, "approve", &body, key)
+            .await
+            .unwrap();
+        server.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn identity_adjudication_methods_refuse_malformed_coordinates_before_any_request() {
+        // Port 9 (discard) is never contacted: every refusal is local.
+        let client = ConsumerClient::new(
+            "http://127.0.0.1:9",
+            Some("https://public.example.test/api/v1/token"),
+            Credential::generate("client-local-adjudicator", "key-local-adjudicator").unwrap(),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let body = json!({});
+        for subject in ["", "a/b", "../persons", "subject one", "x%2Fy"] {
+            assert!(matches!(
+                client.get_identity_person(subject).await,
+                Err(Error::InvalidIdentityCoordinate)
+            ));
+        }
+        assert!(matches!(
+            client
+                .close_identity_resolution_case("subject-one", "case/7", &body, None)
+                .await,
+            Err(Error::InvalidIdentityCoordinate)
+        ));
+        assert!(matches!(
+            client
+                .propose_identity_change("recovery", &body, None)
+                .await,
+            Err(Error::InvalidIdentityCoordinate)
+        ));
+        assert!(matches!(
+            client.get_identity_proposal("merge", "not-hex").await,
+            Err(Error::InvalidOperationId)
+        ));
+        assert!(matches!(
+            client
+                .decide_identity_proposal("merge", &"a".repeat(64), "complete", &body, None)
+                .await,
+            Err(Error::InvalidIdentityCoordinate)
+        ));
     }
 
     #[tokio::test(flavor = "current_thread")]

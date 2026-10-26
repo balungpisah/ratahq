@@ -306,6 +306,27 @@ with the caller's `reason_class`. Nothing reverses it through this API: recovery
 subject's own authenticated recovery ceremony, which is still on the subject-authentication
 backlog. Until then the person stays fenced.
 
+### The operator console's identity section
+
+The `/operator` console gains an identity section when the operator shell is given an adjudicator
+credential:
+
+```sh
+sudo install -o 65532 -g 65532 -m 0600 runtime/adjudicator-credential.json /secure/adjudicator.json
+# in the operator shell's environment
+RATAHQ_SHELL_ADJUDICATOR_CREDENTIAL_FILE=/secure/adjudicator.json
+```
+
+The file must be 0600 and must be a different credential from the management credential the
+shell already holds (`RATAHQ_SHELL_CREDENTIAL`), or startup refuses. Without the variable the
+section and all `/operator/identity/*` routes are 404. The routes are reachable only over the
+management tunnel; no edge, including the operator site, forwards them.
+
+One console instance holds exactly one adjudicator credential. Dual control therefore needs two
+operators on two consoles, each holding a different adjudicator credential: one files a merge or
+split proposal, and the other reads it and approves it, with the digest the console prefills. A
+single person running both consoles defeats dual control without any check failing (see below).
+
 ### Two or more adjudicators (merge and split)
 
 Merge and split are dual control: one adjudicator proposes, a **different** one approves.

@@ -51,6 +51,7 @@ selection summaries by signal type, not rankings.
 | `RATAHQ_EDGE_ROOT` | no | PEM bundle (at least one certificate) of the private edge CA; replaces the web roots for API calls and the readiness probe alike |
 | `RATAHQ_SHELL_MANAGEMENT_BASE_URL` | no | Tunnel origin such as `http://127.0.0.1:18791`; enables operator role |
 | `RATAHQ_SHELL_OPERATOR_TOKEN_FILE` | with management URL | File containing one random secret of at least 16 bytes |
+| `RATAHQ_SHELL_ADJUDICATOR_CREDENTIAL_FILE` | no; needs the operator role | Owner-only (0600) identity adjudicator credential JSON (`client_id`, `key_id`, `seed`); enables the console's identity section. It must be a different client and key from `RATAHQ_SHELL_CREDENTIAL` |
 | `RATAHQ_SHELL_HTTP_TIMEOUT_SECONDS` | no | Upstream timeout; default 10, range 1 through 120 |
 | `RATAHQ_SHELL_DEMO_ROUTES` | no | `enabled` (default when unset) or `disabled`; any other value refuses startup |
 | `RATAHQ_SHELL_TRUSTED_PROXY` | no | One IP address or DNS name (for example `caddy`) whose `X-Forwarded-For` keys the demo rate limit; unset trusts no proxy |
@@ -320,6 +321,44 @@ edge never forwards private telemetry: `/operator`, `/operator/*`, `/metrics`, `
 `/demo/trust` paths receive edge-owned 404s. The edge forwards the workbench GETs and the explicitly
 listed Demo, join/status, consumer, and operator BFF routes above, with method restrictions and
 encoded subject/claim matching.
+
+### Operator identity adjudication
+
+Present only when `RATAHQ_SHELL_ADJUDICATOR_CREDENTIAL_FILE` names an adjudicator credential.
+Without it every route below is `404 not-found`, before any gate, like the operator role when
+management is unset. With it, the operator gates above still apply (bearer or session cookie;
+writes also need `x-csrf-token`). Upstream calls use the adjudicator credential over the management
+origin, never the management credential. Startup refuses an adjudicator credential without the
+operator role, or one that reuses the process credential's client id or key.
+
+- `GET /operator/identity`: `{"adjudicator_client_id": …}`; the console shows the section
+  only when this answers 200.
+- `GET /operator/identity/persons/{subject}`: person state (`{subject}` is the canonical
+  person id).
+- `POST /operator/identity/persons/{subject}/resolution-cases` `{case, decision, reason_class, idempotency_key}`.
+- `POST /operator/identity/persons/{subject}/resolution-cases/{case}/close`,
+  `…/canonicalize`, `…/compromise`, each `{reason_class, idempotency_key}`.
+- `POST /operator/identity/merge-proposals` `{case, continuing, duplicate, rebind, reason_class, idempotency_key}`
+  and `POST /operator/identity/split-proposals` `{case, merge_case, assignments, reason_class, idempotency_key}`.
+- `GET /operator/identity/{merge,split}-proposals/{proposal_id}`.
+- `POST /operator/identity/{merge,split}-proposals/{proposal_id}/{approve,withdraw,refuse}`
+  `{reason_class, idempotency_key, expected_payload_digest?}`.
+
+Bodies are strict (unknown fields are `400 malformed-request`) and the idempotency key is
+validated like the other operator writes and sent as the upstream `Idempotency-Key` header. The
+shell adds `created_at_unix_seconds`. Upstream problem codes pass through with their canonical
+status, and anything else fails closed to `502 upstream-unavailable`. Each write is journaled in
+the operations ring under the case or proposal id, or `identity-person` for canonicalize and
+compromise. The canonical person id is never journaled, and request logs carry route templates
+only. The console page shows person state to the logged-in operator, because it is an
+adjudicator tool. Compromise has its own confirmation dialog. Approve, withdraw and refuse send
+the `payload_digest` from the last proposal read as `expected_payload_digest` unless it is
+cleared.
+
+One console holds one adjudicator credential. Dual control (merge and split) therefore needs two
+operators, each on their own shell instance with their own adjudicator credential: one proposes,
+the other approves. These routes are tunnel-only: no edge forwards `/operator/identity/*`, not
+even the operator site.
 
 ## Browser verification journeys
 

@@ -433,6 +433,13 @@ function shortId(value) {
   return typeof value === "string" && value.length > 16 ? `${value.slice(0, 12)}…` : value;
 }
 
+// The operation lookup routes read management receipts with the management credential.
+// Identity adjudication receipts belong to the adjudicator, so a check on them would always
+// be a 404: no Check action is offered for identity-* journal entries.
+function operationCheckable(op) {
+  return Boolean(op && op.operation_id) && !(typeof op.action === "string" && op.action.startsWith("identity-"));
+}
+
 function randomKey() {
   const bytes = new Uint8Array(16);
   crypto.getRandomValues(bytes);
@@ -1293,7 +1300,7 @@ function renderOperations() {
       {
         label: "Actions",
         render: (op) => {
-          if (!op.operation_id) return "";
+          if (!operationCheckable(op)) return "";
           const button = node("button", { className: "secondary-action small-action", text: "Check", attrs: { type: "button", "aria-label": `Check operation ${op.operation_id}` } });
           button.addEventListener("click", () => {
             if (op.action === "client-lifecycle") {
@@ -2193,7 +2200,7 @@ async function enterLive(status) {
   await pollOnce();
   // Load operator-owned data on entry and on every successful session resume.
   // These calls only replace their result regions, so form drafts and focus stay intact.
-  await Promise.allSettled([refreshApprovals(), warmRegistrationIndex(), refreshClients(), loadHistory()]);
+  await Promise.allSettled([refreshApprovals(), warmRegistrationIndex(), refreshClients(), loadHistory(), refreshIdentity()]);
   schedule(state.backoffMs || POLL_MS);
 }
 
@@ -2515,3 +2522,296 @@ setInterval(() => {
   showPane(false);
   void resume();
 })();
+
+// ---------------------------------------------------------------- Identity adjudication
+//
+// Present only when the shell holds its own adjudicator credential: GET /operator/identity is
+// 404 otherwise and the section stays hidden. Every write goes through api() (CSRF header) with
+// an idempotency key that is kept per action until that action succeeds, so a retry after a
+// lost response is the same operation.
+
+const identity = {
+  section: $("identity"),
+  adjudicator: $("identity-adjudicator"),
+  subject: $("identity-subject"),
+  reason: $("identity-reason"),
+  personForm: $("identity-person-form"),
+  canonicalize: $("identity-canonicalize"),
+  compromise: $("identity-compromise"),
+  caseForm: $("identity-case-form"),
+  caseId: $("identity-case"),
+  decision: $("identity-decision"),
+  closeCase: $("identity-close-case"),
+  personResult: $("identity-person-result"),
+  proposeForm: $("identity-propose-form"),
+  proposalKind: $("identity-proposal-kind"),
+  proposalBody: $("identity-proposal-body"),
+  decideForm: $("identity-decide-form"),
+  proposalId: $("identity-proposal-id"),
+  expectedDigest: $("identity-expected-digest"),
+  approve: $("identity-approve"),
+  withdraw: $("identity-withdraw"),
+  refuse: $("identity-refuse"),
+  proposalResult: $("identity-proposal-result"),
+  confirmDialog: $("identity-confirm-dialog"),
+  confirmFacts: $("identity-confirm-facts"),
+  keys: new Map(),
+};
+
+const IDENTITY_TEMPLATES = {
+  merge: { case: "", continuing: "", duplicate: "", rebind: [], reason_class: "" },
+  split: { case: "", merge_case: "", assignments: {}, reason_class: "" },
+};
+
+function identityKey(action) {
+  if (!identity.keys.has(action)) identity.keys.set(action, randomKey());
+  return identity.keys.get(action);
+}
+
+function identityCaseId() {
+  return `case-${randomKey().slice(0, 12)}`;
+}
+
+function identityTemplate() {
+  identity.proposalBody.value = JSON.stringify(IDENTITY_TEMPLATES[identity.proposalKind.value], null, 2);
+}
+
+async function refreshIdentity() {
+  const result = await api("/operator/identity");
+  if (!result.ok) {
+    identity.section.hidden = true;
+    return;
+  }
+  identity.adjudicator.textContent = pickString(result.data, "adjudicator_client_id") || "unknown";
+  identity.section.hidden = false;
+  if (identity.caseId.value === "") identity.caseId.value = identityCaseId();
+  if (identity.proposalBody.value === "") identityTemplate();
+}
+
+/// Handle the gate reactions every identity call shares. Returns true when the caller stops.
+async function identityGate(result) {
+  const reaction = await gateReaction(result);
+  if (reaction === "unauthorized") {
+    lock("The session ended. Log in again.");
+    return true;
+  }
+  if (reaction === "absent") {
+    identity.section.hidden = true;
+    return true;
+  }
+  return false;
+}
+
+function personFacts(data) {
+  return [
+    ["Person", pickString(data, "subject")],
+    ["Disposition", pickString(data, "disposition")],
+    ["Control", pickString(data, "control")],
+    ["Resolution", pickString(data, "resolution")],
+    ["Uncertainty", pickString(data, "uncertainty") || "none"],
+    ["Open case", pickString(data, "open_case") || "none"],
+    ["Person epoch", data && data.person_epoch !== undefined ? String(data.person_epoch) : null],
+  ];
+}
+
+function requireField(input, message, target) {
+  const value = input.value.trim();
+  if (value === "") {
+    renderResult(target, "refused", message, []);
+    input.focus();
+    return null;
+  }
+  return value;
+}
+
+async function identityWrite(action, path, body, target, heading) {
+  const key = identityKey(action);
+  renderResult(target, "degraded", "Submitting…", [["Action", action], ["Idempotency key", key]]);
+  const result = await api(path, { method: "POST", body: { ...body, idempotency_key: key } });
+  if (await identityGate(result)) return null;
+  if (!result.ok) {
+    renderProblemResult(target, `${heading} refused`, result);
+    return null;
+  }
+  identity.keys.delete(action);
+  const outcome = result.data && result.data.result ? result.data.result : result.data;
+  return { outcome, result };
+}
+
+async function readPerson() {
+  const subject = requireField(identity.subject, "Enter a canonical person id.", identity.personResult);
+  if (subject === null) return;
+  const result = await api(`/operator/identity/persons/${encodeURIComponent(subject)}`);
+  if (await identityGate(result)) return;
+  if (!result.ok) {
+    renderProblemResult(identity.personResult, "Person state unavailable", result);
+    return;
+  }
+  renderResult(identity.personResult, "ok", "Person state", personFacts(result.data), result.data);
+}
+
+async function personWrite(action, suffix, heading) {
+  const subject = requireField(identity.subject, "Enter a canonical person id.", identity.personResult);
+  const reason = subject === null ? null : requireField(identity.reason, "Enter a reason class.", identity.personResult);
+  if (reason === null) return;
+  const written = await identityWrite(
+    action,
+    `/operator/identity/persons/${encodeURIComponent(subject)}/${suffix}`,
+    { reason_class: reason },
+    identity.personResult,
+    heading,
+  );
+  if (written) {
+    renderResult(identity.personResult, "ok", `${heading} recorded`, [
+      ...personFacts(written.outcome),
+      ["Operation", pickString(written.outcome, "operation_id")],
+      ["Request", written.result.requestId],
+    ], written.result.data);
+  }
+}
+
+async function caseWrite(open) {
+  const subject = requireField(identity.subject, "Enter a canonical person id.", identity.personResult);
+  const reason = subject === null ? null : requireField(identity.reason, "Enter a reason class.", identity.personResult);
+  const caseId = reason === null ? null : requireField(identity.caseId, "Enter a case id.", identity.personResult);
+  if (caseId === null) return;
+  const base = `/operator/identity/persons/${encodeURIComponent(subject)}/resolution-cases`;
+  const written = open
+    ? await identityWrite("identity-case-open", base, { case: caseId, decision: identity.decision.value, reason_class: reason }, identity.personResult, "Open case")
+    : await identityWrite("identity-case-close", `${base}/${encodeURIComponent(caseId)}/close`, { reason_class: reason }, identity.personResult, "Close case");
+  if (written) {
+    renderResult(identity.personResult, "ok", open ? "Case opened" : "Case closed", [
+      ...personFacts(written.outcome),
+      ["Case", caseId],
+      ["Operation", pickString(written.outcome, "operation_id")],
+    ], written.result.data);
+    if (!open) identity.caseId.value = identityCaseId();
+  }
+}
+
+function proposalFacts(proposal) {
+  return [
+    ["Proposal", pickString(proposal, "proposal_id")],
+    ["Kind", pickString(proposal, "kind")],
+    ["Case", pickString(proposal, "case")],
+    ["State", pickString(proposal, "state")],
+    ["Proposer", pickString(proposal, "proposer_client_id")],
+    ["Proposer reason", pickString(proposal, "proposer_reason_class")],
+    ["Decided by", pickString(proposal, "decided_by_client_id")],
+    ["Payload digest", pickString(proposal, "payload_digest")],
+  ];
+}
+
+function showProposal(proposal, heading, raw) {
+  const id = pickString(proposal, "proposal_id");
+  if (id) identity.proposalId.value = id;
+  const digest = pickString(proposal, "payload_digest");
+  if (digest) identity.expectedDigest.value = digest;
+  renderResult(identity.proposalResult, "ok", heading, proposalFacts(proposal), raw);
+}
+
+async function propose() {
+  let body;
+  try {
+    body = JSON.parse(identity.proposalBody.value);
+  } catch {
+    renderResult(identity.proposalResult, "refused", "The proposal is not valid JSON.", []);
+    return;
+  }
+  if (body === null || typeof body !== "object" || Array.isArray(body)) {
+    renderResult(identity.proposalResult, "refused", "The proposal must be a JSON object.", []);
+    return;
+  }
+  const kind = identity.proposalKind.value;
+  const written = await identityWrite(`identity-${kind}-propose`, `/operator/identity/${kind}-proposals`, body, identity.proposalResult, "Proposal");
+  if (written) showProposal(written.outcome.proposal, "Proposal filed: a different adjudicator must approve it", written.result.data);
+}
+
+function proposalPath() {
+  const id = identity.proposalId.value.trim();
+  if (!/^[0-9a-f]{64}$/.test(id)) {
+    renderResult(identity.proposalResult, "refused", "A proposal id is 64 lowercase hexadecimal characters.", []);
+    identity.proposalId.focus();
+    return null;
+  }
+  return `/operator/identity/${identity.proposalKind.value}-proposals/${id}`;
+}
+
+async function readProposal() {
+  const path = proposalPath();
+  if (path === null) return;
+  const result = await api(path);
+  if (await identityGate(result)) return;
+  if (!result.ok) {
+    renderProblemResult(identity.proposalResult, "Proposal unavailable", result);
+    return;
+  }
+  showProposal(result.data, "Proposal", result.data);
+}
+
+async function decideProposal(decision) {
+  const path = proposalPath();
+  const reason = path === null ? null : requireField(identity.reason, "Enter a reason class.", identity.proposalResult);
+  if (reason === null) return;
+  const body = { reason_class: reason };
+  const digest = identity.expectedDigest.value.trim();
+  if (digest !== "") body.expected_payload_digest = digest;
+  const written = await identityWrite(`identity-${identity.proposalKind.value}-${decision}`, `${path}/${decision}`, body, identity.proposalResult, `Proposal ${decision}`);
+  if (written) showProposal(written.outcome.proposal, `Proposal ${written.outcome.proposal ? written.outcome.proposal.state : decision}`, written.result.data);
+}
+
+identity.personForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  void readPerson();
+});
+identity.canonicalize.addEventListener("click", () => {
+  void personWrite("identity-person-canonicalize", "canonicalize", "Canonicalize");
+});
+identity.compromise.addEventListener("click", () => {
+  const subject = identity.subject.value.trim();
+  const reason = identity.reason.value.trim();
+  if (subject === "" || reason === "") {
+    renderResult(identity.personResult, "refused", "Enter a canonical person id and a reason class.", []);
+    return;
+  }
+  factList(identity.confirmFacts, [
+    ["Person", subject],
+    ["Reason", reason],
+    ["Idempotency key", identityKey("identity-person-compromise")],
+  ]);
+  identity.confirmDialog.returnValue = "";
+  identity.confirmDialog.showModal();
+});
+identity.confirmDialog.addEventListener("close", () => {
+  if (identity.confirmDialog.returnValue === "confirm") {
+    void personWrite("identity-person-compromise", "compromise", "Compromise");
+  }
+});
+identity.caseForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  void caseWrite(true);
+});
+identity.closeCase.addEventListener("click", () => {
+  void caseWrite(false);
+});
+identity.proposalKind.addEventListener("change", () => {
+  identityTemplate();
+  identity.expectedDigest.value = "";
+});
+identity.proposeForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  void propose();
+});
+identity.decideForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  void readProposal();
+});
+identity.approve.addEventListener("click", () => {
+  void decideProposal("approve");
+});
+identity.withdraw.addEventListener("click", () => {
+  void decideProposal("withdraw");
+});
+identity.refuse.addEventListener("click", () => {
+  void decideProposal("refuse");
+});

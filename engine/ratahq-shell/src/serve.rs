@@ -27,7 +27,13 @@ pub struct ServeLimits {
     pub shutdown_grace: Duration,
 }
 
-pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// hyper arms this timer when a connection is accepted, so it also closes a connection on which
+/// no request ever arrived. Browsers keep such an unused connection for reuse for up to 10 s
+/// (Chrome's unused idle socket timeout), so a server timeout of exactly 10 s races the browser:
+/// a request sent on a connection the shell is closing gets no response bytes at all and the
+/// browser reports `ERR_EMPTY_RESPONSE`, with no shell request log line. Twice that window keeps
+/// the slow-header bound while browsers retire unused connections first.
+pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(20);
 pub const MAX_CONNECTIONS: usize = 1024;
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 /// Floor for the whole-request deadline.
@@ -127,8 +133,23 @@ where
                     }
                 }
             };
-            // Past the deadline the connection is dropped, which closes the socket.
-            let _ = tokio::time::timeout(limits.request_timeout, served).await;
+            // Past the deadline the connection is dropped, which closes the socket. Log it: an
+            // in-flight request cut here leaves no `http-request` line of its own.
+            if tokio::time::timeout(limits.request_timeout, served)
+                .await
+                .is_err()
+            {
+                crate::telemetry::log(
+                    crate::telemetry::Level::Warn,
+                    "connection-deadline-exceeded",
+                    &[(
+                        "deadline_ms",
+                        serde_json::Value::from(
+                            u64::try_from(limits.request_timeout.as_millis()).unwrap_or(u64::MAX),
+                        ),
+                    )],
+                );
+            }
         });
     }
     drop(listener);
@@ -380,6 +401,27 @@ mod tests {
             .unwrap();
         assert!(result.is_err(), "connection panic was not supervised");
         request.await.unwrap();
+    }
+
+    /// A browser may hold an unused connection for up to 10 s before sending on it. With the
+    /// production header timeout, such a connection is still served, not closed empty.
+    #[tokio::test]
+    async fn a_connection_idle_past_the_browser_reuse_window_is_still_served() {
+        assert!(HEADER_READ_TIMEOUT > Duration::from_secs(10));
+        let app = Router::new().route("/", get(|| async { "ok" }));
+        let production = ServeLimits::for_upstream_timeout(Duration::from_secs(10));
+        let (address, shutdown, server) = spawn(app, production).await;
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10_500)).await;
+        stream.write_all(GET).await.unwrap();
+        let mut response = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut response))
+            .await
+            .expect("server never closed the connection");
+        let response = String::from_utf8_lossy(&response);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let _ = shutdown.send(());
+        server.await.unwrap().unwrap();
     }
 
     #[test]

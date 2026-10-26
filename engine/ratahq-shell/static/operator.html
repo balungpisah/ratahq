@@ -606,8 +606,108 @@
           </section>
         </div>
       </div>
+
+      <section id="identity" class="panel" aria-labelledby="identity-title" tabindex="-1" hidden>
+        <header class="section-heading">
+          <p class="section-label">Identity adjudication · development and pilot surface</p>
+          <h2 id="identity-title">Identity adjudication</h2>
+          <p>Acts as adjudicator <code id="identity-adjudicator">unknown</code>, with this console's own adjudicator credential, never the management credential. Canonical person ids are shown here because this is an adjudicator tool. Merge and split need a second adjudicator: one operator proposes, a different operator on a different console approves.</p>
+        </header>
+
+        <form id="identity-person-form" novalidate>
+          <div class="editor-column">
+            <div class="field">
+              <label for="identity-subject">Canonical person id</label>
+              <input id="identity-subject" type="text" autocomplete="off" spellcheck="false" required>
+            </div>
+            <div class="field">
+              <label for="identity-reason">Reason class</label>
+              <input id="identity-reason" type="text" autocomplete="off" spellcheck="false" placeholder="duplicate-signal-review" required>
+            </div>
+            <div class="button-row">
+              <button id="identity-read" class="secondary-action" type="submit">Read person state</button>
+              <button id="identity-canonicalize" class="secondary-action" type="button">Canonicalize</button>
+              <button id="identity-compromise" class="secondary-action" type="button">Record compromise…</button>
+            </div>
+          </div>
+        </form>
+
+        <form id="identity-case-form" novalidate>
+          <div class="editor-column">
+            <div class="field">
+              <label for="identity-case">Resolution case id (opaque; never embed the person id)</label>
+              <input id="identity-case" type="text" autocomplete="off" spellcheck="false" required>
+            </div>
+            <div class="field">
+              <label for="identity-decision">Decision</label>
+              <select id="identity-decision">
+                <option value="suspected-duplicate">Suspected duplicate</option>
+                <option value="contested">Contested</option>
+              </select>
+            </div>
+            <div class="button-row">
+              <button id="identity-open-case" class="secondary-action" type="submit">Open case</button>
+              <button id="identity-close-case" class="secondary-action" type="button">Close case</button>
+            </div>
+          </div>
+        </form>
+        <div id="identity-person-result" class="result-panel" aria-live="polite"></div>
+
+        <form id="identity-propose-form" novalidate>
+          <div class="editor-column">
+            <div class="field">
+              <label for="identity-proposal-kind">Proposal kind</label>
+              <select id="identity-proposal-kind">
+                <option value="merge">Merge</option>
+                <option value="split">Split</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="identity-proposal-body">Proposal (JSON; the shell adds the timestamp and idempotency key)</label>
+              <textarea id="identity-proposal-body" rows="10" autocomplete="off" spellcheck="false"></textarea>
+            </div>
+            <div class="button-row">
+              <button id="identity-propose" class="secondary-action" type="submit">File proposal</button>
+            </div>
+          </div>
+        </form>
+
+        <form id="identity-decide-form" novalidate>
+          <div class="editor-column">
+            <div class="field">
+              <label for="identity-proposal-id">Proposal id</label>
+              <input id="identity-proposal-id" type="text" autocomplete="off" spellcheck="false" required>
+            </div>
+            <div class="field">
+              <label for="identity-expected-digest">Expected payload digest (optional; prefilled from the proposal you read)</label>
+              <input id="identity-expected-digest" type="text" autocomplete="off" spellcheck="false">
+            </div>
+            <div class="button-row">
+              <button id="identity-read-proposal" class="secondary-action" type="submit">Read proposal</button>
+              <button id="identity-approve" class="primary-action" type="button">Approve</button>
+              <button id="identity-withdraw" class="secondary-action" type="button">Withdraw</button>
+              <button id="identity-refuse" class="secondary-action" type="button">Refuse</button>
+            </div>
+          </div>
+        </form>
+        <div id="identity-proposal-result" class="result-panel" aria-live="polite"></div>
+      </section>
     </div>
   </main>
+
+  <dialog id="identity-confirm-dialog" aria-labelledby="identity-confirm-title" aria-describedby="identity-confirm-summary">
+    <form method="dialog">
+      <div class="dialog-body">
+        <h2 id="identity-confirm-title"><svg class="icon" aria-hidden="true"><use href="#i-alert"/></svg><span>Record a compromise</span></h2>
+        <p id="identity-confirm-summary">This fences the person: control becomes compromised, every membership is suspended and every binding quarantined. Nothing in this console can undo it; recovery needs the person's own authenticated ceremony.</p>
+        <dl id="identity-confirm-facts" class="result-facts"></dl>
+      </div>
+      <div class="dialog-actions">
+        <button class="secondary-action" value="cancel" type="submit" autofocus>Cancel</button>
+        <button class="primary-action" value="confirm" type="submit">Record compromise</button>
+      </div>
+    </form>
+  </dialog>
 
   <dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-summary">
     <form method="dialog">

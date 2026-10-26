@@ -107,6 +107,23 @@ OPERATOR_ROUTES = (
     ("GET", "/operator/oidc/callback"),
 )
 # Concrete operator paths denied on the API and demo sites.
+# The shell's identity adjudication console (engine/ratahq-shell/src/identity.rs). It is
+# tunnel-only: no edge forwards it, not even the operator site, so it is denied everywhere.
+OPERATOR_TUNNEL_ONLY_PATHS = (
+    "/operator/identity",
+    "/operator/identity/persons/contract-id",
+    "/operator/identity/persons/contract-id/resolution-cases",
+    "/operator/identity/persons/contract-id/resolution-cases/contract-id/close",
+    "/operator/identity/persons/contract-id/canonicalize",
+    "/operator/identity/persons/contract-id/compromise",
+    "/operator/identity/merge-proposals",
+    "/operator/identity/split-proposals",
+    "/operator/identity/merge-proposals/contract-id",
+    "/operator/identity/split-proposals/contract-id",
+    "/operator/identity/merge-proposals/contract-id/approve",
+    "/operator/identity/split-proposals/contract-id/withdraw",
+    "/operator/identity/merge-proposals/contract-id/refuse",
+)
 OPERATOR_DENY_PATHS = (
     "/operator",
     "/operator/session",
@@ -128,6 +145,7 @@ OPERATOR_DENY_PATHS = (
     "/operator/registration-requests/contract-id/refuse",
     "/operator/oidc/login",
     "/operator/oidc/callback",
+    *OPERATOR_TUNNEL_ONLY_PATHS,
 )
 HTTP_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE")
 
@@ -420,6 +438,7 @@ def static_caddy_contract() -> None:
                 for _, path in SHELL_ROUTES
                 if path not in operator_paths
             )
+            denied.extend(OPERATOR_TUNNEL_ONLY_PATHS)
         for path in denied:
             for method in HTTP_METHODS:
                 if matches(method, path):
@@ -777,6 +796,11 @@ def http_caddy_contract() -> None:
             ("POST", "/api/v1/management/applications", b"{}"),
             ("POST", "/demo/contribution/typed-claims", b"{}"),
             ("GET", "/demo/passport/subjects/x/projection", None),
+            *(
+                (method, path, b"{}" if method == "POST" else None)
+                for path in OPERATOR_TUNNEL_ONLY_PATHS
+                for method in ("GET", "POST")
+            ),
         ]
         for method, path, body in operator_deny:
             operator_hits.clear()
