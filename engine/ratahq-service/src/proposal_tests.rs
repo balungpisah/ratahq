@@ -1,0 +1,1620 @@
+//! Service tests for Phase C dual-control merge and split
+//! (`docs/plans/identity-adjudication-api.md`, "Phase C: merge and split under dual control").
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use super::*;
+use crate::{
+    client_auth::{ClientAuthError, RegisteredWorkloadClient, WorkloadGrant},
+    consumer::{
+        ADJUDICATION_SCOPE, DecideProposalCommand, InitialAdjudicationAuthority,
+        OpenResolutionCaseCommand, ProposalDecision, ProposeMergeCommand, ProposeSplitCommand,
+    },
+    persistence::PersistedService,
+    test_fixtures::*,
+};
+use ratahq_identity::{DuplicateRiskDecision, IdentityEventKind, SplitAssignment};
+use ratahq_store::InMemoryStore;
+
+const FIRST: (&str, &str, u8) = (
+    "client-adjudicator-one-write-path",
+    "adjudicator-one-key",
+    23,
+);
+const SECOND: (&str, &str, u8) = (
+    "client-adjudicator-two-write-path",
+    "adjudicator-two-key",
+    28,
+);
+static ENTROPY: AtomicU8 = AtomicU8::new(100);
+
+fn adjudicator((client_id, key_id, seed): (&str, &str, u8)) -> InitialAdjudicationAuthority {
+    InitialAdjudicationAuthority {
+        registration: RegisteredWorkloadClient {
+            client_id: client_id.to_owned(),
+            token_endpoint_audience: "https://api.ratahq.test/v1/token".to_owned(),
+            key_id: key_id.to_owned(),
+            verifying_key: signing_key(seed).verifying_key().to_bytes(),
+            enabled: true,
+            client_epoch: 1,
+            key_epoch: 1,
+            workload_id: format!("workload-{client_id}"),
+            application_id: "application-management".to_owned(),
+            tenant_id: "tenant-management".to_owned(),
+            environment: "production".to_owned(),
+            credential_reference: "credential-management-v1".to_owned(),
+        },
+        grant: WorkloadGrant {
+            client_id: client_id.to_owned(),
+            workload_id: format!("workload-{client_id}"),
+            application_id: "application-management".to_owned(),
+            tenant_id: "tenant-management".to_owned(),
+            environment: "production".to_owned(),
+            audience: "ratahq-consumer-api".to_owned(),
+            purpose: "identity-adjudication".to_owned(),
+            scopes: vec![ADJUDICATION_SCOPE.to_owned()],
+            mandate_epoch: 1,
+            grant_epoch: 1,
+            policy_root_epoch: 1,
+            expires_at: 3_000,
+        },
+    }
+}
+
+async fn seeded_with(
+    store: InMemoryStore,
+    adjudicators: Vec<InitialAdjudicationAuthority>,
+) -> PersistedService<InMemoryStore> {
+    let mut service = PersistedService::start(config(), store).await.unwrap();
+    service
+        .genesis(
+            plan(),
+            ratahq_tenancy::domain::AttemptId::new(ATTEMPT).unwrap(),
+            ratahq_tenancy::domain::UnixSeconds(NOW),
+        )
+        .await
+        .unwrap();
+    service
+        .commit(|owner| owner.install_initial_management_authority(initial_management_authority()))
+        .await
+        .unwrap();
+    service
+        .commit(|owner| owner.reconcile_adjudication_authorities(adjudicators))
+        .await
+        .unwrap();
+    service
+}
+
+async fn two_adjudicators(store: InMemoryStore) -> PersistedService<InMemoryStore> {
+    seeded_with(store, vec![adjudicator(FIRST), adjudicator(SECOND)]).await
+}
+
+async fn try_token(
+    service: &mut PersistedService<InMemoryStore>,
+    (client, kid, seed): (&str, &str, u8),
+) -> Result<String, ServiceError> {
+    let entropy = ENTROPY.fetch_add(1, Ordering::Relaxed);
+    let jwt = assertion(
+        client,
+        kid,
+        seed,
+        &format!("proposal-jti-{client}-{entropy}"),
+    );
+    let mut bytes = [entropy; 32];
+    bytes[0] = 0xA5;
+    service
+        .exchange_client_assertion(
+            crate::client_auth::ClientAssertionRequest {
+                client_id: client,
+                client_assertion_type: crate::client_auth::CLIENT_ASSERTION_TYPE,
+                client_assertion: &jwt,
+            },
+            crate::client_auth::TokenEntropy::from_csprng(bytes).unwrap(),
+            NOW,
+        )
+        .await
+        .map(|outcome| outcome.access_token)
+}
+
+async fn token(service: &mut PersistedService<InMemoryStore>, who: (&str, &str, u8)) -> String {
+    try_token(service, who).await.unwrap()
+}
+
+async fn provision(service: &mut PersistedService<InMemoryStore>, subject: &str) -> String {
+    service
+        .commit(|owner| {
+            owner.provision_identity_membership(IdentityMembershipProvisioning {
+                application: CONSUMER_APPLICATION.to_owned(),
+                tenant: "tenant-management".to_owned(),
+                subject: subject.to_owned(),
+                participation_epoch: format!("epoch-{subject}"),
+                account_user: format!("user-{subject}"),
+            })
+        })
+        .await
+        .unwrap()
+        .membership
+}
+
+fn key(label: &str) -> String {
+    format!("proposal_{label:_<22}")
+}
+
+fn refusal_code(error: ServiceError) -> &'static str {
+    match error {
+        ServiceError::ConsumerRefused { code, .. } => code,
+        other => panic!("expected a typed refusal, got {other:?}"),
+    }
+}
+
+/// Alice (continuing) and Bob (duplicate) with Bob's suspected-duplicate case `case-7m1` open.
+async fn merge_ready(service: &mut PersistedService<InMemoryStore>, first: &str) {
+    provision(service, "alice").await;
+    provision(service, "bob").await;
+    service
+        .open_identity_resolution_case(
+            first,
+            OpenResolutionCaseCommand {
+                idempotency_key: key("open-bob"),
+                created_at_unix_seconds: NOW,
+                subject: "bob".to_owned(),
+                case: "case-7m1".to_owned(),
+                decision: DuplicateRiskDecision::SuspectedDuplicate,
+                reason_class: "duplicate-signal".to_owned(),
+                operator_principal: String::new(),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+}
+
+fn propose_merge(label: &str) -> ProposeMergeCommand {
+    ProposeMergeCommand {
+        idempotency_key: key(label),
+        created_at_unix_seconds: NOW,
+        case: "case-7m1".to_owned(),
+        continuing: "alice".to_owned(),
+        duplicate: "bob".to_owned(),
+        rebind: Vec::new(),
+        reason_class: "same-human-evidence".to_owned(),
+        operator_principal: String::new(),
+    }
+}
+
+fn decide(
+    label: &str,
+    kind: &str,
+    proposal_id: &str,
+    decision: ProposalDecision,
+) -> DecideProposalCommand {
+    DecideProposalCommand {
+        idempotency_key: key(label),
+        created_at_unix_seconds: NOW,
+        kind: kind.to_owned(),
+        proposal_id: proposal_id.to_owned(),
+        decision,
+        reason_class: "second-review-concurs".to_owned(),
+        expected_payload_digest: None,
+        operator_principal: String::new(),
+    }
+}
+
+async fn file_merge(
+    service: &mut PersistedService<InMemoryStore>,
+    first: &str,
+    label: &str,
+) -> String {
+    service
+        .propose_identity_merge(first, propose_merge(label), NOW)
+        .await
+        .unwrap()
+        .result
+        .0
+        .proposal
+        .proposal_id
+}
+
+#[tokio::test]
+async fn two_adjudicators_merge_and_then_split_the_merge_under_dual_control() {
+    let mut service = two_adjudicators(InMemoryStore::new()).await;
+    let first = token(&mut service, FIRST).await;
+    let second = token(&mut service, SECOND).await;
+    merge_ready(&mut service, &first).await;
+    let events_before = service.service().identity().events().len();
+
+    // Proposing changes nothing in the register.
+    let filed = service
+        .propose_identity_merge(&first, propose_merge("merge-1"), NOW)
+        .await
+        .unwrap();
+    let proposal = filed.result.0.proposal.clone();
+    assert_eq!(proposal.state, "pending");
+    assert_eq!(proposal.kind, "merge");
+    assert_eq!(proposal.proposer_client_id, FIRST.0);
+    assert_eq!(
+        proposal.expires_at_unix_seconds,
+        NOW + crate::client_auth::IDENTITY_PROPOSAL_TTL_SECONDS
+    );
+    assert!(proposal.payload_digest.starts_with("sha256:"));
+    assert_eq!(service.service().identity().events().len(), events_before);
+    assert!(
+        service
+            .service()
+            .identity()
+            .merge_record(&ratahq_identity::domain::ResolutionCaseId::new("case-7m1").unwrap())
+            .is_none()
+    );
+
+    // The second adjudicator approves: the frozen merge applies and the dual control is
+    // journalled first, under the approver, with the proposer and both reasons.
+    let approved = service
+        .approve_identity_proposal(
+            &second,
+            decide(
+                "approve-1",
+                "merge",
+                &proposal.proposal_id,
+                ProposalDecision::Approve,
+            ),
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert_eq!(approved.result.0.proposal.state, "approved");
+    assert_eq!(
+        approved.result.0.proposal.decided_by_client_id.as_deref(),
+        Some(SECOND.0)
+    );
+    let merge_record = approved
+        .result
+        .0
+        .merge_record
+        .clone()
+        .expect("merge record");
+    assert_eq!(merge_record.continuing.as_str(), "alice");
+    let events = &service.service().identity().events()[events_before..];
+    let approval = events
+        .iter()
+        .find(|event| matches!(event.kind, IdentityEventKind::DualControlApproved { .. }))
+        .expect("dual control journalled");
+    assert!(matches!(
+        &approval.kind,
+        IdentityEventKind::DualControlApproved { proposal: id, action, case, proposer, proposer_reason_class }
+            if id == &proposal.proposal_id && action == "merge" && case.as_str() == "case-7m1"
+                && proposer.as_str() == FIRST.0 && proposer_reason_class == "same-human-evidence"
+    ));
+    assert_eq!(approval.actor.actor_ref.as_str(), SECOND.0);
+    assert_eq!(approval.actor.role, IdentityActorRole::IdentityAdjudicator);
+    assert_eq!(approval.reason_class, "second-review-concurs");
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event.kind, IdentityEventKind::PersonsMerged { .. }))
+    );
+
+    // Split the merge just applied, again proposer then a distinct approver.
+    let assignments: BTreeMap<String, SplitAssignment> = merge_record
+        .memberships
+        .iter()
+        .map(|merged| {
+            let assignment = if merged.origin_subject.as_str() == "alice" {
+                SplitAssignment::RemainsWith {
+                    subject: merged.origin_subject.clone(),
+                }
+            } else {
+                SplitAssignment::AssignTo {
+                    subject: merged.origin_subject.clone(),
+                }
+            };
+            (merged.origin_membership.to_string(), assignment)
+        })
+        .collect();
+    let split = service
+        .propose_identity_split(
+            &second,
+            ProposeSplitCommand {
+                idempotency_key: key("split-1"),
+                created_at_unix_seconds: NOW,
+                case: "case-7s1".to_owned(),
+                merge_case: "case-7m1".to_owned(),
+                assignments,
+                reason_class: "erroneous-merge".to_owned(),
+                operator_principal: String::new(),
+            },
+            NOW,
+        )
+        .await
+        .unwrap()
+        .result
+        .0
+        .proposal;
+    assert_eq!(split.kind, "split");
+    // A split proposal is unknown on the merge route.
+    assert_eq!(
+        refusal_code(
+            service
+                .approve_identity_proposal(
+                    &first,
+                    decide(
+                        "approve-wrong-kind",
+                        "merge",
+                        &split.proposal_id,
+                        ProposalDecision::Approve
+                    ),
+                    NOW,
+                )
+                .await
+                .unwrap_err()
+        ),
+        "identity-proposal-unknown"
+    );
+    let applied = service
+        .approve_identity_proposal(
+            &first,
+            decide(
+                "approve-split",
+                "split",
+                &split.proposal_id,
+                ProposalDecision::Approve,
+            ),
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert_eq!(applied.result.0.proposal.state, "approved");
+    assert!(applied.result.0.merge_record.is_none());
+    assert!(
+        service
+            .service()
+            .identity()
+            .events()
+            .iter()
+            .any(|event| matches!(event.kind, IdentityEventKind::ErroneousMergeSplit { .. }))
+    );
+    assert_eq!(
+        service
+            .service()
+            .identity()
+            .merge_record(&ratahq_identity::domain::ResolutionCaseId::new("case-7m1").unwrap())
+            .unwrap()
+            .split_repaired_by
+            .as_ref()
+            .map(ToString::to_string)
+            .as_deref(),
+        Some("case-7s1")
+    );
+
+    // Business history records proposer, approver, both reasons and the case, never a
+    // canonical subject id.
+    let manager = token(
+        &mut service,
+        (MANAGEMENT_CLIENT, MANAGEMENT_KEY, MANAGEMENT_SEED),
+    )
+    .await;
+    let page = service
+        .read_authority_handle()
+        .management_business_history(&manager, crate::BusinessHistoryRequest::default(), NOW)
+        .await
+        .unwrap();
+    let approvals: Vec<_> = page
+        .events
+        .iter()
+        .filter(|event| event.kind == ratahq_store::BusinessEventKind::IdentityProposalApproved)
+        .collect();
+    assert_eq!(approvals.len(), 2);
+    let merge_approval = approvals
+        .iter()
+        .find(|event| event.target.resource_id == proposal.proposal_id)
+        .unwrap();
+    assert_eq!(merge_approval.actor_client_id, SECOND.0);
+    assert_eq!(
+        merge_approval.target.secondary_id.as_deref(),
+        Some("case-7m1")
+    );
+    assert_eq!(
+        merge_approval.summary.reason_class.as_deref(),
+        Some("second-review-concurs")
+    );
+    assert_eq!(
+        merge_approval.summary.adjudicator_client_id.as_deref(),
+        Some(SECOND.0)
+    );
+    assert_eq!(
+        merge_approval.summary.proposer_client_id.as_deref(),
+        Some(FIRST.0)
+    );
+    assert_eq!(
+        merge_approval.summary.proposer_reason_class.as_deref(),
+        Some("same-human-evidence")
+    );
+    for event in page
+        .events
+        .iter()
+        .filter(|event| event.actor_client_id == FIRST.0 || event.actor_client_id == SECOND.0)
+    {
+        let encoded = serde_json::to_string(event).unwrap();
+        assert!(
+            !encoded.contains("alice") && !encoded.contains("\"bob"),
+            "{encoded}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn every_closed_or_unauthorized_decision_is_refused_and_leaves_the_proposal_unchanged() {
+    let mut service = two_adjudicators(InMemoryStore::new()).await;
+    let first = token(&mut service, FIRST).await;
+    let second = token(&mut service, SECOND).await;
+    merge_ready(&mut service, &first).await;
+    let id = file_merge(&mut service, &first, "file-refusals").await;
+
+    // Self-approval and self-refusal.
+    for (label, decision) in [
+        ("self-approve", ProposalDecision::Approve),
+        ("self-refuse", ProposalDecision::Refuse),
+    ] {
+        let error = match decision {
+            ProposalDecision::Approve => service
+                .approve_identity_proposal(&first, decide(label, "merge", &id, decision), NOW)
+                .await
+                .map(|_| ())
+                .unwrap_err(),
+            _ => service
+                .refuse_identity_proposal(&first, decide(label, "merge", &id, decision), NOW)
+                .await
+                .map(|_| ())
+                .unwrap_err(),
+        };
+        assert_eq!(
+            refusal_code(error),
+            "identity-proposal-self-approval",
+            "{label}"
+        );
+    }
+    // Only the proposer withdraws.
+    assert_eq!(
+        refusal_code(
+            service
+                .withdraw_identity_proposal(
+                    &second,
+                    decide("other-withdraw", "merge", &id, ProposalDecision::Withdraw),
+                    NOW
+                )
+                .await
+                .unwrap_err()
+        ),
+        "identity-authority-insufficient"
+    );
+    // An unknown proposal id.
+    assert_eq!(
+        refusal_code(
+            service
+                .approve_identity_proposal(
+                    &second,
+                    decide(
+                        "unknown",
+                        "merge",
+                        &"0".repeat(64),
+                        ProposalDecision::Approve
+                    ),
+                    NOW
+                )
+                .await
+                .unwrap_err()
+        ),
+        "identity-proposal-unknown"
+    );
+    // A second open proposal for the same case.
+    assert_eq!(
+        refusal_code(
+            service
+                .propose_identity_merge(&second, propose_merge("duplicate-case"), NOW)
+                .await
+                .unwrap_err()
+        ),
+        "identity-case-already-open"
+    );
+    let state = service
+        .read_authority()
+        .identity_proposal(&second, "merge", &id, NOW)
+        .unwrap();
+    assert_eq!(state.state, "pending");
+
+    // Withdrawn by the proposer, then closed to every decision.
+    service
+        .withdraw_identity_proposal(
+            &first,
+            decide("withdraw", "merge", &id, ProposalDecision::Withdraw),
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal_code(
+            service
+                .approve_identity_proposal(
+                    &second,
+                    decide("approve-withdrawn", "merge", &id, ProposalDecision::Approve),
+                    NOW
+                )
+                .await
+                .unwrap_err()
+        ),
+        "identity-proposal-closed"
+    );
+
+    // Refused by another adjudicator, then closed.
+    let refused = file_merge(&mut service, &first, "file-refused").await;
+    service
+        .refuse_identity_proposal(
+            &second,
+            decide("refuse", "merge", &refused, ProposalDecision::Refuse),
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        service
+            .read_authority()
+            .identity_proposal(&first, "merge", &refused, NOW)
+            .unwrap()
+            .state,
+        "refused"
+    );
+
+    // Approved once; a second approval (new key) is closed.
+    let approved = file_merge(&mut service, &first, "file-approved").await;
+    service
+        .approve_identity_proposal(
+            &second,
+            decide(
+                "approve-once",
+                "merge",
+                &approved,
+                ProposalDecision::Approve,
+            ),
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal_code(
+            service
+                .approve_identity_proposal(
+                    &second,
+                    decide(
+                        "approve-twice",
+                        "merge",
+                        &approved,
+                        ProposalDecision::Approve
+                    ),
+                    NOW
+                )
+                .await
+                .unwrap_err()
+        ),
+        "identity-proposal-closed"
+    );
+}
+
+#[tokio::test]
+async fn an_expired_proposal_cannot_be_decided() {
+    let mut service = two_adjudicators(InMemoryStore::new()).await;
+    let first = token(&mut service, FIRST).await;
+    let second = token(&mut service, SECOND).await;
+    merge_ready(&mut service, &first).await;
+    let id = file_merge(&mut service, &first, "file-expiring").await;
+    service
+        .commit(|owner| {
+            owner
+                .client_authority_mut()
+                .expire_identity_proposal_for_test(&id, NOW);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        service
+            .read_authority()
+            .identity_proposal(&second, "merge", &id, NOW)
+            .unwrap()
+            .state,
+        "expired"
+    );
+    for decision in [ProposalDecision::Approve, ProposalDecision::Refuse] {
+        let error = match decision {
+            ProposalDecision::Approve => service
+                .approve_identity_proposal(
+                    &second,
+                    decide("approve-expired", "merge", &id, decision),
+                    NOW,
+                )
+                .await
+                .map(|_| ())
+                .unwrap_err(),
+            _ => service
+                .refuse_identity_proposal(
+                    &second,
+                    decide("refuse-expired", "merge", &id, decision),
+                    NOW,
+                )
+                .await
+                .map(|_| ())
+                .unwrap_err(),
+        };
+        assert_eq!(refusal_code(error), "identity-proposal-expired");
+    }
+    // The case is free again once its proposal expired.
+    file_merge(&mut service, &first, "file-after-expiry").await;
+}
+
+#[tokio::test]
+async fn a_changed_precondition_refuses_approval_and_keeps_the_proposal_pending() {
+    let mut service = two_adjudicators(InMemoryStore::new()).await;
+    let first = token(&mut service, FIRST).await;
+    let second = token(&mut service, SECOND).await;
+    merge_ready(&mut service, &first).await;
+    let id = file_merge(&mut service, &first, "file-precondition").await;
+    // The duplicate's case is closed after proposing, so the frozen merge no longer applies.
+    service
+        .close_identity_resolution_case(
+            &first,
+            crate::consumer::CloseResolutionCaseCommand {
+                idempotency_key: key("close-bob"),
+                created_at_unix_seconds: NOW,
+                subject: "bob".to_owned(),
+                case: "case-7m1".to_owned(),
+                reason_class: "duplicate-dismissed".to_owned(),
+                operator_principal: String::new(),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let events = service.service().identity().events().len();
+    assert_eq!(
+        refusal_code(
+            service
+                .approve_identity_proposal(
+                    &second,
+                    decide("approve-stale", "merge", &id, ProposalDecision::Approve),
+                    NOW
+                )
+                .await
+                .unwrap_err()
+        ),
+        "identity-transition-refused"
+    );
+    // Nothing was journalled (not even the dual-control event) and the proposal stays pending.
+    assert_eq!(service.service().identity().events().len(), events);
+    assert_eq!(
+        service
+            .read_authority()
+            .identity_proposal(&second, "merge", &id, NOW)
+            .unwrap()
+            .state,
+        "pending"
+    );
+}
+
+#[tokio::test]
+async fn a_revoked_proposer_or_approver_cannot_complete_a_proposal() {
+    let mut service = two_adjudicators(InMemoryStore::new()).await;
+    let first = token(&mut service, FIRST).await;
+    let second = token(&mut service, SECOND).await;
+    merge_ready(&mut service, &first).await;
+    let id = file_merge(&mut service, &first, "file-revoked").await;
+
+    // The proposer is revoked after proposing and even rotated back in: not approvable.
+    service
+        .commit(|owner| owner.reconcile_adjudication_authorities(vec![adjudicator(SECOND)]))
+        .await
+        .unwrap();
+    let mut rotated = adjudicator((
+        "client-adjudicator-one-write-path",
+        "adjudicator-one-key-2",
+        29,
+    ));
+    rotated.registration.key_epoch = 2;
+    service
+        .commit(|owner| {
+            owner.reconcile_adjudication_authorities(vec![rotated.clone(), adjudicator(SECOND)])
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal_code(
+            service
+                .approve_identity_proposal(
+                    &second,
+                    decide(
+                        "approve-revoked-proposer",
+                        "merge",
+                        &id,
+                        ProposalDecision::Approve
+                    ),
+                    NOW
+                )
+                .await
+                .unwrap_err()
+        ),
+        "identity-proposal-closed"
+    );
+
+    // A disabled approver's token is refused before any proposal rule.
+    let fresh_first = token(
+        &mut service,
+        (
+            "client-adjudicator-one-write-path",
+            "adjudicator-one-key-2",
+            29,
+        ),
+    )
+    .await;
+    let other = service
+        .propose_identity_merge(&fresh_first, propose_merge("file-after-rotation"), NOW)
+        .await;
+    // The case still has an open (unapprovable) proposal, so a new one is refused; withdraw it.
+    assert_eq!(
+        refusal_code(other.unwrap_err()),
+        "identity-case-already-open"
+    );
+    service
+        .withdraw_identity_proposal(
+            &fresh_first,
+            decide("withdraw-old", "merge", &id, ProposalDecision::Withdraw),
+            NOW,
+        )
+        .await
+        .unwrap();
+    let next = file_merge(&mut service, &fresh_first, "file-next").await;
+    service
+        .commit(|owner| owner.reconcile_adjudication_authorities(vec![rotated]))
+        .await
+        .unwrap();
+    assert!(matches!(
+        service
+            .approve_identity_proposal(
+                &second,
+                decide(
+                    "approve-by-disabled",
+                    "merge",
+                    &next,
+                    ProposalDecision::Approve
+                ),
+                NOW
+            )
+            .await
+            .unwrap_err(),
+        ServiceError::ClientAuth(_)
+    ));
+    assert!(try_token(&mut service, SECOND).await.is_err());
+}
+
+#[tokio::test]
+async fn a_single_adjudicator_deployment_can_propose_but_never_approve() {
+    let mut service = seeded_with(InMemoryStore::new(), vec![adjudicator(FIRST)]).await;
+    let first = token(&mut service, FIRST).await;
+    merge_ready(&mut service, &first).await;
+    let id = file_merge(&mut service, &first, "file-single").await;
+    assert_eq!(
+        refusal_code(
+            service
+                .approve_identity_proposal(
+                    &first,
+                    decide("approve-single", "merge", &id, ProposalDecision::Approve),
+                    NOW
+                )
+                .await
+                .unwrap_err()
+        ),
+        "identity-proposal-self-approval"
+    );
+    // Management and consumer workloads hold no adjudication scope.
+    let manager = token(
+        &mut service,
+        (MANAGEMENT_CLIENT, MANAGEMENT_KEY, MANAGEMENT_SEED),
+    )
+    .await;
+    assert!(matches!(
+        service
+            .approve_identity_proposal(
+                &manager,
+                decide("approve-manager", "merge", &id, ProposalDecision::Approve),
+                NOW
+            )
+            .await
+            .unwrap_err(),
+        ServiceError::ClientAuth(ClientAuthError::InsufficientScope)
+    ));
+    assert!(matches!(
+        service
+            .propose_identity_merge(&manager, propose_merge("propose-manager"), NOW)
+            .await
+            .unwrap_err(),
+        ServiceError::ClientAuth(ClientAuthError::InsufficientScope)
+    ));
+    assert_eq!(
+        service
+            .read_authority()
+            .identity_proposal(&first, "merge", &id, NOW)
+            .unwrap()
+            .state,
+        "pending"
+    );
+}
+
+#[tokio::test]
+async fn proposal_writes_replay_exactly_and_refuse_a_changed_meaning() {
+    let mut service = two_adjudicators(InMemoryStore::new()).await;
+    let first = token(&mut service, FIRST).await;
+    let second = token(&mut service, SECOND).await;
+    merge_ready(&mut service, &first).await;
+    let filed = service
+        .propose_identity_merge(&first, propose_merge("replay-file"), NOW)
+        .await
+        .unwrap();
+    let replay = service
+        .propose_identity_merge(&first, propose_merge("replay-file"), NOW)
+        .await
+        .unwrap();
+    assert_eq!(replay.result_bytes, filed.result_bytes);
+    let mut changed = propose_merge("replay-file");
+    changed.reason_class = "different-evidence".to_owned();
+    assert_eq!(
+        refusal_code(
+            service
+                .propose_identity_merge(&first, changed, NOW)
+                .await
+                .unwrap_err()
+        ),
+        "idempotency-conflict"
+    );
+    let id = filed.result.0.proposal.proposal_id.clone();
+    let approved = service
+        .approve_identity_proposal(
+            &second,
+            decide("replay-approve", "merge", &id, ProposalDecision::Approve),
+            NOW,
+        )
+        .await
+        .unwrap();
+    let events = service.service().identity().events().len();
+    let again = service
+        .approve_identity_proposal(
+            &second,
+            decide("replay-approve", "merge", &id, ProposalDecision::Approve),
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert_eq!(again.result_bytes, approved.result_bytes);
+    assert_eq!(service.service().identity().events().len(), events);
+    let mut changed = decide("replay-approve", "merge", &id, ProposalDecision::Approve);
+    changed.reason_class = "another-reason".to_owned();
+    assert_eq!(
+        refusal_code(
+            service
+                .approve_identity_proposal(&second, changed, NOW)
+                .await
+                .unwrap_err()
+        ),
+        "idempotency-conflict"
+    );
+}
+
+#[tokio::test]
+async fn a_pending_proposal_survives_restart_and_is_approvable_after_it() {
+    let store = InMemoryStore::new();
+    let mut service = two_adjudicators(store.clone()).await;
+    let first = token(&mut service, FIRST).await;
+    merge_ready(&mut service, &first).await;
+    let id = file_merge(&mut service, &first, "file-restart").await;
+    drop(service);
+
+    let mut restarted = two_adjudicators(store).await;
+    let second = token(&mut restarted, SECOND).await;
+    let view = restarted
+        .read_authority()
+        .identity_proposal(&second, "merge", &id, NOW)
+        .unwrap();
+    assert_eq!(view.state, "pending");
+    assert_eq!(view.proposer_client_id, FIRST.0);
+    restarted
+        .approve_identity_proposal(
+            &second,
+            decide(
+                "approve-after-restart",
+                "merge",
+                &id,
+                ProposalDecision::Approve,
+            ),
+            NOW,
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn restore_refuses_a_tampered_or_incoherent_sealed_proposal() {
+    use crate::client_auth::{ClientAuthAuthority, ClientAuthState};
+    let mut service = two_adjudicators(InMemoryStore::new()).await;
+    let first = token(&mut service, FIRST).await;
+    merge_ready(&mut service, &first).await;
+    let id = file_merge(&mut service, &first, "file-tamper").await;
+    let sealed =
+        serde_json::to_value(service.service().core.client_authority().snapshot()).unwrap();
+    let restore = |value: &serde_json::Value| {
+        ClientAuthAuthority::restore(
+            serde_json::from_value::<ClientAuthState>(value.clone()).unwrap(),
+        )
+    };
+    assert!(restore(&sealed).is_ok());
+    let mut retargeted = sealed.clone();
+    retargeted["identity_proposals"][&id]["payload"]["payload"]["continuing"] =
+        serde_json::json!("mallory");
+    assert!(restore(&retargeted).is_err());
+    let mut foreign = sealed.clone();
+    foreign["identity_proposals"][&id]["proposer_client_id"] = serde_json::json!(MANAGEMENT_CLIENT);
+    assert!(restore(&foreign).is_err());
+    let mut longer = sealed.clone();
+    longer["identity_proposals"][&id]["expires_at_unix_seconds"] = serde_json::json!(u64::MAX);
+    assert!(restore(&longer).is_err());
+    let mut self_approved = sealed;
+    self_approved["identity_proposals"][&id]["decision"] = serde_json::json!({
+        "outcome": "approved",
+        "decided_by_client_id": FIRST.0,
+        "reason_class": "self",
+        "decided_at_unix_seconds": NOW,
+        "operation_id": "1".repeat(64),
+    });
+    assert!(restore(&self_approved).is_err());
+}
+
+/// Freeze `bob`'s control: `compromised` through the Phase B route, or `recovery-held`
+/// through the subject's own ceremony step (not exposed over HTTP), driven directly here.
+async fn freeze_bob(service: &mut PersistedService<InMemoryStore>, first: &str, frozen: &str) {
+    if frozen == "compromised" {
+        service
+            .compromise_identity_person(
+                first,
+                crate::consumer::CompromisePersonCommand {
+                    idempotency_key: key("compromise-bob"),
+                    created_at_unix_seconds: NOW,
+                    subject: "bob".to_owned(),
+                    reason_class: "account-takeover".to_owned(),
+                    operator_principal: String::new(),
+                },
+                NOW,
+            )
+            .await
+            .unwrap();
+    } else {
+        service
+            .commit(|owner| {
+                let controller = owner.bootstrap.grant(
+                    IdentityActorRole::SubjectController,
+                    ratahq_identity::domain::ActorRef::new("test-subject").unwrap(),
+                );
+                owner
+                    .touch_identity()
+                    .begin_recovery(&controller, &SubjectId::new("bob").unwrap())?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        service
+            .service()
+            .identity()
+            .person(&SubjectId::new("bob").unwrap())
+            .unwrap()
+            .control()
+            .as_token(),
+        frozen
+    );
+}
+
+/// High-risk recovery and compromise freeze merge and split (Recovery contract in
+/// knowledge/architecture/authentication-session-and-recovery.md). Frozen after proposing:
+/// the register refuses the approval, nothing is journalled, and the proposal stays pending.
+#[tokio::test]
+async fn a_frozen_person_refuses_merge_approval_and_the_proposal_stays_pending() {
+    for frozen in ["compromised", "recovery-held"] {
+        let mut service = two_adjudicators(InMemoryStore::new()).await;
+        let first = token(&mut service, FIRST).await;
+        let second = token(&mut service, SECOND).await;
+        merge_ready(&mut service, &first).await;
+        let id = file_merge(&mut service, &first, "file-frozen").await;
+        freeze_bob(&mut service, &first, frozen).await;
+        let events = service.service().identity().events().len();
+        assert_eq!(
+            refusal_code(
+                service
+                    .approve_identity_proposal(
+                        &second,
+                        decide("approve-frozen", "merge", &id, ProposalDecision::Approve),
+                        NOW,
+                    )
+                    .await
+                    .unwrap_err()
+            ),
+            "identity-transition-refused",
+            "{frozen}"
+        );
+        assert_eq!(service.service().identity().events().len(), events);
+        assert_eq!(
+            service
+                .read_authority()
+                .identity_proposal(&second, "merge", &id, NOW)
+                .unwrap()
+                .state,
+            "pending"
+        );
+    }
+}
+
+/// Frozen before proposing: the cheap propose-time check refuses the proposal itself.
+#[tokio::test]
+async fn a_frozen_person_cannot_be_proposed_for_merge() {
+    for frozen in ["compromised", "recovery-held"] {
+        let mut service = two_adjudicators(InMemoryStore::new()).await;
+        let first = token(&mut service, FIRST).await;
+        merge_ready(&mut service, &first).await;
+        freeze_bob(&mut service, &first, frozen).await;
+        assert_eq!(
+            refusal_code(
+                service
+                    .propose_identity_merge(&first, propose_merge("propose-frozen"), NOW)
+                    .await
+                    .unwrap_err()
+            ),
+            "identity-transition-refused",
+            "{frozen}"
+        );
+    }
+}
+
+/// A split is frozen the same way, at propose time and at approval.
+#[tokio::test]
+async fn a_frozen_person_refuses_a_split_at_proposal_and_at_approval() {
+    let mut service = two_adjudicators(InMemoryStore::new()).await;
+    let first = token(&mut service, FIRST).await;
+    let second = token(&mut service, SECOND).await;
+    merge_ready(&mut service, &first).await;
+    let merge_id = file_merge(&mut service, &first, "file-split-frozen").await;
+    let record = service
+        .approve_identity_proposal(
+            &second,
+            decide(
+                "approve-merge",
+                "merge",
+                &merge_id,
+                ProposalDecision::Approve,
+            ),
+            NOW,
+        )
+        .await
+        .unwrap()
+        .result
+        .0
+        .merge_record
+        .unwrap();
+    let split_command = |label: &str| ProposeSplitCommand {
+        idempotency_key: key(label),
+        created_at_unix_seconds: NOW,
+        case: "case-7s1".to_owned(),
+        merge_case: "case-7m1".to_owned(),
+        assignments: record
+            .memberships
+            .iter()
+            .map(|merged| {
+                let subject = merged.origin_subject.clone();
+                let assignment = if subject.as_str() == "alice" {
+                    SplitAssignment::RemainsWith { subject }
+                } else {
+                    SplitAssignment::AssignTo { subject }
+                };
+                (merged.origin_membership.to_string(), assignment)
+            })
+            .collect(),
+        reason_class: "erroneous-merge".to_owned(),
+        operator_principal: String::new(),
+    };
+    let split_id = service
+        .propose_identity_split(&second, split_command("split-before-freeze"), NOW)
+        .await
+        .unwrap()
+        .result
+        .0
+        .proposal
+        .proposal_id;
+    // Alice (the continuing person) enters recovery after the split was proposed.
+    service
+        .commit(|owner| {
+            let controller = owner.bootstrap.grant(
+                IdentityActorRole::SubjectController,
+                ratahq_identity::domain::ActorRef::new("test-subject").unwrap(),
+            );
+            owner
+                .touch_identity()
+                .begin_recovery(&controller, &SubjectId::new("alice").unwrap())?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal_code(
+            service
+                .approve_identity_proposal(
+                    &first,
+                    decide(
+                        "approve-split-frozen",
+                        "split",
+                        &split_id,
+                        ProposalDecision::Approve
+                    ),
+                    NOW,
+                )
+                .await
+                .unwrap_err()
+        ),
+        "identity-transition-refused"
+    );
+    assert_eq!(
+        service
+            .read_authority()
+            .identity_proposal(&first, "split", &split_id, NOW)
+            .unwrap()
+            .state,
+        "pending"
+    );
+    // With the earlier split still open its case is taken; withdraw it, then a new proposal is
+    // refused at propose time.
+    service
+        .withdraw_identity_proposal(
+            &second,
+            decide(
+                "withdraw-split",
+                "split",
+                &split_id,
+                ProposalDecision::Withdraw,
+            ),
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal_code(
+            service
+                .propose_identity_split(&second, split_command("split-after-freeze"), NOW)
+                .await
+                .unwrap_err()
+        ),
+        "identity-transition-refused"
+    );
+}
+
+#[tokio::test]
+async fn the_adjudicator_set_reconciles_each_member_and_refuses_duplicates() {
+    let mut service = two_adjudicators(InMemoryStore::new()).await;
+    // Dropping one member disables only that one.
+    service
+        .commit(|owner| owner.reconcile_adjudication_authorities(vec![adjudicator(FIRST)]))
+        .await
+        .unwrap();
+    let authority = service.service().core.client_authority();
+    assert!(authority.registration(FIRST.0).unwrap().enabled);
+    assert!(!authority.registration(SECOND.0).unwrap().enabled);
+    assert!(try_token(&mut service, SECOND).await.is_err());
+    assert!(try_token(&mut service, FIRST).await.is_ok());
+    // Duplicate ids or keys inside one configured set refuse startup.
+    let mut same_key = adjudicator(("client-adjudicator-three-write-path", "three-key", 30));
+    same_key.registration.verifying_key = signing_key(FIRST.2).verifying_key().to_bytes();
+    for set in [
+        vec![adjudicator(FIRST), adjudicator(FIRST)],
+        vec![adjudicator(FIRST), same_key],
+    ] {
+        assert!(
+            service
+                .commit(|owner| owner.reconcile_adjudication_authorities(set))
+                .await
+                .is_err()
+        );
+    }
+}
+
+/// One proposer cannot fill the global bound: at its own cap the other adjudicator still files.
+#[tokio::test]
+async fn one_adjudicator_at_its_open_proposal_cap_does_not_lock_out_the_other() {
+    let mut service = two_adjudicators(InMemoryStore::new()).await;
+    let first = token(&mut service, FIRST).await;
+    let second = token(&mut service, SECOND).await;
+    merge_ready(&mut service, &first).await;
+    let merge_id = file_merge(&mut service, &first, "cap-merge").await;
+    let record = service
+        .approve_identity_proposal(
+            &second,
+            decide("cap-approve", "merge", &merge_id, ProposalDecision::Approve),
+            NOW,
+        )
+        .await
+        .unwrap()
+        .result
+        .0
+        .merge_record
+        .unwrap();
+    let membership = record.memberships[0].origin_membership.to_string();
+    let split = |label: &str, case: &str| ProposeSplitCommand {
+        idempotency_key: key(label),
+        created_at_unix_seconds: NOW,
+        case: case.to_owned(),
+        merge_case: "case-7m1".to_owned(),
+        assignments: BTreeMap::from([(membership.clone(), SplitAssignment::Ambiguous)]),
+        reason_class: "erroneous-merge".to_owned(),
+        operator_principal: String::new(),
+    };
+    let cap = crate::client_auth::MAX_OPEN_IDENTITY_PROPOSALS_PER_PROPOSER;
+    for index in 0..cap {
+        service
+            .propose_identity_split(
+                &first,
+                split(&format!("cap-{index}"), &format!("case-c{index}")),
+                NOW,
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        refusal_code(
+            service
+                .propose_identity_split(&first, split("cap-over", "case-cover"), NOW)
+                .await
+                .unwrap_err()
+        ),
+        "identity-proposal-capacity-exhausted"
+    );
+    service
+        .propose_identity_split(&second, split("cap-other", "case-cother"), NOW)
+        .await
+        .unwrap();
+}
+
+/// A rotated-away or disabled adjudicator key is remembered and never reused by any client.
+#[tokio::test]
+async fn retired_adjudicator_keys_are_never_reused_by_any_client() {
+    let mut service = two_adjudicators(InMemoryStore::new()).await;
+    // Rotate the first adjudicator away from its key, and disable the second.
+    let mut rotated = adjudicator((
+        "client-adjudicator-one-write-path",
+        "adjudicator-one-key-2",
+        29,
+    ));
+    rotated.registration.key_epoch = 2;
+    service
+        .commit(|owner| owner.reconcile_adjudication_authorities(vec![rotated.clone()]))
+        .await
+        .unwrap();
+    for retired_seed in [FIRST.2, SECOND.2] {
+        let retired = signing_key(retired_seed).verifying_key().to_bytes();
+        assert!(
+            service
+                .service()
+                .core
+                .client_authority()
+                .is_retired_adjudicator_key(&retired)
+        );
+        // A new adjudicator may not take a retired key.
+        let mut third = adjudicator(("client-adjudicator-three-write-path", "three-key", 30));
+        third.registration.verifying_key = retired;
+        assert!(
+            service
+                .commit(
+                    |owner| owner.reconcile_adjudication_authorities(vec![rotated.clone(), third])
+                )
+                .await
+                .is_err()
+        );
+        // Nor may an ordinary registration.
+        let ordinary = RegisteredWorkloadClient {
+            client_id: "client-ordinary".to_owned(),
+            token_endpoint_audience: "https://api.ratahq.test/v1/token".to_owned(),
+            key_id: "ordinary-key".to_owned(),
+            verifying_key: retired,
+            enabled: true,
+            client_epoch: 1,
+            key_epoch: 1,
+            workload_id: "workload-ordinary".to_owned(),
+            application_id: "application-ordinary".to_owned(),
+            tenant_id: "tenant-management".to_owned(),
+            environment: "production".to_owned(),
+            credential_reference: "credential-ordinary".to_owned(),
+        };
+        let grant = WorkloadGrant {
+            client_id: "client-ordinary".to_owned(),
+            workload_id: "workload-ordinary".to_owned(),
+            application_id: "application-ordinary".to_owned(),
+            tenant_id: "tenant-management".to_owned(),
+            environment: "production".to_owned(),
+            audience: "ratahq-consumer-api".to_owned(),
+            purpose: "trust-computation".to_owned(),
+            scopes: vec!["trust-submit".to_owned()],
+            mandate_epoch: 1,
+            grant_epoch: 1,
+            policy_root_epoch: 1,
+            expires_at: 3_000,
+        };
+        assert!(matches!(
+            service
+                .commit(|owner| {
+                    owner
+                        .client_authority_mut()
+                        .register(ordinary, grant)
+                        .map_err(ServiceError::from)
+                })
+                .await,
+            Err(ServiceError::ClientAuth(
+                ClientAuthError::RegistrationConflict
+            ))
+        ));
+    }
+    // The management client cannot rotate a client onto a retired key either.
+    let manager = token(
+        &mut service,
+        (MANAGEMENT_CLIENT, MANAGEMENT_KEY, MANAGEMENT_SEED),
+    )
+    .await;
+    let onboarded = service
+        .onboard_workload(
+            &manager,
+            crate::consumer::ManagementOnboardingCommand {
+                idempotency_key: key("onboard-consumer"),
+                created_at_unix_seconds: NOW,
+                application_id: CONSUMER_APPLICATION.to_owned(),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let rotation = |label: &str, seed: u8| crate::consumer::ClientLifecycleCommand {
+        idempotency_key: key(label),
+        created_at_unix_seconds: NOW,
+        client_id: onboarded.result.client_id.clone(),
+        expected_client_epoch: 1,
+        expected_key_epoch: 1,
+        expected_grant_epoch: 1,
+        action: crate::consumer::ClientLifecycleAction::RotateKey {
+            key_id: "consumer-key-2".to_owned(),
+            verifying_key: signing_key(seed).verifying_key().to_bytes(),
+        },
+    };
+    assert!(matches!(
+        service
+            .manage_client_lifecycle(&manager, rotation("rotate-retired", FIRST.2), NOW)
+            .await
+            .unwrap_err(),
+        ServiceError::ClientAuth(ClientAuthError::RegistrationConflict)
+    ));
+    // The same rotation to a fresh key succeeds, so the refusal is the retirement.
+    service
+        .manage_client_lifecycle(&manager, rotation("rotate-fresh", 41), NOW)
+        .await
+        .unwrap();
+    // The set is sealed and restored; a restore that makes a retired key live refuses.
+    use crate::client_auth::{ClientAuthAuthority, ClientAuthState};
+    let sealed =
+        serde_json::to_value(service.service().core.client_authority().snapshot()).unwrap();
+    assert_eq!(
+        sealed["retired_adjudicator_keys"].as_array().unwrap().len(),
+        2
+    );
+    let restored = ClientAuthAuthority::restore(
+        serde_json::from_value::<ClientAuthState>(sealed.clone()).unwrap(),
+    )
+    .unwrap();
+    assert!(restored.is_retired_adjudicator_key(&signing_key(FIRST.2).verifying_key().to_bytes()));
+    let mut live = sealed;
+    live["retired_adjudicator_keys"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::to_value(signing_key(29).verifying_key().to_bytes()).unwrap());
+    assert!(
+        ClientAuthAuthority::restore(serde_json::from_value::<ClientAuthState>(live).unwrap())
+            .is_err()
+    );
+    // A state that never retired a key seals without the field.
+    let plain = seeded_with(InMemoryStore::new(), vec![adjudicator(FIRST)]).await;
+    let plain = serde_json::to_value(plain.service().core.client_authority().snapshot()).unwrap();
+    assert!(plain.get("retired_adjudicator_keys").is_none());
+}
+
+/// A decision may bind to the reviewed payload digest: absent is accepted, a match applies, a
+/// mismatch is refused and leaves the proposal pending. The digest is part of the fingerprint.
+#[tokio::test]
+async fn a_decision_can_bind_to_the_reviewed_payload_digest() {
+    let mut service = two_adjudicators(InMemoryStore::new()).await;
+    let first = token(&mut service, FIRST).await;
+    let second = token(&mut service, SECOND).await;
+    merge_ready(&mut service, &first).await;
+    let id = file_merge(&mut service, &first, "digest-file").await;
+    let digest = service
+        .read_authority()
+        .identity_proposal(&second, "merge", &id, NOW)
+        .unwrap()
+        .payload_digest;
+    let with = |label: &str, expected: Option<String>| {
+        let mut command = decide(label, "merge", &id, ProposalDecision::Approve);
+        command.expected_payload_digest = expected;
+        command
+    };
+    assert_eq!(
+        refusal_code(
+            service
+                .approve_identity_proposal(
+                    &second,
+                    with("digest-wrong", Some(format!("sha256:{}", "0".repeat(64)))),
+                    NOW
+                )
+                .await
+                .unwrap_err()
+        ),
+        "identity-proposal-digest-mismatch"
+    );
+    assert_eq!(
+        service
+            .read_authority()
+            .identity_proposal(&second, "merge", &id, NOW)
+            .unwrap()
+            .state,
+        "pending"
+    );
+    assert_eq!(
+        refusal_code(
+            service
+                .approve_identity_proposal(
+                    &second,
+                    with("digest-malformed", Some("sha256:XYZ".to_owned())),
+                    NOW
+                )
+                .await
+                .unwrap_err()
+        ),
+        "malformed-request"
+    );
+    let approved = service
+        .approve_identity_proposal(&second, with("digest-match", Some(digest.clone())), NOW)
+        .await
+        .unwrap();
+    assert_eq!(approved.result.0.proposal.state, "approved");
+    // Same key, different digest field: a different meaning.
+    assert_eq!(
+        refusal_code(
+            service
+                .approve_identity_proposal(&second, with("digest-match", None), NOW)
+                .await
+                .unwrap_err()
+        ),
+        "idempotency-conflict"
+    );
+}
+
+/// No client may take a key an adjudicator currently holds (enabled or not): otherwise a
+/// management rotation could make revoking that adjudicator retire a live ordinary key.
+#[tokio::test]
+async fn no_client_may_take_a_key_an_adjudicator_currently_holds() {
+    let mut service = two_adjudicators(InMemoryStore::new()).await;
+    let manager = token(
+        &mut service,
+        (MANAGEMENT_CLIENT, MANAGEMENT_KEY, MANAGEMENT_SEED),
+    )
+    .await;
+    let consumer = service
+        .onboard_workload(
+            &manager,
+            crate::consumer::ManagementOnboardingCommand {
+                idempotency_key: key("onboard-live-key"),
+                created_at_unix_seconds: NOW,
+                application_id: CONSUMER_APPLICATION.to_owned(),
+            },
+            NOW,
+        )
+        .await
+        .unwrap()
+        .result
+        .client_id;
+    let rotation = |label: &str, seed: u8| crate::consumer::ClientLifecycleCommand {
+        idempotency_key: key(label),
+        created_at_unix_seconds: NOW,
+        client_id: consumer.clone(),
+        expected_client_epoch: 1,
+        expected_key_epoch: 1,
+        expected_grant_epoch: 1,
+        action: crate::consumer::ClientLifecycleAction::RotateKey {
+            key_id: "consumer-key-2".to_owned(),
+            verifying_key: signing_key(seed).verifying_key().to_bytes(),
+        },
+    };
+    // Management rotation onto a live adjudicator key is refused.
+    assert!(matches!(
+        service
+            .manage_client_lifecycle(&manager, rotation("rotate-onto-live", FIRST.2), NOW)
+            .await
+            .unwrap_err(),
+        ServiceError::ClientAuth(ClientAuthError::RegistrationConflict)
+    ));
+    // An ordinary registration with a live adjudicator key is refused; the same registration
+    // with a fresh key is accepted, and re-registering it identically stays idempotent.
+    let ordinary = |seed: u8| RegisteredWorkloadClient {
+        client_id: "client-ordinary-live".to_owned(),
+        token_endpoint_audience: "https://api.ratahq.test/v1/token".to_owned(),
+        key_id: "ordinary-key".to_owned(),
+        verifying_key: signing_key(seed).verifying_key().to_bytes(),
+        enabled: true,
+        client_epoch: 1,
+        key_epoch: 1,
+        workload_id: "workload-ordinary-live".to_owned(),
+        application_id: "application-ordinary-live".to_owned(),
+        tenant_id: "tenant-management".to_owned(),
+        environment: "production".to_owned(),
+        credential_reference: "credential-ordinary-live".to_owned(),
+    };
+    let grant = WorkloadGrant {
+        client_id: "client-ordinary-live".to_owned(),
+        workload_id: "workload-ordinary-live".to_owned(),
+        application_id: "application-ordinary-live".to_owned(),
+        tenant_id: "tenant-management".to_owned(),
+        environment: "production".to_owned(),
+        audience: "ratahq-consumer-api".to_owned(),
+        purpose: "trust-computation".to_owned(),
+        scopes: vec!["trust-submit".to_owned()],
+        mandate_epoch: 1,
+        grant_epoch: 1,
+        policy_root_epoch: 1,
+        expires_at: 3_000,
+    };
+    let register = |registration: RegisteredWorkloadClient, grant: WorkloadGrant| {
+        move |owner: &mut RataHqService| {
+            owner
+                .client_authority_mut()
+                .register(registration, grant)
+                .map_err(ServiceError::from)
+        }
+    };
+    assert!(matches!(
+        service
+            .commit(register(ordinary(SECOND.2), grant.clone()))
+            .await,
+        Err(ServiceError::ClientAuth(
+            ClientAuthError::RegistrationConflict
+        ))
+    ));
+    service
+        .commit(register(ordinary(42), grant.clone()))
+        .await
+        .unwrap();
+    service
+        .commit(register(ordinary(42), grant.clone()))
+        .await
+        .unwrap();
+    // A disabled adjudicator still holds its key: it stays unavailable (and is now retired).
+    service
+        .commit(|owner| owner.reconcile_adjudication_authorities(vec![adjudicator(FIRST)]))
+        .await
+        .unwrap();
+    assert!(matches!(
+        service
+            .manage_client_lifecycle(&manager, rotation("rotate-onto-disabled", SECOND.2), NOW)
+            .await
+            .unwrap_err(),
+        ServiceError::ClientAuth(ClientAuthError::RegistrationConflict)
+    ));
+    // The consumer can still rotate to a fresh key.
+    service
+        .manage_client_lifecycle(&manager, rotation("rotate-fresh-live", 43), NOW)
+        .await
+        .unwrap();
+}

@@ -95,6 +95,11 @@ def main(root: pathlib.Path) -> None:
         "identity-adjudication-request": "identity-adjudication-request.schema.json",
         "identity-adjudication-operation-response": "identity-adjudication-operation-response.schema.json",
         "identity-person-state-response": "identity-person-state-response.schema.json",
+        "identity-merge-proposal-request": "identity-merge-proposal-request.schema.json",
+        "identity-split-proposal-request": "identity-split-proposal-request.schema.json",
+        "identity-proposal-response": "identity-proposal-response.schema.json",
+        "identity-proposal-operation-response": "identity-proposal-operation-response.schema.json",
+        "identity-proposal-decision-request": "identity-proposal-decision-request.schema.json",
     }
 
     def max_utf8_bytes(validator: Any, maximum: int, instance: Any, schema: Any) -> Iterator[Any]:

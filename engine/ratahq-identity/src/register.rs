@@ -60,6 +60,7 @@ use crate::{
 // `IdentityRegister` inherent methods, defined in the sibling module.
 #[path = "register_merge.rs"]
 mod merge;
+pub use merge::DualControlApproval;
 #[path = "register_recovery.rs"]
 mod recovery;
 
@@ -3864,6 +3865,53 @@ mod tests {
     // -------------------------------------------------------------------------------
 
     #[test]
+    fn a_dual_control_approval_is_journalled_and_refuses_self_approval() {
+        let mut register = register();
+        let proposer = ActorRef::new("proposer-1").unwrap();
+        let approval = crate::DualControlApproval {
+            proposal: "proposal-1",
+            action: "merge",
+            case: &case("case-dual-1"),
+            proposer: &proposer,
+            proposer_reason_class: "same-human-evidence",
+        };
+        let before = register.events().len();
+        // The proposer itself cannot approve, and a non-adjudicator role is refused.
+        let own = test_bootstrap().grant(IdentityActorRole::IdentityAdjudicator, proposer.clone());
+        assert!(matches!(
+            register
+                .record_dual_control_approval(&own, approval, "concurs")
+                .unwrap_err(),
+            IdentityError::AuthorityInsufficient { .. }
+        ));
+        assert!(matches!(
+            register
+                .record_dual_control_approval(&policy(), approval, "concurs")
+                .unwrap_err(),
+            IdentityError::AuthorityInsufficient { .. }
+        ));
+        assert_eq!(register.events().len(), before);
+        register
+            .record_dual_control_approval(&adjudicator(), approval, "second-review-concurs")
+            .unwrap();
+        let event = register.events().last().unwrap();
+        assert_eq!(
+            event.kind,
+            IdentityEventKind::DualControlApproved {
+                proposal: "proposal-1".to_owned(),
+                action: "merge".to_owned(),
+                case: case("case-dual-1"),
+                proposer,
+                proposer_reason_class: "same-human-evidence".to_owned(),
+            }
+        );
+        assert_eq!(event.actor.actor_ref.as_str(), TEST_ACTOR_REF);
+        assert_eq!(event.reason_class, "second-review-concurs");
+        let encoded = serde_json::to_value(event).unwrap();
+        assert_eq!(encoded["kind"]["kind"], "dual-control-approved");
+    }
+
+    #[test]
     fn a_second_compromise_of_a_compromised_person_is_refused_without_effect() {
         let mut register = register();
         settled_person(&mut register, "alice", APP_A, "user-1");
@@ -4071,6 +4119,77 @@ mod tests {
                 },
             )
             .unwrap()
+    }
+
+    #[test]
+    fn merge_and_split_refuse_a_compromised_or_recovery_held_person() {
+        let authorization = || MergeAuthorization {
+            case: case("case-merge"),
+            continuing: subject("alice"),
+            duplicate: subject("alias"),
+            rebind: BTreeSet::new(),
+        };
+        // Either person compromised or recovery-held freezes the merge, with no effect.
+        for (who, frozen) in [
+            ("alice", "compromised"),
+            ("alias", "compromised"),
+            ("alice", "recovery-held"),
+            ("alias", "recovery-held"),
+        ] {
+            let (mut register, ..) = merge_fixture();
+            if frozen == "compromised" {
+                register
+                    .record_compromise(&adjudicator(), &subject(who), "account-takeover")
+                    .unwrap();
+            } else {
+                register
+                    .begin_recovery(&controller(), &subject(who))
+                    .unwrap();
+            }
+            let before = (*register).clone();
+            assert!(
+                matches!(
+                    register.merge_persons(&adjudicator(), authorization()).unwrap_err(),
+                    IdentityError::ControlNotCurrent { control, .. } if control == frozen
+                ),
+                "{who} {frozen}"
+            );
+            assert_whole_state_eq(&register, &before);
+        }
+
+        // A split of an applied merge is frozen the same way.
+        let (mut register, _alice_a, alice_b, alias_b) = merge_fixture();
+        merge(&mut register, BTreeSet::new());
+        register
+            .begin_recovery(&controller(), &subject("alice"))
+            .unwrap();
+        let before = (*register).clone();
+        let split = SplitAuthorization {
+            case: case("case-split"),
+            merge_case: case("case-merge"),
+            assignments: BTreeMap::from([
+                (
+                    alias_b,
+                    SplitAssignment::AssignTo {
+                        subject: subject("alias"),
+                    },
+                ),
+                (
+                    alice_b,
+                    SplitAssignment::RemainsWith {
+                        subject: subject("alice"),
+                    },
+                ),
+            ]),
+        };
+        assert!(matches!(
+            register.split_merge(&adjudicator(), split).unwrap_err(),
+            IdentityError::ControlNotCurrent {
+                control: "recovery-held",
+                ..
+            }
+        ));
+        assert_whole_state_eq(&register, &before);
     }
 
     #[test]

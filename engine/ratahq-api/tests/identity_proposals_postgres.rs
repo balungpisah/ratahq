@@ -1,0 +1,801 @@
+//! Real-PostgreSQL persistence of Phase C dual-control proposals: a pending proposal is sealed
+//! into the PostgreSQL service snapshot, survives a restart from the same database, and is
+//! approvable after it. Requires RATAHQ_TEST_DATABASE_URL (run by postgres-gate.sh); it never
+//! skips. The harness is shared in shape with identity_proposals_http.rs.
+//! Phase A doc kept for context: HTTP tests for the Phase A identity adjudication routes
+//! (`docs/plans/identity-adjudication-api.md`): only the separately provisioned adjudicator
+//! client (`identity-adjudication` scope) may call them, writes are exactly-once under one
+//! `Idempotency-Key` header, and each identity refusal carries its registered problem code.
+#![allow(clippy::unwrap_used, clippy::expect_used, dead_code)]
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    Router,
+    body::Body,
+    http::{Request, StatusCode, header},
+};
+use ed25519_dalek::{Signer, SigningKey};
+use ratahq_api::consumer::{ConsumerAppState, consumer_router};
+use ratahq_engine::{
+    AdmissionPolicySet, AuthorityGroup, AuthorityGroupId, AuthorityPolicy, ControllerId,
+    EvidenceEpochId, FirstPartyControlRoster, IssuerId, OperatorPrincipal, PolicyScopeId,
+    SubjectId,
+};
+use ratahq_identity::HandleDerivationKey;
+use ratahq_service::{
+    ADJUDICATION_SCOPE, ApplicationActivationDecision, ApprovedConsumerPackage,
+    IdentityMembershipProvisioning, InitialAdjudicationAuthority, InitialManagementAuthority,
+    LocalGenesisApproval, PersistedService, ServiceConfig,
+    client_auth::{RegisteredWorkloadClient, RetentionPolicy, WorkloadGrant},
+    custody::CustodyMaterial,
+    service::InstanceId,
+};
+use ratahq_store::InMemoryStore;
+use ratahq_tenancy::{
+    GenesisDeploymentId, GenesisIdentity, GenesisRegistryPlan,
+    domain::{
+        ApplicationId, ApplicationLifecycleState, ApprovalReference, AssuranceTierId, AttemptId,
+        ConsequenceClass, CredentialReference, Environment, IntegrationCapabilityId,
+        OperatorReference, PolicyVersion, QuotaClass, QuotaProfileId, ResidencyProfileId, TenantId,
+        TenantKind, TransitionReason, UnixSeconds,
+    },
+    lifecycle::RecordedApprovals,
+    record::{
+        ApplicationRecord, ApplicationRecordWire, DisplayMetadata, DisplayMetadataWire,
+        QuotaProfile, QuotaProfileWire, TenantRecord, TenantRecordWire,
+    },
+};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+const OPERATOR: &str = "operator-http-consumer";
+const TENANT: &str = "tenant-http-management";
+const MANAGEMENT_APPLICATION: &str = "application-http-management";
+const MANAGEMENT_CLIENT: &str = "client-http-management";
+const TOKEN_AUDIENCE: &str = "https://api.ratahq.test/api/v1/token";
+static JTI_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn signing_key(byte: u8) -> SigningKey {
+    SigningKey::from_bytes(&[byte; 32])
+}
+
+fn quota() -> QuotaProfile {
+    QuotaProfile::new(QuotaProfileWire {
+        profile: QuotaProfileId::new("quota-http-v1").unwrap(),
+        ceilings: QuotaClass::ALL
+            .into_iter()
+            .map(|class| (class, 100))
+            .collect(),
+    })
+    .unwrap()
+}
+
+fn application_wire(application: &str, tenant: &str, credential: &str) -> ApplicationRecordWire {
+    ApplicationRecordWire {
+        application: ApplicationId::new(application).unwrap(),
+        owning_tenant: TenantId::new(tenant).unwrap(),
+        environment: Environment::Production,
+        display: DisplayMetadata::new(DisplayMetadataWire {
+            display_name: "HTTP consumer application".to_owned(),
+            description: String::new(),
+        })
+        .unwrap(),
+        verified_operator: OperatorReference::new("operator-http-custodian").unwrap(),
+        accountable_contacts: BTreeSet::new(),
+        declared_endpoints: BTreeSet::new(),
+        declared_capabilities: BTreeSet::from([
+            IntegrationCapabilityId::new("trust-submit").unwrap()
+        ]),
+        consequence_ceiling: ConsequenceClass::Ordinary,
+        quota_profile: quota(),
+        residency_profile: ResidencyProfileId::new("global").unwrap(),
+        assurance_tier: AssuranceTierId::new("tier-one").unwrap(),
+        effective_policy_version: PolicyVersion(1),
+        lifecycle_state: ApplicationLifecycleState::Proposed,
+        credential_references: BTreeSet::from([CredentialReference::new(credential).unwrap()]),
+        predecessor: None,
+    }
+}
+
+fn tenant_wire(at: u64) -> TenantRecordWire {
+    TenantRecordWire {
+        tenant: TenantId::new(TENANT).unwrap(),
+        kind: TenantKind::Ordinary,
+        display: DisplayMetadata::new(DisplayMetadataWire {
+            display_name: "HTTP management tenant".to_owned(),
+            description: String::new(),
+        })
+        .unwrap(),
+        accountable_operator: OperatorReference::new("operator-http-custodian").unwrap(),
+        created_at: UnixSeconds(at),
+    }
+}
+
+fn genesis_plan(at: u64) -> GenesisRegistryPlan {
+    let credential = CredentialReference::new("credential-http-management").unwrap();
+    let tenant = TenantRecord::new(tenant_wire(at)).unwrap();
+    let application = ApplicationRecord::new(application_wire(
+        MANAGEMENT_APPLICATION,
+        TENANT,
+        credential.as_str(),
+    ))
+    .unwrap();
+    GenesisRegistryPlan::new(
+        GenesisDeploymentId::new("deployment-http-consumer").unwrap(),
+        GenesisIdentity::new("identity-http-consumer").unwrap(),
+        tenant,
+        application,
+        credential,
+        None,
+        UnixSeconds(at + 10_000),
+    )
+    .unwrap()
+}
+
+fn config(at: u64) -> ServiceConfig {
+    ServiceConfig {
+        operator: OperatorPrincipal::new(OPERATOR).unwrap(),
+        instance_id: InstanceId::new("instance-http-consumer").unwrap(),
+        local_genesis_approval: Some(
+            LocalGenesisApproval::new(
+                AttemptId::new("attempt-http-consumer").unwrap(),
+                &genesis_plan(at),
+            )
+            .unwrap(),
+        ),
+        handle_key: HandleDerivationKey::new("http-consumer-handle-key").unwrap(),
+        custody: CustodyMaterial {
+            identity_snapshot: [101; 32],
+            history_cursor_secret: [104; 32],
+            state_binding: [105; 32],
+            registry_snapshot: [106; 32],
+            evidence: ratahq_service::EvidenceCustodyMaterial::default(),
+        },
+        contextual_evidence: ratahq_service::ContextualEvidenceCatalog::default(),
+    }
+}
+
+fn roster() -> FirstPartyControlRoster {
+    FirstPartyControlRoster {
+        operator_principal: OperatorPrincipal::new(OPERATOR).unwrap(),
+        entries: BTreeMap::from([
+            (
+                SubjectId::new("alice").unwrap(),
+                ControllerId::new("alice-owner").unwrap(),
+            ),
+            (
+                SubjectId::new("bob").unwrap(),
+                ControllerId::new("bob-owner").unwrap(),
+            ),
+        ]),
+    }
+}
+
+fn admission_policies() -> AdmissionPolicySet {
+    let issuer_key = signing_key(31).verifying_key();
+    let issuer = IssuerId::new("issuer-http-control").unwrap();
+    let group = AuthorityGroupId::new("authority-http-one").unwrap();
+    let policies = ["alice", "bob"]
+        .into_iter()
+        .map(|subject| {
+            let subject = SubjectId::new(subject).unwrap();
+            let policy = AuthorityPolicy::new(
+                OperatorPrincipal::new(OPERATOR).unwrap(),
+                subject.clone(),
+                EvidenceEpochId::new("evidence-http-v1").unwrap(),
+                PolicyScopeId::new("policy-http-v1").unwrap(),
+                BTreeMap::from([(
+                    group.clone(),
+                    AuthorityGroup {
+                        members: BTreeMap::from([(
+                            issuer.clone(),
+                            issuer_key
+                                .as_bytes()
+                                .iter()
+                                .map(|byte| format!("{byte:02x}"))
+                                .collect(),
+                        )]),
+                    },
+                )]),
+                1,
+            )
+            .unwrap();
+            (subject, policy)
+        })
+        .collect();
+    AdmissionPolicySet::new(policies).unwrap()
+}
+
+fn initial_authority(at: u64) -> InitialManagementAuthority {
+    InitialManagementAuthority {
+        registration: RegisteredWorkloadClient {
+            client_id: MANAGEMENT_CLIENT.to_owned(),
+            token_endpoint_audience: TOKEN_AUDIENCE.to_owned(),
+            key_id: "management-http-key".to_owned(),
+            verifying_key: signing_key(11).verifying_key().to_bytes(),
+            enabled: true,
+            client_epoch: 1,
+            key_epoch: 1,
+            workload_id: "workload-http-management".to_owned(),
+            application_id: MANAGEMENT_APPLICATION.to_owned(),
+            tenant_id: TENANT.to_owned(),
+            environment: "production".to_owned(),
+            credential_reference: "credential-http-management".to_owned(),
+        },
+        grant: WorkloadGrant {
+            client_id: MANAGEMENT_CLIENT.to_owned(),
+            workload_id: "workload-http-management".to_owned(),
+            application_id: MANAGEMENT_APPLICATION.to_owned(),
+            tenant_id: TENANT.to_owned(),
+            environment: "production".to_owned(),
+            audience: "ratahq-consumer-api".to_owned(),
+            purpose: "consumer-management".to_owned(),
+            scopes: vec!["management-onboard".to_owned()],
+            mandate_epoch: 1,
+            grant_epoch: 1,
+            policy_root_epoch: 1,
+            expires_at: at + 3_600,
+        },
+        approved_packages: vec![ApprovedConsumerPackage {
+            tenant_template: tenant_wire(at),
+            application_template: application_wire(
+                "application-http-consumer",
+                TENANT,
+                "credential-http-consumer",
+            ),
+            registration: RegisteredWorkloadClient {
+                client_id: "client-http-consumer".to_owned(),
+                token_endpoint_audience: TOKEN_AUDIENCE.to_owned(),
+                key_id: "consumer-http-key".to_owned(),
+                verifying_key: signing_key(12).verifying_key().to_bytes(),
+                enabled: true,
+                client_epoch: 1,
+                key_epoch: 1,
+                workload_id: "workload-http-consumer".to_owned(),
+                application_id: "application-http-consumer".to_owned(),
+                tenant_id: TENANT.to_owned(),
+                environment: "production".to_owned(),
+                credential_reference: "credential-http-consumer".to_owned(),
+            },
+            grant: WorkloadGrant {
+                client_id: "client-http-consumer".to_owned(),
+                workload_id: "workload-http-consumer".to_owned(),
+                application_id: "application-http-consumer".to_owned(),
+                tenant_id: TENANT.to_owned(),
+                environment: "production".to_owned(),
+                audience: "ratahq-consumer-api".to_owned(),
+                purpose: "trust-computation".to_owned(),
+                scopes: vec!["trust-submit".to_owned()],
+                mandate_epoch: 1,
+                grant_epoch: 1,
+                policy_root_epoch: 1,
+                expires_at: at + 3_600,
+            },
+            roster: roster(),
+            admission_policies: admission_policies(),
+            activation: ApplicationActivationDecision {
+                approvals: RecordedApprovals::new([
+                    ApprovalReference::new("consumer-approval-http-one").unwrap(),
+                    ApprovalReference::new("consumer-approval-http-two").unwrap(),
+                ])
+                .unwrap(),
+                reason: TransitionReason::new("reviewed-http-consumer-onboarding").unwrap(),
+                effective_at: at.saturating_sub(2),
+            },
+            application_registration_at: at.saturating_sub(3),
+            application_credential_expires_at: at + 3_600,
+        }],
+        management_activation: ApplicationActivationDecision {
+            approvals: RecordedApprovals::new([
+                ApprovalReference::new("management-approval-http-one").unwrap(),
+                ApprovalReference::new("management-approval-http-two").unwrap(),
+            ])
+            .unwrap(),
+            reason: TransitionReason::new("reviewed-http-management-activation").unwrap(),
+            effective_at: at.saturating_sub(10),
+        },
+        retention_policy: RetentionPolicy {
+            idempotency_max_age_seconds: 600,
+            idempotency_max_future_skew_seconds: 10,
+            replay_horizon_seconds: 610,
+            max_assertion_replays: 128,
+            max_tokens: 128,
+        },
+    }
+}
+
+const ADJUDICATOR_CLIENT: &str = "client-http-adjudicator";
+const ADJUDICATOR_KEY: &str = "adjudicator-http-key";
+const ADJUDICATOR_SEED: u8 = 13;
+const PERSONS: &str = "/api/v1/management/identity/persons";
+const SECOND_ADJUDICATOR: &str = "client-http-adjudicator-two";
+const SECOND_KEY: &str = "adjudicator-two-http-key";
+const SECOND_SEED: u8 = 14;
+const IDENTITY: &str = "/api/v1/management/identity";
+
+fn adjudication_authority(at: u64) -> InitialAdjudicationAuthority {
+    InitialAdjudicationAuthority {
+        registration: RegisteredWorkloadClient {
+            client_id: ADJUDICATOR_CLIENT.to_owned(),
+            token_endpoint_audience: TOKEN_AUDIENCE.to_owned(),
+            key_id: ADJUDICATOR_KEY.to_owned(),
+            verifying_key: signing_key(ADJUDICATOR_SEED).verifying_key().to_bytes(),
+            enabled: true,
+            client_epoch: 1,
+            key_epoch: 1,
+            workload_id: "workload-http-adjudicator".to_owned(),
+            application_id: MANAGEMENT_APPLICATION.to_owned(),
+            tenant_id: TENANT.to_owned(),
+            environment: "production".to_owned(),
+            credential_reference: "credential-http-management".to_owned(),
+        },
+        grant: WorkloadGrant {
+            client_id: ADJUDICATOR_CLIENT.to_owned(),
+            workload_id: "workload-http-adjudicator".to_owned(),
+            application_id: MANAGEMENT_APPLICATION.to_owned(),
+            tenant_id: TENANT.to_owned(),
+            environment: "production".to_owned(),
+            audience: "ratahq-consumer-api".to_owned(),
+            purpose: "identity-adjudication".to_owned(),
+            scopes: vec![ADJUDICATION_SCOPE.to_owned()],
+            mandate_epoch: 1,
+            grant_epoch: 1,
+            policy_root_epoch: 1,
+            expires_at: at + 3_600,
+        },
+    }
+}
+
+/// Genesis, the management authority, the separately installed adjudicator, and one
+/// provisioned canonical person. Returns the router and that person's consumer handle.
+async fn app() -> (Router, String) {
+    let at = now();
+    let mut service = PersistedService::start(config(at), InMemoryStore::new())
+        .await
+        .unwrap();
+    service
+        .genesis(
+            genesis_plan(at),
+            AttemptId::new("attempt-http-consumer").unwrap(),
+            UnixSeconds(at),
+        )
+        .await
+        .unwrap();
+    service
+        .commit(|owner| owner.install_initial_management_authority(initial_authority(at)))
+        .await
+        .unwrap();
+    let mut second = adjudication_authority(at);
+    second.registration.client_id = SECOND_ADJUDICATOR.to_owned();
+    second.grant.client_id = SECOND_ADJUDICATOR.to_owned();
+    second.registration.key_id = SECOND_KEY.to_owned();
+    second.registration.verifying_key = signing_key(SECOND_SEED).verifying_key().to_bytes();
+    service
+        .commit(|owner| {
+            owner.reconcile_adjudication_authorities(vec![adjudication_authority(at), second])
+        })
+        .await
+        .unwrap();
+    for subject in ["subject-duplicate-1"] {
+        service
+            .commit(|owner| {
+                owner.provision_identity_membership(IdentityMembershipProvisioning {
+                    application: "application-http-consumer".to_owned(),
+                    tenant: TENANT.to_owned(),
+                    subject: subject.to_owned(),
+                    participation_epoch: format!("epoch-{subject}"),
+                    account_user: format!("user-{subject}"),
+                })
+            })
+            .await
+            .unwrap();
+    }
+    let handle = service
+        .commit(|owner| {
+            owner.provision_identity_membership(IdentityMembershipProvisioning {
+                application: "application-http-consumer".to_owned(),
+                tenant: TENANT.to_owned(),
+                subject: "subject-adjudication-1".to_owned(),
+                participation_epoch: "epoch-http-adjudication".to_owned(),
+                account_user: "user-subject-adjudication-1".to_owned(),
+            })
+        })
+        .await
+        .unwrap()
+        .handle;
+    (
+        consumer_router(ConsumerAppState::new(service, "https://api.ratahq.test").unwrap()),
+        handle,
+    )
+}
+
+fn base64url(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut output = String::new();
+    for chunk in bytes.chunks(3) {
+        let word = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        output.push(char::from(TABLE[((word >> 18) & 63) as usize]));
+        output.push(char::from(TABLE[((word >> 12) & 63) as usize]));
+        if chunk.len() > 1 {
+            output.push(char::from(TABLE[((word >> 6) & 63) as usize]));
+        }
+        if chunk.len() > 2 {
+            output.push(char::from(TABLE[(word & 63) as usize]));
+        }
+    }
+    output
+}
+
+fn assertion(client: &str, key_id: &str, seed: u8) -> String {
+    let at = now();
+    let jti = JTI_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let header = base64url(format!(r#"{{"alg":"EdDSA","kid":"{key_id}","typ":"JWT"}}"#).as_bytes());
+    let claims = base64url(
+        format!(
+            r#"{{"iss":"{client}","sub":"{client}","aud":"{TOKEN_AUDIENCE}","iat":{at},"exp":{},"jti":"http-{jti}"}}"#,
+            at + 120
+        )
+        .as_bytes(),
+    );
+    let input = format!("{header}.{claims}");
+    let signature = signing_key(seed).sign(input.as_bytes());
+    format!("{input}.{}", base64url(&signature.to_bytes()))
+}
+
+async fn send(app: &Router, request: Request<Body>) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = axum::body::to_bytes(response.into_body(), 2 * 1024 * 1024)
+        .await
+        .unwrap();
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    (status, headers, body)
+}
+
+fn request(method: &str, path: &str, body: impl Into<Body>, token: Option<&str>) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(token) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    builder.body(body.into()).unwrap()
+}
+
+fn command_request(path: &str, mut body: Value, token: &str) -> Request<Body> {
+    let idempotency_key = body
+        .as_object_mut()
+        .and_then(|object| object.remove("idempotency_key"))
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .expect("command fixture must name its test idempotency key");
+    let idempotency_key = format!("test_{idempotency_key:_<22}");
+    let mut request = request("POST", path, body.to_string(), Some(token));
+    request.headers_mut().insert(
+        "idempotency-key",
+        idempotency_key
+            .parse()
+            .expect("fixture key must be a header"),
+    );
+    request
+}
+
+async fn send_raw(app: &Router, request: Request<Body>) -> (StatusCode, Vec<u8>) {
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 2 * 1024 * 1024)
+        .await
+        .unwrap();
+    (status, bytes.to_vec())
+}
+
+fn open_body(key: &str, case: &str, decision: &str) -> Value {
+    json!({
+        "idempotency_key": key,
+        "created_at_unix_seconds": now(),
+        "case": case,
+        "decision": decision,
+        "reason_class": "continuity-contested"
+    })
+}
+
+fn adjudication_body(key: &str, reason_class: &str) -> Value {
+    json!({
+        "idempotency_key": key,
+        "created_at_unix_seconds": now(),
+        "reason_class": reason_class
+    })
+}
+
+fn person(subject: &str, suffix: &str) -> String {
+    format!("{PERSONS}/{subject}{suffix}")
+}
+
+async fn token(app: &Router, client: &str, key_id: &str, seed: u8) -> String {
+    let body = json!({
+        "client_id": client,
+        "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+        "client_assertion": assertion(client, key_id, seed),
+    });
+    let (status, _, response) = send(
+        app,
+        request("POST", "/api/v1/token", body.to_string(), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    response["access_token"].as_str().unwrap().to_owned()
+}
+
+async fn onboarded_consumer_token(app: &Router) -> String {
+    let manager = token(app, MANAGEMENT_CLIENT, "management-http-key", 11).await;
+    let (status, _, onboarded) = send(
+        app,
+        command_request(
+            "/api/v1/management/applications",
+            json!({
+                "idempotency_key": "onboard-consumer",
+                "created_at_unix_seconds": now(),
+                "application_id": "application-http-consumer"
+            }),
+            &manager,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{onboarded}");
+    token(app, "client-http-consumer", "consumer-http-key", 12).await
+}
+
+async fn tokens(app: &Router) -> (String, String) {
+    (
+        token(app, ADJUDICATOR_CLIENT, ADJUDICATOR_KEY, ADJUDICATOR_SEED).await,
+        token(app, SECOND_ADJUDICATOR, SECOND_KEY, SECOND_SEED).await,
+    )
+}
+
+/// Opens the duplicate's case `case-7m1`, as a merge requires.
+async fn open_duplicate_case(app: &Router, adjudicator: &str) {
+    let (status, _, body) = send(
+        app,
+        command_request(
+            &person("subject-duplicate-1", "/resolution-cases"),
+            open_body("open-duplicate", "case-7m1", "suspected-duplicate"),
+            adjudicator,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+fn merge_body(label: &str) -> Value {
+    json!({
+        "idempotency_key": label,
+        "created_at_unix_seconds": now(),
+        "case": "case-7m1",
+        "continuing": "subject-adjudication-1",
+        "duplicate": "subject-duplicate-1",
+        "rebind": [],
+        "reason_class": "same-human-evidence"
+    })
+}
+
+fn decision(label: &str) -> Value {
+    adjudication_body(label, "second-review-concurs")
+}
+
+async fn file_merge(app: &Router, adjudicator: &str, label: &str) -> String {
+    let (status, _, filed) = send(
+        app,
+        command_request(
+            &format!("{IDENTITY}/merge-proposals"),
+            merge_body(label),
+            adjudicator,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{filed}");
+    assert_eq!(filed["result"]["proposal"]["state"], "pending");
+    filed["result"]["proposal"]["proposal_id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+async fn postgres_store() -> (ratahq_store_postgres::PostgresStore, sqlx::PgPool, String) {
+    use std::str::FromStr as _;
+    let url = std::env::var("RATAHQ_TEST_DATABASE_URL").expect(
+        "RATAHQ_TEST_DATABASE_URL is required for identity proposal PostgreSQL evidence; it never skips",
+    );
+    let admin = sqlx::PgPool::connect(&url).await.unwrap();
+    let schema = format!(
+        "ratahq_proposals_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    assert!(
+        schema
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    );
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let options = sqlx::postgres::PgConnectOptions::from_str(&url)
+        .unwrap()
+        .options([("search_path", schema.as_str())]);
+    let store = ratahq_store_postgres::PostgresStore::connect_with_options(options)
+        .await
+        .unwrap();
+    (store, admin, schema)
+}
+
+async fn started<S: ratahq_store::Store + Clone + 'static>(
+    store: S,
+    at: u64,
+) -> PersistedService<S> {
+    let mut service = PersistedService::start(config(at), store).await.unwrap();
+    service
+        .genesis(
+            genesis_plan(at),
+            AttemptId::new("attempt-http-consumer").unwrap(),
+            UnixSeconds(at),
+        )
+        .await
+        .unwrap();
+    service
+        .commit(|owner| owner.install_initial_management_authority(initial_authority(at)))
+        .await
+        .unwrap();
+    let mut second = adjudication_authority(at);
+    second.registration.client_id = SECOND_ADJUDICATOR.to_owned();
+    second.grant.client_id = SECOND_ADJUDICATOR.to_owned();
+    second.registration.key_id = SECOND_KEY.to_owned();
+    second.registration.verifying_key = signing_key(SECOND_SEED).verifying_key().to_bytes();
+    let configured = vec![adjudication_authority(at), second];
+    if service
+        .service()
+        .adjudication_reconcile_needed_for(&configured)
+    {
+        service
+            .commit(|owner| owner.reconcile_adjudication_authorities(configured))
+            .await
+            .unwrap();
+    }
+    service
+}
+
+#[tokio::test]
+async fn a_pending_identity_proposal_persists_in_postgres_across_restart() {
+    let (store, admin, schema) = postgres_store().await;
+    let at = now();
+    let mut service = started(store.clone(), at).await;
+    for subject in ["subject-adjudication-1", "subject-duplicate-1"] {
+        service
+            .commit(|owner| {
+                owner.provision_identity_membership(IdentityMembershipProvisioning {
+                    application: "application-http-consumer".to_owned(),
+                    tenant: TENANT.to_owned(),
+                    subject: subject.to_owned(),
+                    participation_epoch: format!("epoch-{subject}"),
+                    account_user: format!("user-{subject}"),
+                })
+            })
+            .await
+            .unwrap();
+    }
+    let app = consumer_router(ConsumerAppState::new(service, "https://api.ratahq.test").unwrap());
+    let first = token(&app, ADJUDICATOR_CLIENT, ADJUDICATOR_KEY, ADJUDICATOR_SEED).await;
+    let (status, _, opened) = send(
+        &app,
+        command_request(
+            &person("subject-duplicate-1", "/resolution-cases"),
+            open_body("pg-open", "case-7m1", "suspected-duplicate"),
+            &first,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    let (status, _, filed) = send(
+        &app,
+        command_request(
+            &format!("{IDENTITY}/merge-proposals"),
+            json!({
+                "idempotency_key": "pg-file",
+                "created_at_unix_seconds": now(),
+                "case": "case-7m1",
+                "continuing": "subject-adjudication-1",
+                "duplicate": "subject-duplicate-1",
+                "rebind": [],
+                "reason_class": "same-human-evidence"
+            }),
+            &first,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{filed}");
+    let id = filed["result"]["proposal"]["proposal_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    drop(app);
+
+    // Restart from the same PostgreSQL schema: the proposal is restored from the sealed
+    // snapshot, still pending, and a second adjudicator can approve it.
+    let restarted = started(store.clone(), at).await;
+    let app = consumer_router(ConsumerAppState::new(restarted, "https://api.ratahq.test").unwrap());
+    let second = token(&app, SECOND_ADJUDICATOR, SECOND_KEY, SECOND_SEED).await;
+    let (status, _, view) = send(
+        &app,
+        request(
+            "GET",
+            &format!("{IDENTITY}/merge-proposals/{id}"),
+            Body::empty(),
+            Some(&second),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["state"], "pending");
+    assert_eq!(view["proposer_client_id"], ADJUDICATOR_CLIENT);
+    let (status, _, approved) = send(
+        &app,
+        command_request(
+            &format!("{IDENTITY}/merge-proposals/{id}/approve"),
+            adjudication_body("pg-approve", "second-review-concurs"),
+            &second,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    assert_eq!(approved["result"]["proposal"]["state"], "approved");
+    // The approval history row is in PostgreSQL with both parties and no subject id.
+    let manager = token(&app, MANAGEMENT_CLIENT, "management-http-key", 11).await;
+    let (status, _, history) = send(
+        &app,
+        request(
+            "GET",
+            "/api/v1/management/history?kind=identity-proposal-approved",
+            Body::empty(),
+            Some(&manager),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    assert_eq!(
+        history["events"][0]["summary"]["proposer_client_id"],
+        ADJUDICATOR_CLIENT
+    );
+    assert!(!history.to_string().contains("subject-duplicate-1"));
+    drop(app);
+
+    store.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA \"{schema}\" CASCADE"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    admin.close().await;
+}

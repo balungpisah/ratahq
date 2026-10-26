@@ -50,7 +50,7 @@ const STARTUP_AUDIT_TIMEOUT: Duration = Duration::from_secs(10);
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Includes sockets still receiving headers, before request admission.
 const MAX_CONNECTIONS: usize = 1024;
-const USAGE: &str = "usage:\n  ratahq-api [serve]\n  ratahq-api migrate-only\n  ratahq-api --migrate-only\n  ratahq-api seed --file <seed.json> [--bootstrap-summary <summary.json>]\n  ratahq-api init --directory <path> --public-origin <https-origin> [--listen <address>] [--container-paths] [--with-adjudicator]\n  ratahq-api evidence admit --file <bundle.json>\n  ratahq-api evidence transition --file <transitions.json>\n  ratahq-api evidence retention --file <query.json>\n  ratahq-api grouping sign --file <content.json>\n  ratahq-api roster publish --file <roster.json>\n  ratahq-api membership transition --file <transition.json>\n";
+const USAGE: &str = "usage:\n  ratahq-api [serve]\n  ratahq-api migrate-only\n  ratahq-api --migrate-only\n  ratahq-api seed --file <seed.json> [--bootstrap-summary <summary.json>]\n  ratahq-api init --directory <path> --public-origin <https-origin> [--listen <address>] [--container-paths] [--with-adjudicator | --adjudicators <1-5>]\n  ratahq-api evidence admit --file <bundle.json>\n  ratahq-api evidence transition --file <transitions.json>\n  ratahq-api evidence retention --file <query.json>\n  ratahq-api grouping sign --file <content.json>\n  ratahq-api roster publish --file <roster.json>\n  ratahq-api membership transition --file <transition.json>\n";
 
 #[derive(Debug, Eq, PartialEq)]
 enum Mode {
@@ -194,7 +194,7 @@ fn parse_init_mode(arguments: &[String]) -> Result<Mode, &'static str> {
     let mut public_origin = None;
     let mut listen_address = None;
     let mut container_paths = false;
-    let mut with_adjudicator = false;
+    let mut adjudicators: Option<u8> = None;
     let mut index = 0;
     while index < arguments.len() {
         let flag = arguments[index].as_str();
@@ -207,10 +207,10 @@ fn parse_init_mode(arguments: &[String]) -> Result<Mode, &'static str> {
             continue;
         }
         if flag == "--with-adjudicator" {
-            if with_adjudicator {
+            if adjudicators.is_some() {
                 return Err(USAGE);
             }
-            with_adjudicator = true;
+            adjudicators = Some(1);
             index += 1;
             continue;
         }
@@ -228,6 +228,13 @@ fn parse_init_mode(arguments: &[String]) -> Result<Mode, &'static str> {
             "--listen" | "--listen-address" if listen_address.is_none() => {
                 listen_address = Some(value.clone());
             }
+            "--adjudicators" if adjudicators.is_none() => {
+                let count = value.parse::<u8>().map_err(|_| USAGE)?;
+                if !(1..=bootstrap::MAX_BOOTSTRAP_ADJUDICATORS).contains(&count) {
+                    return Err(USAGE);
+                }
+                adjudicators = Some(count);
+            }
             _ => return Err(USAGE),
         }
         index += 2;
@@ -237,7 +244,7 @@ fn parse_init_mode(arguments: &[String]) -> Result<Mode, &'static str> {
         public_origin: public_origin.ok_or(USAGE)?,
         listen_address,
         container_paths,
-        with_adjudicator,
+        adjudicators: adjudicators.unwrap_or(0),
     }))
 }
 
@@ -354,10 +361,10 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
     let adjudication = runtime.adjudication_bootstrap;
     if service
         .service()
-        .adjudication_reconcile_needed(adjudication.as_ref())
+        .adjudication_reconcile_needed_for(&adjudication)
     {
         service
-            .commit(move |owner| owner.reconcile_adjudication_authority(adjudication))
+            .commit(move |owner| owner.reconcile_adjudication_authorities(adjudication))
             .await
             .map_err(|_| "identity adjudication bootstrap failed")?;
         telemetry::log(Level::Info, "startup-adjudication-bootstrap-settled", &[]);

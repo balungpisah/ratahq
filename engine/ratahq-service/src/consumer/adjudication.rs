@@ -148,6 +148,7 @@ macro_rules! adjudication_result {
                 Some(super::history::AdjudicationSummary {
                     reason_class: self.0.reason_class.clone(),
                     adjudicator_client_id: self.0.adjudicator_client_id.clone(),
+                    proposer: None,
                 })
             }
         }
@@ -230,7 +231,11 @@ pub fn identity_problem_code(error: &IdentityError) -> Option<&'static str> {
         IdentityError::AuthorityInsufficient { .. } => Some("identity-authority-insufficient"),
         IdentityError::ControlNotCurrent { .. }
         | IdentityError::InvalidMembershipTransition { .. }
-        | IdentityError::InvalidBindingTransition { .. } => Some("identity-transition-refused"),
+        | IdentityError::InvalidBindingTransition { .. }
+        | IdentityError::MergeCaseRefused { .. }
+        | IdentityError::SplitAssignmentIncomplete { .. }
+        | IdentityError::SplitAssignmentForeign { .. }
+        | IdentityError::ClaimLaunderingRefused { .. } => Some("identity-transition-refused"),
         _ => None,
     }
 }

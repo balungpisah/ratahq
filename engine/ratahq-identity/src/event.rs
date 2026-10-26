@@ -220,6 +220,17 @@ pub enum IdentityEventKind {
         before: String,
         after: String,
     },
+    /// A second, distinct adjudicator approved a frozen merge or split proposal. The event's
+    /// actor is the approver and its reason class the approver's; the proposer and the
+    /// proposer's reason are recorded here. The merge or split events follow in the same
+    /// command, so the dual control and its effect are journalled together.
+    DualControlApproved {
+        proposal: String,
+        action: String,
+        case: ResolutionCaseId,
+        proposer: ActorRef,
+        proposer_reason_class: String,
+    },
     PersonsMerged {
         case: ResolutionCaseId,
     },

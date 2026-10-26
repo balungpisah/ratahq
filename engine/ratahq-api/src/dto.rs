@@ -259,6 +259,98 @@ impl OpenResolutionCaseRequest {
     }
 }
 
+/// Body of `POST /management/identity/merge-proposals`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProposeMergeRequest {
+    pub created_at_unix_seconds: u64,
+    #[serde(deserialize_with = "consumer_identifier::deserialize")]
+    pub case: String,
+    #[serde(deserialize_with = "consumer_identifier::deserialize")]
+    pub continuing: String,
+    #[serde(deserialize_with = "consumer_identifier::deserialize")]
+    pub duplicate: String,
+    pub rebind: Vec<String>,
+    #[serde(deserialize_with = "reason_class::deserialize")]
+    pub reason_class: String,
+}
+
+impl ProposeMergeRequest {
+    pub fn into_command(self, idempotency_key: String) -> ratahq_service::ProposeMergeCommand {
+        ratahq_service::ProposeMergeCommand {
+            idempotency_key,
+            created_at_unix_seconds: self.created_at_unix_seconds,
+            case: self.case,
+            continuing: self.continuing,
+            duplicate: self.duplicate,
+            rebind: self.rebind,
+            reason_class: self.reason_class,
+            operator_principal: String::new(),
+        }
+    }
+}
+
+/// Body of `POST /management/identity/split-proposals`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProposeSplitRequest {
+    pub created_at_unix_seconds: u64,
+    #[serde(deserialize_with = "consumer_identifier::deserialize")]
+    pub case: String,
+    #[serde(deserialize_with = "consumer_identifier::deserialize")]
+    pub merge_case: String,
+    pub assignments: std::collections::BTreeMap<String, ratahq_identity::SplitAssignment>,
+    #[serde(deserialize_with = "reason_class::deserialize")]
+    pub reason_class: String,
+}
+
+impl ProposeSplitRequest {
+    pub fn into_command(self, idempotency_key: String) -> ratahq_service::ProposeSplitCommand {
+        ratahq_service::ProposeSplitCommand {
+            idempotency_key,
+            created_at_unix_seconds: self.created_at_unix_seconds,
+            case: self.case,
+            merge_case: self.merge_case,
+            assignments: self.assignments,
+            reason_class: self.reason_class,
+            operator_principal: String::new(),
+        }
+    }
+}
+
+/// Body of a dual-control proposal decision (approve, withdraw, refuse).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProposalDecisionRequest {
+    pub created_at_unix_seconds: u64,
+    #[serde(deserialize_with = "reason_class::deserialize")]
+    pub reason_class: String,
+    /// The `sha256:` payload digest the decider reviewed; refused with 409 when it differs.
+    #[serde(default)]
+    pub expected_payload_digest: Option<String>,
+}
+
+impl ProposalDecisionRequest {
+    pub fn into_decision_command(
+        self,
+        idempotency_key: String,
+        kind: &str,
+        proposal_id: String,
+        decision: ratahq_service::ProposalDecision,
+    ) -> ratahq_service::DecideProposalCommand {
+        ratahq_service::DecideProposalCommand {
+            idempotency_key,
+            created_at_unix_seconds: self.created_at_unix_seconds,
+            kind: kind.to_owned(),
+            proposal_id,
+            decision,
+            reason_class: self.reason_class,
+            expected_payload_digest: self.expected_payload_digest,
+            operator_principal: String::new(),
+        }
+    }
+}
+
 /// Body of the identity adjudication writes that name no further coordinate: closing the
 /// person's open case and canonicalizing a provisional person.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

@@ -152,6 +152,10 @@ pub(super) fn store_view_with_summary<T: Serialize + ConsumerOperationResult>(
     if let Some(adjudication) = result.history_adjudication() {
         event.summary.reason_class = Some(adjudication.reason_class);
         event.summary.adjudicator_client_id = Some(adjudication.adjudicator_client_id);
+        if let Some((proposer, proposer_reason)) = adjudication.proposer {
+            event.summary.proposer_client_id = Some(proposer);
+            event.summary.proposer_reason_class = Some(proposer_reason);
+        }
     }
     let prune_before_unix_seconds = service
         .client_authority_mut()

@@ -60,6 +60,8 @@ pub enum AffectedHistoryScope {
 pub struct AdjudicationSummary {
     pub reason_class: String,
     pub adjudicator_client_id: String,
+    /// On a dual-control decision: the proposer's client id and reason class.
+    pub proposer: Option<(String, String)>,
 }
 
 pub(crate) struct ClaimSummaryBindings {
@@ -147,6 +149,8 @@ pub(super) fn build_operation_history_event(
             recipient: claim_bindings.as_ref().map(|b| b.recipient.clone()),
             reason_class: None,
             adjudicator_client_id: None,
+            proposer_client_id: None,
+            proposer_reason_class: None,
         },
         provenance: "atomic-operation".to_owned(),
         coverage_revision: 0,

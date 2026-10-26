@@ -71,6 +71,36 @@ const MANAGEMENT_CREDENTIAL_REFERENCE: &str = "credential-local-management";
 const ADJUDICATOR_CLIENT_ID: &str = "client-local-adjudicator";
 const ADJUDICATOR_KEY_ID: &str = "key-local-adjudicator";
 const ADJUDICATOR_WORKLOAD_ID: &str = "workload-local-adjudicator";
+/// Upper bound on `init --adjudicators N`.
+pub(crate) const MAX_BOOTSTRAP_ADJUDICATORS: u8 = 5;
+
+/// Names of the `ordinal`-th bootstrap adjudicator (1-based). The first keeps the Phase A
+/// names exactly; later ones add `-N`. Every client id is in the reserved adjudicator namespace.
+struct AdjudicatorNames {
+    client_id: String,
+    key_id: String,
+    workload_id: String,
+    credential_file: String,
+}
+
+impl AdjudicatorNames {
+    fn for_ordinal(ordinal: u8) -> Self {
+        if ordinal == 1 {
+            return Self {
+                client_id: ADJUDICATOR_CLIENT_ID.to_owned(),
+                key_id: ADJUDICATOR_KEY_ID.to_owned(),
+                workload_id: ADJUDICATOR_WORKLOAD_ID.to_owned(),
+                credential_file: ADJUDICATOR_CREDENTIAL_FILE.to_owned(),
+            };
+        }
+        Self {
+            client_id: format!("{ADJUDICATOR_CLIENT_ID}-{ordinal}"),
+            key_id: format!("{ADJUDICATOR_KEY_ID}-{ordinal}"),
+            workload_id: format!("{ADJUDICATOR_WORKLOAD_ID}-{ordinal}"),
+            credential_file: format!("adjudicator-{ordinal}-credential.json"),
+        }
+    }
+}
 const DEMO_APPLICATION_ID: &str = "application-local-demo";
 const DEMO_CLIENT_ID: &str = "client-local-demo";
 const DEMO_KEY_ID: &str = "key-local-demo";
@@ -90,9 +120,10 @@ pub(crate) struct InitOptions {
     pub(crate) public_origin: String,
     pub(crate) listen_address: Option<String>,
     pub(crate) container_paths: bool,
-    /// Also provision the separately accountable identity adjudicator client. Off by
-    /// default: a deployment gains identity adjudication authority only when asked.
-    pub(crate) with_adjudicator: bool,
+    /// How many separately accountable identity adjudicator clients to provision (0 by
+    /// default: a deployment gains identity adjudication authority only when asked).
+    /// Dual-control merge and split need at least two.
+    pub(crate) adjudicators: u8,
 }
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct BootstrapSummary {
@@ -118,9 +149,12 @@ pub(crate) struct BootstrapSummary {
     demo_period_starts_at_unix_seconds: u64,
     demo_period_ends_at_unix_seconds: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    adjudicator_client_id: Option<&'static str>,
+    adjudicator_client_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    adjudicator_key_id: Option<&'static str>,
+    adjudicator_key_id: Option<String>,
+    /// Every adjudicator client id, when more than one is provisioned.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    adjudicator_client_ids: Vec<String>,
     files: BootstrapFiles,
 }
 
@@ -160,15 +194,15 @@ impl std::error::Error for BootstrapError {}
 /// on-disk order the consumer client loads; the seed is a secret, so no `Debug`.
 #[derive(Serialize)]
 struct BootstrapCredential {
-    client_id: &'static str,
-    key_id: &'static str,
+    client_id: String,
+    key_id: String,
     seed: String,
 }
 
 /// Generate a fresh workload credential and its Ed25519 verifying key.
 fn generate_bootstrap_credential(
-    client_id: &'static str,
-    key_id: &'static str,
+    client_id: &str,
+    key_id: &str,
 ) -> Result<(BootstrapCredential, [u8; 32]), BootstrapError> {
     let failed = || BootstrapError::new("credential generation failed");
     if !ratahq_contract::valid_consumer_identifier(client_id)
@@ -180,8 +214,8 @@ fn generate_bootstrap_credential(
     getrandom::fill(&mut seed).map_err(|_| failed())?;
     let verifying_key = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
     let credential = BootstrapCredential {
-        client_id,
-        key_id,
+        client_id: client_id.to_owned(),
+        key_id: key_id.to_owned(),
         seed: URL_SAFE_NO_PAD.encode(seed),
     };
     Ok((credential, verifying_key))
@@ -230,18 +264,24 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
             break (credential, public);
         }
     };
-    let adjudicator = if options.with_adjudicator {
-        Some(loop {
+    if options.adjudicators > MAX_BOOTSTRAP_ADJUDICATORS {
+        return Err(BootstrapError::new("too many adjudicators requested"));
+    }
+    let mut taken_keys = vec![manager_public, demo_public];
+    let mut adjudicators = Vec::new();
+    for ordinal in 1..=options.adjudicators {
+        let names = AdjudicatorNames::for_ordinal(ordinal);
+        let (credential, public) = loop {
             let (credential, public) =
-                generate_bootstrap_credential(ADJUDICATOR_CLIENT_ID, ADJUDICATOR_KEY_ID)
+                generate_bootstrap_credential(&names.client_id, &names.key_id)
                     .map_err(|_| BootstrapError::new("adjudicator credential generation failed"))?;
-            if public != manager_public && public != demo_public {
+            if !taken_keys.contains(&public) {
                 break (credential, public);
             }
-        })
-    } else {
-        None
-    };
+        };
+        taken_keys.push(public);
+        adjudicators.push((names, credential, public));
+    }
 
     let operator = domain(OperatorPrincipal::new(OPERATOR_ID))?;
     let tenant_wire = tenant_wire(times.tenant_created_at)?;
@@ -355,36 +395,38 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
     // The adjudicator shares the management application's registry credential so it resolves
     // as serving, but it is its own client, key and workload with only the
     // identity-adjudication scope. Management cannot rotate or disable it.
-    management_bootstrap.adjudicator =
-        adjudicator
-            .as_ref()
-            .map(|(_, adjudicator_public)| AdjudicatorBootstrap {
-                registration: registration(
-                    ADJUDICATOR_CLIENT_ID,
-                    ADJUDICATOR_KEY_ID,
-                    *adjudicator_public,
-                    MANAGEMENT_APPLICATION_ID,
-                    MANAGEMENT_CREDENTIAL_REFERENCE,
-                    &token_audience,
-                    ADJUDICATOR_WORKLOAD_ID,
-                ),
-                grant: grant(
-                    ADJUDICATOR_CLIENT_ID,
-                    MANAGEMENT_APPLICATION_ID,
-                    ADJUDICATOR_WORKLOAD_ID,
-                    "identity-adjudication",
-                    ratahq_service::ADJUDICATION_SCOPE,
-                    times.credential_expires_at,
-                ),
-            });
+    let mut entries = adjudicators
+        .iter()
+        .map(|(names, _, public)| AdjudicatorBootstrap {
+            registration: registration(
+                &names.client_id,
+                &names.key_id,
+                *public,
+                MANAGEMENT_APPLICATION_ID,
+                MANAGEMENT_CREDENTIAL_REFERENCE,
+                &token_audience,
+                &names.workload_id,
+            ),
+            grant: grant(
+                &names.client_id,
+                MANAGEMENT_APPLICATION_ID,
+                &names.workload_id,
+                "identity-adjudication",
+                ratahq_service::ADJUDICATION_SCOPE,
+                times.credential_expires_at,
+            ),
+        });
+    // The first adjudicator keeps the Phase A single-entry form; further ones are a list.
+    management_bootstrap.adjudicator = entries.next();
+    management_bootstrap.adjudicators = entries.collect();
     let management_bytes = json_bytes(&management_bootstrap)?;
     let custody_bytes = json_bytes(&custody)?;
     let manager_credential_bytes = json_bytes(&manager_credential)?;
     let demo_credential_bytes = json_bytes(&demo_credential)?;
-    let adjudicator_credential_bytes = adjudicator
-        .as_ref()
-        .map(|(credential, _)| json_bytes(credential))
-        .transpose()?;
+    let adjudicator_credential_files = adjudicators
+        .iter()
+        .map(|(names, credential, _)| Ok((names.credential_file.clone(), json_bytes(credential)?)))
+        .collect::<Result<Vec<_>, BootstrapError>>()?;
     let attempt = domain(ratahq_tenancy::domain::AttemptId::new(format!(
         "attempt-{suffix}"
     )))?;
@@ -435,8 +477,18 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
         demo_context_ref: DEMO_CONTEXT,
         demo_period_starts_at_unix_seconds: times.demo_period_starts_at,
         demo_period_ends_at_unix_seconds: times.demo_period_ends_at,
-        adjudicator_client_id: options.with_adjudicator.then_some(ADJUDICATOR_CLIENT_ID),
-        adjudicator_key_id: options.with_adjudicator.then_some(ADJUDICATOR_KEY_ID),
+        adjudicator_client_id: adjudicators
+            .first()
+            .map(|(names, ..)| names.client_id.clone()),
+        adjudicator_key_id: adjudicators.first().map(|(names, ..)| names.key_id.clone()),
+        adjudicator_client_ids: if adjudicators.len() > 1 {
+            adjudicators
+                .iter()
+                .map(|(names, ..)| names.client_id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        },
         files: BootstrapFiles {
             runtime: RUNTIME_FILE,
             genesis_plan: GENESIS_FILE,
@@ -444,8 +496,7 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
             custody: CUSTODY_FILE,
             manager_credential: MANAGER_CREDENTIAL_FILE,
             demo_credential: DEMO_CREDENTIAL_FILE,
-            adjudicator_credential: options
-                .with_adjudicator
+            adjudicator_credential: (!adjudicators.is_empty())
                 .then_some(ADJUDICATOR_CREDENTIAL_FILE),
             bootstrap_summary: SUMMARY_FILE,
         },
@@ -464,8 +515,8 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
     ] {
         owned.write_private(name, &bytes)?;
     }
-    if let Some(bytes) = adjudicator_credential_bytes {
-        owned.write_private(ADJUDICATOR_CREDENTIAL_FILE, &bytes)?;
+    for (name, bytes) in adjudicator_credential_files {
+        owned.write_private(&name, &bytes)?;
     }
     owned.finish()?;
     Ok(summary)

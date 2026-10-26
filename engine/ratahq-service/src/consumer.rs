@@ -14,6 +14,7 @@ mod history;
 mod onboarding;
 mod operation;
 mod projection;
+mod proposals;
 mod registration;
 
 #[cfg(test)]
@@ -68,6 +69,12 @@ pub use projection::{
     ContributionCoverageState, DEFAULT_PASSPORT_LIMIT, DisputeState, MAX_PASSPORT_LIMIT,
     OwnerPresentedProjectionRequest, PassportProjection, PassportSignal,
     ReliabilityDerivationServingRequest, RoomModerationServingRequest, SignalTypeCounts,
+};
+pub use proposals::{
+    DecideProposalCommand, IdentityProposalApprovedResult, IdentityProposalFiledResult,
+    IdentityProposalRefusedResult, IdentityProposalResult, IdentityProposalView,
+    IdentityProposalWithdrawnResult, MAX_PROPOSAL_ENTRIES, ProposalDecision, ProposeMergeCommand,
+    ProposeSplitCommand,
 };
 pub use registration::{
     RegistrationDecision, RegistrationDecisionCommand, RegistrationDecisionResult,

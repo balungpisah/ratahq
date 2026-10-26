@@ -152,13 +152,13 @@ use crate::{
         BusinessHistoryResponse, CanonicalOperationResponse, ClientInventoryResponse,
         IdentityAdjudicationRequest, ManagementOnboardingRequest,
         NarrowOwnerPresentationGrantRequest, OpenResolutionCaseRequest,
-        OwnerPresentationGrantInspectQuery, PassportProjectionQuery,
-        RegisterOwnerPresentationGrantRequest, RegistrationDecisionRequest,
-        RegistrationFilingRequest, RegistrationListQuery, RegistrationStatusChallengeRequest,
-        RegistrationStatusChallengeResponse, RegistrationStatusRequest, RegistrationStatusResponse,
-        SubmitLifecycleEventRequest, SubmitTypedClaimRequest,
-        SupersedeOwnerPresentationGrantRequest, TokenRequest, TokenResponse,
-        WithdrawOwnerPresentationGrantRequest,
+        OwnerPresentationGrantInspectQuery, PassportProjectionQuery, ProposalDecisionRequest,
+        ProposeMergeRequest, ProposeSplitRequest, RegisterOwnerPresentationGrantRequest,
+        RegistrationDecisionRequest, RegistrationFilingRequest, RegistrationListQuery,
+        RegistrationStatusChallengeRequest, RegistrationStatusChallengeResponse,
+        RegistrationStatusRequest, RegistrationStatusResponse, SubmitLifecycleEventRequest,
+        SubmitTypedClaimRequest, SupersedeOwnerPresentationGrantRequest, TokenRequest,
+        TokenResponse, WithdrawOwnerPresentationGrantRequest,
     },
     error::ApiError,
     extract::{
@@ -680,6 +680,46 @@ fn build_consumer_router<S: Store + Clone + 'static>(
         .route(
             "/management/identity/persons/{subject}/compromise",
             post(compromise_identity_person::<S>),
+        )
+        .route(
+            "/management/identity/merge-proposals",
+            post(propose_identity_merge::<S>),
+        )
+        .route(
+            "/management/identity/merge-proposals/{proposal_id}",
+            get(get_identity_merge_proposal::<S>),
+        )
+        .route(
+            "/management/identity/merge-proposals/{proposal_id}/approve",
+            post(approve_identity_merge_proposal::<S>),
+        )
+        .route(
+            "/management/identity/merge-proposals/{proposal_id}/withdraw",
+            post(withdraw_identity_merge_proposal::<S>),
+        )
+        .route(
+            "/management/identity/merge-proposals/{proposal_id}/refuse",
+            post(refuse_identity_merge_proposal::<S>),
+        )
+        .route(
+            "/management/identity/split-proposals",
+            post(propose_identity_split::<S>),
+        )
+        .route(
+            "/management/identity/split-proposals/{proposal_id}",
+            get(get_identity_split_proposal::<S>),
+        )
+        .route(
+            "/management/identity/split-proposals/{proposal_id}/approve",
+            post(approve_identity_split_proposal::<S>),
+        )
+        .route(
+            "/management/identity/split-proposals/{proposal_id}/withdraw",
+            post(withdraw_identity_split_proposal::<S>),
+        )
+        .route(
+            "/management/identity/split-proposals/{proposal_id}/refuse",
+            post(refuse_identity_split_proposal::<S>),
         )
         .route("/contribution/typed-claims", post(submit_typed_claim::<S>))
         .route(
@@ -1747,6 +1787,164 @@ async fn compromise_identity_person<S: Store + 'static>(
         })
         .await
 }
+
+async fn propose_identity_merge<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    idempotency_key: IdempotencyKey,
+    StrictJson(request): StrictJson<ProposeMergeRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    let command = request.into_command(idempotency_key.into_inner());
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                service
+                    .propose_identity_merge(token, command, now)
+                    .await
+                    .map(CanonicalOperationResponse::from)
+                    .map_err(map_protected_error)
+            })
+        })
+        .await
+}
+
+async fn propose_identity_split<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    idempotency_key: IdempotencyKey,
+    StrictJson(request): StrictJson<ProposeSplitRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    let command = request.into_command(idempotency_key.into_inner());
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                service
+                    .propose_identity_split(token, command, now)
+                    .await
+                    .map(CanonicalOperationResponse::from)
+                    .map_err(map_protected_error)
+            })
+        })
+        .await
+}
+
+async fn decide_identity_proposal<S: Store + 'static>(
+    state: &ConsumerAppState<S>,
+    admission: Admission,
+    token: BearerToken,
+    command: ratahq_service::DecideProposalCommand,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                match command.decision {
+                    ratahq_service::ProposalDecision::Approve => service
+                        .approve_identity_proposal(token, command, now)
+                        .await
+                        .map(CanonicalOperationResponse::from),
+                    ratahq_service::ProposalDecision::Withdraw => service
+                        .withdraw_identity_proposal(token, command, now)
+                        .await
+                        .map(CanonicalOperationResponse::from),
+                    ratahq_service::ProposalDecision::Refuse => service
+                        .refuse_identity_proposal(token, command, now)
+                        .await
+                        .map(CanonicalOperationResponse::from),
+                }
+                .map_err(map_protected_error)
+            })
+        })
+        .await
+}
+
+macro_rules! identity_proposal_routes {
+    ($kind:literal, $get:ident, $approve:ident, $withdraw:ident, $refuse:ident) => {
+        async fn $get<S: Store>(
+            State(state): State<ConsumerAppState<S>>,
+            token: BearerToken,
+            ApiPath(proposal_id): ApiPath<String>,
+        ) -> Result<Json<ratahq_service::IdentityProposalView>, ApiError> {
+            let (read, now) = state.read_for_authorized_now()?;
+            read.identity_proposal(token.expose_to_service(), $kind, &proposal_id, now)
+                .map(Json)
+                .map_err(map_protected_error)
+        }
+
+        async fn $approve<S: Store + 'static>(
+            State(state): State<ConsumerAppState<S>>,
+            axum::Extension(admission): axum::Extension<Admission>,
+            token: BearerToken,
+            ApiPath(proposal_id): ApiPath<String>,
+            idempotency_key: IdempotencyKey,
+            StrictJson(request): StrictJson<ProposalDecisionRequest>,
+        ) -> Result<CanonicalOperationResponse, ApiError> {
+            let command = request.into_decision_command(
+                idempotency_key.into_inner(),
+                $kind,
+                proposal_id,
+                ratahq_service::ProposalDecision::Approve,
+            );
+            decide_identity_proposal(&state, admission, token, command).await
+        }
+
+        async fn $withdraw<S: Store + 'static>(
+            State(state): State<ConsumerAppState<S>>,
+            axum::Extension(admission): axum::Extension<Admission>,
+            token: BearerToken,
+            ApiPath(proposal_id): ApiPath<String>,
+            idempotency_key: IdempotencyKey,
+            StrictJson(request): StrictJson<ProposalDecisionRequest>,
+        ) -> Result<CanonicalOperationResponse, ApiError> {
+            let command = request.into_decision_command(
+                idempotency_key.into_inner(),
+                $kind,
+                proposal_id,
+                ratahq_service::ProposalDecision::Withdraw,
+            );
+            decide_identity_proposal(&state, admission, token, command).await
+        }
+
+        async fn $refuse<S: Store + 'static>(
+            State(state): State<ConsumerAppState<S>>,
+            axum::Extension(admission): axum::Extension<Admission>,
+            token: BearerToken,
+            ApiPath(proposal_id): ApiPath<String>,
+            idempotency_key: IdempotencyKey,
+            StrictJson(request): StrictJson<ProposalDecisionRequest>,
+        ) -> Result<CanonicalOperationResponse, ApiError> {
+            let command = request.into_decision_command(
+                idempotency_key.into_inner(),
+                $kind,
+                proposal_id,
+                ratahq_service::ProposalDecision::Refuse,
+            );
+            decide_identity_proposal(&state, admission, token, command).await
+        }
+    };
+}
+
+identity_proposal_routes!(
+    "merge",
+    get_identity_merge_proposal,
+    approve_identity_merge_proposal,
+    withdraw_identity_merge_proposal,
+    refuse_identity_merge_proposal
+);
+identity_proposal_routes!(
+    "split",
+    get_identity_split_proposal,
+    approve_identity_split_proposal,
+    withdraw_identity_split_proposal,
+    refuse_identity_split_proposal
+);
 
 async fn get_identity_person_state<S: Store>(
     State(state): State<ConsumerAppState<S>>,

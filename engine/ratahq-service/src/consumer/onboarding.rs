@@ -477,18 +477,28 @@ impl RataHqService {
         self.reconcile_adjudication_authority(Some(initial))
     }
 
-    /// Reconcile the startup configuration's identity adjudicator with sealed authority: the
-    /// adjudicator's only lifecycle. Startup work only, run after the management authority.
-    ///
-    /// `None` disables any installed adjudicator. A configured adjudicator is installed, kept
-    /// (identical configuration), or rotated (a different key at a strictly higher
-    /// `key_epoch`, which also re-enables a disabled one). Every other change refuses, so
-    /// startup fails closed rather than silently downgrading the key.
+    /// Reconcile a configuration of at most one adjudicator (the Phase A form). Equivalent
+    /// to [`Self::reconcile_adjudication_authorities`] with zero or one entry.
     pub fn reconcile_adjudication_authority(
         &mut self,
         configured: Option<InitialAdjudicationAuthority>,
     ) -> Result<(), ServiceError> {
-        if let Some(initial) = configured.as_ref() {
+        self.reconcile_adjudication_authorities(configured.into_iter().collect())
+    }
+
+    /// Reconcile the startup configuration's identity adjudicators with sealed authority: the
+    /// adjudicators' only lifecycle. Startup work only, run after the management authority.
+    ///
+    /// An installed adjudicator absent from `configured` is disabled. Each configured one is
+    /// installed, kept (identical configuration), renewed (later expiry, same key) or rotated
+    /// (a different key at a strictly higher `key_epoch`, which also re-enables a disabled
+    /// one). Every other change refuses, so startup fails closed. Client ids must be distinct
+    /// and keys pairwise distinct and distinct from every other client.
+    pub fn reconcile_adjudication_authorities(
+        &mut self,
+        configured: Vec<InitialAdjudicationAuthority>,
+    ) -> Result<(), ServiceError> {
+        for initial in &configured {
             if initial.grant.scopes != [ADJUDICATION_SCOPE] {
                 return consumer_refusal(
                     "identity-authority-insufficient",
@@ -504,41 +514,49 @@ impl RataHqService {
                 );
             }
         }
-        if configured.is_none()
-            && self
-                .core
-                .client_authority()
-                .adjudication_clients()
-                .next()
-                .is_none()
-        {
+        if configured.is_empty() && !self.has_installed_adjudicator() {
             return Ok(());
         }
-        self.client_authority_mut().reconcile_adjudicator(
-            configured.map(|initial| (initial.registration, initial.grant)),
+        self.client_authority_mut().reconcile_adjudicators(
+            configured
+                .into_iter()
+                .map(|initial| (initial.registration, initial.grant))
+                .collect(),
         )?;
         Ok(())
     }
 
-    /// Whether [`Self::reconcile_adjudication_authority`] would change sealed authority or
-    /// refuse. Startup commits the reconcile only then, so an unchanged adjudicator (or an
-    /// already-disabled one with no configuration) publishes no new durable revision. The probe
-    /// runs the real reconcile on a detached copy and compares; it never mutates live state.
-    pub fn adjudication_reconcile_needed(
+    /// Whether [`Self::reconcile_adjudication_authorities`] would change sealed authority or
+    /// refuse. Startup commits the reconcile only then, so an unchanged set (or already
+    /// disabled adjudicators with no configuration) publishes no new durable revision. The
+    /// probe runs the real reconcile on a detached copy and compares; it never mutates live
+    /// state.
+    pub fn adjudication_reconcile_needed_for(
         &self,
-        configured: Option<&InitialAdjudicationAuthority>,
+        configured: &[InitialAdjudicationAuthority],
     ) -> bool {
-        if configured.is_none() && !self.has_installed_adjudicator() {
+        if configured.is_empty() && !self.has_installed_adjudicator() {
             return false;
         }
         let current = self.core.client_authority();
         let mut probe = current.clone();
-        match probe.reconcile_adjudicator(
-            configured.map(|initial| (initial.registration.clone(), initial.grant.clone())),
+        match probe.reconcile_adjudicators(
+            configured
+                .iter()
+                .map(|initial| (initial.registration.clone(), initial.grant.clone()))
+                .collect(),
         ) {
             Ok(()) => probe != *current,
             Err(_) => true,
         }
+    }
+
+    /// [`Self::adjudication_reconcile_needed_for`] for at most one configured adjudicator.
+    pub fn adjudication_reconcile_needed(
+        &self,
+        configured: Option<&InitialAdjudicationAuthority>,
+    ) -> bool {
+        self.adjudication_reconcile_needed_for(&configured.into_iter().cloned().collect::<Vec<_>>())
     }
 
     /// True when sealed authority holds an installed adjudicator (enabled or not), so a

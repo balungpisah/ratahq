@@ -207,6 +207,7 @@ pub use person::{
     ControlState, ParticipationEpochRecord, ParticipationEpochStatus, PersonDisposition,
     PersonRecord, ResolutionState, UncertaintyState,
 };
+pub use register::DualControlApproval;
 pub use register::{
     CeremonyBranch, CeremonyRecord, CreateOrBindRequest, DuplicateRiskDecision, IdentityRegister,
     MergeAuthorization, MergeBindingOutcome, MergeMembershipOutcome, MergeRecord, MergedBinding,

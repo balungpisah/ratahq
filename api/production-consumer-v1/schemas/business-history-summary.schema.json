@@ -15,6 +15,8 @@
     "purpose": {"type": "string", "minLength": 1, "maxLength": 128},
     "recipient": {"type": "string", "minLength": 1, "maxLength": 512},
     "reason_class": {"type": "string", "minLength": 1, "maxLength": 512, "description": "Identity adjudication writes only: the caller's mandatory reason category."},
-    "adjudicator_client_id": {"type": "string", "minLength": 1, "maxLength": 512, "description": "Identity adjudication writes only: the adjudicator client that made the write."}
+    "adjudicator_client_id": {"type": "string", "minLength": 1, "maxLength": 512, "description": "Identity adjudication writes only: the adjudicator client that made the write."},
+    "proposer_client_id": {"type": "string", "minLength": 1, "maxLength": 512, "description": "Dual-control decisions only: the adjudicator that filed the proposal."},
+    "proposer_reason_class": {"type": "string", "minLength": 1, "maxLength": 512, "description": "Dual-control decisions only: the proposer's reason category."}
   }
 }

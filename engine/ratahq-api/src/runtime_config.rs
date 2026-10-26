@@ -71,8 +71,9 @@ pub(crate) struct LoadedRuntime {
     pub genesis_plan: GenesisRegistryPlan,
     pub genesis_attempt: AttemptId,
     pub management_bootstrap: InitialManagementAuthority,
-    /// The optional, separately accountable identity adjudicator installed after management.
-    pub adjudication_bootstrap: Option<InitialAdjudicationAuthority>,
+    /// The separately accountable identity adjudicators installed after management (empty
+    /// when none is configured).
+    pub adjudication_bootstrap: Vec<InitialAdjudicationAuthority>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -207,6 +208,10 @@ pub(crate) struct ManagementBootstrap {
     /// the operator provisioned one; omitted from the file when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) adjudicator: Option<AdjudicatorBootstrap>,
+    /// Further identity adjudicators, each its own client, key and lifecycle. Dual-control
+    /// merge and split need at least two adjudicators in total. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) adjudicators: Vec<AdjudicatorBootstrap>,
 }
 
 /// The startup-installed identity adjudicator: one registration and its grant.
@@ -239,6 +244,7 @@ impl From<&InitialManagementAuthority> for ManagementBootstrap {
             management_activation: value.management_activation.clone(),
             retention_policy: value.retention_policy.clone(),
             adjudicator: None,
+            adjudicators: Vec::new(),
         }
     }
 }
@@ -356,10 +362,13 @@ fn load(config_path: &Path, database_url: String) -> Result<LoadedRuntime, Runti
         "management bootstrap",
     )?;
     let mut management: ManagementBootstrap = parse_json(&bootstrap_bytes, "management bootstrap")?;
-    let adjudication_bootstrap = management
+    let adjudication_bootstrap: Vec<InitialAdjudicationAuthority> = management
         .adjudicator
         .take()
-        .map(InitialAdjudicationAuthority::from);
+        .into_iter()
+        .chain(std::mem::take(&mut management.adjudicators))
+        .map(InitialAdjudicationAuthority::from)
+        .collect();
     if management.approved_packages.is_empty()
         || management.approved_packages.len() > MAX_APPROVED_ONBOARDING_PACKAGES
     {
@@ -444,8 +453,18 @@ fn load(config_path: &Path, database_url: String) -> Result<LoadedRuntime, Runti
             "management bootstrap coordinates do not match genesis plan",
         ));
     }
-    if let Some(adjudicator) = adjudication_bootstrap.as_ref()
-        && (adjudicator.registration.token_endpoint_audience != expected_token_audience
+    let mut adjudicator_ids = std::collections::BTreeSet::new();
+    let mut adjudicator_keys = std::collections::BTreeSet::new();
+    if adjudication_bootstrap.iter().any(|adjudicator| {
+        !adjudicator_ids.insert(adjudicator.registration.client_id.clone())
+            || !adjudicator_keys.insert(adjudicator.registration.verifying_key)
+    }) {
+        return Err(RuntimeConfigError::new(
+            "adjudicator bootstrap entries must have distinct client ids and keys",
+        ));
+    }
+    for adjudicator in &adjudication_bootstrap {
+        if adjudicator.registration.token_endpoint_audience != expected_token_audience
             || adjudicator.grant.audience != config.public_audience
             || adjudicator.grant.scopes != [ratahq_service::ADJUDICATION_SCOPE]
             || adjudicator.registration.client_id == management_bootstrap.registration.client_id
@@ -457,11 +476,12 @@ fn load(config_path: &Path, database_url: String) -> Result<LoadedRuntime, Runti
                 .any(|package| {
                     package.registration.verifying_key == adjudicator.registration.verifying_key
                         || package.registration.client_id == adjudicator.registration.client_id
-                }))
-    {
-        return Err(RuntimeConfigError::new(
-            "adjudicator bootstrap must be a distinct client and key holding only identity-adjudication",
-        ));
+                })
+        {
+            return Err(RuntimeConfigError::new(
+                "adjudicator bootstrap must be a distinct client and key holding only identity-adjudication",
+            ));
+        }
     }
 
     Ok(LoadedRuntime {
@@ -684,12 +704,16 @@ mod tests {
     }
 
     fn initialize(directory: &Path, with_adjudicator: bool) {
+        initialize_with(directory, u8::from(with_adjudicator));
+    }
+
+    fn initialize_with(directory: &Path, adjudicators: u8) {
         crate::bootstrap::initialize(crate::bootstrap::InitOptions {
             directory: directory.to_path_buf(),
             public_origin: "https://api.local.test".to_owned(),
             listen_address: None,
             container_paths: false,
-            with_adjudicator,
+            adjudicators,
         })
         .unwrap();
     }
@@ -703,9 +727,8 @@ mod tests {
             "postgres://unused.invalid/ratahq".to_owned(),
         )
         .unwrap();
-        let adjudicator = loaded
-            .adjudication_bootstrap
-            .expect("adjudicator provisioned");
+        assert_eq!(loaded.adjudication_bootstrap.len(), 1);
+        let adjudicator = loaded.adjudication_bootstrap[0].clone();
         assert_eq!(
             adjudicator.grant.scopes,
             vec![ratahq_service::ADJUDICATION_SCOPE.to_owned()]
@@ -810,6 +833,60 @@ mod tests {
     }
 
     #[test]
+    fn init_with_two_adjudicators_loads_two_distinct_adjudication_only_principals() {
+        let directory = temporary_directory("two-adjudicators");
+        initialize_with(&directory, 2);
+        let loaded = load(
+            &directory.join("runtime.json"),
+            "postgres://unused.invalid/ratahq".to_owned(),
+        )
+        .unwrap();
+        assert_eq!(loaded.adjudication_bootstrap.len(), 2);
+        let [first, second] = [
+            &loaded.adjudication_bootstrap[0],
+            &loaded.adjudication_bootstrap[1],
+        ];
+        // The first keeps the Phase A names exactly; the second is suffixed.
+        assert_eq!(first.registration.client_id, "client-local-adjudicator");
+        assert_eq!(second.registration.client_id, "client-local-adjudicator-2");
+        assert_ne!(
+            first.registration.verifying_key,
+            second.registration.verifying_key
+        );
+        for adjudicator in [first, second] {
+            assert_eq!(
+                adjudicator.grant.scopes,
+                vec![ratahq_service::ADJUDICATION_SCOPE.to_owned()]
+            );
+        }
+        for file in [
+            "adjudicator-credential.json",
+            "adjudicator-2-credential.json",
+        ] {
+            assert!(directory.join(file).exists(), "{file}");
+        }
+        let bootstrap: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(directory.join("management-bootstrap.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(bootstrap["adjudicator"].is_object());
+        assert_eq!(bootstrap["adjudicators"].as_array().unwrap().len(), 1);
+        // Two configured adjudicators with one key refuse to load.
+        patch_adjudicator(&directory, |bootstrap| {
+            bootstrap["adjudicators"][0]["registration"]["verifying_key"] =
+                bootstrap["adjudicator"]["registration"]["verifying_key"].clone();
+        });
+        assert!(
+            load(
+                &directory.join("runtime.json"),
+                "postgres://unused.invalid/ratahq".to_owned()
+            )
+            .is_err()
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn default_init_provisions_no_adjudicator() {
         let directory = temporary_directory("no-adjudicator");
         initialize(&directory, false);
@@ -818,7 +895,7 @@ mod tests {
             "postgres://unused.invalid/ratahq".to_owned(),
         )
         .unwrap();
-        assert!(loaded.adjudication_bootstrap.is_none());
+        assert!(loaded.adjudication_bootstrap.is_empty());
         assert!(!directory.join("adjudicator-credential.json").exists());
         let management =
             std::fs::read_to_string(directory.join("management-bootstrap.json")).unwrap();

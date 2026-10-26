@@ -1688,6 +1688,10 @@ mod snapshot_capacity_tests;
 #[path = "adjudication_tests.rs"]
 mod adjudication_tests;
 
+#[cfg(test)]
+#[path = "proposal_tests.rs"]
+mod proposal_tests;
+
 impl ReadCore {
     /// The public verification halves of the service's keys, for an operator to record.
     pub fn published_verification_keys(&self) -> crate::custody::PublishedVerificationKeys {

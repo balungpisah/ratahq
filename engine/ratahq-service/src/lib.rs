@@ -174,6 +174,10 @@ pub use evidence_persistence::{
     verify_protected_content,
 };
 
+pub use client_auth::{
+    IDENTITY_PROPOSAL_TTL_SECONDS, IdentityProposalOutcome, IdentityProposalPayload,
+    MAX_OPEN_IDENTITY_PROPOSALS, MAX_RETAINED_CLOSED_IDENTITY_PROPOSALS,
+};
 pub use consumer::{
     ADJUDICATION_SCOPE, AffectedParties, ApplicationActivationDecision, ApplicationRosterView,
     ApprovedConsumerPackage, BusinessHistoryPageView, BusinessHistoryRequest,
@@ -199,6 +203,12 @@ pub use consumer::{
     SubmitLifecycleEventCommand, SubmitTypedClaimCommand, SupersedeOwnerPresentationGrantCommand,
     TestimonyVantage, TypedClaimResult, UnstampedContributionClaimEnvelope, UnstampedTypedClaim,
     WithdrawOwnerPresentationGrantCommand, identity_problem_code, valid_reason_class,
+};
+pub use consumer::{
+    DecideProposalCommand, IdentityProposalApprovedResult, IdentityProposalFiledResult,
+    IdentityProposalRefusedResult, IdentityProposalResult, IdentityProposalView,
+    IdentityProposalWithdrawnResult, MAX_PROPOSAL_ENTRIES, ProposalDecision, ProposeMergeCommand,
+    ProposeSplitCommand,
 };
 pub use custody::{ConsumerHistoryCursorMac, EvidenceCustodyMaterial, GovernorSeedMaterial};
 pub use error::ServiceError;

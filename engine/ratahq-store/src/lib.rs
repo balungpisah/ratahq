@@ -724,6 +724,10 @@ pub enum BusinessEventKind {
     IdentityCaseClosed,
     IdentityPersonCanonicalized,
     IdentityPersonCompromised,
+    IdentityProposalFiled,
+    IdentityProposalApproved,
+    IdentityProposalWithdrawn,
+    IdentityProposalRefused,
 }
 
 impl BusinessEventKind {
@@ -741,6 +745,10 @@ impl BusinessEventKind {
             Self::IdentityCaseClosed => "identity-case-closed",
             Self::IdentityPersonCanonicalized => "identity-person-canonicalized",
             Self::IdentityPersonCompromised => "identity-person-compromised",
+            Self::IdentityProposalFiled => "identity-proposal-filed",
+            Self::IdentityProposalApproved => "identity-proposal-approved",
+            Self::IdentityProposalWithdrawn => "identity-proposal-withdrawn",
+            Self::IdentityProposalRefused => "identity-proposal-refused",
         }
     }
 }
@@ -785,6 +793,12 @@ pub struct BusinessEventSummary {
     /// The adjudicator client that made an identity adjudication write.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adjudicator_client_id: Option<String>,
+    /// On a dual-control decision: the client that filed the proposal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposer_client_id: Option<String>,
+    /// On a dual-control decision: the proposer's reason category.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposer_reason_class: Option<String>,
 }
 
 /// A committed, secret-free business history row. `event_position` is assigned by the store;
@@ -2019,6 +2033,12 @@ pub fn check_business_history_event(event: &BusinessHistoryEvent) -> Result<(), 
             adjudicator,
             "business history summary adjudicator client id",
         )?;
+    }
+    if let Some(proposer) = event.summary.proposer_client_id.as_deref() {
+        check_key(proposer, "business history summary proposer client id")?;
+    }
+    if let Some(reason) = event.summary.proposer_reason_class.as_deref() {
+        check_key(reason, "business history summary proposer reason class")?;
     }
     let bytes = canonical_bytes(event)?;
     if bytes.len() > MAX_BUSINESS_HISTORY_EVENT_BYTES {

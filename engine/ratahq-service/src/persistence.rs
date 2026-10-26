@@ -913,6 +913,19 @@ impl<S: Store> ReadAuthority<S> {
             .registration_request_views(presented_token, status, now)
     }
 
+    /// One dual-control proposal, for identity adjudicators only.
+    pub fn identity_proposal(
+        &self,
+        presented_token: &str,
+        kind: &str,
+        proposal_id: &str,
+        now: u64,
+    ) -> Result<crate::consumer::IdentityProposalView, ServiceError> {
+        self.ensure_not_poisoned()?;
+        self.core
+            .identity_proposal_view(presented_token, kind, proposal_id, now)
+    }
+
     /// One canonical person's identity state, for the identity adjudicator only.
     pub fn identity_person_state(
         &self,
@@ -3040,6 +3053,91 @@ impl<S: Store> PersistedService<S> {
             now,
         )?;
         self.run_consumer_operation(prepared, now, RataHqService::compromise_identity_person)
+            .await
+    }
+
+    /// File a dual-control merge proposal as one adjudicator. Nothing in the register changes.
+    pub async fn propose_identity_merge(
+        &mut self,
+        presented_token: &str,
+        command: crate::consumer::ProposeMergeCommand,
+        now: u64,
+    ) -> Result<OperationView<crate::consumer::IdentityProposalFiledResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let prepared = self.service.core.prepare_propose_merge(
+            presented_token,
+            command.with_operator_principal(self.operator.to_string()),
+            now,
+        )?;
+        self.run_consumer_operation(prepared, now, RataHqService::propose_identity_merge)
+            .await
+    }
+
+    /// File a dual-control split proposal as one adjudicator. Nothing in the register changes.
+    pub async fn propose_identity_split(
+        &mut self,
+        presented_token: &str,
+        command: crate::consumer::ProposeSplitCommand,
+        now: u64,
+    ) -> Result<OperationView<crate::consumer::IdentityProposalFiledResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let prepared = self.service.core.prepare_propose_split(
+            presented_token,
+            command.with_operator_principal(self.operator.to_string()),
+            now,
+        )?;
+        self.run_consumer_operation(prepared, now, RataHqService::propose_identity_split)
+            .await
+    }
+
+    /// Approve a proposal as a second, distinct adjudicator, applying its frozen payload.
+    pub async fn approve_identity_proposal(
+        &mut self,
+        presented_token: &str,
+        command: crate::consumer::DecideProposalCommand,
+        now: u64,
+    ) -> Result<OperationView<crate::consumer::IdentityProposalApprovedResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let prepared = self.service.core.prepare_decide_proposal(
+            presented_token,
+            command.with_operator_principal(self.operator.to_string()),
+            now,
+        )?;
+        self.run_consumer_operation(prepared, now, RataHqService::approve_identity_proposal)
+            .await
+    }
+
+    /// Withdraw one's own proposal.
+    pub async fn withdraw_identity_proposal(
+        &mut self,
+        presented_token: &str,
+        command: crate::consumer::DecideProposalCommand,
+        now: u64,
+    ) -> Result<OperationView<crate::consumer::IdentityProposalWithdrawnResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let prepared = self.service.core.prepare_decide_proposal(
+            presented_token,
+            command.with_operator_principal(self.operator.to_string()),
+            now,
+        )?;
+        self.run_consumer_operation(prepared, now, RataHqService::withdraw_identity_proposal)
+            .await
+    }
+
+    /// Refuse another adjudicator's proposal.
+    pub async fn refuse_identity_proposal(
+        &mut self,
+        presented_token: &str,
+        command: crate::consumer::DecideProposalCommand,
+        now: u64,
+    ) -> Result<OperationView<crate::consumer::IdentityProposalRefusedResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let prepared = self.service.core.prepare_decide_proposal(
+            presented_token,
+            command.with_operator_principal(self.operator.to_string()),
+            now,
+        )?;
+        self.run_consumer_operation(prepared, now, RataHqService::refuse_identity_proposal)
             .await
     }
 

@@ -43,7 +43,36 @@ so an id that carries the subject id as whole `-`/`_`/`.`/`:`-separated tokens
 control becomes `compromised`, every membership is suspended and every binding quarantined. A
 second compromise of a compromised person is `422 identity-transition-refused`. Recovery is not
 exposed: it must begin with the subject's own authenticated ceremony, which does not exist yet,
-so a compromised person stays fenced. Refusals use `identity-subject-unknown` (404),
+so a compromised person stays fenced.
+
+Merge and split need dual control (`/api/v1/management/identity/{merge,split}-proposals`, then
+`…/{proposal_id}` and its `approve`, `withdraw` and `refuse`). One adjudicator files a proposal
+with a frozen payload (`sha256:` `payload_digest`); nothing changes until a **different**,
+currently enabled adjudicator approves it. The approval applies exactly that payload in the
+same command that journals the dual control (proposer, approver, both reasons). The proposer
+may withdraw; any other adjudicator may refuse. A proposal expires seven days after filing.
+A refused approval, including one the identity register refuses because a precondition
+changed, leaves the proposal pending. A proposal whose proposer was revoked after filing is
+`409 identity-proposal-closed`, even if the proposer was later rotated back in. Other refusals:
+`identity-proposal-self-approval` (403), `identity-proposal-unknown` (404),
+`identity-proposal-expired` and `identity-proposal-closed` (409),
+`identity-proposal-capacity-exhausted` (429: at most 64 open proposals, and at most 16 per
+proposer so one adjudicator cannot lock the others out). A decision may carry
+`expected_payload_digest`; when present it must equal the proposal's `payload_digest`, else
+`409 identity-proposal-digest-mismatch` and the proposal stays pending. The field is part of the
+idempotency fingerprint, so the same key with a different digest is `idempotency-conflict`. History entries carry
+the opaque proposal id, the case id, the actor and its reason, and on decisions
+`summary.proposer_client_id` and `summary.proposer_reason_class`; never a canonical person id.
+The merge approval's operation result carries the merge record, which names the membership ids a
+split must assign. A deployment with one adjudicator can propose but never approve. The
+service enforces distinct adjudicator *clients* and *keys*: pairwise distinct among
+adjudicators and distinct from every other client. No client may register or be rotated onto a key an
+adjudicator currently holds, or a rotated-away or revoked adjudicator key (remembered, at most
+1024; when full, further adjudicator lifecycle changes fail closed). The service cannot
+verify that two adjudicators are different *humans*; that is the operator's custody duty. A
+`compromised` or `recovery-held` person takes part in no merge or split (the emergency fence and
+high-risk recovery freeze them): proposing is `422 identity-transition-refused`, and so is
+approving if the person became frozen after the proposal, which then stays pending. Refusals use `identity-subject-unknown` (404),
 `identity-case-already-open` and `identity-case-absent` (409), `identity-transition-refused`
 (422) and `identity-authority-insufficient` (403). Malformed `{subject}` or `{case}` path ids are `400
 malformed-request`. Each write's business-history entry carries `reason_class` and

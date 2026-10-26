@@ -1666,6 +1666,22 @@ async fn identity_adjudication_history_kinds_persist_and_filter_like_memory() {
             BusinessEventKind::IdentityPersonCompromised,
             "identity-person-compromise",
         ),
+        (
+            BusinessEventKind::IdentityProposalFiled,
+            "identity-proposal-file",
+        ),
+        (
+            BusinessEventKind::IdentityProposalApproved,
+            "identity-proposal-approve",
+        ),
+        (
+            BusinessEventKind::IdentityProposalWithdrawn,
+            "identity-proposal-withdraw",
+        ),
+        (
+            BusinessEventKind::IdentityProposalRefused,
+            "identity-proposal-refuse",
+        ),
     ];
     let events = kinds
         .iter()

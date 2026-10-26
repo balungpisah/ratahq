@@ -141,4 +141,21 @@ for mode in normal projection-parity; do
     done
 done
 
+# Service-level persistence of dual-control identity proposals through the real adapter: a
+# pending proposal sealed into the PostgreSQL snapshot survives a restart and is approvable.
+PROPOSAL_OUTPUT="$WORK_DIR/postgres-identity-proposals.out"
+printf 'running identity proposal PostgreSQL persistence test\n'
+set +e
+(
+    cd "$ENGINE_ROOT"
+    export RATAHQ_TEST_DATABASE_URL="$database_url"
+    run_bounded 1200 cargo test --locked -p ratahq-api \
+        --test identity_proposals_postgres -- --nocapture
+) 2>&1 | tee "$PROPOSAL_OUTPUT"
+proposal_status=${PIPESTATUS[0]}
+set -e
+[ "$proposal_status" -eq 0 ] || fail "identity proposal PostgreSQL test failed with status $proposal_status"
+grep -Eq "test a_pending_identity_proposal_persists_in_postgres_across_restart( \.\.\.|\.\.\.) ok" \
+    "$PROPOSAL_OUTPUT" || fail 'identity proposal PostgreSQL test did not execute successfully'
+
 printf '%s\n' 'PRODUCTION_CONSUMER_POSTGRES_OK'

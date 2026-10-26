@@ -54,6 +54,16 @@ expected_methods = {
     "/management/identity/persons/{subject}/resolution-cases/{case}/close": "post",
     "/management/identity/persons/{subject}/canonicalize": "post",
     "/management/identity/persons/{subject}/compromise": "post",
+    "/management/identity/merge-proposals": "post",
+    "/management/identity/merge-proposals/{proposal_id}": "get",
+    "/management/identity/merge-proposals/{proposal_id}/approve": "post",
+    "/management/identity/merge-proposals/{proposal_id}/withdraw": "post",
+    "/management/identity/merge-proposals/{proposal_id}/refuse": "post",
+    "/management/identity/split-proposals": "post",
+    "/management/identity/split-proposals/{proposal_id}": "get",
+    "/management/identity/split-proposals/{proposal_id}/approve": "post",
+    "/management/identity/split-proposals/{proposal_id}/withdraw": "post",
+    "/management/identity/split-proposals/{proposal_id}/refuse": "post",
 }
 expected = set(expected_methods)
 documented = set(openapi.get("paths", {}))

@@ -51,6 +51,18 @@ pub(crate) const PENDING_REGISTRATION_REQUEST_TTL_SECONDS: u64 = 7 * 24 * 60 * 6
 /// Decided requests retained for operator review. Older decisions prune on each new decision;
 /// the operation ledger remains the audit trail for pruned rows.
 pub(crate) const MAX_RETAINED_DECIDED_REGISTRATION_REQUESTS: usize = 200;
+/// Open (pending and unexpired) dual-control identity proposals the service holds at once.
+pub const MAX_OPEN_IDENTITY_PROPOSALS: usize = 64;
+/// Open identity proposals one adjudicator may hold, so no single proposer can fill the
+/// global bound and lock the others out.
+pub const MAX_OPEN_IDENTITY_PROPOSALS_PER_PROPOSER: usize = 16;
+/// Retired adjudicator verifying keys remembered so none can be reused.
+pub const MAX_RETIRED_ADJUDICATOR_KEYS: usize = 1024;
+/// Closed (decided or expired) identity proposals retained for reads; older ones are pruned,
+/// and the operation ledger and business history keep the audit trail.
+pub const MAX_RETAINED_CLOSED_IDENTITY_PROPOSALS: usize = 256;
+/// Fixed lifetime of a dual-control identity proposal: an approval must come within it.
+pub const IDENTITY_PROPOSAL_TTL_SECONDS: u64 = 7 * 24 * 60 * 60;
 /// Application identifiers admitted in registration filings. The service derives credential,
 /// client, workload, quota, evidence-epoch, policy-scope, authority-group and issuer names
 /// from it, so headroom below the 128-byte identifier ceiling is structural, not cosmetic.
@@ -178,6 +190,103 @@ impl StoredRegistrationRequest {
     }
 }
 
+/// The frozen payload of one dual-control identity proposal. Approval applies exactly this.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(
+    deny_unknown_fields,
+    tag = "kind",
+    content = "payload",
+    rename_all = "kebab-case"
+)]
+pub enum IdentityProposalPayload {
+    Merge(ratahq_identity::MergeAuthorization),
+    Split(ratahq_identity::SplitAuthorization),
+}
+
+impl IdentityProposalPayload {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Merge(_) => "merge",
+            Self::Split(_) => "split",
+        }
+    }
+
+    pub fn case(&self) -> &ratahq_identity::domain::ResolutionCaseId {
+        match self {
+            Self::Merge(merge) => &merge.case,
+            Self::Split(split) => &split.case,
+        }
+    }
+
+    /// `sha256:` digest of the payload's canonical bytes, frozen at proposal time.
+    pub fn digest(&self) -> String {
+        let bytes = serde_json::to_vec(self).unwrap_or_default();
+        format!("sha256:{:x}", Sha256::digest(bytes))
+    }
+}
+
+/// How a dual-control identity proposal ended.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IdentityProposalOutcome {
+    Approved,
+    Withdrawn,
+    Refused,
+}
+
+impl IdentityProposalOutcome {
+    pub fn as_token(self) -> &'static str {
+        match self {
+            Self::Approved => "approved",
+            Self::Withdrawn => "withdrawn",
+            Self::Refused => "refused",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredIdentityProposalDecision {
+    pub outcome: IdentityProposalOutcome,
+    pub decided_by_client_id: String,
+    pub reason_class: String,
+    pub decided_at_unix_seconds: u64,
+    pub operation_id: String,
+}
+
+/// One dual-control identity proposal: proposed by one adjudicator, decided by another
+/// (approve or refuse) or withdrawn by its proposer, or expired.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredIdentityProposal {
+    pub proposal_id: String,
+    pub payload: IdentityProposalPayload,
+    pub payload_digest: String,
+    pub proposer_client_id: String,
+    /// The proposer's client epoch when it proposed. Disabling an adjudicator advances its
+    /// client epoch, so a proposal whose proposer was revoked afterwards is not approvable.
+    pub proposer_client_epoch: u64,
+    pub proposer_reason_class: String,
+    pub created_at_unix_seconds: u64,
+    pub expires_at_unix_seconds: u64,
+    pub decision: Option<StoredIdentityProposalDecision>,
+}
+
+impl StoredIdentityProposal {
+    /// Pending, not yet decided, at the trusted `now`.
+    pub fn is_open_at(&self, now: u64) -> bool {
+        self.decision.is_none() && now < self.expires_at_unix_seconds
+    }
+
+    pub fn state_at(&self, now: u64) -> &'static str {
+        match &self.decision {
+            Some(decision) => decision.outcome.as_token(),
+            None if now >= self.expires_at_unix_seconds => "expired",
+            None => "pending",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoredRegistrationDecision {
@@ -283,6 +392,14 @@ pub struct ClientAuthState {
     /// from the seal when empty so states without an adjudicator keep their exact bytes.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     adjudication_clients: BTreeSet<String>,
+    /// Dual-control identity merge and split proposals, keyed by proposal id. Omitted from the
+    /// seal when empty so earlier states keep their exact bytes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    identity_proposals: BTreeMap<String, StoredIdentityProposal>,
+    /// Verifying keys of adjudicators that were rotated away or disabled. No client, adjudicator
+    /// or ordinary, may register or rotate to one again. Omitted from the seal when empty.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    retired_adjudicator_keys: BTreeSet<[u8; 32]>,
 }
 
 impl Default for ClientAuthState {
@@ -309,6 +426,8 @@ impl Default for ClientAuthState {
             registration_requests: BTreeMap::new(),
             registration_approved_clients: BTreeSet::new(),
             adjudication_clients: BTreeSet::new(),
+            identity_proposals: BTreeMap::new(),
+            retired_adjudicator_keys: BTreeSet::new(),
         }
     }
 }
@@ -528,6 +647,12 @@ impl ClientAuthAuthority {
         if reserved_for_adjudicator(&registration.client_id) {
             return Err(ClientAuthError::InvalidRegistration);
         }
+        // A new registration may not take a key any adjudicator holds (enabled or not) or a
+        // retired adjudicator key: sharing it would let the client authenticate as the
+        // adjudicator's key holder, and would block retiring that key later.
+        if self.key_unavailable_for(&registration.client_id, &registration.verifying_key) {
+            return Err(ClientAuthError::RegistrationConflict);
+        }
         // Contribution records are namespaced by (tenant, application): a second client on
         // an occupied pair would share one ledger's claim-identifier space, so the pair may
         // be held by exactly one registered client, enabled or not.
@@ -730,11 +855,13 @@ impl ClientAuthAuthority {
         Err(ClientAuthError::BootstrapMismatch)
     }
 
-    /// Reconcile the startup-configured identity adjudicator with sealed authority. It runs
+    /// Reconcile the startup-configured identity adjudicators with sealed authority. It runs
     /// only after the management authority is installed, never through a consumer request,
-    /// and it is the adjudicator's only lifecycle: management cannot touch it.
+    /// and it is the adjudicators' only lifecycle: management cannot touch them. Each
+    /// configured adjudicator is reconciled on its own, as below.
     ///
-    /// - `None`: every installed adjudicator is disabled (its tokens and scope stop working).
+    /// - Not configured: an installed adjudicator is disabled (its tokens and scope stop
+    ///   working).
     /// - A client not yet installed: installed. The grant must carry exactly the
     ///   identity-adjudication scope, the client id must be in the reserved adjudicator
     ///   namespace, and its key must not be any other registered client's key.
@@ -749,26 +876,43 @@ impl ClientAuthAuthority {
     /// The adjudicator may share the management application's credential reference (it
     /// resolves through the same registry application) because it writes no contribution
     /// records, so the one-client-per-ledger rule in [`Self::register`] does not apply.
-    pub(crate) fn reconcile_adjudicator(
+    pub(crate) fn reconcile_adjudicators(
         &mut self,
-        configured: Option<(RegisteredWorkloadClient, WorkloadGrant)>,
+        configured: Vec<(RegisteredWorkloadClient, WorkloadGrant)>,
     ) -> Result<(), ClientAuthError> {
-        let keep = configured
-            .as_ref()
-            .map(|(registration, _)| registration.client_id.clone());
+        // The configured set must itself be coherent: distinct client ids and pairwise
+        // distinct keys. Keys distinct from every other registered client are checked per
+        // adjudicator below.
+        let mut ids = BTreeSet::new();
+        let mut keys = BTreeSet::new();
+        for (registration, _) in &configured {
+            if !ids.insert(registration.client_id.clone())
+                || !keys.insert(registration.verifying_key)
+            {
+                return Err(ClientAuthError::RegistrationConflict);
+            }
+        }
         let retired: Vec<String> = self
             .state
             .adjudication_clients
             .iter()
-            .filter(|client| Some(*client) != keep.as_ref())
+            .filter(|client| !ids.contains(*client))
             .cloned()
             .collect();
         for client in retired {
             self.disable_adjudicator(&client)?;
         }
-        let Some((registration, grant)) = configured else {
-            return Ok(());
-        };
+        for (registration, grant) in configured {
+            self.reconcile_one_adjudicator(registration, grant)?;
+        }
+        Ok(())
+    }
+
+    fn reconcile_one_adjudicator(
+        &mut self,
+        registration: RegisteredWorkloadClient,
+        grant: WorkloadGrant,
+    ) -> Result<(), ClientAuthError> {
         validate_registration(&registration)?;
         validate_grant_pair(&grant, &registration)?;
         if grant.scopes != [crate::consumer::ADJUDICATION_SCOPE]
@@ -777,6 +921,9 @@ impl ClientAuthAuthority {
             return Err(ClientAuthError::InvalidGrant);
         }
         let client_id = registration.client_id.clone();
+        if self.is_retired_adjudicator_key(&registration.verifying_key) {
+            return Err(ClientAuthError::RegistrationConflict);
+        }
         if self.state.registrations.iter().any(|(other, existing)| {
             other != &client_id && existing.verifying_key == registration.verifying_key
         }) {
@@ -823,6 +970,7 @@ impl ClientAuthAuthority {
                     .registrations
                     .get_mut(&client_id)
                     .ok_or(ClientAuthError::UnknownClient)?;
+                let retired_key = stored.verifying_key;
                 stored.key_id = registration.key_id;
                 stored.verifying_key = registration.verifying_key;
                 stored.key_epoch = registration.key_epoch;
@@ -833,7 +981,7 @@ impl ClientAuthAuthority {
                     .get_mut(&client_id)
                     .ok_or(ClientAuthError::InvalidGrant)?;
                 stored_grant.expires_at = grant.expires_at;
-                Ok(())
+                self.retire_adjudicator_key(retired_key)
             }
             (None, None) => {
                 let Some(policy) = self.state.retention_policy.as_ref() else {
@@ -869,6 +1017,7 @@ impl ClientAuthAuthority {
         if !registration.enabled {
             return Ok(());
         }
+        let retired_key = registration.verifying_key;
         registration.enabled = false;
         registration.client_epoch = registration
             .client_epoch
@@ -883,12 +1032,149 @@ impl ClientAuthAuthority {
             .grant_epoch
             .checked_add(1)
             .ok_or(ClientAuthError::LifecycleEpochExhausted)?;
+        self.retire_adjudicator_key(retired_key)
+    }
+
+    /// True when `key` is a retired adjudicator key or is held by any installed adjudicator
+    /// other than `client_id`, enabled or disabled. Ordinary clients sharing a key with each
+    /// other is pre-existing, separately tested behaviour and is not changed here.
+    fn key_unavailable_for(&self, client_id: &str, key: &[u8; 32]) -> bool {
+        self.is_retired_adjudicator_key(key)
+            || self.state.adjudication_clients.iter().any(|adjudicator| {
+                adjudicator != client_id
+                    && self
+                        .state
+                        .registrations
+                        .get(adjudicator)
+                        .is_some_and(|existing| &existing.verifying_key == key)
+            })
+    }
+
+    /// Remember a retired adjudicator key. Re-retiring a remembered key is a no-op; a new key
+    /// beyond [`MAX_RETIRED_ADJUDICATOR_KEYS`] fails closed, blocking the lifecycle change.
+    fn retire_adjudicator_key(&mut self, key: [u8; 32]) -> Result<(), ClientAuthError> {
+        if self.state.retired_adjudicator_keys.contains(&key) {
+            return Ok(());
+        }
+        if self.state.retired_adjudicator_keys.len() >= MAX_RETIRED_ADJUDICATOR_KEYS {
+            return Err(ClientAuthError::InvalidOperation);
+        }
+        self.state.retired_adjudicator_keys.insert(key);
         Ok(())
+    }
+
+    /// True for the verifying key of an adjudicator that was rotated away or disabled.
+    pub(crate) fn is_retired_adjudicator_key(&self, key: &[u8; 32]) -> bool {
+        self.state.retired_adjudicator_keys.contains(key)
     }
 
     /// Installed adjudicator client ids, enabled or not.
     pub(crate) fn adjudication_clients(&self) -> impl Iterator<Item = &String> {
         self.state.adjudication_clients.iter()
+    }
+
+    pub(crate) fn identity_proposal(&self, proposal_id: &str) -> Option<&StoredIdentityProposal> {
+        self.state.identity_proposals.get(proposal_id)
+    }
+
+    pub(crate) fn identity_proposals(&self) -> impl Iterator<Item = &StoredIdentityProposal> {
+        self.state.identity_proposals.values()
+    }
+
+    /// File a new proposal. The caller has validated it under the same staged command; a
+    /// repeated id is a staged-command bug and refuses. Open proposals are bounded.
+    pub(crate) fn insert_identity_proposal(
+        &mut self,
+        proposal: StoredIdentityProposal,
+        now: u64,
+    ) -> Result<(), ClientAuthError> {
+        if self
+            .state
+            .identity_proposals
+            .contains_key(&proposal.proposal_id)
+        {
+            return Err(ClientAuthError::InvalidOperation);
+        }
+        let open = self
+            .state
+            .identity_proposals
+            .values()
+            .filter(|existing| existing.is_open_at(now))
+            .count();
+        let open_by_proposer = self
+            .state
+            .identity_proposals
+            .values()
+            .filter(|existing| {
+                existing.is_open_at(now)
+                    && existing.proposer_client_id == proposal.proposer_client_id
+            })
+            .count();
+        if open >= MAX_OPEN_IDENTITY_PROPOSALS
+            || open_by_proposer >= MAX_OPEN_IDENTITY_PROPOSALS_PER_PROPOSER
+        {
+            return Err(ClientAuthError::TokenCapacity);
+        }
+        self.state
+            .identity_proposals
+            .insert(proposal.proposal_id.clone(), proposal);
+        self.prune_closed_identity_proposals(now);
+        Ok(())
+    }
+
+    /// Record the decision on an open proposal established by the caller under the same
+    /// staged command; anything else refuses.
+    pub(crate) fn decide_identity_proposal(
+        &mut self,
+        proposal_id: &str,
+        decision: StoredIdentityProposalDecision,
+        now: u64,
+    ) -> Result<(), ClientAuthError> {
+        let Some(proposal) = self.state.identity_proposals.get_mut(proposal_id) else {
+            return Err(ClientAuthError::InvalidOperation);
+        };
+        if !proposal.is_open_at(now) {
+            return Err(ClientAuthError::InvalidOperation);
+        }
+        proposal.decision = Some(decision);
+        self.prune_closed_identity_proposals(now);
+        Ok(())
+    }
+
+    /// Test-only: end one proposal's lifetime at `now` (it stays within the bounded TTL), so
+    /// expiry is testable without forging token or assertion clocks.
+    #[cfg(test)]
+    pub(crate) fn expire_identity_proposal_for_test(&mut self, proposal_id: &str, now: u64) {
+        if let Some(proposal) = self.state.identity_proposals.get_mut(proposal_id) {
+            proposal.created_at_unix_seconds = now - 1;
+            proposal.expires_at_unix_seconds = now;
+        }
+    }
+
+    fn prune_closed_identity_proposals(&mut self, now: u64) {
+        let mut closed: Vec<(u64, String)> = self
+            .state
+            .identity_proposals
+            .values()
+            .filter(|proposal| !proposal.is_open_at(now))
+            .map(|proposal| {
+                let closed_at = proposal
+                    .decision
+                    .as_ref()
+                    .map_or(proposal.expires_at_unix_seconds, |decision| {
+                        decision.decided_at_unix_seconds
+                    });
+                (closed_at, proposal.proposal_id.clone())
+            })
+            .collect();
+        if closed.len() <= MAX_RETAINED_CLOSED_IDENTITY_PROPOSALS {
+            return;
+        }
+        closed.sort();
+        let prune = closed.len() - MAX_RETAINED_CLOSED_IDENTITY_PROPOSALS;
+        for (_, proposal_id) in closed.into_iter().take(prune) {
+            self.state.identity_proposals.remove(&proposal_id);
+        }
     }
 
     /// True for a startup-installed identity adjudicator client.
@@ -908,6 +1194,9 @@ impl ClientAuthAuthority {
     ) -> Result<(u64, u64, u64, bool), ClientAuthError> {
         if !valid_identifier(&key_id) || VerifyingKey::from_bytes(&verifying_key).is_err() {
             return Err(ClientAuthError::InvalidRegistration);
+        }
+        if self.key_unavailable_for(&expectation.client_id, &verifying_key) {
+            return Err(ClientAuthError::RegistrationConflict);
         }
         self.check_lifecycle_expectation(expectation)?;
         let registration = self
@@ -1857,6 +2146,49 @@ fn same_adjudicator_grant(existing: &WorkloadGrant, configured: &WorkloadGrant) 
         && existing.policy_root_epoch == configured.policy_root_epoch
 }
 
+/// Restore-time checks for sealed identity proposals: every proposal names installed
+/// adjudicators, its frozen digest still matches its payload, its lifetime is within the TTL,
+/// and its decision is consistent with who may make it.
+fn validate_identity_proposals(state: &ClientAuthState) -> Result<(), ClientAuthError> {
+    if state.identity_proposals.len()
+        > MAX_OPEN_IDENTITY_PROPOSALS + MAX_RETAINED_CLOSED_IDENTITY_PROPOSALS
+    {
+        return Err(ClientAuthError::InvalidOperation);
+    }
+    for (key, proposal) in &state.identity_proposals {
+        let coherent = key == &proposal.proposal_id
+            && valid_hex_digest(key)
+            && proposal.payload_digest == proposal.payload.digest()
+            && state
+                .adjudication_clients
+                .contains(&proposal.proposer_client_id)
+            && valid_identifier(&proposal.proposer_reason_class)
+            && proposal.created_at_unix_seconds < proposal.expires_at_unix_seconds
+            && proposal.expires_at_unix_seconds - proposal.created_at_unix_seconds
+                <= IDENTITY_PROPOSAL_TTL_SECONDS
+            && proposal.decision.as_ref().is_none_or(|decision| {
+                let by_proposer = decision.decided_by_client_id == proposal.proposer_client_id;
+                state
+                    .adjudication_clients
+                    .contains(&decision.decided_by_client_id)
+                    && valid_identifier(&decision.reason_class)
+                    && valid_hex_digest(&decision.operation_id)
+                    && decision.decided_at_unix_seconds >= proposal.created_at_unix_seconds
+                    && decision.decided_at_unix_seconds < proposal.expires_at_unix_seconds
+                    && match decision.outcome {
+                        IdentityProposalOutcome::Withdrawn => by_proposer,
+                        IdentityProposalOutcome::Approved | IdentityProposalOutcome::Refused => {
+                            !by_proposer
+                        }
+                    }
+            });
+        if !coherent {
+            return Err(ClientAuthError::InvalidOperation);
+        }
+    }
+    Ok(())
+}
+
 fn grant_carries_adjudication(grant: &WorkloadGrant) -> bool {
     grant
         .scopes
@@ -1882,7 +2214,9 @@ fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthErro
         || !state.tokens.is_empty()
         || !state.registration_requests.is_empty()
         || !state.registration_approved_clients.is_empty()
-        || !state.adjudication_clients.is_empty();
+        || !state.adjudication_clients.is_empty()
+        || !state.identity_proposals.is_empty()
+        || !state.retired_adjudicator_keys.is_empty();
     let policy = match state.retention_policy.as_ref() {
         Some(policy) => {
             validate_retention_policy(policy)?;
@@ -1964,6 +2298,20 @@ fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthErro
             grant_carries_adjudication(grant) && !state.adjudication_clients.contains(client)
         }) {
             return Err(ClientAuthError::InvalidGrant);
+        }
+        validate_identity_proposals(state)?;
+        // A retired adjudicator key is never live: only a disabled adjudicator may still hold
+        // it (it stays on its disabled registration), and no enabled client may.
+        if state.retired_adjudicator_keys.len() > MAX_RETIRED_ADJUDICATOR_KEYS
+            || state.registrations.values().any(|registration| {
+                state
+                    .retired_adjudicator_keys
+                    .contains(&registration.verifying_key)
+                    && (registration.enabled
+                        || !state.adjudication_clients.contains(&registration.client_id))
+            })
+        {
+            return Err(ClientAuthError::InvalidOperation);
         }
         if !state
             .registration_approved_clients
@@ -2343,6 +2691,31 @@ mod retention_tests {
             .registrations
             .insert("client-one".to_owned(), registration);
         state.grants.insert("client-one".to_owned(), grant);
+    }
+
+    #[test]
+    fn re_retiring_a_remembered_key_at_the_bound_is_a_no_op_and_a_new_key_fails_closed() {
+        let mut authority = ClientAuthAuthority::new();
+        for index in 0..MAX_RETIRED_ADJUDICATOR_KEYS {
+            let mut key = [0_u8; 32];
+            key[..8].copy_from_slice(&(index as u64).to_le_bytes());
+            authority.retire_adjudicator_key(key).unwrap();
+        }
+        assert_eq!(
+            authority.state.retired_adjudicator_keys.len(),
+            MAX_RETIRED_ADJUDICATOR_KEYS
+        );
+        // Re-retiring a key already remembered succeeds without growing the set.
+        authority.retire_adjudicator_key([0_u8; 32]).unwrap();
+        assert_eq!(
+            authority.state.retired_adjudicator_keys.len(),
+            MAX_RETIRED_ADJUDICATOR_KEYS
+        );
+        // A new key at the bound fails closed.
+        assert_eq!(
+            authority.retire_adjudicator_key([0xFF_u8; 32]),
+            Err(ClientAuthError::InvalidOperation)
+        );
     }
 
     #[test]

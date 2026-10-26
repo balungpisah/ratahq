@@ -5,11 +5,73 @@
 //! stays in the parent beside the other commands that call it.
 
 use super::*;
+use crate::domain::ActorRef;
+
+/// The frozen proposal a second adjudicator approves, as journalled by
+/// [`IdentityRegister::record_dual_control_approval`].
+#[derive(Clone, Copy, Debug)]
+pub struct DualControlApproval<'a> {
+    /// The owning service's opaque proposal identifier.
+    pub proposal: &'a str,
+    /// `merge` or `split`.
+    pub action: &'a str,
+    pub case: &'a ResolutionCaseId,
+    pub proposer: &'a ActorRef,
+    pub proposer_reason_class: &'a str,
+}
 
 impl IdentityRegister {
     // -----------------------------------------------------------------------------------
     // Merge and erroneous-merge split
     // -----------------------------------------------------------------------------------
+
+    /// Journal that a second, distinct adjudicator approved a frozen dual-control proposal.
+    ///
+    /// The owning service calls this in the same command as the [`Self::merge_persons`] or
+    /// [`Self::split_merge`] it authorizes, so a refusal of either rolls both back. The
+    /// approver is the capability's actor; this crate cannot authenticate either party, so
+    /// the distinctness of proposer and approver is the owning service's obligation, and it is
+    /// only re-checked here as far as the recorded references allow.
+    pub fn record_dual_control_approval(
+        &mut self,
+        cap: &RoleCapability,
+        approval: DualControlApproval<'_>,
+        approver_reason_class: &str,
+    ) -> Result<(), IdentityError> {
+        let DualControlApproval {
+            proposal,
+            action,
+            case,
+            proposer,
+            proposer_reason_class,
+        } = approval;
+        require_capability(
+            cap,
+            &[IdentityActorRole::IdentityAdjudicator],
+            "approve-dual-control-proposal",
+        )?;
+        if &cap.actor().actor_ref == proposer {
+            return Err(IdentityError::AuthorityInsufficient {
+                action: "approve-own-dual-control-proposal",
+                required: "a second, distinct identity-adjudicator",
+                presented: "the proposing identity-adjudicator",
+            });
+        }
+        self.require_sequence_headroom(1)?;
+        self.append(
+            cap,
+            IdentityEventKind::DualControlApproved {
+                proposal: proposal.to_owned(),
+                action: action.to_owned(),
+                case: case.clone(),
+                proposer: proposer.clone(),
+                proposer_reason_class: proposer_reason_class.to_owned(),
+            },
+            EventRefs::default(),
+            approver_reason_class,
+            DependencyFence::NONE,
+        )
+    }
 
     /// Merge two canonical records adjudicated to be one actual human.
     ///
@@ -69,6 +131,11 @@ impl IdentityRegister {
                 .ok_or_else(|| IdentityError::UnknownSubject {
                     subject: duplicate.to_string(),
                 })?;
+        // High-risk recovery freezes duplicate resolution and merge/split, and a compromise is
+        // the emergency fence (knowledge/architecture/authentication-session-and-recovery.md,
+        // Recovery contract): neither person may be compromised or recovery-held.
+        refuse_frozen_control(&continuing, &continuing_person, "be merged")?;
+        refuse_frozen_control(&duplicate, &duplicate_person, "be merged")?;
         if duplicate_person.resolution.case() != Some(&case) {
             return Err(IdentityError::MergeCaseRefused {
                 case: case.to_string(),
@@ -319,6 +386,21 @@ impl IdentityRegister {
                 detail: "was never applied, so it cannot be split".to_owned(),
             }
         })?;
+        // The same freeze holds for the repair: no person the split touches may be compromised
+        // or recovery-held.
+        let mut touched = vec![merge.continuing.clone(), merge.duplicate.clone()];
+        for assignment in assignments.values() {
+            if let SplitAssignment::RemainsWith { subject }
+            | SplitAssignment::AssignTo { subject } = assignment
+            {
+                touched.push(subject.clone());
+            }
+        }
+        for subject in &touched {
+            if let Some(person) = self.persons.get(subject) {
+                refuse_frozen_control(subject, person, "take part in a split")?;
+            }
+        }
         if merge.split_repaired_by.is_some() || self.splits.contains(&case) {
             return Err(IdentityError::MergeCaseRefused {
                 case: merge_case.to_string(),
@@ -575,4 +657,24 @@ impl IdentityRegister {
         )?;
         Ok(())
     }
+}
+
+/// Refuse a merge or split touching a person whose control is frozen: `compromised` (the
+/// emergency fence) or `recovery-held` (a high-risk recovery in progress).
+fn refuse_frozen_control(
+    subject: &SubjectId,
+    person: &PersonRecord,
+    action: &'static str,
+) -> Result<(), IdentityError> {
+    if matches!(
+        person.control,
+        ControlState::Compromised | ControlState::RecoveryHeld
+    ) {
+        return Err(IdentityError::ControlNotCurrent {
+            subject: subject.to_string(),
+            control: person.control.as_token(),
+            action,
+        });
+    }
+    Ok(())
 }

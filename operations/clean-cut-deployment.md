@@ -306,6 +306,46 @@ with the caller's `reason_class`. Nothing reverses it through this API: recovery
 subject's own authenticated recovery ceremony, which is still on the subject-authentication
 backlog. Until then the person stays fenced.
 
+### Two or more adjudicators (merge and split)
+
+Merge and split are dual control: one adjudicator proposes, a **different** one approves.
+
+**What the service can and cannot check.** It enforces distinct adjudicator *clients* and *keys*:
+client ids and keys must be pairwise distinct and distinct from every other client. No client,
+adjudicator or ordinary, may register or be rotated onto a key that an adjudicator currently
+holds (enabled or not), or a key that was rotated away or revoked. Retired keys are remembered.
+The remembered set is bounded at 1024 keys and fails closed: once it is full, any further
+adjudicator rotation or revocation that would retire a new key refuses startup. Re-retiring an
+already remembered key is a no-op. The
+service **cannot** verify that two adjudicators are different *humans*: two credentials held by
+one person defeat dual control without any check failing. `init --adjudicators N` is
+**development-only**. It writes every adjudicator seed into the same runtime directory, next to
+the management credential. In production, generate or hand over each adjudicator credential so
+that each is held by a different, separately accountable person, and never leave several
+adjudicator seeds in one place.
+
+For development, provision at least two with `ratahq-api init --adjudicators 2` (1 to 5; `--with-adjudicator` is the same as
+`--adjudicators 1`). The first keeps the Phase A names (`client-local-adjudicator`,
+`adjudicator-credential.json`, the `adjudicator` entry). Each further one is
+`client-local-adjudicator-N` with `adjudicator-N-credential.json`, listed under `adjudicators` in
+`management-bootstrap.json`. Give each credential to a different, separately accountable
+person. Every entry has its own key, epoch and lifecycle as above: remove one entry to revoke that
+adjudicator alone; rotate or renew each independently. Client ids and keys must be pairwise
+distinct and distinct from every other client, or startup refuses.
+
+Revoking an adjudicator also voids its pending proposals: they stay pending but can no longer be
+approved, even after a later rotation re-enables that adjudicator. They end when the proposer
+(once re-enabled) withdraws them, when another enabled adjudicator refuses them, or when they
+expire after seven days. With a single
+adjudicator, proposals can be filed but never approved. Each adjudicator may hold at most 16 open proposals (64
+in total), so one cannot lock the others out. When approving or refusing, pass the
+`payload_digest` you reviewed as `expected_payload_digest`: a mismatch is refused with 409 and
+changes nothing.
+
+A compromised or recovery-held person cannot be merged or split. The identity register refuses
+it, and proposing it is refused up front, so a compromise (above) also freezes any pending merge
+or split that names the person until recovery is settled.
+
 The credential files hold seeds. They are secrets. `deploy/development/runtime/` is
 gitignored; keep it that way and copy credentials out over a private channel.
 
