@@ -1863,14 +1863,20 @@ dependencies = [
 name = "ratahq-identity"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "ed25519-dalek 3.0.0",
  "hex",
  "pretty_assertions",
+ "rand 0.8.8",
  "ratahq-engine",
+ "ring",
+ "rsa",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "subtle",
  "thiserror 2.0.20",
+ "url",
 ]
 
 [[package]]
@@ -2075,6 +2081,7 @@ dependencies = [
  "pkcs1",
  "pkcs8",
  "rand_core 0.6.4",
+ "sha2 0.10.9",
  "signature 2.2.0",
  "spki",
  "subtle",

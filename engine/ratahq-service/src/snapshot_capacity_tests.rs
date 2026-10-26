@@ -34,7 +34,7 @@ fn grow(owner: &mut RataHqService, start: usize, count: usize) -> Result<(), Ser
     let cap = owner.bootstrap.grant(
         ratahq_identity::event::IdentityActorRole::TenantAdministrator,
         ratahq_identity::domain::ActorRef::new("capacity-admin").unwrap(),
-    );
+    )?;
     for index in start..start + count {
         let id = format!("capacity-application-{index:05}");
         let mut record: record::ApplicationRecordWire = plan().application().clone().into();

@@ -23,6 +23,9 @@ subtle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 [dev-dependencies]
+# Test-only subject-capability forging for setups that need a person-mediated state (for
+# example recovery-held) without a login. Never a normal dependency feature.
+ratahq-identity = { workspace = true, features = ["test-support"] }
 parking_lot = "0.12"
 pretty_assertions.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }

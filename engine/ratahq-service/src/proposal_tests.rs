@@ -995,13 +995,17 @@ async fn freeze_bob(service: &mut PersistedService<InMemoryStore>, first: &str, 
     } else {
         service
             .commit(|owner| {
-                let controller = owner.bootstrap.grant(
-                    IdentityActorRole::SubjectController,
-                    ratahq_identity::domain::ActorRef::new("test-subject").unwrap(),
-                );
+                // Recovery begins only with the subject's own rights-recovery capability; the
+                // bootstrap cannot grant the role. Test support forges that capability here.
+                let subject = SubjectId::new("bob").unwrap();
+                let controller = owner.identity().test_subject_capability(
+                    &subject,
+                    None,
+                    ratahq_identity::SubjectSessionClass::RightsRecovery,
+                )?;
                 owner
                     .touch_identity()
-                    .begin_recovery(&controller, &SubjectId::new("bob").unwrap())?;
+                    .begin_recovery(&controller, &subject)?;
                 Ok(())
             })
             .await
@@ -1136,13 +1140,17 @@ async fn a_frozen_person_refuses_a_split_at_proposal_and_at_approval() {
     // Alice (the continuing person) enters recovery after the split was proposed.
     service
         .commit(|owner| {
-            let controller = owner.bootstrap.grant(
-                IdentityActorRole::SubjectController,
-                ratahq_identity::domain::ActorRef::new("test-subject").unwrap(),
-            );
+            // Recovery begins only with the subject's own rights-recovery capability; the
+            // bootstrap cannot grant the role. Test support forges that capability here.
+            let subject = SubjectId::new("alice").unwrap();
+            let controller = owner.identity().test_subject_capability(
+                &subject,
+                None,
+                ratahq_identity::SubjectSessionClass::RightsRecovery,
+            )?;
             owner
                 .touch_identity()
-                .begin_recovery(&controller, &SubjectId::new("alice").unwrap())?;
+                .begin_recovery(&controller, &subject)?;
             Ok(())
         })
         .await

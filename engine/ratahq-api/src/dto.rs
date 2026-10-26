@@ -259,6 +259,92 @@ impl OpenResolutionCaseRequest {
     }
 }
 
+/// Body of `POST /management/identity/applications/{application}/provider-routes`. The
+/// application is a path coordinate; the caller's tenant comes from its credential.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterProviderRouteRequest {
+    pub created_at_unix_seconds: u64,
+    #[serde(deserialize_with = "consumer_identifier::deserialize")]
+    pub route: String,
+    pub issuer: String,
+    pub client_id: String,
+    pub redirect_uri: String,
+    pub namespace_scope_kind: ratahq_identity::NamespaceScopeKind,
+    #[serde(deserialize_with = "consumer_identifier::deserialize")]
+    pub namespace_version: String,
+    pub keys: Vec<ratahq_identity::PinnedKey>,
+}
+
+impl RegisterProviderRouteRequest {
+    pub fn into_command(
+        self,
+        idempotency_key: String,
+        application: String,
+    ) -> ratahq_service::RegisterProviderRouteCommand {
+        ratahq_service::RegisterProviderRouteCommand {
+            idempotency_key,
+            created_at_unix_seconds: self.created_at_unix_seconds,
+            application,
+            route: self.route,
+            issuer: self.issuer,
+            client_id: self.client_id,
+            redirect_uri: self.redirect_uri,
+            namespace_scope_kind: self.namespace_scope_kind,
+            namespace_version: self.namespace_version,
+            keys: self.keys,
+        }
+    }
+}
+
+/// Body of `POST /management/identity/applications/{application}/provider-routes/{route}/keys`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RotateProviderRouteKeysRequest {
+    pub created_at_unix_seconds: u64,
+    pub keys: Vec<ratahq_identity::PinnedKey>,
+}
+
+impl RotateProviderRouteKeysRequest {
+    pub fn into_command(
+        self,
+        idempotency_key: String,
+        application: String,
+        route: String,
+    ) -> ratahq_service::RotateProviderRouteKeysCommand {
+        ratahq_service::RotateProviderRouteKeysCommand {
+            idempotency_key,
+            created_at_unix_seconds: self.created_at_unix_seconds,
+            application,
+            route,
+            keys: self.keys,
+        }
+    }
+}
+
+/// Body of `POST /management/identity/applications/{application}/provider-routes/{route}/withdraw`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WithdrawProviderRouteRequest {
+    pub created_at_unix_seconds: u64,
+}
+
+impl WithdrawProviderRouteRequest {
+    pub fn into_command(
+        self,
+        idempotency_key: String,
+        application: String,
+        route: String,
+    ) -> ratahq_service::WithdrawProviderRouteCommand {
+        ratahq_service::WithdrawProviderRouteCommand {
+            idempotency_key,
+            created_at_unix_seconds: self.created_at_unix_seconds,
+            application,
+            route,
+        }
+    }
+}
+
 /// Body of `POST /management/identity/merge-proposals`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]

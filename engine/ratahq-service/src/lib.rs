@@ -210,6 +210,11 @@ pub use consumer::{
     IdentityProposalWithdrawnResult, MAX_PROPOSAL_ENTRIES, ProposalDecision, ProposeMergeCommand,
     ProposeSplitCommand,
 };
+pub use consumer::{
+    ProviderRouteKeysRotatedResult, ProviderRouteOutcome, ProviderRouteRegisteredResult,
+    ProviderRouteView, ProviderRouteWithdrawnResult, RegisterProviderRouteCommand,
+    RotateProviderRouteKeysCommand, WithdrawProviderRouteCommand,
+};
 pub use custody::{ConsumerHistoryCursorMac, EvidenceCustodyMaterial, GovernorSeedMaterial};
 pub use error::ServiceError;
 pub use persistence::registration_status::{

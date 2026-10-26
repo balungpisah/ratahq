@@ -41,8 +41,14 @@ use crate::{
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum IdentityActorRole {
-    /// Proposes ordinary creation, link, unlink, and leave actions.
+    /// Proposes ordinary creation, link, unlink, and leave actions. Never granted by the
+    /// constitutional bootstrap: it exists only inside a subject capability minted from a
+    /// verified login of that exact subject.
     SubjectController,
+    /// Operator provisioning. May create a provisional person with its first membership,
+    /// join an existing person to an application, and activate a membership — nothing else.
+    /// Journalled as provisioning, never as the subject.
+    IdentityProvisioner,
     /// Separately accountable. Authorizes contested continuity, merge, and erroneous-merge
     /// split after conflicts are declared.
     IdentityAdjudicator,
@@ -59,6 +65,7 @@ impl IdentityActorRole {
     pub fn as_token(&self) -> &'static str {
         match self {
             Self::SubjectController => "subject-controller",
+            Self::IdentityProvisioner => "identity-provisioner",
             Self::IdentityAdjudicator => "identity-adjudicator",
             Self::ConstitutionalPolicyAuthority => "constitutional-policy-authority",
             Self::IndependentReviewer => "independent-reviewer",
@@ -165,6 +172,26 @@ pub enum IdentityEventKind {
         canonical_issuer: ProviderIssuer,
         before: NamespaceVersion,
         after: NamespaceVersion,
+    },
+    /// A tenant administrator registered one application's provider route: issuer, client,
+    /// redirect and pinned verification keys. Records the derived issuer key and key ids only.
+    ProviderRouteRegistered {
+        route: String,
+        canonical_issuer: ProviderIssuer,
+        namespace_scope_kind: NamespaceScopeKind,
+        namespace_version: NamespaceVersion,
+        key_set_version: u64,
+        key_ids: Vec<String>,
+    },
+    /// A route's pinned key set was replaced by a new version.
+    ProviderRouteKeysRotated {
+        route: String,
+        key_set_version: u64,
+        key_ids: Vec<String>,
+    },
+    /// A route was withdrawn. Terminal: no login verifies against it again.
+    ProviderRouteWithdrawn {
+        route: String,
     },
     /// A create-or-bind ceremony recorded one branch.
     CeremonyBranchRecorded {

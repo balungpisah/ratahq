@@ -64,6 +64,10 @@ expected_methods = {
     "/management/identity/split-proposals/{proposal_id}/approve": "post",
     "/management/identity/split-proposals/{proposal_id}/withdraw": "post",
     "/management/identity/split-proposals/{proposal_id}/refuse": "post",
+    "/management/identity/applications/{application}/provider-routes": "post",
+    "/management/identity/applications/{application}/provider-routes/{route}": "get",
+    "/management/identity/applications/{application}/provider-routes/{route}/keys": "post",
+    "/management/identity/applications/{application}/provider-routes/{route}/withdraw": "post",
 }
 expected = set(expected_methods)
 documented = set(openapi.get("paths", {}))

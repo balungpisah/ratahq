@@ -35,10 +35,16 @@
 //! - **A login result cannot be constructed at all outside this crate.**
 //!   [`domain::AuthenticatedPrincipal`] has no public constructor and no `Deserialize`. Its
 //!   only public entry points are
-//!   [`register::IdentityRegister::authenticate_provider_assertion`] and
-//!   [`register::IdentityRegister::authenticate_account_login`], each of which requires
-//!   register-held state: a registered provider adapter, and the registry-consumed
+//!   [`register::IdentityRegister::subject_capability`] and the other login entries, which consume an ID token
+//!   verified offline against a tenant-registered [`provider_route::ProviderRoute`], and
+//!   [`register::IdentityRegister::authenticate_account_login`], which only the operator
+//!   provisioning role may call and which requires the registry-consumed
 //!   `ApplicationId -> TenantId` fact.
+//! - **Person-mediated commands are bound to one subject.** Leave, close-departure, link,
+//!   unlink and begin-recovery take a [`subject::SubjectCapability`], minted only by
+//!   [`register::IdentityRegister::subject_capability`] from a verified provider login and
+//!   refused for any other person, membership, binding or moved epoch. The constitutional
+//!   bootstrap cannot grant the subject-controller role.
 //! - **Callers cannot choose an external namespace.** [`domain::ExternalPrincipalRef`] has no
 //!   public constructor; only [`domain::ProviderAdapter`] mints one, and an adapter itself has
 //!   no public constructor and no `Deserialize`. An adapter exists only because a tenant
@@ -154,17 +160,15 @@
 //! - **Participation epochs.** Modeled as an identifier plus a status with one reservation
 //!   per subject; the epoch aggregate's own lifecycle is a separate card.
 //! - **Cryptographic proof — the residual trust assumption, stated plainly.**
-//!   [`domain::ProofClass`] records what class of proof a caller asserts it performed. This
-//!   crate verifies no signature, no token, no PKCE challenge, no nonce, and no issuer
-//!   metadata. Gating the adapter fixes WHICH namespace a provider subject lands in and WHO
-//!   decided that namespace; it does not establish that the provider ever said anything. A
-//!   caller that can reach [`register::IdentityRegister::authenticate_provider_assertion`] can
-//!   still assert an arbitrary [`domain::ProviderSubject`] inside a registered namespace, and
-//!   a caller that can reach
-//!   [`register::IdentityRegister::authenticate_account_login`] can still assert an arbitrary
-//!   application account. Closing that requires a verifying human-authentication protocol and
-//!   a receipt type only it can mint; no such protocol exists in this workspace, and this
-//!   crate claims nothing about it.
+//!   Provider logins are verified: [`provider_verify::verify_id_token`] checks the ID token's
+//!   signature against keys a tenant administrator pinned for the exact route, plus issuer,
+//!   audience, `azp`, expiry, `iat`, nonce and (when requested) `auth_time`. It does NOT run
+//!   the authorization-code exchange, PKCE, redirect binding, discovery or JWKS refresh;
+//!   those belong to the code-flow transaction of the owning service and are not in this
+//!   crate. Application-local logins remain unverified: a caller holding the provisioning
+//!   role can still assert an arbitrary application account through
+//!   [`register::IdentityRegister::authenticate_account_login`], and this crate claims
+//!   nothing about that credential.
 //! - **Concurrency and storage.** Every command here is a single-threaded mutation of an
 //!   in-memory aggregate. Serializable reservation under real concurrency, crash/retry, and
 //!   restore reconciliation are store-adapter obligations and are not evidenced.
@@ -183,8 +187,11 @@ pub mod error;
 pub mod event;
 pub mod membership;
 pub mod person;
+pub mod provider_route;
+pub mod provider_verify;
 pub mod register;
 pub mod snapshot;
+pub mod subject;
 
 pub use capability::{ConstitutionalBootstrap, RoleCapability};
 pub use domain::{
@@ -192,7 +199,7 @@ pub use domain::{
     ApplicationUserId, AuthenticatedPrincipal, BindingId, BindingKey, ExternalPrincipalRef,
     HandleDerivationKey, MembershipHandle, MembershipId, NamespaceScopeKind, NamespaceVersion,
     ParticipationEpochId, PresentationAlias, ProofClass, ProviderAdapter, ProviderAdapterConfig,
-    ProviderIssuer, ProviderKind, ProviderSubject, ResolutionCaseId, TenantId,
+    ProviderIssuer, ProviderKind, ProviderRouteId, ProviderSubject, ResolutionCaseId, TenantId,
 };
 pub use error::IdentityError;
 pub use event::{
@@ -207,6 +214,10 @@ pub use person::{
     ControlState, ParticipationEpochRecord, ParticipationEpochStatus, PersonDisposition,
     PersonRecord, ResolutionState, UncertaintyState,
 };
+pub use provider_route::{PinnedKey, ProviderRoute, ProviderRouteConfig};
+pub use provider_verify::{
+    LoginExpectation, ProviderLoginRejection, VerifiedProviderLogin, verify_id_token,
+};
 pub use register::DualControlApproval;
 pub use register::{
     CeremonyBranch, CeremonyRecord, CreateOrBindRequest, DuplicateRiskDecision, IdentityRegister,
@@ -217,3 +228,4 @@ pub use register::{
 pub use snapshot::{
     REGISTER_SNAPSHOT_SIGNING_DOMAIN, SealedRegisterSnapshot, SnapshotSigner, SnapshotVerifyingKey,
 };
+pub use subject::{SubjectCapability, SubjectSessionClass};

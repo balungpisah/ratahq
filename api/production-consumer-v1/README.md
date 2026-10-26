@@ -81,6 +81,19 @@ revoked by removing it from startup configuration, and rotated by a new key at a
 `key_epoch` (see `operations/clean-cut-deployment.md`); management cannot change it. There is no
 step-up or human operator identity yet, so this surface is not a production adjudication path.
 
+Provider routes (`/api/v1/management/identity/applications/{application}/provider-routes`, its
+`/{route}`, `/{route}/keys` and `/{route}/withdraw`) hold the OIDC trust material end-person login
+will verify against (`docs/plans/end-person-authentication.md`, P1). The tenant administrator — a
+`management-onboard` token — registers, reads, rotates and withdraws them only for applications its
+own tenant owns; the tenant comes from the credential, never the body. A route pins the exact
+issuer, client id and redirect URI, an `application`- or `tenant`-scoped namespace (cross-tenant
+namespaces are refused) and 1–8 public keys (`OKP`/`Ed25519` for `EdDSA`, `RSA` ≥ 2048 bits for
+`RS256`; the algorithm is implied by the key type). Rotation advances `key_set_version`; withdrawal
+is terminal. Responses and business history carry key ids, never key material. Refusals:
+`identity-provider-route-unknown` (404, also for an application of another tenant),
+`identity-provider-route-conflict` (409: route id taken, route withdrawn, key set unchanged) and
+`identity-provider-route-invalid` (422). No subject login route exists yet (P2).
+
 Contribution claims enter through `/contribution/typed-claims` as a platform-neutral flat signal
 wire and complete fifteen-field envelope. `signal_type` is the submitting platform's bounded,
 versioned semantic identifier; `category` is one of the reusable source/evidence categories. RataHQ

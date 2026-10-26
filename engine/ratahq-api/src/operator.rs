@@ -16,7 +16,7 @@
 //! | `ratahq-api evidence retention --file query.json` | Read one record's retention/erasure disposition. |
 //! | `ratahq-api grouping sign --file content.json` | Sign a `RoomInfluenceGroupingContent` under the tenant's custody governor seed and emit the POST-ready wire (the request body's `grouping` field). |
 //! | `ratahq-api roster publish --file roster.json` | Resolve a roster's entries through the live identity register (tenant-checked), sign under custody, publish durably. |
-//! | `ratahq-api membership transition --file transition.json` | Apply one membership lifecycle transition through the sealed service commit path. |
+//! | `ratahq-api membership transition --file transition.json` | Apply one operator membership lifecycle transition (never `leave` or `close-termination`, which are subject actions) through the sealed service commit path. |
 
 use std::{
     collections::BTreeSet,
@@ -819,8 +819,24 @@ fn resolve_membership_id(
     }
 }
 
+/// Departure is the subject's own act: the operator channel never applies `leave` or
+/// `close-termination` (`docs/plans/end-person-authentication.md`, decision 2). Refused before
+/// the service is opened, so the refusal needs no runtime.
+fn operator_applicable(transition: ratahq_identity::MembershipTransition) -> Result<(), String> {
+    match transition {
+        ratahq_identity::MembershipTransition::Leave
+        | ratahq_identity::MembershipTransition::CloseTermination => Err(format!(
+            "membership transition refused: {} is a subject action; the operator channel \
+             cannot apply it",
+            transition.as_token()
+        )),
+        _ => Ok(()),
+    }
+}
+
 async fn membership_transition(runtime: LoadedRuntime, path: &Path) -> Result<(), String> {
     let file: MembershipTransitionFile = read_input(path)?;
+    operator_applicable(file.transition)?;
     if file.reason_class.is_empty() || file.reason_class.len() > MAX_REASON_CLASS_BYTES {
         return Err("transition reason class is out of bounds".to_owned());
     }
@@ -1123,5 +1139,25 @@ mod tests {
             reason_class: "incident".to_owned(),
         };
         assert!(membership_addressing(&missing).is_err());
+    }
+
+    #[test]
+    fn the_operator_channel_refuses_subject_departure_transitions() {
+        for transition in [
+            ratahq_identity::MembershipTransition::Leave,
+            ratahq_identity::MembershipTransition::CloseTermination,
+        ] {
+            let refused = operator_applicable(transition).unwrap_err();
+            assert!(refused.contains("subject action"), "{refused}");
+        }
+        for transition in [
+            ratahq_identity::MembershipTransition::Activate,
+            ratahq_identity::MembershipTransition::Suspend,
+            ratahq_identity::MembershipTransition::Reactivate,
+            ratahq_identity::MembershipTransition::Supersede,
+            ratahq_identity::MembershipTransition::Tombstone,
+        ] {
+            assert!(operator_applicable(transition).is_ok());
+        }
     }
 }

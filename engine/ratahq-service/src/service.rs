@@ -472,17 +472,20 @@ impl RataHqService {
             .map_err(ServiceError::Identity)?;
         let administrator = self
             .bootstrap
-            .grant(IdentityActorRole::TenantAdministrator, operator.clone());
-        let controller = self
+            .grant(IdentityActorRole::TenantAdministrator, operator.clone())?;
+        // Provisioning never acts as the subject: its own role may create a provisional
+        // person, join an existing person and activate a membership, and nothing else
+        // (`docs/plans/end-person-authentication.md`, decision 2).
+        let provisioner = self
             .bootstrap
-            .grant(IdentityActorRole::SubjectController, operator.clone());
+            .grant(IdentityActorRole::IdentityProvisioner, operator.clone())?;
         let policy = self.bootstrap.grant(
             IdentityActorRole::ConstitutionalPolicyAuthority,
             operator.clone(),
-        );
+        )?;
         let adjudicator = self
             .bootstrap
-            .grant(IdentityActorRole::IdentityAdjudicator, operator);
+            .grant(IdentityActorRole::IdentityAdjudicator, operator)?;
         let identity = self.touch_identity();
         identity.register_application(&administrator, application.clone(), tenant)?;
         if let Some(existing) = identity.pair_reserving_membership(&subject, &application) {
@@ -493,7 +496,7 @@ impl RataHqService {
         }
         let membership_id = if identity.person(&subject).is_some() {
             identity.join_application(
-                &controller,
+                &provisioner,
                 &subject,
                 &application,
                 ratahq_identity::CreationRoute::DirectSignup,
@@ -509,13 +512,13 @@ impl RataHqService {
                     .map_err(ServiceError::Identity)?,
             );
             let authenticated = identity.authenticate_account_login(
-                &controller,
+                &provisioner,
                 account,
                 &application,
                 ratahq_identity::ProofClass::ApplicationCredential,
             )?;
             let record = identity.create_or_bind(
-                &controller,
+                &provisioner,
                 ratahq_identity::CreateOrBindRequest {
                     authenticated,
                     application: application.clone(),
@@ -548,7 +551,7 @@ impl RataHqService {
             })
         {
             identity.transition_membership(
-                &controller,
+                &provisioner,
                 &membership_id,
                 ratahq_identity::MembershipTransition::Activate,
                 "provisioning-activated",
@@ -568,48 +571,128 @@ impl RataHqService {
     }
 
     /// Apply one typed membership lifecycle transition through the operator channel, for
-    /// suspension, departure, termination, and recovery states the provisioning command
-    /// deliberately cannot reach. The minted capability matches the transition's role class.
+    /// activation, restriction, suspension, reactivation, supersession and tombstoning. The
+    /// minted capability matches the transition's role class.
+    ///
+    /// `leave` and `close-termination` are refused: departure is the subject's own act and
+    /// needs that subject's capability, which no operator channel can mint
+    /// (`docs/plans/end-person-authentication.md`, decision 2).
     pub fn transition_identity_membership(
         &mut self,
         membership: &str,
         transition: ratahq_identity::MembershipTransition,
         reason_class: &str,
     ) -> Result<String, ServiceError> {
+        if matches!(
+            transition,
+            ratahq_identity::MembershipTransition::Leave
+                | ratahq_identity::MembershipTransition::CloseTermination
+        ) {
+            return Err(ServiceError::ConsumerRefused {
+                code: "identity-authority-insufficient",
+                detail: "leave and close-termination are subject actions; the operator channel \
+                         cannot apply them"
+                    .to_owned(),
+            });
+        }
         let membership_id = ratahq_identity::domain::MembershipId::new(membership)
             .map_err(ServiceError::Identity)?;
         let role = ratahq_identity::required_membership_roles(transition)[0];
         let operator = ratahq_identity::domain::ActorRef::new("identity-provisioning")
             .map_err(ServiceError::Identity)?;
-        let capability = self.bootstrap.grant(role, operator);
+        let capability = self.bootstrap.grant(role, operator)?;
         // The grants a terminal membership leaves behind are reclaimed inside the same
         // mutation: capture its consent scope before the transition so the ledger can be
         // drained by its own coordinates. The membership epochs already advanced past every
         // bound grant, so no read can ever observe the reclaimed authority again.
-        let consent_scope = self
-            .core
-            .identity
-            .membership(&membership_id)
-            .map(|membership| {
-                (
-                    membership.tenant.as_str().to_owned(),
-                    membership.application.as_str().to_owned(),
-                    membership.handle.as_str().to_owned(),
-                )
-            });
+        let consent_scope = self.membership_consent_scope(&membership_id);
         let after = self.touch_identity().transition_membership(
             &capability,
             &membership_id,
             transition,
             reason_class,
         )?;
+        self.reclaim_terminal_grants(after, consent_scope)?;
+        Ok(after.as_token().to_owned())
+    }
+
+    /// The subject leaves one of its own memberships. Only that subject's ordinary
+    /// [`ratahq_identity::SubjectCapability`] reaches this; the operator channel refuses
+    /// `leave`. Returns the departure-class capability that alone may close the departure.
+    pub fn subject_leave_application(
+        &mut self,
+        cap: ratahq_identity::SubjectCapability,
+    ) -> Result<ratahq_identity::SubjectCapability, ServiceError> {
+        let subject = cap.subject().clone();
+        let application =
+            cap.application()
+                .cloned()
+                .ok_or_else(|| ServiceError::ConsumerRefused {
+                    code: "identity-authority-insufficient",
+                    detail: "the subject capability names no membership".to_owned(),
+                })?;
+        let identity = self.touch_identity();
+        identity.leave_application(&cap, &subject, &application)?;
+        Ok(identity.departure_capability(cap)?)
+    }
+
+    /// The departed subject closes its own departure as `terminated`. Owner-presentation
+    /// grants bound to the membership are reclaimed in the same mutation, exactly as an
+    /// operator-applied terminal transition reclaims them.
+    pub fn subject_close_departure(
+        &mut self,
+        cap: &ratahq_identity::SubjectCapability,
+    ) -> Result<String, ServiceError> {
+        let membership_id =
+            cap.membership()
+                .cloned()
+                .ok_or_else(|| ServiceError::ConsumerRefused {
+                    code: "identity-authority-insufficient",
+                    detail: "the subject capability names no membership".to_owned(),
+                })?;
+        let consent_scope = self.membership_consent_scope(&membership_id);
+        self.touch_identity().close_departure(cap, &membership_id)?;
+        let after = self
+            .core
+            .identity
+            .membership(&membership_id)
+            .map(|membership| membership.state)
+            .ok_or_else(|| ServiceError::ConsumerRefused {
+                code: "identity-transition-refused",
+                detail: "the closed membership is not in the register".to_owned(),
+            })?;
+        self.reclaim_terminal_grants(after, consent_scope)?;
+        Ok(after.as_token().to_owned())
+    }
+
+    fn membership_consent_scope(
+        &self,
+        membership_id: &ratahq_identity::domain::MembershipId,
+    ) -> Option<(String, String, String)> {
+        self.core
+            .identity
+            .membership(membership_id)
+            .map(|membership| {
+                (
+                    membership.tenant.as_str().to_owned(),
+                    membership.application.as_str().to_owned(),
+                    membership.handle.as_str().to_owned(),
+                )
+            })
+    }
+
+    fn reclaim_terminal_grants(
+        &mut self,
+        after: ratahq_identity::MembershipState,
+        consent_scope: Option<(String, String, String)>,
+    ) -> Result<(), ServiceError> {
         if after.is_terminal()
             && let Some((tenant, application, handle)) = consent_scope
         {
             self.owner_grants_mut()
                 .reclaim_owner_grants_for_membership(&tenant, &application, &handle)?;
         }
-        Ok(after.as_token().to_owned())
+        Ok(())
     }
 
     /// Mint the identity-adjudicator capability for one authenticated adjudication workload and
@@ -644,8 +727,57 @@ impl RataHqService {
             .map_err(ServiceError::Identity)?;
         let capability = self
             .bootstrap
-            .grant(IdentityActorRole::IdentityAdjudicator, actor);
+            .grant(IdentityActorRole::IdentityAdjudicator, actor)?;
         Ok((capability, self.touch_identity()))
+    }
+
+    /// Mint the tenant-administrator capability for one authenticated management workload
+    /// and return it with the caller's tenant and the mutable register.
+    ///
+    /// The role comes from the authenticated `management-onboard` scope; the tenant is the
+    /// workload's own. When the client authority holds a registration of `application` under
+    /// that tenant, the identity register consumes the `ApplicationId -> TenantId` fact first
+    /// (idempotent). A foreign or unknown application is left for the register to refuse.
+    pub(crate) fn identity_tenant_administration(
+        &mut self,
+        manager: &crate::client_auth::AuthorizedWorkload,
+        application: &ratahq_identity::domain::ApplicationId,
+    ) -> Result<
+        (
+            ratahq_identity::capability::RoleCapability,
+            ratahq_identity::domain::TenantId,
+            &mut IdentityRegister,
+        ),
+        ServiceError,
+    > {
+        if manager.scope != crate::consumer::MANAGEMENT_SCOPE {
+            return Err(ServiceError::ConsumerRefused {
+                code: "identity-authority-insufficient",
+                detail: "the caller lacks tenant administration authority".to_owned(),
+            });
+        }
+        let tenant = ratahq_identity::domain::TenantId::new(manager.tenant_id.clone())
+            .map_err(ServiceError::Identity)?;
+        let actor = ratahq_identity::domain::ActorRef::new(manager.client_id.clone())
+            .map_err(ServiceError::Identity)?;
+        let capability = self
+            .bootstrap
+            .grant(IdentityActorRole::TenantAdministrator, actor)?;
+        let owned_here = self
+            .core
+            .client_authority()
+            .registered_clients()
+            .any(|registered| {
+                registered.application_id == application.as_str()
+                    && registered.tenant_id == manager.tenant_id
+            });
+        if owned_here {
+            // Idempotent: a no-op, with no journal event, when the fact is already consumed.
+            self.touch_identity()
+                .register_application(&capability, application.clone(), tenant.clone())
+                .map_err(crate::consumer::route_refusal)?;
+        }
+        Ok((capability, tenant, self.touch_identity()))
     }
 
     /// Stage one arbitrary service command as a sealed candidate and restore the live checkpoint.

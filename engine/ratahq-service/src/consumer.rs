@@ -15,6 +15,7 @@ mod onboarding;
 mod operation;
 mod projection;
 mod proposals;
+mod provider_routes;
 mod registration;
 
 #[cfg(test)]
@@ -75,6 +76,12 @@ pub use proposals::{
     IdentityProposalRefusedResult, IdentityProposalResult, IdentityProposalView,
     IdentityProposalWithdrawnResult, MAX_PROPOSAL_ENTRIES, ProposalDecision, ProposeMergeCommand,
     ProposeSplitCommand,
+};
+pub(crate) use provider_routes::route_refusal;
+pub use provider_routes::{
+    ProviderRouteKeysRotatedResult, ProviderRouteOutcome, ProviderRouteRegisteredResult,
+    ProviderRouteView, ProviderRouteWithdrawnResult, RegisterProviderRouteCommand,
+    RotateProviderRouteKeysCommand, WithdrawProviderRouteCommand,
 };
 pub use registration::{
     RegistrationDecision, RegistrationDecisionCommand, RegistrationDecisionResult,

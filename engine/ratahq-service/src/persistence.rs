@@ -926,6 +926,19 @@ impl<S: Store> ReadAuthority<S> {
             .identity_proposal_view(presented_token, kind, proposal_id, now)
     }
 
+    /// One provider route of an application the caller's tenant owns.
+    pub fn provider_route_view(
+        &self,
+        presented_token: &str,
+        application: &str,
+        route: &str,
+        now: u64,
+    ) -> Result<crate::consumer::ProviderRouteView, ServiceError> {
+        self.ensure_not_poisoned()?;
+        self.core
+            .provider_route_view(presented_token, application, route, now)
+    }
+
     /// One canonical person's identity state, for the identity adjudicator only.
     pub fn identity_person_state(
         &self,
@@ -3036,6 +3049,54 @@ impl<S: Store> PersistedService<S> {
             now,
         )?;
         self.run_consumer_operation(prepared, now, RataHqService::canonicalize_identity_person)
+            .await
+    }
+
+    /// Register one provider route as the caller tenant's administrator.
+    pub async fn register_provider_route(
+        &mut self,
+        presented_token: &str,
+        command: crate::consumer::RegisterProviderRouteCommand,
+        now: u64,
+    ) -> Result<OperationView<crate::consumer::ProviderRouteRegisteredResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let prepared =
+            self.service
+                .core
+                .prepare_register_provider_route(presented_token, command, now)?;
+        self.run_consumer_operation(prepared, now, RataHqService::register_provider_route)
+            .await
+    }
+
+    /// Replace one provider route's pinned key set with a new version.
+    pub async fn rotate_provider_route_keys(
+        &mut self,
+        presented_token: &str,
+        command: crate::consumer::RotateProviderRouteKeysCommand,
+        now: u64,
+    ) -> Result<OperationView<crate::consumer::ProviderRouteKeysRotatedResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let prepared =
+            self.service
+                .core
+                .prepare_rotate_provider_route_keys(presented_token, command, now)?;
+        self.run_consumer_operation(prepared, now, RataHqService::rotate_provider_route_keys)
+            .await
+    }
+
+    /// Withdraw one provider route. Terminal.
+    pub async fn withdraw_provider_route(
+        &mut self,
+        presented_token: &str,
+        command: crate::consumer::WithdrawProviderRouteCommand,
+        now: u64,
+    ) -> Result<OperationView<crate::consumer::ProviderRouteWithdrawnResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let prepared =
+            self.service
+                .core
+                .prepare_withdraw_provider_route(presented_token, command, now)?;
+        self.run_consumer_operation(prepared, now, RataHqService::withdraw_provider_route)
             .await
     }
 

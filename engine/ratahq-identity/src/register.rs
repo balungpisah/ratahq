@@ -40,7 +40,7 @@ use crate::{
         ApplicationAccountRef, ApplicationId, AuthenticatedPrincipal, BindingId, BindingKey,
         HandleDerivationKey, MembershipHandle, MembershipId, NamespaceVersion,
         ParticipationEpochId, ProofClass, ProviderAdapter, ProviderAdapterConfig, ProviderIssuer,
-        ProviderKind, ProviderSubject, ResolutionCaseId, StoredProviderAdapter, TenantId,
+        ProviderKind, ProviderRouteId, ResolutionCaseId, StoredProviderAdapter, TenantId,
     },
     error::IdentityError,
     event::{DependencyFence, IdentityActorRole, IdentityEvent, IdentityEventKind},
@@ -53,7 +53,10 @@ use crate::{
         ControlState, ParticipationEpochRecord, ParticipationEpochStatus, PersonDisposition,
         PersonRecord, ResolutionState, StoredPersonRecord, UncertaintyState,
     },
+    provider_route::{ProviderRoute, StoredProviderRoute},
+    provider_verify::{LoginExpectation, VerifiedProviderLogin, verify_id_token},
     snapshot::{SealedRegisterSnapshot, SnapshotSigner, SnapshotVerifyingKey},
+    subject::{SubjectCapability, SubjectRelation, SubjectSessionClass},
 };
 
 // Compromise and recovery lifecycle; the methods live here logically as
@@ -63,6 +66,11 @@ mod merge;
 pub use merge::DualControlApproval;
 #[path = "register_recovery.rs"]
 mod recovery;
+#[path = "register_routes.rs"]
+mod routes;
+#[path = "register_subject.rs"]
+mod subject_commands;
+use subject_commands::login_actor_ref;
 
 /// Every monotonic counter in this aggregate is bounded below `u64::MAX`. Restore refuses a
 /// counter parked at the ceiling, so producers refuse the advance that would publish
@@ -297,6 +305,9 @@ pub struct IdentityRegister {
     /// name an adapter that a privileged actor put here, so the namespace scope kind, sector,
     /// and canonicalization version are never a caller's choice.
     provider_adapters: BTreeMap<String, ProviderAdapter>,
+    /// `application|route -> route`: per-application OIDC trust material registered by the
+    /// owning tenant's administrator. The only source of verified provider logins.
+    provider_routes: BTreeMap<String, ProviderRoute>,
     persons: BTreeMap<SubjectId, PersonRecord>,
     memberships: BTreeMap<MembershipId, MembershipRecord>,
     /// `subject|application -> membership`, holding the pair reservation.
@@ -327,6 +338,9 @@ struct RegisterSnapshot {
     handle_key: HandleDerivationKey,
     applications: BTreeMap<ApplicationId, TenantId>,
     provider_adapters: BTreeMap<String, StoredProviderAdapter>,
+    /// Absent in snapshots written before provider routes existed.
+    #[serde(default)]
+    provider_routes: BTreeMap<String, StoredProviderRoute>,
     persons: BTreeMap<SubjectId, StoredPersonRecord>,
     memberships: BTreeMap<MembershipId, MembershipRecord>,
     pair_reservations: BTreeMap<String, MembershipId>,
@@ -346,6 +360,7 @@ struct RegisterSnapshot {
 struct RestoredRegisterView<'a> {
     applications: &'a BTreeMap<ApplicationId, TenantId>,
     provider_adapters: &'a BTreeMap<String, ProviderAdapter>,
+    provider_routes: &'a BTreeMap<String, ProviderRoute>,
     persons: &'a BTreeMap<SubjectId, PersonRecord>,
     memberships: &'a BTreeMap<MembershipId, MembershipRecord>,
     pair_reservations: &'a BTreeMap<String, MembershipId>,
@@ -369,6 +384,7 @@ impl RestoredRegisterView<'_> {
         self.check_ordinal_counters()?;
         self.check_counter_ceilings()?;
         self.check_provider_adapters()?;
+        self.check_provider_routes()?;
         self.check_pair_reservations()?;
         self.check_key_reservations()?;
         self.check_membership_handles()?;
@@ -377,6 +393,24 @@ impl RestoredRegisterView<'_> {
 
     fn refuse_restore<T>(detail: String) -> Result<T, IdentityError> {
         Err(IdentityError::RestoreInvariantViolated { detail })
+    }
+
+    /// Every route is filed under its own `application|route` key and belongs to a
+    /// registered application whose owning tenant is the route's tenant.
+    fn check_provider_routes(&self) -> Result<(), IdentityError> {
+        for (key, route) in self.provider_routes {
+            if key != &ProviderRoute::registry_key(route.application(), route.route()) {
+                return Self::refuse_restore(format!(
+                    "provider route {key} is filed under a key it does not carry"
+                ));
+            }
+            if self.applications.get(route.application()) != Some(route.tenant()) {
+                return Self::refuse_restore(format!(
+                    "provider route {key} names an application not owned by its tenant"
+                ));
+            }
+        }
+        Ok(())
     }
 
     // EVERY keyed map must be filed under the identity the record carries.
@@ -751,6 +785,7 @@ impl IdentityRegister {
             handle_key,
             applications: BTreeMap::new(),
             provider_adapters: BTreeMap::new(),
+            provider_routes: BTreeMap::new(),
             persons: BTreeMap::new(),
             memberships: BTreeMap::new(),
             pair_reservations: BTreeMap::new(),
@@ -818,6 +853,14 @@ impl IdentityRegister {
             .into_iter()
             .map(|(key, adapter)| (key, adapter.into_adapter()))
             .collect();
+        let provider_routes = snapshot
+            .provider_routes
+            .into_iter()
+            .map(|(key, route)| route.into_route().map(|route| (key, route)))
+            .collect::<Result<BTreeMap<_, _>, _>>()
+            .map_err(|error| IdentityError::RestoreInvariantViolated {
+                detail: format!("provider route failed revalidation: {error}"),
+            })?;
         let persons = snapshot
             .persons
             .into_iter()
@@ -833,6 +876,7 @@ impl IdentityRegister {
         let view = RestoredRegisterView {
             applications: &snapshot.applications,
             provider_adapters: &provider_adapters,
+            provider_routes: &provider_routes,
             persons: &persons,
             memberships: &snapshot.memberships,
             pair_reservations: &snapshot.pair_reservations,
@@ -852,6 +896,7 @@ impl IdentityRegister {
             handle_key: snapshot.handle_key,
             applications: snapshot.applications,
             provider_adapters,
+            provider_routes,
             persons,
             memberships: snapshot.memberships,
             pair_reservations: snapshot.pair_reservations,
@@ -1076,6 +1121,7 @@ impl IdentityRegister {
         ))
     }
 
+    #[cfg(test)]
     fn require_provider_adapter(
         &self,
         provider_kind: &ProviderKind,
@@ -1092,38 +1138,70 @@ impl IdentityRegister {
     // Authentication mints: the only public way to obtain an AuthenticatedPrincipal
     // -----------------------------------------------------------------------------------
 
-    /// Mint the login result of a provider assertion, in the namespace the REGISTERED adapter
-    /// chose.
-    ///
-    /// Every input the caller supplies is either checked against register-held state or is not
-    /// namespace-bearing: the adapter must be registered, the application must carry a
-    /// registry-consumed owning tenant, and the tenant used for a `tenant`-scoped namespace is
-    /// that resolved tenant rather than one the caller named. The caller therefore cannot pick
-    /// the issuer, the scope kind, the sector, or the version.
-    ///
-    /// What this does NOT establish is that the provider ever spoke: no signature, token,
-    /// nonce, or issuer metadata is verified anywhere in this crate. See the module docs — that
-    /// is the honest residual trust assumption at the true boundary, and it belongs to a
-    /// verifying authenticator that does not exist yet.
-    pub fn authenticate_provider_assertion(
+    /// Test-only: mint a provider principal in the namespace the REGISTERED adapter declares,
+    /// with no token. Production provider logins come only from
+    /// the crate-private `authenticate_provider_login`, which consumes a verified ID token.
+    #[cfg(test)]
+    pub(crate) fn test_provider_assertion(
         &self,
-        cap: &RoleCapability,
         provider_kind: &ProviderKind,
         canonical_issuer: &ProviderIssuer,
         application: &ApplicationId,
-        provider_subject: ProviderSubject,
+        provider_subject: crate::domain::ProviderSubject,
     ) -> Result<AuthenticatedPrincipal, IdentityError> {
-        require_capability(
-            cap,
-            &[IdentityActorRole::SubjectController],
-            "authenticate-provider-assertion",
-        )?;
         let tenant = self.owning_tenant(application)?;
         let adapter = self.require_provider_adapter(provider_kind, canonical_issuer)?;
         let principal = adapter.principal(&tenant, application, provider_subject)?;
         Ok(AuthenticatedPrincipal::from_provider_assertion(
             principal,
             application.clone(),
+        ))
+    }
+
+    /// Verify one ID token offline against the application's registered route. Every
+    /// refusal is [`IdentityError::ProviderLoginRefused`] with a fixed reason class.
+    pub fn verify_provider_login(
+        &self,
+        application: &ApplicationId,
+        route: &ProviderRouteId,
+        id_token: &str,
+        expectation: &LoginExpectation<'_>,
+    ) -> Result<VerifiedProviderLogin, IdentityError> {
+        let route =
+            self.provider_route(application, route)
+                .ok_or(IdentityError::ProviderLoginRefused {
+                    reason: "route-unknown",
+                })?;
+        verify_id_token(route, id_token, expectation).map_err(|rejection| {
+            IdentityError::ProviderLoginRefused {
+                reason: rejection.reason_class(),
+            }
+        })
+    }
+
+    /// Mint the login result of a verified ID token. The route must still be registered,
+    /// active, at the key-set version that verified the token, and owned by the
+    /// application's registry-resolved tenant.
+    ///
+    /// The login is consumed by value and must be current at `now`
+    /// (`require_current_login`): the same route checks as at verification, and no older
+    /// than [`crate::provider_verify::MAX_LOGIN_AGE_SECONDS`].
+    ///
+    /// Crate-private: a login-derived [`AuthenticatedPrincipal`] is `Clone`, so it never
+    /// leaves the register. Every public entry that needs one —
+    /// [`Self::create_or_bind_from_login`], [`Self::link_binding_from_login`],
+    /// [`Self::subject_capability`] — takes the non-`Clone` [`VerifiedProviderLogin`] and the
+    /// current time instead, so a login is single-use and cannot outlive its route or age.
+    pub(crate) fn authenticate_provider_login(
+        &self,
+        verified: VerifiedProviderLogin,
+        now: u64,
+    ) -> Result<AuthenticatedPrincipal, IdentityError> {
+        self.require_current_login(&verified, now)?;
+        Ok(AuthenticatedPrincipal::from_provider_login(
+            verified.principal,
+            verified.application,
+            verified.authenticated_at,
         ))
     }
 
@@ -1145,9 +1223,11 @@ impl IdentityRegister {
         application: &ApplicationId,
         proof_class: ProofClass,
     ) -> Result<AuthenticatedPrincipal, IdentityError> {
+        // RataHQ verifies no application-local credential, so only operator provisioning may
+        // assert one, and only for the provisioning ceremony it is limited to.
         require_capability(
             cap,
-            &[IdentityActorRole::SubjectController],
+            &[IdentityActorRole::IdentityProvisioner],
             "authenticate-account-login",
         )?;
         self.owning_tenant(application)?;
@@ -1258,11 +1338,73 @@ impl IdentityRegister {
         cap: &RoleCapability,
         request: CreateOrBindRequest,
     ) -> Result<CeremonyRecord, IdentityError> {
+        // Operator provisioning: create a provisional person with its first membership from an
+        // application-local account, or record a refusal. It can never bind an existing
+        // person, quarantine a duplicate, or present a provider login.
         require_capability(
             cap,
-            &[IdentityActorRole::SubjectController],
+            &[IdentityActorRole::IdentityProvisioner],
             "create-or-bind",
         )?;
+        if !matches!(
+            request.branch,
+            CeremonyBranch::CreateProvisionalPerson { .. } | CeremonyBranch::RejectOrDefer { .. }
+        ) || request.authenticated.proof_class() == ProofClass::ProviderAssertion
+        {
+            return Err(IdentityError::AuthorityInsufficient {
+                action: "create-or-bind",
+                required: IdentityActorRole::SubjectController.as_token(),
+                presented: IdentityActorRole::IdentityProvisioner.as_token(),
+            });
+        }
+        self.run_create_or_bind(cap, request)
+    }
+
+    /// The create-or-bind ceremony entered by the holder of a verified provider login with no
+    /// existing person: create a provisional person, quarantine a suspected duplicate, or
+    /// record a refusal.
+    ///
+    /// `BindExistingPerson` has no public path in P1. Binding a principal into an existing
+    /// person would let a capability minted through one application's route (whose IdP that
+    /// tenant controls) attach principals in another application — cross-tenant identity
+    /// authority. Adding a principal to the holder's own membership is
+    /// [`Self::link_binding`]; joining a further application waits for the P3 link design.
+    ///
+    /// Consumes the verified login and rechecks it at `now` (route, key-set version, tenant,
+    /// age). The ceremony's application is the login's own.
+    pub fn create_or_bind_from_login(
+        &mut self,
+        verified: VerifiedProviderLogin,
+        now: u64,
+        route: CreationRoute,
+        branch: CeremonyBranch,
+    ) -> Result<CeremonyRecord, IdentityError> {
+        let application = verified.application.clone();
+        let authenticated = self.authenticate_provider_login(verified, now)?;
+        let request = CreateOrBindRequest {
+            authenticated,
+            application,
+            route,
+            branch,
+        };
+        if matches!(request.branch, CeremonyBranch::BindExistingPerson { .. }) {
+            return Err(IdentityError::SubjectMismatch {
+                action: "create-or-bind",
+                reason: "binding an existing person requires that person's capability",
+            });
+        }
+        let cap = RoleCapability::subject_controller(login_actor_ref(
+            request.authenticated.key(),
+            &request.application,
+        )?);
+        self.run_create_or_bind(&cap, request)
+    }
+
+    fn run_create_or_bind(
+        &mut self,
+        cap: &RoleCapability,
+        request: CreateOrBindRequest,
+    ) -> Result<CeremonyRecord, IdentityError> {
         request
             .authenticated
             .require_application(&request.application)?;
@@ -1641,7 +1783,10 @@ impl IdentityRegister {
     ) -> Result<MembershipId, IdentityError> {
         require_capability(
             cap,
-            &[IdentityActorRole::SubjectController],
+            &[
+                IdentityActorRole::IdentityProvisioner,
+                IdentityActorRole::SubjectController,
+            ],
             "join-application",
         )?;
         let tenant = self.owning_tenant(application)?;
@@ -2115,12 +2260,16 @@ impl IdentityRegister {
     /// Commit an authorized terminal departure: `-> leaving`, then every binding is revoked
     /// and every dependency fenced. The person and its memberships in other applications are
     /// untouched. Direct [`MembershipTransition::Leave`] uses the same fence.
+    ///
+    /// Only the subject may leave: the capability must be an ordinary-class capability of
+    /// this subject, minted through this exact membership at its current epochs.
     pub fn leave_application(
         &mut self,
-        cap: &RoleCapability,
+        cap: &SubjectCapability,
         subject: &SubjectId,
         application: &ApplicationId,
     ) -> Result<MembershipId, IdentityError> {
+        self.require_subject(cap, "leave", subject)?;
         let membership_id = self
             .pair_reservations
             .get(&pair_key(subject, application))
@@ -2128,8 +2277,9 @@ impl IdentityRegister {
             .ok_or_else(|| IdentityError::UnknownMembership {
                 membership: pair_key(subject, application),
             })?;
+        self.require_relation(cap, "leave", &membership_id, SubjectSessionClass::Ordinary)?;
         self.transition_membership(
-            cap,
+            &cap.role,
             &membership_id,
             MembershipTransition::Leave,
             "authorized-departure",
@@ -2139,13 +2289,30 @@ impl IdentityRegister {
 
     /// Close a fenced departure as `terminated`. Remaining live bindings are revoked
     /// atomically with the terminal transition so a leftover attach cannot keep a key.
+    ///
+    /// Requires the departure-class capability of the subject who left
+    /// ([`Self::departure_capability`]).
     pub fn close_departure(
         &mut self,
-        cap: &RoleCapability,
+        cap: &SubjectCapability,
         membership_id: &MembershipId,
     ) -> Result<(), IdentityError> {
-        self.transition_membership(
+        let subject = self
+            .memberships
+            .get(membership_id)
+            .map(|membership| membership.subject.clone())
+            .ok_or_else(|| IdentityError::UnknownMembership {
+                membership: membership_id.to_string(),
+            })?;
+        self.require_subject(cap, "close-departure", &subject)?;
+        self.require_relation(
             cap,
+            "close-departure",
+            membership_id,
+            SubjectSessionClass::Departure,
+        )?;
+        self.transition_membership(
+            &cap.role,
             membership_id,
             MembershipTransition::CloseTermination,
             "departure-closed",
@@ -2157,14 +2324,59 @@ impl IdentityRegister {
     // Bindings
     // -----------------------------------------------------------------------------------
 
+    /// Link the principal of a fresh verified login to the holder's own membership in the
+    /// login's application. Consumes the login and rechecks it at `now` (route, key-set
+    /// version, tenant, age).
+    pub fn link_binding_from_login(
+        &mut self,
+        cap: &SubjectCapability,
+        subject: &SubjectId,
+        verified: VerifiedProviderLogin,
+        now: u64,
+    ) -> Result<BindingId, IdentityError> {
+        let application = verified.application.clone();
+        let authenticated = self.authenticate_provider_login(verified, now)?;
+        self.link_principal(cap, subject, &application, &authenticated)
+    }
+
     /// Add a binding to an existing pair-reserving membership under fresh exact proof.
+    ///
+    /// For an application-local account principal (minted by provisioning). A login-derived
+    /// principal is refused here: it must arrive as a consumed
+    /// [`VerifiedProviderLogin`] through [`Self::link_binding_from_login`].
     pub fn link_binding(
         &mut self,
-        cap: &RoleCapability,
+        cap: &SubjectCapability,
         subject: &SubjectId,
         application: &ApplicationId,
         authenticated: &AuthenticatedPrincipal,
     ) -> Result<BindingId, IdentityError> {
+        if authenticated.authenticated_at().is_some() {
+            return Err(IdentityError::SubjectMismatch {
+                action: "link",
+                reason: "a provider login links only as a consumed verified login",
+            });
+        }
+        self.link_principal(cap, subject, application, authenticated)
+    }
+
+    fn link_principal(
+        &mut self,
+        cap: &SubjectCapability,
+        subject: &SubjectId,
+        application: &ApplicationId,
+        authenticated: &AuthenticatedPrincipal,
+    ) -> Result<BindingId, IdentityError> {
+        self.require_subject(cap, "link", subject)?;
+        let reserved = self
+            .pair_reservations
+            .get(&pair_key(subject, application))
+            .cloned()
+            .ok_or_else(|| IdentityError::UnknownMembership {
+                membership: pair_key(subject, application),
+            })?;
+        self.require_relation(cap, "link", &reserved, SubjectSessionClass::Ordinary)?;
+        let cap = &cap.role;
         require_capability(cap, &[IdentityActorRole::SubjectController], "link")?;
         authenticated.require_application(application)?;
         let person = self
@@ -2202,11 +2414,27 @@ impl IdentityRegister {
     /// person remain unless separately transitioned.
     pub fn unlink_binding(
         &mut self,
-        cap: &RoleCapability,
+        cap: &SubjectCapability,
         binding_id: &BindingId,
     ) -> Result<(), IdentityError> {
-        require_capability(cap, &[IdentityActorRole::SubjectController], "unlink")?;
-        self.transition_binding(cap, binding_id, BindingTransition::Revoke, "unlinked")
+        let membership_id = self
+            .bindings
+            .get(binding_id)
+            .map(|binding| binding.membership_id.clone())
+            .ok_or_else(|| IdentityError::UnknownBinding {
+                binding: binding_id.to_string(),
+            })?;
+        let subject = self
+            .memberships
+            .get(&membership_id)
+            .map(|membership| membership.subject.clone())
+            .ok_or_else(|| IdentityError::UnknownMembership {
+                membership: membership_id.to_string(),
+            })?;
+        self.require_subject(cap, "unlink", &subject)?;
+        self.require_relation(cap, "unlink", &membership_id, SubjectSessionClass::Ordinary)?;
+        require_capability(&cap.role, &[IdentityActorRole::SubjectController], "unlink")?;
+        self.transition_binding(&cap.role, binding_id, BindingTransition::Revoke, "unlinked")
     }
 
     /// Apply one named binding transition. Terminal binding state is never undone.
@@ -2833,13 +3061,20 @@ fn binding_cause(route: CreationRoute) -> BindingCause {
 }
 
 /// Which roles may apply which membership transition. Reactivation, supersession, and
-/// tombstoning are adjudicator-only; ordinary activation, departure, and closure belong to
-/// the subject controller; restriction and suspension are policy or adjudication decisions.
+/// tombstoning are adjudicator-only; activation belongs to provisioning or the subject;
+/// departure and closure belong to the subject alone, which the constitutional bootstrap can
+/// never grant; restriction and suspension are policy or adjudication decisions. The first
+/// listed role is the one an operator channel mints.
 pub fn required_membership_roles(transition: MembershipTransition) -> &'static [IdentityActorRole] {
     match transition {
-        MembershipTransition::Activate
-        | MembershipTransition::Leave
-        | MembershipTransition::CloseTermination => &[IdentityActorRole::SubjectController],
+        MembershipTransition::Activate => &[
+            IdentityActorRole::IdentityProvisioner,
+            IdentityActorRole::SubjectController,
+        ],
+        // Departure is the subject's own act: only a subject capability carries this role.
+        MembershipTransition::Leave | MembershipTransition::CloseTermination => {
+            &[IdentityActorRole::SubjectController]
+        }
         MembershipTransition::Restrict | MembershipTransition::Suspend => &[
             IdentityActorRole::ConstitutionalPolicyAuthority,
             IdentityActorRole::IdentityAdjudicator,
@@ -2906,10 +3141,12 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
+    use crate::domain::ProviderSubject;
     use crate::domain::{
         AccountNamespace, ActorRef, ApplicationUserId, NamespaceScopeKind, ProviderAdapterConfig,
     };
     use crate::event::IdentityActor;
+    use crate::subject::SubjectSessionClass;
 
     const TENANT: &str = "tenant-one";
     const APP_A: &str = "app-one";
@@ -2938,12 +3175,141 @@ mod tests {
         BOOT.get_or_init(ConstitutionalBootstrap::new)
     }
 
+    /// Unchecked role mint for role-gate tests. The bootstrap itself refuses
+    /// `SubjectController`; see `bootstrap_cannot_mint_the_subject_controller_role`.
     fn mint(role: IdentityActorRole) -> RoleCapability {
-        test_bootstrap().grant(role, ActorRef::new(TEST_ACTOR_REF).unwrap())
+        RoleCapability::for_test(role, ActorRef::new(TEST_ACTOR_REF).unwrap())
     }
 
+    /// A forged subject-controller role capability. Only role-table gates still accept a
+    /// role capability; every subject command takes a `SubjectCapability` instead.
     fn controller() -> RoleCapability {
         mint(IdentityActorRole::SubjectController)
+    }
+
+    fn provisioner() -> RoleCapability {
+        mint(IdentityActorRole::IdentityProvisioner)
+    }
+
+    /// The person-mediated commands, each run with a subject capability minted for exactly
+    /// the subject/relation the call names (test support: no login), so every test that used
+    /// to present one universal subject-controller role now presents that person's own
+    /// capability.
+    trait SubjectActs {
+        fn cap_for(
+            &self,
+            subject: &SubjectId,
+            application: Option<&ApplicationId>,
+            class: SubjectSessionClass,
+        ) -> SubjectCapability;
+        fn leave_as(
+            &mut self,
+            subject: &SubjectId,
+            application: &ApplicationId,
+        ) -> Result<MembershipId, IdentityError>;
+        fn close_departure_as(&mut self, membership: &MembershipId) -> Result<(), IdentityError>;
+        fn link_as(
+            &mut self,
+            subject: &SubjectId,
+            application: &ApplicationId,
+            authenticated: &AuthenticatedPrincipal,
+        ) -> Result<BindingId, IdentityError>;
+        fn unlink_as(&mut self, binding: &BindingId) -> Result<(), IdentityError>;
+        fn begin_recovery_as(&mut self, subject: &SubjectId) -> Result<(), IdentityError>;
+    }
+
+    impl SubjectActs for IdentityRegister {
+        fn cap_for(
+            &self,
+            subject: &SubjectId,
+            application: Option<&ApplicationId>,
+            class: SubjectSessionClass,
+        ) -> SubjectCapability {
+            self.test_subject_capability(subject, application, class)
+                .or_else(|_| self.test_subject_capability(subject, None, class))
+                .unwrap_or_else(|_| {
+                    // An unknown person: a capability naming it can only be refused.
+                    SubjectCapability {
+                        role: RoleCapability::subject_controller(
+                            ActorRef::new("subject-test-unknown").unwrap(),
+                        ),
+                        subject: subject.clone(),
+                        person_epoch: 0,
+                        relation: None,
+                        class,
+                        authenticated_at: 0,
+                    }
+                })
+        }
+
+        fn leave_as(
+            &mut self,
+            subject: &SubjectId,
+            application: &ApplicationId,
+        ) -> Result<MembershipId, IdentityError> {
+            let cap = self.cap_for(subject, Some(application), SubjectSessionClass::Ordinary);
+            self.leave_application(&cap, subject, application)
+        }
+
+        fn close_departure_as(&mut self, membership: &MembershipId) -> Result<(), IdentityError> {
+            let cap = match self.membership(membership) {
+                Some(record) => {
+                    let (subject, application) =
+                        (record.subject.clone(), record.application.clone());
+                    let mut cap =
+                        self.cap_for(&subject, Some(&application), SubjectSessionClass::Departure);
+                    // A terminal relation has left the pair reservation; name it directly.
+                    if cap.relation.is_none() {
+                        cap.relation = Some(SubjectRelation {
+                            application,
+                            membership: membership.clone(),
+                            binding: None,
+                            membership_epoch: record.membership_epoch,
+                        });
+                    }
+                    cap
+                }
+                None => self.cap_for(
+                    &SubjectId::new("unknown-subject").unwrap(),
+                    None,
+                    SubjectSessionClass::Departure,
+                ),
+            };
+            self.close_departure(&cap, membership)
+        }
+
+        fn link_as(
+            &mut self,
+            subject: &SubjectId,
+            application: &ApplicationId,
+            authenticated: &AuthenticatedPrincipal,
+        ) -> Result<BindingId, IdentityError> {
+            let cap = self.cap_for(subject, Some(application), SubjectSessionClass::Ordinary);
+            self.link_binding(&cap, subject, application, authenticated)
+        }
+
+        fn unlink_as(&mut self, binding: &BindingId) -> Result<(), IdentityError> {
+            let owner = self.binding(binding).and_then(|record| {
+                self.membership(&record.membership_id)
+                    .map(|membership| (membership.subject.clone(), membership.application.clone()))
+            });
+            let cap = match owner {
+                Some((subject, application)) => {
+                    self.cap_for(&subject, Some(&application), SubjectSessionClass::Ordinary)
+                }
+                None => self.cap_for(
+                    &SubjectId::new("unknown-subject").unwrap(),
+                    None,
+                    SubjectSessionClass::Ordinary,
+                ),
+            };
+            self.unlink_binding(&cap, binding)
+        }
+
+        fn begin_recovery_as(&mut self, subject: &SubjectId) -> Result<(), IdentityError> {
+            let cap = self.cap_for(subject, None, SubjectSessionClass::RightsRecovery);
+            self.begin_recovery(&cap, subject)
+        }
     }
 
     fn adjudicator() -> RoleCapability {
@@ -3000,11 +3366,32 @@ mod tests {
             }
         }
 
+        /// Route each ceremony through the authority production uses for it: the subject's
+        /// capability's role for the internal bind-existing mechanics, the verified login for a
+        /// provider principal, and operator provisioning for an application-local account.
         fn create_or_bind(
             &mut self,
             request: CreateOrBindRequest,
         ) -> Result<CeremonyRecord, IdentityError> {
-            self.register.create_or_bind(&controller(), request)
+            // `BindExistingPerson` has no public path in P1 (cross-application binding waits
+            // for the P3 link design). These tests exercise the ceremony mechanics directly,
+            // under a subject-controller role naming that person, exactly as the universal
+            // forged role did before P1.
+            if let CeremonyBranch::BindExistingPerson { subject } = &request.branch {
+                let cap = self
+                    .register
+                    .cap_for(subject, None, SubjectSessionClass::Ordinary);
+                return self.register.run_create_or_bind(&cap.role, request);
+            }
+            if request.authenticated.proof_class() == ProofClass::ProviderAssertion {
+                return self.register.run_create_or_bind(
+                    &RoleCapability::subject_controller(
+                        login_actor_ref(request.authenticated.key(), &request.application).unwrap(),
+                    ),
+                    request,
+                );
+            }
+            self.register.create_or_bind(&provisioner(), request)
         }
     }
 
@@ -3081,7 +3468,7 @@ mod tests {
     ) -> AuthenticatedPrincipal {
         register
             .authenticate_account_login(
-                &controller(),
+                &provisioner(),
                 account_ref(app, user),
                 &application(app),
                 proof,
@@ -3098,8 +3485,7 @@ mod tests {
         provider_subject: &str,
     ) -> AuthenticatedPrincipal {
         register
-            .authenticate_provider_assertion(
-                &controller(),
+            .test_provider_assertion(
                 &provider_kind(),
                 &provider_issuer(),
                 &application(app),
@@ -3506,7 +3892,7 @@ mod tests {
         );
         let error = fresh
             .create_or_bind(
-                &controller(),
+                &provisioner(),
                 CreateOrBindRequest {
                     authenticated: account_login(
                         &register,
@@ -3686,12 +4072,7 @@ mod tests {
         let membership = settled_person(&mut register, "alice", APP_A, "user-1");
         let oauth = oauth_login(&register, APP_A, "provider-sub-1");
         let linked = register
-            .link_binding(
-                &controller(),
-                &subject("alice"),
-                &application(APP_A),
-                &oauth,
-            )
+            .link_as(&subject("alice"), &application(APP_A), &oauth)
             .unwrap();
         assert_eq!(register.binding(&linked).unwrap().cause, BindingCause::Link);
         assert!(matches!(
@@ -3702,7 +4083,7 @@ mod tests {
             Ok(ResolutionOutcome::ResolvedMembership { .. })
         ));
         let epoch_before = register.membership(&membership).unwrap().binding_epoch;
-        register.unlink_binding(&controller(), &linked).unwrap();
+        register.unlink_as(&linked).unwrap();
         assert_eq!(
             register.binding(&linked).unwrap().state,
             BindingState::Revoked
@@ -3734,18 +4115,13 @@ mod tests {
         // Alice holds the reservation for one exact adapter-minted external key.
         let shared = oauth_login(&register, APP_B, "provider-sub-shared");
         register
-            .link_binding(
-                &controller(),
-                &subject("alice"),
-                &application(APP_B),
-                &shared,
-            )
+            .link_as(&subject("alice"), &application(APP_B), &shared)
             .unwrap();
         // Bob presents the same exact key in the same application. It is reserved to at most
         // one subject, so the link refuses — and the refusal names only what bob presented,
         // never the canonical subject that holds it.
         let error = register
-            .link_binding(&controller(), &subject("bob"), &application(APP_B), &shared)
+            .link_as(&subject("bob"), &application(APP_B), &shared)
             .unwrap_err();
         assert!(matches!(error, IdentityError::BindingKeyReserved { .. }));
         assert!(!error.to_string().contains("alice"));
@@ -3771,7 +4147,7 @@ mod tests {
             })
             .unwrap();
         register
-            .leave_application(&controller(), &subject("alice"), &application(APP_A))
+            .leave_as(&subject("alice"), &application(APP_A))
             .unwrap();
         assert_eq!(
             register.membership(&membership).unwrap().state,
@@ -3781,9 +4157,7 @@ mod tests {
             register.resolve(&account_key(APP_A, "user-1"), &application(APP_A)),
             Ok(ResolutionOutcome::Unbound)
         );
-        register
-            .close_departure(&controller(), &membership)
-            .unwrap();
+        register.close_departure_as(&membership).unwrap();
         assert_eq!(
             register.membership(&membership).unwrap().state,
             MembershipState::Terminated
@@ -3824,9 +4198,9 @@ mod tests {
         let first = settled_person(&mut register, "alice", APP_A, "user-1");
         let first_handle = register.membership(&first).unwrap().handle.clone();
         register
-            .leave_application(&controller(), &subject("alice"), &application(APP_A))
+            .leave_as(&subject("alice"), &application(APP_A))
             .unwrap();
-        register.close_departure(&controller(), &first).unwrap();
+        register.close_departure_as(&first).unwrap();
         // The same human proves the same legitimate account key again.
         let record = register
             .create_or_bind(CreateOrBindRequest {
@@ -3877,7 +4251,9 @@ mod tests {
         };
         let before = register.events().len();
         // The proposer itself cannot approve, and a non-adjudicator role is refused.
-        let own = test_bootstrap().grant(IdentityActorRole::IdentityAdjudicator, proposer.clone());
+        let own = test_bootstrap()
+            .grant(IdentityActorRole::IdentityAdjudicator, proposer.clone())
+            .unwrap();
         assert!(matches!(
             register
                 .record_dual_control_approval(&own, approval, "concurs")
@@ -3945,12 +4321,7 @@ mod tests {
         let membership = settled_person(&mut register, "alice", APP_A, "user-1");
         let oauth = oauth_login(&register, APP_A, "provider-sub-1");
         let binding = register
-            .link_binding(
-                &controller(),
-                &subject("alice"),
-                &application(APP_A),
-                &oauth,
-            )
+            .link_as(&subject("alice"), &application(APP_A), &oauth)
             .unwrap();
         register
             .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
@@ -3998,9 +4369,7 @@ mod tests {
         register
             .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
             .unwrap();
-        register
-            .begin_recovery(&controller(), &subject("alice"))
-            .unwrap();
+        register.begin_recovery_as(&subject("alice")).unwrap();
         assert_eq!(
             register.person(&subject("alice")).unwrap().control,
             ControlState::RecoveryHeld
@@ -4142,9 +4511,7 @@ mod tests {
                     .record_compromise(&adjudicator(), &subject(who), "account-takeover")
                     .unwrap();
             } else {
-                register
-                    .begin_recovery(&controller(), &subject(who))
-                    .unwrap();
+                register.begin_recovery_as(&subject(who)).unwrap();
             }
             let before = (*register).clone();
             assert!(
@@ -4160,9 +4527,7 @@ mod tests {
         // A split of an applied merge is frozen the same way.
         let (mut register, _alice_a, alice_b, alias_b) = merge_fixture();
         merge(&mut register, BTreeSet::new());
-        register
-            .begin_recovery(&controller(), &subject("alice"))
-            .unwrap();
+        register.begin_recovery_as(&subject("alice")).unwrap();
         let before = (*register).clone();
         let split = SplitAuthorization {
             case: case("case-split"),
@@ -4877,11 +5242,9 @@ mod tests {
         // A terminal result never returns the old handle as current.
         let handle = register.membership(&membership).unwrap().handle.clone();
         register
-            .leave_application(&controller(), &subject("alice"), &application(APP_A))
+            .leave_as(&subject("alice"), &application(APP_A))
             .unwrap();
-        register
-            .close_departure(&controller(), &membership)
-            .unwrap();
+        register.close_departure_as(&membership).unwrap();
         let after = register
             .resolve(&account_key(APP_A, "user-1"), &application(APP_A))
             .unwrap();
@@ -5275,8 +5638,7 @@ mod tests {
         // An unregistered provider mints nothing, however well-formed the request looks.
         assert_eq!(
             register
-                .authenticate_provider_assertion(
-                    &controller(),
+                .test_provider_assertion(
                     &ProviderKind::new("oidc").unwrap(),
                     &ProviderIssuer::new("attacker.example").unwrap(),
                     &application(APP_A),
@@ -5291,8 +5653,7 @@ mod tests {
         // Nor does an unregistered application, on either route.
         for error in [
             register
-                .authenticate_provider_assertion(
-                    &controller(),
+                .test_provider_assertion(
                     &provider_kind(),
                     &provider_issuer(),
                     &application("app-three"),
@@ -5301,7 +5662,7 @@ mod tests {
                 .unwrap_err(),
             register
                 .authenticate_account_login(
-                    &controller(),
+                    &provisioner(),
                     account_ref("app-three", "user-1"),
                     &application("app-three"),
                     ProofClass::ApplicationCredential,
@@ -5393,7 +5754,7 @@ mod tests {
         assert!(matches!(
             register
                 .authenticate_account_login(
-                    &controller(),
+                    &provisioner(),
                     account_ref(APP_A, "user-1"),
                     &application(APP_B),
                     ProofClass::ApplicationCredential,
@@ -5405,7 +5766,7 @@ mod tests {
         assert!(
             register
                 .authenticate_account_login(
-                    &controller(),
+                    &provisioner(),
                     account_ref(APP_A, "user-1"),
                     &application(APP_A),
                     ProofClass::ProviderAssertion,
@@ -5516,7 +5877,7 @@ mod tests {
 
         // And the same merge succeeds once the obstruction is gone, proving the refusal was the
         // guard and not a broken fixture.
-        register.close_departure(&controller(), &alice_b).unwrap();
+        register.close_departure_as(&alice_b).unwrap();
         assert!(
             register
                 .merge_persons(
@@ -5610,9 +5971,7 @@ mod tests {
             IdentityError::ControlNotCurrent { .. }
         ));
         // Once control is re-established the same edge is allowed.
-        register
-            .begin_recovery(&controller(), &subject("alice"))
-            .unwrap();
+        register.begin_recovery_as(&subject("alice")).unwrap();
         register
             .complete_recovery(&adjudicator(), &subject("alice"))
             .unwrap();
@@ -5638,9 +5997,7 @@ mod tests {
         register
             .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
             .unwrap();
-        register
-            .begin_recovery(&controller(), &subject("alice"))
-            .unwrap();
+        register.begin_recovery_as(&subject("alice")).unwrap();
         register
             .complete_recovery(&adjudicator(), &subject("alice"))
             .unwrap();
@@ -5717,12 +6074,7 @@ mod tests {
             ProofClass::ApplicationCredential,
         );
         register
-            .link_binding(
-                &controller(),
-                &subject("alice"),
-                &application(APP_A),
-                &login_one,
-            )
+            .link_as(&subject("alice"), &application(APP_A), &login_one)
             .unwrap();
         // The next allocation would overflow, so it refuses instead of wrapping.
         let login_two = account_login(
@@ -5733,12 +6085,7 @@ mod tests {
         );
         assert_eq!(
             register
-                .link_binding(
-                    &controller(),
-                    &subject("alice"),
-                    &application(APP_A),
-                    &login_two,
-                )
+                .link_as(&subject("alice"), &application(APP_A), &login_two)
                 .unwrap_err(),
             IdentityError::OrdinalCeilingReached { counter: "binding" }
         );
@@ -5918,9 +6265,7 @@ mod tests {
     fn recovery_refuses_all_or_nothing_at_a_ceiling_binding_epoch() {
         let mut register = register();
         let membership = settled_person(&mut register, "alice", APP_A, "user-1");
-        register
-            .begin_recovery(&controller(), &subject("alice"))
-            .unwrap();
+        register.begin_recovery_as(&subject("alice")).unwrap();
 
         // A ceiling binding epoch is refused at restore outright.
         let mut snapshot = serde_json::to_value(&*register).unwrap();
@@ -5946,9 +6291,7 @@ mod tests {
         );
 
         let before = serde_json::to_vec(&*register).unwrap();
-        register
-            .begin_recovery(&controller(), &subject("alice"))
-            .unwrap();
+        register.begin_recovery_as(&subject("alice")).unwrap();
         let control_before = register.person(&subject("alice")).unwrap().control;
         let staged = serde_json::to_vec(&*register).unwrap();
         assert_ne!(staged, before);
@@ -6045,11 +6388,9 @@ mod tests {
         let binding = record.binding.clone().unwrap();
         activate_person(&mut register, "alice", &membership);
         register
-            .leave_application(&controller(), &subject("alice"), &application(APP_A))
+            .leave_as(&subject("alice"), &application(APP_A))
             .unwrap();
-        register
-            .close_departure(&controller(), &membership)
-            .unwrap();
+        register.close_departure_as(&membership).unwrap();
         (register, membership, binding)
     }
 
@@ -6248,12 +6589,7 @@ mod tests {
         );
         let refusals = [
             register
-                .link_binding(
-                    &controller(),
-                    &subject("alice"),
-                    &application(APP_A),
-                    &login_nine,
-                )
+                .link_as(&subject("alice"), &application(APP_A), &login_nine)
                 .map(|_| ())
                 .unwrap_err(),
             register
@@ -6354,7 +6690,22 @@ mod tests {
             IdentityActorRole::TenantAdministrator,
             ActorRef::new(TEST_ACTOR_REF).unwrap(),
         );
-        let cap = bootstrap.grant(IdentityActorRole::SubjectController, forged_actor.actor_ref);
+        // The bootstrap refuses the subject-controller role outright; the forgery attempt
+        // now presents the narrowest grantable role instead, which must still be refused.
+        assert!(
+            bootstrap
+                .grant(
+                    IdentityActorRole::SubjectController,
+                    forged_actor.actor_ref.clone()
+                )
+                .is_err()
+        );
+        let cap = bootstrap
+            .grant(
+                IdentityActorRole::IdentityProvisioner,
+                forged_actor.actor_ref,
+            )
+            .unwrap();
         assert!(
             require_capability(
                 &cap,
@@ -6363,10 +6714,12 @@ mod tests {
             )
             .is_err()
         );
-        let admin_cap = bootstrap.grant(
-            IdentityActorRole::TenantAdministrator,
-            ActorRef::new(TEST_ACTOR_REF).unwrap(),
-        );
+        let admin_cap = bootstrap
+            .grant(
+                IdentityActorRole::TenantAdministrator,
+                ActorRef::new(TEST_ACTOR_REF).unwrap(),
+            )
+            .unwrap();
         assert_eq!(
             admin_cap.actor().role,
             IdentityActorRole::TenantAdministrator
@@ -6414,12 +6767,7 @@ mod tests {
         let membership = settled_person(&mut register, "alice", APP_A, "user-1");
         let oauth = oauth_login(&register, APP_A, "provider-sub-1");
         let second = register
-            .link_binding(
-                &controller(),
-                &subject("alice"),
-                &application(APP_A),
-                &oauth,
-            )
+            .link_as(&subject("alice"), &application(APP_A), &oauth)
             .unwrap();
 
         register.register = restore_patched(&register, |snapshot| {
@@ -6429,7 +6777,7 @@ mod tests {
         let before = register.register.clone();
         assert_eq!(
             register
-                .leave_application(&controller(), &subject("alice"), &application(APP_A))
+                .leave_as(&subject("alice"), &application(APP_A))
                 .unwrap_err(),
             IdentityError::OrdinalCeilingReached {
                 counter: "binding-revision"
@@ -6445,12 +6793,7 @@ mod tests {
         let epoch_membership = settled_person(&mut epoch_register, "alice", APP_A, "user-1");
         let oauth = oauth_login(&epoch_register, APP_A, "provider-sub-1");
         epoch_register
-            .link_binding(
-                &controller(),
-                &subject("alice"),
-                &application(APP_A),
-                &oauth,
-            )
+            .link_as(&subject("alice"), &application(APP_A), &oauth)
             .unwrap();
         epoch_register.register = restore_patched(&epoch_register, |snapshot| {
             snapshot["memberships"][epoch_membership.as_str()]["binding_epoch"] =
@@ -6459,7 +6802,7 @@ mod tests {
         let before_epoch = epoch_register.register.clone();
         assert_eq!(
             epoch_register
-                .leave_application(&controller(), &subject("alice"), &application(APP_A))
+                .leave_as(&subject("alice"), &application(APP_A))
                 .unwrap_err(),
             IdentityError::OrdinalCeilingReached {
                 counter: "binding-epoch"
@@ -6514,7 +6857,7 @@ mod tests {
         let mut register = register();
         let membership = settled_person(&mut register, "alice", APP_A, "user-1");
         register
-            .leave_application(&controller(), &subject("alice"), &application(APP_A))
+            .leave_as(&subject("alice"), &application(APP_A))
             .unwrap();
         assert_eq!(
             register.membership(&membership).unwrap().state,
@@ -6524,12 +6867,7 @@ mod tests {
         let oauth = oauth_login(&register, APP_A, "provider-sub-leave");
         assert!(matches!(
             register
-                .link_binding(
-                    &controller(),
-                    &subject("alice"),
-                    &application(APP_A),
-                    &oauth,
-                )
+                .link_as(&subject("alice"), &application(APP_A), &oauth)
                 .unwrap_err(),
             IdentityError::InvalidMembershipTransition { .. }
         ));
@@ -6562,19 +6900,12 @@ mod tests {
         let original_key = account_key(APP_A, "user-1");
         let oauth = oauth_login(&register, APP_A, "provider-sub-close");
         register
-            .link_binding(
-                &controller(),
-                &subject("alice"),
-                &application(APP_A),
-                &oauth,
-            )
+            .link_as(&subject("alice"), &application(APP_A), &oauth)
             .unwrap();
         register
-            .leave_application(&controller(), &subject("alice"), &application(APP_A))
+            .leave_as(&subject("alice"), &application(APP_A))
             .unwrap();
-        register
-            .close_departure(&controller(), &membership)
-            .unwrap();
+        register.close_departure_as(&membership).unwrap();
         assert_eq!(
             register.membership(&membership).unwrap().state,
             MembershipState::Terminated
@@ -6616,9 +6947,7 @@ mod tests {
         leftover["key_reservations"][original_key.canonical()] = serde_json::json!(binding_id);
         register.register =
             IdentityRegister::restore(&serde_json::to_vec(&leftover).unwrap()).unwrap();
-        register
-            .close_departure(&controller(), &membership)
-            .unwrap();
+        register.close_departure_as(&membership).unwrap();
         assert_eq!(
             register.membership(&membership).unwrap().state,
             MembershipState::Terminated
@@ -6638,9 +6967,9 @@ mod tests {
         let mut register = register();
         let first = settled_person(&mut register, "alice", APP_A, "user-1");
         register
-            .leave_application(&controller(), &subject("alice"), &application(APP_A))
+            .leave_as(&subject("alice"), &application(APP_A))
             .unwrap();
-        register.close_departure(&controller(), &first).unwrap();
+        register.close_departure_as(&first).unwrap();
         let restored = restore_sealed_roundtrip(&register);
         register.register = restored;
         let record = register
@@ -6708,12 +7037,7 @@ mod tests {
                         ProofClass::ApplicationCredential,
                     );
                     register
-                        .link_binding(
-                            &controller(),
-                            &subject("alice"),
-                            &application(APP_A),
-                            &login,
-                        )
+                        .link_as(&subject("alice"), &application(APP_A), &login)
                         .map(|_| ())
                         .unwrap_err()
                 }
@@ -6882,12 +7206,7 @@ mod tests {
                     ProofClass::ApplicationCredential,
                 );
                 register
-                    .link_binding(
-                        &controller(),
-                        &subject("alice"),
-                        &application(APP_A),
-                        &login,
-                    )
+                    .link_as(&subject("alice"), &application(APP_A), &login)
                     .unwrap();
                 assert_eq!(register.register.next_binding_ordinal, u64::MAX - 1);
             } else if counter == "membership" {
@@ -6967,5 +7286,700 @@ mod tests {
         assert!(sealed_debug.contains("<redacted>"));
         assert!(!sealed_debug.contains(secret));
         assert!(!format!("{signer:?}").contains(secret));
+    }
+
+    // -------------------------------------------------------------------------------
+    // End-person authentication P1: provider routes, verified logins, subject capability
+    // -------------------------------------------------------------------------------
+
+    use crate::provider_verify::test_tokens as tokens;
+
+    fn tenant_one() -> TenantId {
+        TenantId::new(TENANT).unwrap()
+    }
+
+    fn with_route(register: &mut RegisterHarness, app: &str) {
+        register
+            .register_provider_route(
+                &registry(),
+                &tenant_one(),
+                tokens::route_config(app, "primary"),
+            )
+            .unwrap();
+    }
+
+    fn login_expectation() -> LoginExpectation<'static> {
+        LoginExpectation {
+            nonce: tokens::NONCE,
+            now_unix_seconds: tokens::NOW,
+            max_age_seconds: None,
+        }
+    }
+
+    /// A real login: an Ed25519-signed ID token verified against the pinned route key.
+    fn verified_login(register: &IdentityRegister, app: &str, sub: &str) -> AuthenticatedPrincipal {
+        let verified = register
+            .verify_provider_login(
+                &application(app),
+                &ProviderRouteId::new("primary").unwrap(),
+                &tokens::valid_ed_token(sub),
+                &login_expectation(),
+            )
+            .unwrap();
+        register
+            .authenticate_provider_login(verified, tokens::NOW)
+            .unwrap()
+    }
+
+    /// A fresh verified login, not yet consumed.
+    fn fresh_login(register: &IdentityRegister, app: &str, sub: &str) -> VerifiedProviderLogin {
+        register
+            .verify_provider_login(
+                &application(app),
+                &ProviderRouteId::new("primary").unwrap(),
+                &tokens::valid_ed_token(sub),
+                &login_expectation(),
+            )
+            .unwrap()
+    }
+
+    /// Alice signs up through her own verified login and is settled to an active membership.
+    fn login_settled_alice(register: &mut RegisterHarness) -> MembershipId {
+        with_route(register, APP_A);
+        let login = fresh_login(register, APP_A, "sub-alice");
+        let record = register
+            .create_or_bind_from_login(
+                login,
+                tokens::NOW,
+                CreationRoute::Oauth,
+                CeremonyBranch::CreateProvisionalPerson {
+                    subject: subject("alice"),
+                    participation_epoch: epoch("epoch-alice"),
+                },
+            )
+            .unwrap();
+        let membership = record.membership.unwrap();
+        activate_person(register, "alice", &membership);
+        membership
+    }
+
+    fn alice_cap(register: &IdentityRegister) -> SubjectCapability {
+        register
+            .subject_capability(
+                fresh_login(register, APP_A, "sub-alice"),
+                SubjectSessionClass::Ordinary,
+                tokens::NOW,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn a_tenant_administrator_registers_routes_only_for_its_own_applications() {
+        let mut register = register();
+        let before = register.events().len();
+        with_route(&mut register, APP_A);
+        let event = register.events().last().unwrap();
+        assert_eq!(register.events().len(), before + 1);
+        assert_eq!(event.actor.role, IdentityActorRole::TenantAdministrator);
+        assert!(matches!(
+            &event.kind,
+            IdentityEventKind::ProviderRouteRegistered { route, key_set_version: 1, key_ids, .. }
+                if route == "primary" && key_ids == &["ed-1".to_owned(), "rsa-1".to_owned()]
+        ));
+        // Another tenant cannot register, and an unknown application refuses identically.
+        for (tenant, app) in [("tenant-two", APP_B), (TENANT, "app-unknown")] {
+            assert!(matches!(
+                register
+                    .register_provider_route(
+                        &registry(),
+                        &TenantId::new(tenant).unwrap(),
+                        tokens::route_config(app, "primary"),
+                    )
+                    .unwrap_err(),
+                IdentityError::ProviderRouteForeignTenant { .. }
+            ));
+        }
+        assert!(matches!(
+            register
+                .rotate_provider_route_keys(
+                    &registry(),
+                    &TenantId::new("tenant-two").unwrap(),
+                    &application(APP_A),
+                    &ProviderRouteId::new("primary").unwrap(),
+                    vec![tokens::ed_pinned("ed-2", 9)],
+                )
+                .unwrap_err(),
+            IdentityError::ProviderRouteForeignTenant { .. }
+        ));
+        // Only the tenant administrator role registers trust material.
+        for cap in [provisioner(), adjudicator(), policy(), controller()] {
+            assert!(matches!(
+                register
+                    .register_provider_route(
+                        &cap,
+                        &tenant_one(),
+                        tokens::route_config(APP_B, "primary"),
+                    )
+                    .unwrap_err(),
+                IdentityError::AuthorityInsufficient { .. }
+            ));
+        }
+        // A route id is never re-registered.
+        assert!(matches!(
+            register
+                .register_provider_route(
+                    &registry(),
+                    &tenant_one(),
+                    tokens::route_config(APP_A, "primary"),
+                )
+                .unwrap_err(),
+            IdentityError::ProviderRouteConflict { .. }
+        ));
+        assert_eq!(register.events().len(), before + 1);
+    }
+
+    #[test]
+    fn provider_routes_survive_sealed_restore_and_a_foreign_tenant_route_is_refused() {
+        let mut register = register();
+        with_route(&mut register, APP_A);
+        let restored = restore_sealed_roundtrip(&register);
+        assert_whole_state_eq(&register, &restored);
+        let patched = std::panic::catch_unwind(|| {
+            restore_patched(&register, |snapshot| {
+                snapshot["provider_routes"]["app-one|primary"]["tenant"] =
+                    serde_json::json!("tenant-two");
+            })
+        });
+        assert!(
+            patched.is_err(),
+            "a route under a foreign tenant must not restore"
+        );
+        let mut snapshot = serde_json::to_value(&*register).unwrap();
+        snapshot["provider_routes"]["app-one|primary"]["keys"] = serde_json::json!([]);
+        assert!(IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap()).is_err());
+    }
+
+    #[test]
+    fn a_verified_login_creates_and_resolves_only_its_own_subject() {
+        let mut register = register();
+        let membership = login_settled_alice(&mut register);
+        let cap = alice_cap(&register);
+        assert_eq!(cap.subject(), &subject("alice"));
+        assert_eq!(cap.membership(), Some(&membership));
+        assert_eq!(cap.authenticated_at(), tokens::NOW - 10);
+        // The ceremony was journalled as the subject's own login, never as an operator.
+        let created = register
+            .events()
+            .iter()
+            .find(|event| matches!(event.kind, IdentityEventKind::PersonCreated))
+            .unwrap();
+        assert_eq!(created.actor.role, IdentityActorRole::SubjectController);
+        assert!(
+            created
+                .actor
+                .actor_ref
+                .as_str()
+                .starts_with("subject-login-")
+                && !created.actor.actor_ref.as_str().contains("alice")
+        );
+        // A login of another provider subject resolves no session at all.
+        let stranger = fresh_login(&register, APP_A, "sub-stranger");
+        assert!(matches!(
+            register
+                .subject_capability(stranger, SubjectSessionClass::Ordinary, tokens::NOW)
+                .unwrap_err(),
+            IdentityError::SubjectCapabilityRefused { .. }
+        ));
+    }
+
+    #[test]
+    fn a_subject_capability_refuses_every_subject_command_on_another_person() {
+        let mut register = register();
+        login_settled_alice(&mut register);
+        let bob_membership = settled_person(&mut register, "bob", APP_A, "user-bob");
+        let bob_binding = register
+            .bindings
+            .values()
+            .find(|binding| binding.membership_id == bob_membership)
+            .unwrap()
+            .binding_id
+            .clone();
+        let cap = alice_cap(&register);
+        let before = register.register.clone();
+        let link_principal = account_login(
+            &register,
+            APP_A,
+            "user-x",
+            ProofClass::ApplicationCredential,
+        );
+        let refusals = [
+            register
+                .leave_application(&cap, &subject("bob"), &application(APP_A))
+                .map(|_| ()),
+            register.close_departure(&cap, &bob_membership),
+            register
+                .link_binding(&cap, &subject("bob"), &application(APP_A), &link_principal)
+                .map(|_| ()),
+            register.unlink_binding(&cap, &bob_binding),
+            register.begin_recovery(&cap, &subject("bob")),
+        ];
+        for refusal in refusals {
+            assert!(
+                matches!(refusal, Err(IdentityError::SubjectMismatch { .. })),
+                "{refusal:?}"
+            );
+        }
+        assert_whole_state_eq(&before, &register);
+    }
+
+    #[test]
+    fn a_subject_capability_is_refused_once_its_epochs_move() {
+        let mut register = register();
+        let membership = login_settled_alice(&mut register);
+        let stale = alice_cap(&register);
+        register
+            .transition_membership(
+                &policy(),
+                &membership,
+                MembershipTransition::Restrict,
+                "policy",
+            )
+            .unwrap();
+        assert!(matches!(
+            register
+                .leave_application(&stale, &subject("alice"), &application(APP_A))
+                .unwrap_err(),
+            IdentityError::SubjectMismatch {
+                reason: "the membership epoch moved since the capability was minted",
+                ..
+            }
+        ));
+        // A fresh login after the change still works: restricted admits an ordinary session.
+        let fresh = alice_cap(&register);
+        register
+            .leave_application(&fresh, &subject("alice"), &application(APP_A))
+            .unwrap();
+    }
+
+    #[test]
+    fn only_a_verified_login_mints_a_subject_capability_and_never_a_privileged_class() {
+        // The mint takes a consumed `VerifiedProviderLogin`, so an application-local account
+        // principal cannot even be presented: that refusal is enforced by the type.
+        let mut register = register();
+        let membership = login_settled_alice(&mut register);
+        for class in [
+            SubjectSessionClass::Departure,
+            SubjectSessionClass::RightsRecovery,
+        ] {
+            assert!(
+                register
+                    .subject_capability(
+                        fresh_login(&register, APP_A, "sub-alice"),
+                        class,
+                        tokens::NOW
+                    )
+                    .is_err()
+            );
+        }
+        // A compromised person's quarantined binding resolves no ordinary session.
+        register
+            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
+            .unwrap();
+        assert!(
+            register
+                .subject_capability(
+                    fresh_login(&register, APP_A, "sub-alice"),
+                    SubjectSessionClass::Ordinary,
+                    tokens::NOW
+                )
+                .is_err()
+        );
+        assert_eq!(
+            register.membership(&membership).unwrap().state,
+            MembershipState::Suspended
+        );
+    }
+
+    #[test]
+    fn a_verified_login_goes_stale_with_its_route_and_with_age() {
+        let mut register = register();
+        login_settled_alice(&mut register);
+        let route = ProviderRouteId::new("primary").unwrap();
+        let mint = |register: &IdentityRegister, login, now| {
+            register.subject_capability(login, SubjectSessionClass::Ordinary, now)
+        };
+        // Age: usable up to MAX_LOGIN_AGE_SECONDS after verification, never after, and never
+        // from a verification clock ahead of the mint clock.
+        let max = crate::provider_verify::MAX_LOGIN_AGE_SECONDS;
+        assert!(
+            mint(
+                &register,
+                fresh_login(&register, APP_A, "sub-alice"),
+                tokens::NOW + max
+            )
+            .is_ok()
+        );
+        for now in [
+            tokens::NOW + max + 1,
+            tokens::NOW - crate::provider_verify::CLOCK_SKEW_SECONDS - 1,
+        ] {
+            assert_eq!(
+                mint(&register, fresh_login(&register, APP_A, "sub-alice"), now).unwrap_err(),
+                IdentityError::ProviderLoginRefused {
+                    reason: "login-stale"
+                }
+            );
+            assert!(
+                register
+                    .authenticate_provider_login(fresh_login(&register, APP_A, "sub-alice"), now)
+                    .is_err()
+            );
+        }
+        // Rotation after verification invalidates the login at mint.
+        let before_rotation = fresh_login(&register, APP_A, "sub-alice");
+        register
+            .rotate_provider_route_keys(
+                &registry(),
+                &tenant_one(),
+                &application(APP_A),
+                &route,
+                vec![tokens::ed_pinned("ed-1", 7), tokens::ed_pinned("ed-2", 9)],
+            )
+            .unwrap();
+        assert_eq!(
+            mint(&register, before_rotation, tokens::NOW).unwrap_err(),
+            IdentityError::ProviderLoginRefused {
+                reason: "route-changed"
+            }
+        );
+        // Withdrawal after verification invalidates it too.
+        let before_withdrawal = fresh_login(&register, APP_A, "sub-alice");
+        register
+            .withdraw_provider_route(&registry(), &tenant_one(), &application(APP_A), &route)
+            .unwrap();
+        assert_eq!(
+            mint(&register, before_withdrawal, tokens::NOW).unwrap_err(),
+            IdentityError::ProviderLoginRefused {
+                reason: "route-changed"
+            }
+        );
+    }
+
+    #[test]
+    fn no_capability_binds_a_principal_into_another_applications_membership() {
+        // Review finding (MAJOR): a capability minted through application A's route must not
+        // bind or link a principal into the same person's application-B membership.
+        let mut register = register();
+        login_settled_alice(&mut register);
+        with_route(&mut register, APP_B);
+        let cap_via_a = alice_cap(&register);
+        // Alice also holds a provisioned application-B membership.
+        register
+            .join_application(
+                &provisioner(),
+                &subject("alice"),
+                &application(APP_B),
+                CreationRoute::DirectSignup,
+            )
+            .unwrap();
+        let before = register.register.clone();
+        // Linking into B with A's capability refuses: the relation is A's membership.
+        let foreign = fresh_login(&register, APP_B, "sub-mallory");
+        assert!(matches!(
+            register
+                .link_binding_from_login(&cap_via_a, &subject("alice"), foreign, tokens::NOW)
+                .unwrap_err(),
+            IdentityError::SubjectMismatch {
+                reason: "the capability names a different membership",
+                ..
+            }
+        ));
+        // No create-or-bind entry accepts BindExistingPerson: not a verified login ...
+        let foreign = fresh_login(&register, APP_B, "sub-mallory");
+        assert!(matches!(
+            register
+                .create_or_bind_from_login(
+                    foreign,
+                    tokens::NOW,
+                    CreationRoute::Oauth,
+                    CeremonyBranch::BindExistingPerson {
+                        subject: subject("alice"),
+                    },
+                )
+                .unwrap_err(),
+            IdentityError::SubjectMismatch { .. }
+        ));
+        // ... nor operator provisioning.
+        assert!(matches!(
+            register
+                .register
+                .create_or_bind(
+                    &provisioner(),
+                    CreateOrBindRequest {
+                        authenticated: account_login(
+                            &register,
+                            APP_B,
+                            "user-mallory",
+                            ProofClass::ApplicationCredential
+                        ),
+                        application: application(APP_B),
+                        route: CreationRoute::DirectSignup,
+                        branch: CeremonyBranch::BindExistingPerson {
+                            subject: subject("alice"),
+                        },
+                    },
+                )
+                .unwrap_err(),
+            IdentityError::AuthorityInsufficient { .. }
+        ));
+        assert_whole_state_eq(&before, &register);
+        // The foreign principal stays unbound: it resolves no session for alice.
+        assert!(
+            register
+                .subject_capability(
+                    fresh_login(&register, APP_B, "sub-mallory"),
+                    SubjectSessionClass::Ordinary,
+                    tokens::NOW
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_login_verified_before_rotation_or_withdrawal_no_longer_authenticates() {
+        let mut register = register();
+        with_route(&mut register, APP_A);
+        let route = ProviderRouteId::new("primary").unwrap();
+        let verify = |register: &IdentityRegister| {
+            register
+                .verify_provider_login(
+                    &application(APP_A),
+                    &route,
+                    &tokens::valid_ed_token("sub-alice"),
+                    &login_expectation(),
+                )
+                .unwrap()
+        };
+        let before_rotation = verify(&register);
+        register
+            .rotate_provider_route_keys(
+                &registry(),
+                &tenant_one(),
+                &application(APP_A),
+                &route,
+                vec![tokens::ed_pinned("ed-1", 7), tokens::ed_pinned("ed-2", 9)],
+            )
+            .unwrap();
+        assert_eq!(
+            register
+                .authenticate_provider_login(before_rotation, tokens::NOW)
+                .unwrap_err(),
+            IdentityError::ProviderLoginRefused {
+                reason: "route-changed"
+            }
+        );
+        let after_rotation = verify(&register);
+        register
+            .withdraw_provider_route(&registry(), &tenant_one(), &application(APP_A), &route)
+            .unwrap();
+        assert!(
+            register
+                .authenticate_provider_login(after_rotation, tokens::NOW)
+                .is_err()
+        );
+        assert_eq!(
+            register
+                .verify_provider_login(
+                    &application(APP_A),
+                    &route,
+                    &tokens::valid_ed_token("sub-alice"),
+                    &login_expectation(),
+                )
+                .unwrap_err(),
+            IdentityError::ProviderLoginRefused {
+                reason: "route-withdrawn"
+            }
+        );
+    }
+
+    #[test]
+    fn only_the_departing_subject_closes_its_departure() {
+        let mut register = register();
+        let membership = login_settled_alice(&mut register);
+        let cap = alice_cap(&register);
+        register
+            .leave_application(&cap, &subject("alice"), &application(APP_A))
+            .unwrap();
+        // The ordinary capability cannot close; it must first degrade to the departure class.
+        assert!(matches!(
+            register.close_departure(&cap, &membership).unwrap_err(),
+            IdentityError::SubjectMismatch { .. }
+        ));
+        let departure = register.departure_capability(cap).unwrap();
+        assert_eq!(departure.class(), SubjectSessionClass::Departure);
+        register.close_departure(&departure, &membership).unwrap();
+        assert_eq!(
+            register.membership(&membership).unwrap().state,
+            MembershipState::Terminated
+        );
+    }
+
+    #[test]
+    fn provisioning_is_limited_to_creating_a_provisional_person_and_refusals() {
+        let mut register = register();
+        settled_person(&mut register, "alice", APP_A, "user-1");
+        let account = account_login(
+            &register,
+            APP_B,
+            "user-2",
+            ProofClass::ApplicationCredential,
+        );
+        for branch in [
+            CeremonyBranch::BindExistingPerson {
+                subject: subject("alice"),
+            },
+            CeremonyBranch::QuarantinePossibleDuplicate {
+                subject: subject("carol"),
+                participation_epoch: epoch("epoch-carol"),
+                case: case("case-carol"),
+                decision: DuplicateRiskDecision::SuspectedDuplicate,
+            },
+        ] {
+            assert!(matches!(
+                register
+                    .register
+                    .create_or_bind(
+                        &provisioner(),
+                        CreateOrBindRequest {
+                            authenticated: account.clone(),
+                            application: application(APP_B),
+                            route: CreationRoute::DirectSignup,
+                            branch,
+                        },
+                    )
+                    .unwrap_err(),
+                IdentityError::AuthorityInsufficient { .. }
+            ));
+        }
+        // Provisioning can never leave, close, link, unlink or begin recovery: those take a
+        // subject capability, and the bootstrap cannot mint the role inside one.
+        assert!(
+            ConstitutionalBootstrap::new()
+                .grant(
+                    IdentityActorRole::SubjectController,
+                    ActorRef::new("identity-provisioning").unwrap()
+                )
+                .is_err()
+        );
+        assert_eq!(
+            required_membership_roles(MembershipTransition::Leave),
+            &[IdentityActorRole::SubjectController]
+        );
+        assert_eq!(
+            required_membership_roles(MembershipTransition::CloseTermination),
+            &[IdentityActorRole::SubjectController]
+        );
+        assert_eq!(
+            required_membership_roles(MembershipTransition::Activate)[0],
+            IdentityActorRole::IdentityProvisioner
+        );
+    }
+
+    #[test]
+    fn login_entries_refuse_a_stale_withdrawn_or_rotated_login() {
+        // Review finding: a login-derived principal must not outlive its route or age at
+        // either create-or-bind or link. Both now consume a verified login and recheck it.
+        let mut register = register();
+        login_settled_alice(&mut register);
+        let route = ProviderRouteId::new("primary").unwrap();
+        let create = |register: &mut RegisterHarness, login, now| {
+            register.create_or_bind_from_login(
+                login,
+                now,
+                CreationRoute::Oauth,
+                CeremonyBranch::CreateProvisionalPerson {
+                    subject: subject("carol"),
+                    participation_epoch: epoch("epoch-carol"),
+                },
+            )
+        };
+        let link = |register: &mut RegisterHarness, login, now| {
+            let cap = alice_cap(register);
+            register.link_binding_from_login(&cap, &subject("alice"), login, now)
+        };
+        let stale_now = tokens::NOW + crate::provider_verify::MAX_LOGIN_AGE_SECONDS + 1;
+        let stale = || IdentityError::ProviderLoginRefused {
+            reason: "login-stale",
+        };
+        let before = register.register.clone();
+        let login = fresh_login(&register, APP_A, "sub-carol");
+        assert_eq!(
+            create(&mut register, login, stale_now).unwrap_err(),
+            stale()
+        );
+        let login = fresh_login(&register, APP_A, "sub-second");
+        assert_eq!(link(&mut register, login, stale_now).unwrap_err(), stale());
+        assert_whole_state_eq(&before, &register);
+        // A login-derived principal cannot reach the account-principal link entry at all.
+        let principal = verified_login(&register, APP_A, "sub-second");
+        let cap = alice_cap(&register);
+        assert!(matches!(
+            register
+                .link_binding(&cap, &subject("alice"), &application(APP_A), &principal)
+                .unwrap_err(),
+            IdentityError::SubjectMismatch { .. }
+        ));
+        // Rotation after verification refuses both entries.
+        let create_login = fresh_login(&register, APP_A, "sub-carol");
+        let link_login = fresh_login(&register, APP_A, "sub-second");
+        register
+            .rotate_provider_route_keys(
+                &registry(),
+                &tenant_one(),
+                &application(APP_A),
+                &route,
+                vec![tokens::ed_pinned("ed-1", 7), tokens::ed_pinned("ed-2", 9)],
+            )
+            .unwrap();
+        let changed = || IdentityError::ProviderLoginRefused {
+            reason: "route-changed",
+        };
+        assert_eq!(
+            create(&mut register, create_login, tokens::NOW).unwrap_err(),
+            changed()
+        );
+        assert_eq!(
+            link(&mut register, link_login, tokens::NOW).unwrap_err(),
+            changed()
+        );
+        // A current login still links, then withdrawal refuses both entries.
+        let current = fresh_login(&register, APP_A, "sub-second");
+        link(&mut register, current, tokens::NOW).unwrap();
+        let create_login = fresh_login(&register, APP_A, "sub-carol");
+        let link_login = fresh_login(&register, APP_A, "sub-third");
+        register
+            .withdraw_provider_route(&registry(), &tenant_one(), &application(APP_A), &route)
+            .unwrap();
+        assert_eq!(
+            create(&mut register, create_login, tokens::NOW).unwrap_err(),
+            changed()
+        );
+        // A login capability can no longer be minted through the withdrawn route, so the
+        // link check presents a test-support capability for alice's own membership.
+        let cap = SubjectActs::cap_for(
+            &register.register,
+            &subject("alice"),
+            Some(&application(APP_A)),
+            SubjectSessionClass::Ordinary,
+        );
+        assert!(matches!(
+            register
+                .link_binding_from_login(&cap, &subject("alice"), link_login, tokens::NOW)
+                .unwrap_err(),
+            IdentityError::ProviderLoginRefused {
+                reason: "route-changed"
+            }
+        ));
+        assert!(register.person(&subject("carol")).is_none());
     }
 }

@@ -100,6 +100,11 @@ def main(root: pathlib.Path) -> None:
         "identity-proposal-response": "identity-proposal-response.schema.json",
         "identity-proposal-operation-response": "identity-proposal-operation-response.schema.json",
         "identity-proposal-decision-request": "identity-proposal-decision-request.schema.json",
+        "identity-provider-route-request": "identity-provider-route-request.schema.json",
+        "identity-provider-route-keys-request": "identity-provider-route-keys-request.schema.json",
+        "identity-provider-route-withdraw-request": "identity-provider-route-withdraw-request.schema.json",
+        "identity-provider-route-response": "identity-provider-route-response.schema.json",
+        "identity-provider-route-operation-response": "identity-provider-route-operation-response.schema.json",
     }
 
     def max_utf8_bytes(validator: Any, maximum: int, instance: Any, schema: Any) -> Iterator[Any]:

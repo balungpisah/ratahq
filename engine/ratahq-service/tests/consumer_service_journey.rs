@@ -5052,23 +5052,36 @@ async fn terminal_membership_transition_reclaims_owner_grants() {
         )
         .await
         .unwrap();
-    service
-        .commit(|service| {
-            service.transition_identity_membership(
-                &membership.membership,
-                ratahq_identity::MembershipTransition::Leave,
-                "fencing-test",
-            )
+    // The operator channel refuses departure outright: it is the subject's own act.
+    assert!(matches!(
+        service
+            .commit(|service| {
+                service.transition_identity_membership(
+                    &membership.membership,
+                    ratahq_identity::MembershipTransition::Leave,
+                    "fencing-test",
+                )
+            })
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "identity-authority-insufficient",
+            ..
         })
-        .await
-        .unwrap();
+    ));
+    // The subject leaves and closes with its own capability (forged through test support:
+    // no login exists in this journey).
     service
         .commit(|service| {
-            service.transition_identity_membership(
-                &membership.membership,
-                ratahq_identity::MembershipTransition::CloseTermination,
-                "fencing-test",
-            )
+            let subject = ratahq_engine::SubjectId::new("subject").unwrap();
+            let application =
+                ratahq_identity::domain::ApplicationId::new(CONSUMER_APPLICATION).unwrap();
+            let cap = service.identity().test_subject_capability(
+                &subject,
+                Some(&application),
+                ratahq_identity::SubjectSessionClass::Ordinary,
+            )?;
+            let departure = service.subject_leave_application(cap)?;
+            service.subject_close_departure(&departure)
         })
         .await
         .unwrap();

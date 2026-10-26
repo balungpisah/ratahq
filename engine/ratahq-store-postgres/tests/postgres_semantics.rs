@@ -1682,6 +1682,18 @@ async fn identity_adjudication_history_kinds_persist_and_filter_like_memory() {
             BusinessEventKind::IdentityProposalRefused,
             "identity-proposal-refuse",
         ),
+        (
+            BusinessEventKind::IdentityProviderRouteRegistered,
+            "identity-provider-route-register",
+        ),
+        (
+            BusinessEventKind::IdentityProviderRouteKeysRotated,
+            "identity-provider-route-rotate-keys",
+        ),
+        (
+            BusinessEventKind::IdentityProviderRouteWithdrawn,
+            "identity-provider-route-withdraw",
+        ),
     ];
     let events = kinds
         .iter()

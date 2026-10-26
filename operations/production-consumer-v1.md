@@ -153,7 +153,9 @@ refused.
 `membership transition` takes `{"transition", "reason_class"}` plus exactly one addressing
 shape — `{"membership": "..."}` directly, or `{"application": "...", "subject": "..."}`
 resolved through the pair reservation — and applies the transition through the sealed
-commit path. Address the membership directly once it is terminal.
+commit path. Address the membership directly once it is terminal. `leave` and `close-termination` are refused: departure is the subject's own act and
+needs that subject's capability, which the operator channel cannot hold
+(`docs/plans/end-person-authentication.md`, decision 2).
 
 ## Governed computations
 

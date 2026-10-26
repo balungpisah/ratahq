@@ -81,11 +81,22 @@ impl IdentityRegister {
     ///
     /// The person and journal counters are preflighted before the control change, so a typed
     /// refusal cannot publish either half of the state-plus-event transaction.
+    ///
+    /// Only the subject may begin: the capability must be this subject's rights-recovery
+    /// capability (recovery-code origin, plan P4) at the current person epoch.
     pub fn begin_recovery(
         &mut self,
-        cap: &RoleCapability,
+        cap: &SubjectCapability,
         subject: &SubjectId,
     ) -> Result<(), IdentityError> {
+        self.require_subject(cap, "begin-recovery", subject)?;
+        if cap.class != SubjectSessionClass::RightsRecovery {
+            return Err(IdentityError::SubjectMismatch {
+                action: "begin-recovery",
+                reason: "a rights-recovery session class is required",
+            });
+        }
+        let cap = &cap.role;
         require_capability(
             cap,
             &[IdentityActorRole::SubjectController],

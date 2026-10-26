@@ -1,0 +1,1 @@
+{"application":"app-alpha","client_id":"ratahq-app-alpha","issuer":"https://idp.example","key_ids":["idp-key-2026-10"],"key_set_version":1,"namespace_scope_kind":"application","namespace_version":"v1","redirect_uri":"https://ratahq.example/me/callback","route":"primary","state":"active"}

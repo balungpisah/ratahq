@@ -1,0 +1,1 @@
+{"client_id":"ratahq-app-alpha","created_at_unix_seconds":1793000000,"issuer":"https://idp.example","keys":[{"crv":"Ed25519","kid":"idp-key-2026-10","kty":"OKP","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}],"namespace_scope_kind":"application","namespace_version":"v1","redirect_uri":"https://ratahq.example/me/callback","route":"primary","tenant":"tenant-other"}

@@ -154,11 +154,12 @@ use crate::{
         NarrowOwnerPresentationGrantRequest, OpenResolutionCaseRequest,
         OwnerPresentationGrantInspectQuery, PassportProjectionQuery, ProposalDecisionRequest,
         ProposeMergeRequest, ProposeSplitRequest, RegisterOwnerPresentationGrantRequest,
-        RegistrationDecisionRequest, RegistrationFilingRequest, RegistrationListQuery,
-        RegistrationStatusChallengeRequest, RegistrationStatusChallengeResponse,
-        RegistrationStatusRequest, RegistrationStatusResponse, SubmitLifecycleEventRequest,
-        SubmitTypedClaimRequest, SupersedeOwnerPresentationGrantRequest, TokenRequest,
-        TokenResponse, WithdrawOwnerPresentationGrantRequest,
+        RegisterProviderRouteRequest, RegistrationDecisionRequest, RegistrationFilingRequest,
+        RegistrationListQuery, RegistrationStatusChallengeRequest,
+        RegistrationStatusChallengeResponse, RegistrationStatusRequest, RegistrationStatusResponse,
+        RotateProviderRouteKeysRequest, SubmitLifecycleEventRequest, SubmitTypedClaimRequest,
+        SupersedeOwnerPresentationGrantRequest, TokenRequest, TokenResponse,
+        WithdrawOwnerPresentationGrantRequest, WithdrawProviderRouteRequest,
     },
     error::ApiError,
     extract::{
@@ -680,6 +681,24 @@ fn build_consumer_router<S: Store + Clone + 'static>(
         .route(
             "/management/identity/persons/{subject}/compromise",
             post(compromise_identity_person::<S>),
+        )
+        // Provider routes: the tenant administrator (`management-onboard`) registers OIDC
+        // trust material for its own applications only. Management-tier, never forwarded.
+        .route(
+            "/management/identity/applications/{application}/provider-routes",
+            post(register_provider_route::<S>),
+        )
+        .route(
+            "/management/identity/applications/{application}/provider-routes/{route}",
+            get(get_provider_route::<S>),
+        )
+        .route(
+            "/management/identity/applications/{application}/provider-routes/{route}/keys",
+            post(rotate_provider_route_keys::<S>),
+        )
+        .route(
+            "/management/identity/applications/{application}/provider-routes/{route}/withdraw",
+            post(withdraw_provider_route::<S>),
         )
         .route(
             "/management/identity/merge-proposals",
@@ -1945,6 +1964,89 @@ identity_proposal_routes!(
     withdraw_identity_split_proposal,
     refuse_identity_split_proposal
 );
+
+async fn register_provider_route<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    ApiPath(application): ApiPath<String>,
+    idempotency_key: IdempotencyKey,
+    StrictJson(request): StrictJson<RegisterProviderRouteRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    let command = request.into_command(idempotency_key.into_inner(), application);
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                service
+                    .register_provider_route(token, command, now)
+                    .await
+                    .map(CanonicalOperationResponse::from)
+                    .map_err(map_protected_error)
+            })
+        })
+        .await
+}
+
+async fn rotate_provider_route_keys<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    ApiPath((application, route)): ApiPath<(String, String)>,
+    idempotency_key: IdempotencyKey,
+    StrictJson(request): StrictJson<RotateProviderRouteKeysRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    let command = request.into_command(idempotency_key.into_inner(), application, route);
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                service
+                    .rotate_provider_route_keys(token, command, now)
+                    .await
+                    .map(CanonicalOperationResponse::from)
+                    .map_err(map_protected_error)
+            })
+        })
+        .await
+}
+
+async fn withdraw_provider_route<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    ApiPath((application, route)): ApiPath<(String, String)>,
+    idempotency_key: IdempotencyKey,
+    StrictJson(request): StrictJson<WithdrawProviderRouteRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    let command = request.into_command(idempotency_key.into_inner(), application, route);
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                service
+                    .withdraw_provider_route(token, command, now)
+                    .await
+                    .map(CanonicalOperationResponse::from)
+                    .map_err(map_protected_error)
+            })
+        })
+        .await
+}
+
+async fn get_provider_route<S: Store>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    ApiPath((application, route)): ApiPath<(String, String)>,
+) -> Result<Json<ratahq_service::ProviderRouteView>, ApiError> {
+    let (read, now) = state.read_for_authorized_now()?;
+    read.provider_route_view(token.expose_to_service(), &application, &route, now)
+        .map(Json)
+        .map_err(map_protected_error)
+}
 
 async fn get_identity_person_state<S: Store>(
     State(state): State<ConsumerAppState<S>>,

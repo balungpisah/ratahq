@@ -4,8 +4,8 @@
 //! hand-build an [`crate::event::IdentityActor`] with `TenantAdministrator` and reach admin
 //! commands, because those commands take a capability instead. [`ConstitutionalBootstrap`] is
 //! returned exactly once from register construction; whoever receives it remains the in-process
-//! trust root for role minting until an owning service binds capabilities to authenticated
-//! sessions.
+//! trust root for role minting. It never mints [`IdentityActorRole::SubjectController`]:
+//! person-mediated actions take a [`crate::subject::SubjectCapability`] bound to one subject.
 
 use crate::{
     domain::ActorRef,
@@ -25,8 +25,22 @@ impl ConstitutionalBootstrap {
     }
 
     /// Mint one role capability for an accountable actor reference.
-    pub fn grant(&self, role: IdentityActorRole, actor_ref: ActorRef) -> RoleCapability {
-        RoleCapability { role, actor_ref }
+    ///
+    /// [`IdentityActorRole::SubjectController`] is refused: acting for a person is never an
+    /// operator grant. That role exists only inside a [`crate::subject::SubjectCapability`],
+    /// which the register mints from a verified login of the exact subject it names
+    /// (`docs/plans/end-person-authentication.md`, decision 2).
+    pub fn grant(
+        &self,
+        role: IdentityActorRole,
+        actor_ref: ActorRef,
+    ) -> Result<RoleCapability, IdentityError> {
+        if role == IdentityActorRole::SubjectController {
+            return Err(IdentityError::RoleNotGrantable {
+                role: role.as_token(),
+            });
+        }
+        Ok(RoleCapability { role, actor_ref })
     }
 }
 
@@ -52,6 +66,21 @@ impl RoleCapability {
     /// Audit assertion recorded on journal events.
     pub fn actor(&self) -> IdentityActor {
         IdentityActor::new(self.role, self.actor_ref.clone())
+    }
+
+    /// The subject-controller role held inside a subject capability. Crate-private: the only
+    /// callers are the register's subject-capability mints, which bind it to one subject.
+    pub(crate) fn subject_controller(actor_ref: ActorRef) -> Self {
+        Self {
+            role: IdentityActorRole::SubjectController,
+            actor_ref,
+        }
+    }
+
+    /// Unchecked mint for this crate's own unit tests, which exercise role gates directly.
+    #[cfg(test)]
+    pub(crate) fn for_test(role: IdentityActorRole, actor_ref: ActorRef) -> Self {
+        Self { role, actor_ref }
     }
 }
 
@@ -96,15 +125,32 @@ mod tests {
         let bootstrap = ConstitutionalBootstrap::new();
         let actor_ref = ActorRef::new("actor-1").unwrap();
         for role in [
-            IdentityActorRole::SubjectController,
+            IdentityActorRole::IdentityProvisioner,
             IdentityActorRole::IdentityAdjudicator,
             IdentityActorRole::ConstitutionalPolicyAuthority,
             IdentityActorRole::TenantAdministrator,
         ] {
-            let cap = bootstrap.grant(role, actor_ref.clone());
+            let cap = bootstrap.grant(role, actor_ref.clone()).unwrap();
             assert_eq!(cap.actor().role, role);
             assert_eq!(cap.actor().actor_ref, actor_ref);
         }
+    }
+
+    #[test]
+    fn bootstrap_cannot_mint_the_subject_controller_role() {
+        let bootstrap = ConstitutionalBootstrap::new();
+        let refused = bootstrap
+            .grant(
+                IdentityActorRole::SubjectController,
+                ActorRef::new("operator").unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            IdentityError::RoleNotGrantable {
+                role: "subject-controller"
+            }
+        );
     }
 
     #[test]
@@ -112,7 +158,9 @@ mod tests {
         let bootstrap = ConstitutionalBootstrap::new();
         let actor_ref = ActorRef::new("forger").unwrap();
         let forged = IdentityActor::new(IdentityActorRole::TenantAdministrator, actor_ref);
-        let cap = bootstrap.grant(IdentityActorRole::SubjectController, forged.actor_ref);
+        let cap = bootstrap
+            .grant(IdentityActorRole::IdentityProvisioner, forged.actor_ref)
+            .unwrap();
         assert!(
             require_capability(
                 &cap,

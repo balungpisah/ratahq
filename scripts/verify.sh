@@ -11,6 +11,7 @@ REPO=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 cd "$REPO"
 
 python3 scripts/security/check_crypto_bigint_exposure.py
+python3 scripts/security/check_release_features.py
 python3 -m unittest discover -s scripts/security -p 'test_*.py'
 
 cargo fmt --manifest-path engine/Cargo.toml --all -- --check

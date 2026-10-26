@@ -790,16 +790,15 @@ async fn checkpoint_staging_is_byte_identical_to_the_reference_path() {
         live_grant(&pair.fast, RECLAIMED_GRANT, &reclaimed.handle).1,
         1
     );
-    for transition in [
-        ratahq_identity::MembershipTransition::Leave,
-        ratahq_identity::MembershipTransition::CloseTermination,
+    // Departure is the subject's own act (the operator channel refuses leave and
+    // close-termination), so each step presents the departing subject's own capability,
+    // forged through test support because no login exists in this oracle.
+    for class in [
+        ratahq_identity::SubjectSessionClass::Ordinary,
+        ratahq_identity::SubjectSessionClass::Departure,
     ] {
         step!(pair, "grant membership transition", |service| service
-            .commit(|owner| owner.transition_identity_membership(
-                &reclaimed.membership,
-                transition,
-                "oracle"
-            ))
+            .commit(|owner| subject_departure_step(owner, &reclaimed.membership, class))
             .await
             .unwrap());
     }
@@ -971,4 +970,29 @@ async fn checkpoint_staging_is_byte_identical_to_the_reference_path() {
         live_grant(&pair.reference, RETAINED_GRANT, &retained.handle),
         retained_after_restart
     );
+}
+
+/// One subject departure step for `membership`: `Ordinary` leaves, `Departure` closes.
+fn subject_departure_step(
+    owner: &mut crate::RataHqService,
+    membership: &str,
+    class: ratahq_identity::SubjectSessionClass,
+) -> Result<String, crate::ServiceError> {
+    let membership = ratahq_identity::domain::MembershipId::new(membership)?;
+    let record = owner.identity().membership(&membership).ok_or_else(|| {
+        crate::ServiceError::ConsumerRefused {
+            code: "identity-transition-refused",
+            detail: "no such membership".to_owned(),
+        }
+    })?;
+    let (subject, application) = (record.subject.clone(), record.application.clone());
+    let cap = owner
+        .identity()
+        .test_subject_capability(&subject, Some(&application), class)?;
+    match class {
+        ratahq_identity::SubjectSessionClass::Ordinary => owner
+            .subject_leave_application(cap)
+            .map(|_| "leaving".to_owned()),
+        _ => owner.subject_close_departure(&cap),
+    }
 }

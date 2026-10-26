@@ -728,6 +728,9 @@ pub enum BusinessEventKind {
     IdentityProposalApproved,
     IdentityProposalWithdrawn,
     IdentityProposalRefused,
+    IdentityProviderRouteRegistered,
+    IdentityProviderRouteKeysRotated,
+    IdentityProviderRouteWithdrawn,
 }
 
 impl BusinessEventKind {
@@ -749,6 +752,9 @@ impl BusinessEventKind {
             Self::IdentityProposalApproved => "identity-proposal-approved",
             Self::IdentityProposalWithdrawn => "identity-proposal-withdrawn",
             Self::IdentityProposalRefused => "identity-proposal-refused",
+            Self::IdentityProviderRouteRegistered => "identity-provider-route-registered",
+            Self::IdentityProviderRouteKeysRotated => "identity-provider-route-keys-rotated",
+            Self::IdentityProviderRouteWithdrawn => "identity-provider-route-withdrawn",
         }
     }
 }

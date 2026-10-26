@@ -199,6 +199,42 @@ pub enum IdentityError {
     /// A sealed snapshot signature is missing or does not verify.
     #[error("snapshot signature invalid: {detail}")]
     SnapshotSignatureInvalid { detail: String },
+    /// The constitutional bootstrap refused to mint a role it must never grant. The
+    /// subject-controller role exists only inside a [`crate::subject::SubjectCapability`],
+    /// minted from a verified login of that exact subject; no operator, adjudicator, or
+    /// in-process caller can be granted it.
+    #[error("the {role} role cannot be granted by the constitutional bootstrap")]
+    RoleNotGrantable { role: &'static str },
+    /// A subject command named a person, membership, or binding other than the one its
+    /// subject capability was minted for, or the capability's epochs or session class no
+    /// longer match current state. The refusal never says which other record exists.
+    #[error("subject capability does not authorize {action}: {reason}")]
+    SubjectMismatch {
+        action: &'static str,
+        reason: &'static str,
+    },
+    /// A verified login could not be turned into a subject capability of the requested
+    /// session class. Non-enumerating: the reason is a fixed class, never a record id.
+    #[error("subject capability refused: {reason}")]
+    SubjectCapabilityRefused { reason: &'static str },
+    /// A per-application provider route declaration failed validation or conflicts with
+    /// registered state.
+    #[error("provider route refused: {reason}")]
+    ProviderRouteRefused { reason: String },
+    /// A provider route command conflicts with registered state: the route id is taken, the
+    /// route is withdrawn, or the key set is unchanged.
+    #[error("provider route conflict: {reason}")]
+    ProviderRouteConflict { reason: &'static str },
+    /// A command named a provider route that is not registered for the application.
+    #[error("no provider route {route} for application {application}")]
+    ProviderRouteUnknown { application: String, route: String },
+    /// A tenant administrator named an application its tenant does not own. Tenants never
+    /// manage another tenant's provider trust material.
+    #[error("application {application} is not owned by the caller's tenant")]
+    ProviderRouteForeignTenant { application: String },
+    /// An ID token failed offline verification against the route's pinned trust material.
+    #[error("provider login refused: {reason}")]
+    ProviderLoginRefused { reason: &'static str },
 }
 
 impl From<ratahq_engine::EngineError> for IdentityError {

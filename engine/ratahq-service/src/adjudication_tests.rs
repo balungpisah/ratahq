@@ -127,10 +127,11 @@ async fn provisional_carol(service: &mut PersistedService<InMemoryStore>) {
             let actor = ActorRef::new("test-provisioning").unwrap();
             let admin = owner
                 .bootstrap
-                .grant(IdentityActorRole::TenantAdministrator, actor.clone());
+                .grant(IdentityActorRole::TenantAdministrator, actor.clone())?;
+            // Provisioning creates the provisional person; it never acts as the subject.
             let controller = owner
                 .bootstrap
-                .grant(IdentityActorRole::SubjectController, actor);
+                .grant(IdentityActorRole::IdentityProvisioner, actor)?;
             let application = ApplicationId::new(CONSUMER_APPLICATION).unwrap();
             let identity = owner.touch_identity();
             identity.register_application(

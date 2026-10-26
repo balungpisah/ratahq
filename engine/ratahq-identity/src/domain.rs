@@ -32,8 +32,8 @@
 //!
 //! - [`AuthenticatedPrincipal`] has no public constructor at all. Its two mints are
 //!   `pub(crate)` and are reachable only through
-//!   [`crate::register::IdentityRegister::authenticate_provider_assertion`] and
-//!   [`crate::register::IdentityRegister::authenticate_account_login`].
+//!   the register's crate-private provider-login mint (a consumed verified ID token)
+//!   and [`crate::register::IdentityRegister::authenticate_account_login`] (provisioning).
 //! - [`ExternalPrincipalRef`] is minted only by `ProviderAdapter::principal`, which is
 //!   `pub(crate)`, and a [`ProviderAdapter`] itself has no public constructor and no
 //!   `Deserialize`. The only way to hold one is to read it back out of a register where a
@@ -191,6 +191,11 @@ canonical_identifier!(
     /// The accountable principal behind an acting role, recorded on every event.
     ActorRef,
     "actor_ref"
+);
+canonical_identifier!(
+    /// One tenant-registered provider route of one application, unique per application.
+    ProviderRouteId,
+    "provider_route_id"
 );
 
 /// Floor on operator-held handle-derivation material.
@@ -378,6 +383,27 @@ pub struct ExternalPrincipalRef {
     namespace_scope_id: NamespaceScopeId,
     provider_subject: ProviderSubject,
     namespace_version: NamespaceVersion,
+}
+
+impl ExternalPrincipalRef {
+    /// The key a verified route login reserves. Only the route chooses the namespace tag and
+    /// value; the subject is the verified `sub`.
+    pub(crate) fn from_route(
+        canonical_issuer: ProviderIssuer,
+        namespace_scope_kind: NamespaceScopeKind,
+        namespace_scope_id: NamespaceScopeId,
+        provider_subject: ProviderSubject,
+        namespace_version: NamespaceVersion,
+    ) -> Result<Self, IdentityError> {
+        Ok(Self {
+            provider_kind: ProviderKind::new(crate::provider_route::ROUTE_PROVIDER_KIND)?,
+            canonical_issuer,
+            namespace_scope_kind,
+            namespace_scope_id,
+            provider_subject,
+            namespace_version,
+        })
+    }
 }
 
 /// Crate-private deserialization mirror of [`ExternalPrincipalRef`], used only when a store
@@ -666,6 +692,11 @@ impl ProviderAdapter {
     /// A `pairwise-sector` adapter with no sector value fails closed with
     /// [`IdentityError::NamespaceUnsupported`]; it never falls back to the issuer, tenant, or
     /// application, because a fallback would silently merge two distinct namespaces.
+    /// Adapter-declared principal derivation. No production login reaches it: provider
+    /// logins derive their key from a verified ID token through a per-application
+    /// [`crate::provider_route::ProviderRoute`]. Kept for this crate's own tests of adapter
+    /// namespace semantics.
+    #[cfg(test)]
     pub(crate) fn principal(
         &self,
         tenant: &TenantId,
@@ -757,10 +788,10 @@ impl ProofClass {
 /// `VerifiedControlReceipt`: it does not derive `Deserialize`, and it has **no public
 /// constructor of any kind**. Both mints below are `pub(crate)`, and the only public entry
 /// points to them are
-/// [`crate::register::IdentityRegister::authenticate_provider_assertion`] and
+/// the register's crate-private provider-login mint and
 /// [`crate::register::IdentityRegister::authenticate_account_login`], each of which requires a
-/// value only the register holds — a registered [`ProviderAdapter`] and the registry-consumed
-/// `ApplicationId -> TenantId` fact respectively. A caller with no register can mint nothing;
+/// value only the register holds — a registered, still-current provider route that verified
+/// the token, and the registry-consumed `ApplicationId -> TenantId` fact respectively. A caller with no register can mint nothing;
 /// a caller with a register still chooses neither the namespace nor the owning tenant.
 ///
 /// Each mint also pins the proof class to the evidence that could produce it: a provider
@@ -772,12 +803,17 @@ pub struct AuthenticatedPrincipal {
     key: BindingKey,
     application: ApplicationId,
     proof_class: ProofClass,
+    /// The provider's authentication instant for a verified provider login. Absent for
+    /// application-local logins, which RataHQ does not verify.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    authenticated_at: Option<u64>,
 }
 
 impl AuthenticatedPrincipal {
     /// Mint the login result of a verified provider assertion. The only key is the
     /// adapter-minted [`ExternalPrincipalRef`], which no caller can forge, and the proof class
     /// is fixed to [`ProofClass::ProviderAssertion`].
+    #[cfg(test)]
     pub(crate) fn from_provider_assertion(
         principal: ExternalPrincipalRef,
         application: ApplicationId,
@@ -786,6 +822,22 @@ impl AuthenticatedPrincipal {
             key: BindingKey::ExternalPrincipal(principal),
             application,
             proof_class: ProofClass::ProviderAssertion,
+            authenticated_at: None,
+        }
+    }
+
+    /// Mint the login result of an ID token that
+    /// [`crate::provider_verify::verify_id_token`] verified against a registered route.
+    pub(crate) fn from_provider_login(
+        principal: ExternalPrincipalRef,
+        application: ApplicationId,
+        authenticated_at: u64,
+    ) -> Self {
+        Self {
+            key: BindingKey::ExternalPrincipal(principal),
+            application,
+            proof_class: ProofClass::ProviderAssertion,
+            authenticated_at: Some(authenticated_at),
         }
     }
 
@@ -816,6 +868,7 @@ impl AuthenticatedPrincipal {
             key: BindingKey::ApplicationAccount(account),
             application,
             proof_class,
+            authenticated_at: None,
         })
     }
 
@@ -829,6 +882,11 @@ impl AuthenticatedPrincipal {
 
     pub fn proof_class(&self) -> ProofClass {
         self.proof_class
+    }
+
+    /// The verified provider authentication instant, when this is a provider login.
+    pub fn authenticated_at(&self) -> Option<u64> {
+        self.authenticated_at
     }
 
     pub(crate) fn require_application(

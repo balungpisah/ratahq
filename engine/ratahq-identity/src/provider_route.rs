@@ -1,0 +1,569 @@
+//! Per-application provider trust material (`docs/plans/end-person-authentication.md` §2).
+//!
+//! A [`ProviderRoute`] is what a tenant administrator registers for one of its own
+//! applications: the exact OIDC issuer, the client id, the exact redirect URI, the namespace
+//! the route's logins land in, and a versioned set of pinned verification keys. ID tokens are
+//! verified offline against exactly these keys by [`crate::provider_verify`]; nothing here
+//! fetches discovery or JWKS. A new key becomes usable only through a journalled key-set
+//! version advance.
+//!
+//! The namespace is the route's own and is confined to the `application` or `tenant` scope.
+//! Provider-public and pairwise-sector namespaces span tenants, so a tenant administrator can
+//! never declare one: the global [`crate::domain::ProviderAdapter`] registry is keyed by
+//! (kind, issuer) across all tenants, and letting one tenant's declaration fix namespace
+//! semantics for every other tenant is the cross-tenant defect the plan names.
+//!
+//! [`ProviderRouteConfig`] is caller-constructible and deserializable, like
+//! [`crate::domain::ProviderAdapterConfig`]: it is not in a mint position. It becomes a usable
+//! route only through the register's tenant-checked registration.
+
+use std::collections::BTreeSet;
+
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    domain::{
+        ApplicationId, ExternalPrincipalRef, NamespaceScopeId, NamespaceScopeKind,
+        NamespaceVersion, ProviderIssuer, ProviderRouteId, ProviderSubject, TenantId,
+    },
+    error::IdentityError,
+};
+
+/// The provider kind every route login records. Routes speak OpenID Connect only.
+pub const ROUTE_PROVIDER_KIND: &str = "oidc";
+/// Upper bound on pinned keys per key-set version.
+pub const MAX_ROUTE_KEYS: usize = 8;
+/// Upper bound on issuer, client id, redirect URI and key id lengths.
+pub const MAX_ROUTE_TEXT_BYTES: usize = 255;
+/// Smallest accepted RSA modulus.
+pub const MIN_RSA_MODULUS_BITS: usize = 2048;
+
+/// One pinned verification key, in JWK member names. The JWS algorithm is implied by the key
+/// type — `EdDSA` for `OKP`/`Ed25519`, `RS256` for `RSA` — so no token header can choose a
+/// different algorithm for a pinned key.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, tag = "kty")]
+pub enum PinnedKey {
+    #[serde(rename = "OKP")]
+    Okp { kid: String, crv: String, x: String },
+    #[serde(rename = "RSA")]
+    Rsa { kid: String, n: String, e: String },
+}
+
+/// The JWS algorithm a pinned key verifies.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum RouteAlgorithm {
+    EdDsa,
+    Rs256,
+}
+
+impl RouteAlgorithm {
+    pub fn jws_name(self) -> &'static str {
+        match self {
+            Self::EdDsa => "EdDSA",
+            Self::Rs256 => "RS256",
+        }
+    }
+}
+
+impl PinnedKey {
+    pub fn kid(&self) -> &str {
+        match self {
+            Self::Okp { kid, .. } | Self::Rsa { kid, .. } => kid,
+        }
+    }
+
+    pub fn algorithm(&self) -> RouteAlgorithm {
+        match self {
+            Self::Okp { .. } => RouteAlgorithm::EdDsa,
+            Self::Rsa { .. } => RouteAlgorithm::Rs256,
+        }
+    }
+
+    fn validate(&self) -> Result<(), IdentityError> {
+        validate_text("key id", self.kid())?;
+        match self {
+            Self::Okp { crv, x, .. } => {
+                if crv != "Ed25519" {
+                    return refuse("only the Ed25519 OKP curve is accepted");
+                }
+                let bytes = decode_b64url("x", x)?;
+                let bytes: [u8; 32] = bytes
+                    .try_into()
+                    .map_err(|_| route_error("an Ed25519 key must be exactly 32 bytes"))?;
+                ed25519_dalek::VerifyingKey::from_bytes(&bytes)
+                    .map_err(|_| route_error("the Ed25519 key is not a valid curve point"))?;
+            }
+            Self::Rsa { n, e, .. } => {
+                let modulus = decode_b64url("n", n)?;
+                if modulus.first() == Some(&0) {
+                    return refuse("the RSA modulus has a leading zero byte");
+                }
+                if modulus.len() * 8 < MIN_RSA_MODULUS_BITS {
+                    return refuse("the RSA modulus is shorter than 2048 bits");
+                }
+                let exponent = decode_b64url("e", e)?;
+                if exponent.is_empty()
+                    || exponent.len() > 4
+                    || exponent.first() == Some(&0)
+                    || exponent.last().is_some_and(|byte| byte % 2 == 0)
+                    || (exponent.len() == 1 && exponent[0] < 3)
+                {
+                    return refuse("the RSA public exponent is not an odd value of at least 3");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A tenant administrator's declaration of one route. Plain configuration, not a mint.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderRouteConfig {
+    pub route: ProviderRouteId,
+    pub application: ApplicationId,
+    /// The exact `iss` value, compared byte for byte.
+    pub issuer: String,
+    /// The exact `aud` (and `azp`, when present) value.
+    pub client_id: String,
+    /// The exact registered redirect URI the code flow binds (enforced at code exchange).
+    pub redirect_uri: String,
+    /// `application` or `tenant`. Cross-tenant namespaces are refused.
+    pub namespace_scope_kind: NamespaceScopeKind,
+    /// Canonicalization version of `sub` within the route's namespace.
+    pub namespace_version: NamespaceVersion,
+    pub keys: Vec<PinnedKey>,
+}
+
+/// A registered, validated route. Fields are private, it has no public constructor and it
+/// does not derive `Deserialize`; rehydration goes through the crate-private
+/// `StoredProviderRoute` and revalidates every field.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ProviderRoute {
+    route: ProviderRouteId,
+    application: ApplicationId,
+    tenant: TenantId,
+    issuer: String,
+    client_id: String,
+    redirect_uri: String,
+    namespace_scope_kind: NamespaceScopeKind,
+    namespace_version: NamespaceVersion,
+    canonical_issuer: ProviderIssuer,
+    key_set_version: u64,
+    keys: Vec<PinnedKey>,
+    withdrawn: bool,
+}
+
+/// Crate-private deserialization mirror of [`ProviderRoute`] for store rehydration only.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StoredProviderRoute {
+    route: ProviderRouteId,
+    application: ApplicationId,
+    tenant: TenantId,
+    issuer: String,
+    client_id: String,
+    redirect_uri: String,
+    namespace_scope_kind: NamespaceScopeKind,
+    namespace_version: NamespaceVersion,
+    canonical_issuer: ProviderIssuer,
+    key_set_version: u64,
+    keys: Vec<PinnedKey>,
+    withdrawn: bool,
+}
+
+impl StoredProviderRoute {
+    /// Rebuild through the same validation as registration, then check the stored derived
+    /// issuer key and version against what the declaration implies.
+    pub(crate) fn into_route(self) -> Result<ProviderRoute, IdentityError> {
+        let mut route = ProviderRoute::from_config(
+            ProviderRouteConfig {
+                route: self.route,
+                application: self.application,
+                issuer: self.issuer,
+                client_id: self.client_id,
+                redirect_uri: self.redirect_uri,
+                namespace_scope_kind: self.namespace_scope_kind,
+                namespace_version: self.namespace_version,
+                keys: self.keys,
+            },
+            self.tenant,
+        )?;
+        if route.canonical_issuer != self.canonical_issuer || self.key_set_version == 0 {
+            return refuse("stored route does not match its own declaration");
+        }
+        route.key_set_version = self.key_set_version;
+        route.withdrawn = self.withdrawn;
+        Ok(route)
+    }
+}
+
+impl ProviderRoute {
+    pub(crate) fn from_config(
+        config: ProviderRouteConfig,
+        tenant: TenantId,
+    ) -> Result<Self, IdentityError> {
+        validate_url("issuer", &config.issuer, false)?;
+        validate_text("client id", &config.client_id)?;
+        validate_url("redirect URI", &config.redirect_uri, true)?;
+        if !matches!(
+            config.namespace_scope_kind,
+            NamespaceScopeKind::Application | NamespaceScopeKind::Tenant
+        ) {
+            return refuse("a route namespace must be application- or tenant-scoped");
+        }
+        validate_keys(&config.keys)?;
+        let canonical_issuer = derived_issuer(&config.issuer)?;
+        Ok(Self {
+            route: config.route,
+            application: config.application,
+            tenant,
+            issuer: config.issuer,
+            client_id: config.client_id,
+            redirect_uri: config.redirect_uri,
+            namespace_scope_kind: config.namespace_scope_kind,
+            namespace_version: config.namespace_version,
+            canonical_issuer,
+            key_set_version: 1,
+            keys: config.keys,
+            withdrawn: false,
+        })
+    }
+
+    pub(crate) fn registry_key(application: &ApplicationId, route: &ProviderRouteId) -> String {
+        format!("{application}|{route}")
+    }
+
+    pub fn route(&self) -> &ProviderRouteId {
+        &self.route
+    }
+
+    pub fn application(&self) -> &ApplicationId {
+        &self.application
+    }
+
+    pub fn tenant(&self) -> &TenantId {
+        &self.tenant
+    }
+
+    pub fn issuer(&self) -> &str {
+        &self.issuer
+    }
+
+    pub fn client_id(&self) -> &str {
+        &self.client_id
+    }
+
+    pub fn redirect_uri(&self) -> &str {
+        &self.redirect_uri
+    }
+
+    pub fn namespace_scope_kind(&self) -> NamespaceScopeKind {
+        self.namespace_scope_kind
+    }
+
+    pub fn namespace_version(&self) -> &NamespaceVersion {
+        &self.namespace_version
+    }
+
+    /// `oidc-<sha256(issuer)>`: the exact issuer as a canonical key component.
+    pub fn canonical_issuer(&self) -> &ProviderIssuer {
+        &self.canonical_issuer
+    }
+
+    pub fn key_set_version(&self) -> u64 {
+        self.key_set_version
+    }
+
+    pub fn keys(&self) -> &[PinnedKey] {
+        &self.keys
+    }
+
+    pub fn key_ids(&self) -> Vec<String> {
+        self.keys.iter().map(|key| key.kid().to_owned()).collect()
+    }
+
+    pub fn is_withdrawn(&self) -> bool {
+        self.withdrawn
+    }
+
+    pub(crate) fn rotate(&mut self, keys: Vec<PinnedKey>) -> Result<u64, IdentityError> {
+        if self.withdrawn {
+            return Err(IdentityError::ProviderRouteConflict {
+                reason: "a withdrawn route cannot rotate keys",
+            });
+        }
+        validate_keys(&keys)?;
+        if keys == self.keys {
+            return Err(IdentityError::ProviderRouteConflict {
+                reason: "the new key set equals the current one",
+            });
+        }
+        let next =
+            self.key_set_version
+                .checked_add(1)
+                .ok_or(IdentityError::OrdinalCeilingReached {
+                    counter: "key-set-version",
+                })?;
+        self.keys = keys;
+        self.key_set_version = next;
+        Ok(next)
+    }
+
+    pub(crate) fn withdraw(&mut self) -> Result<(), IdentityError> {
+        if self.withdrawn {
+            return Err(IdentityError::ProviderRouteConflict {
+                reason: "the route is already withdrawn",
+            });
+        }
+        self.withdrawn = true;
+        Ok(())
+    }
+
+    /// The canonical external key a verified `sub` reserves under this route.
+    pub(crate) fn principal(
+        &self,
+        subject: ProviderSubject,
+    ) -> Result<ExternalPrincipalRef, IdentityError> {
+        let scope = match self.namespace_scope_kind {
+            NamespaceScopeKind::Tenant => NamespaceScopeId::new(self.tenant.as_str())?,
+            _ => NamespaceScopeId::new(self.application.as_str())?,
+        };
+        ExternalPrincipalRef::from_route(
+            self.canonical_issuer.clone(),
+            self.namespace_scope_kind,
+            scope,
+            subject,
+            self.namespace_version.clone(),
+        )
+    }
+}
+
+fn route_error(reason: &str) -> IdentityError {
+    IdentityError::ProviderRouteRefused {
+        reason: reason.to_owned(),
+    }
+}
+
+fn refuse<T>(reason: &str) -> Result<T, IdentityError> {
+    Err(route_error(reason))
+}
+
+fn derived_issuer(issuer: &str) -> Result<ProviderIssuer, IdentityError> {
+    let digest = Sha256::digest(issuer.as_bytes());
+    ProviderIssuer::new(format!("oidc-{}", hex::encode(digest)))
+}
+
+fn decode_b64url(field: &str, value: &str) -> Result<Vec<u8>, IdentityError> {
+    if value.is_empty() || value.len() > 2048 {
+        return Err(route_error(&format!("key member {field} is out of bounds")));
+    }
+    URL_SAFE_NO_PAD
+        .decode(value)
+        .map_err(|_| route_error(&format!("key member {field} is not unpadded base64url")))
+}
+
+fn validate_text(field: &str, value: &str) -> Result<(), IdentityError> {
+    if value.is_empty()
+        || value.len() > MAX_ROUTE_TEXT_BYTES
+        || !value.bytes().all(|byte| byte.is_ascii_graphic())
+    {
+        return Err(route_error(&format!(
+            "{field} must be 1..=255 visible ASCII bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// `https`, or `http` only on a loopback host (the local test issuer). No userinfo, query or
+/// fragment; the issuer additionally carries no path query semantics beyond exact equality.
+fn validate_url(field: &str, value: &str, path_required: bool) -> Result<(), IdentityError> {
+    validate_text(field, value)?;
+    let parsed =
+        url::Url::parse(value).map_err(|_| route_error(&format!("{field} is not a URL")))?;
+    let loopback = matches!(
+        parsed.host(),
+        Some(url::Host::Domain("localhost"))
+            | Some(url::Host::Ipv4(std::net::Ipv4Addr::LOCALHOST))
+            | Some(url::Host::Ipv6(std::net::Ipv6Addr::LOCALHOST))
+    );
+    match parsed.scheme() {
+        "https" => {}
+        "http" if loopback => {}
+        _ => {
+            return Err(route_error(&format!(
+                "{field} must use https (http only on a loopback host)"
+            )));
+        }
+    }
+    if parsed.host().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(route_error(&format!(
+            "{field} must have a host and no userinfo, query or fragment"
+        )));
+    }
+    if path_required && parsed.path() == "/" {
+        return Err(route_error(&format!("{field} must name an exact path")));
+    }
+    Ok(())
+}
+
+fn validate_keys(keys: &[PinnedKey]) -> Result<(), IdentityError> {
+    if keys.is_empty() || keys.len() > MAX_ROUTE_KEYS {
+        return refuse("a key set holds 1..=8 pinned keys");
+    }
+    let mut kids = BTreeSet::new();
+    for key in keys {
+        key.validate()?;
+        if !kids.insert(key.kid()) {
+            return refuse("key ids must be unique within a key set");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn ed_key(kid: &str) -> PinnedKey {
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[9_u8; 32]);
+        PinnedKey::Okp {
+            kid: kid.to_owned(),
+            crv: "Ed25519".to_owned(),
+            x: URL_SAFE_NO_PAD.encode(signing.verifying_key().as_bytes()),
+        }
+    }
+
+    fn config() -> ProviderRouteConfig {
+        ProviderRouteConfig {
+            route: ProviderRouteId::new("primary").unwrap(),
+            application: ApplicationId::new("app-one").unwrap(),
+            issuer: "https://issuer.example".to_owned(),
+            client_id: "client-1".to_owned(),
+            redirect_uri: "https://app.example/me/callback".to_owned(),
+            namespace_scope_kind: NamespaceScopeKind::Application,
+            namespace_version: NamespaceVersion::new("v1").unwrap(),
+            keys: vec![ed_key("k1")],
+        }
+    }
+
+    fn tenant() -> TenantId {
+        TenantId::new("tenant-one").unwrap()
+    }
+
+    fn refused(config: ProviderRouteConfig) -> bool {
+        matches!(
+            ProviderRoute::from_config(config, tenant()),
+            Err(IdentityError::ProviderRouteRefused { .. })
+        )
+    }
+
+    #[test]
+    fn a_valid_declaration_registers_at_key_set_version_one() {
+        let route = ProviderRoute::from_config(config(), tenant()).unwrap();
+        assert_eq!(route.key_set_version(), 1);
+        assert!(route.canonical_issuer().as_str().starts_with("oidc-"));
+        assert_eq!(route.key_ids(), vec!["k1".to_owned()]);
+    }
+
+    #[test]
+    fn cross_tenant_namespaces_are_refused() {
+        for kind in [
+            NamespaceScopeKind::ProviderPublic,
+            NamespaceScopeKind::PairwiseSector,
+        ] {
+            let mut declared = config();
+            declared.namespace_scope_kind = kind;
+            assert!(refused(declared), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn insecure_or_ambiguous_urls_are_refused() {
+        for issuer in [
+            "http://issuer.example",
+            "https://user@issuer.example",
+            "https://issuer.example?x=1",
+            "https://issuer.example#frag",
+            "issuer.example",
+            "",
+        ] {
+            let mut declared = config();
+            declared.issuer = issuer.to_owned();
+            assert!(refused(declared), "{issuer}");
+        }
+        let mut declared = config();
+        declared.redirect_uri = "https://app.example/".to_owned();
+        assert!(refused(declared));
+        let mut loopback = config();
+        loopback.issuer = "http://127.0.0.1:8899".to_owned();
+        assert!(ProviderRoute::from_config(loopback, tenant()).is_ok());
+    }
+
+    #[test]
+    fn malformed_or_weak_keys_are_refused() {
+        let mut empty = config();
+        empty.keys.clear();
+        assert!(refused(empty));
+        let mut duplicate = config();
+        duplicate.keys.push(ed_key("k1"));
+        assert!(refused(duplicate));
+        let mut curve = config();
+        curve.keys = vec![PinnedKey::Okp {
+            kid: "k1".to_owned(),
+            crv: "X25519".to_owned(),
+            x: URL_SAFE_NO_PAD.encode([1_u8; 32]),
+        }];
+        assert!(refused(curve));
+        let mut short = config();
+        short.keys = vec![PinnedKey::Okp {
+            kid: "k1".to_owned(),
+            crv: "Ed25519".to_owned(),
+            x: URL_SAFE_NO_PAD.encode([1_u8; 31]),
+        }];
+        assert!(refused(short));
+        let mut small_rsa = config();
+        small_rsa.keys = vec![PinnedKey::Rsa {
+            kid: "r1".to_owned(),
+            n: URL_SAFE_NO_PAD.encode([0x80_u8; 128]),
+            e: URL_SAFE_NO_PAD.encode([1, 0, 1]),
+        }];
+        assert!(refused(small_rsa));
+        let mut even_exponent = config();
+        even_exponent.keys = vec![PinnedKey::Rsa {
+            kid: "r1".to_owned(),
+            n: URL_SAFE_NO_PAD.encode([0x80_u8; 256]),
+            e: URL_SAFE_NO_PAD.encode([1, 0, 0]),
+        }];
+        assert!(refused(even_exponent));
+    }
+
+    #[test]
+    fn a_key_declaration_with_unknown_members_does_not_parse() {
+        let parsed = serde_json::from_value::<PinnedKey>(serde_json::json!({
+            "kty": "OKP", "kid": "k1", "crv": "Ed25519",
+            "x": URL_SAFE_NO_PAD.encode([1_u8; 32]), "alg": "HS256"
+        }));
+        assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn rotation_advances_the_version_and_withdrawal_is_terminal() {
+        let mut route = ProviderRoute::from_config(config(), tenant()).unwrap();
+        assert!(route.rotate(vec![ed_key("k1")]).is_err());
+        assert_eq!(route.rotate(vec![ed_key("k2")]).unwrap(), 2);
+        route.withdraw().unwrap();
+        assert!(route.withdraw().is_err());
+        assert!(route.rotate(vec![ed_key("k3")]).is_err());
+    }
+}
