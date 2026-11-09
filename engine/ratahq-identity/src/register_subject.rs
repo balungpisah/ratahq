@@ -386,7 +386,11 @@ impl IdentityRegister {
             .memberships
             .get(&anchor.membership)
             .ok_or_else(refuse)?;
-        let binding = self.bindings.get(&anchor.binding).ok_or_else(refuse)?;
+        let binding = anchor
+            .binding
+            .as_ref()
+            .and_then(|binding| self.bindings.get(binding))
+            .ok_or_else(refuse)?;
         let person = self.persons.get(&anchor.subject).ok_or_else(refuse)?;
         if anchor.class != SubjectSessionClass::Ordinary
             || membership.subject != anchor.subject
@@ -417,6 +421,97 @@ impl IdentityRegister {
         self.session_anchor(&cap)
     }
 
+    /// A recovery-code session lives only while its own recovery is pending: control
+    /// recovery-held, the person's uncontested attempt begun through this membership, and the
+    /// membership neither terminal nor leaving.
+    fn recovery_admits(&self, subject: &SubjectId, membership: &MembershipRecord) -> bool {
+        self.persons
+            .get(subject)
+            .is_some_and(|person| person.control == ControlState::RecoveryHeld)
+            && self.recovery_attempts.get(subject).is_some_and(|attempt| {
+                attempt.membership == membership.membership_id && attempt.contested_at.is_none()
+            })
+            && &membership.subject == subject
+            && !membership.state.is_terminal()
+            && membership.state != MembershipState::Leaving
+    }
+
+    fn recovery_session_anchor(
+        &self,
+        cap: &SubjectCapability,
+        relation: &SubjectRelation,
+    ) -> Result<SubjectSessionAnchor, IdentityError> {
+        let unanchorable = || refused("the capability cannot anchor a session");
+        let membership = self
+            .memberships
+            .get(&relation.membership)
+            .ok_or_else(unanchorable)?;
+        let person = self.persons.get(&cap.subject).ok_or_else(unanchorable)?;
+        if cap.class != SubjectSessionClass::RightsRecovery
+            || relation.binding.is_some()
+            || membership.membership_epoch != relation.membership_epoch
+            || person.person_epoch != cap.person_epoch
+            || !self.recovery_admits(&cap.subject, membership)
+        {
+            return Err(unanchorable());
+        }
+        let mut anchor = SubjectSessionAnchor {
+            subject: cap.subject.clone(),
+            application: relation.application.clone(),
+            membership: relation.membership.clone(),
+            binding: None,
+            person_epoch: cap.person_epoch,
+            membership_epoch: relation.membership_epoch,
+            binding_epoch: membership.binding_epoch,
+            class: SubjectSessionClass::RightsRecovery,
+            authenticated_at: cap.authenticated_at,
+            step_up: None,
+            recovery_code: true,
+            tag: String::new(),
+        };
+        anchor.tag = hex::encode(ring::hmac::sign(
+            &self.anchor_key(),
+            &anchor.signing_message(),
+        ));
+        Ok(anchor)
+    }
+
+    fn recovery_capability_from_anchor(
+        &self,
+        anchor: &SubjectSessionAnchor,
+    ) -> Result<SubjectCapability, IdentityError> {
+        let stale = || refused("session-stale");
+        let membership = self.memberships.get(&anchor.membership).ok_or_else(stale)?;
+        let person = self.persons.get(&anchor.subject).ok_or_else(stale)?;
+        if anchor.class != SubjectSessionClass::RightsRecovery
+            || anchor.binding.is_some()
+            || membership.application != anchor.application
+            || membership.membership_epoch != anchor.membership_epoch
+            || person.person_epoch != anchor.person_epoch
+            || !self.recovery_admits(&anchor.subject, membership)
+        {
+            return Err(stale());
+        }
+        Ok(SubjectCapability {
+            role: RoleCapability::subject_controller(ActorRef::new(format!(
+                "subject-session-{}",
+                &anchor.tag[..32]
+            ))?),
+            subject: anchor.subject.clone(),
+            person_epoch: anchor.person_epoch,
+            relation: Some(SubjectRelation {
+                application: anchor.application.clone(),
+                membership: anchor.membership.clone(),
+                binding: None,
+                membership_epoch: anchor.membership_epoch,
+            }),
+            class: SubjectSessionClass::RightsRecovery,
+            authenticated_at: anchor.authenticated_at,
+            step_up: StepUpProof::None,
+            origin: SubjectOrigin::RecoveryCode,
+        })
+    }
+
     fn anchor_key(&self) -> ring::hmac::Key {
         ring::hmac::Key::new(ring::hmac::HMAC_SHA256, self.handle_key.as_str().as_bytes())
     }
@@ -430,6 +525,9 @@ impl IdentityRegister {
     ) -> Result<SubjectSessionAnchor, IdentityError> {
         let unanchorable = || refused("the capability cannot anchor a session");
         let relation = cap.relation.as_ref().ok_or_else(unanchorable)?;
+        if cap.origin == SubjectOrigin::RecoveryCode {
+            return self.recovery_session_anchor(cap, relation);
+        }
         let binding_id = relation.binding.clone().ok_or_else(unanchorable)?;
         let binding = self.bindings.get(&binding_id).ok_or_else(unanchorable)?;
         let membership = self
@@ -449,13 +547,14 @@ impl IdentityRegister {
             subject: cap.subject.clone(),
             application: relation.application.clone(),
             membership: relation.membership.clone(),
-            binding: binding_id,
+            binding: Some(binding_id),
             person_epoch: cap.person_epoch,
             membership_epoch: relation.membership_epoch,
             binding_epoch: binding.binding_epoch,
             class: cap.class,
             authenticated_at: cap.authenticated_at,
             step_up: cap.step_up.recorded(),
+            recovery_code: false,
             tag: String::new(),
         };
         anchor.tag = hex::encode(ring::hmac::sign(
@@ -476,7 +575,14 @@ impl IdentityRegister {
         let tag = hex::decode(&anchor.tag).map_err(|_| stale())?;
         ring::hmac::verify(&self.anchor_key(), &anchor.signing_message(), &tag)
             .map_err(|_| stale())?;
-        let binding = self.bindings.get(&anchor.binding).ok_or_else(stale)?;
+        if anchor.recovery_code {
+            return self.recovery_capability_from_anchor(anchor);
+        }
+        let binding = anchor
+            .binding
+            .as_ref()
+            .and_then(|binding| self.bindings.get(binding))
+            .ok_or_else(stale)?;
         let membership = self.memberships.get(&anchor.membership).ok_or_else(stale)?;
         let person = self.persons.get(&anchor.subject).ok_or_else(stale)?;
         if !class_admits(anchor.class, binding, membership, person)
@@ -499,7 +605,7 @@ impl IdentityRegister {
             relation: Some(SubjectRelation {
                 application: anchor.application.clone(),
                 membership: anchor.membership.clone(),
-                binding: Some(anchor.binding.clone()),
+                binding: anchor.binding.clone(),
                 membership_epoch: anchor.membership_epoch,
             }),
             class: anchor.class,

@@ -26,3 +26,4 @@ mod request_id;
 pub mod serve;
 pub mod session;
 pub mod telemetry;
+pub(crate) mod wire;

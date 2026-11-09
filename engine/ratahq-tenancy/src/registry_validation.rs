@@ -5,10 +5,6 @@
 
 use super::*;
 
-pub(super) fn replay_identifier((): (), application: ApplicationId) -> ApplicationId {
-    application
-}
-
 pub(super) fn require_registry_administrator(
     role: RegistryRole,
     action: &'static str,

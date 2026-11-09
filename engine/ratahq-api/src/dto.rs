@@ -468,6 +468,20 @@ impl IdentityAdjudicationRequest {
         }
     }
 
+    pub fn into_complete_recovery_command(
+        self,
+        idempotency_key: String,
+        subject: String,
+    ) -> ratahq_service::CompleteRecoveryCommand {
+        ratahq_service::CompleteRecoveryCommand {
+            idempotency_key,
+            created_at_unix_seconds: self.created_at_unix_seconds,
+            subject,
+            reason_class: self.reason_class,
+            operator_principal: String::new(),
+        }
+    }
+
     pub fn into_compromise_command(
         self,
         idempotency_key: String,

@@ -23,10 +23,11 @@ mod subject_invitations;
 #[cfg(test)]
 pub(crate) use adjudication::case_embeds_subject as adjudication_case_embeds_subject;
 pub use adjudication::{
-    CanonicalizePersonCommand, CloseResolutionCaseCommand, CompromisePersonCommand,
-    IdentityAdjudicationOutcome, IdentityPersonState, OpenResolutionCaseCommand,
-    PersonCanonicalizedResult, PersonCompromisedResult, ResolutionCaseClosedResult,
-    ResolutionCaseOpenedResult, identity_problem_code, valid_reason_class,
+    CanonicalizePersonCommand, CloseResolutionCaseCommand, CompleteRecoveryCommand,
+    CompromisePersonCommand, IdentityAdjudicationOutcome, IdentityPersonState,
+    OpenResolutionCaseCommand, PersonCanonicalizedResult, PersonCompromisedResult,
+    RecoveryCompletedResult, ResolutionCaseClosedResult, ResolutionCaseOpenedResult,
+    identity_problem_code, valid_reason_class,
 };
 pub(crate) use claims::{
     AdmittedTypedClaimCommand, LifecycleEventRows, TypedClaimRows, contribution_key,
@@ -94,11 +95,12 @@ pub use subject_actions::{
     SELF_VIEW_CLAIM_LIMIT, SubjectActionCommand, SubjectBindingLinkedResult,
     SubjectBindingUnlinkedResult, SubjectDepartureClosedResult, SubjectLeftResult,
     SubjectRecordClaim, SubjectRecordCounts, SubjectRecordMembership, SubjectRecordProjection,
-    SubjectRecordView,
+    SubjectRecordView, SubjectRecoveryBegunResult, SubjectRecoveryCodesResult,
+    SubjectRecoveryContestedResult,
 };
 pub(crate) use subject_actions::{
-    binding_not_found, class_insufficient, confirmation_required, self_view_projection,
-    self_view_scope_key, step_up_required, subject_action_refusal,
+    binding_not_found, class_insufficient, confirmation_required, nothing_to_contest,
+    self_view_projection, self_view_scope_key, step_up_required, subject_action_refusal,
 };
 pub use subject_invitations::{
     InvitationIssuedResult, InvitationRedeemedResult, IssueInvitationCommand,

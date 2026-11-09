@@ -7,6 +7,7 @@ description = "Owned persistence contract and in-memory reference store for the 
 
 [dependencies]
 base64.workspace = true
+ratahq-contract.workspace = true
 ratahq-engine.workspace = true
 serde.workspace = true
 serde_json.workspace = true

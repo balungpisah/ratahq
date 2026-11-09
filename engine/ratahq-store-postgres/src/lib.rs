@@ -136,6 +136,7 @@ mod connection;
 mod contribution;
 mod evidence;
 mod journal;
+mod projection_commit;
 mod registration;
 mod registry;
 mod rows;

@@ -13,11 +13,11 @@ use std::{
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Request, State},
+    extract::{DefaultBodyLimit, MatchedPath, RawQuery, Request, State},
     http::{StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{MethodRouter, get, post},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ratahq_service::{
@@ -34,6 +34,8 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::{Mutex, Semaphore};
 
+#[cfg(test)]
+mod history_http_tests;
 #[cfg(test)]
 mod mutation_tests;
 
@@ -145,6 +147,35 @@ struct Admission {
     )>,
 }
 
+#[derive(Clone, Debug, Default)]
+struct RouteAdmissionTable {
+    post_read_paths: Vec<String>,
+}
+
+impl RouteAdmissionTable {
+    fn register_post_read(&mut self, path: &str) {
+        self.post_read_paths.push(format!("/api/v1{path}"));
+    }
+
+    fn is_post_read(&self, matched_path: Option<&MatchedPath>) -> bool {
+        matched_path.is_some_and(|matched| {
+            self.post_read_paths
+                .iter()
+                .any(|path| path == matched.as_str())
+        })
+    }
+}
+
+fn register_post_read<S: Clone + Send + Sync + 'static>(
+    router: Router<S>,
+    admissions: &mut RouteAdmissionTable,
+    path: &'static str,
+    route: MethodRouter<S>,
+) -> Router<S> {
+    admissions.register_post_read(path);
+    router.route(path, route)
+}
+
 use crate::{
     auth::BearerToken,
     dto::{
@@ -231,6 +262,7 @@ pub use subject::{
 pub use subject::{
     MAX_PENDING_PER_PEER as SUBJECT_MAX_PENDING_PER_PEER,
     MAX_PENDING_PER_ROUTE as SUBJECT_MAX_PENDING_PER_ROUTE,
+    RECOVERY_ATTEMPTS_BURST_PER_PEER as SUBJECT_RECOVERY_ATTEMPTS_BURST_PER_PEER,
     STARTS_BURST_PER_ROUTE as SUBJECT_STARTS_BURST_PER_ROUTE,
 };
 
@@ -254,6 +286,7 @@ pub struct ConsumerAppState<S: Store> {
     mutation_timeout: Duration,
     read_capacity: Arc<Semaphore>,
     write_capacity: Arc<Semaphore>,
+    route_admissions: Arc<RouteAdmissionTable>,
     history_cursor_mac: Arc<ConsumerHistoryCursorMac>,
     registration_status:
         ratahq_service::persistence::registration_status::RegistrationStatusAuthority<S>,
@@ -265,30 +298,13 @@ pub struct ConsumerAppState<S: Store> {
 
 impl<S: Store> ConsumerAppState<S> {
     pub fn new(service: PersistedService<S>, public_issuer: &str) -> Result<Self, &'static str> {
-        let history_cursor_mac = Arc::new(service.consumer_history_cursor_mac());
-        let registration_status = service.registration_status_authority();
-        let reads = service.read_authority_handle();
-        Ok(Self {
-            service: Arc::new(Mutex::new(service)),
-            problem_base: security::ProblemTypeBase::from_public_issuer(public_issuer)?,
-            lock_wait: SERVICE_LOCK_WAIT,
-            token_exchanges: Arc::new(Semaphore::new(MAX_CONCURRENT_TOKEN_EXCHANGES)),
-            status_challenges: Arc::new(Semaphore::new(MAX_CONCURRENT_STATUS_CHALLENGES)),
-            passport_reads: Arc::new(Semaphore::new(MAX_CONCURRENT_PASSPORT_READS)),
-            in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
-            request_timeout: REQUEST_TIMEOUT,
-            body_read_timeout: BODY_READ_TIMEOUT,
-            mutations: Arc::new(Mutations::default()),
-            mutation_timeout: MUTATION_TIMEOUT,
-            read_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS / 2)),
-            write_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS / 2)),
-            history_cursor_mac,
-            registration_status,
-            reads,
-            subject: Arc::new(subject::SubjectLogins::new()?),
+        Self::from_shared_with_defaults(
+            Arc::new(Mutex::new(service)),
+            public_issuer,
+            SERVICE_LOCK_WAIT,
             #[cfg(test)]
-            test_unix_now: None,
-        })
+            None,
+        )
     }
 
     /// The process driver may retain the same durable owner while assembling one combined
@@ -296,6 +312,21 @@ impl<S: Store> ConsumerAppState<S> {
     pub fn from_shared(
         service: Arc<Mutex<PersistedService<S>>>,
         public_issuer: &str,
+    ) -> Result<Self, &'static str> {
+        Self::from_shared_with_defaults(
+            service,
+            public_issuer,
+            SERVICE_LOCK_WAIT,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn from_shared_with_defaults(
+        service: Arc<Mutex<PersistedService<S>>>,
+        public_issuer: &str,
+        lock_wait: Duration,
+        #[cfg(test)] test_unix_now: Option<Arc<std::sync::atomic::AtomicU64>>,
     ) -> Result<Self, &'static str> {
         // `from_shared` is synchronous because it is used while the router is assembled. The
         // service is not held by a request at this point; fail closed if a caller tries to
@@ -314,7 +345,7 @@ impl<S: Store> ConsumerAppState<S> {
         Ok(Self {
             service,
             problem_base: security::ProblemTypeBase::from_public_issuer(public_issuer)?,
-            lock_wait: SERVICE_LOCK_WAIT,
+            lock_wait,
             token_exchanges: Arc::new(Semaphore::new(MAX_CONCURRENT_TOKEN_EXCHANGES)),
             status_challenges: Arc::new(Semaphore::new(MAX_CONCURRENT_STATUS_CHALLENGES)),
             passport_reads: Arc::new(Semaphore::new(MAX_CONCURRENT_PASSPORT_READS)),
@@ -325,12 +356,13 @@ impl<S: Store> ConsumerAppState<S> {
             mutation_timeout: MUTATION_TIMEOUT,
             read_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS / 2)),
             write_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS / 2)),
+            route_admissions: Arc::new(RouteAdmissionTable::default()),
             history_cursor_mac,
             registration_status,
             reads,
             subject: Arc::new(subject::SubjectLogins::new()?),
             #[cfg(test)]
-            test_unix_now: None,
+            test_unix_now,
         })
     }
 
@@ -366,29 +398,12 @@ impl<S: Store> ConsumerAppState<S> {
         unix_now: Arc<std::sync::atomic::AtomicU64>,
         lock_wait: Duration,
     ) -> Result<Self, &'static str> {
-        let history_cursor_mac = Arc::new(service.consumer_history_cursor_mac());
-        let registration_status = service.registration_status_authority();
-        let reads = service.read_authority_handle();
-        Ok(Self {
-            service: Arc::new(Mutex::new(service)),
-            problem_base: security::ProblemTypeBase::from_public_issuer(public_issuer)?,
+        Self::from_shared_with_defaults(
+            Arc::new(Mutex::new(service)),
+            public_issuer,
             lock_wait,
-            token_exchanges: Arc::new(Semaphore::new(MAX_CONCURRENT_TOKEN_EXCHANGES)),
-            status_challenges: Arc::new(Semaphore::new(MAX_CONCURRENT_STATUS_CHALLENGES)),
-            passport_reads: Arc::new(Semaphore::new(MAX_CONCURRENT_PASSPORT_READS)),
-            in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
-            request_timeout: REQUEST_TIMEOUT,
-            body_read_timeout: BODY_READ_TIMEOUT,
-            mutations: Arc::new(Mutations::default()),
-            mutation_timeout: MUTATION_TIMEOUT,
-            read_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS / 2)),
-            write_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS / 2)),
-            history_cursor_mac,
-            registration_status,
-            reads,
-            subject: Arc::new(subject::SubjectLogins::new()?),
-            test_unix_now: Some(unix_now),
-        })
+            Some(unix_now),
+        )
     }
 
     #[cfg(test)]
@@ -611,6 +626,7 @@ impl<S: Store> Clone for ConsumerAppState<S> {
             mutation_timeout: self.mutation_timeout,
             read_capacity: Arc::clone(&self.read_capacity),
             write_capacity: Arc::clone(&self.write_capacity),
+            route_admissions: Arc::clone(&self.route_admissions),
             history_cursor_mac: Arc::clone(&self.history_cursor_mac),
             registration_status: self.registration_status.clone(),
             reads: self.reads.clone(),
@@ -640,15 +656,16 @@ pub fn consumer_router_with_limit<S: Store + Clone + 'static>(
 }
 
 fn build_consumer_router<S: Store + Clone + 'static>(
-    state: ConsumerAppState<S>,
+    mut state: ConsumerAppState<S>,
     max_request_bytes: usize,
 ) -> Router {
+    let mut route_admissions = RouteAdmissionTable::default();
     let token = Router::new()
         .route("/token", post(exchange_token::<S>))
         .layer(DefaultBodyLimit::max(
             max_request_bytes.min(MAX_TOKEN_BODY_BYTES),
         ));
-    let protected = Router::new()
+    let mut protected = Router::new()
         .route("/management/applications", post(onboard_application::<S>))
         .route(
             "/management/clients/{client_id}/lifecycle",
@@ -661,12 +678,23 @@ fn build_consumer_router<S: Store + Clone + 'static>(
         .route(
             "/management/client-lifecycle-operations/{operation_id}",
             get(get_client_lifecycle_operation::<S>),
-        )
-        .route("/history", post(consumer_business_history::<S>))
-        .route(
-            "/history/detail",
-            post(consumer_business_history_detail::<S>),
-        )
+        );
+    // These are POST for their request envelopes, but are read-only operations and must draw
+    // from the read admission pool.  Register them next to their handlers so a route cannot be
+    // added without also choosing its capacity class.
+    protected = register_post_read(
+        protected,
+        &mut route_admissions,
+        "/history",
+        post(consumer_business_history::<S>),
+    );
+    protected = register_post_read(
+        protected,
+        &mut route_admissions,
+        "/history/detail",
+        post(consumer_business_history_detail::<S>),
+    );
+    protected = protected
         .route("/management/history", get(management_business_history::<S>))
         .route(
             "/management/history/{event_id}",
@@ -719,6 +747,12 @@ fn build_consumer_router<S: Store + Clone + 'static>(
         .route(
             "/management/identity/persons/{subject}/compromise",
             post(compromise_identity_person::<S>),
+        )
+        // P4: completes a begun recovery after its quarantine; never by the adjudicator who
+        // recorded the compromise it answers.
+        .route(
+            "/management/identity/persons/{subject}/recovery/complete",
+            post(complete_identity_recovery::<S>),
         )
         // Provider routes: the tenant administrator (`management-onboard`) registers OIDC
         // trust material for its own applications only. Management-tier, never forwarded.
@@ -809,6 +843,20 @@ fn build_consumer_router<S: Store + Clone + 'static>(
             "/subject/memberships/current/close-departure",
             post(subject::close_departure::<S>),
         )
+        // Recovery (P4): code enrolment (stepped-up session), the public code attempt that
+        // begins recovery, and the contest from a provider sign-in.
+        .route(
+            "/subject/recovery-codes",
+            post(subject::enroll_recovery_codes::<S>),
+        )
+        .route(
+            "/subject/recovery/attempts",
+            post(subject::begin_recovery::<S>),
+        )
+        .route(
+            "/subject/recovery/contest",
+            post(subject::contest_recovery::<S>),
+        )
         .route("/contribution/typed-claims", post(submit_typed_claim::<S>))
         .route(
             "/contribution/lifecycle-events",
@@ -849,16 +897,20 @@ fn build_consumer_router<S: Store + Clone + 'static>(
         .route(
             "/management/applications/{application_id}/roster",
             get(get_application_roster::<S>),
-        )
-        .route(
-            "/passport/reliability-derivation",
-            post(derive_passport_reliability::<S>),
-        )
-        .route(
-            "/passport/room-moderation-projection",
-            post(project_passport_room_moderation::<S>),
-        )
-        .layer(DefaultBodyLimit::max(max_request_bytes));
+        );
+    protected = register_post_read(
+        protected,
+        &mut route_admissions,
+        "/passport/reliability-derivation",
+        post(derive_passport_reliability::<S>),
+    );
+    protected = register_post_read(
+        protected,
+        &mut route_admissions,
+        "/passport/room-moderation-projection",
+        post(project_passport_room_moderation::<S>),
+    )
+    .layer(DefaultBodyLimit::max(max_request_bytes));
     // Applicant status is authenticated by the dedicated proof domain, never by a workload
     // bearer.  Keep these routes outside `protected` so a browser can obtain a challenge and
     // submit one proof without accidentally entering token exchange or management scope.
@@ -871,6 +923,8 @@ fn build_consumer_router<S: Store + Clone + 'static>(
         .layer(DefaultBodyLimit::max(
             max_request_bytes.min(MAX_STATUS_BODY_BYTES),
         ));
+
+    state.route_admissions = Arc::new(route_admissions);
 
     Router::new()
         .nest("/api/v1", token.merge(protected).merge(status))
@@ -1196,19 +1250,17 @@ async fn admit_request<S: Store>(
         return ApiError::DependencyUnavailable.into_response();
     };
     // At most 32 reads and 32 writes, 64 total, including abandoned owned writes.
-    // Classification uses only the method and exact static read-query paths, never speculative
-    // tenant/body extraction.
+    // The route registration records the exceptional POST read routes alongside their handlers;
+    // unregistered paths retain the method-based GET/HEAD read and write-by-default behavior.
+    // MatchedPath is used instead of the raw URI so a future parameterized route cannot be
+    // misclassified by comparing a user-controlled path value.
     let is_read = matches!(
         *request.method(),
         axum::http::Method::GET | axum::http::Method::HEAD
     ) || (*request.method() == axum::http::Method::POST
-        && matches!(
-            request.uri().path(),
-            "/api/v1/history"
-                | "/api/v1/history/detail"
-                | "/api/v1/passport/reliability-derivation"
-                | "/api/v1/passport/room-moderation-projection"
-        ));
+        && state
+            .route_admissions
+            .is_post_read(request.extensions().get::<MatchedPath>()));
     let capacity = if is_read {
         &state.read_capacity
     } else {
@@ -1854,6 +1906,30 @@ async fn canonicalize_identity_person<S: Store + 'static>(
         .await
 }
 
+async fn complete_identity_recovery<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    ApiPath(subject): ApiPath<String>,
+    idempotency_key: IdempotencyKey,
+    StrictJson(request): StrictJson<IdentityAdjudicationRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    let command = request.into_complete_recovery_command(idempotency_key.into_inner(), subject);
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                service
+                    .complete_identity_recovery(token, command, now)
+                    .await
+                    .map(CanonicalOperationResponse::from)
+                    .map_err(map_protected_error)
+            })
+        })
+        .await
+}
+
 async fn compromise_identity_person<S: Store + 'static>(
     State(state): State<ConsumerAppState<S>>,
     axum::Extension(admission): axum::Extension<Admission>,
@@ -2397,8 +2473,13 @@ async fn consumer_business_history_detail<S: Store + 'static>(
 async fn management_business_history<S: Store + 'static>(
     State(state): State<ConsumerAppState<S>>,
     token: BearerToken,
+    RawQuery(raw_query): RawQuery,
     ApiQuery(query): ApiQuery<ManagementHistoryQuery>,
 ) -> Result<Json<BusinessHistoryResponse>, ApiError> {
+    ratahq_contract::validate_management_history_query(raw_query.as_deref().unwrap_or_default())
+        .map_err(|_| ApiError::MalformedRequest {
+            reason: "management history query is invalid".to_owned(),
+        })?;
     let filters = query.clone();
     let (request, cursor_binding) = management_history_request(query, &state.history_cursor_mac)?;
     let prepared = {

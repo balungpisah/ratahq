@@ -9,6 +9,7 @@
 "use strict";
 
 const ed = window.nobleEd25519;
+const { base64urlEncode, base64urlDecode, randomHex, newIdempotencyKey } = window.ratahqWire;
 const IDENT = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
 const CLIENT_ID = /^client-[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
 const STATUS_PROOF_TYPE = "ratahq-registration-status+jwt";
@@ -84,36 +85,6 @@ const statusState = {
   timer: null,
   lastResult: null,
 };
-
-function base64urlEncode(bytes) {
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
-}
-
-function base64urlDecode(value) {
-  if (typeof value !== "string" || value.length === 0 || !/^[A-Za-z0-9_-]+$/.test(value) || value.length % 4 === 1) {
-    throw new Error("seed must be unpadded base64url");
-  }
-  const padded = value.replaceAll("-", "+").replaceAll("_", "/").padEnd(Math.ceil(value.length / 4) * 4, "=");
-  const binary = atob(padded);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-  return bytes;
-}
-
-function randomHex(bytes) {
-  const raw = new Uint8Array(bytes);
-  window.crypto.getRandomValues(raw);
-  return [...raw].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-
-function newIdempotencyKey() {
-  if (window.crypto && typeof window.crypto.randomUUID === "function") {
-    return window.crypto.randomUUID().replaceAll("-", "");
-  }
-  return randomHex(16);
-}
 
 function renderResult(node, tone, title, rows = []) {
   node.className = `result-panel is-${tone}`;

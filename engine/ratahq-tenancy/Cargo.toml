@@ -8,6 +8,7 @@ description = "The tenant and application registry: one immutable owning tenant 
 [dependencies]
 hex.workspace = true
 ed25519-dalek.workspace = true
+ratahq-identifiers.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

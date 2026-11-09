@@ -9,12 +9,10 @@ re-invoke Phase 4 `--all` or `--workspace` as a subprocess.
 from __future__ import annotations
 
 import argparse
-import os
-import subprocess
 import sys
 from pathlib import Path
 
-from _gate_common import repo_root
+from _gate_common import repo_root, run_gate_command
 
 REPO = repo_root()
 ENGINE = REPO / "engine"
@@ -48,25 +46,7 @@ _SERVICE_RESULT: tuple[int, str] | None = None
 
 
 def run(command: list[str], cwd: Path, timeout: int = 3600) -> tuple[int, str]:
-    argv = tuple(str(part) for part in command)
-    COMMAND_TRACE.append(argv)
-    trace_path = os.environ.get("RATAHQ_GATE_COMMAND_TRACE")
-    if trace_path:
-        with open(trace_path, "a", encoding="utf-8") as handle:
-            handle.write(" ".join(argv) + "\n")
-    environment = os.environ.copy()
-    environment.setdefault("CARGO_BUILD_JOBS", "2")
-    environment.setdefault("RUST_TEST_THREADS", "4")
-    completed = subprocess.run(
-        command,
-        cwd=cwd,
-        env=environment,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
-    return completed.returncode, completed.stdout + completed.stderr
+    return run_gate_command(command, cwd, timeout, command_trace=COMMAND_TRACE)
 
 
 def fail(message: str, output: str = "") -> int:

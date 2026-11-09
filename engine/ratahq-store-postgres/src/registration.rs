@@ -12,11 +12,85 @@ use serde_json::Value;
 use sqlx::PgConnection;
 use sqlx::Row;
 
+struct RegistrationArchiveBindings {
+    archive_json: Value,
+    filed_at_unix_seconds: i64,
+    pending_expires_at_unix_seconds: i64,
+    retention_deadline_unix_seconds: i64,
+}
+
+/// Convert the archive's checked `u64` timestamps once for every write path. The insert and
+/// pending-decision update intentionally remain separate SQL operations; only their shared
+/// JSON/column representation is centralized here.
+fn registration_archive_bindings(
+    archive: &RegistrationArchiveRecord,
+) -> Result<RegistrationArchiveBindings, StoreError> {
+    Ok(RegistrationArchiveBindings {
+        archive_json: to_json(archive)?,
+        filed_at_unix_seconds: i64::try_from(archive.filed_at_unix_seconds).map_err(|_| {
+            StoreError::RecordRefused {
+                reason: "registration archive filing time is not PostgreSQL-representable"
+                    .to_owned(),
+            }
+        })?,
+        pending_expires_at_unix_seconds: i64::try_from(archive.pending_expires_at_unix_seconds)
+            .map_err(|_| StoreError::RecordRefused {
+                reason: "registration archive expiry is not PostgreSQL-representable".to_owned(),
+            })?,
+        retention_deadline_unix_seconds: i64::try_from(archive.retention_deadline_unix_seconds)
+            .map_err(|_| StoreError::RecordRefused {
+                reason: "registration archive retention is not PostgreSQL-representable".to_owned(),
+            })?,
+    })
+}
+
+fn registration_archive_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<RegistrationArchiveRecord, StoreError> {
+    let archive: RegistrationArchiveRecord = from_json(
+        row.try_get("archive").map_err(read_failed)?,
+        "registration archive",
+    )?;
+    check_registration_archive(&archive)?;
+    Ok(archive)
+}
+
+fn status_challenge_row(row: &sqlx::postgres::PgRow) -> Result<StatusChallengeRecord, StoreError> {
+    let bytes: Vec<u8> = row.try_get("verifying_key").map_err(read_failed)?;
+    let verifying_key: [u8; 32] = bytes.try_into().map_err(|_| StoreError::Backend {
+        reason: "stored status challenge verifying key is not 32 bytes".to_owned(),
+    })?;
+    let challenge = StatusChallengeRecord {
+        operator_principal: row.try_get("operator_principal").map_err(read_failed)?,
+        challenge_id: row.try_get("challenge_id").map_err(read_failed)?,
+        application_id: row.try_get("application_id").map_err(read_failed)?,
+        key_id: row.try_get("key_id").map_err(read_failed)?,
+        verifying_key,
+        nonce_digest: row.try_get("nonce_digest").map_err(read_failed)?,
+        issued_at_unix_seconds: u64::try_from(
+            row.try_get::<i64, _>("issued_at_unix_seconds")
+                .map_err(read_failed)?,
+        )
+        .map_err(|_| StoreError::Backend {
+            reason: "stored status challenge issue time is negative".to_owned(),
+        })?,
+        expires_at_unix_seconds: u64::try_from(
+            row.try_get::<i64, _>("expires_at_unix_seconds")
+                .map_err(read_failed)?,
+        )
+        .map_err(|_| StoreError::Backend {
+            reason: "stored status challenge expiry is negative".to_owned(),
+        })?,
+    };
+    check_status_challenge(&challenge)?;
+    Ok(challenge)
+}
+
 pub(crate) async fn persist_registration_archive(
     connection: &mut PgConnection,
     archive: &RegistrationArchiveRecord,
 ) -> Result<(), AttemptError> {
-    let archive_json = to_json(archive)?;
+    let bindings = registration_archive_bindings(archive)?;
     if archive.decision.is_none() {
         sqlx::query(
             "INSERT INTO registration_archives
@@ -31,29 +105,10 @@ pub(crate) async fn persist_registration_archive(
         .bind(&archive.key_id)
         .bind(archive.verifying_key.as_slice())
         .bind(&archive.scope_tenant_id)
-        .bind(i64::try_from(archive.filed_at_unix_seconds).map_err(|_| {
-            AttemptError::Refused(StoreError::RecordRefused {
-                reason: "registration archive filing time is not PostgreSQL-representable"
-                    .to_owned(),
-            })
-        })?)
-        .bind(
-            i64::try_from(archive.pending_expires_at_unix_seconds).map_err(|_| {
-                AttemptError::Refused(StoreError::RecordRefused {
-                    reason: "registration archive expiry is not PostgreSQL-representable"
-                        .to_owned(),
-                })
-            })?,
-        )
-        .bind(
-            i64::try_from(archive.retention_deadline_unix_seconds).map_err(|_| {
-                AttemptError::Refused(StoreError::RecordRefused {
-                    reason: "registration archive retention is not PostgreSQL-representable"
-                        .to_owned(),
-                })
-            })?,
-        )
-        .bind(archive_json)
+        .bind(bindings.filed_at_unix_seconds)
+        .bind(bindings.pending_expires_at_unix_seconds)
+        .bind(bindings.retention_deadline_unix_seconds)
+        .bind(bindings.archive_json)
         .execute(&mut *connection)
         .await
         .map_err(|error| {
@@ -80,16 +135,9 @@ pub(crate) async fn persist_registration_archive(
         )
         .bind(&archive.operator_principal)
         .bind(&archive.request_id)
-        .bind(archive_json)
+        .bind(bindings.archive_json)
         .bind(&archive.scope_tenant_id)
-        .bind(
-            i64::try_from(archive.retention_deadline_unix_seconds).map_err(|_| {
-                AttemptError::Refused(StoreError::RecordRefused {
-                    reason: "registration archive retention is not PostgreSQL-representable"
-                        .to_owned(),
-                })
-            })?,
-        )
+        .bind(bindings.retention_deadline_unix_seconds)
         .execute(&mut *connection)
         .await?;
         if updated.rows_affected() != 1 {
@@ -140,11 +188,7 @@ impl PostgresStore {
         .await
         .map_err(read_failed)?;
         row.map(|row| {
-            let archive: RegistrationArchiveRecord = from_json(
-                row.try_get("archive").map_err(read_failed)?,
-                "registration archive",
-            )?;
-            check_registration_archive(&archive)?;
+            let archive = registration_archive_row(&row)?;
             let scope_tenant_id: Option<String> =
                 row.try_get("scope_tenant_id").map_err(read_failed)?;
             if archive.operator_principal != operator.as_str()
@@ -184,14 +228,7 @@ impl PostgresStore {
         .await
         .map_err(read_failed)?;
         rows.into_iter()
-            .map(|row| {
-                let archive: RegistrationArchiveRecord = from_json(
-                    row.try_get("archive").map_err(read_failed)?,
-                    "registration archive",
-                )?;
-                check_registration_archive(&archive)?;
-                Ok(archive)
-            })
+            .map(|row| registration_archive_row(&row))
             .collect()
     }
 
@@ -207,8 +244,8 @@ impl PostgresStore {
                     .to_owned(),
             });
         }
-        let archive_json = to_json(archive)?;
-        let expected_json = archive_json.clone();
+        let bindings = registration_archive_bindings(archive)?;
+        let expected_json = bindings.archive_json.clone();
         let result = sqlx::query(
             "INSERT INTO registration_archives
              (operator_principal, request_id, application_id, key_id, verifying_key,
@@ -223,29 +260,10 @@ impl PostgresStore {
         .bind(&archive.key_id)
         .bind(archive.verifying_key.as_slice())
         .bind(&archive.scope_tenant_id)
-        .bind(i64::try_from(archive.filed_at_unix_seconds).map_err(|_| {
-            StoreError::RecordRefused {
-                reason: "registration archive filing time is not PostgreSQL-representable"
-                    .to_owned(),
-            }
-        })?)
-        .bind(
-            i64::try_from(archive.pending_expires_at_unix_seconds).map_err(|_| {
-                StoreError::RecordRefused {
-                    reason: "registration archive expiry is not PostgreSQL-representable"
-                        .to_owned(),
-                }
-            })?,
-        )
-        .bind(
-            i64::try_from(archive.retention_deadline_unix_seconds).map_err(|_| {
-                StoreError::RecordRefused {
-                    reason: "registration archive retention is not PostgreSQL-representable"
-                        .to_owned(),
-                }
-            })?,
-        )
-        .bind(archive_json)
+        .bind(bindings.filed_at_unix_seconds)
+        .bind(bindings.pending_expires_at_unix_seconds)
+        .bind(bindings.retention_deadline_unix_seconds)
+        .bind(bindings.archive_json)
         .execute(&self.writer)
         .await
         .map_err(|error| StoreError::NotCommitted {
@@ -359,33 +377,7 @@ impl PostgresStore {
         let Some(row) = row else {
             return Ok(None);
         };
-        let bytes: Vec<u8> = row.try_get("verifying_key").map_err(read_failed)?;
-        let verifying_key: [u8; 32] = bytes.try_into().map_err(|_| StoreError::Backend {
-            reason: "stored status challenge verifying key is not 32 bytes".to_owned(),
-        })?;
-        let challenge = StatusChallengeRecord {
-            operator_principal: row.try_get("operator_principal").map_err(read_failed)?,
-            challenge_id: row.try_get("challenge_id").map_err(read_failed)?,
-            application_id: row.try_get("application_id").map_err(read_failed)?,
-            key_id: row.try_get("key_id").map_err(read_failed)?,
-            verifying_key,
-            nonce_digest: row.try_get("nonce_digest").map_err(read_failed)?,
-            issued_at_unix_seconds: u64::try_from(
-                row.try_get::<i64, _>("issued_at_unix_seconds")
-                    .map_err(read_failed)?,
-            )
-            .map_err(|_| StoreError::Backend {
-                reason: "stored status challenge issue time is negative".to_owned(),
-            })?,
-            expires_at_unix_seconds: u64::try_from(
-                row.try_get::<i64, _>("expires_at_unix_seconds")
-                    .map_err(read_failed)?,
-            )
-            .map_err(|_| StoreError::Backend {
-                reason: "stored status challenge expiry is negative".to_owned(),
-            })?,
-        };
-        check_status_challenge(&challenge)?;
+        let challenge = status_challenge_row(&row)?;
         Ok(Some(challenge))
     }
 
@@ -409,33 +401,7 @@ impl PostgresStore {
         let Some(row) = row else {
             return Ok(None);
         };
-        let bytes: Vec<u8> = row.try_get("verifying_key").map_err(read_failed)?;
-        let verifying_key: [u8; 32] = bytes.try_into().map_err(|_| StoreError::Backend {
-            reason: "stored status challenge verifying key is not 32 bytes".to_owned(),
-        })?;
-        let challenge = StatusChallengeRecord {
-            operator_principal: row.try_get("operator_principal").map_err(read_failed)?,
-            challenge_id: row.try_get("challenge_id").map_err(read_failed)?,
-            application_id: row.try_get("application_id").map_err(read_failed)?,
-            key_id: row.try_get("key_id").map_err(read_failed)?,
-            verifying_key,
-            nonce_digest: row.try_get("nonce_digest").map_err(read_failed)?,
-            issued_at_unix_seconds: u64::try_from(
-                row.try_get::<i64, _>("issued_at_unix_seconds")
-                    .map_err(read_failed)?,
-            )
-            .map_err(|_| StoreError::Backend {
-                reason: "stored status challenge issue time is negative".to_owned(),
-            })?,
-            expires_at_unix_seconds: u64::try_from(
-                row.try_get::<i64, _>("expires_at_unix_seconds")
-                    .map_err(read_failed)?,
-            )
-            .map_err(|_| StoreError::Backend {
-                reason: "stored status challenge expiry is negative".to_owned(),
-            })?,
-        };
-        check_status_challenge(&challenge)?;
+        let challenge = status_challenge_row(&row)?;
         Ok(Some(challenge))
     }
 }

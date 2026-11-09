@@ -52,7 +52,7 @@ pub(crate) const TOKEN_AUDIENCE: &str = "https://api.ratahq.test/api/v1/token";
 pub(crate) const PUBLIC_ISSUER: &str = "https://api.ratahq.test";
 static JTI_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
-fn signing_key(byte: u8) -> SigningKey {
+pub(crate) fn signing_key(byte: u8) -> SigningKey {
     SigningKey::from_bytes(&[byte; 32])
 }
 

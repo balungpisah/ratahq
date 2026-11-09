@@ -23,6 +23,7 @@
 
 #![allow(clippy::unwrap_used)]
 
+use serde::Deserialize;
 use std::{
     env,
     str::FromStr,
@@ -58,6 +59,65 @@ use sqlx::{
 // --------------------------------------------------------------------------
 // Harness
 // --------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct CapabilityManifest {
+    tables: Vec<TableCapability>,
+    functions: Vec<FunctionCapability>,
+    migration_ledger: MigrationLedgerCapability,
+}
+
+#[derive(Debug, Deserialize)]
+struct TableCapability {
+    name: String,
+    privileges: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FunctionCapability {
+    name: String,
+    signature: String,
+    privilege: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MigrationLedgerCapability {
+    name: String,
+    privileges: Vec<String>,
+}
+
+fn capability_manifest() -> CapabilityManifest {
+    serde_json::from_str(include_str!("../permissions.json")).unwrap()
+}
+
+fn least_privilege_grants(schema: &str, role: &str) -> Vec<String> {
+    let manifest = capability_manifest();
+    let mut grants = vec![format!("GRANT USAGE ON SCHEMA \"{schema}\" TO \"{role}\"")];
+    for table in manifest.tables {
+        grants.push(format!(
+            "GRANT {} ON \"{schema}\".{} TO \"{role}\"",
+            table.privileges.join(", "),
+            table.name,
+            role = role,
+        ));
+    }
+    grants.push(format!(
+        "GRANT {} ON \"{schema}\".{} TO \"{role}\"",
+        manifest.migration_ledger.privileges.join(", "),
+        manifest.migration_ledger.name,
+        role = role,
+    ));
+    for function in manifest.functions {
+        assert_eq!(function.privilege, "EXECUTE");
+        grants.push(format!(
+            "GRANT EXECUTE ON FUNCTION \"{schema}\".{}({}) TO \"{role}\"",
+            function.name,
+            function.signature,
+            role = role,
+        ));
+    }
+    grants
+}
 
 const SKIP_NOTICE: &str = "skipped: RATAHQ_TEST_DATABASE_URL unset";
 
@@ -254,57 +314,7 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
     .execute(&admin)
     .await
     .unwrap();
-    for statement in [
-        format!("GRANT USAGE ON SCHEMA \"{schema}\" TO \"{role}\""),
-        format!("GRANT SELECT ON \"{schema}\"._sqlx_migrations TO \"{role}\""),
-        format!("GRANT SELECT, INSERT ON \"{schema}\".journal TO \"{role}\""),
-        format!("GRANT SELECT, INSERT, DELETE ON \"{schema}\".rosters TO \"{role}\""),
-        format!("GRANT SELECT, INSERT ON \"{schema}\".snapshots TO \"{role}\""),
-        format!("GRANT SELECT, INSERT ON \"{schema}\".manifests TO \"{role}\""),
-        format!("GRANT SELECT, INSERT ON \"{schema}\".artifacts TO \"{role}\""),
-        format!(
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".service_snapshots TO \"{role}\""
-        ),
-        format!("GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".operations TO \"{role}\""),
-        format!("GRANT SELECT, INSERT ON \"{schema}\".contribution_records TO \"{role}\""),
-        format!(
-            "GRANT SELECT, INSERT, UPDATE ON \"{schema}\".contribution_projection_current TO \"{role}\""
-        ),
-        format!(
-            "GRANT SELECT, INSERT ON \"{schema}\".contribution_projection_partitions TO \"{role}\""
-        ),
-        format!(
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".contribution_projection_counts TO \"{role}\""
-        ),
-        format!(
-            "GRANT SELECT, INSERT, DELETE ON \"{schema}\".contribution_projection_members TO \"{role}\""
-        ),
-        format!(
-            "GRANT EXECUTE ON FUNCTION \"{schema}\".contribution_partition_id(TEXT, TEXT, TEXT, TEXT, TEXT), \"{schema}\".contribution_projection_apply(TEXT, BIGINT, BIGINT) TO \"{role}\""
-        ),
-        // Contextual Passport v2 evidence tables. Each grant mirrors
-        // exactly the statements the adapter issues: records are inserted and later UPDATEd by
-        // lifecycle advancement and erasure (bytes nulled, tombstone written); transitions and
-        // delivery bindings are append-only; the roster is replaced whole under a
-        // `SELECT ... FOR UPDATE` fence, which PostgreSQL only permits with UPDATE privilege.
-        format!("GRANT SELECT, INSERT, UPDATE ON \"{schema}\".evidence_records TO \"{role}\""),
-        format!("GRANT SELECT, INSERT ON \"{schema}\".evidence_transitions TO \"{role}\""),
-        format!("GRANT SELECT, INSERT ON \"{schema}\".evidence_deliveries TO \"{role}\""),
-        format!(
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".continuity_rosters TO \"{role}\""
-        ),
-        format!("GRANT SELECT, INSERT, DELETE ON \"{schema}\".business_history TO \"{role}\""),
-        format!(
-            "GRANT SELECT, INSERT, UPDATE ON \"{schema}\".business_history_high_water TO \"{role}\""
-        ),
-        format!(
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".registration_archives TO \"{role}\""
-        ),
-        format!("GRANT SELECT, INSERT, DELETE ON \"{schema}\".status_challenges TO \"{role}\""),
-        format!(
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".subject_sessions TO \"{role}\""
-        ),
-    ] {
+    for statement in least_privilege_grants(&schema, &role) {
         sqlx::query(AssertSqlSafe(statement))
             .execute(&admin)
             .await
@@ -671,12 +681,11 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
         .await
         .unwrap();
     }
-    for function in [
-        "contribution_partition_id(TEXT, TEXT, TEXT, TEXT, TEXT)",
-        "contribution_projection_apply(TEXT, BIGINT, BIGINT)",
-    ] {
+    for function in &capability_manifest().functions {
+        assert_eq!(function.privilege, "EXECUTE");
+        let signature = format!("{}({})", function.name, function.signature);
         sqlx::query(AssertSqlSafe(format!(
-            "REVOKE EXECUTE ON FUNCTION \"{schema}\".{function} FROM \"{role}\""
+            "REVOKE EXECUTE ON FUNCTION \"{schema}\".{signature} FROM \"{role}\""
         )))
         .execute(&admin)
         .await
@@ -687,7 +696,7 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
         assert!(store.check_runtime_readiness().await.is_err());
         store.close().await;
         sqlx::query(AssertSqlSafe(format!(
-            "GRANT EXECUTE ON FUNCTION \"{schema}\".{function} TO \"{role}\""
+            "GRANT EXECUTE ON FUNCTION \"{schema}\".{signature} TO \"{role}\""
         )))
         .execute(&admin)
         .await
@@ -824,50 +833,14 @@ async fn runtime_readiness_refuses_column_grants_role_membership_and_database_cr
     )
     .await
     .unwrap();
-    let exact_grants = [
+    let mut exact_grants = vec![
         format!("CREATE ROLE \"{role}\" LOGIN NOINHERIT PASSWORD '{password}'"),
         format!("CREATE ROLE \"{granted_role}\" NOLOGIN"),
-        format!("GRANT USAGE ON SCHEMA \"{schema}\" TO \"{role}\""),
-        format!("GRANT SELECT ON \"{schema}\"._sqlx_migrations TO \"{role}\""),
-        format!(
-            "GRANT SELECT, INSERT ON \"{schema}\".journal, \"{schema}\".snapshots, \
-             \"{schema}\".manifests, \"{schema}\".artifacts, \"{schema}\".contribution_records, \
-             \"{schema}\".contribution_projection_partitions, \"{schema}\".evidence_transitions, \
-             \"{schema}\".evidence_deliveries TO \"{role}\""
-        ),
-        format!(
-            "GRANT SELECT, INSERT, DELETE ON \"{schema}\".rosters, \
-             \"{schema}\".contribution_projection_members TO \"{role}\""
-        ),
-        format!(
-            "GRANT SELECT, INSERT, UPDATE ON \"{schema}\".contribution_projection_current, \
-             \"{schema}\".evidence_records TO \"{role}\""
-        ),
-        format!(
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".service_snapshots, \
-             \"{schema}\".operations, \"{schema}\".contribution_projection_counts, \
-             \"{schema}\".continuity_rosters TO \"{role}\""
-        ),
-        format!(
-            "GRANT SELECT, INSERT, DELETE ON \"{schema}\".business_history, \
-             \"{schema}\".status_challenges TO \"{role}\""
-        ),
-        format!(
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".subject_sessions TO \"{role}\""
-        ),
-        format!(
-            "GRANT SELECT, INSERT, UPDATE ON \"{schema}\".business_history_high_water TO \"{role}\""
-        ),
-        format!(
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".registration_archives TO \"{role}\""
-        ),
-        format!(
-            "GRANT EXECUTE ON FUNCTION \
-             \"{schema}\".contribution_partition_id(TEXT, TEXT, TEXT, TEXT, TEXT), \
-             \"{schema}\".contribution_projection_apply(TEXT, BIGINT, BIGINT) TO \"{role}\""
-        ),
-        format!("GRANT DELETE ON \"{schema}\".contribution_records TO \"{granted_role}\""),
     ];
+    exact_grants.extend(least_privilege_grants(&schema, &role));
+    exact_grants.push(format!(
+        "GRANT DELETE ON \"{schema}\".contribution_records TO \"{granted_role}\""
+    ));
     for statement in exact_grants {
         sqlx::query(AssertSqlSafe(statement))
             .execute(&admin)
@@ -1023,48 +996,10 @@ async fn runtime_readiness_refuses_definer_functions_ownership_and_maintain() {
     )
     .await
     .unwrap();
-    let exact_grants = [
-        format!("CREATE ROLE \"{role}\" LOGIN NOINHERIT PASSWORD '{password}'"),
-        format!("GRANT USAGE ON SCHEMA \"{schema}\" TO \"{role}\""),
-        format!("GRANT SELECT ON \"{schema}\"._sqlx_migrations TO \"{role}\""),
-        format!(
-            "GRANT SELECT, INSERT ON \"{schema}\".journal, \"{schema}\".snapshots, \
-             \"{schema}\".manifests, \"{schema}\".artifacts, \"{schema}\".contribution_records, \
-             \"{schema}\".contribution_projection_partitions, \"{schema}\".evidence_transitions, \
-             \"{schema}\".evidence_deliveries TO \"{role}\""
-        ),
-        format!(
-            "GRANT SELECT, INSERT, DELETE ON \"{schema}\".rosters, \
-             \"{schema}\".contribution_projection_members TO \"{role}\""
-        ),
-        format!(
-            "GRANT SELECT, INSERT, UPDATE ON \"{schema}\".contribution_projection_current, \
-             \"{schema}\".evidence_records TO \"{role}\""
-        ),
-        format!(
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".service_snapshots, \
-             \"{schema}\".operations, \"{schema}\".contribution_projection_counts, \
-             \"{schema}\".continuity_rosters TO \"{role}\""
-        ),
-        format!(
-            "GRANT SELECT, INSERT, DELETE ON \"{schema}\".business_history, \
-             \"{schema}\".status_challenges TO \"{role}\""
-        ),
-        format!(
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".subject_sessions TO \"{role}\""
-        ),
-        format!(
-            "GRANT SELECT, INSERT, UPDATE ON \"{schema}\".business_history_high_water TO \"{role}\""
-        ),
-        format!(
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".registration_archives TO \"{role}\""
-        ),
-        format!(
-            "GRANT EXECUTE ON FUNCTION \
-             \"{schema}\".contribution_partition_id(TEXT, TEXT, TEXT, TEXT, TEXT), \
-             \"{schema}\".contribution_projection_apply(TEXT, BIGINT, BIGINT) TO \"{role}\""
-        ),
-    ];
+    let mut exact_grants = vec![format!(
+        "CREATE ROLE \"{role}\" LOGIN NOINHERIT PASSWORD '{password}'"
+    )];
+    exact_grants.extend(least_privilege_grants(&schema, &role));
     for statement in exact_grants {
         sqlx::query(AssertSqlSafe(statement))
             .execute(&admin)
@@ -1724,6 +1659,22 @@ async fn identity_adjudication_history_kinds_persist_and_filter_like_memory() {
         (
             BusinessEventKind::SubjectBindingUnlinked,
             "subject-binding-unlink",
+        ),
+        (
+            BusinessEventKind::SubjectRecoveryCodesEnrolled,
+            "subject-recovery-codes-enroll",
+        ),
+        (
+            BusinessEventKind::SubjectRecoveryBegun,
+            "subject-recovery-begin",
+        ),
+        (
+            BusinessEventKind::SubjectRecoveryContested,
+            "subject-recovery-contest",
+        ),
+        (
+            BusinessEventKind::IdentityRecoveryCompleted,
+            "identity-recovery-complete",
         ),
     ];
     let events = kinds

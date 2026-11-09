@@ -196,6 +196,20 @@ pub enum IdentityEventKind {
     },
     /// An invitation was redeemed with a fresh verified login; the binding event follows.
     InvitationRedeemed,
+    /// A recovery-code set was enrolled (or replaced) for the membership. Records the
+    /// generation only; no code, lookup or verifier enters the journal.
+    RecoveryCodesEnrolled {
+        generation: u64,
+    },
+    /// A membership's recovery-code set was revoked (consumed by a begin, or the person began
+    /// recovery from another membership).
+    RecoveryCodesRevoked,
+    /// A recovery began from a recovery code; it may complete only after `quarantine_until`.
+    RecoveryBegun {
+        quarantine_until: u64,
+    },
+    /// The person contested the pending recovery through a still-working provider sign-in.
+    RecoveryContested,
     /// A route was withdrawn. Terminal: no login verifies against it again.
     ProviderRouteWithdrawn {
         route: String,

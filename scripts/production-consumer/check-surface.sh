@@ -81,6 +81,10 @@ expected_methods = {
     "/subject/bindings/unlink": "post",
     "/subject/memberships/current/leave": "post",
     "/subject/memberships/current/close-departure": "post",
+    "/subject/recovery-codes": "post",
+    "/subject/recovery/attempts": "post",
+    "/subject/recovery/contest": "post",
+    "/management/identity/persons/{subject}/recovery/complete": "post",
 }
 expected = set(expected_methods)
 documented = set(openapi.get("paths", {}))
@@ -121,6 +125,7 @@ for path, method in expected_methods.items():
         "/subject/login",
         "/subject/invitations/redeem",
         "/subject/login/callback",
+        "/subject/recovery/attempts",
     }
     if path in {
         "/subject/session",
@@ -132,6 +137,8 @@ for path, method in expected_methods.items():
         "/subject/bindings/unlink",
         "/subject/memberships/current/leave",
         "/subject/memberships/current/close-departure",
+        "/subject/recovery-codes",
+        "/subject/recovery/contest",
     }:
         expected_security = [{"subjectSession": []}]
     else:

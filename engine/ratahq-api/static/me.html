@@ -31,6 +31,10 @@
         <label>Invitation from your application <input id="me-invitation" name="invitation" maxlength="48" spellcheck="false"></label>
         <button type="submit">Redeem invitation and sign in</button>
       </form>
+      <form id="me-recover" class="stack" autocomplete="off">
+        <label>Lost your sign-in? Recovery code <input id="me-recovery-code" name="code" maxlength="64" spellcheck="false"></label>
+        <button type="submit">Begin recovery</button>
+      </form>
       <dl id="me-session" hidden>
         <dt>Application</dt><dd id="me-session-application"></dd>
         <dt>Membership handle</dt><dd id="me-session-handle"></dd>
@@ -54,6 +58,20 @@
       <ul id="me-bindings"></ul>
       <button type="button" id="me-link">Link another account</button>
       <button type="button" id="me-link-continue" hidden>Now sign in with the account to link</button>
+    </section>
+
+    <section class="panel" id="me-recovery-panel" aria-labelledby="me-recovery-title" hidden>
+      <h2 id="me-recovery-title">Recovery in progress</h2>
+      <p id="me-recovery-text"></p>
+      <button type="button" id="me-contest" hidden>This was not me: stop this recovery</button>
+    </section>
+
+    <section class="panel" id="me-codes-panel" aria-labelledby="me-codes-title" hidden>
+      <h2 id="me-codes-title">Recovery codes</h2>
+      <p class="muted">Codes let you begin a recovery if you lose every sign-in. Creating new
+        codes replaces the old ones. They are shown once: write them down now.</p>
+      <button type="button" id="me-codes">Create recovery codes</button>
+      <ol id="me-codes-list"></ol>
     </section>
 
     <section class="panel" id="me-leave-panel" aria-labelledby="me-leave-title" hidden>

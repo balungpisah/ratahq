@@ -1,5 +1,7 @@
 "use strict";
 
+const { randomHex } = window.ratahqWire;
+
 const DEMO = Object.freeze({
   grant: "owner-grant-local-demo",
   recipient: "context-local-demo",
@@ -184,15 +186,11 @@ const exampleNotes = {
 };
 
 function freshSuffix() {
-  const bytes = new Uint8Array(8);
-  crypto.getRandomValues(bytes);
-  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return randomHex(8);
 }
 
 function freshIdempotencyKey() {
-  const bytes = new Uint8Array(16);
-  crypto.getRandomValues(bytes);
-  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return randomHex(16);
 }
 
 function commonClaim(suffix, statementTime, period) {

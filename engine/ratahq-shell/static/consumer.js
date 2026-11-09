@@ -6,6 +6,8 @@
 
 "use strict";
 
+const { base64urlEncode, base64urlDecode, randomHex, newIdempotencyKey } = window.ratahqWire;
+
 const ed = window.nobleEd25519;
 const IDENT = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
 const GRANT_ID = /^[A-Za-z0-9_-]{22,128}$/;
@@ -131,7 +133,6 @@ const state = {
   responses: Object.create(null),
   history: { cursor: null, upperRevision: null, loaded: false },
   passport: { cursor: null, next: null, previous: [], loaded: false },
-  idempotencySequence: 0,
   lastClaim: null,
   journey: { intent: null, step: "chooser" },
 };
@@ -344,29 +345,6 @@ function validGrant(value) {
   return typeof value === "string" && GRANT_ID.test(value);
 }
 
-function base64urlEncode(bytes) {
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
-}
-
-function base64urlDecode(text) {
-  if (typeof text !== "string" || !/^[A-Za-z0-9_-]*$/.test(text) || text.length % 4 === 1) {
-    throw new Error("invalid base64url");
-  }
-  const padded = text.replaceAll("-", "+").replaceAll("_", "/").padEnd(Math.ceil(text.length / 4) * 4, "=");
-  const binary = atob(padded);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-  return bytes;
-}
-
-function randomHex(bytes) {
-  const raw = new Uint8Array(bytes);
-  window.crypto.getRandomValues(raw);
-  return [...raw].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-
 // Byte-compatible with the Rust client's signed_assertion. Keep header and claim
 // property order stable: the Rust interop test verifies the exact signing bytes.
 async function signAssertion() {
@@ -383,18 +361,6 @@ async function signAssertion() {
   const signingInput = `${base64urlEncode(new TextEncoder().encode(JSON.stringify(header)))}.${base64urlEncode(new TextEncoder().encode(JSON.stringify(claims)))}`;
   const signature = await ed.sign(new TextEncoder().encode(signingInput), credential.seed);
   return `${signingInput}.${base64urlEncode(signature)}`;
-}
-
-function makeIdempotencyKey() {
-  // Modern secure contexts expose randomUUID. The deterministic fallback is only
-  // for old WebViews and test harnesses; it still meets the shell's length grammar.
-  if (window.crypto && typeof window.crypto.randomUUID === "function") {
-    return window.crypto.randomUUID().replaceAll("-", "");
-  }
-  state.idempotencySequence += 1;
-  const stamp = Math.max(0, Date.now()).toString(16).padStart(16, "0");
-  const suffix = state.idempotencySequence.toString(16).padStart(16, "0");
-  return `${stamp}${suffix}`.slice(-32);
 }
 
 function stableJson(value) {
@@ -872,7 +838,7 @@ async function signedReadBody(generation, extra, controller = null) {
 }
 
 function templateClaim(name) {
-  const suffix = makeIdempotencyKey().slice(0, 10);
+  const suffix = newIdempotencyKey().slice(0, 10);
   const statement = new Date(Date.now() - 60000).toISOString();
   const dayStart = dateToUnixSeconds(statement.slice(0, 10));
   const period = { from: new Date(dayStart * 1000).toISOString(), to: new Date((dayStart + 86399) * 1000).toISOString() };
@@ -1155,7 +1121,7 @@ async function runMutation(action, path, payload, node, stateNode, submitNode, k
     return;
   }
   const generation = credential.generation;
-  const key = keyOverride || makeIdempotencyKey();
+  const key = keyOverride || newIdempotencyKey();
   const frozenPayload = immutablePayload(payload);
   const pending = { action, path, payload: frozenPayload, key, clientId: credential.clientId, generation, payloadDigest: "pending" };
   const copyNode = action === "claim" ? el.claimCopy : el.eventCopy;
@@ -1388,7 +1354,7 @@ function generatedLifecycle() {
   const occurred = dateToUnixSeconds(el.eventOccurred.value || todayUTC());
   const replacement = el.eventReplacement.value.trim();
   const event = {
-    event_id: `event-consumer-${kind.toLowerCase()}-${makeIdempotencyKey().slice(0, 12)}`,
+    event_id: `event-consumer-${kind.toLowerCase()}-${newIdempotencyKey().slice(0, 12)}`,
     target_claim_id: target,
     kind,
     actor,

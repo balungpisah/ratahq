@@ -6,8 +6,9 @@
 // bytes against ed25519-dalek, proving the browser signing path and the Rust
 // client's signed_assertion agree.
 //
-// Determinism: Date.now and crypto.getRandomValues are stubbed, so the iat
-// and both jtis are fixed. The seed is bytes 0..31.
+// Determinism: Date.now and crypto.getRandomValues are stubbed, so the iat,
+// both jtis, and the generated idempotency key are fixed. The seed is bytes
+// 0..31.
 
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -115,6 +116,7 @@ const sandbox = {
   btoa: globalThis.btoa.bind(globalThis),
   atob: globalThis.atob.bind(globalThis),
   Date: FakeDate,
+  crypto: realmSafeCrypto,
   self: { crypto: realmSafeCrypto },
   window: { crypto: realmSafeCrypto },
 };
@@ -139,13 +141,22 @@ vm.runInContext(readFileSync(bundlePath, "utf8"), sandbox, {
 if (!sandbox.window.nobleEd25519 || typeof sandbox.window.nobleEd25519.sign !== "function") {
   fail("served bundle did not publish window.nobleEd25519");
 }
-// The IIFE wrap must leak no top-level bundle binding into the page realm:
-// a bare `const crypto` once shadowed window.crypto and broke join filings.
-for (const leaked of ["crypto", "exports", "sign", "verify", "getPublicKey"]) {
+// The IIFE wrap must leak no top-level bundle binding into the page realm.
+// `crypto` is a legitimate browser global, so verify that the wrapper did not
+// replace it with noble's private helper object instead of treating its
+// presence as a leak.
+if (vm.runInContext("crypto !== window.crypto", sandbox)) {
+  fail("served bundle shadowed the page crypto object");
+}
+for (const leaked of ["exports", "sign", "verify", "getPublicKey"]) {
   if (vm.runInContext(`typeof ${leaked}`, sandbox) !== "undefined") {
     fail(`served bundle leaks ${leaked} into the page realm`);
   }
 }
+
+vm.runInContext(readFileSync(join(STATIC, "crypto.js"), "utf8"), sandbox, {
+  filename: "crypto.js",
+});
 
 vm.runInContext(readFileSync(join(STATIC, "consumer.js"), "utf8"), sandbox, {
   filename: "consumer.js",
@@ -225,7 +236,7 @@ if (!documentStub.getElementById("consumer-claim-result").className.includes("is
 // Credential boundary: the seed appears in no request body.
 const wire = JSON.stringify(calls.map((call) => call.options.body));
 if (wire.includes(SEED_B64U)) fail("seed leaked into a request body");
-if (randomCounter !== 32) fail(`expected 32 deterministic random bytes, used ${randomCounter}`);
+if (randomCounter !== 48) fail(`expected 48 deterministic random bytes, used ${randomCounter}`);
 
 console.log(
   JSON.stringify({

@@ -1,0 +1,9 @@
+[package]
+name = "ratahq-identifiers"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "Dependency-free canonical identifier grammar shared by RataHQ domain crates"
+
+[lints]
+workspace = true

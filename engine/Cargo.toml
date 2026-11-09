@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "ratahq-engine",
+    "ratahq-identifiers",
     "ratahq-telemetry",
     "ratahq-identity",
     "ratahq-store",
@@ -33,6 +34,7 @@ expect_used = "deny"
 ratahq-telemetry = { path = "ratahq-telemetry" }
 hex = "0.4.3"
 ratahq-engine = { path = "ratahq-engine" }
+ratahq-identifiers = { path = "ratahq-identifiers" }
 ratahq-store = { path = "ratahq-store" }
 ratahq-identity = { path = "ratahq-identity" }
 ratahq-tenancy = { path = "ratahq-tenancy" }

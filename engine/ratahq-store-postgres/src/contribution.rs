@@ -12,10 +12,49 @@ use ratahq_store::{
 };
 use sqlx::Row;
 
+/// The contribution row projection shared by ordinary reads. Numeric projection coordinates
+/// are cast to text deliberately: the stored record decoder treats them as bounded decimal
+/// strings before widening them to the contract's `u64` values.
+pub(crate) const CONTRIBUTION_COLUMNS: &str = "sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256, \
+     projection_grant_id, projection_purpose, projection_recipient, \
+     projection_consent_start::text, projection_consent_end::text, projection_activity_at::text, \
+     projection_confidential, projection_signal_type, projection_state";
+
+/// The same contribution row projection when the row is selected through a stable SQL alias.
+/// Keep this next to [`CONTRIBUTION_COLUMNS`] so a new column cannot silently drift between
+/// qualified and unqualified reads.
+pub(crate) const CONTRIBUTION_COLUMNS_QUALIFIED: &str = "record.sequence, record.kind, record.record_key, record.scope_key, record.record_bytes, \
+     record.record_sha256, record.chain_sha256, record.projection_grant_id, \
+     record.projection_purpose, record.projection_recipient, \
+     record.projection_consent_start::text, record.projection_consent_end::text, \
+     record.projection_activity_at::text, record.projection_confidential, \
+     record.projection_signal_type, record.projection_state";
+
+/// The contribution projection used by the operation disposition CTE. Aliases are explicit so
+/// the row can be consumed by [`contribution_row`] alongside the other CTE outputs.
+pub(crate) const CONTRIBUTION_COLUMNS_LAST_RECORD: &str = "sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256, \
+     projection_grant_id, projection_purpose, projection_recipient, \
+     projection_consent_start::text AS projection_consent_start, \
+     projection_consent_end::text AS projection_consent_end, \
+     projection_activity_at::text AS projection_activity_at, projection_confidential, \
+     projection_signal_type, projection_state";
+
 pub(crate) fn contribution_kind_name(kind: ContributionRecordKind) -> &'static str {
     match kind {
         ContributionRecordKind::Claim => "claim",
         ContributionRecordKind::Event => "event",
+    }
+}
+
+pub(crate) fn contribution_kind_from_name(
+    kind: &str,
+) -> Result<ContributionRecordKind, StoreError> {
+    match kind {
+        "claim" => Ok(ContributionRecordKind::Claim),
+        "event" => Ok(ContributionRecordKind::Event),
+        _ => Err(StoreError::Backend {
+            reason: "stored contribution kind is invalid".to_owned(),
+        }),
     }
 }
 
@@ -26,6 +65,19 @@ pub(crate) fn contribution_projection_state_name(
         ContributionProjectionState::Active => "active",
         ContributionProjectionState::Disputed => "disputed",
         ContributionProjectionState::Ineligible => "ineligible",
+    }
+}
+
+pub(crate) fn contribution_projection_state_from_name(
+    state: &str,
+) -> Result<ContributionProjectionState, StoreError> {
+    match state {
+        "active" => Ok(ContributionProjectionState::Active),
+        "disputed" => Ok(ContributionProjectionState::Disputed),
+        "ineligible" => Ok(ContributionProjectionState::Ineligible),
+        _ => Err(StoreError::Backend {
+            reason: "stored contribution projection state is invalid".to_owned(),
+        }),
     }
 }
 
@@ -119,16 +171,7 @@ fn contribution_projection_fields(
             reason: "stored contribution projection timestamp is invalid".to_owned(),
         })
     };
-    let state = match state.as_str() {
-        "active" => ContributionProjectionState::Active,
-        "disputed" => ContributionProjectionState::Disputed,
-        "ineligible" => ContributionProjectionState::Ineligible,
-        _ => {
-            return Err(StoreError::Backend {
-                reason: "stored contribution projection state is invalid".to_owned(),
-            });
-        }
-    };
+    let state = contribution_projection_state_from_name(&state)?;
     Ok(Some(ContributionProjectionFields {
         grant_id,
         purpose,
@@ -152,19 +195,11 @@ pub(crate) fn contribution_row(
         .ok_or_else(|| StoreError::Backend {
             reason: "stored contribution sequence is not positive".to_owned(),
         })?;
-    let kind = match row
-        .try_get::<String, _>("kind")
-        .map_err(read_failed)?
-        .as_str()
-    {
-        "claim" => ContributionRecordKind::Claim,
-        "event" => ContributionRecordKind::Event,
-        _ => {
-            return Err(StoreError::Backend {
-                reason: "stored contribution kind is invalid".to_owned(),
-            });
-        }
-    };
+    let kind = contribution_kind_from_name(
+        row.try_get::<String, _>("kind")
+            .map_err(read_failed)?
+            .as_str(),
+    )?;
     let record = StoredContributionRecord {
         sequence,
         kind,
@@ -184,13 +219,10 @@ impl PostgresStore {
         &self,
         operator: &OperatorPrincipal,
     ) -> Result<Vec<StoredContributionRecord>, StoreError> {
-        let rows = sqlx::query(
-            "SELECT sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256, \
-             projection_grant_id, projection_purpose, projection_recipient, \
-             projection_consent_start::text, projection_consent_end::text, projection_activity_at::text, \
-             projection_confidential, projection_signal_type, projection_state \
-             FROM contribution_records WHERE operator_principal = $1 ORDER BY sequence",
-        )
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {CONTRIBUTION_COLUMNS} FROM contribution_records \
+             WHERE operator_principal = $1 ORDER BY sequence"
+        )))
         .bind(operator.as_str())
         .fetch_all(&self.pool)
         .await
@@ -207,15 +239,14 @@ impl PostgresStore {
         &self,
         operator: &OperatorPrincipal,
     ) -> Result<Option<ContributionChainHead>, StoreError> {
-        let row = sqlx::query(
-            "SELECT sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256, \
-             projection_grant_id, projection_purpose, projection_recipient, \
-             projection_consent_start::text, projection_consent_end::text, projection_activity_at::text, \
-             projection_confidential, projection_signal_type, projection_state \
-             FROM contribution_records WHERE operator_principal = $1 ORDER BY sequence DESC LIMIT 1",
-        )
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {CONTRIBUTION_COLUMNS} FROM contribution_records \
+             WHERE operator_principal = $1 ORDER BY sequence DESC LIMIT 1"
+        )))
         .bind(operator.as_str())
-        .fetch_optional(&self.pool).await.map_err(read_failed)?;
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(read_failed)?;
         row.as_ref()
             .map(contribution_row)
             .transpose()
@@ -234,14 +265,11 @@ impl PostgresStore {
         record_key: &str,
     ) -> Result<Option<StoredContributionRecord>, StoreError> {
         check_contribution_record_key(record_key)?;
-        let row = sqlx::query(
-            "SELECT sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256, \
-             projection_grant_id, projection_purpose, projection_recipient, \
-             projection_consent_start::text, projection_consent_end::text, projection_activity_at::text, \
-             projection_confidential, projection_signal_type, projection_state \
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {CONTRIBUTION_COLUMNS} \
              FROM contribution_records WHERE operator_principal = $1 AND kind = $2 AND record_key = $3 \
-             ORDER BY sequence DESC LIMIT 1",
-        )
+             ORDER BY sequence DESC LIMIT 1"
+        )))
         .bind(operator.as_str())
         .bind(contribution_kind_name(kind))
         .bind(record_key)
@@ -256,14 +284,11 @@ impl PostgresStore {
         scope_key: &str,
     ) -> Result<Option<StoredContributionRecord>, StoreError> {
         check_contribution_record_key(scope_key)?;
-        let row = sqlx::query(
-            "SELECT sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256, \
-             projection_grant_id, projection_purpose, projection_recipient, \
-             projection_consent_start::text, projection_consent_end::text, projection_activity_at::text, \
-             projection_confidential, projection_signal_type, projection_state \
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {CONTRIBUTION_COLUMNS} \
              FROM contribution_records WHERE operator_principal = $1 AND kind = $2 AND scope_key = $3 \
-             ORDER BY sequence LIMIT 1",
-        )
+             ORDER BY sequence LIMIT 1"
+        )))
         .bind(operator.as_str())
         .bind(contribution_kind_name(kind))
         .bind(scope_key)
@@ -286,13 +311,8 @@ impl PostgresStore {
                 reason: "contribution scope read limit must be positive".to_owned(),
             });
         }
-        let rows = sqlx::query(
-            r#"SELECT record.sequence, record.kind, record.record_key, record.scope_key,
-                record.record_bytes, record.record_sha256, record.chain_sha256,
-                record.projection_grant_id, record.projection_purpose, record.projection_recipient,
-                record.projection_consent_start::text, record.projection_consent_end::text,
-                record.projection_activity_at::text, record.projection_confidential,
-                record.projection_signal_type, record.projection_state
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"SELECT {CONTRIBUTION_COLUMNS_QUALIFIED}
             FROM contribution_projection_current AS current
             CROSS JOIN LATERAL (
                 SELECT * FROM contribution_records
@@ -301,8 +321,8 @@ impl PostgresStore {
             ) AS record
             WHERE current.operator_principal = $1 AND current.scope_key = $2
             ORDER BY current.projection_activity_at DESC, current.sequence DESC
-            LIMIT $3"#,
-        )
+            LIMIT $3"#
+        )))
         .bind(operator.as_str())
         .bind(scope_key)
         .bind(i64::from(limit) + 1)
@@ -332,7 +352,7 @@ impl PostgresStore {
                 reason: "contribution projection page budget exceeds bigint".to_owned(),
             }
         })?;
-        let rows = sqlx::query(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"WITH partition AS MATERIALIZED (
                 SELECT matched.partition_id, matched.partition_no
                 FROM unnest($2::text[]) AS scopes(scope_key)
@@ -425,12 +445,7 @@ impl PostgresStore {
                 FROM counts
                 UNION ALL
                 SELECT 2, NULL, NULL, NULL, NULL,
-                    record.sequence, record.kind, record.record_key, record.scope_key,
-                    record.record_bytes, record.record_sha256, record.chain_sha256,
-                    record.projection_grant_id, record.projection_purpose, record.projection_recipient,
-                    record.projection_consent_start::text, record.projection_consent_end::text,
-                    record.projection_activity_at::text, record.projection_confidential,
-                    record.projection_signal_type, record.projection_state
+                    {CONTRIBUTION_COLUMNS_QUALIFIED}
                 FROM bounded CROSS JOIN LATERAL (
                     SELECT * FROM contribution_records
                     WHERE operator_principal = $1 AND sequence = bounded.sequence
@@ -439,8 +454,8 @@ impl PostgresStore {
             )
             SELECT result.*, (SELECT revision FROM service_snapshots WHERE operator_principal = $1)
                 AS snapshot_revision
-            FROM result ORDER BY row_kind, record_key COLLATE "C""#,
-        )
+            FROM result ORDER BY row_kind, record_key COLLATE "C""#
+        )))
         .bind(operator.as_str())
         .bind(&query.scope_keys)
         .bind(&query.grant_id)

@@ -2,7 +2,7 @@
 
 use crate::PostgresStore;
 use crate::journal::append_journal;
-use crate::rows::{now_unix_seconds, read_failed, verify_bytes_digest, verify_recomputed_digest};
+use crate::rows::{now_unix_seconds, read_failed, verify_recomputed_digest};
 use crate::transaction::AttemptError;
 use ratahq_store::{
     EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload, EvidencePutOutcome,
@@ -11,6 +11,7 @@ use ratahq_store::{
     StoredEvidenceTransition, StoredEvidenceTransitionCoordinate, bytes_sha256,
     check_evidence_delivery_key, check_evidence_erasure_request, check_evidence_record_envelope,
     check_evidence_transition_envelope, check_sha256, check_store_key,
+    evidence_bytes_digest_matches, evidence_tombstone_witness,
 };
 use sqlx::Row;
 use std::collections::BTreeMap;
@@ -54,6 +55,21 @@ fn evidence_lifecycle_revision_for_row(revision: u64) -> Result<i64, AttemptErro
     })
 }
 
+/// Use the store contract's pure byte-witness predicate while retaining this adapter's
+/// established corruption wording. The fallback is only evaluated on a mismatch, where it
+/// constructs the exact `Backend` error returned by the pre-refactor decoder.
+fn verify_evidence_bytes_digest(
+    bytes: &[u8],
+    expected: &str,
+    label: &str,
+) -> Result<(), StoreError> {
+    if evidence_bytes_digest_matches(bytes, expected) {
+        Ok(())
+    } else {
+        verify_recomputed_digest(&bytes_sha256(bytes), expected, label)
+    }
+}
+
 /// Rebuild the contract's stored-record view from one row, fail-closed: an available
 /// payload whose digest no longer re-derives is corruption and is reported, never
 /// returned; a tombstoned payload carries no re-derivable content by design.
@@ -72,7 +88,7 @@ fn evidence_record_row(row: &sqlx::postgres::PgRow) -> Result<StoredEvidenceReco
         // Available content carries no tombstone witness: its presence would mean the row
         // was erased and then resurrected without going through `erase_evidence_record`.
         (Some(bytes), None, None) => {
-            verify_bytes_digest(&bytes, &record_sha256, "evidence record")?;
+            verify_evidence_bytes_digest(&bytes, &record_sha256, "evidence record")?;
             EvidencePayload::Available {
                 record_bytes: bytes,
             }
@@ -81,7 +97,7 @@ fn evidence_record_row(row: &sqlx::postgres::PgRow) -> Result<StoredEvidenceReco
         // carry a detached digest witness so storage corruption is caught on read, exactly
         // like the available content witness above.
         (None, Some(bytes), Some(witness)) => {
-            verify_bytes_digest(&bytes, &witness, "evidence record tombstone")?;
+            verify_evidence_bytes_digest(&bytes, &witness, "evidence record tombstone")?;
             EvidencePayload::Erased {
                 tombstone_bytes: bytes,
             }
@@ -95,7 +111,7 @@ fn evidence_record_row(row: &sqlx::postgres::PgRow) -> Result<StoredEvidenceReco
             });
         }
     };
-    let tombstone_witness = tombstone_witness(&payload);
+    let tombstone_witness = evidence_tombstone_witness(&payload);
     Ok(StoredEvidenceRecord {
         tenant_id: tenant_id.clone(),
         record_kind,
@@ -112,16 +128,6 @@ fn evidence_record_row(row: &sqlx::postgres::PgRow) -> Result<StoredEvidenceReco
     })
 }
 
-/// The stored tombstone witness, present only on an erased payload. Read paths carry it so
-/// the owning service can re-check the coupling; `evidence_record_row` has already failed
-/// closed on a mismatch.
-fn tombstone_witness(payload: &EvidencePayload) -> Option<String> {
-    match payload {
-        EvidencePayload::Available { .. } => None,
-        EvidencePayload::Erased { tombstone_bytes } => Some(bytes_sha256(tombstone_bytes)),
-    }
-}
-
 fn evidence_transition_row(
     row: &sqlx::postgres::PgRow,
 ) -> Result<StoredEvidenceTransition, StoreError> {
@@ -133,7 +139,7 @@ fn evidence_transition_row(
     let idempotency_key: String = row.try_get("idempotency_key").map_err(read_failed)?;
     let transition_sha256: String = row.try_get("transition_sha256").map_err(read_failed)?;
     let transition_bytes: Vec<u8> = row.try_get("transition_bytes").map_err(read_failed)?;
-    verify_bytes_digest(&transition_bytes, &transition_sha256, "evidence transition")?;
+    verify_evidence_bytes_digest(&transition_bytes, &transition_sha256, "evidence transition")?;
     Ok(StoredEvidenceTransition {
         tenant_id: tenant_id.clone(),
         transition_id,

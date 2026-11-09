@@ -29,7 +29,7 @@ const KEY_ID: &str = "key-harness-v1";
 const AUDIENCE: &str = "https://ratahq.internal/api/v1/token";
 const IAT: u64 = 1790333468;
 const UNLOCK_JTI: &str = "000102030405060708090a0b0c0d0e0f";
-const CLAIM_JTI: &str = "101112131415161718191a1b1c1d1e1f";
+const CLAIM_JTI: &str = "202122232425262728292a2b2c2d2e2f";
 
 fn manifest_dir() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -248,6 +248,7 @@ const sandbox = {
   Event: class { constructor(type) { this.type = type; } },
 };
 vm.createContext(sandbox);
+vm.runInContext(readFileSync(join(staticDir, "crypto.js"), "utf8"), sandbox, { filename: "crypto.js" });
 vm.runInContext(readFileSync(join(staticDir, "app.js"), "utf8"), sandbox, { filename: "app.js" });
 
 const handle = "bc1432c1d2cee0edfe4373a48d807a17";

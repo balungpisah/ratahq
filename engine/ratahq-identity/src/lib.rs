@@ -190,6 +190,7 @@ pub mod membership;
 pub mod person;
 pub mod provider_route;
 pub mod provider_verify;
+pub mod recovery;
 pub mod register;
 pub mod snapshot;
 pub mod subject;

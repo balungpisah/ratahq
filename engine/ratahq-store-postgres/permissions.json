@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "tables": [
+    {"name": "journal", "privileges": ["SELECT", "INSERT"]},
+    {"name": "rosters", "privileges": ["SELECT", "INSERT", "DELETE"]},
+    {"name": "snapshots", "privileges": ["SELECT", "INSERT"]},
+    {"name": "manifests", "privileges": ["SELECT", "INSERT"]},
+    {"name": "artifacts", "privileges": ["SELECT", "INSERT"]},
+    {"name": "service_snapshots", "privileges": ["SELECT", "INSERT", "UPDATE", "DELETE"]},
+    {"name": "operations", "privileges": ["SELECT", "INSERT", "UPDATE", "DELETE"]},
+    {"name": "contribution_records", "privileges": ["SELECT", "INSERT"]},
+    {"name": "contribution_projection_current", "privileges": ["SELECT", "INSERT", "UPDATE"]},
+    {"name": "contribution_projection_partitions", "privileges": ["SELECT", "INSERT"]},
+    {"name": "contribution_projection_counts", "privileges": ["SELECT", "INSERT", "UPDATE", "DELETE"]},
+    {"name": "contribution_projection_members", "privileges": ["SELECT", "INSERT", "DELETE"]},
+    {"name": "evidence_records", "privileges": ["SELECT", "INSERT", "UPDATE"]},
+    {"name": "evidence_transitions", "privileges": ["SELECT", "INSERT"]},
+    {"name": "evidence_deliveries", "privileges": ["SELECT", "INSERT"]},
+    {"name": "continuity_rosters", "privileges": ["SELECT", "INSERT", "UPDATE", "DELETE"]},
+    {"name": "business_history", "privileges": ["SELECT", "INSERT", "DELETE"]},
+    {"name": "registration_archives", "privileges": ["SELECT", "INSERT", "UPDATE", "DELETE"]},
+    {"name": "status_challenges", "privileges": ["SELECT", "INSERT", "DELETE"]},
+    {"name": "subject_sessions", "privileges": ["SELECT", "INSERT", "UPDATE", "DELETE"]},
+    {"name": "business_history_high_water", "privileges": ["SELECT", "INSERT", "UPDATE"]}
+  ],
+  "functions": [
+    {"name": "contribution_partition_id", "signature": "TEXT, TEXT, TEXT, TEXT, TEXT", "privilege": "EXECUTE"},
+    {"name": "contribution_projection_apply", "signature": "TEXT, BIGINT, BIGINT", "privilege": "EXECUTE"}
+  ],
+  "migration_ledger": {"name": "_sqlx_migrations", "privileges": ["SELECT"]}
+}

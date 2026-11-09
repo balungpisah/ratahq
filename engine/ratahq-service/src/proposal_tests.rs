@@ -1005,7 +1005,7 @@ async fn freeze_bob(service: &mut PersistedService<InMemoryStore>, first: &str, 
                 )?;
                 owner
                     .touch_identity()
-                    .begin_recovery(&controller, &subject)?;
+                    .begin_recovery(&controller, &subject, 1_000)?;
                 Ok(())
             })
             .await
@@ -1150,7 +1150,7 @@ async fn a_frozen_person_refuses_a_split_at_proposal_and_at_approval() {
             )?;
             owner
                 .touch_identity()
-                .begin_recovery(&controller, &subject)?;
+                .begin_recovery(&controller, &subject, 1_000)?;
             Ok(())
         })
         .await

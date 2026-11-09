@@ -352,6 +352,12 @@ async fn work_class_overload_reserves_other_class_without_weakening_global_bound
     use axum::{body::Body, http::StatusCode};
     let state = state().await;
     let app = consumer_router(state.clone());
+    let post_read_routes = [
+        "/api/v1/history",
+        "/api/v1/history/detail",
+        "/api/v1/passport/reliability-derivation",
+        "/api/v1/passport/room-moderation-projection",
+    ];
     let reads = state
         .read_capacity
         .acquire_many((MAX_IN_FLIGHT_REQUESTS / 2) as u32)
@@ -359,6 +365,10 @@ async fn work_class_overload_reserves_other_class_without_weakening_global_bound
         .unwrap();
     let (status, _, _) = send(&app, request("GET", "/api/v1/unknown", Body::empty(), None)).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    for path in post_read_routes {
+        let (status, _, _) = send(&app, request("POST", path, Body::empty(), None)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+    }
     let (status, _, _) = send(
         &app,
         request("POST", "/api/v1/unknown", Body::empty(), None),
@@ -379,6 +389,10 @@ async fn work_class_overload_reserves_other_class_without_weakening_global_bound
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     let (status, _, _) = send(&app, request("GET", "/api/v1/unknown", Body::empty(), None)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    for path in post_read_routes {
+        let (status, _, _) = send(&app, request("POST", path, Body::empty(), None)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+    }
     drop(writes);
     let _global = state
         .in_flight

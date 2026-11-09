@@ -12,6 +12,8 @@ use ratahq_service::{
 
 use super::*;
 
+mod recovery;
+
 const LEFT: &str = "subject-left";
 
 /// The invited person redeems, then signs in: their ordinary session cookie.
@@ -1034,6 +1036,9 @@ fn the_me_script_renders_server_values_as_text_and_calls_only_subject_routes() {
         "/api/v1/subject/bindings/unlink",
         "/api/v1/subject/memberships/current/leave",
         "/api/v1/subject/memberships/current/close-departure",
+        "/api/v1/subject/recovery-codes",
+        "/api/v1/subject/recovery/attempts",
+        "/api/v1/subject/recovery/contest",
     ] {
         assert!(script.contains(route), "{route}");
     }

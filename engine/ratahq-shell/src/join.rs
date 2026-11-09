@@ -16,11 +16,11 @@ use serde::Deserialize;
 
 use crate::{
     app::ShellState,
-    config::{generate_idempotency_key, valid_idempotency_key},
     console::now_unix_ms,
     error::{client_error_response, problem_response},
     extract::ShellBody,
     request_id::RequestId,
+    wire::{capacity_problem, idempotency_key, parse_json, upstream_response},
 };
 
 /// Join rate limit: burst 3, one filing per ten minutes per client IP. Signups are rare and
@@ -141,8 +141,7 @@ pub async fn status_challenge(
             request_id.as_str(),
         );
     }
-    let parsed = match crate::demo::parse_json::<StatusChallengeBody>(&headers, &body, &request_id)
-    {
+    let parsed = match parse_json::<StatusChallengeBody>(&headers, &body, &request_id) {
         Ok(parsed) => parsed,
         Err(response) => return *response,
     };
@@ -164,10 +163,10 @@ pub async fn status_challenge(
     });
     let client = state.assertion_client();
     let Ok(_permit) = state.try_upstream_permit() else {
-        return crate::demo::capacity_problem(&request_id);
+        return capacity_problem(&request_id);
     };
     let result = client.issue_status_challenge(&request).await;
-    crate::demo::upstream_response(result, None, &request_id)
+    upstream_response(result, None, &request_id)
 }
 
 /// Consume one applicant-status challenge and return only the typed public
@@ -186,7 +185,7 @@ pub async fn status(
             request_id.as_str(),
         );
     }
-    let parsed = match crate::demo::parse_json::<StatusProofBody>(&headers, &body, &request_id) {
+    let parsed = match parse_json::<StatusProofBody>(&headers, &body, &request_id) {
         Ok(parsed) => parsed,
         Err(response) => return *response,
     };
@@ -210,30 +209,10 @@ pub async fn status(
     });
     let client = state.assertion_client();
     let Ok(_permit) = state.try_upstream_permit() else {
-        return crate::demo::capacity_problem(&request_id);
+        return capacity_problem(&request_id);
     };
     let result = client.check_registration_status(&request).await;
-    crate::demo::upstream_response(result, None, &request_id)
-}
-
-fn idempotency_key(value: Option<String>, request_id: &RequestId) -> Result<String, Box<Response>> {
-    match value {
-        Some(key) if valid_idempotency_key(&key) => Ok(key),
-        Some(_) => Err(Box::new(problem_response(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "idempotency-key-invalid",
-            "idempotency key is invalid".to_owned(),
-            request_id.as_str(),
-        ))),
-        None => generate_idempotency_key().ok_or_else(|| {
-            Box::new(problem_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "dependency-unavailable",
-                "could not create an idempotency key".to_owned(),
-                request_id.as_str(),
-            ))
-        }),
-    }
+    upstream_response(result, None, &request_id)
 }
 
 fn insert_idempotency_echo(response: &mut Response, key: &str) {

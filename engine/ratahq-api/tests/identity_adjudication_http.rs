@@ -1146,30 +1146,69 @@ async fn compromise_is_adjudicator_only_exactly_once_and_recorded_without_the_su
 }
 
 #[test]
-fn compromise_is_documented_and_recovery_is_not_exposed() {
+fn compromise_and_subject_initiated_recovery_are_documented() {
     let openapi: Value = serde_json::from_str(include_str!(
         "../../../api/production-consumer-v1/openapi.json"
     ))
     .unwrap();
     let paths = openapi["paths"].as_object().unwrap();
-    let compromise = &paths["/management/identity/persons/{subject}/compromise"]["post"];
-    assert!(
-        compromise["parameters"]
-            .as_array()
-            .unwrap()
-            .contains(&json!({"$ref": "#/components/parameters/IdempotencyKey"}))
+    for path in [
+        "/management/identity/persons/{subject}/compromise",
+        "/management/identity/persons/{subject}/recovery/complete",
+    ] {
+        let operation = &paths[path]["post"];
+        assert!(
+            operation["parameters"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({"$ref": "#/components/parameters/IdempotencyKey"}))
+        );
+        assert_eq!(operation["security"], json!([{"workloadBearer": []}]));
+    }
+    assert_eq!(
+        paths
+            .keys()
+            .filter(|path| path.contains("recovery"))
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([
+            "/management/identity/persons/{subject}/recovery/complete",
+            "/subject/recovery-codes",
+            "/subject/recovery/attempts",
+            "/subject/recovery/contest",
+        ])
     );
-    assert!(!paths.keys().any(|path| path.contains("recovery")));
+    assert_eq!(
+        paths["/subject/recovery/attempts"]["post"]["security"],
+        json!([])
+    );
+    for path in ["/subject/recovery-codes", "/subject/recovery/contest"] {
+        assert_eq!(
+            paths[path]["post"]["security"],
+            json!([{"subjectSession": []}])
+        );
+    }
 }
 
-/// Recovery is not exposed (it must begin with the subject's own ceremony). This asserts the
-/// router, not just OpenAPI: a recovery route added to the router would be caught here.
+/// Recovery starts with the subject's own code ceremony. The adjudicator has no begin route
+/// and cannot use the completion route to bypass that prerequisite.
 #[tokio::test]
-async fn the_router_has_no_recovery_routes_even_for_the_adjudicator() {
+async fn the_adjudicator_cannot_begin_or_complete_recovery_without_the_subject() {
     let (app, _) = app().await;
     let adjudicator = token(&app, ADJUDICATOR_CLIENT, ADJUDICATOR_KEY, ADJUDICATOR_SEED).await;
     let subject = "subject-adjudication-1";
-    for suffix in ["/recovery/complete", "/recovery/begin"] {
+    for (suffix, post_status, get_status) in [
+        (
+            "/recovery/complete",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            "/recovery/begin",
+            StatusCode::NOT_FOUND,
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
         let path = person(subject, suffix);
         let (status, _, problem) = send(
             &app,
@@ -1180,13 +1219,16 @@ async fn the_router_has_no_recovery_routes_even_for_the_adjudicator() {
             ),
         )
         .await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "POST {path} {problem}");
+        assert_eq!(status, post_status, "POST {path} {problem}");
+        if suffix == "/recovery/complete" {
+            assert_eq!(problem["code"], "identity-transition-refused");
+        }
         let (status, _, problem) = send(
             &app,
             request("GET", &path, Body::empty(), Some(&adjudicator)),
         )
         .await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "GET {path} {problem}");
+        assert_eq!(status, get_status, "GET {path} {problem}");
     }
 }
 

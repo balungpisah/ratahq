@@ -34,6 +34,8 @@ pub enum StepUpAction {
     Leave,
     Link,
     Unlink,
+    /// Enrol (or replace) the membership's recovery codes (plan §6).
+    RecoveryCodes,
 }
 
 impl StepUpAction {
@@ -42,6 +44,7 @@ impl StepUpAction {
             Self::Leave => "leave",
             Self::Link => "link",
             Self::Unlink => "unlink",
+            Self::RecoveryCodes => "recovery-codes",
         }
     }
 
@@ -50,6 +53,7 @@ impl StepUpAction {
             "leave" => Some(Self::Leave),
             "link" => Some(Self::Link),
             "unlink" => Some(Self::Unlink),
+            "recovery-codes" => Some(Self::RecoveryCodes),
             _ => None,
         }
     }
@@ -81,7 +85,9 @@ pub struct SubjectSessionAnchor {
     pub subject: SubjectId,
     pub application: ApplicationId,
     pub membership: MembershipId,
-    pub binding: BindingId,
+    /// The binding the session resolved through; `None` only for a recovery-code session,
+    /// which began without any provider account.
+    pub binding: Option<BindingId>,
     pub person_epoch: u64,
     pub membership_epoch: u64,
     pub binding_epoch: u64,
@@ -90,6 +96,9 @@ pub struct SubjectSessionAnchor {
     /// The last completed step-up of this session, if any. Covered by `tag`.
     #[serde(default)]
     pub step_up: Option<StepUp>,
+    /// The session began from a recovery code (plan P4), not a provider login.
+    #[serde(default)]
+    pub recovery_code: bool,
     pub tag: String,
 }
 
@@ -108,7 +117,7 @@ impl SubjectSessionAnchor {
             self.subject.as_str(),
             self.application.as_str(),
             self.membership.as_str(),
-            self.binding.as_str(),
+            self.binding.as_ref().map_or("-", BindingId::as_str),
             &self.person_epoch.to_string(),
             &self.membership_epoch.to_string(),
             &self.binding_epoch.to_string(),
@@ -118,6 +127,13 @@ impl SubjectSessionAnchor {
             &step_up_at,
         ];
         let mut message = Vec::new();
+        // A recovery-code origin is covered too; provider-login anchors keep their v2 bytes.
+        let origin = ["recovery-code"];
+        let fields: Vec<&str> = if self.recovery_code {
+            fields.iter().copied().chain(origin).collect()
+        } else {
+            fields.to_vec()
+        };
         for field in fields {
             message.extend_from_slice(&(field.len() as u64).to_be_bytes());
             message.extend_from_slice(field.as_bytes());
@@ -157,6 +173,8 @@ impl SubjectSessionClass {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SubjectOrigin {
     ProviderLogin,
+    /// A verified recovery code of the person's own membership (plan §6).
+    RecoveryCode,
     #[cfg(any(test, feature = "test-support"))]
     TestSupport,
 }

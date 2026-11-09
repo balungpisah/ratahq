@@ -162,12 +162,18 @@ run_bounded 30 docker exec "$CONTAINER_NAME" psql \
     >/dev/null || fail 'runtime database login could not be created'
 run_bounded 30 docker exec "$CONTAINER_NAME" psql \
     --username "$DATABASE_USER" --dbname "$DATABASE_NAME" --set ON_ERROR_STOP=1 \
-    --command "REVOKE TEMPORARY ON DATABASE ${DATABASE_NAME} FROM PUBLIC; GRANT CONNECT ON DATABASE ${DATABASE_NAME} TO ${RUNTIME_DATABASE_USER}; GRANT USAGE ON SCHEMA public TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT ON TABLE public.journal, public.contribution_records, public.snapshots, public.manifests, public.artifacts TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT, DELETE ON TABLE public.rosters TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.service_snapshots, public.operations TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT, UPDATE ON TABLE public.evidence_records TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT ON TABLE public.evidence_transitions, public.evidence_deliveries TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.continuity_rosters TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT, DELETE ON TABLE public.business_history TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT, UPDATE ON TABLE public.business_history_high_water TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.registration_archives TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT, DELETE ON TABLE public.status_challenges TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.subject_sessions TO ${RUNTIME_DATABASE_USER}; GRANT SELECT ON TABLE public._sqlx_migrations TO ${RUNTIME_DATABASE_USER}; REVOKE INSERT, UPDATE, DELETE ON TABLE public._sqlx_migrations FROM ${RUNTIME_DATABASE_USER};" \
-    >/dev/null || fail 'least-privilege runtime grants could not be installed'
-run_bounded 30 docker exec "$CONTAINER_NAME" psql \
+    --command "REVOKE TEMPORARY ON DATABASE ${DATABASE_NAME} FROM PUBLIC; GRANT CONNECT ON DATABASE ${DATABASE_NAME} TO ${RUNTIME_DATABASE_USER}; GRANT USAGE ON SCHEMA public TO ${RUNTIME_DATABASE_USER}" \
+    >/dev/null || fail 'runtime database and schema privileges could not be installed'
+# Readiness tests create their own login roles in this disposable database. Keep its
+# connection policy here; share only table/function capabilities with deployment.
+run_bounded 30 python3 "$REPO_ROOT/scripts/generate_postgres_capabilities.py" --sql \
+    > "$WORK_DIR/runtime-capabilities.sql" || fail 'runtime capabilities could not be generated'
+run_bounded 30 docker exec -i "$CONTAINER_NAME" psql \
     --username "$DATABASE_USER" --dbname "$DATABASE_NAME" --set ON_ERROR_STOP=1 \
-    --command "GRANT SELECT, INSERT, UPDATE ON TABLE public.contribution_projection_current TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT ON TABLE public.contribution_projection_partitions TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.contribution_projection_counts TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT, DELETE ON TABLE public.contribution_projection_members TO ${RUNTIME_DATABASE_USER}; GRANT EXECUTE ON FUNCTION public.contribution_partition_id(TEXT, TEXT, TEXT, TEXT, TEXT), public.contribution_projection_apply(TEXT, BIGINT, BIGINT) TO ${RUNTIME_DATABASE_USER}" \
-    >/dev/null || fail 'derived contribution projection grants could not be installed'
+    --variable ratahq_schema=public \
+    --variable ratahq_runtime_role="${RUNTIME_DATABASE_USER}" \
+    --file=- < "$WORK_DIR/runtime-capabilities.sql" \
+    >/dev/null || fail 'least-privilege runtime grants could not be installed'
 
 if [ "${RATAHQ_PROCESS_GATE_MODE:-journey}" = contribution ]; then
     contribution_output="$WORK_DIR/contribution-process-tests.out"

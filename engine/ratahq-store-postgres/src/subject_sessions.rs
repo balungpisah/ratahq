@@ -2,7 +2,7 @@
 
 use ratahq_engine::OperatorPrincipal;
 use ratahq_store::{
-    MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT, StoreError, SubjectSessionRecord, check_subject_session,
+    MAX_AUXILIARY_PURGE_PER_COMMIT, StoreError, SubjectSessionRecord, check_subject_session,
 };
 use sqlx::Row;
 use sqlx::postgres::PgRow;
@@ -230,7 +230,7 @@ impl PostgresStore {
         )
         .bind(operator.as_str())
         .bind(representable(before_unix_seconds, "session purge cutoff")?)
-        .bind(MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT as i64)
+        .bind(MAX_AUXILIARY_PURGE_PER_COMMIT as i64)
         .execute(&self.writer)
         .await
         .map_err(not_committed)?;

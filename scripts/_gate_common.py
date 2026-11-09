@@ -9,8 +9,10 @@ resolves the repository root.
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
+from typing import MutableSequence
 
 
 def repo_root() -> Path:
@@ -54,3 +56,39 @@ def git_succeeds(repo: Path, *args: str) -> bool:
         ).returncode
         == 0
     )
+
+
+def run_gate_command(
+    command: list[str],
+    cwd: Path,
+    timeout: int = 3600,
+    *,
+    command_trace: MutableSequence[tuple[str, ...]] | None = None,
+) -> tuple[int, str]:
+    """Run one bounded gate subprocess and return ``(status, output)``.
+
+    The caller owns its trace list because aggregate gates intentionally keep
+    separate command histories. The execution policy itself is shared:
+    bounded test/build parallelism, complete stdout/stderr capture, and an
+    optional append-only trace file for evidence runs.
+    """
+    argv = tuple(str(part) for part in command)
+    if command_trace is not None:
+        command_trace.append(argv)
+    trace_path = os.environ.get("RATAHQ_GATE_COMMAND_TRACE")
+    if trace_path:
+        with open(trace_path, "a", encoding="utf-8") as handle:
+            handle.write(" ".join(argv) + "\n")
+    environment = os.environ.copy()
+    environment.setdefault("CARGO_BUILD_JOBS", "2")
+    environment.setdefault("RUST_TEST_THREADS", "4")
+    completed = subprocess.run(
+        command,
+        cwd=cwd,
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    return completed.returncode, completed.stdout + completed.stderr

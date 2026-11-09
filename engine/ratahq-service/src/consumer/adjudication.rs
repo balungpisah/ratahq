@@ -94,11 +94,24 @@ pub struct CompromisePersonCommand {
     pub operator_principal: String,
 }
 
+/// Complete a person's begun recovery (P4): after its quarantine, uncontested, by an
+/// adjudicator who did not record the compromise it answers.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompleteRecoveryCommand {
+    pub idempotency_key: String,
+    pub created_at_unix_seconds: u64,
+    pub subject: String,
+    pub reason_class: String,
+    pub operator_principal: String,
+}
+
 with_operator_principal!(
     OpenResolutionCaseCommand,
     CloseResolutionCaseCommand,
     CanonicalizePersonCommand,
-    CompromisePersonCommand
+    CompromisePersonCommand,
+    CompleteRecoveryCommand
 );
 
 /// The durable result of one adjudication write: who adjudicated, under which operator and
@@ -183,6 +196,13 @@ adjudication_result!(
     IdentityPersonCompromised,
     "compromised"
 );
+adjudication_result!(
+    /// A person's begun recovery was completed: control is current again.
+    RecoveryCompletedResult,
+    "identity-recovery-complete",
+    IdentityRecoveryCompleted,
+    "controlled"
+);
 
 /// One person's identity state as the adjudicator sees it.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -229,7 +249,13 @@ pub fn identity_problem_code(error: &IdentityError) -> Option<&'static str> {
         IdentityError::ResolutionCaseOpen { .. } => Some("identity-case-already-open"),
         IdentityError::ResolutionCaseAbsent { .. } => Some("identity-case-absent"),
         IdentityError::AuthorityInsufficient { .. } => Some("identity-authority-insufficient"),
-        IdentityError::ControlNotCurrent { .. }
+        IdentityError::RecoveryQuarantineActive => Some("subject-recovery-quarantine-active"),
+        IdentityError::RecoveryContested => Some("subject-recovery-contested"),
+        IdentityError::RecoveryAdjudicatorConflict => {
+            Some("identity-recovery-adjudicator-conflict")
+        }
+        IdentityError::RecoveryRefused { .. }
+        | IdentityError::ControlNotCurrent { .. }
         | IdentityError::InvalidMembershipTransition { .. }
         | IdentityError::InvalidBindingTransition { .. }
         | IdentityError::MergeCaseRefused { .. }
@@ -248,6 +274,11 @@ fn identity_refusal_detail(code: &str) -> &'static str {
         "identity-case-already-open" => "the person already has an open resolution case",
         "identity-case-absent" => "the named case is not the person's open resolution case",
         "identity-authority-insufficient" => "the caller lacks identity adjudication authority",
+        "subject-recovery-quarantine-active" => "the recovery quarantine has not ended",
+        "subject-recovery-contested" => "the recovery was contested and cannot complete",
+        "identity-recovery-adjudicator-conflict" => {
+            "this adjudicator recorded the compromise this recovery answers"
+        }
         _ => "the identity transition is refused in the person's current state",
     }
 }
@@ -422,6 +453,25 @@ impl ReadCore {
         )
     }
 
+    pub(crate) fn prepare_complete_recovery(
+        &self,
+        presented_token: &str,
+        command: CompleteRecoveryCommand,
+        now: u64,
+    ) -> Result<PreparedConsumerOperation<CompleteRecoveryCommand>, ServiceError> {
+        check_command(&command.idempotency_key, &command)?;
+        let adjudicator = self.authorize(presented_token, ADJUDICATION_SCOPE, now)?;
+        check_adjudication_fields(&command.reason_class, &command.operator_principal)?;
+        parse_subject(&command.subject)?;
+        let key = command.idempotency_key.clone();
+        prepared(
+            adjudicator,
+            RecoveryCompletedResult::OPERATION_KIND,
+            command,
+            &key,
+        )
+    }
+
     /// Read one canonical person's identity state. Adjudicator scope only; a consumer
     /// membership handle names no person here.
     pub(crate) fn identity_person_state(
@@ -570,6 +620,30 @@ impl RataHqService {
             .record_compromise(&capability, &subject, &command.reason_class)
             .map_err(identity_refusal)?;
         let result = PersonCompromisedResult(self.adjudication_outcome(
+            &intent,
+            &subject,
+            None,
+            &command.reason_class,
+            &command.operator_principal,
+        )?);
+        store_view(self, intent, command.created_at_unix_seconds, now, result)
+    }
+
+    pub(crate) fn complete_identity_recovery(
+        &mut self,
+        prepared: PreparedConsumerOperation<CompleteRecoveryCommand>,
+        now: u64,
+    ) -> Result<OperationView<RecoveryCompletedResult>, ServiceError> {
+        let PreparedConsumerOperation {
+            command, intent, ..
+        } = prepared;
+        self.client_authority_mut().observe_service_time(now)?;
+        let subject = parse_subject(&command.subject)?;
+        let (capability, identity) = self.identity_adjudication(&intent.workload)?;
+        identity
+            .complete_recovery(&capability, &subject, now)
+            .map_err(identity_refusal)?;
+        let result = RecoveryCompletedResult(self.adjudication_outcome(
             &intent,
             &subject,
             None,

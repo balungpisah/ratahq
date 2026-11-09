@@ -13,16 +13,18 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use ratahq_consumer_client::PassportQuery;
+use ratahq_consumer_client::{
+    Error as ClientError, PassportQuery, normalize_consumer_history_query,
+};
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
     app::ShellState,
-    demo::{capacity_problem, idempotency_key, parse_json, upstream_response},
     error::problem_response,
     extract::ShellBody,
     request_id::RequestId,
+    wire::{capacity_problem, idempotency_key, parse_json, upstream_response},
 };
 
 #[derive(Deserialize)]
@@ -102,58 +104,6 @@ struct HistoryDetailBody {
     client_id: String,
     client_assertion: String,
     event_id: String,
-}
-
-fn bounded_history_text(value: Option<&str>, max: usize) -> bool {
-    value.is_none_or(|value| {
-        !value.is_empty()
-            && value.len() <= max
-            && value.chars().all(|character| !character.is_control())
-    })
-}
-
-fn valid_history_cursor(value: Option<&str>) -> bool {
-    value.is_none_or(ratahq_contract::valid_history_cursor)
-}
-
-fn valid_history_kind(value: Option<&str>) -> bool {
-    value.is_none_or(ratahq_contract::valid_business_event_kind)
-}
-
-fn history_query(parsed: &HistoryBody) -> Result<serde_json::Value, &'static str> {
-    if parsed
-        .limit
-        .is_some_and(|limit| !(1..=ratahq_contract::MAX_HISTORY_LIMIT).contains(&limit))
-    {
-        return Err("history limit must be from 1 through 200");
-    }
-    if parsed
-        .from_unix_seconds
-        .zip(parsed.to_unix_seconds)
-        .is_some_and(|(from, to)| from > to)
-    {
-        return Err("history start must not be after history end");
-    }
-    if !valid_history_cursor(parsed.cursor.as_deref())
-        || !bounded_history_text(parsed.kind.as_deref(), 128)
-        || !bounded_history_text(parsed.state.as_deref(), 512)
-        || !bounded_history_text(parsed.query.as_deref(), 512)
-        || !valid_history_kind(parsed.kind.as_deref())
-    {
-        return Err("history filter is invalid or exceeds its limit");
-    }
-    let mut query = json!({
-        "cursor": parsed.cursor,
-        "from_unix_seconds": parsed.from_unix_seconds,
-        "to_unix_seconds": parsed.to_unix_seconds,
-        "kind": parsed.kind,
-        "state": parsed.state,
-        "query": parsed.query,
-    });
-    if let Some(limit) = parsed.limit {
-        query["limit"] = json!(limit);
-    }
-    Ok(query)
 }
 
 /// Mirror the service boundary (the shared consumer-identifier grammar). The
@@ -410,13 +360,32 @@ pub async fn history(
         Ok(parsed) => parsed,
         Err(response) => return *response,
     };
-    let query = match history_query(&parsed) {
+    let envelope = json!({
+        "client_id": parsed.client_id,
+        "client_assertion": parsed.client_assertion,
+        "cursor": parsed.cursor,
+        "limit": parsed.limit,
+        "from_unix_seconds": parsed.from_unix_seconds,
+        "to_unix_seconds": parsed.to_unix_seconds,
+        "kind": parsed.kind,
+        "state": parsed.state,
+        "query": parsed.query,
+    });
+    let query = match normalize_consumer_history_query(&envelope) {
         Ok(query) => query,
-        Err(detail) => {
+        Err(ClientError::InvalidHistoryCursor) => {
             return problem_response(
                 StatusCode::BAD_REQUEST,
                 "malformed-request",
-                detail.to_owned(),
+                "history cursor is invalid".to_owned(),
+                request_id.as_str(),
+            );
+        }
+        Err(_) => {
+            return problem_response(
+                StatusCode::BAD_REQUEST,
+                "malformed-request",
+                "history filter is invalid or exceeds its limit".to_owned(),
                 request_id.as_str(),
             );
         }

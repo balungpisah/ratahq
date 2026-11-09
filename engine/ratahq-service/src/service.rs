@@ -343,44 +343,62 @@ impl RataHqService {
         self.touch_owner_grants()
     }
 
-    fn touch_identity(&mut self) -> &mut IdentityRegister {
-        if !self.dirty.identity {
-            if let Some(backup) = self.staging_backup.as_deref_mut() {
-                backup.components.identity = Some(Arc::clone(&self.core.identity));
+    /// Mark one sealed component dirty, preserving its checkpoint value on the first touch
+    /// during staging, then return its copy-on-write mutable value. Keeping this sequence in one
+    /// helper is important: a mutating seam must capture the pre-command `Arc` before
+    /// `Arc::make_mut` can clone it, and subsequent touches must not replace that original.
+    fn touch_component<'a, T: Clone>(
+        component: &'a mut Arc<T>,
+        dirty: &mut bool,
+        staging_backup: Option<&mut Option<Arc<T>>>,
+    ) -> &'a mut T {
+        if !*dirty {
+            if let Some(slot) = staging_backup {
+                *slot = Some(Arc::clone(component));
             }
-            self.dirty.identity = true;
+            *dirty = true;
         }
-        Arc::make_mut(&mut self.core.identity)
+        Arc::make_mut(component)
+    }
+
+    fn touch_identity(&mut self) -> &mut IdentityRegister {
+        let backup = self
+            .staging_backup
+            .as_deref_mut()
+            .map(|backup| &mut backup.components.identity);
+        Self::touch_component(&mut self.core.identity, &mut self.dirty.identity, backup)
     }
 
     fn touch_registry(&mut self) -> &mut ApplicationRegistry {
-        if !self.dirty.registry {
-            if let Some(backup) = self.staging_backup.as_deref_mut() {
-                backup.components.registry = Some(Arc::clone(&self.core.registry));
-            }
-            self.dirty.registry = true;
-        }
-        Arc::make_mut(&mut self.core.registry)
+        let backup = self
+            .staging_backup
+            .as_deref_mut()
+            .map(|backup| &mut backup.components.registry);
+        Self::touch_component(&mut self.core.registry, &mut self.dirty.registry, backup)
     }
 
     fn touch_client_auth(&mut self) -> &mut ClientAuthAuthority {
-        if !self.dirty.client_auth {
-            if let Some(backup) = self.staging_backup.as_deref_mut() {
-                backup.components.client_auth = Some(Arc::clone(&self.core.client_auth));
-            }
-            self.dirty.client_auth = true;
-        }
-        Arc::make_mut(&mut self.core.client_auth)
+        let backup = self
+            .staging_backup
+            .as_deref_mut()
+            .map(|backup| &mut backup.components.client_auth);
+        Self::touch_component(
+            &mut self.core.client_auth,
+            &mut self.dirty.client_auth,
+            backup,
+        )
     }
 
     fn touch_owner_grants(&mut self) -> &mut OwnerGrantAuthority {
-        if !self.dirty.owner_grants {
-            if let Some(backup) = self.staging_backup.as_deref_mut() {
-                backup.components.owner_grants = Some(Arc::clone(&self.core.owner_grants));
-            }
-            self.dirty.owner_grants = true;
-        }
-        Arc::make_mut(&mut self.core.owner_grants)
+        let backup = self
+            .staging_backup
+            .as_deref_mut()
+            .map(|backup| &mut backup.components.owner_grants);
+        Self::touch_component(
+            &mut self.core.owner_grants,
+            &mut self.dirty.owner_grants,
+            backup,
+        )
     }
 
     /// Snapshot and mark every component dirty before a test fixture reaches component fields
@@ -686,6 +704,35 @@ impl RataHqService {
         let subject = cap.subject().clone();
         self.touch_identity()
             .link_binding_from_login(cap, &subject, verified, now)
+    }
+
+    /// The subject enrols (or replaces) its membership's recovery codes.
+    pub(crate) fn subject_enroll_recovery_codes(
+        &mut self,
+        cap: &ratahq_identity::SubjectCapability,
+        material: &ratahq_identity::recovery::RecoveryCodeMaterial,
+        now: u64,
+    ) -> Result<u64, ratahq_identity::IdentityError> {
+        self.touch_identity()
+            .enroll_recovery_codes(cap, material, now)
+    }
+
+    /// The person begins recovery with a recovery code (no provider account needed).
+    pub(crate) fn subject_begin_recovery_with_code(
+        &mut self,
+        code: &str,
+        now: u64,
+    ) -> Result<ratahq_identity::SubjectCapability, ratahq_identity::IdentityError> {
+        self.touch_identity().begin_recovery_with_code(code, now)
+    }
+
+    /// The person contests a pending recovery through a provider sign-in.
+    pub(crate) fn subject_contest_recovery(
+        &mut self,
+        cap: &ratahq_identity::SubjectCapability,
+        now: u64,
+    ) -> Result<(), ratahq_identity::IdentityError> {
+        self.touch_identity().contest_recovery(cap, now)
     }
 
     /// The subject unlinks one binding of its own membership (fresh `Unlink` step-up).

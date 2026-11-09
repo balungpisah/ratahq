@@ -1,5 +1,8 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
+mod cli_commands;
+
+use cli_commands::Command;
 use ratahq_consumer_client::{ConsumerClient, Credential, PassportQuery, PreparedOnboarding};
 use serde_json::Value;
 use std::{
@@ -104,19 +107,22 @@ async fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, Strin
     } else {
         (args[0].clone(), 1)
     };
-    let flags = parse_command_flags(&command, &args[start..])?;
+    let command = Command::parse(&command)?;
+    let flags = parse_command_flags(command, &args[start..])?;
     let credential = || Credential::load(req(&flags, "credential")?).map_err(|e| e.to_string());
-    match command.as_str() {
-        "key generate" => {
+    match command {
+        Command::KeyGenerate => {
             let c = Credential::generate(req(&flags, "client-id")?, req(&flags, "key-id")?)
                 .map_err(|e| e.to_string())?;
             c.save_new(req(&flags, "output")?)
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(c.public().map_err(|e| e.to_string())?).map_err(|e| e.to_string())
         }
-        "key public" => serde_json::to_value(credential()?.public().map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string()),
-        "onboard" => {
+        Command::KeyPublic => {
+            serde_json::to_value(credential()?.public().map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())
+        }
+        Command::Onboard => {
             let credential_path = req(&flags, "credential")?;
             let application_id = req(&flags, "application-id")?;
             let consumer = client(&flags, credential()?)?;
@@ -135,7 +141,7 @@ async fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, Strin
                 .await
                 .map_err(|e| e.to_string())
         }
-        "manage-client-lifecycle" => {
+        Command::ManageClientLifecycle => {
             let client_id = req(&flags, "client-id")?;
             ratahq_consumer_client::validate_consumer_identifier(client_id)
                 .map_err(|_| "invalid client id".to_owned())?;
@@ -153,10 +159,10 @@ async fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, Strin
                 .await
                 .map_err(|e| e.to_string())
         }
-        "submit-typed-claim" | "submit-lifecycle-event" => {
+        Command::SubmitTypedClaim | Command::SubmitLifecycleEvent => {
             let body = read_json_input(&flags, stdin)?;
             let client = client(&flags, credential()?)?;
-            if command == "submit-typed-claim" {
+            if command == Command::SubmitTypedClaim {
                 client
                     .submit_typed_claim(
                         &body,
@@ -177,19 +183,19 @@ async fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, Strin
                     .map_err(|e| e.to_string())
             }
         }
-        "get-dispute-state" => client(&flags, credential()?)?
+        Command::GetDisputeState => client(&flags, credential()?)?
             .get_dispute_state(req(&flags, "claim-id")?)
             .await
             .map_err(|e| e.to_string()),
-        "get-management-dispute-state" => client(&flags, credential()?)?
+        Command::GetManagementDisputeState => client(&flags, credential()?)?
             .get_management_dispute_state(req(&flags, "application-id")?, req(&flags, "claim-id")?)
             .await
             .map_err(|e| e.to_string()),
-        "get-application-roster" => client(&flags, credential()?)?
+        Command::GetApplicationRoster => client(&flags, credential()?)?
             .get_application_roster(req(&flags, "application-id")?)
             .await
             .map_err(|e| e.to_string()),
-        "register-grant" => {
+        Command::RegisterGrant => {
             let body = read_json_input(&flags, stdin)?;
             client(&flags, credential()?)?
                 .register_owner_presentation_grant(
@@ -200,25 +206,25 @@ async fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, Strin
                 .await
                 .map_err(|e| e.to_string())
         }
-        "inspect-grant" => client(&flags, credential()?)?
+        Command::InspectGrant => client(&flags, credential()?)?
             .inspect_owner_presentation_grant(
                 req(&flags, "owner-presentation-grant-id")?,
                 req(&flags, "subject")?,
             )
             .await
             .map_err(|e| e.to_string()),
-        "withdraw-grant" | "supersede-grant" | "narrow-grant" => {
+        Command::WithdrawGrant | Command::SupersedeGrant | Command::NarrowGrant => {
             let body = read_json_input(&flags, stdin)?;
             let client = client(&flags, credential()?)?;
             let grant_id = req(&flags, "owner-presentation-grant-id")?;
             let idempotency = flags.get("idempotency-key").map(String::as_str);
-            match command.as_str() {
-                "withdraw-grant" => {
+            match command {
+                Command::WithdrawGrant => {
                     client
                         .withdraw_owner_presentation_grant(&body, grant_id, idempotency)
                         .await
                 }
-                "supersede-grant" => {
+                Command::SupersedeGrant => {
                     client
                         .supersede_owner_presentation_grant(&body, grant_id, idempotency)
                         .await
@@ -231,17 +237,17 @@ async fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, Strin
             }
             .map_err(|e| e.to_string())
         }
-        "derive-reliability" | "project-room-moderation" => {
+        Command::DeriveReliability | Command::ProjectRoomModeration => {
             let body = read_json_input(&flags, stdin)?;
             let client = client(&flags, credential()?)?;
-            if command == "derive-reliability" {
+            if command == Command::DeriveReliability {
                 client.derive_passport_reliability(&body).await
             } else {
                 client.project_passport_room_moderation(&body).await
             }
             .map_err(|e| e.to_string())
         }
-        "get-passport-projection" => {
+        Command::GetPassportProjection => {
             let source_refs = flags
                 .get("sources")
                 .map(|value| value.split(',').collect::<Vec<_>>())
@@ -270,15 +276,15 @@ async fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, Strin
                 .await
                 .map_err(|e| e.to_string())
         }
-        "get-management-operation" => client(&flags, credential()?)?
+        Command::GetManagementOperation => client(&flags, credential()?)?
             .get_management_operation(req(&flags, "operation-id")?)
             .await
             .map_err(|e| e.to_string()),
-        "get-client-lifecycle-operation" => client(&flags, credential()?)?
+        Command::GetClientLifecycleOperation => client(&flags, credential()?)?
             .get_client_lifecycle_operation(req(&flags, "operation-id")?)
             .await
             .map_err(|e| e.to_string()),
-        "get-history" => {
+        Command::GetHistory => {
             let body = if flags.contains_key("input") {
                 read_json_input(&flags, stdin)?
             } else {
@@ -289,18 +295,17 @@ async fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, Strin
                 .await
                 .map_err(|e| e.to_string())
         }
-        "get-history-detail" => client(&flags, credential()?)?
+        Command::GetHistoryDetail => client(&flags, credential()?)?
             .get_consumer_history_detail(req(&flags, "event-id")?)
             .await
             .map_err(|e| e.to_string()),
-        "file-registration-request" => {
+        Command::FileRegistrationRequest => {
             let body = read_json_input(&flags, stdin)?;
             client(&flags, credential()?)?
                 .file_registration_request(&body, flags.get("idempotency-key").map(String::as_str))
                 .await
                 .map_err(|e| e.to_string())
         }
-        _ => Err(format!("usage: unknown command {command}")),
     }
 }
 
@@ -324,124 +329,11 @@ fn read_json_input(
     }
     serde_json::from_slice(&data).map_err(|_| "input is not valid JSON".to_string())
 }
-struct FlagContract {
-    required: &'static [&'static str],
-    optional: &'static [&'static str],
-}
-impl FlagContract {
-    fn allows(&self, name: &str) -> bool {
-        self.required.contains(&name) || self.optional.contains(&name)
-    }
-}
-fn contract(command: &str) -> Option<FlagContract> {
-    Some(match command {
-        "key generate" => FlagContract {
-            required: &["client-id", "key-id", "output"],
-            optional: &[],
-        },
-        "key public" => FlagContract {
-            required: &["credential"],
-            optional: &[],
-        },
-        "onboard" => FlagContract {
-            required: &["base-url", "credential", "application-id"],
-            optional: &["token-audience", "idempotency-key", "prepared-request"],
-        },
-        "manage-client-lifecycle" => FlagContract {
-            required: &["base-url", "credential", "client-id", "input"],
-            optional: &["token-audience", "idempotency-key"],
-        },
-        "get-client-lifecycle-operation" => FlagContract {
-            required: &["base-url", "credential", "operation-id"],
-            optional: &["token-audience"],
-        },
-        "submit-typed-claim" => FlagContract {
-            required: &[
-                "base-url",
-                "credential",
-                "input",
-                "expected-participation-epoch",
-                "owner-presentation-grant-id",
-            ],
-            optional: &["token-audience", "idempotency-key"],
-        },
-        "submit-lifecycle-event" => FlagContract {
-            required: &[
-                "base-url",
-                "credential",
-                "input",
-                "expected-participation-epoch",
-            ],
-            optional: &["token-audience", "idempotency-key"],
-        },
-        "get-dispute-state" => FlagContract {
-            required: &["base-url", "credential", "claim-id"],
-            optional: &["token-audience"],
-        },
-        "get-management-dispute-state" => FlagContract {
-            required: &["base-url", "credential", "application-id", "claim-id"],
-            optional: &["token-audience"],
-        },
-        "get-application-roster" => FlagContract {
-            required: &["base-url", "credential", "application-id"],
-            optional: &["token-audience"],
-        },
-        "register-grant" | "withdraw-grant" | "supersede-grant" | "narrow-grant" => FlagContract {
-            required: &[
-                "base-url",
-                "credential",
-                "input",
-                "owner-presentation-grant-id",
-            ],
-            optional: &["token-audience", "idempotency-key"],
-        },
-        "inspect-grant" => FlagContract {
-            required: &[
-                "base-url",
-                "credential",
-                "subject",
-                "owner-presentation-grant-id",
-            ],
-            optional: &["token-audience"],
-        },
-        "derive-reliability" | "project-room-moderation" => FlagContract {
-            required: &["base-url", "credential", "input"],
-            optional: &["token-audience"],
-        },
-        "get-passport-projection" => FlagContract {
-            required: &[
-                "base-url",
-                "credential",
-                "subject",
-                "owner-presentation-grant-id",
-                "purpose",
-                "recipient",
-                "period-start",
-                "period-end",
-            ],
-            optional: &["token-audience", "after-claim-id", "sources", "limit"],
-        },
-        "get-management-operation" => FlagContract {
-            required: &["base-url", "credential", "operation-id"],
-            optional: &["token-audience"],
-        },
-        "get-history" => FlagContract {
-            required: &["base-url", "credential"],
-            optional: &["token-audience", "input"],
-        },
-        "get-history-detail" => FlagContract {
-            required: &["base-url", "credential", "event-id"],
-            optional: &["token-audience"],
-        },
-        "file-registration-request" => FlagContract {
-            required: &["base-url", "credential", "input"],
-            optional: &["token-audience", "idempotency-key"],
-        },
-        _ => return None,
-    })
-}
-fn parse_command_flags(command: &str, args: &[String]) -> Result<BTreeMap<String, String>, String> {
-    let spec = contract(command).ok_or_else(|| format!("usage: unknown command {command}"))?;
+fn parse_command_flags(
+    command: Command,
+    args: &[String],
+) -> Result<BTreeMap<String, String>, String> {
+    let spec = command.flags();
     let flags = parse(args)?;
     for name in flags.keys() {
         if !spec.allows(name) {

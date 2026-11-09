@@ -49,37 +49,37 @@ impl IdentityRegister {
             membership.membership_epoch,
         );
         self.require_sequence_headroom(1)?;
-        let mut working = self.clone();
-        working.invitations.retain(|_, invitation| {
-            invitation.expires_at > now && &invitation.membership != membership_id
-        });
-        if working.invitations.len() >= MAX_OUTSTANDING_INVITATIONS {
-            return Err(refused("too many outstanding invitations"));
-        }
-        working.invitations.insert(
-            secret.verifier(),
-            InvitationRecord {
-                membership: membership_id.clone(),
-                application: application.clone(),
-                issued_at: now,
-                expires_at,
-            },
-        );
-        working.append(
-            cap,
-            IdentityEventKind::InvitationIssued { expires_at },
-            EventRefs {
-                application: Some(application),
-                tenant: Some(tenant),
-                membership: Some(membership_id.clone()),
-                membership_epoch: Some(membership_epoch),
-                ..EventRefs::default()
-            },
-            "invitation-issued",
-            DependencyFence::NONE,
-        )?;
-        *self = working;
-        Ok(expires_at)
+        self.transact(|working| {
+            working.invitations.retain(|_, invitation| {
+                invitation.expires_at > now && &invitation.membership != membership_id
+            });
+            if working.invitations.len() >= MAX_OUTSTANDING_INVITATIONS {
+                return Err(refused("too many outstanding invitations"));
+            }
+            working.invitations.insert(
+                secret.verifier(),
+                InvitationRecord {
+                    membership: membership_id.clone(),
+                    application: application.clone(),
+                    issued_at: now,
+                    expires_at,
+                },
+            );
+            working.append(
+                cap,
+                IdentityEventKind::InvitationIssued { expires_at },
+                EventRefs {
+                    application: Some(application),
+                    tenant: Some(tenant),
+                    membership: Some(membership_id.clone()),
+                    membership_epoch: Some(membership_epoch),
+                    ..EventRefs::default()
+                },
+                "invitation-issued",
+                DependencyFence::NONE,
+            )?;
+            Ok(expires_at)
+        })
     }
 
     /// Redeem an invitation with a fresh verified login: the login's principal is linked into
@@ -142,29 +142,29 @@ impl IdentityRegister {
             verified.application,
             verified.authenticated_at,
         );
-        let mut working = self.clone();
-        working.invitations.remove(&verifier);
-        working.require_sequence_headroom(1)?;
-        working.append(
-            &cap.role,
-            IdentityEventKind::InvitationRedeemed,
-            EventRefs {
-                subject: Some(subject.clone()),
-                application: Some(invitation.application.clone()),
-                membership: Some(invitation.membership.clone()),
-                proof_class: Some(ProofClass::InvitationRedemption),
-                ..EventRefs::default()
-            },
-            "invitation-redeemed",
-            DependencyFence::NONE,
-        )?;
-        let binding =
-            working.link_principal(&cap, &subject, &invitation.application, &principal)?;
-        *self = working;
-        Ok(InvitationRedemption {
-            membership: invitation.membership,
-            application: invitation.application,
-            binding,
+        self.transact(|working| {
+            working.invitations.remove(&verifier);
+            working.require_sequence_headroom(1)?;
+            working.append(
+                &cap.role,
+                IdentityEventKind::InvitationRedeemed,
+                EventRefs {
+                    subject: Some(subject.clone()),
+                    application: Some(invitation.application.clone()),
+                    membership: Some(invitation.membership.clone()),
+                    proof_class: Some(ProofClass::InvitationRedemption),
+                    ..EventRefs::default()
+                },
+                "invitation-redeemed",
+                DependencyFence::NONE,
+            )?;
+            let binding =
+                working.link_principal(&cap, &subject, &invitation.application, &principal)?;
+            Ok(InvitationRedemption {
+                membership: invitation.membership,
+                application: invitation.application,
+                binding,
+            })
         })
     }
 

@@ -10,11 +10,14 @@
 
 use std::fmt;
 
+use ratahq_identifiers::{
+    IdentifierValidation, validate_identifier as validate_canonical_identifier,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::TenancyError;
 
-pub const MAX_IDENTIFIER_BYTES: usize = 128;
+pub const MAX_IDENTIFIER_BYTES: usize = ratahq_identifiers::MAX_IDENTIFIER_BYTES;
 
 macro_rules! canonical_identifier {
     ($(#[$doc:meta])* $name:ident, $field:literal) => {
@@ -151,37 +154,22 @@ canonical_identifier!(
 );
 
 pub(crate) fn validate_identifier(field: &'static str, value: &str) -> Result<(), TenancyError> {
-    if value.is_empty() {
-        return Err(TenancyError::InvalidIdentifier {
-            field,
-            reason: "must not be empty".to_owned(),
-        });
-    }
-    if value.len() > MAX_IDENTIFIER_BYTES {
-        return Err(TenancyError::InvalidIdentifier {
-            field,
-            reason: format!("must be at most {MAX_IDENTIFIER_BYTES} bytes"),
-        });
-    }
-    if !value
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-    {
-        return Err(TenancyError::InvalidIdentifier {
-            field,
-            reason: "must be ASCII alphanumeric with '-', '_' or '.'".to_owned(),
-        });
-    }
-    let is_separator = |byte: u8| matches!(byte, b'-' | b'_' | b'.');
-    if value.bytes().next().is_some_and(is_separator)
-        || value.bytes().next_back().is_some_and(is_separator)
-    {
-        return Err(TenancyError::InvalidIdentifier {
-            field,
-            reason: "must not start or end with a separator".to_owned(),
-        });
-    }
-    Ok(())
+    let reason = match validate_canonical_identifier(value) {
+        IdentifierValidation::Valid => return Ok(()),
+        // Keep tenancy's established wording and precedence exactly as it was before the
+        // shared grammar took ownership of the byte-level predicate.
+        IdentifierValidation::Empty => "must not be empty".to_owned(),
+        IdentifierValidation::ExceedsMaximumBytes => {
+            format!("must be at most {MAX_IDENTIFIER_BYTES} bytes")
+        }
+        IdentifierValidation::NonCanonicalCharacter => {
+            "must be ASCII alphanumeric with '-', '_' or '.'".to_owned()
+        }
+        IdentifierValidation::InvalidBoundary => {
+            "must not start or end with a separator".to_owned()
+        }
+    };
+    Err(TenancyError::InvalidIdentifier { field, reason })
 }
 
 /// Why a tenant exists.

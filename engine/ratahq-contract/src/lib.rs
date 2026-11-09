@@ -5,7 +5,10 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
+mod history;
 pub mod problem;
+
+pub use history::{BUSINESS_EVENT_KINDS, BusinessEventKind};
 
 use base64::{
     DecodeError, DecodeSliceError, Engine as _, engine::general_purpose::URL_SAFE_NO_PAD,
@@ -14,35 +17,9 @@ use base64::{
 pub const CLIENT_ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 pub const MIN_IDEMPOTENCY_KEY_BYTES: usize = 22;
 pub const MAX_IDEMPOTENCY_KEY_BYTES: usize = 128;
-pub const MAX_CONSUMER_IDENTIFIER_BYTES: usize = 128;
+pub const MAX_CONSUMER_IDENTIFIER_BYTES: usize = ratahq_identifiers::MAX_IDENTIFIER_BYTES;
 pub const MAX_HISTORY_CURSOR_BYTES: usize = 4096;
 pub const MAX_HISTORY_LIMIT: u16 = 200;
-pub const BUSINESS_EVENT_KINDS: &[&str] = &[
-    "claim-submitted",
-    "lifecycle-changed",
-    "client-onboarded",
-    "client-rotated",
-    "client-disabled",
-    "registration-filed",
-    "registration-approved",
-    "registration-refused",
-    "identity-case-opened",
-    "identity-case-closed",
-    "identity-person-canonicalized",
-    "identity-person-compromised",
-    "identity-proposal-filed",
-    "identity-proposal-approved",
-    "identity-proposal-withdrawn",
-    "identity-proposal-refused",
-    "identity-provider-route-registered",
-    "identity-provider-route-keys-rotated",
-    "identity-provider-route-withdrawn",
-    "identity-invitation-redeemed",
-    "identity-invitation-issued",
-    "subject-left",
-    "subject-binding-linked",
-    "subject-binding-unlinked",
-];
 
 const MAX_HISTORY_EVENT_ID_BYTES: usize = 256;
 const MAX_MANAGEMENT_HISTORY_QUERY_BYTES: usize = 4096;
@@ -63,13 +40,7 @@ pub fn valid_idempotency_key(value: &str) -> bool {
 /// Configured/workload identifier (client, key, and application ids): 1..=128 ASCII
 /// bytes, alphanumeric at both ends, `-`, `_`, `.` allowed inside.
 pub fn valid_consumer_identifier(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    bytes.len() <= MAX_CONSUMER_IDENTIFIER_BYTES
-        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
-        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
-        && bytes
-            .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    ratahq_identifiers::is_valid_identifier(value)
 }
 
 /// Operation id: exactly 64 lowercase hexadecimal characters.
@@ -291,7 +262,7 @@ mod tests {
         for kind in BUSINESS_EVENT_KINDS {
             assert!(valid_business_event_kind(kind), "{kind}");
         }
-        assert_eq!(BUSINESS_EVENT_KINDS.len(), 24);
+        assert_eq!(BUSINESS_EVENT_KINDS.len(), 28);
         assert!(!valid_business_event_kind("Claim-Submitted"));
         assert!(!valid_business_event_kind("CLAIM-SUBMITTED"));
         assert!(!valid_business_event_kind("claim-reinstated"));

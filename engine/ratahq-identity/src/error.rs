@@ -222,6 +222,20 @@ pub enum IdentityError {
     /// [`crate::subject::STEP_UP_MAX_AGE_SECONDS`].
     #[error("subject action {action} requires a fresh step-up")]
     SubjectStepUpRequired { action: &'static str },
+    /// A recovery code, its attempt or its contest was refused. Non-enumerating: an unknown
+    /// code, a wrong secret, a consumed set and a person who cannot begin look the same.
+    #[error("recovery refused: {reason}")]
+    RecoveryRefused { reason: &'static str },
+    /// A recovery cannot complete before its quarantine ends.
+    #[error("the recovery quarantine is still running")]
+    RecoveryQuarantineActive,
+    /// A contested recovery never completes.
+    #[error("the recovery was contested")]
+    RecoveryContested,
+    /// The adjudicator recorded the compromise this recovery answers (no investigate-and-
+    /// approve).
+    #[error("this adjudicator may not complete this recovery")]
+    RecoveryAdjudicatorConflict,
     /// A per-application provider route declaration failed validation or conflicts with
     /// registered state.
     #[error("provider route refused: {reason}")]

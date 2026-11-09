@@ -8,7 +8,7 @@ use ratahq_store::{
     BusinessHistoryEvent, BusinessHistoryPage, BusinessHistoryQuery,
     MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT, MAX_BUSINESS_HISTORY_SCAN_WINDOW, SnapshotRevision,
     StoreError, check_business_history_event, check_business_history_query, check_history_scope,
-    check_store_key,
+    check_store_key, history_scope_matches,
 };
 use sqlx::PgConnection;
 use sqlx::Row;
@@ -95,44 +95,52 @@ pub(crate) async fn purge_business_history(
     Ok(())
 }
 
-fn history_scope_matches(
-    left: &ratahq_store::HistoryScope,
-    right: &ratahq_store::HistoryScope,
-) -> bool {
-    match (left, right) {
-        (
-            ratahq_store::HistoryScope::Workload {
-                client_id: left_client,
-                application_id: left_application,
-                tenant_id: left_tenant,
-            },
-            ratahq_store::HistoryScope::Workload {
-                client_id: right_client,
-                application_id: right_application,
-                tenant_id: right_tenant,
-            },
-        ) => {
-            left_client == right_client
-                && left_application == right_application
-                && left_tenant == right_tenant
-        }
-        (
-            ratahq_store::HistoryScope::Tenant { tenant_id: left },
-            ratahq_store::HistoryScope::Tenant { tenant_id: right },
-        ) => left == right,
-        (
-            ratahq_store::HistoryScope::Workload {
-                tenant_id: left, ..
-            },
-            ratahq_store::HistoryScope::Tenant { tenant_id: right },
-        )
-        | (
-            ratahq_store::HistoryScope::Tenant { tenant_id: left },
-            ratahq_store::HistoryScope::Workload {
-                tenant_id: right, ..
-            },
-        ) => left == right,
+/// Decode and validate the database identity columns shared by list and detail reads. The
+/// nullable event-position check for a list's LEFT JOIN remains at the call site; once a row is
+/// present, both paths use this one fail-closed decoder and preserve the same corruption wording.
+fn business_history_row(row: &sqlx::postgres::PgRow) -> Result<BusinessHistoryEvent, StoreError> {
+    let position = u64::try_from(
+        row.try_get::<i64, _>("event_position")
+            .map_err(read_failed)?,
+    )
+    .map_err(|_| StoreError::Backend {
+        reason: "stored business history position is negative".to_owned(),
+    })?;
+    let persisted_revision = u64::try_from(
+        row.try_get::<i64, _>("service_revision")
+            .map_err(read_failed)?,
+    )
+    .map_err(|_| StoreError::Backend {
+        reason: "stored business history revision is negative".to_owned(),
+    })?;
+    let persisted_recorded_at = u64::try_from(
+        row.try_get::<i64, _>("recorded_at_unix_seconds")
+            .map_err(read_failed)?,
+    )
+    .map_err(|_| StoreError::Backend {
+        reason: "stored business history recorded time is negative".to_owned(),
+    })?;
+    let mut event: BusinessHistoryEvent = from_json(
+        row.try_get("event").map_err(read_failed)?,
+        "business history",
+    )?;
+    if event.event_position != 0 && event.event_position != position {
+        return Err(StoreError::Backend {
+            reason: "stored business history position disagrees with its key".to_owned(),
+        });
     }
+    if event.service_revision != persisted_revision {
+        return Err(StoreError::Backend {
+            reason: "stored business history revision disagrees with its key".to_owned(),
+        });
+    }
+    if event.recorded_at_unix_seconds != persisted_recorded_at {
+        return Err(StoreError::Backend {
+            reason: "stored business history recorded time disagrees with its key".to_owned(),
+        });
+    }
+    event.event_position = position;
+    Ok(event)
 }
 
 impl PostgresStore {
@@ -230,14 +238,10 @@ impl PostgresStore {
                 })
             })
             .transpose()?;
-        let workload_coordinates = match &query.scope {
-            ratahq_store::HistoryScope::Workload {
-                client_id,
-                application_id,
-                ..
-            } => Some((client_id.as_str(), application_id.as_str())),
-            ratahq_store::HistoryScope::Tenant { .. } => None,
-        };
+        let workload_coordinates = query
+            .scope
+            .workload_coordinates()
+            .map(|(client_id, application_id, _tenant_id)| (client_id, application_id));
         // The scan window is an index-only range over business_history_scope_position, so every
         // page examines at most MAX_BUSINESS_HISTORY_SCAN_WINDOW rows however selective the
         // filters are. One statement keeps the window bound and its matches in one snapshot.
@@ -304,50 +308,15 @@ impl PostgresStore {
             last_examined = row
                 .try_get::<Option<i64>, _>("last_examined")
                 .map_err(read_failed)?;
-            let Some(position) = row
+            let Some(_position) = row
                 .try_get::<Option<i64>, _>("event_position")
                 .map_err(read_failed)?
             else {
                 continue;
             };
-            let position: u64 = u64::try_from(position).map_err(|_| StoreError::Backend {
-                reason: "stored business history position is negative".to_owned(),
-            })?;
-            let persisted_revision = u64::try_from(
-                row.try_get::<i64, _>("service_revision")
-                    .map_err(read_failed)?,
-            )
-            .map_err(|_| StoreError::Backend {
-                reason: "stored business history revision is negative".to_owned(),
-            })?;
-            let persisted_recorded_at = u64::try_from(
-                row.try_get::<i64, _>("recorded_at_unix_seconds")
-                    .map_err(read_failed)?,
-            )
-            .map_err(|_| StoreError::Backend {
-                reason: "stored business history recorded time is negative".to_owned(),
-            })?;
-            let mut event: BusinessHistoryEvent = from_json(
-                row.try_get("event").map_err(read_failed)?,
-                "business history",
-            )?;
-            if event.event_position != 0 && event.event_position != position {
-                return Err(StoreError::Backend {
-                    reason: "stored business history position disagrees with its key".to_owned(),
-                });
-            }
-            if event.service_revision != persisted_revision {
-                return Err(StoreError::Backend {
-                    reason: "stored business history revision disagrees with its key".to_owned(),
-                });
-            }
-            if event.recorded_at_unix_seconds != persisted_recorded_at {
-                return Err(StoreError::Backend {
-                    reason: "stored business history recorded time disagrees with its key"
-                        .to_owned(),
-                });
-            }
-            event.event_position = position;
+            // `event_position` was read above as nullable only to detect the LEFT JOIN's
+            // no-match row. Once present, the shared decoder reads the non-null identity.
+            let event = business_history_row(&row)?;
             check_business_history_event(&event)?;
             events.push(event);
         }
@@ -402,47 +371,7 @@ impl PostgresStore {
         let Some(row) = row else {
             return Ok(None);
         };
-        let position = u64::try_from(
-            row.try_get::<i64, _>("event_position")
-                .map_err(read_failed)?,
-        )
-        .map_err(|_| StoreError::Backend {
-            reason: "stored business history position is negative".to_owned(),
-        })?;
-        let persisted_revision = u64::try_from(
-            row.try_get::<i64, _>("service_revision")
-                .map_err(read_failed)?,
-        )
-        .map_err(|_| StoreError::Backend {
-            reason: "stored business history revision is negative".to_owned(),
-        })?;
-        let persisted_recorded_at = u64::try_from(
-            row.try_get::<i64, _>("recorded_at_unix_seconds")
-                .map_err(read_failed)?,
-        )
-        .map_err(|_| StoreError::Backend {
-            reason: "stored business history recorded time is negative".to_owned(),
-        })?;
-        let mut event: BusinessHistoryEvent = from_json(
-            row.try_get("event").map_err(read_failed)?,
-            "business history",
-        )?;
-        if event.event_position != 0 && event.event_position != position {
-            return Err(StoreError::Backend {
-                reason: "stored business history position disagrees with its key".to_owned(),
-            });
-        }
-        if event.service_revision != persisted_revision {
-            return Err(StoreError::Backend {
-                reason: "stored business history revision disagrees with its key".to_owned(),
-            });
-        }
-        if event.recorded_at_unix_seconds != persisted_recorded_at {
-            return Err(StoreError::Backend {
-                reason: "stored business history recorded time disagrees with its key".to_owned(),
-            });
-        }
-        event.event_position = position;
+        let event = business_history_row(&row)?;
         if !history_scope_matches(&event.scope, scope) {
             return Ok(None);
         }

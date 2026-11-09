@@ -173,11 +173,11 @@ impl CanonicalControlAuthority {
                 ));
             }
         }
-        FirstPartyControlRoster {
-            operator_principal: snapshot.operator_principal.clone(),
-            entries: snapshot.controllers.clone(),
-        }
-        .dispositions(requested)
+        derive_dispositions(
+            &snapshot.operator_principal,
+            &snapshot.controllers,
+            requested,
+        )
     }
 }
 
@@ -262,72 +262,79 @@ impl FirstPartyControlRoster {
         &self,
         requested: &[SubjectId],
     ) -> Result<ControlDispositionSet, EngineError> {
-        if requested.is_empty() {
-            return Err(EngineError::EmptySubjectSet);
+        derive_dispositions(&self.operator_principal, &self.entries, requested)
+    }
+}
+
+/// Derive dispositions from borrowed authenticated roster data without rebuilding an authority
+/// object.  The caller remains responsible for any authentication and lifecycle checks around
+/// the data; this helper is only the pure grouping/selection algorithm.
+fn derive_dispositions(
+    operator_principal: &OperatorPrincipal,
+    entries: &BTreeMap<SubjectId, ControllerId>,
+    requested: &[SubjectId],
+) -> Result<ControlDispositionSet, EngineError> {
+    if requested.is_empty() {
+        return Err(EngineError::EmptySubjectSet);
+    }
+    let mut population = BTreeSet::new();
+    for subject in requested {
+        if !population.insert(subject.clone()) {
+            return Err(EngineError::DuplicateSubject {
+                subject: subject.to_string(),
+            });
         }
-        let mut population = BTreeSet::new();
-        for subject in requested {
-            if !population.insert(subject.clone()) {
-                return Err(EngineError::DuplicateSubject {
-                    subject: subject.to_string(),
-                });
-            }
+    }
+    let mut held_by_controller: BTreeMap<&ControllerId, u64> = BTreeMap::new();
+    for controller in entries.values() {
+        *held_by_controller.entry(controller).or_default() += 1;
+    }
+    for subject in &population {
+        if !entries.contains_key(subject) {
+            return Err(EngineError::RosterIncomplete {
+                subject: subject.to_string(),
+                reason_class: REASON_ROSTER_ENTRY_ABSENT,
+            });
         }
-        let mut held_by_controller: BTreeMap<&ControllerId, u64> = BTreeMap::new();
-        for controller in self.entries.values() {
-            *held_by_controller.entry(controller).or_default() += 1;
-        }
-        for subject in &population {
-            if !self.entries.contains_key(subject) {
-                return Err(EngineError::RosterIncomplete {
+    }
+    let subjects = population
+        .iter()
+        .map(|subject| {
+            let controller = entries
+                .get(subject)
+                .ok_or_else(|| EngineError::RosterIncomplete {
                     subject: subject.to_string(),
                     reason_class: REASON_ROSTER_ENTRY_ABSENT,
-                });
-            }
-        }
-        let subjects = population
-            .iter()
-            .map(|subject| {
-                let controller =
-                    self.entries
-                        .get(subject)
-                        .ok_or_else(|| EngineError::RosterIncomplete {
-                            subject: subject.to_string(),
-                            reason_class: REASON_ROSTER_ENTRY_ABSENT,
-                        })?;
-                let shared = held_by_controller.get(controller).copied().unwrap_or(0) >= 2;
-                let (disposition, budget_key, budget_class) = if shared {
-                    (
-                        ControlDisposition::KnownCommonControl {
-                            control_group: common_control_budget_key(
-                                &self.operator_principal,
-                                controller,
-                            ),
-                        },
-                        common_control_budget_key(&self.operator_principal, controller),
-                        BudgetClass::CommonControl,
-                    )
-                } else {
-                    (
-                        ControlDisposition::KnownIndependent,
-                        influence_principal(subject),
-                        BudgetClass::Human,
-                    )
-                };
-                Ok(SubjectControl {
-                    subject: subject.clone(),
-                    disposition,
-                    influence_principal: influence_principal(subject),
-                    budget_key,
-                    budget_class,
-                })
+                })?;
+            let shared = held_by_controller.get(controller).copied().unwrap_or(0) >= 2;
+            let (disposition, budget_key, budget_class) = if shared {
+                (
+                    ControlDisposition::KnownCommonControl {
+                        control_group: common_control_budget_key(operator_principal, controller),
+                    },
+                    common_control_budget_key(operator_principal, controller),
+                    BudgetClass::CommonControl,
+                )
+            } else {
+                (
+                    ControlDisposition::KnownIndependent,
+                    influence_principal(subject),
+                    BudgetClass::Human,
+                )
+            };
+            Ok(SubjectControl {
+                subject: subject.clone(),
+                disposition,
+                influence_principal: influence_principal(subject),
+                budget_key,
+                budget_class,
             })
-            .collect::<Result<Vec<_>, EngineError>>()?;
-        Ok(ControlDispositionSet {
-            operator_principal: self.operator_principal.clone(),
-            subjects,
         })
-    }
+        .collect::<Result<Vec<_>, EngineError>>()?;
+    Ok(ControlDispositionSet {
+        operator_principal: operator_principal.clone(),
+        subjects,
+    })
 }
 
 #[cfg(test)]

@@ -118,6 +118,9 @@ def main(root: pathlib.Path) -> None:
         "subject-action-operation-response": "subject-action-operation-response.schema.json",
         "subject-bindings-response": "subject-bindings-response.schema.json",
         "subject-record-response": "subject-record-response.schema.json",
+        "subject-recovery-codes-response": "subject-recovery-codes-response.schema.json",
+        "subject-recovery-attempt-request": "subject-recovery-attempt-request.schema.json",
+        "subject-recovery-attempt-response": "subject-recovery-attempt-response.schema.json",
     }
 
     def max_utf8_bytes(validator: Any, maximum: int, instance: Any, schema: Any) -> Iterator[Any]:
@@ -192,6 +195,8 @@ def main(root: pathlib.Path) -> None:
         "/subject/bindings/unlink",
         "/subject/memberships/current/leave",
         "/subject/memberships/current/close-departure",
+        "/subject/recovery-codes",
+        "/subject/recovery/contest",
     }
     for route, path_item in openapi["paths"].items():
         for method, operation in path_item.items():
@@ -206,6 +211,7 @@ def main(root: pathlib.Path) -> None:
                 "/subject/login",
                 "/subject/invitations/redeem",
                 "/subject/login/callback",
+                "/subject/recovery/attempts",
             }
             if route in subject_public_routes:
                 expected_security = []

@@ -58,11 +58,14 @@
 
 use std::fmt;
 
+use ratahq_identifiers::{
+    IdentifierValidation, validate_identifier as validate_canonical_identifier,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::IdentityError;
 
-pub const MAX_IDENTIFIER_BYTES: usize = 128;
+pub const MAX_IDENTIFIER_BYTES: usize = ratahq_identifiers::MAX_IDENTIFIER_BYTES;
 
 macro_rules! canonical_identifier {
     ($(#[$doc:meta])* $name:ident, $field:literal) => {
@@ -920,29 +923,19 @@ impl AuthenticatedPrincipal {
 }
 
 fn validate_identifier(field: &'static str, value: &str) -> Result<(), IdentityError> {
-    let refuse = |reason: &str| {
-        Err(IdentityError::InvalidIdentifier {
-            field,
-            reason: reason.to_owned(),
-        })
+    let reason = match validate_canonical_identifier(value) {
+        IdentifierValidation::Valid => return Ok(()),
+        IdentifierValidation::Empty => "must be nonempty",
+        IdentifierValidation::ExceedsMaximumBytes => "exceeds 128 bytes",
+        IdentifierValidation::NonCanonicalCharacter => "contains a non-canonical character",
+        IdentifierValidation::InvalidBoundary => {
+            "must start and end with an alphanumeric character"
+        }
     };
-    let bytes = value.as_bytes();
-    if bytes.is_empty() {
-        return refuse("must be nonempty");
-    }
-    if bytes.len() > MAX_IDENTIFIER_BYTES {
-        return refuse("exceeds 128 bytes");
-    }
-    if !bytes
-        .iter()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-    {
-        return refuse("contains a non-canonical character");
-    }
-    if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
-        return refuse("must start and end with an alphanumeric character");
-    }
-    Ok(())
+    Err(IdentityError::InvalidIdentifier {
+        field,
+        reason: reason.to_owned(),
+    })
 }
 
 #[cfg(test)]

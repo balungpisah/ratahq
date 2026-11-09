@@ -63,6 +63,13 @@ pub const STARTS_PER_SECOND_PER_PEER: f64 = 0.2;
 /// many IPv6 /64s) cannot fill one route's pending set faster than this.
 pub const STARTS_BURST_PER_ROUTE: u32 = 64;
 pub const STARTS_PER_SECOND_PER_ROUTE: f64 = 1.0;
+/// Recovery-code attempts per client address: a small burst, then one a minute.
+pub const RECOVERY_ATTEMPTS_BURST_PER_PEER: u32 = 5;
+pub const RECOVERY_ATTEMPTS_PER_SECOND_PER_PEER: f64 = 1.0 / 60.0;
+/// Recovery-code attempts per membership (whatever the address): a small burst, then one
+/// every five minutes, so rotating addresses cannot brute-force one person's codes.
+pub const RECOVERY_ATTEMPTS_BURST_PER_MEMBERSHIP: u32 = 5;
+pub const RECOVERY_ATTEMPTS_PER_SECOND_PER_MEMBERSHIP: f64 = 1.0 / 300.0;
 /// Callbacks (each one code exchange) in flight at once, apart from every other read slot.
 pub const MAX_CONCURRENT_CALLBACKS: usize = 16;
 /// Token-endpoint response bound.
@@ -161,6 +168,8 @@ pub struct SubjectLogins {
     transactions: Mutex<HashMap<String, Transaction>>,
     starts: RateLimiter,
     route_starts: KeyedRateLimiter<(String, String)>,
+    recovery_peers: RateLimiter,
+    recovery_memberships: KeyedRateLimiter<String>,
     trusted: Arc<TrustedProxies>,
     callbacks: Arc<Semaphore>,
     loopback_egress: bool,
@@ -198,6 +207,16 @@ impl SubjectLogins {
             route_starts: KeyedRateLimiter::new(
                 STARTS_PER_SECOND_PER_ROUTE,
                 STARTS_BURST_PER_ROUTE,
+                4096,
+            ),
+            recovery_peers: RateLimiter::new(
+                RECOVERY_ATTEMPTS_PER_SECOND_PER_PEER,
+                RECOVERY_ATTEMPTS_BURST_PER_PEER,
+                10_000,
+            ),
+            recovery_memberships: KeyedRateLimiter::new(
+                RECOVERY_ATTEMPTS_PER_SECOND_PER_MEMBERSHIP,
+                RECOVERY_ATTEMPTS_BURST_PER_MEMBERSHIP,
                 4096,
             ),
             trusted,
@@ -270,6 +289,18 @@ fn refused() -> ApiError {
         status: StatusCode::UNAUTHORIZED,
         code: "invalid-token",
         detail: "the sign-in could not be completed".to_owned(),
+    }
+}
+
+/// Recovery attempts deliberately collapse all caller/input refusals to `invalid-token`, but
+/// must still surface persistence and service-health failures as dependency errors. Mapping every
+/// `ServiceError` to `refused()` would turn a committed/ambiguous store failure into a misleading
+/// authentication failure and strand the one-use recovery code.
+fn map_recovery_attempt_error(error: ratahq_service::ServiceError) -> ApiError {
+    match error {
+        ratahq_service::ServiceError::ConsumerRefused { .. }
+        | ratahq_service::ServiceError::Identity(_) => refused(),
+        other => map_protected_error(other),
     }
 }
 
@@ -1034,6 +1065,126 @@ pub(crate) async fn close_departure<S: Store + 'static>(
             Box::pin(async move {
                 service
                     .subject_close_departure(&handle, &csrf, &key, now)
+                    .await
+                    .map_err(map_protected_error)
+            })
+        })
+        .await?;
+    let mut response = json_no_store(serde_json::json!({ "result": view.result }));
+    if let Some(cleared) = clear_cookie(SESSION_COOKIE, "Strict") {
+        response.headers_mut().append(header::SET_COOKIE, cleared);
+    }
+    Ok(response)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubjectRecoveryAttemptRequest {
+    pub application: String,
+    pub code: String,
+}
+
+/// `POST /subject/recovery-codes`: enrol (or replace) the membership's recovery codes. Needs
+/// a fresh `recovery-codes` step-up (consumed: the session is rotated), CSRF and
+/// `Idempotency-Key`. The codes appear in this response only; an exact replay omits them.
+pub(crate) async fn enroll_recovery_codes<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    headers: HeaderMap,
+    idempotency_key: IdempotencyKey,
+) -> Result<Response, ApiError> {
+    let (handle, csrf) = session_and_csrf(&headers)?;
+    let key = idempotency_key.into_inner();
+    let (view, codes, successor) = state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                service
+                    .enroll_subject_recovery_codes(&handle, &csrf, &key, now)
+                    .await
+                    .map_err(map_protected_error)
+            })
+        })
+        .await?;
+    let mut result =
+        serde_json::to_value(&view.result).map_err(|_| ApiError::DependencyUnavailable)?;
+    if let (Some(codes), Some(object)) = (codes, result.as_object_mut()) {
+        object.insert("codes".to_owned(), serde_json::json!(codes));
+    }
+    let mut response = json_no_store(serde_json::json!({ "result": result }));
+    if let Some(issued) = successor {
+        set_session_cookie(&mut response, &issued.handle);
+    }
+    Ok(response)
+}
+
+/// `POST /subject/recovery/attempts`: begin recovery with a recovery code — no provider
+/// account needed. Limited per client address and per membership; every refusal (including
+/// an exhausted per-membership budget) is the collapsed `401 invalid-token`.
+pub(crate) async fn begin_recovery<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    peer: Option<axum::Extension<PeerAddress>>,
+    headers: HeaderMap,
+    StrictJson(request): StrictJson<SubjectRecoveryAttemptRequest>,
+) -> Result<Response, ApiError> {
+    if request.code.len() > 64 || request.application.len() > 128 {
+        return Err(refused());
+    }
+    let peer = state
+        .subject
+        .peer_key(peer.map(|axum::Extension(peer)| peer), &headers);
+    if !state.subject.recovery_peers.allow(peer) {
+        return Err(ApiError::DependencyUnavailable);
+    }
+    let (read, _) = state.read_for_authorized_now()?;
+    if let Some(key) = read.recovery_attempt_key(&request.code)
+        && !state.subject.recovery_memberships.allow(key)
+    {
+        return Err(refused());
+    }
+    let presented = cookie(&headers, SESSION_COOKIE);
+    let started = state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                service
+                    .begin_subject_recovery(
+                        &request.application,
+                        &request.code,
+                        presented.as_deref(),
+                        now,
+                    )
+                    .await
+                    .map_err(map_recovery_attempt_error)
+            })
+        })
+        .await?;
+    let mut response = json_no_store(serde_json::json!({
+        "result": started.receipt.result,
+        "quarantine_until_unix_seconds": started.quarantine_until,
+    }));
+    if let Some(cookie) = set_cookie(
+        SESSION_COOKIE,
+        &started.session.handle,
+        "Strict",
+        ratahq_service::persistence::subject::SUBJECT_RECOVERY_SESSION_SECONDS,
+    ) {
+        response.headers_mut().append(header::SET_COOKIE, cookie);
+    }
+    Ok(response)
+}
+
+/// `POST /subject/recovery/contest`: contest the person's pending recovery from a provider
+/// sign-in session (CSRF, `Idempotency-Key`). Every session of the person then ends.
+pub(crate) async fn contest_recovery<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    headers: HeaderMap,
+    idempotency_key: IdempotencyKey,
+) -> Result<Response, ApiError> {
+    let (handle, csrf) = session_and_csrf(&headers)?;
+    let key = idempotency_key.into_inner();
+    let view = state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                service
+                    .subject_contest_recovery(&handle, &csrf, &key, now)
                     .await
                     .map_err(map_protected_error)
             })

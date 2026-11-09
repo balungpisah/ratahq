@@ -19,7 +19,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use ratahq_consumer_client::{AssertionBearer, ConsumerClient, load_edge_roots};
+use ratahq_consumer_client::{
+    AssertionBearer, ConsumerClient, Error as ConsumerClientError, build_http_client,
+};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
     time::MissedTickBehavior,
@@ -55,6 +57,7 @@ static JOIN_HTML: &str = include_str!("../static/join.html");
 static JOIN_JS: &str = include_str!("../static/join.js");
 static CONSUMER_HTML: &str = include_str!("../static/consumer.html");
 static CONSUMER_JS: &str = include_str!("../static/consumer.js");
+static CRYPTO_JS: &str = include_str!("../static/crypto.js");
 static NOBLE_ED25519_JS: &str = include_str!("../static/vendor/noble-ed25519-1.2.6.js");
 
 /// Shared process state. Cheap to clone; constructed once at boot.
@@ -336,21 +339,10 @@ fn client_refusal(error: ConfigError) -> &'static str {
 /// edge), and `RATAHQ_EDGE_ROOT` loaded as a bounded PEM bundle with at least one certificate
 /// that replaces the built-in roots.
 fn readiness_client(timeout: std::time::Duration) -> Result<reqwest::Client, &'static str> {
-    let mut builder = reqwest::Client::builder()
-        .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy();
-    if let Some(path) = std::env::var_os("RATAHQ_EDGE_ROOT") {
-        let roots = load_edge_roots(std::path::Path::new(&path))
-            .map_err(|_| "RATAHQ_EDGE_ROOT is invalid")?;
-        builder = builder.tls_built_in_root_certs(false);
-        for root in roots {
-            builder = builder.add_root_certificate(root);
-        }
-    }
-    builder
-        .build()
-        .map_err(|_| "upstream readiness client failed")
+    build_http_client(timeout).map_err(|error| match error {
+        ConsumerClientError::InvalidEdgeRoot => "RATAHQ_EDGE_ROOT is invalid",
+        _ => "upstream readiness client failed",
+    })
 }
 
 /// When [`DemoRoutes::Disabled`], `/demo/*` and the workbench document `GET /` are not routed at
@@ -530,6 +522,7 @@ pub fn build_router(state: ShellState) -> axum::Router {
             .route("/consumer", get(consumer_page))
             .route("/static/join.js", get(join_js))
             .route("/static/consumer.js", get(consumer_js))
+            .route("/static/crypto.js", get(crypto_js))
             .route("/static/noble-ed25519.js", get(noble_ed25519_js))
             .nest("/demo", demo_routes)
             .nest("/join", join_routes)
@@ -644,6 +637,12 @@ async fn consumer_page() -> Response {
 
 async fn consumer_js() -> Response {
     let mut response = (StatusCode::OK, CONSUMER_JS).into_response();
+    set_content_type(&mut response, "application/javascript; charset=utf-8");
+    response
+}
+
+async fn crypto_js() -> Response {
+    let mut response = (StatusCode::OK, CRYPTO_JS).into_response();
     set_content_type(&mut response, "application/javascript; charset=utf-8");
     response
 }

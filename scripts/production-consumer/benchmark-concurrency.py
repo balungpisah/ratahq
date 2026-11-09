@@ -54,6 +54,7 @@ LABEL = "ratahq.benchmark-concurrency"
 ADMIN_PASSWORD = uuid.uuid4().hex
 RUNTIME_PASSWORD = uuid.uuid4().hex
 CONTRACT = ROOT / "api/production-consumer-v1"
+PRIVILEGE_MANIFEST = ROOT / "engine/ratahq-store-postgres/permissions.json"
 _REGISTRY = json.loads((CONTRACT / "problem-types.json").read_text())
 # Only registered problem codes and OpenAPI route templates survive into evidence.
 PROBLEM_CODES = frozenset(_REGISTRY["codes"]) | frozenset(_REGISTRY["collapsed_non_enumerating_codes"])
@@ -486,26 +487,65 @@ def work_metrics(client):
     return result
 
 
-GRANTS = """
-GRANT USAGE ON SCHEMA public TO bench_runtime;
-GRANT SELECT, INSERT ON journal, contribution_records, snapshots, manifests, artifacts TO bench_runtime;
-GRANT SELECT, INSERT, DELETE ON rosters TO bench_runtime;
-GRANT SELECT, INSERT, UPDATE, DELETE ON service_snapshots, operations, continuity_rosters TO bench_runtime;
-GRANT SELECT, INSERT, DELETE ON business_history TO bench_runtime;
-GRANT SELECT, INSERT, UPDATE ON business_history_high_water TO bench_runtime;
-GRANT SELECT, INSERT, UPDATE, DELETE ON registration_archives TO bench_runtime;
-GRANT SELECT, INSERT, DELETE ON status_challenges TO bench_runtime;
-GRANT SELECT, INSERT, UPDATE, DELETE ON subject_sessions TO bench_runtime;
-GRANT SELECT, INSERT, UPDATE ON evidence_records TO bench_runtime;
-GRANT SELECT, INSERT ON evidence_transitions, evidence_deliveries TO bench_runtime;
-GRANT SELECT ON _sqlx_migrations TO bench_runtime;
-REVOKE INSERT, UPDATE, DELETE ON _sqlx_migrations FROM bench_runtime;
-GRANT SELECT, INSERT, UPDATE ON contribution_projection_current TO bench_runtime;
-GRANT SELECT, INSERT ON contribution_projection_partitions TO bench_runtime;
-GRANT SELECT, INSERT, UPDATE, DELETE ON contribution_projection_counts TO bench_runtime;
-GRANT SELECT, INSERT, DELETE ON contribution_projection_members TO bench_runtime;
-GRANT EXECUTE ON FUNCTION contribution_partition_id(TEXT,TEXT,TEXT,TEXT,TEXT), contribution_projection_apply(TEXT,BIGINT,BIGINT) TO bench_runtime;
-"""
+# This is intentionally explicit. The benchmark is allowed to select a stable subset of the
+# production capability manifest; adding a table to the schema manifest must not silently widen
+# benchmark authority or its measured workload.
+BENCHMARK_TABLES = (
+    "journal",
+    "contribution_records",
+    "snapshots",
+    "manifests",
+    "artifacts",
+    "rosters",
+    "service_snapshots",
+    "operations",
+    "continuity_rosters",
+    "business_history",
+    "business_history_high_water",
+    "registration_archives",
+    "status_challenges",
+    "subject_sessions",
+    "evidence_records",
+    "evidence_transitions",
+    "evidence_deliveries",
+    "contribution_projection_current",
+    "contribution_projection_partitions",
+    "contribution_projection_counts",
+    "contribution_projection_members",
+)
+
+
+def _benchmark_grants():
+    manifest = json.loads(PRIVILEGE_MANIFEST.read_text(encoding="utf-8"))
+    table_privileges = {
+        entry["name"]: tuple(entry["privileges"])
+        for entry in manifest["tables"]
+    }
+    missing = [name for name in BENCHMARK_TABLES if name not in table_privileges]
+    require(not missing, f"benchmark tables missing from privilege manifest: {missing}")
+    lines = ["GRANT USAGE ON SCHEMA public TO bench_runtime;"]
+    for table in BENCHMARK_TABLES:
+        privileges = ", ".join(table_privileges[table])
+        lines.append(f"GRANT {privileges} ON {table} TO bench_runtime;")
+    lines.extend(
+        [
+            "GRANT SELECT ON _sqlx_migrations TO bench_runtime;",
+            "REVOKE INSERT, UPDATE, DELETE ON _sqlx_migrations FROM bench_runtime;",
+        ]
+    )
+    for function in manifest["functions"]:
+        require(
+            function["privilege"] == "EXECUTE",
+            f"unsupported benchmark function privilege: {function['privilege']}",
+        )
+        lines.append(
+            f"GRANT EXECUTE ON FUNCTION {function['name']}({function['signature']}) "
+            "TO bench_runtime;"
+        )
+    return "\n".join(lines) + "\n"
+
+
+GRANTS = _benchmark_grants()
 
 
 @contextmanager

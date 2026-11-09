@@ -21,6 +21,7 @@ ed25519-dalek.workspace = true
 # rustls; outside the crypto-bigint exposure graph that `openidconnect` would widen.
 ring = "0.17"
 ratahq-engine.workspace = true
+ratahq-identifiers.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

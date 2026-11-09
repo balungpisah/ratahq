@@ -3101,6 +3101,24 @@ impl<S: Store> PersistedService<S> {
             .await
     }
 
+    /// Complete a person's begun recovery as the adjudicator (P4): after the quarantine,
+    /// uncontested, and never by the adjudicator who recorded the compromise it answers.
+    pub async fn complete_identity_recovery(
+        &mut self,
+        presented_token: &str,
+        command: crate::consumer::CompleteRecoveryCommand,
+        now: u64,
+    ) -> Result<OperationView<crate::consumer::RecoveryCompletedResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let prepared = self.service.core.prepare_complete_recovery(
+            presented_token,
+            command.with_operator_principal(self.operator.to_string()),
+            now,
+        )?;
+        self.run_consumer_operation(prepared, now, RataHqService::complete_identity_recovery)
+            .await
+    }
+
     /// Record a compromise of one person's control as the adjudicator (narrowing only).
     pub async fn compromise_identity_person(
         &mut self,

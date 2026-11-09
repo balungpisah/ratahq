@@ -284,11 +284,16 @@ dependencies = [
  "num-bigint",
  "num-rational",
  "num-traits",
+ "ratahq-identifiers",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror",
 ]
+
+[[package]]
+name = "ratahq-identifiers"
+version = "0.1.0"
 
 [[package]]
 name = "ratahq-standing-propagation-oracle"

@@ -24,7 +24,8 @@ use crate::{
         ConsumerOperationResult, InvitationIssuedResult, InvitationRedeemedResult,
         IssueInvitationCommand, OperationView, RedeemInvitationCommand, SubjectBindingLinkedResult,
         SubjectBindingUnlinkedResult, SubjectDepartureClosedResult, SubjectLeftResult,
-        SubjectLoginRoute, SubjectRecordMembership, SubjectRecordView, binding_not_found,
+        SubjectLoginRoute, SubjectRecordMembership, SubjectRecordView, SubjectRecoveryBegunResult,
+        SubjectRecoveryCodesResult, SubjectRecoveryContestedResult, binding_not_found,
         class_insufficient, confirmation_required, self_view_projection, self_view_scope_key,
         subject_action_refusal, subject_refused,
     },
@@ -37,6 +38,8 @@ use crate::{
 pub const SUBJECT_SESSION_IDLE_SECONDS: u64 = 15 * 60;
 /// Absolute bound from issue.
 pub const SUBJECT_SESSION_ABSOLUTE_SECONDS: u64 = 8 * 60 * 60;
+/// Absolute bound of a recovery-code session (plan §3: recovery class 30 min).
+pub const SUBJECT_RECOVERY_SESSION_SECONDS: u64 = 30 * 60;
 const HANDLE_BYTES: usize = 32;
 
 /// A freshly issued session: the raw handle for the cookie and its CSRF token. Neither is
@@ -73,6 +76,28 @@ pub struct SubjectSessionView {
     pub step_up_action: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_up_expires_at_unix_seconds: Option<u64>,
+    /// The session began from a recovery code, not a provider sign-in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recovery_code_session: bool,
+    /// The person's begun recovery, shown at every use (plan §6: in-band notice).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<SubjectRecoveryView>,
+}
+
+/// A begun recovery as its person's sessions see it.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubjectRecoveryView {
+    pub quarantine_until_unix_seconds: u64,
+    pub contested: bool,
+}
+
+/// A begun recovery: its receipt, the code-origin session and the quarantine end.
+#[derive(Debug)]
+pub struct SubjectRecoveryStart {
+    pub receipt: OperationView<SubjectRecoveryBegunResult>,
+    pub session: IssuedSubjectSession,
+    pub quarantine_until: u64,
 }
 
 /// A session-bound sign-in (step-up or link) admitted to start: the session it continues, by
@@ -197,6 +222,21 @@ impl<S: Store> ReadAuthority<S> {
     ) -> Result<SubjectLoginRoute, ServiceError> {
         self.ensure_not_poisoned()?;
         self.core.subject_login_route(application, route)
+    }
+
+    /// An opaque per-membership key for rate-limiting recovery attempts with this code,
+    /// derived from the membership whose set holds the code's lookup (the secret is not
+    /// checked). `None` for a code no set holds. Never shown to the caller.
+    pub fn recovery_attempt_key(&self, code: &str) -> Option<String> {
+        self.ensure_not_poisoned().ok()?;
+        self.core
+            .identity()
+            .recovery_code_membership(code)
+            .map(|membership| {
+                hex::encode(Sha256::digest(
+                    format!("ratahq:recovery-attempt-key:v1:{membership}").as_bytes(),
+                ))
+            })
     }
 }
 
@@ -385,6 +425,17 @@ impl<S: Store> PersistedService<S> {
                     .authenticated_at
                     .saturating_add(STEP_UP_MAX_AGE_SECONDS)
             }),
+            recovery_code_session: anchor.recovery_code,
+            recovery: self
+                .service
+                .identity()
+                .capability_from_anchor(&anchor)
+                .ok()
+                .and_then(|cap| self.service.identity().recovery_status(&cap))
+                .map(|status| SubjectRecoveryView {
+                    quarantine_until_unix_seconds: status.quarantine_until,
+                    contested: status.contested,
+                }),
         })
     }
 
@@ -524,6 +575,225 @@ impl<S: Store> PersistedService<S> {
             )
             .await?,
         ))
+    }
+
+    /// Resolve every session family of the anchor's person before the identity mutation that
+    /// changes its person epoch. A provider-login anchor is intentionally stale after contest,
+    /// so enumerating from it after the command would silently fall back to one membership and
+    /// leave sibling-family rows unreclaimed.
+    fn person_session_families(
+        &self,
+        anchor: &SubjectSessionAnchor,
+    ) -> Result<Vec<String>, ServiceError> {
+        let identity = self.service.identity();
+        let capability = identity
+            .capability_from_anchor(anchor)
+            .map_err(|_| subject_refused())?;
+        let held = identity
+            .subject_memberships(&capability)
+            .map_err(|_| subject_refused())?;
+        Ok(held
+            .into_iter()
+            .map(|membership| membership.membership_id.to_string())
+            .collect())
+    }
+
+    /// Revoke every session of every membership of one person. `families` must be captured
+    /// before an identity command advances that person's epoch.
+    async fn revoke_person_sessions(
+        &mut self,
+        families: &[String],
+        reason: &str,
+        now: u64,
+    ) -> Result<(), ServiceError> {
+        for family in families {
+            self.store
+                .revoke_subject_session_family(&self.operator, family, reason, now)
+                .await
+                .map_err(store_failure)?;
+        }
+        Ok(())
+    }
+
+    /// Enrol (or replace) the recovery codes of the session's membership: ordinary session,
+    /// fresh `recovery-codes` step-up (consumed: the session is rotated), CSRF and
+    /// `Idempotency-Key`. Returns the receipt, the codes — shown this once and never stored or
+    /// replayed — and the rotated session.
+    pub async fn enroll_subject_recovery_codes(
+        &mut self,
+        handle: &str,
+        csrf_token: &str,
+        idempotency_key: &str,
+        now: u64,
+    ) -> Result<
+        (
+            OperationView<SubjectRecoveryCodesResult>,
+            Option<Vec<String>>,
+            Option<IssuedSubjectSession>,
+        ),
+        ServiceError,
+    > {
+        self.ensure_command_ready()?;
+        let live = self.live_session(handle, Some(csrf_token), now).await?;
+        if live.anchor.class != SubjectSessionClass::Ordinary {
+            return Err(class_insufficient());
+        }
+        let prepared = self.service.core.prepare_subject_action(
+            &live.anchor,
+            SubjectRecoveryCodesResult::OPERATION_KIND,
+            StepUpAction::RecoveryCodes,
+            idempotency_key,
+            None,
+        )?;
+        if let Some(original) = self.existing_consumer_operation(&prepared, now).await? {
+            return Ok((original, None, None));
+        }
+        self.service
+            .identity()
+            .stepped_up_capability_from_anchor(&live.anchor, StepUpAction::RecoveryCodes, now)
+            .map_err(subject_action_refusal)?;
+        let mut codes = Vec::with_capacity(ratahq_identity::recovery::RECOVERY_CODES_PER_SET);
+        for _ in 0..ratahq_identity::recovery::RECOVERY_CODES_PER_SET {
+            codes.push(random_bytes()?);
+        }
+        let material = ratahq_identity::recovery::RecoveryCodeMaterial::from_csprng_bytes(codes)
+            .ok_or_else(|| ServiceError::StartRefused {
+                detail: "recovery-code material could not be formed".to_owned(),
+            })?;
+        let shown = material.expose_once();
+        self.store
+            .revoke_subject_session(
+                &self.operator,
+                &live.record.verifier,
+                "step-up-consumed",
+                now,
+            )
+            .await
+            .map_err(store_failure)?;
+        let anchor = live.anchor.clone();
+        let receipt = self
+            .run(move |service| {
+                service.subject_enroll_recovery_codes_operation(prepared, &anchor, &material, now)
+            })
+            .await?;
+        let successor = self
+            .consume_step_up(&live.record, &live.anchor, now)
+            .await?;
+        Ok((receipt, Some(shown), successor))
+    }
+
+    /// Begin recovery with a recovery code (public; no provider account needed). The code
+    /// must belong to `application`. Every refusal is the collapsed `invalid-token`. On
+    /// success every session of the person is revoked and a recovery-code session (rights
+    /// class, 30 min) is issued; `presented` (a session the browser held) is revoked too.
+    pub async fn begin_subject_recovery(
+        &mut self,
+        application: &str,
+        code: &str,
+        presented: Option<&str>,
+        now: u64,
+    ) -> Result<SubjectRecoveryStart, ServiceError> {
+        self.ensure_command_ready()?;
+        let membership = self
+            .service
+            .identity()
+            .recovery_code_membership(code)
+            .filter(|membership| {
+                self.service
+                    .identity()
+                    .membership(membership)
+                    .is_some_and(|held| held.application.as_str() == application)
+            })
+            .cloned()
+            .ok_or_else(subject_refused)?;
+        // Validate the code and its application before revoking an existing browser session.
+        // This endpoint is public; a malformed or mistyped attempt must not be able to log a
+        // person out merely because the browser happened to send its session cookie.
+        if let Some(previous) = presented {
+            self.revoke_handle(previous, "replaced-at-recovery", now)
+                .await?;
+        }
+        let key = URL_SAFE_NO_PAD.encode(Sha256::digest(
+            format!("ratahq:subject-recovery-begin:v1:{code}").as_bytes(),
+        ));
+        let prepared = self.service.core.prepare_subject_membership_action(
+            &membership,
+            SubjectRecoveryBegunResult::OPERATION_KIND,
+            "recovery",
+            &key,
+            None,
+        )?;
+        // A code is single use: a replay finds its set consumed and begins nothing again.
+        if self
+            .existing_consumer_operation::<_, SubjectRecoveryBegunResult>(&prepared, now)
+            .await?
+            .is_some()
+        {
+            return Err(subject_refused());
+        }
+        let code = code.to_owned();
+        let (receipt, anchor, quarantine_until) = self
+            .run(move |service| service.subject_begin_recovery_operation(prepared, &code, now))
+            .await
+            .map_err(|_| subject_refused())?;
+        let families = self.person_session_families(&anchor)?;
+        self.revoke_person_sessions(&families, "recovery-begun", now)
+            .await?;
+        let session = self
+            .issue_session(
+                anchor,
+                now,
+                Some(now.saturating_add(SUBJECT_RECOVERY_SESSION_SECONDS)),
+            )
+            .await?;
+        Ok(SubjectRecoveryStart {
+            receipt,
+            session,
+            quarantine_until,
+        })
+    }
+
+    /// Contest the person's pending recovery (CSRF, `Idempotency-Key`) from a session of a
+    /// provider sign-in — never the recovery-code session. The recovery can never complete
+    /// and every session of the person ends.
+    pub async fn subject_contest_recovery(
+        &mut self,
+        handle: &str,
+        csrf_token: &str,
+        idempotency_key: &str,
+        now: u64,
+    ) -> Result<OperationView<SubjectRecoveryContestedResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let live = self.live_session(handle, Some(csrf_token), now).await?;
+        if live.anchor.recovery_code
+            || !matches!(
+                live.anchor.class,
+                SubjectSessionClass::Ordinary | SubjectSessionClass::RightsRecovery
+            )
+        {
+            return Err(class_insufficient());
+        }
+        // Capture all sibling membership families while this provider-login anchor is still
+        // current. Contest advances the person epoch, which necessarily makes `live.anchor`
+        // stale before the session rows are revoked.
+        let families = self.person_session_families(&live.anchor)?;
+        let prepared = self.service.core.prepare_subject_membership_action(
+            &live.anchor.membership,
+            SubjectRecoveryContestedResult::OPERATION_KIND,
+            "recovery-contest",
+            idempotency_key,
+            None,
+        )?;
+        if let Some(original) = self.existing_consumer_operation(&prepared, now).await? {
+            return Ok(original);
+        }
+        let anchor = live.anchor.clone();
+        let receipt = self
+            .run(move |service| service.subject_contest_recovery_operation(prepared, &anchor, now))
+            .await?;
+        self.revoke_person_sessions(&families, "recovery-contested", now)
+            .await?;
+        Ok(receipt)
     }
 
     /// Resume the departure session of a leave whose response was lost: the presented session
@@ -924,7 +1194,7 @@ impl<S: Store> PersistedService<S> {
         Ok(bindings
             .into_iter()
             .map(|binding| {
-                let current = binding.binding_id == live.anchor.binding;
+                let current = live.anchor.binding.as_ref() == Some(&binding.binding_id);
                 let issuer = match &binding.key {
                     BindingKey::ExternalPrincipal(principal) => {
                         principal.canonical_issuer().as_str().to_owned()
@@ -1013,7 +1283,7 @@ impl<S: Store> PersistedService<S> {
         if view.unlink_consequence != acknowledged_consequence {
             return Err(confirmation_required());
         }
-        let ended = binding == live.anchor.binding;
+        let ended = live.anchor.binding.as_ref() == Some(&binding);
         // Single use: the session holding the unlink step-up ends before the unlink commits;
         // a successor without step-up follows unless the unlink ended this session's relation.
         self.store

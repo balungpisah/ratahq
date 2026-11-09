@@ -244,7 +244,7 @@
 
 	@subject_write {
 		method POST
-		path /api/v1/subject/login /api/v1/subject/invitations/redeem /api/v1/subject/logout /api/v1/subject/step-up /api/v1/subject/bindings/link /api/v1/subject/bindings/unlink /api/v1/subject/memberships/current/leave /api/v1/subject/memberships/current/close-departure
+		path /api/v1/subject/login /api/v1/subject/invitations/redeem /api/v1/subject/logout /api/v1/subject/step-up /api/v1/subject/bindings/link /api/v1/subject/bindings/unlink /api/v1/subject/memberships/current/leave /api/v1/subject/memberships/current/close-departure /api/v1/subject/recovery-codes /api/v1/subject/recovery/attempts /api/v1/subject/recovery/contest
 	}
 	handle @subject_write {
 		reverse_proxy ratahq:8791

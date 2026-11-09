@@ -481,8 +481,8 @@ impl ApplicationRegistry {
             expiry.as_str(),
             std::str::from_utf8(&record_bytes).unwrap_or("record-not-utf8"),
         ]);
-        if let Some(replay) = self.replay(&attempt, &digest)? {
-            return Ok(replay_identifier(replay, application));
+        if self.replay(&attempt, &digest)?.is_some() {
+            return Ok(application);
         }
 
         if let Some(existing) = self.applications.get(&application) {

@@ -3,19 +3,20 @@
 use crate::PostgresStore;
 use crate::business_history::append_business_history_rows;
 use crate::contribution::{
-    contribution_kind_name, contribution_projection_state_name, contribution_row,
+    CONTRIBUTION_COLUMNS_LAST_RECORD, contribution_kind_name, contribution_projection_state_name,
+    contribution_row,
 };
 use crate::journal::append_journal;
+use crate::projection_commit::journal_snapshot_replacement;
 use crate::registration::persist_registration_archive;
 use crate::rows::{
-    now_unix_seconds, read_failed, revision_for_row, revision_from_row, to_json,
-    verify_bytes_digest,
+    now_unix_seconds, read_failed, revision_for_row, revision_from_row, verify_bytes_digest,
 };
 use crate::transaction::AttemptError;
 use ratahq_engine::OperatorPrincipal;
 use ratahq_store::{
     AtomicServiceOperationOutcome, BusinessHistoryEvent, BusinessHistoryWrite,
-    ContributionRecordWrite, MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT, MAX_OPERATION_PURGE_PER_COMMIT,
+    ContributionRecordWrite, MAX_AUXILIARY_PURGE_PER_COMMIT, MAX_OPERATION_PURGE_PER_COMMIT,
     OperationKey, OperationRecord, RegistrationArchiveRecord, SealedServiceSnapshot,
     ServiceOperationWrite, ServiceStateStore, SnapshotRevision, StoreError, StoreEvent,
     StoredServiceSnapshot, bytes_sha256, check_business_history_event, check_contribution_record,
@@ -92,7 +93,7 @@ async fn read_operation_disposition(
     expected_record_count: u64,
 ) -> Result<OperationDisposition, AttemptError> {
     let key = &operation.key;
-    let disposition = sqlx::query(
+    let disposition = sqlx::query(sqlx::AssertSqlSafe(format!(
         "WITH released AS ( \
              DELETE FROM operations WHERE operator_principal = $1 AND client_id = $2 AND application_id = $3 \
              AND tenant_id = $4 AND api_major = $5 AND operation_kind = $6 AND idempotency_key = $7 \
@@ -108,18 +109,13 @@ async fn read_operation_disposition(
          current_revision AS ( \
              SELECT revision FROM service_snapshots WHERE operator_principal = $1 FOR UPDATE), \
          last_record AS ( \
-             SELECT sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256, \
-             projection_grant_id, projection_purpose, projection_recipient, \
-             projection_consent_start::text AS projection_consent_start, \
-             projection_consent_end::text AS projection_consent_end, \
-             projection_activity_at::text AS projection_activity_at, \
-             projection_confidential, projection_signal_type, projection_state \
+             SELECT {CONTRIBUTION_COLUMNS_LAST_RECORD} \
              FROM contribution_records WHERE operator_principal = $1 ORDER BY sequence DESC LIMIT 1) \
          SELECT existing.*, current_revision.revision, last_record.*, \
                 id_binding.operation_id AS bound_operation_id FROM (SELECT) AS one \
          LEFT JOIN existing ON TRUE LEFT JOIN current_revision ON TRUE LEFT JOIN last_record ON TRUE \
-         LEFT JOIN id_binding ON TRUE",
-    )
+         LEFT JOIN id_binding ON TRUE"
+    )))
     .bind(operator)
     .bind(&key.client_id)
     .bind(&key.application_id)
@@ -214,7 +210,7 @@ async fn replace_service_snapshot(
         operation_id,
     } = retention;
     let auxiliary_limit =
-        i64::try_from(MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT).map_err(|_| StoreError::Backend {
+        i64::try_from(MAX_AUXILIARY_PURGE_PER_COMMIT).map_err(|_| StoreError::Backend {
             reason: "auxiliary retention purge bound is not PostgreSQL-representable".to_owned(),
         })?;
     let purge_limit =
@@ -426,170 +422,6 @@ async fn append_commit_history(
         return Ok(());
     }
     append_business_history_rows(connection, operator, events, revision_for_row(next)?).await
-}
-
-/// Journal the snapshot replacement. When the ledger batch carries projection fields, the
-/// journal append rides with the projection update: a data-modifying WITH query always runs to
-/// completion, and it reads and extends the gapless sequence exactly as [`append_journal`]
-/// does. `contribution_projection_apply` touches neither the journal nor any row read here.
-async fn journal_snapshot_replacement(
-    connection: &mut PgConnection,
-    operator: &str,
-    snapshot_digest: String,
-    recorded_at: i64,
-    records: &[(ContributionRecordWrite, String)],
-    sequences: &[i64],
-    history_retention_before: Option<i64>,
-) -> Result<(), AttemptError> {
-    let event = StoreEvent::ServiceSnapshotReplaced {
-        operator_principal: operator.to_owned(),
-        service_snapshot_sha256: snapshot_digest,
-    };
-    match (sequences.first(), sequences.last()) {
-        (Some(first), Some(last))
-            if records
-                .iter()
-                .any(|(record, _)| record.projection.is_some()) =>
-        {
-            let update = ProjectionUpdate {
-                operator,
-                first: *first,
-                last: *last,
-                recorded_at,
-                event: to_json(&event)?,
-                history_retention_before,
-                purge_limit: i64::try_from(MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT).map_err(
-                    |_| StoreError::Backend {
-                        reason: "business history purge bound is not PostgreSQL-representable"
-                            .to_owned(),
-                    },
-                )?,
-            };
-            if records.len() == 1 && update.try_fresh(connection).await? {
-                return Ok(());
-            }
-            update.general(connection).await?;
-            Ok(())
-        }
-        _ => {
-            sqlx::query(
-                r#"WITH purged_history AS (
-                    DELETE FROM business_history WHERE ctid IN (
-                        SELECT ctid FROM business_history WHERE operator_principal = $1
-                        AND recorded_at_unix_seconds < $4
-                        ORDER BY recorded_at_unix_seconds, event_position LIMIT $5))
-                INSERT INTO journal ("sequence", recorded_at_unix_seconds, event)
-                SELECT COALESCE(MAX("sequence"), 0) + 1, $2, $3 FROM journal"#,
-            )
-            .bind(operator)
-            .bind(recorded_at)
-            .bind(to_json(&event)?)
-            .bind(history_retention_before)
-            .bind(
-                i64::try_from(MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT).map_err(|_| {
-                    StoreError::Backend {
-                        reason: "business history purge bound is not PostgreSQL-representable"
-                            .to_owned(),
-                    }
-                })?,
-            )
-            .execute(connection)
-            .await?;
-            Ok(())
-        }
-    }
-}
-
-struct ProjectionUpdate<'a> {
-    operator: &'a str,
-    first: i64,
-    last: i64,
-    recorded_at: i64,
-    event: serde_json::Value,
-    history_retention_before: Option<i64>,
-    purge_limit: i64,
-}
-
-impl ProjectionUpdate<'_> {
-    async fn fresh(&self, connection: &mut PgConnection) -> Result<bool, AttemptError> {
-        Ok(sqlx::query_scalar(include_str!("fresh_projection.sql"))
-            .bind(self.operator)
-            .bind(self.first)
-            .bind(self.recorded_at)
-            .bind(&self.event)
-            .bind(self.history_retention_before)
-            .bind(self.purge_limit)
-            .fetch_one(connection)
-            .await?)
-    }
-
-    async fn general(&self, connection: &mut PgConnection) -> Result<(), AttemptError> {
-        sqlx::query(
-            r#"WITH purged_history AS (
-                DELETE FROM business_history WHERE ctid IN (
-                    SELECT ctid FROM business_history WHERE operator_principal = $1
-                    AND recorded_at_unix_seconds < $6
-                    ORDER BY recorded_at_unix_seconds, event_position LIMIT $7)),
-            appended AS (
-                INSERT INTO journal ("sequence", recorded_at_unix_seconds, event)
-                SELECT COALESCE(MAX("sequence"), 0) + 1, $4, $5 FROM journal)
-            SELECT contribution_projection_apply($1, $2, $3)"#,
-        )
-        .bind(self.operator)
-        .bind(self.first)
-        .bind(self.last)
-        .bind(self.recorded_at)
-        .bind(&self.event)
-        .bind(self.history_retention_before)
-        .bind(self.purge_limit)
-        .execute(connection)
-        .await?;
-        Ok(())
-    }
-
-    #[cfg(not(ratahq_test_projection_parity))]
-    async fn try_fresh(&self, connection: &mut PgConnection) -> Result<bool, AttemptError> {
-        self.fresh(connection).await
-    }
-
-    #[cfg(ratahq_test_projection_parity)]
-    async fn try_fresh(&self, connection: &mut PgConnection) -> Result<bool, AttemptError> {
-        use sqlx::Connection;
-
-        // Both trials start from the same state; neither can publish a second journal entry.
-        let mut trial = connection.begin().await?;
-        if !self.fresh(&mut trial).await? {
-            trial.rollback().await?;
-            return Ok(false);
-        }
-        let fast = self.state(&mut trial).await?;
-        trial.rollback().await?;
-
-        let mut trial = connection.begin().await?;
-        self.general(&mut trial).await?;
-        let general = self.state(&mut trial).await?;
-        trial.rollback().await?;
-        if fast != general {
-            return Err(StoreError::Backend {
-                reason: "fresh projection drift: fast and general updater state differ".to_owned(),
-            }
-            .into());
-        }
-        self.fresh(connection).await
-    }
-
-    #[cfg(ratahq_test_projection_parity)]
-    async fn state(
-        &self,
-        connection: &mut PgConnection,
-    ) -> Result<serde_json::Value, AttemptError> {
-        Ok(
-            sqlx::query_scalar(include_str!("fresh_projection_state.sql"))
-                .bind(self.operator)
-                .fetch_one(connection)
-                .await?,
-        )
-    }
 }
 
 impl PostgresStore {

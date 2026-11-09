@@ -89,10 +89,7 @@ impl IdentityRegister {
         // conflict). Applying to a working clone and committing only on full success guarantees
         // that a refusal partway through mutates nothing, rather than leaving a membership
         // superseded and its pair reservation dropped with no MergeRecord to repair from.
-        let mut working = self.clone();
-        let record = working.apply_merge(cap, authorization)?;
-        *self = working;
-        Ok(record)
+        self.transact(|working| working.apply_merge(cap, authorization))
     }
 
     fn apply_merge(
@@ -363,10 +360,7 @@ impl IdentityRegister {
     ) -> Result<(), IdentityError> {
         // All-or-nothing, like the merge it repairs: apply on a working clone and commit only
         // on full success, so a refusal during the mutation phase mutates nothing.
-        let mut working = self.clone();
-        working.apply_split(cap, authorization)?;
-        *self = working;
-        Ok(())
+        self.transact(|working| working.apply_split(cap, authorization))
     }
 
     fn apply_split(

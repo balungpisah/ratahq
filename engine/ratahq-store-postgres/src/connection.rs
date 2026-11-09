@@ -1,20 +1,69 @@
 //! Pool construction, migrations, and least-privilege runtime readiness.
 
 use ratahq_store::StoreError;
+use serde::Deserialize;
+use sqlx::AssertSqlSafe;
 use sqlx::Connection;
 use sqlx::PgConnection;
 use sqlx::Row;
 use sqlx::postgres::PgConnectOptions;
 use sqlx::postgres::PgPool;
 use sqlx::postgres::PgPoolOptions;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
+#[derive(Debug, Deserialize)]
+struct CapabilityManifest {
+    version: u32,
+    tables: Vec<TableCapability>,
+    functions: Vec<FunctionCapability>,
+    migration_ledger: MigrationLedgerCapability,
+}
+
+#[derive(Debug, Deserialize)]
+struct TableCapability {
+    name: String,
+    privileges: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FunctionCapability {
+    name: String,
+    signature: String,
+    privilege: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MigrationLedgerCapability {
+    name: String,
+    privileges: Vec<String>,
+}
+
+/// The schema-owned current least-privilege capability manifest. Deployment and process-grant
+/// setup mirror this JSON; they do not scrape Rust source formatting.
+fn capability_manifest() -> &'static CapabilityManifest {
+    static MANIFEST: OnceLock<CapabilityManifest> = OnceLock::new();
+    MANIFEST.get_or_init(|| {
+        let manifest: CapabilityManifest =
+            match serde_json::from_str(include_str!("../permissions.json")) {
+                Ok(manifest) => manifest,
+                Err(error) => panic!("invalid PostgreSQL capability manifest: {error}"),
+            };
+        if manifest.version != 1 {
+            panic!(
+                "unsupported PostgreSQL capability manifest version: {}",
+                manifest.version
+            );
+        }
+        manifest
+    })
+}
+
 /// The exact least-privilege DML matrix runtime readiness requires: every domain table the
 /// migrator creates, with precisely the privileges the adapter's statements need and nothing
-/// more. This is the single source the deployment template
-/// (`deploy/sql/least-privilege.sql.example`) and the process gate mirror.
+/// more. The source is `permissions.json`; the deployment template and process gate mirror it.
 ///
 /// Contextual Passport v2 evidence: `evidence_records` is inserted and
 /// UPDATEd for lifecycle-revision advancement and erasure (content nulled, tombstone written),
@@ -23,54 +72,6 @@ static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 /// revision fence. PostgreSQL grants either row lock only with UPDATE privilege, exactly like the
 /// service snapshot fence. Eligible memberships are insert/delete only: sequence lives on
 /// `contribution_projection_current`, so Active/Disputed flips do not UPDATE ancestor rows.
-const REQUIRED_TABLE_PRIVILEGES: &[(&str, &[&str])] = &[
-    ("journal", &["SELECT", "INSERT"]),
-    ("rosters", &["SELECT", "INSERT", "DELETE"]),
-    ("snapshots", &["SELECT", "INSERT"]),
-    ("manifests", &["SELECT", "INSERT"]),
-    ("artifacts", &["SELECT", "INSERT"]),
-    (
-        "service_snapshots",
-        &["SELECT", "INSERT", "UPDATE", "DELETE"],
-    ),
-    ("operations", &["SELECT", "INSERT", "UPDATE", "DELETE"]),
-    ("contribution_records", &["SELECT", "INSERT"]),
-    (
-        "contribution_projection_current",
-        &["SELECT", "INSERT", "UPDATE"],
-    ),
-    ("contribution_projection_partitions", &["SELECT", "INSERT"]),
-    (
-        "contribution_projection_counts",
-        &["SELECT", "INSERT", "UPDATE", "DELETE"],
-    ),
-    (
-        "contribution_projection_members",
-        &["SELECT", "INSERT", "DELETE"],
-    ),
-    ("evidence_records", &["SELECT", "INSERT", "UPDATE"]),
-    ("evidence_transitions", &["SELECT", "INSERT"]),
-    ("evidence_deliveries", &["SELECT", "INSERT"]),
-    (
-        "continuity_rosters",
-        &["SELECT", "INSERT", "UPDATE", "DELETE"],
-    ),
-    ("business_history", &["SELECT", "INSERT", "DELETE"]),
-    (
-        "registration_archives",
-        &["SELECT", "INSERT", "UPDATE", "DELETE"],
-    ),
-    ("status_challenges", &["SELECT", "INSERT", "DELETE"]),
-    (
-        "subject_sessions",
-        &["SELECT", "INSERT", "UPDATE", "DELETE"],
-    ),
-    (
-        "business_history_high_water",
-        &["SELECT", "INSERT", "UPDATE"],
-    ),
-];
-
 /// The complete migration, primary and least-privilege audit over one pool's sessions.
 pub(crate) async fn audit_runtime_pool(pool: &PgPool) -> Result<(), StoreError> {
     verify_runtime_migrations(pool).await?;
@@ -169,24 +170,37 @@ pub(crate) async fn audit_runtime_pool(pool: &PgPool) -> Result<(), StoreError> 
         });
     }
     // A SECURITY DEFINER function runs with its owner's privileges, so a PUBLIC-executable
-    // one can rewrite the ledger although the runtime's own grants cannot. The migration's
+    // one can rewrite the ledger although the runtime's own grants cannot. The manifest's
     // functions are SECURITY INVOKER with PUBLIC execution revoked; the runtime may execute
-    // exactly those two in its schema and no definer function anywhere outside the catalog.
-    let unexpected_function: Option<String> = sqlx::query_scalar(
+    // exactly those functions in its schema and no definer function anywhere outside the catalog.
+    let manifest = capability_manifest();
+    let allowed_function_predicate = manifest
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(index, _)| format!("procedure.oid = ${}::regprocedure", index + 1))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let unexpected_function_query = format!(
         "SELECT procedure.oid::regprocedure::text FROM pg_proc AS procedure \
          JOIN pg_namespace AS namespace ON namespace.oid = procedure.pronamespace \
          WHERE has_function_privilege(current_user, procedure.oid, 'EXECUTE') \
            AND ((procedure.prosecdef \
                  AND namespace.nspname NOT IN ('pg_catalog', 'information_schema')) \
                 OR (namespace.nspname = current_schema() \
-                    AND procedure.oid NOT IN ( \
-                        'contribution_partition_id(text,text,text,text,text)'::regprocedure, \
-                        'contribution_projection_apply(text,bigint,bigint)'::regprocedure))) \
-         ORDER BY 1 LIMIT 1",
-    )
-    .fetch_optional(&mut *transaction)
-    .await
-    .map_err(readiness_error)?;
+                    AND NOT ({allowed_function_predicate}))) \
+         ORDER BY 1 LIMIT 1"
+    );
+    let mut unexpected_function_statement =
+        sqlx::query_scalar::<_, String>(AssertSqlSafe(unexpected_function_query));
+    for function in &manifest.functions {
+        unexpected_function_statement = unexpected_function_statement
+            .bind(format!("{}({})", function.name, function.signature));
+    }
+    let unexpected_function: Option<String> = unexpected_function_statement
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(readiness_error)?;
     if let Some(function) = unexpected_function {
         return Err(StoreError::Backend {
             reason: format!(
@@ -223,9 +237,11 @@ pub(crate) async fn audit_runtime_pool(pool: &PgPool) -> Result<(), StoreError> 
             reason: "runtime readiness refused: schema must grant USAGE without CREATE".to_owned(),
         });
     }
-    for (table, privileges) in REQUIRED_TABLE_PRIVILEGES {
+    for table_capability in &manifest.tables {
+        let table = table_capability.name.as_str();
+        let privileges = &table_capability.privileges;
         let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
-            .bind(*table)
+            .bind(table)
             .fetch_one(&mut *transaction)
             .await
             .map_err(readiness_error)?;
@@ -237,12 +253,12 @@ pub(crate) async fn audit_runtime_pool(pool: &PgPool) -> Result<(), StoreError> 
         for privilege in TABLE_PRIVILEGES {
             let granted: bool =
                 sqlx::query_scalar("SELECT has_table_privilege(current_user, $1, $2)")
-                    .bind(*table)
+                    .bind(table)
                     .bind(*privilege)
                     .fetch_one(&mut *transaction)
                     .await
                     .map_err(readiness_error)?;
-            let required = privileges.contains(privilege);
+            let required = privileges.iter().any(|required| required == privilege);
             if granted != required {
                 return Err(StoreError::Backend {
                     reason: if required {
@@ -264,44 +280,62 @@ pub(crate) async fn audit_runtime_pool(pool: &PgPool) -> Result<(), StoreError> 
             }
         }
     }
-    for function in [
-        "contribution_partition_id(text,text,text,text,text)",
-        "contribution_projection_apply(text,bigint,bigint)",
-    ] {
+    for function in &manifest.functions {
+        if function.privilege != "EXECUTE" {
+            return Err(StoreError::Backend {
+                reason: format!(
+                    "runtime readiness refused: unsupported function privilege {} on {}",
+                    function.privilege, function.name
+                ),
+            });
+        }
+        let signature = format!("{}({})", function.name, function.signature);
         let executable: bool =
             sqlx::query_scalar("SELECT has_function_privilege(current_user, $1, 'EXECUTE')")
-                .bind(function)
+                .bind(&signature)
                 .fetch_one(&mut *transaction)
                 .await
                 .map_err(readiness_error)?;
         if !executable {
             return Err(StoreError::Backend {
-                reason: format!("runtime readiness refused: missing EXECUTE on {function}"),
+                reason: format!("runtime readiness refused: missing EXECUTE on {signature}"),
             });
         }
     }
-    let migrations_select: bool = sqlx::query_scalar(
-        "SELECT has_table_privilege(current_user, '_sqlx_migrations', 'SELECT')",
-    )
-    .fetch_one(&mut *transaction)
-    .await
-    .map_err(readiness_error)?;
+    if manifest.migration_ledger.privileges.len() != 1
+        || manifest.migration_ledger.privileges[0] != "SELECT"
+    {
+        return Err(StoreError::Backend {
+            reason: "runtime readiness refused: migration ledger capability must be SELECT-only"
+                .to_owned(),
+        });
+    }
+    let migrations_select: bool =
+        sqlx::query_scalar("SELECT has_table_privilege(current_user, $1, 'SELECT')")
+            .bind(&manifest.migration_ledger.name)
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(readiness_error)?;
     let mut migrations_extra = false;
     for privilege in TABLE_PRIVILEGES
         .iter()
         .copied()
         .filter(|privilege| *privilege != "SELECT")
     {
-        let granted: bool =
-            sqlx::query_scalar("SELECT has_table_privilege(current_user, '_sqlx_migrations', $1)")
-                .bind(privilege)
-                .fetch_one(&mut *transaction)
-                .await
-                .map_err(readiness_error)?;
+        let granted: bool = sqlx::query_scalar("SELECT has_table_privilege(current_user, $1, $2)")
+            .bind(&manifest.migration_ledger.name)
+            .bind(privilege)
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(readiness_error)?;
         migrations_extra |= granted;
         if COLUMN_PRIVILEGES.contains(&privilege) {
-            migrations_extra |=
-                has_any_column_privilege(&mut transaction, "_sqlx_migrations", privilege).await?;
+            migrations_extra |= has_any_column_privilege(
+                &mut transaction,
+                &manifest.migration_ledger.name,
+                privilege,
+            )
+            .await?;
         }
     }
     if !migrations_select || migrations_extra {

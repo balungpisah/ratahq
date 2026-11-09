@@ -138,6 +138,21 @@ subject_result!(
     "subject-binding-unlink",
     SubjectBindingUnlinked
 );
+subject_result!(
+    SubjectRecoveryCodesResult,
+    "subject-recovery-codes-enroll",
+    SubjectRecoveryCodesEnrolled
+);
+subject_result!(
+    SubjectRecoveryBegunResult,
+    "subject-recovery-begin",
+    SubjectRecoveryBegun
+);
+subject_result!(
+    SubjectRecoveryContestedResult,
+    "subject-recovery-contest",
+    SubjectRecoveryContested
+);
 
 fn history_state(state: &str) -> &'static str {
     match state {
@@ -145,19 +160,22 @@ fn history_state(state: &str) -> &'static str {
         "terminated" => "terminated",
         "linked" => "linked",
         "unlinked" => "unlinked",
+        "enrolled" => "enrolled",
+        "recovery-held" => "recovery-held",
+        "contested" => "contested",
         _ => "recorded",
     }
 }
 
 /// The durable idempotency key of one subject action: scoped to the membership and action,
 /// so no other person's key can replay or conflict with it.
-fn subject_operation_key(anchor: &SubjectSessionAnchor, action: &str, presented: &str) -> String {
+fn subject_operation_key(
+    membership: &ratahq_identity::domain::MembershipId,
+    action: &str,
+    presented: &str,
+) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(
-        format!(
-            "ratahq:subject-operation:v1:{}:{action}:{presented}",
-            anchor.membership
-        )
-        .as_bytes(),
+        format!("ratahq:subject-operation:v1:{membership}:{action}:{presented}").as_bytes(),
     ))
 }
 
@@ -181,9 +199,28 @@ impl ReadCore {
         idempotency_key: &str,
         target: Option<String>,
     ) -> Result<PreparedConsumerOperation<SubjectActionCommand>, ServiceError> {
+        self.prepare_subject_membership_action(
+            &anchor.membership,
+            kind,
+            action.as_token(),
+            idempotency_key,
+            target,
+        )
+    }
+
+    /// Prepare one subject action of `membership` (by internal id; the command and history
+    /// carry its handle only).
+    pub(crate) fn prepare_subject_membership_action(
+        &self,
+        membership_id: &ratahq_identity::domain::MembershipId,
+        kind: &'static str,
+        purpose: &str,
+        idempotency_key: &str,
+        target: Option<String>,
+    ) -> Result<PreparedConsumerOperation<SubjectActionCommand>, ServiceError> {
         let membership = self
             .identity()
-            .membership(&anchor.membership)
+            .membership(membership_id)
             .ok_or_else(subject_refused)?;
         let command = SubjectActionCommand {
             action: kind.to_owned(),
@@ -199,10 +236,10 @@ impl ReadCore {
             tenant_id: membership.tenant.to_string(),
             environment: "subject".to_owned(),
             audience: "subject".to_owned(),
-            purpose: action.as_token().to_owned(),
+            purpose: purpose.to_owned(),
             scope: "subject".to_owned(),
         };
-        let key = subject_operation_key(anchor, kind, idempotency_key);
+        let key = subject_operation_key(membership_id, kind, idempotency_key);
         let intent = ConsumerOperationIntent::new(workload, kind, &key, fingerprint(&command)?);
         Ok(PreparedConsumerOperation {
             command,
@@ -355,6 +392,108 @@ impl RataHqService {
             state: "unlinked".to_owned(),
         };
         store_view(self, intent, now, now, result)
+    }
+}
+
+impl RataHqService {
+    /// Enrol (or replace) the session's membership's recovery codes (fresh `recovery-codes`
+    /// step-up). Only keyed verifiers are kept; the caller shows the material once.
+    pub(crate) fn subject_enroll_recovery_codes_operation(
+        &mut self,
+        prepared: PreparedConsumerOperation<SubjectActionCommand>,
+        anchor: &SubjectSessionAnchor,
+        material: &ratahq_identity::recovery::RecoveryCodeMaterial,
+        now: u64,
+    ) -> Result<OperationView<SubjectRecoveryCodesResult>, ServiceError> {
+        let PreparedConsumerOperation { intent, .. } = prepared;
+        self.client_authority_mut().observe_service_time(now)?;
+        let cap = self
+            .identity()
+            .stepped_up_capability_from_anchor(anchor, StepUpAction::RecoveryCodes, now)
+            .map_err(subject_action_refusal)?;
+        self.subject_enroll_recovery_codes(&cap, material, now)
+            .map_err(subject_action_refusal)?;
+        let (application, membership_handle, _) = self.subject_result_parts(anchor)?;
+        let result = SubjectRecoveryCodesResult {
+            operation_id: intent.operation_id.clone(),
+            application,
+            membership_handle,
+            state: "enrolled".to_owned(),
+        };
+        store_view(self, intent, now, now, result)
+    }
+
+    /// Begin recovery from a presented code: returns the receipt, the code-origin session
+    /// anchor and the quarantine end. Every refusal collapses.
+    pub(crate) fn subject_begin_recovery_operation(
+        &mut self,
+        prepared: PreparedConsumerOperation<SubjectActionCommand>,
+        code: &str,
+        now: u64,
+    ) -> Result<
+        (
+            OperationView<SubjectRecoveryBegunResult>,
+            SubjectSessionAnchor,
+            u64,
+        ),
+        ServiceError,
+    > {
+        let PreparedConsumerOperation { intent, .. } = prepared;
+        self.client_authority_mut().observe_service_time(now)?;
+        let cap = self
+            .subject_begin_recovery_with_code(code, now)
+            .map_err(|_| subject_refused())?;
+        let anchor = self
+            .identity()
+            .session_anchor(&cap)
+            .map_err(|_| subject_refused())?;
+        let quarantine_until = self
+            .identity()
+            .recovery_status(&cap)
+            .map(|status| status.quarantine_until)
+            .ok_or_else(subject_refused)?;
+        let (application, membership_handle, _) = self.subject_result_parts(&anchor)?;
+        let result = SubjectRecoveryBegunResult {
+            operation_id: intent.operation_id.clone(),
+            application,
+            membership_handle,
+            state: "recovery-held".to_owned(),
+        };
+        let view = store_view(self, intent, now, now, result)?;
+        Ok((view, anchor, quarantine_until))
+    }
+
+    /// Contest the person's pending recovery from a provider-login session.
+    pub(crate) fn subject_contest_recovery_operation(
+        &mut self,
+        prepared: PreparedConsumerOperation<SubjectActionCommand>,
+        anchor: &SubjectSessionAnchor,
+        now: u64,
+    ) -> Result<OperationView<SubjectRecoveryContestedResult>, ServiceError> {
+        let PreparedConsumerOperation { intent, .. } = prepared;
+        self.client_authority_mut().observe_service_time(now)?;
+        let cap = self
+            .identity()
+            .capability_from_anchor(anchor)
+            .map_err(|_| subject_refused())?;
+        self.subject_contest_recovery(&cap, now)
+            .map_err(|_| crate::consumer::nothing_to_contest())?;
+        let (application, membership_handle, _) = self.subject_result_parts(anchor)?;
+        let result = SubjectRecoveryContestedResult {
+            operation_id: intent.operation_id.clone(),
+            application,
+            membership_handle,
+            state: "contested".to_owned(),
+        };
+        store_view(self, intent, now, now, result)
+    }
+}
+
+/// No pending, uncontested recovery in its quarantine is there to contest.
+pub(crate) fn nothing_to_contest() -> ServiceError {
+    ServiceError::ConsumerRefused {
+        code: "not-found",
+        detail: "no pending recovery to contest".to_owned(),
     }
 }
 

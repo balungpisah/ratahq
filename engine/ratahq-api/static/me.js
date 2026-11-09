@@ -81,6 +81,22 @@
     return value;
   }
 
+  $("me-recover").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const code = $("me-recovery-code").value.trim();
+    $("me-recovery-code").value = "";
+    const response = await fetch("/api/v1/subject/recovery/attempts", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ application: coordinates().application, code }),
+    });
+    say(response.ok
+      ? "Recovery has begun. An adjudicator can complete it after the waiting period."
+      : "That recovery code could not be used.");
+    await refresh();
+  });
+
   $("me-route").addEventListener("submit", (event) => {
     event.preventDefault();
     begin("/api/v1/subject/login", coordinates(), {});
@@ -210,6 +226,22 @@
   }
 
   $("me-link").addEventListener("click", () => stepUp("link"));
+  $("me-codes").addEventListener("click", async () => {
+    if (!steppedUpFor("recovery-codes")) {
+      stepUp("recovery-codes");
+      return;
+    }
+    const answer = await act("/api/v1/subject/recovery-codes", null);
+    const list = $("me-codes-list");
+    list.replaceChildren();
+    for (const code of (answer && answer.result && answer.result.codes) || []) {
+      list.append(text("li", code));
+    }
+  });
+  $("me-contest").addEventListener("click", () => {
+    confirm("Stopping this recovery means it can never complete. Do this only if you did not start it.", () =>
+      act("/api/v1/subject/recovery/contest", null));
+  });
   $("me-link-continue").addEventListener("click", () => {
     begin("/api/v1/subject/bindings/link", { route: route() }, { "x-csrf-token": session.csrf_token });
   });
@@ -231,7 +263,7 @@
   });
 
   function hideAll() {
-    for (const id of ["me-session", "me-logout", "me-record-panel", "me-signins-panel", "me-leave-panel", "me-departure-panel"]) {
+    for (const id of ["me-session", "me-logout", "me-record-panel", "me-signins-panel", "me-leave-panel", "me-departure-panel", "me-recovery-panel", "me-codes-panel"]) {
       $(id).hidden = true;
     }
   }
@@ -257,6 +289,17 @@
     $("me-signins-panel").hidden = !ordinary;
     $("me-leave-panel").hidden = !ordinary;
     $("me-departure-panel").hidden = session.class !== "departure";
+    $("me-codes-panel").hidden = !ordinary;
+    if (session.recovery) {
+      const until = new Date(session.recovery.quarantine_until_unix_seconds * 1000).toISOString();
+      $("me-recovery-text").textContent = session.recovery.contested
+        ? "A recovery of your account was stopped."
+        : `A recovery of your account is waiting until ${until}.`;
+      $("me-contest").hidden = session.recovery.contested || session.recovery_code_session === true;
+      $("me-recovery-panel").hidden = false;
+    } else {
+      $("me-recovery-panel").hidden = true;
+    }
     $("me-link-continue").hidden = !steppedUpFor("link");
     if (ordinary || session.class === "rights-recovery") {
       const record = await fetch("/api/v1/subject/record", { credentials: "same-origin" });

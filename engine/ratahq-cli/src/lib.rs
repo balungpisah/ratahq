@@ -38,6 +38,11 @@ use ratahq_engine::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 
+mod commands;
+use commands::Command;
+
+type Flags = BTreeMap<&'static str, String>;
+
 /// Exit code for a successful run.
 pub const EXIT_SUCCESS: i32 = 0;
 /// Exit code for an engine or domain refusal.
@@ -145,22 +150,24 @@ fn dispatch<R: Read>(args: &[String], stdin: &mut R) -> Result<String, Failure> 
         return Ok(USAGE.to_owned());
     };
     let rest = &args[1..];
+    let command = Command::parse(command)
+        .ok_or_else(|| Failure::Usage(format!("unknown command {command}")))?;
+    if command == Command::Help
+        && let Some(extra) = rest.first()
+    {
+        return Err(Failure::Usage(format!("help takes no arguments: {extra}")));
+    }
+    let flags = parse_flags(rest, command.flags())?;
     let mut inputs = Inputs::new(stdin);
-    match command.as_str() {
-        "help" => {
-            if let Some(extra) = rest.first() {
-                return Err(Failure::Usage(format!("help takes no arguments: {extra}")));
-            }
-            Ok(USAGE.to_owned())
-        }
-        "roster-dispositions" => roster_dispositions(rest, &mut inputs),
-        "manifest" => manifest(rest, &mut inputs),
-        "attribute" => attribute_command(rest, &mut inputs),
-        "scores" => scores(rest, &mut inputs),
-        "revoke" => revoke(rest, &mut inputs),
-        "residue" => residue(rest, &mut inputs),
-        "verify-manifest" => verify_manifest(rest, &mut inputs),
-        other => Err(Failure::Usage(format!("unknown command {other}"))),
+    match command {
+        Command::Help => Ok(USAGE.to_owned()),
+        Command::RosterDispositions => roster_dispositions(&flags, &mut inputs),
+        Command::Manifest => manifest(&flags, &mut inputs),
+        Command::Attribute => attribute_command(&flags, &mut inputs),
+        Command::Scores => scores(&flags, &mut inputs),
+        Command::Revoke => revoke(&flags, &mut inputs),
+        Command::Residue => residue(&flags, &mut inputs),
+        Command::VerifyManifest => verify_manifest(&flags, &mut inputs),
     }
 }
 
@@ -169,21 +176,19 @@ fn dispatch<R: Read>(args: &[String], stdin: &mut R) -> Result<String, Failure> 
 // Artifact commands may invoke binding verification before intact bookkeeping derivation.
 
 fn roster_dispositions<R: Read>(
-    args: &[String],
+    flags: &Flags,
     inputs: &mut Inputs<'_, R>,
 ) -> Result<String, Failure> {
-    let flags = parse_flags(args, &["roster", "subjects"])?;
-    let roster_path = require(&flags, "roster")?;
-    let subjects = subject_list(require(&flags, "subjects")?)?;
+    let roster_path = require(flags, "roster")?;
+    let subjects = subject_list(require(flags, "subjects")?)?;
     let roster: FirstPartyControlRoster = inputs.read_json(roster_path)?;
     let set: ControlDispositionSet = roster.dispositions(&subjects)?;
     emit(&set)
 }
 
-fn manifest<R: Read>(args: &[String], inputs: &mut Inputs<'_, R>) -> Result<String, Failure> {
-    let flags = parse_flags(args, &["snapshot", "roster"])?;
-    let snapshot_path = require(&flags, "snapshot")?;
-    let roster_path = require(&flags, "roster")?;
+fn manifest<R: Read>(flags: &Flags, inputs: &mut Inputs<'_, R>) -> Result<String, Failure> {
+    let snapshot_path = require(flags, "snapshot")?;
+    let roster_path = require(flags, "roster")?;
     let snapshot: ObservationSnapshot = inputs.read_json(snapshot_path)?;
     let roster: FirstPartyControlRoster = inputs.read_json(roster_path)?;
     let manifest: MechanismManifest = snapshot.to_mechanism_manifest(&roster)?;
@@ -191,11 +196,10 @@ fn manifest<R: Read>(args: &[String], inputs: &mut Inputs<'_, R>) -> Result<Stri
 }
 
 fn attribute_command<R: Read>(
-    args: &[String],
+    flags: &Flags,
     inputs: &mut Inputs<'_, R>,
 ) -> Result<String, Failure> {
-    let flags = parse_flags(args, &["artifact", "manifest"])?;
-    let artifact: ExecutionArtifact = inputs.read_json(require(&flags, "artifact")?)?;
+    let artifact: ExecutionArtifact = inputs.read_json(require(flags, "artifact")?)?;
     let manifest_binding =
         manifest_binding(&artifact, flags.get("manifest").map(String::as_str), inputs)?;
     let attribution: AttributionSet = attribute(&artifact)?;
@@ -207,9 +211,8 @@ fn attribute_command<R: Read>(
     })
 }
 
-fn scores<R: Read>(args: &[String], inputs: &mut Inputs<'_, R>) -> Result<String, Failure> {
-    let flags = parse_flags(args, &["artifact", "manifest"])?;
-    let artifact: ExecutionArtifact = inputs.read_json(require(&flags, "artifact")?)?;
+fn scores<R: Read>(flags: &Flags, inputs: &mut Inputs<'_, R>) -> Result<String, Failure> {
+    let artifact: ExecutionArtifact = inputs.read_json(require(flags, "artifact")?)?;
     let manifest_binding =
         manifest_binding(&artifact, flags.get("manifest").map(String::as_str), inputs)?;
     let scores: AnchorRelativeScores = anchor_relative_scores(&artifact)?;
@@ -221,30 +224,24 @@ fn scores<R: Read>(args: &[String], inputs: &mut Inputs<'_, R>) -> Result<String
     })
 }
 
-fn revoke<R: Read>(args: &[String], inputs: &mut Inputs<'_, R>) -> Result<String, Failure> {
-    let flags = parse_flags(args, &["snapshot", "subject"])?;
-    let snapshot_path = require(&flags, "snapshot")?;
-    let subject = SubjectId::new(require(&flags, "subject")?)?;
+fn revoke<R: Read>(flags: &Flags, inputs: &mut Inputs<'_, R>) -> Result<String, Failure> {
+    let snapshot_path = require(flags, "snapshot")?;
+    let subject = SubjectId::new(require(flags, "subject")?)?;
     let snapshot: ObservationSnapshot = inputs.read_json(snapshot_path)?;
     let revoked = revoke_anchor(&snapshot, &subject)?;
     emit(&revoked)
 }
 
-fn residue<R: Read>(args: &[String], inputs: &mut Inputs<'_, R>) -> Result<String, Failure> {
-    let flags = parse_flags(args, &["artifact", "group"])?;
-    let artifact_path = require(&flags, "artifact")?;
-    let group = require(&flags, "group")?.to_owned();
+fn residue<R: Read>(flags: &Flags, inputs: &mut Inputs<'_, R>) -> Result<String, Failure> {
+    let artifact_path = require(flags, "artifact")?;
+    let group = require(flags, "group")?.to_owned();
     let artifact: ExecutionArtifact = inputs.read_json(artifact_path)?;
     verify_residue_free(&artifact, &group)?;
     emit(&ResidueReport { residue_free: true })
 }
 
-fn verify_manifest<R: Read>(
-    args: &[String],
-    inputs: &mut Inputs<'_, R>,
-) -> Result<String, Failure> {
-    let flags = parse_flags(args, &["manifest"])?;
-    let manifest: MechanismManifest = inputs.read_json(require(&flags, "manifest")?)?;
+fn verify_manifest<R: Read>(flags: &Flags, inputs: &mut Inputs<'_, R>) -> Result<String, Failure> {
+    let manifest: MechanismManifest = inputs.read_json(require(flags, "manifest")?)?;
     manifest.verify_digest()?;
     emit(&DigestReport {
         mechanism_sha256: manifest.mechanism_sha256,

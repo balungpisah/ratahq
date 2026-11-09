@@ -14,6 +14,8 @@ Read [`engine/Cargo.toml`](../engine/Cargo.toml) for the member list, then
 each crate's `src/lib.rs` top comment for its contract. The load-bearing
 boundaries:
 
+- `ratahq-identifiers` — the dependency-free canonical identifier byte grammar;
+  domain crates retain their own identifier types and error vocabulary
 - `ratahq-tenancy` — owns `TenantId`, `ApplicationId`, and `PolicyVersion`, plus
   the tenant/application registry every other crate consumes
 - `ratahq-identity` — the key register; every authenticated fact flows through
@@ -23,9 +25,13 @@ boundaries:
 - `ratahq-api` — HTTP surface, typed `problem+json`, idempotency + replay
   enforcement, persistence wiring
 - `ratahq-contract` — the dependency-light wire contract: the closed problem
-  registry and the identifier/idempotency/history/verifying-key grammars that
+  registry, business-event vocabulary and identifier/idempotency/history/verifying-key grammars that
   the API, service, shell, and consumer client all enforce; the API depends on
   it, never on the consumer client
+- `ratahq-consumer-client` — public client types with private assertion, workload,
+  management and identity operation modules. Shared endpoint builders own path
+  encoding and request validation; each authentication flow retains its own
+  token-exchange and retry policy
 - `ratahq-shell` — browser-facing BFF; holds workload credentials, never the
   other way round; the operator console adds gated `/operator/*` reads
   ([its README](../engine/ratahq-shell/README.md))
@@ -43,7 +49,16 @@ boundaries:
   and `EvidenceV2Store`; engine artifacts and the global journal are the separate
   `EngineArtifactStore` capability, bounded explicitly where needed. Both adapters
   implement all four. Each method belongs to one domain trait; concrete adapter
-  callers import the trait they use. Shared adapter conformance suites live in
+  callers import the trait they use. Contribution, service-state/history and
+  evidence contracts have matching private modules in the reference adapter,
+  behind the existing root exports and one shared state, mutex and journal.
+  The PostgreSQL adapter keeps transaction orchestration separate from its
+  transaction-bound projection updater. Current runtime database capabilities
+  live in its `permissions.json`; the deployment SQL is regenerated with
+  `python3 scripts/generate_postgres_capabilities.py --write` and checked for drift.
+  The generator's `--sql` mode shares only table/function capabilities with test
+  setup; database and schema access policy remains with each environment.
+  Shared adapter conformance suites live in
   `ratahq_store::conformance`, compiled only under `cfg(test)` or the non-default
   `conformance` feature. The sealed service state is one composite (format 10)
   of four raw components bound by a single length-prefixed signature over their

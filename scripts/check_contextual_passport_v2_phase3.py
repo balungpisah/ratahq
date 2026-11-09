@@ -31,6 +31,12 @@ import sys
 from pathlib import Path
 
 from _gate_common import repo_root
+from generate_postgres_capabilities import (
+    check_template,
+    load_manifest,
+    manifest_function_signatures,
+    manifest_table_privileges,
+)
 
 REPO = repo_root()
 ENGINE = REPO / "engine"
@@ -87,14 +93,19 @@ POSTGRES_REQUIRED_TESTS = (
     "runtime_readiness_requires_primary_writable_and_least_privilege_dml",
 )
 
-# The exact privileges the evidence tables need. Mirrors the Postgres adapter's actual
-# statements; the readiness matrix in the adapter is the source and the other sites mirror it.
+# Independent Phase 3 evidence requirements. The manifest owns grant generation; this gate
+# checks that those generated capabilities still satisfy the approved evidence boundary.
 EVIDENCE_TABLES = {
     "evidence_records": {"SELECT", "INSERT", "UPDATE"},
     "evidence_transitions": {"SELECT", "INSERT"},
     "evidence_deliveries": {"SELECT", "INSERT"},
     "continuity_rosters": {"SELECT", "INSERT", "UPDATE", "DELETE"},
 }
+
+PRIVILEGE_MANIFEST = ENGINE / "ratahq-store-postgres" / "permissions.json"
+LEAST_PRIVILEGE_TEMPLATE = REPO / "deploy" / "sql" / "least-privilege.sql.example"
+PROCESS_GATE = REPO / "scripts" / "production-consumer" / "process-journey.sh"
+READINESS_TEST = ENGINE / "ratahq-store-postgres" / "tests" / "postgres_semantics.rs"
 
 SUMMARY_RE = re.compile(
     r"test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
@@ -201,63 +212,60 @@ def grants_in_sql(text: str) -> dict[str, set[str]]:
     return found
 
 
-def matrix_in_adapter(text: str) -> dict[str, set[str]]:
-    block = re.search(
-        r"const REQUIRED_TABLE_PRIVILEGES: &\[\(&str, &\[&str\]\)\] = &\[(.*?)\n\];",
-        text,
-        flags=re.DOTALL,
-    )
-    if not block:
-        return {}
-    found: dict[str, set[str]] = {}
-    for match in re.finditer(r'\(\s*"(\w+)",\s*&\[([^\]]*)\]', block.group(1)):
-        found[match.group(1)] = set(re.findall(r'"([A-Z]+)"', match.group(2)))
-    return found
-
-
 def check_boundary() -> int:
-    adapter_src = (
-        (ENGINE / "ratahq-store-postgres" / "src" / "lib.rs").read_text(encoding="utf-8")
-        + "\n"
-        + (ENGINE / "ratahq-store-postgres" / "src" / "connection.rs").read_text(encoding="utf-8")
-    )
-    adapter = matrix_in_adapter(adapter_src)
-    template = grants_in_sql(
-        (REPO / "deploy" / "sql" / "least-privilege.sql.example").read_text(encoding="utf-8")
-    )
-    journey = grants_in_sql(
-        (REPO / "scripts" / "production-consumer" / "process-journey.sh").read_text(
-            encoding="utf-8"
-        )
-    )
-    readiness = (
-        ENGINE / "ratahq-store-postgres" / "tests" / "postgres_semantics.rs"
-    ).read_text(encoding="utf-8")
+    try:
+        manifest = load_manifest(PRIVILEGE_MANIFEST)
+    except ValueError as error:
+        return fail(str(error))
+    expected_tables = manifest_table_privileges(manifest)
+    template_text = LEAST_PRIVILEGE_TEMPLATE.read_text(encoding="utf-8")
+    template = grants_in_sql(template_text)
+    process_text = PROCESS_GATE.read_text(encoding="utf-8")
+    readiness = READINESS_TEST.read_text(encoding="utf-8")
     problems: list[str] = []
-    for table, expected in EVIDENCE_TABLES.items():
-        for site, found in (
-            ("readiness matrix", adapter),
-            ("deployment template", template),
-            ("process gate", journey),
-        ):
-            actual = found.get(table)
-            if actual != expected:
-                problems.append(
-                    f"{site}: {table} grants {sorted(actual or [])}, expected {sorted(expected)}"
-                )
-        expected_grant = ", ".join(
-            p for p in ("SELECT", "INSERT", "UPDATE", "DELETE") if p in expected
+    try:
+        check_template(LEAST_PRIVILEGE_TEMPLATE, PRIVILEGE_MANIFEST)
+    except (OSError, ValueError) as error:
+        problems.append(str(error))
+    for table, expected in expected_tables.items():
+        actual = template.get(table)
+        if actual != expected:
+            problems.append(
+                f"deployment template: {table} grants {sorted(actual or [])}, expected {sorted(expected)}"
+            )
+    ledger = manifest["migration_ledger"]
+    if template.get(ledger["name"]) != set(ledger["privileges"]):
+        problems.append(
+            f"deployment template: {ledger['name']} grants "
+            f"{sorted(template.get(ledger['name']) or [])}, expected {sorted(set(ledger['privileges']))}"
         )
-        if f'{expected_grant} ON \\"{{schema}}\\".{table} TO' not in readiness:
-            problems.append(f"readiness test does not grant exactly {expected_grant} on {table}")
-        for privilege in sorted(expected):
-            if f'("{table}", "{privilege}")' not in readiness:
-                problems.append(f"readiness test does not prove {privilege} on {table} is required")
+    for signature in manifest_function_signatures(manifest):
+        if signature not in template_text:
+            problems.append(f"deployment template does not grant manifest function {signature}")
+    if ('scripts/generate_postgres_capabilities.py" --sql' not in process_text
+            or '--file=- < "$WORK_DIR/runtime-capabilities.sql"' not in process_text):
+        problems.append("process gate does not apply the manifest-generated runtime capabilities")
+    if "--variable ratahq_schema=public" not in process_text:
+        problems.append("process gate does not bind the least-privilege schema variable")
+    if "--variable ratahq_runtime_role=" not in process_text:
+        problems.append("process gate does not bind the least-privilege runtime role variable")
+    if 'include_str!("../permissions.json")' not in readiness:
+        problems.append("readiness test does not consume permissions.json")
+    if "least_privilege_grants" not in readiness:
+        problems.append("readiness test has no manifest-backed grant setup")
+    for table, approved in EVIDENCE_TABLES.items():
+        if expected_tables.get(table) != approved:
+            problems.append(
+                f"manifest: {table} grants {sorted(expected_tables.get(table, set()))}, "
+                f"expected approved evidence privileges {sorted(approved)}"
+            )
+        if table not in readiness:
+            problems.append(f"readiness test does not mention evidence table {table}")
     if problems:
         for problem in problems:
             print(f"ERROR: {problem}", file=sys.stderr)
         return fail("least-privilege boundary sites disagree")
-    print("least-privilege boundary: readiness matrix, deployment template, process gate and readiness test agree on all four 0005 tables")
+    print("least-privilege boundary: manifest, deployment template, process gate and readiness test agree on all current capabilities")
     print("CPV2_PHASE3_BOUNDARY_OK")
     return 0
 

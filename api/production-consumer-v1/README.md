@@ -41,9 +41,10 @@ the idempotency window. A new `case` id must be opaque: it appears in tenant man
 so an id that carries the subject id as whole `-`/`_`/`.`/`:`-separated tokens
 (case-insensitive) is refused as `400 malformed-request`. `compromise` is narrowing only:
 control becomes `compromised`, every membership is suspended and every binding quarantined. A
-second compromise of a compromised person is `422 identity-transition-refused`. Recovery is not
-exposed: it must begin with the subject's own authenticated ceremony, which does not exist yet,
-so a compromised person stays fenced.
+second compromise of a compromised person is `422 identity-transition-refused`. Recovery must
+begin with the subject's own recovery code through `/subject/recovery/attempts`. An adjudicator
+may only complete that recovery after its quarantine and other P4 checks described below;
+there is no adjudicator recovery-begin route.
 
 Merge and split need dual control (`/api/v1/management/identity/{merge,split}-proposals`, then
 `…/{proposal_id}` and its `approve`, `withdraw` and `refuse`). One adjudicator files a proposal
@@ -180,6 +181,32 @@ departure session steps up again with the account that left.
   person, marked `confidential: true`; they stay hidden from other platforms. It names no other
   person (no actor, witness or affected party), carries no canonical id, and is not journaled.
   Filing a contest from `/me` is not offered yet.
+
+Recovery (P4). From an ordinary session with a `recovery-codes` step-up,
+`POST /subject/recovery-codes` (`x-csrf-token`, `Idempotency-Key`) enrols ten codes
+(`rc1_<lookup>_<secret>`, 128-bit secrets) and shows them in that response only; RataHQ keeps
+only keyed verifiers, an exact replay omits the codes, and enrolling again replaces the set.
+`POST /subject/recovery/attempts` (`{application, code}`, public, no provider account needed)
+begins recovery: using any code consumes every code set of the person, control becomes
+`recovery-held`, every session of the person is revoked, a 72 h quarantine starts, and the
+response sets a recovery-code session (`rights-recovery`, 30 min, read-only). Attempts are
+limited per client address and per membership, and every refusal — a malformed, unknown,
+consumed or wrong code, a wrong application, an exhausted budget — is the same
+`401 invalid-token`. During the quarantine every session of the person shows `recovery` in
+`GET /subject/session`, and any sign-in through a still-working provider account can
+`POST /subject/recovery/contest` (`x-csrf-token`, `Idempotency-Key`): the recovery then never
+completes and control returns to what it was. An identity adjudicator completes it through
+`POST /management/identity/persons/{subject}/recovery/complete` (adjudication body,
+`Idempotency-Key`) only after the quarantine (`409 subject-recovery-quarantine-active`), only
+uncontested (`409 subject-recovery-contested`) and never as the adjudicator who recorded the
+compromise it answers (`409 identity-recovery-adjudicator-conflict`). Completion revives no
+terminal membership, reactivates nothing and resolves no case: a person whose bindings a
+compromise quarantined links a new provider account (a new first-binding invitation) and signs
+in normally once an adjudicator reactivates the suspended membership. History records
+`subject-recovery-codes-enrolled`, `subject-recovery-begun`, `subject-recovery-contested` by
+handle and `identity-recovery-completed` without any canonical id. RataHQ has no delivery
+channel, so the card's "old and new channels receive actionable notice" is not met; notice is
+in-band only.
 
 Contribution claims enter through `/contribution/typed-claims` as a platform-neutral flat signal
 wire and complete fifteen-field envelope. `signal_type` is the submitting platform's bounded,
