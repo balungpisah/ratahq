@@ -70,13 +70,26 @@ One module in the service maps authenticated ledger records (from the tenant's d
 | Ledger record | Engine input |
 | --- | --- |
 | Assessment, meaning `observation`, lifecycle active | atom `activity-attested`, polarity from direction, source = actor, target = subject, dependency = upstream fact |
-| …the same assessment with a terminal resolution that **corroborates** | atom class raised to `outcome-verified`; one corroborated judgement record for the actor |
-| …with a terminal resolution that **contradicts** | no functional atom (counted as excluded: contradicted); one contradicted judgement record for the actor |
+| …the same assessment with **counting** resolutions that all corroborate | atom class raised to `outcome-verified`; one corroborated judgement record for the actor |
+| …with counting resolutions that all **contradict** | no functional atom (counted as excluded: contradicted); one contradicted judgement record for the actor |
+| …with counting resolutions of mixed bearing | unverified: stays `activity-attested`, no judgement record (counted: verification-contested) |
 | Assessment, meaning `inferred-capability` or `collaboration-willingness` | atom `vouch` |
 | Portable claim | atom `vouch`, favourable |
 | Typed interaction event | atom `interaction`, favourable |
 | Safety report, boundary action | not an input (restricted purpose / personal); counted as excluded |
 | Disputed, corrected, withdrawn, revoked, erased records | not an input; disputed ones are counted and reported separately |
+
+**Who may verify (amended 2026-11-10 after independent review).** Verification is governance, like
+anchors. A resolution *counts* only when its actor is one of the release's **verifiers** (when the
+release names none, its anchors), is neither the assessment's author nor its subject nor in the
+control group of either, and the outcome it names is active, in the same application and context,
+about the same subject as the assessment, and — if it names an assessment — names this one.
+`inconclusive` resolutions and resolutions by anyone else have no effect on trust. Without this rule
+the assessed member, or any account with no weight, could refute an honest report and debit its
+author.
+
+Evidence sources must be currently admitted members of the application; a departed member's records
+are excluded and counted, and that member is never named in an explanation.
 
 Members and control come from the governor-authenticated continuity roster: an established entry
 gives the budget key and class; anything else is `unknown` (may be a target, never a source).
@@ -91,7 +104,8 @@ grant that the passport projection already uses.
 
 Trust is computed for an (application, area) only when the tenant's governor has signed a release:
 `ratahq-trust-release/1` — tenant, application, context id, the full `TrustParameterSet`, the anchor
-list (membership handle, anchor group, raw weight), effective and expiry times. It lives in the
+list (membership handle, anchor group, raw weight), the optional verifier list (membership handles
+whose resolutions count; the anchors when absent), effective and expiry times. It lives in the
 contextual evidence catalog beside the reliability parameter sets and room policies, is verified
 with the same governor keys, and is admitted at start. No release, an expired release, or an anchor
 that is not an active established member → the route answers with the typed abstention
@@ -125,6 +139,14 @@ never merged into one number with it.
 PostgreSQL: onboard a platform, provision members, sign a release, submit assessments, an outcome
 and a resolution through the public route, then read a community and a personal opinion and compare
 every number with the engine run offline (`ratahq-cli trust`) on the same inputs.
+
+**What the answers reveal about the roster (known, accepted for one tenant).** One person or
+controller has one budget, so answers depend on the tenant's continuity roster, and a platform can
+infer facts of its own tenant's roster from them (for example that two members share a control
+group). The roster is signed by that tenant's own governor. Nothing about another tenant can be
+inferred. This is revisited before evidence from other platforms enters a graph.
+
+`disputed_excluded` counts disputed records about the answer's subject only.
 
 ## 6. Not in the foundation (hardening list)
 
