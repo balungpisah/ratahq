@@ -117,18 +117,39 @@ defmodule RatahqConsumerTest do
   end
 
   test "assertion uses RFC 8032 Ed25519 signing (deterministic test vector)" do
-    # RFC 8032 Test 1: empty message
+    # RFC 8032 section 7.1, TEST 1: the seed, its public key, and the signature of the empty
+    # message.
     seed = Base.decode16!("9D61B19DEFFD5A60BA844AF492EC2CC44449C5697B326919703BAC031CAE7F60")
+
+    rfc_public =
+      Base.decode16!("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+        case: :lower
+      )
+
+    rfc_empty_signature =
+      Base.decode16!(
+        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155" <>
+          "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+        case: :lower
+      )
+
     {:ok, credentials} = Credentials.new("c", "k", seed)
+    assert credentials.public_key == rfc_public
 
-    assert Base.encode16(credentials.public_key, case: :lower) ==
-             "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    # The SDK's credential key reproduces the RFC signature of the empty message.
+    assert :crypto.sign(:eddsa, :none, "", [credentials.private_key, :ed25519]) ==
+             rfc_empty_signature
 
-    signature = :crypto.sign(:eddsa, :none, "", [credentials.private_key, :ed25519])
-
-    assert Base.encode16(signature, case: :lower) ==
-             "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155" <>
-               "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+    # The SDK's own assertion is pure Ed25519 under that key: exactly the signature an
+    # RFC 8032 signer derives from the vector seed for the assertion's signing input, and
+    # valid under the vector's public key.
+    assertion = Assertion.sign(credentials, "https://ratahq.internal/api/v1/token", 1_790_000_000)
+    [header64, payload64, signature64] = String.split(assertion, ".")
+    signing_input = header64 <> "." <> payload64
+    signature = Base.url_decode64!(signature64, padding: false)
+    {_public, vector_private} = :crypto.generate_key(:eddsa, :ed25519, seed)
+    assert signature == :crypto.sign(:eddsa, :none, signing_input, [vector_private, :ed25519])
+    assert :crypto.verify(:eddsa, :none, signing_input, signature, [rfc_public, :ed25519])
   end
 
   test "each assertion carries a fresh jti" do

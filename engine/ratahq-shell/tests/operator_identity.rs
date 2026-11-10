@@ -4,6 +4,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod support;
+
 use std::{
     net::SocketAddr,
     sync::{Arc, Mutex},
@@ -21,7 +23,7 @@ use axum::{
 use ratahq_consumer_client::Credential;
 use ratahq_shell::{
     app::{ShellState, build_router},
-    config::{AdjudicatorCredential, DemoRoutes, ShellConfig, TrustedProxy},
+    config::{AdjudicatorCredential, DemoRoutes, ShellConfig, ShellConfigBuilder},
 };
 use serde_json::{Value, json};
 
@@ -75,12 +77,7 @@ fn record(upstream: &Upstream, label: String, headers: &HeaderMap, body: &Bytes)
 }
 
 fn problem(status: StatusCode, code: &str) -> Response {
-    (
-        status,
-        [("content-type", "application/problem+json")],
-        Json(json!({"code": code, "detail": "upstream refusal"})),
-    )
-        .into_response()
+    support::problem(status, code, "upstream refusal")
 }
 
 async fn person(
@@ -231,31 +228,23 @@ async fn spawn_upstream(upstream: Upstream) -> String {
     format!("http://{addr}")
 }
 
-fn config(origin: &str) -> ShellConfig {
-    let credential = Credential::generate("client-management", "key-management").unwrap();
-    let public = credential.public().unwrap();
-    ShellConfig {
-        listen: "127.0.0.1:0".parse().unwrap(),
-        base_url: origin.to_owned(),
-        token_audience: "https://ratahq.internal/api/v1/token".to_owned(),
-        credential,
-        client_id: public.client_id,
-        key_id: public.key_id,
-        management_base_url: Some(origin.to_owned()),
-        operator_token: Some(TOKEN.as_bytes().to_vec()),
-        http_timeout: Duration::from_secs(3),
-        oidc: None,
-    }
+fn config(origin: &str) -> ShellConfigBuilder {
+    ShellConfig::builder(
+        origin,
+        "https://ratahq.internal/api/v1/token",
+        Credential::generate("client-management", "key-management").unwrap(),
+    )
+    .management(origin, TOKEN.as_bytes().to_vec())
+    .http_timeout(Duration::from_secs(3))
+    .demo_routes(DemoRoutes::Disabled)
 }
 
 async fn spawn_shell(origin: &str, adjudicator: Option<Credential>) -> (String, ShellState) {
-    let state = ShellState::from_config_adjudicated(
-        &config(origin),
-        DemoRoutes::Disabled,
-        TrustedProxy::None,
-        adjudicator,
-    )
-    .unwrap();
+    let mut config = config(origin);
+    if let Some(adjudicator) = adjudicator {
+        config = config.adjudicator(adjudicator);
+    }
+    let state = ShellState::new(config.build().unwrap()).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
     let serve_state = state.clone();
@@ -647,25 +636,26 @@ async fn identity_writes_validate_bodies_and_map_upstream_errors() {
 #[tokio::test]
 async fn the_adjudicator_credential_must_be_distinct_and_needs_the_operator_role() {
     let origin = "http://127.0.0.1:9";
-    let management = config(origin);
     // Reusing the management credential is refused.
-    let same = ShellState::from_config_adjudicated(
-        &management,
-        DemoRoutes::Disabled,
-        TrustedProxy::None,
-        Some(management.credential.clone()),
-    );
+    let management = Credential::generate("client-management", "key-management").unwrap();
+    let same = ShellConfig::builder(
+        origin,
+        "https://ratahq.internal/api/v1/token",
+        management.clone(),
+    )
+    .management(origin, TOKEN.as_bytes().to_vec())
+    .demo_routes(DemoRoutes::Disabled)
+    .adjudicator(management)
+    .build();
     assert!(same.is_err());
     // An adjudicator credential without the operator role is refused.
-    let mut no_role = config(origin);
-    no_role.management_base_url = None;
-    no_role.operator_token = None;
-    let without = ShellState::from_config_adjudicated(
-        &no_role,
-        DemoRoutes::Disabled,
-        TrustedProxy::None,
-        Some(Credential::generate(ADJUDICATOR, "key-local-adjudicator").unwrap()),
-    );
+    let without = ShellConfig::builder(
+        origin,
+        "https://ratahq.internal/api/v1/token",
+        Credential::generate("client-management", "key-management").unwrap(),
+    )
+    .adjudicator(Credential::generate(ADJUDICATOR, "key-local-adjudicator").unwrap())
+    .build();
     assert!(without.is_err());
 }
 
@@ -818,31 +808,103 @@ async fn the_journal_never_records_a_case_id_that_embeds_a_named_subject() {
 }
 
 /// The console offers no Check action for identity journal entries: the shell's operation
-/// lookup reads with the management credential, which never sees adjudicator receipts.
+/// lookup reads with the management credential, which never sees adjudicator receipts. The
+/// whole console script runs (with the shared modules it loads) against a stub DOM, renders a
+/// journal, and the rendered rows are inspected.
 #[test]
 fn the_console_offers_no_operation_check_for_identity_entries() {
-    let script = include_str!("../static/operator.js");
-    let start = script
-        .find("function operationCheckable(op) {")
-        .expect("guard exists");
-    let end = start + script[start..].find("\n}\n").expect("guard ends") + 3;
-    let guard = &script[start..end];
-    assert!(script.contains("if (!operationCheckable(op)) return \"\";"));
-    let program = format!(
-        "{guard}\nconst cases = [\
-          [{{ action: 'identity-case-open', operation_id: 'x' }}, false],\
-          [{{ action: 'identity-merge-approve', operation_id: 'x' }}, false],\
-          [{{ action: 'client-lifecycle', operation_id: 'x' }}, true],\
-          [{{ action: 'onboard', operation_id: 'x' }}, true],\
-          [{{ operation_id: 'x' }}, true],\
-          [{{ action: 'onboard' }}, false],\
-        ];\
-        for (const [op, expected] of cases) {{ if (operationCheckable(op) !== expected) {{ console.error(JSON.stringify(op)); process.exit(1); }} }}\
-        console.log('GUARD_OK');"
-    );
+    let script = r#"
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import vm from "node:vm";
+
+const staticDir = process.argv[1];
+class FakeNode {
+  constructor(tag) {
+    Object.assign(this, {
+      tag, children: [], attributes: {}, dataset: {}, style: {}, files: [],
+      hidden: false, disabled: false, checked: false, value: "", textContent: "", className: "",
+      classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+    });
+  }
+  addEventListener() {}
+  removeEventListener() {}
+  appendChild(child) { this.children.push(child); return child; }
+  append(...children) { this.children.push(...children); }
+  prepend(...children) { this.children.unshift(...children); }
+  replaceChildren(...children) { this.children = children; }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  getAttribute(name) { return this.attributes[name] ?? null; }
+  removeAttribute(name) { delete this.attributes[name]; }
+  querySelector() { return null; }
+  querySelectorAll() { return []; }
+  closest() { return null; }
+}
+// Any element method the console calls that the stub does not model is a harmless no-op.
+const element = (tag) => new Proxy(new FakeNode(tag), {
+  get(target, name) {
+    if (name in target || typeof name === "symbol") return target[name];
+    return () => {};
+  },
+});
+const elements = new Map();
+const documentStub = {
+  hidden: false,
+  body: element("body"),
+  getElementById(id) {
+    if (!elements.has(id)) elements.set(id, element("div"));
+    return elements.get(id);
+  },
+  createElement: element,
+  querySelectorAll() { return []; },
+  addEventListener() {},
+};
+const notFound = JSON.stringify({ type: "about:blank", title: "Not Found", status: 404, code: "not-found", detail: "absent", request_id: "rqh-1" });
+const sandbox = {
+  console,
+  document: documentStub,
+  Node: FakeNode,
+  crypto: { getRandomValues(array) { return array.fill(7); } },
+  setInterval() { return 0; },
+  clearInterval() {},
+  setTimeout() { return 0; },
+  clearTimeout() {},
+  fetch: async () => ({
+    ok: false,
+    status: 404,
+    headers: { get: (name) => (name === "content-type" ? "application/problem+json" : null) },
+    text: async () => notFound,
+  }),
+};
+sandbox.window = sandbox;
+vm.createContext(sandbox);
+for (const file of ["crypto.js", "ui.js", "operator.js"]) {
+  vm.runInContext(readFileSync(join(staticDir, file), "utf8"), sandbox, { filename: file });
+}
+await new Promise((resolve) => setImmediate(resolve));
+
+const operations = [
+  { action: "identity-case-open", operation_id: "a".repeat(64) },
+  { action: "identity-merge-approve", operation_id: "b".repeat(64) },
+  { action: "client-lifecycle", operation_id: "c".repeat(64) },
+  { action: "onboard", operation_id: "d".repeat(64) },
+  { operation_id: "e".repeat(64) },
+  { action: "onboard" },
+].map((op, index) => ({ submitted_at_unix_ms: 1790000000000 + index, outcome: "accepted", ...op }));
+sandbox.renderedOperations = operations;
+vm.runInContext("state.operations = { operations: renderedOperations, capacity: 100 }; renderOperations();", sandbox);
+
+const find = (node, tag) => (node.tag === tag ? [node] : node.children.flatMap((child) => find(child, tag)));
+const body = documentStub.getElementById("operations-body");
+const rows = find(body, "tbody").flatMap((tbody) => tbody.children);
+const checks = rows.map((row) => find(row, "button").some((button) => button.textContent === "Check"));
+console.log(JSON.stringify({ rows: rows.length, checks }));
+"#;
     let output = std::process::Command::new("node")
+        .arg("--input-type=module")
         .arg("-e")
-        .arg(program)
+        .arg(script)
+        .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("static"))
         .output()
         .expect("node must be on PATH (the gates already require it)");
     assert!(
@@ -850,7 +912,12 @@ fn the_console_offers_no_operation_check_for_identity_entries() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "GUARD_OK");
+    let rendered: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        rendered,
+        json!({"rows": 6, "checks": [false, false, true, true, true, false]}),
+        "identity entries and entries without an operation id offer no Check"
+    );
 }
 
 /// Every registered `identity-*` problem code the API can return reaches the browser with its

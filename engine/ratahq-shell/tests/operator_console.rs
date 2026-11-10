@@ -3,6 +3,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod support;
+
 use std::{
     net::SocketAddr,
     sync::{
@@ -23,6 +25,7 @@ use ratahq_consumer_client::Credential;
 use ratahq_shell::{
     app::{ShellState, build_router},
     config::{DemoRoutes, ShellConfig},
+    console::SAMPLE_TTL,
 };
 
 const TOKEN: &str = "operator-console-secret-token-1234";
@@ -97,10 +100,12 @@ ratahq_http_problems_total{{code=\"invalid-client\"}} 5\n\
 ratahq_http_request_duration_seconds_bucket{{route=\"/api/v1/token\",le=\"0.005\"}} 2\n\
 ratahq_http_request_duration_seconds_bucket{{route=\"/api/v1/token\",le=\"0.01\"}} 10\n\
 ratahq_http_request_duration_seconds_bucket{{route=\"/api/v1/token\",le=\"0.025\"}} 12\n\
+ratahq_http_request_duration_seconds_bucket{{route=\"/api/v1/token\",le=\"1\"}} 12\n\
 ratahq_http_request_duration_seconds_bucket{{route=\"/api/v1/token\",le=\"+Inf\"}} 12\n\
 ratahq_http_request_duration_seconds_sum{{route=\"/api/v1/token\"}} 0.12\n\
 ratahq_http_request_duration_seconds_count{{route=\"/api/v1/token\"}} 12\n\
 ratahq_http_request_duration_seconds_bucket{{route=\"/api/v1/contribution/typed-claims\",le=\"0.1\"}} 31\n\
+ratahq_http_request_duration_seconds_bucket{{route=\"/api/v1/contribution/typed-claims\",le=\"1\"}} 32\n\
 ratahq_http_request_duration_seconds_bucket{{route=\"/api/v1/contribution/typed-claims\",le=\"+Inf\"}} 32\n\
 ratahq_http_request_duration_seconds_sum{{route=\"/api/v1/contribution/typed-claims\"}} 1.6\n\
 ratahq_http_request_duration_seconds_count{{route=\"/api/v1/contribution/typed-claims\"}} 32\n"
@@ -175,15 +180,11 @@ async fn upstream_token() -> Response {
 
 async fn upstream_onboard(body: axum::body::Bytes) -> Response {
     if String::from_utf8_lossy(&body).contains("app-refused") {
-        return (
+        return support::problem(
             StatusCode::UNPROCESSABLE_ENTITY,
-            [("content-type", "application/problem+json")],
-            Json(serde_json::json!({
-                "code": "application-onboarding-closed",
-                "detail": "onboarding closed"
-            })),
-        )
-            .into_response();
+            "application-onboarding-closed",
+            "onboarding closed",
+        );
     }
     (
         StatusCode::OK,
@@ -249,26 +250,18 @@ async fn upstream_lifecycle(
         })
         .unwrap_or(false);
     if !shape_ok {
-        return (
+        return support::problem(
             StatusCode::BAD_REQUEST,
-            [("content-type", "application/problem+json")],
-            Json(serde_json::json!({
-                "code": "malformed-request",
-                "detail": "upstream mock: lifecycle body is not the contract shape"
-            })),
-        )
-            .into_response();
+            "malformed-request",
+            "upstream mock: lifecycle body is not the contract shape",
+        );
     }
     if client_id.contains("client-refused") {
-        return (
+        return support::problem(
             StatusCode::UNPROCESSABLE_ENTITY,
-            [("content-type", "application/problem+json")],
-            Json(serde_json::json!({
-                "code": "client-lifecycle-self-refused",
-                "detail": "lifecycle refused"
-            })),
-        )
-            .into_response();
+            "client-lifecycle-self-refused",
+            "lifecycle refused",
+        );
     }
     let text = String::from_utf8_lossy(&body);
     let action = if text.contains("disable-authority") {
@@ -322,11 +315,7 @@ async fn upstream_registration_list(
 ) -> Response {
     let status = params.get("status").cloned().unwrap_or_default();
     if !["pending", "approved", "refused", "all"].contains(&status.as_str()) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"code": "malformed-request", "detail": "bad status"})),
-        )
-            .into_response();
+        return support::problem(StatusCode::BAD_REQUEST, "malformed-request", "bad status");
     }
     let requests = if status == "pending" && upstream.registration_decided.load(Ordering::SeqCst) {
         Vec::new()
@@ -369,26 +358,18 @@ async fn upstream_registration_decision(
         .get("reason")
         .is_none_or(|reason| reason.is_string() || reason.is_null());
     if !created_ok || !reason_ok || (action != "approve" && action != "refuse") {
-        return (
+        return support::problem(
             StatusCode::BAD_REQUEST,
-            [("content-type", "application/problem+json")],
-            Json(serde_json::json!({
-                "code": "malformed-request",
-                "detail": "upstream mock: decision body is not the contract shape"
-            })),
-        )
-            .into_response();
+            "malformed-request",
+            "upstream mock: decision body is not the contract shape",
+        );
     }
     if action == "refuse" && parsed.get("reason").is_none_or(|reason| reason.is_null()) {
-        return (
+        return support::problem(
             StatusCode::UNPROCESSABLE_ENTITY,
-            [("content-type", "application/problem+json")],
-            Json(serde_json::json!({
-                "code": "registration-decision-invalid",
-                "detail": "a refusal must record a reason"
-            })),
-        )
-            .into_response();
+            "registration-decision-invalid",
+            "a refusal must record a reason",
+        );
     }
     let approved = action == "approve";
     upstream.registration_decided.store(true, Ordering::SeqCst);
@@ -602,22 +583,17 @@ async fn spawn_shell_with(
     } else {
         demo_routes
     };
-    let credential = Credential::generate("client-one", "key-one").unwrap();
-    let public = credential.public().unwrap();
-    let operator_token = management.as_ref().map(|_| TOKEN.as_bytes().to_vec());
-    let config = ShellConfig {
-        listen: "127.0.0.1:0".parse().unwrap(),
+    let mut config = ShellConfig::builder(
         base_url,
-        token_audience: "https://ratahq.internal/api/v1/token".to_owned(),
-        credential,
-        client_id: public.client_id,
-        key_id: public.key_id,
-        management_base_url: management,
-        operator_token,
-        http_timeout: Duration::from_secs(3),
-        oidc: None,
-    };
-    let state = ShellState::from_config_with(&config, demo_routes).unwrap();
+        "https://ratahq.internal/api/v1/token",
+        Credential::generate("client-one", "key-one").unwrap(),
+    )
+    .http_timeout(Duration::from_secs(3))
+    .demo_routes(demo_routes);
+    if let Some(management) = management {
+        config = config.management(management, TOKEN.as_bytes().to_vec());
+    }
+    let state = ShellState::new(config.build().unwrap()).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
     let serve_state = state.clone();
@@ -858,7 +834,8 @@ async fn degraded_upstream_fires_alerts_and_records_transitions() {
         .unwrap();
 
     upstream.degraded.store(true, Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(2_100)).await;
+    // Past the cached sample's lifetime, so the next read samples the degraded upstream.
+    tokio::time::sleep(SAMPLE_TTL + Duration::from_millis(100)).await;
 
     let (_, readiness) = get_json(&shell, "/operator/readiness").await;
     let probes = readiness["probes"].as_array().unwrap();
@@ -1801,7 +1778,14 @@ async fn aborted_callers_never_put_a_second_sample_in_flight() {
         assert!(result.is_err(), "{path} should time out while sampling");
     }
     assert!(started.elapsed() < Duration::from_millis(800));
-    tokio::time::sleep(Duration::from_millis(1_000).saturating_sub(started.elapsed())).await;
+    // The background sample finishes on its own; wait for the upstream to see it complete.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while upstream.metrics_in_flight.load(Ordering::SeqCst) != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the background sample never finished");
     let (status, readiness) = get_json(&shell, "/operator/readiness").await;
     assert_eq!(status, 200);
     assert!(readiness["process"].is_object(), "{readiness}");
@@ -1974,4 +1958,35 @@ async fn registration_refusal_requires_a_reason_and_bad_ids_stay_local() {
     let (status, body) = get_json(&shell, "/operator/registration-requests?status=bogus").await;
     assert_eq!(status, 400, "{body}");
     assert_eq!(body["code"], "malformed-request");
+}
+
+/// Operator and identity writes take a JSON body only: another declared type is `415` before
+/// any upstream call, and nothing is journaled.
+#[tokio::test]
+async fn operator_writes_refuse_a_non_json_content_type() {
+    let (shell, _upstream) = healthy_console().await;
+    let body = serde_json::json!({
+        "application_id": "app-one",
+        "idempotency_key": "abcdefghijklmnopqrstuvwxyz123456",
+    })
+    .to_string();
+    for content_type in [
+        None,
+        Some("text/plain"),
+        Some("application/x-www-form-urlencoded"),
+    ] {
+        let mut request = client()
+            .post(format!("{shell}/operator/applications"))
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .body(body.clone());
+        if let Some(content_type) = content_type {
+            request = request.header("content-type", content_type);
+        }
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), 415, "{content_type:?}");
+        let problem: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(problem["code"], "unsupported-media-type");
+    }
+    let (_, history) = get_json(&shell, "/operator/operations").await;
+    assert_eq!(history["operations"].as_array().unwrap().len(), 0);
 }

@@ -8,33 +8,36 @@
 //! the browser console exchanges it once at `POST /operator/session` for an
 //! `HttpOnly` session cookie and sends the per-session CSRF token on mutations.
 //! A wrong CSRF token is 403 with the closed `access-denied` code.
+//!
+//! The gates are extractors ([`ReadAccess`], [`WriteAccess`]) placed before any path, query or
+//! body extractor, so the role and authentication are decided before any input is parsed.
+
+use std::sync::Arc;
 
 use axum::{
     Json,
-    extract::State,
-    http::{HeaderMap, StatusCode, Uri},
+    extract::{FromRequestParts, State},
+    http::{HeaderMap, StatusCode, Uri, request::Parts},
     response::{IntoResponse, Response},
 };
-use ratahq_contract::{HistoryQueryError, valid_consumer_identifier};
 use serde::Deserialize;
+use serde_json::Value;
 
 use crate::{
-    app::ShellState,
+    app::{OperatorRole, ShellState},
     client_ip::{ClientPeer, client_key},
     config::constant_time_eq,
     console::{
         ACTIVITY_CAPACITY, ManagementRecord, OPERATION_CAPACITY, extract_operation_id,
         extract_state,
     },
-    error::{
-        client_error_response, map_client_error_with_retry, problem_response,
-        problem_response_with_retry,
-    },
+    error::{problem_response, rate_limited},
     extract::{ShellBody, ShellPath, ShellQuery},
     request_id::RequestId,
     session::{
         CSRF_HEADER, MutationAuth, clear_session_cookie, parse_session_cookie, set_session_cookie,
     },
+    wire::{parse_json, read, required_idempotency_key, write},
 };
 
 const DEFAULT_ACTIVITY_LIMIT: usize = 100;
@@ -52,26 +55,6 @@ pub struct OnboardBody {
 struct ActivityQuery {
     after: Option<u64>,
     limit: Option<usize>,
-}
-
-/// Validate the operator history filter before forwarding it. Scope is supplied
-/// exclusively by the authenticated management token; application/client and
-/// tenant selectors are intentionally not accepted from the browser.
-fn valid_history_query(uri: &Uri) -> Result<String, &'static str> {
-    ratahq_contract::validate_management_history_query(uri.query().unwrap_or_default()).map_err(
-        |error| match error {
-            HistoryQueryError::QueryTooLong => "query exceeds the configured limit",
-            HistoryQueryError::DuplicateParameter => "history query parameters must not repeat",
-            HistoryQueryError::InvalidLimit => "history limit must be from 1 through 200",
-            HistoryQueryError::InvalidTimestamp => {
-                "history date must be an unsigned Unix timestamp"
-            }
-            HistoryQueryError::InvalidRange => "history start must not be after history end",
-            HistoryQueryError::InvalidQuery | HistoryQueryError::InvalidCursor => {
-                "history query is not the declared shape"
-            }
-        },
-    )
 }
 
 #[derive(Deserialize)]
@@ -151,18 +134,18 @@ pub(crate) fn gate(
     state: &ShellState,
     headers: &HeaderMap,
     request_id: &RequestId,
-) -> Result<(), Box<Response>> {
-    let Some(expected) = state.operator_token() else {
+) -> Result<Arc<OperatorRole>, Box<Response>> {
+    let Some(role) = state.operator() else {
         return Err(Box::new(role_disabled(request_id)));
     };
-    if check_bearer(headers, expected) {
-        return Ok(());
+    if check_bearer(headers, role.token()) {
+        return Ok(Arc::clone(role));
     }
     let authed = parse_session_cookie(headers).is_some_and(|id| state.sessions().validate(&id));
     if !authed {
         return Err(Box::new(invalid_token(request_id)));
     }
-    Ok(())
+    Ok(Arc::clone(role))
 }
 
 /// The mutation gate: bearer as above, else a live session cookie plus the matching
@@ -172,12 +155,12 @@ pub(crate) fn gate_mutation(
     state: &ShellState,
     headers: &HeaderMap,
     request_id: &RequestId,
-) -> Result<(), Box<Response>> {
-    let Some(expected) = state.operator_token() else {
+) -> Result<Arc<OperatorRole>, Box<Response>> {
+    let Some(role) = state.operator() else {
         return Err(Box::new(role_disabled(request_id)));
     };
-    if check_bearer(headers, expected) {
-        return Ok(());
+    if check_bearer(headers, role.token()) {
+        return Ok(Arc::clone(role));
     }
     let Some(id) = parse_session_cookie(headers) else {
         return Err(Box::new(invalid_token(request_id)));
@@ -190,7 +173,7 @@ pub(crate) fn gate_mutation(
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
     match state.sessions().authorize_mutation(&id, csrf) {
-        MutationAuth::Allowed => Ok(()),
+        MutationAuth::Allowed => Ok(Arc::clone(role)),
         MutationAuth::NoSession => Err(Box::new(invalid_token(request_id))),
         MutationAuth::BadCsrf => Err(Box::new(problem_response(
             StatusCode::FORBIDDEN,
@@ -201,14 +184,50 @@ pub(crate) fn gate_mutation(
     }
 }
 
-pub async fn status(
-    State(state): State<ShellState>,
-    request_id: RequestId,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(refusal) = gate(&state, &headers, &request_id) {
-        return *refusal;
+/// The operator role after the read gate.
+pub struct ReadAccess(pub(crate) Arc<OperatorRole>);
+
+/// The operator role after the mutation gate.
+pub struct WriteAccess(pub(crate) Arc<OperatorRole>);
+
+impl FromRequestParts<ShellState> for ReadAccess {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &ShellState,
+    ) -> Result<Self, Self::Rejection> {
+        let request_id = RequestId::from_extensions(&parts.extensions);
+        gate(state, &parts.headers, &request_id)
+            .map(Self)
+            .map_err(|refusal| *refusal)
     }
+}
+
+impl FromRequestParts<ShellState> for WriteAccess {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &ShellState,
+    ) -> Result<Self, Self::Rejection> {
+        let request_id = RequestId::from_extensions(&parts.extensions);
+        gate_mutation(state, &parts.headers, &request_id)
+            .map(Self)
+            .map_err(|refusal| *refusal)
+    }
+}
+
+fn malformed(request_id: &RequestId, detail: &str) -> Response {
+    problem_response(
+        StatusCode::BAD_REQUEST,
+        "malformed-request",
+        detail.to_owned(),
+        request_id.as_str(),
+    )
+}
+
+pub async fn status(State(state): State<ShellState>, ReadAccess(_): ReadAccess) -> Response {
     let console = state.console();
     let body = serde_json::json!({
         "base_url": state.base_url(),
@@ -223,17 +242,8 @@ pub async fn status(
     (StatusCode::OK, Json(body)).into_response()
 }
 
-pub async fn readiness(
-    State(state): State<ShellState>,
-    request_id: RequestId,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(refusal) = gate(&state, &headers, &request_id) {
-        return *refusal;
-    }
-    let Some(sample) = state.sample().await else {
-        return role_disabled(&request_id);
-    };
+pub async fn readiness(State(state): State<ShellState>, ReadAccess(role): ReadAccess) -> Response {
+    let sample = state.sample(&role).await;
     let (process, process_error) = match &sample.process {
         Ok(metrics) => (
             serde_json::json!({
@@ -246,9 +256,9 @@ pub async fn readiness(
                     "forward": metrics.clock_steps_forward.unwrap_or(0),
                 },
             }),
-            serde_json::Value::Null,
+            Value::Null,
         ),
-        Err(error) => (serde_json::Value::Null, serde_json::json!(error)),
+        Err(error) => (Value::Null, serde_json::json!(error)),
     };
     let console = state.console();
     let body = serde_json::json!({
@@ -265,17 +275,8 @@ pub async fn readiness(
     (StatusCode::OK, Json(body)).into_response()
 }
 
-pub async fn traffic(
-    State(state): State<ShellState>,
-    request_id: RequestId,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(refusal) = gate(&state, &headers, &request_id) {
-        return *refusal;
-    }
-    let Some(sample) = state.sample().await else {
-        return role_disabled(&request_id);
-    };
+pub async fn traffic(State(state): State<ShellState>, ReadAccess(role): ReadAccess) -> Response {
+    let sample = state.sample(&role).await;
     let body = match &sample.process {
         Ok(metrics) => serde_json::json!({
             "observed_at_unix_ms": sample.observed_at_unix_ms,
@@ -297,17 +298,8 @@ pub async fn traffic(
     (StatusCode::OK, Json(body)).into_response()
 }
 
-pub async fn alerts(
-    State(state): State<ShellState>,
-    request_id: RequestId,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(refusal) = gate(&state, &headers, &request_id) {
-        return *refusal;
-    }
-    let Some(sample) = state.sample().await else {
-        return role_disabled(&request_id);
-    };
+pub async fn alerts(State(state): State<ShellState>, ReadAccess(role): ReadAccess) -> Response {
+    let sample = state.sample(&role).await;
     let body = serde_json::json!({
         "observed_at_unix_ms": sample.observed_at_unix_ms,
         "source": "shell-derived",
@@ -320,33 +312,22 @@ pub async fn alerts(
 pub async fn activity(
     State(state): State<ShellState>,
     request_id: RequestId,
-    headers: HeaderMap,
+    ReadAccess(_): ReadAccess,
     uri: Uri,
 ) -> Response {
-    if let Err(refusal) = gate(&state, &headers, &request_id) {
-        return *refusal;
-    }
-    let malformed = |detail: &str| {
-        problem_response(
-            StatusCode::BAD_REQUEST,
-            "malformed-request",
-            detail.to_owned(),
-            request_id.as_str(),
-        )
-    };
     if uri
         .query()
         .is_some_and(|query| query.len() > MAX_QUERY_BYTES)
     {
-        return malformed("query exceeds the configured limit");
+        return malformed(&request_id, "query exceeds the configured limit");
     }
     let Ok(axum::extract::Query(query)) = axum::extract::Query::<ActivityQuery>::try_from_uri(&uri)
     else {
-        return malformed("query is not the declared shape");
+        return malformed(&request_id, "query is not the declared shape");
     };
     let limit = query.limit.unwrap_or(DEFAULT_ACTIVITY_LIMIT);
     if !(1..=ACTIVITY_CAPACITY).contains(&limit) {
-        return malformed("limit must be from 1 through 500");
+        return malformed(&request_id, "limit must be from 1 through 500");
     }
     let console = state.console();
     let (events, latest_seq) = console.activity_page(query.after.unwrap_or(0), limit);
@@ -359,14 +340,7 @@ pub async fn activity(
     (StatusCode::OK, Json(body)).into_response()
 }
 
-pub async fn operations(
-    State(state): State<ShellState>,
-    request_id: RequestId,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(refusal) = gate(&state, &headers, &request_id) {
-        return *refusal;
-    }
+pub async fn operations(State(state): State<ShellState>, ReadAccess(_): ReadAccess) -> Response {
     let body = serde_json::json!({
         "operations": state.console().operations(),
         "capacity": OPERATION_CAPACITY,
@@ -380,37 +354,31 @@ pub async fn operations(
 pub async fn history(
     State(state): State<ShellState>,
     request_id: RequestId,
-    headers: HeaderMap,
+    ReadAccess(role): ReadAccess,
     uri: Uri,
 ) -> Response {
-    if let Err(refusal) = gate(&state, &headers, &request_id) {
-        return *refusal;
-    }
-    let query = match valid_history_query(&uri) {
-        Ok(query) => query,
-        Err(detail) => {
-            return problem_response(
-                StatusCode::BAD_REQUEST,
-                "malformed-request",
-                detail.to_owned(),
-                request_id.as_str(),
-            );
+    let query =
+        match ratahq_contract::validate_management_history_query(uri.query().unwrap_or_default()) {
+            Ok(query) => query,
+            Err(error) => return malformed(&request_id, history_query_detail(error)),
+        };
+    read(&state, &request_id, || {
+        role.management().get_operator_history(&query)
+    })
+    .await
+}
+
+fn history_query_detail(error: ratahq_contract::HistoryQueryError) -> &'static str {
+    use ratahq_contract::HistoryQueryError;
+    match error {
+        HistoryQueryError::QueryTooLong => "query exceeds the configured limit",
+        HistoryQueryError::DuplicateParameter => "history query parameters must not repeat",
+        HistoryQueryError::InvalidLimit => "history limit must be from 1 through 200",
+        HistoryQueryError::InvalidTimestamp => "history date must be an unsigned Unix timestamp",
+        HistoryQueryError::InvalidRange => "history start must not be after history end",
+        HistoryQueryError::InvalidQuery | HistoryQueryError::InvalidCursor => {
+            "history query is not the declared shape"
         }
-    };
-    let Some(mgmt) = state.management_client() else {
-        return role_disabled(&request_id);
-    };
-    let Ok(_permit) = state.try_upstream_permit() else {
-        return problem_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "dependency-unavailable",
-            "upstream request capacity is exhausted".to_owned(),
-            request_id.as_str(),
-        );
-    };
-    match mgmt.get_operator_history(&query).await {
-        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
-        Err(error) => client_error_response(error, request_id.as_str()),
     }
 }
 
@@ -419,35 +387,16 @@ pub async fn history(
 pub async fn history_detail(
     State(state): State<ShellState>,
     request_id: RequestId,
-    headers: HeaderMap,
+    ReadAccess(role): ReadAccess,
     ShellPath(event_id): ShellPath<String>,
 ) -> Response {
-    if let Err(refusal) = gate(&state, &headers, &request_id) {
-        return *refusal;
-    }
     if !ratahq_contract::valid_history_event_id(&event_id) {
-        return problem_response(
-            StatusCode::BAD_REQUEST,
-            "malformed-request",
-            "event_id is invalid".to_owned(),
-            request_id.as_str(),
-        );
+        return malformed(&request_id, "event_id is invalid");
     }
-    let Some(mgmt) = state.management_client() else {
-        return role_disabled(&request_id);
-    };
-    let Ok(_permit) = state.try_upstream_permit() else {
-        return problem_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "dependency-unavailable",
-            "upstream request capacity is exhausted".to_owned(),
-            request_id.as_str(),
-        );
-    };
-    match mgmt.get_operator_history_detail(&event_id).await {
-        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
-        Err(error) => client_error_response(error, request_id.as_str()),
-    }
+    read(&state, &request_id, || {
+        role.management().get_operator_history_detail(&event_id)
+    })
+    .await
 }
 
 /// Return authoritative live client inventory, including registration-approved
@@ -455,136 +404,76 @@ pub async fn history_detail(
 pub async fn clients(
     State(state): State<ShellState>,
     request_id: RequestId,
-    headers: HeaderMap,
+    ReadAccess(role): ReadAccess,
 ) -> Response {
-    if let Err(refusal) = gate(&state, &headers, &request_id) {
-        return *refusal;
-    }
-    let Some(mgmt) = state.management_client() else {
-        return role_disabled(&request_id);
-    };
-    let Ok(_permit) = state.try_upstream_permit() else {
-        return problem_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "dependency-unavailable",
-            "upstream request capacity is exhausted".to_owned(),
-            request_id.as_str(),
-        );
-    };
-    match mgmt.get_operator_clients().await {
-        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
-        Err(error) => client_error_response(error, request_id.as_str()),
-    }
+    read(&state, &request_id, || {
+        role.management().get_operator_clients()
+    })
+    .await
 }
 
 pub async fn onboard(
     State(state): State<ShellState>,
     request_id: RequestId,
     headers: HeaderMap,
+    WriteAccess(role): WriteAccess,
     ShellBody(body): ShellBody,
 ) -> Response {
-    if let Err(refusal) = gate_mutation(&state, &headers, &request_id) {
-        return *refusal;
-    }
-    let Some(mgmt) = state.management_client() else {
-        return role_disabled(&request_id);
+    let parsed = match parse_json::<OnboardBody>(&headers, &body, &request_id) {
+        Ok(parsed) => parsed,
+        Err(refusal) => return *refusal,
     };
-    let parsed: Result<OnboardBody, _> = serde_json::from_slice(&body);
-    let Ok(parsed) = parsed else {
-        return problem_response(
-            StatusCode::BAD_REQUEST,
-            "malformed-request",
-            "request body is not the declared shape".to_owned(),
-            request_id.as_str(),
-        );
+    let key = match required_idempotency_key(parsed.idempotency_key, &request_id) {
+        Ok(key) => key,
+        Err(refusal) => return *refusal,
     };
-    if !crate::config::valid_idempotency_key(&parsed.idempotency_key) {
-        return problem_response(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "idempotency-key-invalid",
-            "idempotency key is invalid".to_owned(),
-            request_id.as_str(),
-        );
-    }
     let console = state.console();
-    let application_id = parsed.application_id.clone();
-    let refuse = |status: StatusCode, code: &str, detail: String, retry_after: Option<u64>| {
-        console.record_onboard(
-            &application_id,
-            status.as_u16(),
-            Some(code.to_owned()),
-            request_id.as_str(),
-            None,
-            None,
-        );
-        problem_response_with_retry(status, code, detail, request_id.as_str(), retry_after)
-    };
-    let Ok(_permit) = state.try_upstream_permit() else {
-        return refuse(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "dependency-unavailable",
-            "upstream request capacity is exhausted".to_owned(),
-            None,
-        );
-    };
-    match mgmt
-        .onboard(&parsed.application_id, Some(&parsed.idempotency_key))
-        .await
-    {
-        Ok(value) => {
+    let application_id = parsed.application_id;
+    write(
+        &state,
+        &request_id,
+        |status, code, value| {
             console.record_onboard(
                 &application_id,
-                StatusCode::OK.as_u16(),
-                None,
+                status.as_u16(),
+                code.map(str::to_owned),
                 request_id.as_str(),
-                extract_operation_id(&value),
-                extract_state(&value),
+                value.and_then(extract_operation_id),
+                value.and_then(extract_state),
             );
-            (StatusCode::OK, Json(value)).into_response()
-        }
-        Err(error) => {
-            let (status, code, detail, retry_after) = map_client_error_with_retry(error);
-            refuse(status, &code, detail, retry_after)
-        }
-    }
+        },
+        || role.management().onboard(&application_id, Some(&key)),
+    )
+    .await
 }
 
+/// Read one management operation, updating the journal entry the lookup resolves.
 pub async fn operation(
     State(state): State<ShellState>,
     request_id: RequestId,
-    headers: HeaderMap,
+    ReadAccess(role): ReadAccess,
     ShellPath(operation_id): ShellPath<String>,
 ) -> Response {
-    if let Err(refusal) = gate(&state, &headers, &request_id) {
-        return *refusal;
-    }
-    let Some(mgmt) = state.management_client() else {
-        return role_disabled(&request_id);
-    };
-    if !crate::config::valid_operation_id(&operation_id) {
-        return problem_response(
-            StatusCode::BAD_REQUEST,
-            "malformed-request",
-            "operation_id must be 64 lowercase hexadecimal characters".to_owned(),
-            request_id.as_str(),
+    if !ratahq_contract::valid_operation_id(&operation_id) {
+        return malformed(
+            &request_id,
+            "operation_id must be 64 lowercase hexadecimal characters",
         );
     }
-    let Ok(_permit) = state.try_upstream_permit() else {
-        return problem_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "dependency-unavailable",
-            "upstream request capacity is exhausted".to_owned(),
-            request_id.as_str(),
-        );
-    };
-    match mgmt.get_management_operation(&operation_id).await {
-        Ok(value) => {
-            state
-                .console()
-                .record_operation_check(&operation_id, extract_state(&value));
-            (StatusCode::OK, Json(value)).into_response()
-        }
-        Err(error) => client_error_response(error, request_id.as_str()),
+    write(
+        &state,
+        &request_id,
+        |_, _, value| record_operation_check(&state, &operation_id, value),
+        || role.management().get_management_operation(&operation_id),
+    )
+    .await
+}
+
+fn record_operation_check(state: &ShellState, operation_id: &str, value: Option<&Value>) {
+    if let Some(value) = value {
+        state
+            .console()
+            .record_operation_check(operation_id, extract_state(value));
     }
 }
 
@@ -595,52 +484,34 @@ pub async fn client_lifecycle(
     State(state): State<ShellState>,
     request_id: RequestId,
     headers: HeaderMap,
+    WriteAccess(role): WriteAccess,
     ShellPath(client_id): ShellPath<String>,
     ShellBody(body): ShellBody,
 ) -> Response {
-    if let Err(refusal) = gate_mutation(&state, &headers, &request_id) {
-        return *refusal;
+    // Checked here, not only by the client: a refused client id must not reach the journal,
+    // which records the operator-typed id as the entry's subject.
+    if !ratahq_contract::valid_consumer_identifier(&client_id) {
+        return malformed(&request_id, "client_id is not canonical");
     }
-    let Some(mgmt) = state.management_client() else {
-        return role_disabled(&request_id);
-    };
-    if !valid_consumer_identifier(&client_id) {
-        return problem_response(
-            StatusCode::BAD_REQUEST,
-            "malformed-request",
-            "client_id is not canonical".to_owned(),
-            request_id.as_str(),
-        );
-    }
-    let parsed: Result<LifecycleSubmission, _> = serde_json::from_slice(&body);
-    let Ok(parsed) = parsed else {
-        return problem_response(
-            StatusCode::BAD_REQUEST,
-            "malformed-request",
-            "request body is not the declared shape".to_owned(),
-            request_id.as_str(),
-        );
-    };
-    let malformed = |detail: &str| {
-        problem_response(
-            StatusCode::BAD_REQUEST,
-            "malformed-request",
-            detail.to_owned(),
-            request_id.as_str(),
-        )
+    let parsed = match parse_json::<LifecycleSubmission>(&headers, &body, &request_id) {
+        Ok(parsed) => parsed,
+        Err(refusal) => return *refusal,
     };
     // The contract nests the action inside epoch expectations; the shell forwards the
-    // exact contract shape after checking identifiers locally for a fast refusal.
+    // exact contract shape after checking the key fields locally for a fast refusal.
     let inner = match parsed.action.as_str() {
         "rotate-key" => {
             let (Some(key_id), Some(verifying_key)) = (parsed.key_id, parsed.verifying_key) else {
-                return malformed("rotate-key needs key_id and verifying_key");
+                return malformed(&request_id, "rotate-key needs key_id and verifying_key");
             };
-            if !valid_consumer_identifier(&key_id) {
-                return malformed("key_id is not canonical");
+            if !ratahq_contract::valid_consumer_identifier(&key_id) {
+                return malformed(&request_id, "key_id is not canonical");
             }
             if !ratahq_contract::valid_verifying_key(&verifying_key) {
-                return malformed("verifying_key must be 43 unpadded base64url characters");
+                return malformed(
+                    &request_id,
+                    "verifying_key must be 43 unpadded base64url characters",
+                );
             }
             serde_json::json!({
                 "action": "rotate-key",
@@ -650,11 +521,16 @@ pub async fn client_lifecycle(
         }
         "disable-authority" => {
             if parsed.key_id.is_some() || parsed.verifying_key.is_some() {
-                return malformed("disable-authority takes no key fields");
+                return malformed(&request_id, "disable-authority takes no key fields");
             }
             serde_json::json!({"action": "disable-authority"})
         }
-        _ => return malformed("action must be rotate-key or disable-authority"),
+        _ => {
+            return malformed(
+                &request_id,
+                "action must be rotate-key or disable-authority",
+            );
+        }
     };
     let forward = serde_json::json!({
         "created_at_unix_seconds": parsed.created_at_unix_seconds,
@@ -663,192 +539,106 @@ pub async fn client_lifecycle(
         "expected_grant_epoch": parsed.expected_grant_epoch,
         "action": inner,
     });
-    let key = parsed.idempotency_key;
-    if !crate::config::valid_idempotency_key(&key) {
-        return problem_response(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "idempotency-key-invalid",
-            "idempotency key is invalid".to_owned(),
-            request_id.as_str(),
-        );
-    }
+    let key = match required_idempotency_key(parsed.idempotency_key, &request_id) {
+        Ok(key) => key,
+        Err(refusal) => return *refusal,
+    };
     let console = state.console();
-    let subject = client_id.clone();
-    let refuse = |status: StatusCode, code: &str, detail: String, retry_after: Option<u64>| {
-        console.record_management(ManagementRecord {
-            action: "client-lifecycle",
-            subject: &subject,
-            request_id_param: None,
-            status: status.as_u16(),
-            code: Some(code.to_owned()),
-            request_id: request_id.as_str(),
-            operation_id: None,
-            last_state: None,
-        });
-        problem_response_with_retry(status, code, detail, request_id.as_str(), retry_after)
-    };
-    let Ok(_permit) = state.try_upstream_permit() else {
-        return refuse(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "dependency-unavailable",
-            "upstream request capacity is exhausted".to_owned(),
-            None,
-        );
-    };
-    match mgmt
-        .manage_client_lifecycle(&client_id, &forward, Some(key.as_str()))
-        .await
-    {
-        Ok(value) => {
+    write(
+        &state,
+        &request_id,
+        |status, code, value| {
             console.record_management(ManagementRecord {
                 action: "client-lifecycle",
-                subject: &subject,
+                subject: &client_id,
                 request_id_param: None,
-                status: StatusCode::OK.as_u16(),
-                code: None,
+                status: status.as_u16(),
+                code: code.map(str::to_owned),
                 request_id: request_id.as_str(),
-                operation_id: extract_operation_id(&value),
-                last_state: extract_state(&value),
+                operation_id: value.and_then(extract_operation_id),
+                last_state: value.and_then(extract_state),
             });
-            (StatusCode::OK, Json(value)).into_response()
-        }
-        Err(error) => {
-            let (status, code, detail, retry_after) = map_client_error_with_retry(error);
-            refuse(status, &code, detail, retry_after)
-        }
-    }
+        },
+        || {
+            role.management()
+                .manage_client_lifecycle(&client_id, &forward, Some(key.as_str()))
+        },
+    )
+    .await
 }
 
-/// Read one client-lifecycle operation through the management origin, updating
-/// the journal entry a lookup resolves.
+/// Read one client-lifecycle operation, updating the journal entry the lookup resolves.
 pub async fn lifecycle_operation(
     State(state): State<ShellState>,
     request_id: RequestId,
-    headers: HeaderMap,
+    ReadAccess(role): ReadAccess,
     ShellPath(operation_id): ShellPath<String>,
 ) -> Response {
-    if let Err(refusal) = gate(&state, &headers, &request_id) {
-        return *refusal;
-    }
-    let Some(mgmt) = state.management_client() else {
-        return role_disabled(&request_id);
-    };
-    if !crate::config::valid_operation_id(&operation_id) {
-        return problem_response(
-            StatusCode::BAD_REQUEST,
-            "malformed-request",
-            "operation_id must be 64 lowercase hexadecimal characters".to_owned(),
-            request_id.as_str(),
+    if !ratahq_contract::valid_operation_id(&operation_id) {
+        return malformed(
+            &request_id,
+            "operation_id must be 64 lowercase hexadecimal characters",
         );
     }
-    let Ok(_permit) = state.try_upstream_permit() else {
-        return problem_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "dependency-unavailable",
-            "upstream request capacity is exhausted".to_owned(),
-            request_id.as_str(),
-        );
-    };
-    match mgmt.get_client_lifecycle_operation(&operation_id).await {
-        Ok(value) => {
-            state
-                .console()
-                .record_operation_check(&operation_id, extract_state(&value));
-            (StatusCode::OK, Json(value)).into_response()
-        }
-        Err(error) => client_error_response(error, request_id.as_str()),
-    }
+    write(
+        &state,
+        &request_id,
+        |_, _, value| record_operation_check(&state, &operation_id, value),
+        || {
+            role.management()
+                .get_client_lifecycle_operation(&operation_id)
+        },
+    )
+    .await
 }
 
 /// Read one application's claim through the tenant-bound management authority.
 pub async fn dispute(
     State(state): State<ShellState>,
     request_id: RequestId,
-    headers: HeaderMap,
+    ReadAccess(role): ReadAccess,
     ShellPath((application_id, claim_id)): ShellPath<(String, String)>,
 ) -> Response {
-    if let Err(refusal) = gate(&state, &headers, &request_id) {
-        return *refusal;
-    }
-    let Some(mgmt) = state.management_client() else {
-        return role_disabled(&request_id);
-    };
-    let Ok(_permit) = state.try_upstream_permit() else {
-        return problem_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "dependency-unavailable",
-            "upstream request capacity is exhausted".to_owned(),
-            request_id.as_str(),
-        );
-    };
-    match mgmt
-        .get_management_dispute_state(&application_id, &claim_id)
-        .await
-    {
-        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
-        Err(error) => client_error_response(error, request_id.as_str()),
-    }
+    read(&state, &request_id, || {
+        role.management()
+            .get_management_dispute_state(&application_id, &claim_id)
+    })
+    .await
 }
 
 /// List registration requests in filing order, filtered by decision state.
 pub async fn registration_requests(
     State(state): State<ShellState>,
     request_id: RequestId,
-    headers: HeaderMap,
+    ReadAccess(role): ReadAccess,
     ShellQuery(query): ShellQuery<RegistrationListQuery>,
 ) -> Response {
-    if let Err(refusal) = gate(&state, &headers, &request_id) {
-        return *refusal;
-    }
-    let Some(mgmt) = state.management_client() else {
-        return role_disabled(&request_id);
-    };
     let status = query.status.unwrap_or_else(|| "pending".to_owned());
-    let Ok(_permit) = state.try_upstream_permit() else {
-        return problem_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "dependency-unavailable",
-            "upstream request capacity is exhausted".to_owned(),
-            request_id.as_str(),
-        );
-    };
-    match mgmt.list_registration_requests(&status).await {
-        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
-        Err(error) => client_error_response(error, request_id.as_str()),
-    }
+    read(&state, &request_id, || {
+        role.management().list_registration_requests(&status)
+    })
+    .await
 }
 
 /// Read one registration request and its decision, if any.
 pub async fn registration_request(
     State(state): State<ShellState>,
     request_id: RequestId,
-    headers: HeaderMap,
+    ReadAccess(role): ReadAccess,
     ShellPath(request_id_param): ShellPath<String>,
 ) -> Response {
-    if let Err(refusal) = gate(&state, &headers, &request_id) {
-        return *refusal;
-    }
-    let Some(mgmt) = state.management_client() else {
-        return role_disabled(&request_id);
-    };
-    let Ok(_permit) = state.try_upstream_permit() else {
-        return problem_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "dependency-unavailable",
-            "upstream request capacity is exhausted".to_owned(),
-            request_id.as_str(),
-        );
-    };
-    match mgmt.get_registration_request(&request_id_param).await {
-        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
-        Err(error) => client_error_response(error, request_id.as_str()),
-    }
+    read(&state, &request_id, || {
+        role.management()
+            .get_registration_request(&request_id_param)
+    })
+    .await
 }
 
 pub async fn approve_registration(
     State(state): State<ShellState>,
     request_id: RequestId,
     headers: HeaderMap,
+    WriteAccess(role): WriteAccess,
     ShellPath(request_id_param): ShellPath<String>,
     ShellBody(body): ShellBody,
 ) -> Response {
@@ -856,6 +646,7 @@ pub async fn approve_registration(
         &state,
         &request_id,
         &headers,
+        &role,
         &request_id_param,
         true,
         &body,
@@ -867,6 +658,7 @@ pub async fn refuse_registration(
     State(state): State<ShellState>,
     request_id: RequestId,
     headers: HeaderMap,
+    WriteAccess(role): WriteAccess,
     ShellPath(request_id_param): ShellPath<String>,
     ShellBody(body): ShellBody,
 ) -> Response {
@@ -874,6 +666,7 @@ pub async fn refuse_registration(
         &state,
         &request_id,
         &headers,
+        &role,
         &request_id_param,
         false,
         &body,
@@ -885,91 +678,58 @@ async fn decide_registration(
     state: &ShellState,
     request_id: &RequestId,
     headers: &HeaderMap,
+    role: &OperatorRole,
     request_id_param: &str,
     approve: bool,
     body: &[u8],
 ) -> Response {
-    if let Err(refusal) = gate_mutation(state, headers, request_id) {
-        return *refusal;
-    }
-    let Some(mgmt) = state.management_client() else {
-        return role_disabled(request_id);
+    let parsed = match parse_json::<DecisionBody>(headers, body, request_id) {
+        Ok(parsed) => parsed,
+        Err(refusal) => return *refusal,
     };
-    let parsed: Result<DecisionBody, _> = serde_json::from_slice(body);
-    let Ok(parsed) = parsed else {
-        return problem_response(
-            StatusCode::BAD_REQUEST,
-            "malformed-request",
-            "request body is not the declared shape".to_owned(),
-            request_id.as_str(),
-        );
+    let key = match required_idempotency_key(parsed.idempotency_key, request_id) {
+        Ok(key) => key,
+        Err(refusal) => return *refusal,
     };
-    if !crate::config::valid_idempotency_key(&parsed.idempotency_key) {
-        return problem_response(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "idempotency-key-invalid",
-            "idempotency key is invalid".to_owned(),
-            request_id.as_str(),
-        );
-    }
     let action = if approve {
         "registration-approve"
     } else {
         "registration-refuse"
     };
     let console = state.console();
-    let journal = |status: StatusCode, code: Option<String>, value: Option<&serde_json::Value>| {
-        let subject = value
-            .and_then(|value| value["result"]["application_id"].as_str())
-            .unwrap_or(request_id_param);
-        console.record_management(ManagementRecord {
-            action,
-            subject,
-            request_id_param: Some(request_id_param),
-            status: status.as_u16(),
-            code,
-            request_id: request_id.as_str(),
-            operation_id: value.and_then(extract_operation_id),
-            last_state: value
-                .and_then(|value| value["result"]["decision"].as_str().map(str::to_owned)),
-        });
-    };
-    let Ok(_permit) = state.try_upstream_permit() else {
-        journal(
-            StatusCode::SERVICE_UNAVAILABLE,
-            Some("dependency-unavailable".to_owned()),
-            None,
-        );
-        return problem_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "dependency-unavailable",
-            "upstream request capacity is exhausted".to_owned(),
-            request_id.as_str(),
-        );
-    };
     let upstream = serde_json::json!({
         "created_at_unix_seconds": crate::console::now_unix_ms() / 1000,
         "reason": parsed.reason,
     });
-    match mgmt
-        .decide_registration_request(
-            request_id_param,
-            approve,
-            &upstream,
-            Some(&parsed.idempotency_key),
-        )
-        .await
-    {
-        Ok(value) => {
-            journal(StatusCode::OK, None, Some(&value));
-            (StatusCode::OK, Json(value)).into_response()
-        }
-        Err(error) => {
-            let (status, code, detail, retry_after) = map_client_error_with_retry(error);
-            journal(status, Some(code.clone()), None);
-            problem_response_with_retry(status, &code, detail, request_id.as_str(), retry_after)
-        }
-    }
+    write(
+        state,
+        request_id,
+        |status, code, value| {
+            let subject = value
+                .and_then(|value| value["result"]["application_id"].as_str())
+                .unwrap_or(request_id_param);
+            console.record_management(ManagementRecord {
+                action,
+                subject,
+                request_id_param: Some(request_id_param),
+                status: status.as_u16(),
+                code: code.map(str::to_owned),
+                request_id: request_id.as_str(),
+                operation_id: value.and_then(extract_operation_id),
+                last_state: value
+                    .and_then(|value| value["result"]["decision"].as_str().map(str::to_owned)),
+            });
+        },
+        || {
+            role.management().decide_registration_request(
+                request_id_param,
+                approve,
+                &upstream,
+                Some(&key),
+            )
+        },
+    )
+    .await
 }
 
 /// Exchange the operator secret for a session cookie. Rate-limited per client
@@ -982,31 +742,26 @@ pub async fn login(
     headers: HeaderMap,
     ShellBody(body): ShellBody,
 ) -> Response {
-    let Some(expected) = state.operator_token() else {
+    let Some(role) = state.operator() else {
         return role_disabled(&request_id);
     };
-    let allowed = peer.is_none_or(|addr| {
+    let allowed = peer.map_or(Ok(()), |addr| {
         let key = client_key(addr.ip(), &headers, state.trusted_proxies());
-        state.login_allowed(key)
+        state.login_check(key)
     });
-    if !allowed {
-        return problem_response(
-            StatusCode::TOO_MANY_REQUESTS,
+    if let Err(wait) = allowed {
+        return rate_limited(
             "operation-capacity-exhausted",
-            "login capacity is exhausted".to_owned(),
+            "login capacity is exhausted",
+            wait,
             request_id.as_str(),
         );
     }
-    let parsed: Result<LoginBody, _> = serde_json::from_slice(&body);
-    let Ok(parsed) = parsed else {
-        return problem_response(
-            StatusCode::BAD_REQUEST,
-            "malformed-request",
-            "request body is not the declared shape".to_owned(),
-            request_id.as_str(),
-        );
+    let parsed = match parse_json::<LoginBody>(&headers, &body, &request_id) {
+        Ok(parsed) => parsed,
+        Err(refusal) => return *refusal,
     };
-    if !constant_time_eq(parsed.token.as_bytes(), expected) {
+    if !constant_time_eq(parsed.token.as_bytes(), role.token()) {
         return invalid_token(&request_id);
     }
     let Some((id, csrf)) = state.sessions().create() else {
@@ -1044,7 +799,7 @@ pub async fn get_session(
     request_id: RequestId,
     headers: HeaderMap,
 ) -> Response {
-    if state.operator_token().is_none() {
+    if state.operator().is_none() {
         return role_disabled(&request_id);
     }
     let csrf = parse_session_cookie(&headers).and_then(|id| state.sessions().csrf_token(&id));
@@ -1086,7 +841,7 @@ pub async fn logout(
     request_id: RequestId,
     headers: HeaderMap,
 ) -> Response {
-    if state.operator_token().is_none() {
+    if state.operator().is_none() {
         return role_disabled(&request_id);
     }
     if let Some(id) = parse_session_cookie(&headers) {

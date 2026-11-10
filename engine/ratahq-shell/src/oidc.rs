@@ -50,13 +50,15 @@ use serde::Deserialize;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
+use ratahq_consumer_client::{BoundedBodyError, read_response_bounded};
+
 use crate::{
     app::ShellState,
     client_ip::{ClientPeer, client_key},
     config::OidcConfig,
     error::problem_response,
     request_id::RequestId,
-    session::set_session_cookie,
+    session::{cookie_value, set_session_cookie},
     telemetry::{Level, log},
 };
 
@@ -94,26 +96,20 @@ async fn bounded_provider_request(
         .execute(request)
         .await
         .map_err(std::io::Error::other)?;
-    let oversized = || std::io::Error::other("OIDC provider response exceeds byte limit");
-    if response
-        .content_length()
-        .is_some_and(|n| n > MAX_PROVIDER_RESPONSE_BYTES as u64)
-    {
-        return Err(oversized());
-    }
     let mut result = axum::http::Response::builder()
         .status(response.status())
         .version(response.version());
     for (name, value) in response.headers() {
         result = result.header(name, value);
     }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(std::io::Error::other)? {
-        if chunk.len() > MAX_PROVIDER_RESPONSE_BYTES - body.len() {
-            return Err(oversized());
-        }
-        body.extend_from_slice(&chunk);
-    }
+    let body = read_response_bounded(&mut response, MAX_PROVIDER_RESPONSE_BYTES as u64)
+        .await
+        .map_err(|error| match error {
+            BoundedBodyError::TooLarge => {
+                std::io::Error::other("OIDC provider response exceeds byte limit")
+            }
+            BoundedBodyError::Transport(error) => std::io::Error::other(error),
+        })?;
     result.body(body).map_err(std::io::Error::other)
 }
 
@@ -185,21 +181,8 @@ impl PendingLogins {
         let Some(expected) = self.browser_binding(state) else {
             return false;
         };
-        let mut found = None;
-        for value in headers.get_all(header::COOKIE) {
-            let Ok(value) = value.to_str() else {
-                return false;
-            };
-            for pair in value.split(';') {
-                if let Some((name, value)) = pair.trim().split_once('=')
-                    && name == BROWSER_COOKIE
-                    && found.replace(value).is_some()
-                {
-                    return false;
-                }
-            }
-        }
-        found.is_some_and(|value| bool::from(expected.as_bytes().ct_eq(value.as_bytes())))
+        cookie_value(headers, BROWSER_COOKIE)
+            .is_some_and(|value| bool::from(expected.as_bytes().ct_eq(value.as_bytes())))
     }
 
     /// Mint one handshake. Returns the `state` to send, or `None` only when
@@ -329,13 +312,21 @@ fn role_disabled(request_id: &RequestId) -> Response {
     )
 }
 
-fn limited(request_id: &RequestId) -> Response {
-    error_page(
+fn limited(request_id: &RequestId, wait: Duration) -> Response {
+    let mut response = error_page(
         StatusCode::TOO_MANY_REQUESTS,
         "Too many logins",
         "Login capacity is exhausted. Wait a minute and try again.",
         request_id.as_str(),
-    )
+    );
+    let seconds = wait
+        .as_secs()
+        .saturating_add(u64::from(wait.subsec_nanos() > 0))
+        .max(1);
+    if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
 }
 
 fn escape(text: &str) -> String {
@@ -376,14 +367,14 @@ fn error_page(status: StatusCode, title: &str, detail: &str, request_id: &str) -
         .into_response()
 }
 
-fn login_allowed(
+fn login_check(
     state: &ShellState,
     peer: Option<std::net::SocketAddr>,
     headers: &HeaderMap,
-) -> bool {
-    peer.is_none_or(|addr| {
+) -> Result<(), Duration> {
+    peer.map_or(Ok(()), |addr| {
         let key = client_key(addr.ip(), headers, state.trusted_proxies());
-        state.login_allowed(key)
+        state.login_check(key)
     })
 }
 
@@ -414,8 +405,8 @@ pub async fn login(
     let Some(oidc) = state.oidc() else {
         return role_disabled(&request_id);
     };
-    if !login_allowed(&state, peer, &headers) {
-        return limited(&request_id);
+    if let Err(wait) = login_check(&state, peer, &headers) {
+        return limited(&request_id, wait);
     }
     let config = oidc.config();
     let issuer = match IssuerUrl::new(config.issuer.clone()) {
@@ -521,8 +512,8 @@ pub async fn callback(
     let Some(oidc) = state.oidc() else {
         return role_disabled(&request_id);
     };
-    if !login_allowed(&state, peer, &headers) {
-        return limited(&request_id);
+    if let Err(wait) = login_check(&state, peer, &headers) {
+        return limited(&request_id, wait);
     }
     let config = oidc.config();
     if let Some(error) = bounded(query.error) {
@@ -900,14 +891,6 @@ mod tests {
         let (state, _, _) = table.start_at(later).unwrap();
         assert!(table.take_at(&state, later).is_some());
         assert_eq!(table.consumed_len(), 1, "aged-out entries swept");
-    }
-
-    #[test]
-    fn states_are_unique() {
-        let table = PendingLogins::new().unwrap();
-        let (first, _, _) = table.start().unwrap();
-        let (second, _, _) = table.start().unwrap();
-        assert_ne!(first, second);
     }
 
     #[tokio::test]

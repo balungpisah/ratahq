@@ -207,9 +207,9 @@ pub enum MutationAuth {
     BadCsrf,
 }
 
-/// Strict cookie parse: exactly one `ratahq-operator-session` value across all
-/// `Cookie` headers, non-empty. Anything ambiguous or malformed fails closed.
-pub fn parse_session_cookie(headers: &HeaderMap) -> Option<String> {
+/// Strict cookie parse: exactly one non-empty `name` value across all `Cookie` headers. A
+/// duplicate, a pair without `=`, or a non-text header fails closed.
+pub fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     let mut found: Option<String> = None;
     for value in headers.get_all(axum::http::header::COOKIE) {
         let text = value.to_str().ok()?;
@@ -218,8 +218,8 @@ pub fn parse_session_cookie(headers: &HeaderMap) -> Option<String> {
             if pair.is_empty() {
                 continue;
             }
-            let (name, val) = pair.split_once('=')?;
-            if name.trim() == SESSION_COOKIE {
+            let (candidate, val) = pair.split_once('=')?;
+            if candidate.trim() == name {
                 if found.is_some() {
                     return None;
                 }
@@ -228,6 +228,10 @@ pub fn parse_session_cookie(headers: &HeaderMap) -> Option<String> {
         }
     }
     found.filter(|value| !value.is_empty())
+}
+
+pub fn parse_session_cookie(headers: &HeaderMap) -> Option<String> {
+    cookie_value(headers, SESSION_COOKIE)
 }
 
 pub fn set_session_cookie(session_id: &str) -> Option<HeaderValue> {

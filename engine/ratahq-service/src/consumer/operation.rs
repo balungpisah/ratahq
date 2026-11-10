@@ -259,35 +259,11 @@ pub(super) fn engine_refusal(error: ratahq_engine::EngineError) -> ServiceError 
         EngineError::RosterIncomplete { .. } => "first-party-roster-entry-absent",
         EngineError::DuplicateSubject { .. } => "engine-duplicate-subject",
         EngineError::EmptySubjectSet => "engine-empty-subject-set",
-        EngineError::ArtifactRefused { .. } => "engine-artifact-refused",
-        EngineError::AuthorityPolicyRefused { reason_class, .. } => reason_class,
-        EngineError::AdmissionRefused { reason_class, .. } => match reason_class.as_str() {
-            ratahq_engine::REASON_ADMISSION_NO_ADMISSIBLE_EVIDENCE => {
-                ratahq_engine::REASON_ADMISSION_NO_ADMISSIBLE_EVIDENCE
-            }
-            ratahq_engine::REASON_ADMISSION_POLICY_ABSENT => {
-                ratahq_engine::REASON_ADMISSION_POLICY_ABSENT
-            }
-            ratahq_engine::REASON_ADMISSION_THRESHOLD_UNMET => {
-                ratahq_engine::REASON_ADMISSION_THRESHOLD_UNMET
-            }
-            ratahq_engine::REASON_ADMISSION_VACUOUS_THRESHOLD => {
-                ratahq_engine::REASON_ADMISSION_VACUOUS_THRESHOLD
-            }
-            ratahq_engine::REASON_ADMISSION_AMBIGUOUS_ISSUER => {
-                ratahq_engine::REASON_ADMISSION_AMBIGUOUS_ISSUER
-            }
-            ratahq_engine::REASON_ADMISSION_MALFORMED_KEY => {
-                ratahq_engine::REASON_ADMISSION_MALFORMED_KEY
-            }
-            ratahq_engine::REASON_ADMISSION_POLICY_SUBJECT_MISMATCH => {
-                ratahq_engine::REASON_ADMISSION_POLICY_SUBJECT_MISMATCH
-            }
-            ratahq_engine::REASON_OPERATOR_PRINCIPAL_DISAGREEMENT => {
-                ratahq_engine::REASON_OPERATOR_PRINCIPAL_DISAGREEMENT
-            }
-            _ => "engine-admission-refused",
-        },
+        EngineError::ArtifactRefused { .. } | EngineError::ControlAuthorityRefused { .. } => {
+            "engine-artifact-refused"
+        }
+        EngineError::AuthorityPolicyRefused { reason_class, .. }
+        | EngineError::AdmissionRefused { reason_class, .. } => reason_class.as_str(),
         EngineError::EmptyAnchorSet => "engine-empty-anchor-set",
         EngineError::UnknownAnchorSubject { .. } => "engine-unknown-anchor-subject",
         EngineError::DuplicateAnchorDesignation { .. } => "engine-duplicate-anchor-designation",
@@ -298,16 +274,16 @@ pub(super) fn engine_refusal(error: ratahq_engine::EngineError) -> ServiceError 
         EngineError::ConflictingDuplicateObservation { .. } => {
             "engine-conflicting-duplicate-observation"
         }
-        EngineError::ExclusionAccountingUnbalanced { .. } => {
-            "engine-exclusion-accounting-unbalanced"
-        }
         EngineError::ManifestSerialization { .. } => "engine-manifest-serialization",
         EngineError::ManifestDigestMismatch { .. } => "engine-manifest-digest-mismatch",
+        EngineError::ManifestContentInvalid { .. } => "engine-manifest-content-invalid",
         EngineError::AttributionUnconserved { .. } => "engine-attribution-unconserved",
         EngineError::SubjectNotDesignatedAnchor { .. } => "engine-subject-not-designated-anchor",
         EngineError::LastAnchorRevocation { .. } => "engine-last-anchor-revocation",
         EngineError::RevocationResidue { .. } => "engine-revocation-residue",
-        EngineError::AnchorGroupAbsent { .. } => "engine-anchor-group-absent",
+        EngineError::AnchorGroupAbsent { .. } | EngineError::UnknownAnchorGroup { .. } => {
+            "engine-anchor-group-absent"
+        }
         EngineError::DerivedValueUnencodable { .. } => "engine-derived-value-unencodable",
     };
     ServiceError::ConsumerRefused {

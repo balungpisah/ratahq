@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use ratahq_shell::{
     app::{ShellState, build_router},
-    config::{AdjudicatorCredential, DemoRoutes, ShellConfig, TrustedProxy},
+    config::{ShellConfig, TrustedProxy},
     serve::{ServeLimits, Stopped, serve_bounded},
     telemetry::{Level, log},
 };
@@ -65,33 +65,20 @@ async fn run() -> Result<(), &'static str> {
         eprintln!("ratahq-shell configuration refused: {error}");
         "configuration is invalid"
     })?;
-    let demo_routes = DemoRoutes::from_env().map_err(|error| {
-        eprintln!("ratahq-shell configuration refused: {error}");
-        "configuration is invalid"
-    })?;
-    let trusted_proxy = TrustedProxy::from_env().map_err(|error| {
-        eprintln!("ratahq-shell configuration refused: {error}");
-        "configuration is invalid"
-    })?;
-    let adjudicator = AdjudicatorCredential::from_env().map_err(|error| {
-        eprintln!("ratahq-shell configuration refused: {error}");
-        "configuration is invalid"
-    })?;
-    let identity_enabled = adjudicator.is_some();
-    let trusted_proxy_configured = trusted_proxy != TrustedProxy::None;
-    let listen = config.listen;
-    let limits = ServeLimits::for_upstream_timeout(config.http_timeout);
-    let management_enabled = config.management_base_url.is_some();
+    let listen = config.listen();
+    let limits = ServeLimits::for_upstream_timeout(config.http_timeout());
+    let management_enabled = config.management_enabled();
+    let demo_routes_enabled = config.demo_routes().is_enabled();
+    let identity_enabled = config.adjudicator_enabled();
+    let trusted_proxy = config.trusted_proxy().clone();
     // A named trusted proxy uses initial `ToSocketAddrs` DNS resolution in
     // `TrustedProxies::new`: run only that branch on a blocking thread.
     let state = if matches!(&trusted_proxy, TrustedProxy::Host(_)) {
-        tokio::task::spawn_blocking(move || {
-            ShellState::from_config_adjudicated(&config, demo_routes, trusted_proxy, adjudicator)
-        })
-        .await
-        .map_err(|_| "trusted proxy resolution thread failed")?
+        tokio::task::spawn_blocking(move || ShellState::new(config))
+            .await
+            .map_err(|_| "trusted proxy resolution thread failed")?
     } else {
-        ShellState::from_config_adjudicated(&config, demo_routes, trusted_proxy, adjudicator)
+        ShellState::new(config)
     }
     .map_err(|error| {
         eprintln!("ratahq-shell startup refused: {error}");
@@ -103,11 +90,11 @@ async fn run() -> Result<(), &'static str> {
         &[
             ("version", Value::from(env!("CARGO_PKG_VERSION"))),
             ("management_enabled", Value::from(management_enabled)),
-            ("demo_routes_enabled", Value::from(demo_routes.is_enabled())),
+            ("demo_routes_enabled", Value::from(demo_routes_enabled)),
             ("identity_console_enabled", Value::from(identity_enabled)),
             (
                 "trusted_proxy_configured",
-                Value::from(trusted_proxy_configured),
+                Value::from(trusted_proxy != TrustedProxy::None),
             ),
         ],
     );

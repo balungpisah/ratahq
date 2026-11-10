@@ -545,16 +545,112 @@ fn revoke_prints_the_snapshot_with_only_the_designation_removed() {
 #[test]
 fn residue_reports_a_group_that_survives_nowhere() {
     let fixtures = Fixtures::new("residue-clean");
-    let artifact = fixtures.artifact();
+    let (snapshot, roster) = (fixtures.snapshot(), fixtures.roster());
+    // Revoke person-01's designation and build the revoked world's manifest.
+    let revoked = cli(&["revoke", "--snapshot", &snapshot, "--subject", "person-01"]);
+    let revoked_snapshot = fixtures.write("revoked-snapshot.json", &revoked.json().to_string());
+    let built = cli(&[
+        "manifest",
+        "--snapshot",
+        &revoked_snapshot,
+        "--roster",
+        &roster,
+    ]);
+    let manifest = fixtures.write("revoked-manifest.json", &built.stdout);
+    let digest = built.json()["mechanism_sha256"].clone();
+
+    // An artifact executed from that manifest: person-00 is the only anchor, and the
+    // ex-anchor person-01 is still an ordinary subject with a (zero) terminal.
+    let mut artifact: Value = serde_json::from_str(ARTIFACT).unwrap();
+    artifact["manifest_sha256"] = digest;
+    artifact["anchor_vector"] = json!({ "anchor-group:person-00": "1" });
+    artifact["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "subject": "person-01", "value": "0", "atoms": [] }));
+    let artifact = fixtures.write("revoked-artifact.json", &artifact.to_string());
+
+    // It binds to the revoked manifest, so it is a genuine revoked-world artifact ...
+    let bound = cli(&[
+        "attribute",
+        "--artifact",
+        &artifact,
+        "--manifest",
+        &manifest,
+    ]);
+    assert_eq!(bound.json()["manifest_binding"]["status"], "verified");
+
+    // ... and the revoked group survives nowhere in it.
     let run = cli(&[
         "residue",
         "--artifact",
         &artifact,
         "--group",
-        "anchor-group:person-09",
+        "anchor-group:person-01",
     ]);
     assert_eq!(run.json(), json!({ "residue_free": true }));
     assert_eq!(run.stdout, "{\n  \"residue_free\": true\n}\n");
+
+    // The same audit is not vacuous: before the revocation the group was still there.
+    let before = fixtures.artifact();
+    let unrevoked = cli(&[
+        "residue",
+        "--artifact",
+        &before,
+        "--group",
+        "anchor-group:person-01",
+    ]);
+    assert_eq!(unrevoked.code, EXIT_REFUSED);
+}
+
+#[test]
+fn residue_refuses_a_group_the_artifact_never_heard_of() {
+    let fixtures = Fixtures::new("residue-unknown");
+    let artifact = fixtures.artifact();
+    for group in [
+        "anchor-group:person-09",
+        "anchor-group:person-0",
+        "person-02",
+    ] {
+        let run = cli(&["residue", "--artifact", &artifact, "--group", group]);
+        assert_eq!(run.code, EXIT_REFUSED, "{group}");
+        assert_eq!(run.stdout, "", "{group}");
+        assert_eq!(
+            run.stderr,
+            format!(
+                "refused: {}\n",
+                EngineError::UnknownAnchorGroup {
+                    group: group.to_owned()
+                }
+            ),
+            "{group}"
+        );
+    }
+}
+
+#[test]
+fn verify_manifest_refuses_forged_content_behind_a_resealed_digest() {
+    let fixtures = Fixtures::new("verify-forged");
+    let (snapshot, roster) = (fixtures.snapshot(), fixtures.roster());
+    let built = cli(&["manifest", "--snapshot", &snapshot, "--roster", &roster]);
+    let mut manifest: MechanismManifest = serde_json::from_str(&built.stdout).unwrap();
+    manifest.mechanism.edges[0].affirmative_strength = "1".parse().unwrap();
+    manifest.mechanism_sha256 =
+        ratahq_canonical::sha256_digest(&manifest.mechanism_bytes().unwrap());
+    manifest.verify_digest().unwrap();
+    let path = fixtures.write(
+        "forged.json",
+        &serde_json::to_string_pretty(&manifest).unwrap(),
+    );
+    let run = cli(&["verify-manifest", "--manifest", &path]);
+    assert_eq!(run.code, EXIT_REFUSED);
+    assert_eq!(run.stdout, "");
+    assert!(
+        run.stderr
+            .starts_with("refused: manifest content refused: "),
+        "{}",
+        run.stderr
+    );
 }
 
 #[test]

@@ -16,7 +16,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     net::{IpAddr, Ipv6Addr},
     sync::Mutex,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const MAX_TRACKED_KEYS: usize = 10_000;
@@ -69,12 +69,12 @@ impl RateLimiter {
         }
     }
 
-    /// Returns true when the request may proceed.
-    pub fn allow(&self, ip: IpAddr) -> bool {
-        self.allow_at(ip, Instant::now())
+    /// `Ok` when the request may proceed; otherwise the time until this key's next token.
+    pub fn check(&self, ip: IpAddr) -> Result<(), Duration> {
+        self.check_at(ip, Instant::now())
     }
 
-    fn allow_at(&self, ip: IpAddr, now: Instant) -> bool {
+    fn check_at(&self, ip: IpAddr, now: Instant) -> Result<(), Duration> {
         let key = limit_key(ip);
         let mut guard = self
             .inner
@@ -103,17 +103,21 @@ impl RateLimiter {
         }
         table.recency.insert(touched, key);
         let Some(bucket) = table.buckets.get_mut(&key) else {
-            return false;
+            return Err(Duration::MAX);
         };
         let elapsed = now.saturating_duration_since(bucket.last).as_secs_f64();
         bucket.tokens = (bucket.tokens + elapsed * self.per_second).min(self.burst);
         bucket.last = now;
         if bucket.tokens >= 1.0 {
             bucket.tokens -= 1.0;
-            true
-        } else {
-            false
+            return Ok(());
         }
+        Err(if self.per_second > 0.0 {
+            Duration::try_from_secs_f64((1.0 - bucket.tokens) / self.per_second)
+                .unwrap_or(Duration::MAX)
+        } else {
+            Duration::MAX
+        })
     }
 
     #[cfg(test)]
@@ -141,10 +145,10 @@ mod tests {
     fn burst_then_refuses() {
         let limiter = RateLimiter::new(1.0, 3);
         let ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
-        assert!(limiter.allow(ip));
-        assert!(limiter.allow(ip));
-        assert!(limiter.allow(ip));
-        assert!(!limiter.allow(ip));
+        assert!(limiter.check(ip).is_ok());
+        assert!(limiter.check(ip).is_ok());
+        assert!(limiter.check(ip).is_ok());
+        assert!(limiter.check(ip).is_err());
     }
 
     #[test]
@@ -152,23 +156,27 @@ mod tests {
         let limiter = RateLimiter::new(1.0, 1);
         let a = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
         let b = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-        assert!(limiter.allow(a));
-        assert!(limiter.allow(b));
-        assert!(!limiter.allow(a));
-        assert!(!limiter.allow(b));
+        assert!(limiter.check(a).is_ok());
+        assert!(limiter.check(b).is_ok());
+        assert!(limiter.check(a).is_err());
+        assert!(limiter.check(b).is_err());
     }
 
     #[test]
     fn ipv6_addresses_in_one_slash_64_share_a_bucket() {
         let limiter = RateLimiter::new(0.0, 2);
-        assert!(limiter.allow(v6("2001:db8:1:2::1")));
-        assert!(limiter.allow(v6("2001:db8:1:2:ffff:ffff:ffff:ffff")));
+        assert!(limiter.check(v6("2001:db8:1:2::1")).is_ok());
         assert!(
-            !limiter.allow(v6("2001:db8:1:2:dead:beef::7")),
+            limiter
+                .check(v6("2001:db8:1:2:ffff:ffff:ffff:ffff"))
+                .is_ok()
+        );
+        assert!(
+            limiter.check(v6("2001:db8:1:2:dead:beef::7")).is_err(),
             "a fresh address inside the same /64 got a fresh bucket"
         );
         assert!(
-            limiter.allow(v6("2001:db8:1:3::1")),
+            limiter.check(v6("2001:db8:1:3::1")).is_ok(),
             "the neighbouring /64 is a different client"
         );
         assert_eq!(limiter.tracked(), (2, 2));
@@ -177,10 +185,16 @@ mod tests {
     #[test]
     fn ipv4_mapped_ipv6_is_keyed_as_ipv4() {
         let limiter = RateLimiter::new(0.0, 1);
-        assert!(limiter.allow(v6("::ffff:198.51.100.7")));
-        assert!(!limiter.allow(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7))));
+        assert!(limiter.check(v6("::ffff:198.51.100.7")).is_ok());
         assert!(
-            limiter.allow(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8))),
+            limiter
+                .check(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)))
+                .is_err()
+        );
+        assert!(
+            limiter
+                .check(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8)))
+                .is_ok(),
             "IPv4 is keyed by the full address, not a prefix"
         );
     }
@@ -190,13 +204,17 @@ mod tests {
         let limiter = RateLimiter::with_capacity(0.0, 1, 4);
         let now = Instant::now();
         for n in 0..4_u8 {
-            assert!(limiter.allow_at(IpAddr::V4(Ipv4Addr::new(10, 0, 0, n)), now));
+            assert!(
+                limiter
+                    .check_at(IpAddr::V4(Ipv4Addr::new(10, 0, 0, n)), now)
+                    .is_ok()
+            );
         }
         // Every tracked key is live (idle for zero seconds), yet a new source is served.
         let newcomer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
-        assert!(limiter.allow_at(newcomer, now));
+        assert!(limiter.check_at(newcomer, now).is_ok());
         assert!(
-            !limiter.allow_at(newcomer, now),
+            limiter.check_at(newcomer, now).is_err(),
             "newcomer keeps its bucket"
         );
         assert_eq!(limiter.tracked(), (4, 4));
@@ -207,15 +225,21 @@ mod tests {
         let limiter = RateLimiter::with_capacity(0.0, 1, 3);
         let now = Instant::now();
         let [a, b, c, d] = [1_u8, 2, 3, 4].map(|n| IpAddr::V4(Ipv4Addr::new(10, 0, 0, n)));
-        assert!(limiter.allow_at(a, now));
-        assert!(limiter.allow_at(b, now));
-        assert!(limiter.allow_at(c, now));
+        assert!(limiter.check_at(a, now).is_ok());
+        assert!(limiter.check_at(b, now).is_ok());
+        assert!(limiter.check_at(c, now).is_ok());
         // Touch a (refused, but seen): b is now the least recently seen.
-        assert!(!limiter.allow_at(a, now));
-        assert!(limiter.allow_at(d, now));
-        assert!(!limiter.allow_at(a, now), "a was evicted instead of b");
-        assert!(!limiter.allow_at(c, now), "c was evicted instead of b");
-        assert!(limiter.allow_at(b, now), "b was the one forgotten");
+        assert!(limiter.check_at(a, now).is_err());
+        assert!(limiter.check_at(d, now).is_ok());
+        assert!(
+            limiter.check_at(a, now).is_err(),
+            "a was evicted instead of b"
+        );
+        assert!(
+            limiter.check_at(c, now).is_err(),
+            "c was evicted instead of b"
+        );
+        assert!(limiter.check_at(b, now).is_ok(), "b was the one forgotten");
     }
 
     #[test]
@@ -227,7 +251,7 @@ mod tests {
             } else {
                 IpAddr::V6(Ipv6Addr::from(u128::from(n) << 64))
             };
-            assert!(limiter.allow(ip), "source {n} refused");
+            assert!(limiter.check(ip).is_ok(), "source {n} refused");
         }
         assert_eq!(limiter.tracked(), (64, 64));
     }
@@ -236,8 +260,37 @@ mod tests {
     fn default_capacity_is_bounded() {
         let limiter = RateLimiter::new(1.0, 5);
         for n in 0..(MAX_TRACKED_KEYS as u32 + 500) {
-            limiter.allow(IpAddr::V4(Ipv4Addr::from(n)));
+            let _ = limiter.check(IpAddr::V4(Ipv4Addr::from(n)));
         }
         assert_eq!(limiter.tracked(), (MAX_TRACKED_KEYS, MAX_TRACKED_KEYS));
+    }
+
+    #[test]
+    fn a_refusal_reports_the_time_until_the_next_token() {
+        let limiter = RateLimiter::new(1.0 / 60.0, 2);
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9));
+        let start = Instant::now();
+        assert!(limiter.check_at(ip, start).is_ok());
+        assert!(limiter.check_at(ip, start).is_ok());
+        assert_eq!(limiter.check_at(ip, start), Err(Duration::from_secs(60)));
+        let later = start + Duration::from_secs(15);
+        let wait = limiter.check_at(ip, later).unwrap_err();
+        assert!(
+            wait > Duration::from_millis(44_999) && wait < Duration::from_millis(45_001),
+            "{wait:?}"
+        );
+        assert!(
+            limiter
+                .check_at(ip, start + Duration::from_secs(60))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_limiter_that_never_refills_reports_an_unbounded_wait() {
+        let limiter = RateLimiter::new(0.0, 1);
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 10));
+        assert!(limiter.check(ip).is_ok());
+        assert_eq!(limiter.check(ip), Err(Duration::MAX));
     }
 }

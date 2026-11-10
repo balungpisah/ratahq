@@ -1,6 +1,7 @@
 "use strict";
 
-const { randomHex } = window.ratahqWire;
+const { randomHex, newIdempotencyKey } = window.ratahqWire;
+const { IDEMPOTENCY_KEY, dateToUnixSeconds, todayUTC, createJourney } = window.ratahqUi;
 
 const DEMO = Object.freeze({
   grant: "owner-grant-local-demo",
@@ -81,7 +82,6 @@ const editorState = {
   lastLifecycleTemplate: null,
 };
 
-const IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9_-]{22,128}$/;
 const mutationState = {
   capture: null,
   lifecycle: null,
@@ -94,87 +94,9 @@ const journey = { intent: null, step: "chooser" };
 // only todo/current/done states apply.
 const journeyDone = new Set();
 
-// Keep every rail query behind one helper so the controller degrades to a
-// no-op if this file ever runs without a queryable DOM.
-function journeyNodes(selector) {
-  return typeof document.querySelectorAll === "function" ? [...document.querySelectorAll(selector)] : [];
-}
-
-function updateRail() {
-  for (const button of journeyNodes(".rail-step")) {
-    const key = button.dataset.goto || "";
-    const done = journeyDone.has(key);
-    const current = !done && journey.step === key;
-    button.classList.toggle("is-done", done);
-    button.classList.toggle("is-current", current);
-    button.classList.toggle("is-todo", !done && !current);
-    if (current) button.setAttribute("aria-current", "step");
-    else button.removeAttribute("aria-current");
-    const status = button.querySelector(".rail-step-status");
-    if (status) status.textContent = done ? "✓" : "";
-  }
-  for (const item of journeyNodes(".rail-intent")) {
-    const intent = item.dataset.intent || "";
-    const expanded = intent === journey.intent;
-    item.classList.toggle("is-active", expanded);
-    const header = item.querySelector(".rail-intent-button");
-    if (header) header.setAttribute("aria-expanded", expanded ? "true" : "false");
-    const list = item.querySelector(".rail-steps");
-    if (list) list.hidden = !expanded;
-  }
-}
-
-function showPane(focus = true) {
-  const key = journey.step;
-  let pane = null;
-  for (const section of journeyNodes(".journey-step")) {
-    const active = section.dataset.step === key;
-    section.hidden = !active;
-    if (active) pane = section;
-  }
-  updateRail();
-  if (!pane) return;
-  pane.scrollIntoView({ behavior: "smooth", block: "start" });
-  if (focus) {
-    const heading = pane.querySelector("h2");
-    if (heading && typeof heading.focus === "function") heading.focus();
-  }
-}
-
-function goToStep(intent, key) {
-  if (intent === null || JOURNEY_INTENTS.has(intent)) journey.intent = intent;
-  journey.step = key;
-  showPane();
-}
-
-function selectIntent(intent, focus = true) {
-  if (!JOURNEY_INTENTS.has(intent)) return;
-  journey.intent = intent;
-  const steps = journeyNodes(`.rail-step[data-intent="${intent}"]`).map((button) => button.dataset.goto || "");
-  journey.step = steps.find((key) => !journeyDone.has(key)) || steps[steps.length - 1] || "chooser";
-  showPane(focus);
-}
-
-function markDone(key) {
-  if (journeyDone.has(key)) return;
-  journeyDone.add(key);
-  updateRail();
-}
-
-function wireJourney() {
-  for (const button of journeyNodes(".rail-step")) {
-    button.addEventListener("click", () => goToStep(button.dataset.intent || null, button.dataset.goto || "chooser"));
-  }
-  for (const button of journeyNodes(".rail-intent-button")) {
-    button.addEventListener("click", () => {
-      const intent = button.closest(".rail-intent")?.dataset.intent || "";
-      selectIntent(intent);
-    });
-  }
-  for (const button of journeyNodes("[data-intent-pick]")) {
-    button.addEventListener("click", () => selectIntent(button.dataset.intentPick));
-  }
-}
+const rail = createJourney({ intents: JOURNEY_INTENTS, position: () => journey, done: journeyDone });
+const { updateRail, showPane, goToStep, selectIntent, markDone } = rail;
+const wireJourney = rail.wire;
 
 const exampleNotes = {
   community: "Human expression. A reaction records appreciation with direct vantage; it is testimony, not platform observation.",
@@ -187,10 +109,6 @@ const exampleNotes = {
 
 function freshSuffix() {
   return randomHex(8);
-}
-
-function freshIdempotencyKey() {
-  return randomHex(16);
 }
 
 function commonClaim(suffix, statementTime, period) {
@@ -416,9 +334,9 @@ function prepareMutation(kind, logicalPayload, keyInput, label) {
   }
 
   if (key === "") {
-    key = freshIdempotencyKey();
+    key = newIdempotencyKey();
     keyInput.value = key;
-  } else if (key !== key.trim() || !IDEMPOTENCY_KEY_PATTERN.test(key)) {
+  } else if (key !== key.trim() || !IDEMPOTENCY_KEY.test(key)) {
     showLocalError(label, "Idempotency key must be 22–128 characters of A–Z, a–z, 0–9, - or _.");
     keyInput.focus();
     return null;
@@ -427,7 +345,7 @@ function prepareMutation(kind, logicalPayload, keyInput, label) {
   // The previous key belongs to a different payload. Do not let an unchanged
   // visible key accidentally bind a new body to an old idempotency record.
   if (existing && existing.key === key && existing.fingerprint !== fingerprint) {
-    key = freshIdempotencyKey();
+    key = newIdempotencyKey();
     keyInput.value = key;
   }
 
@@ -475,37 +393,6 @@ function syncPassportPeriod(claim, { force = false } = {}) {
       elements.passportEndDate.value = unixSecondsToUTCDate(elements.passportEnd.value) || "";
     }
   }
-}
-
-function dateToUnixSeconds(value, endOfDay = false) {
-  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
-    return null;
-  }
-  const [year, month, day] = value.split("-").map(Number);
-  const millis = Date.UTC(
-    year,
-    month - 1,
-    day,
-    endOfDay ? 23 : 0,
-    endOfDay ? 59 : 0,
-    endOfDay ? 59 : 0,
-  );
-  const date = new Date(millis);
-  if (
-    date.getUTCFullYear() !== year
-    || date.getUTCMonth() !== month - 1
-    || date.getUTCDate() !== day
-    || !Number.isSafeInteger(millis / 1000)
-  ) {
-    return null;
-  }
-  return millis / 1000;
-}
-
-function todayUTC(offsetDays = 0) {
-  const now = new Date(Date.now());
-  const start = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) + offsetDays * 86_400_000;
-  return new Date(start).toISOString().slice(0, 10);
 }
 
 function unixSecondsToUTCDate(raw) {
@@ -612,35 +499,12 @@ function setOutputControls(requestReady, responseReady) {
   }
 }
 
-function downloadText(filename, text) {
-  const blob = new Blob([text], { type: "application/json;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 0);
-}
-
-async function copyText(text, button) {
-  try {
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-      await navigator.clipboard.writeText(text);
-    } else {
-      const area = document.createElement("textarea");
-      area.value = text;
-      area.setAttribute("readonly", "");
-      area.style.position = "fixed";
-      area.style.opacity = "0";
-      document.body.appendChild(area);
-      area.select();
-      document.execCommand("copy");
-      area.remove();
-    }
+async function copyOutput(text, button) {
+  if (await window.ratahqUi.copyText(text)) {
     const old = button.textContent;
     button.textContent = "Copied";
     setTimeout(() => { button.textContent = old; }, 1200);
-  } catch {
+  } else {
     showInlineResult(elements.captureLocalResult, "error", "Clipboard access was unavailable. Use the focused raw output below.");
   }
 }
@@ -1480,10 +1344,10 @@ elements.passportPrevious.addEventListener("click", () => {
   }, false);
 });
 
-elements.copyRequest?.addEventListener("click", () => copyText(elements.requestOutput.textContent, elements.copyRequest));
-elements.copyResponse?.addEventListener("click", () => copyText(elements.responseOutput.textContent, elements.copyResponse));
-elements.downloadRequest?.addEventListener("click", () => downloadText("ratahq-request.json", elements.requestOutput.textContent));
-elements.downloadResponse?.addEventListener("click", () => downloadText("ratahq-response.json", elements.responseOutput.textContent));
+elements.copyRequest?.addEventListener("click", () => copyOutput(elements.requestOutput.textContent, elements.copyRequest));
+elements.copyResponse?.addEventListener("click", () => copyOutput(elements.responseOutput.textContent, elements.copyResponse));
+elements.downloadRequest?.addEventListener("click", () => window.ratahqUi.downloadText("ratahq-request.json", elements.requestOutput.textContent));
+elements.downloadResponse?.addEventListener("click", () => window.ratahqUi.downloadText("ratahq-response.json", elements.responseOutput.textContent));
 
 initializePassportDateRange();
 loadCaptureExample();

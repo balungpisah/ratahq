@@ -1,7 +1,7 @@
 //! Bounded HTTP/1.1 server loop for the shell.
 //!
-//! Same shape as `ratahq-api`'s `serve_http_bounded` (kept separate: that one lives in the API
-//! binary), plus the per-connection peer address the shell's rate limits key on, a
+//! Same shape as `ratahq-api`'s `serve_http_bounded` (a separate copy until the API side
+//! settles a shared loop), plus the per-connection peer address the shell's rate limits key on, a
 //! whole-request deadline, and a graceful-shutdown deadline:
 //!
 //! - hyper's header-read timer is armed, so a client that trickles headers is dropped.
@@ -353,7 +353,14 @@ mod tests {
         let request = tokio::spawn(async move { exchange(address, GET).await });
         wait_entered(&entered).await;
         shutdown.send(()).unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The loop has seen the shutdown once it drops the listener: a new connection is refused.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while tokio::net::TcpStream::connect(address).await.is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the listener was never closed after shutdown");
         assert!(
             !server.is_finished(),
             "server stopped before the request finished"

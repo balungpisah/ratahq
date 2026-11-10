@@ -5,15 +5,14 @@
 //! the separate adjudicator surface auditable without changing `ConsumerClient`'s public type.
 
 use serde_json::Value;
-use url::Url;
 
-use super::{ConsumerClient, Error, validate_operation_id};
+use crate::{ConsumerClient, Error, endpoints, validate::validate_operation_id};
 
 impl ConsumerClient {
     /// Read one canonical person's identity state. `subject` is the canonical person id, never
     /// a membership handle.
     pub async fn get_identity_person(&self, subject: &str) -> Result<Value, Error> {
-        let url = self.identity_url(&format!("persons/{}", identity_segment(subject)?))?;
+        let url = endpoints::identity_url(&self.origin, &["persons", identity_segment(subject)?])?;
         self.get_with_retry(&url).await
     }
 
@@ -24,10 +23,10 @@ impl ConsumerClient {
         body: &Value,
         idempotency: Option<&str>,
     ) -> Result<Value, Error> {
-        let url = self.identity_url(&format!(
-            "persons/{}/resolution-cases",
-            identity_segment(subject)?
-        ))?;
+        let url = endpoints::identity_url(
+            &self.origin,
+            &["persons", identity_segment(subject)?, "resolution-cases"],
+        )?;
         self.post_url(&url, body, idempotency, None, None).await
     }
 
@@ -39,11 +38,16 @@ impl ConsumerClient {
         body: &Value,
         idempotency: Option<&str>,
     ) -> Result<Value, Error> {
-        let url = self.identity_url(&format!(
-            "persons/{}/resolution-cases/{}/close",
-            identity_segment(subject)?,
-            identity_segment(case)?
-        ))?;
+        let url = endpoints::identity_url(
+            &self.origin,
+            &[
+                "persons",
+                identity_segment(subject)?,
+                "resolution-cases",
+                identity_segment(case)?,
+                "close",
+            ],
+        )?;
         self.post_url(&url, body, idempotency, None, None).await
     }
 
@@ -54,10 +58,10 @@ impl ConsumerClient {
         body: &Value,
         idempotency: Option<&str>,
     ) -> Result<Value, Error> {
-        let url = self.identity_url(&format!(
-            "persons/{}/canonicalize",
-            identity_segment(subject)?
-        ))?;
+        let url = endpoints::identity_url(
+            &self.origin,
+            &["persons", identity_segment(subject)?, "canonicalize"],
+        )?;
         self.post_url(&url, body, idempotency, None, None).await
     }
 
@@ -68,10 +72,10 @@ impl ConsumerClient {
         body: &Value,
         idempotency: Option<&str>,
     ) -> Result<Value, Error> {
-        let url = self.identity_url(&format!(
-            "persons/{}/compromise",
-            identity_segment(subject)?
-        ))?;
+        let url = endpoints::identity_url(
+            &self.origin,
+            &["persons", identity_segment(subject)?, "compromise"],
+        )?;
         self.post_url(&url, body, idempotency, None, None).await
     }
 
@@ -82,7 +86,7 @@ impl ConsumerClient {
         body: &Value,
         idempotency: Option<&str>,
     ) -> Result<Value, Error> {
-        let url = self.identity_url(&format!("{}-proposals", proposal_kind(kind)?))?;
+        let url = endpoints::identity_url(&self.origin, &[proposals(kind)?])?;
         self.post_url(&url, body, idempotency, None, None).await
     }
 
@@ -93,8 +97,7 @@ impl ConsumerClient {
         proposal_id: &str,
     ) -> Result<Value, Error> {
         validate_operation_id(proposal_id)?;
-        let url =
-            self.identity_url(&format!("{}-proposals/{proposal_id}", proposal_kind(kind)?))?;
+        let url = endpoints::identity_url(&self.origin, &[proposals(kind)?, proposal_id])?;
         self.get_with_retry(&url).await
     }
 
@@ -111,22 +114,13 @@ impl ConsumerClient {
         if !matches!(decision, "approve" | "withdraw" | "refuse") {
             return Err(Error::InvalidIdentityCoordinate);
         }
-        let url = self.identity_url(&format!(
-            "{}-proposals/{proposal_id}/{decision}",
-            proposal_kind(kind)?
-        ))?;
+        let url =
+            endpoints::identity_url(&self.origin, &[proposals(kind)?, proposal_id, decision])?;
         self.post_url(&url, body, idempotency, None, None).await
-    }
-
-    fn identity_url(&self, path: &str) -> Result<Url, Error> {
-        self.origin
-            .join(&format!("api/v1/management/identity/{path}"))
-            .map_err(|_| Error::InvalidOrigin)
     }
 }
 
-/// A canonical identity path coordinate (subject or case id). The consumer identifier grammar
-/// has no `/`, `%`, `?` or `#`, so the value is one literal path segment.
+/// A canonical identity path coordinate (subject or case id).
 fn identity_segment(value: &str) -> Result<&str, Error> {
     if ratahq_contract::valid_consumer_identifier(value) {
         Ok(value)
@@ -135,10 +129,11 @@ fn identity_segment(value: &str) -> Result<&str, Error> {
     }
 }
 
-fn proposal_kind(kind: &str) -> Result<&str, Error> {
-    if matches!(kind, "merge" | "split") {
-        Ok(kind)
-    } else {
-        Err(Error::InvalidIdentityCoordinate)
+/// The proposal collection segment for `kind`.
+fn proposals(kind: &str) -> Result<&'static str, Error> {
+    match kind {
+        "merge" => Ok("merge-proposals"),
+        "split" => Ok("split-proposals"),
+        _ => Err(Error::InvalidIdentityCoordinate),
     }
 }

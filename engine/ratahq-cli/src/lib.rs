@@ -43,13 +43,9 @@ use commands::Command;
 
 type Flags = BTreeMap<&'static str, String>;
 
-/// Exit code for a successful run.
 pub const EXIT_SUCCESS: i32 = 0;
-/// Exit code for an engine or domain refusal.
 pub const EXIT_REFUSED: i32 = 1;
-/// Exit code for a usage error: unknown command or flag, or a missing argument.
 pub const EXIT_USAGE: i32 = 2;
-/// Exit code for an I/O or JSON parse failure.
 pub const EXIT_FAULT: i32 = 3;
 
 /// The operator-facing usage text, printed by `help` and alongside any usage error.
@@ -75,8 +71,10 @@ commands:
   attribute            decompose terminals; optionally verify against a supplied manifest
   scores               report scores; optionally verify against a supplied manifest
   revoke               withdraw one anchor designation, printing the revoked snapshot
-  residue              audit an executed artifact for traces of a revoked anchor group
-  verify-manifest      recompute a manifest's digest and compare it to the declared one
+  residue              audit an executed artifact for traces of a revoked anchor group;
+                       a group naming no subject the artifact knows is refused
+  verify-manifest      recompute a manifest's digest, compare it to the declared one,
+                       and check its content against the engine's construction rules
 
 Any <file> may be \"-\" to read that input from stdin; at most one input may do so.
 Artifact outputs always include `manifest_binding.status`: `unverified` without
@@ -243,6 +241,7 @@ fn residue<R: Read>(flags: &Flags, inputs: &mut Inputs<'_, R>) -> Result<String,
 fn verify_manifest<R: Read>(flags: &Flags, inputs: &mut Inputs<'_, R>) -> Result<String, Failure> {
     let manifest: MechanismManifest = inputs.read_json(require(flags, "manifest")?)?;
     manifest.verify_digest()?;
+    manifest.validate_content()?;
     emit(&DigestReport {
         mechanism_sha256: manifest.mechanism_sha256,
     })
@@ -296,14 +295,16 @@ struct ScoresOutput<'a> {
     scores: AnchorRelativeScores,
 }
 
-/// The `residue` verdict. A refusal is the engine's residue error, never a `false` here:
-/// the only honest positive answer is that no trace of the group survives.
+/// The `residue` verdict. A refusal is the engine's residue or unknown-group error, never a
+/// `false` here: the only honest positive answer is that no trace of a group the artifact
+/// knows survives.
 #[derive(Serialize)]
 struct ResidueReport {
     residue_free: bool,
 }
 
-/// The `verify-manifest` verdict: the digest that was recomputed and matched.
+/// The `verify-manifest` verdict: the digest that was recomputed and matched, for content
+/// that passed validation.
 #[derive(Serialize)]
 struct DigestReport {
     mechanism_sha256: String,

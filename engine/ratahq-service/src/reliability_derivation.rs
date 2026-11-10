@@ -838,10 +838,10 @@ fn derive_from_cut(
         Err(ReliabilityDerivationError::ArithmeticUnavailable) => Rational::zero(),
         Err(error) => return Err(error),
     };
-    let local_mean = require_encodable(Rational::new(
-        (raw_favorable + 1) as i64,
-        (resolved + 2) as i64,
-    ))?;
+    let local_mean = require_encodable(
+        Rational::checked_ratio(raw_favorable + 1, resolved + 2)
+            .ok_or(ReliabilityDerivationError::ArithmeticUnavailable)?,
+    )?;
     let continuity_roster_digest = digest_value(roster)?;
     let mut dependency_cluster_digests = units
         .iter()
@@ -1471,11 +1471,8 @@ fn coverage_from_units(
             )
         })
         .count() as u64;
-    let rate = if mature_eligible == 0 {
-        Rational::zero()
-    } else {
-        Rational::new(mature_resolved as i64, mature_eligible as i64)
-    };
+    let rate =
+        Rational::checked_ratio(mature_resolved, mature_eligible).unwrap_or_else(Rational::zero);
     Ok((
         require_encodable(rate)?,
         mature_eligible.saturating_sub(mature_resolved),
@@ -1502,7 +1499,7 @@ fn maximum_terminal_control_share(
         }
     }
     let maximum = sizes.values().copied().max().unwrap_or(0);
-    require_encodable(Rational::new(maximum as i64, resolved as i64))
+    require_encodable(Rational::checked_ratio(maximum, resolved).unwrap_or_else(Rational::zero))
 }
 
 fn validate_parameters(

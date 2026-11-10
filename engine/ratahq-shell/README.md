@@ -131,8 +131,8 @@ limited to 1 MiB and Passport queries to 8 KiB.
   }
   ```
 
-  The shell sends `claim` as the complete upstream request body. It generates a UUID-v4-shaped
-  32-hex idempotency key when omitted and returns the key in the response header.
+  The shell sends `claim` as the complete upstream request body. It generates a 128-bit random
+  idempotency key (32 lowercase hex) when omitted and returns the key in the response header.
 
 - `POST /demo/contribution/lifecycle-events`
 
@@ -307,9 +307,9 @@ aborted.
   recorded only when the operator role is enabled.
 
 All require the operator bearer secret or a live session cookie, and return `404 not-found` when management is disabled. Cookie-authenticated mutations additionally require the session CSRF token as `x-csrf-token` (absent or wrong is 403 `access-denied`); a dead session is 401 `invalid-token` like a wrong bearer secret.
-`GET /operator` (with `/static/operator.js`) is the operator console document; it holds no secret,
-is served even when the role is disabled, and carries the document CSP while `/operator/*` JSON
-keeps the API CSP. Readiness, traffic, and alerts share one upstream sample cached for two
+`GET /operator` (with `/static/operator.js`, `/static/crypto.js` and `/static/ui.js`) is the
+operator console document; it holds no secret, is served only with the operator role (otherwise
+`404 not-found`), and carries the document CSP while `/operator/*` JSON keeps the API CSP. Readiness, traffic, and alerts share one upstream sample cached for two
 seconds, with at most one sample in flight even when callers disconnect mid-sample (the sample
 finishes in the background and is cached); an unauthenticated or wrong-token read never reaches
 upstream. The metrics body is bounded to 1 MiB and only parsed

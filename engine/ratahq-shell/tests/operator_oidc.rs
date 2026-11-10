@@ -329,37 +329,35 @@ async fn spawn_shell_with(issuer: &str, oidc_enabled: bool) -> String {
 }
 
 async fn spawn_shell_full(issuer: &str, oidc_enabled: bool, trusted_proxy: TrustedProxy) -> String {
-    let credential = Credential::generate("client-one", "key-one").unwrap();
-    let public = credential.public().unwrap();
     let mut allowlist = BTreeSet::new();
     allowlist.insert((issuer.to_owned(), SUBJECT.to_owned()));
-    let config = ShellConfig {
-        listen: "127.0.0.1:0".parse().unwrap(),
-        base_url: DEAD_UPSTREAM.to_owned(),
-        token_audience: "https://ratahq.internal/api/v1/token".to_owned(),
-        credential,
-        client_id: public.client_id,
-        key_id: public.key_id,
-        management_base_url: Some(DEAD_UPSTREAM.to_owned()),
-        operator_token: Some(TOKEN.as_bytes().to_vec()),
-        http_timeout: Duration::from_secs(10),
-        oidc: oidc_enabled.then(|| OidcConfig {
+    let named = matches!(&trusted_proxy, TrustedProxy::Host(_));
+    let mut config = ShellConfig::builder(
+        DEAD_UPSTREAM,
+        "https://ratahq.internal/api/v1/token",
+        Credential::generate("client-one", "key-one").unwrap(),
+    )
+    .management(DEAD_UPSTREAM, TOKEN.as_bytes().to_vec())
+    .http_timeout(Duration::from_secs(10))
+    .demo_routes(DemoRoutes::Disabled)
+    .trusted_proxy(trusted_proxy);
+    if oidc_enabled {
+        config = config.oidc(OidcConfig {
             issuer: issuer.to_owned(),
             client_id: CLIENT_ID.to_owned(),
             client_secret: CLIENT_SECRET.to_vec(),
             allowlist,
             redirect_url: REDIRECT.to_owned(),
             proxy_url: None,
-        }),
-    };
-    let state = if matches!(&trusted_proxy, TrustedProxy::Host(_)) {
-        tokio::task::spawn_blocking(move || {
-            ShellState::from_config_full(&config, DemoRoutes::Disabled, trusted_proxy)
-        })
-        .await
-        .unwrap()
+        });
+    }
+    let config = config.build().unwrap();
+    let state = if named {
+        tokio::task::spawn_blocking(move || ShellState::new(config))
+            .await
+            .unwrap()
     } else {
-        ShellState::from_config_full(&config, DemoRoutes::Disabled, trusted_proxy)
+        ShellState::new(config)
     }
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -526,7 +526,7 @@ fn project_from_cut(
             .get(handle)
             .ok_or(RoomModerationProjectionError::ContinuityUnavailable)?;
         let baseline_allocation = baseline
-            .checked_div(&Rational::new(control_sizes[control] as i64, 1))
+            .checked_div(&Rational::from_integer(control_sizes[control]))
             .ok_or(RoomModerationProjectionError::ArithmeticUnavailable)?;
         require_room_encodable(&baseline_allocation)?;
         let snapshot = snapshot_index.get(handle).copied();

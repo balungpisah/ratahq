@@ -1814,10 +1814,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ratahq-canonical"
+version = "0.1.0"
+dependencies = [
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "ratahq-cli"
 version = "0.1.0"
 dependencies = [
  "pretty_assertions",
+ "ratahq-canonical",
  "ratahq-engine",
  "serde",
  "serde_json",
@@ -1859,10 +1867,10 @@ dependencies = [
  "num-rational",
  "num-traits",
  "pretty_assertions",
+ "ratahq-canonical",
  "ratahq-identifiers",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "thiserror 2.0.20",
 ]
 
@@ -1930,6 +1938,7 @@ dependencies = [
  "rand 0.8.8",
  "ratahq-consumer-client",
  "ratahq-contract",
+ "ratahq-telemetry",
  "reqwest",
  "rsa",
  "serde",

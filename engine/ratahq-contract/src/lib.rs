@@ -8,7 +8,7 @@
 mod history;
 pub mod problem;
 
-pub use history::{BUSINESS_EVENT_KINDS, BusinessEventKind};
+pub use history::{BUSINESS_EVENT_KINDS, BusinessEventKind, HistoryFilter, MAX_HISTORY_TEXT_BYTES};
 
 use base64::{
     DecodeError, DecodeSliceError, Engine as _, engine::general_purpose::URL_SAFE_NO_PAD,
@@ -23,7 +23,6 @@ pub const MAX_HISTORY_LIMIT: u16 = 200;
 
 const MAX_HISTORY_EVENT_ID_BYTES: usize = 256;
 const MAX_MANAGEMENT_HISTORY_QUERY_BYTES: usize = 4096;
-const MAX_HISTORY_TEXT_BYTES: usize = 512;
 /// Allowed management-history parameters; a parameter's index is its bit in the
 /// duplicate-tracking mask, so this list must stay within eight entries.
 const MANAGEMENT_HISTORY_PARAMETERS: [&str; 7] =
@@ -102,6 +101,26 @@ pub fn valid_verifying_key(encoded: &str) -> bool {
     decode_verifying_key_base64url(encoded).is_ok()
 }
 
+fn id_tokens(value: &str) -> Vec<String> {
+    value
+        .split(['-', '_', '.', ':'])
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+/// True when the case id carries the subject id as a run of whole `-`/`_`/`.`/`:`-separated
+/// tokens (case-insensitive). Whole-token matching keeps a short subject id from refusing a
+/// harmless case id that merely contains its letters.
+pub fn case_embeds_subject(case: &str, subject: &str) -> bool {
+    let case = id_tokens(case);
+    let subject = id_tokens(subject);
+    !subject.is_empty()
+        && subject.len() <= case.len()
+        && case
+            .windows(subject.len())
+            .any(|window| window == subject.as_slice())
+}
+
 /// Why a management-history query string was refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HistoryQueryError {
@@ -156,13 +175,12 @@ pub fn validate_management_history_query(raw: &str) -> Result<String, HistoryQue
             return Err(HistoryQueryError::InvalidQuery);
         }
         match MANAGEMENT_HISTORY_PARAMETERS[index] {
-            "cursor" if !valid_history_cursor(&value) => {
-                return Err(HistoryQueryError::InvalidCursor);
-            }
-            "limit" => match value.parse::<u16>() {
-                Ok(limit) if (1..=MAX_HISTORY_LIMIT).contains(&limit) => {}
-                _ => return Err(HistoryQueryError::InvalidLimit),
-            },
+            "cursor" => history::check_cursor(&value)?,
+            "limit" => history::check_limit(
+                value
+                    .parse::<u16>()
+                    .map_err(|_| HistoryQueryError::InvalidLimit)?,
+            )?,
             name @ ("from" | "to") => {
                 let bound = value
                     .parse::<u64>()
@@ -173,18 +191,11 @@ pub fn validate_management_history_query(raw: &str) -> Result<String, HistoryQue
                     to = Some(bound);
                 }
             }
-            "kind" if !valid_business_event_kind(&value) => {
-                return Err(HistoryQueryError::InvalidQuery);
-            }
-            "state" | "query" if value.len() > MAX_HISTORY_TEXT_BYTES => {
-                return Err(HistoryQueryError::InvalidQuery);
-            }
-            _ => {}
+            "kind" => history::check_kind(&value)?,
+            _ => history::check_text(&value)?,
         }
     }
-    if from.zip(to).is_some_and(|(from, to)| from > to) {
-        return Err(HistoryQueryError::InvalidRange);
-    }
+    history::check_range(from, to)?;
     Ok(query.to_owned())
 }
 
@@ -288,6 +299,20 @@ mod tests {
             decode_verifying_key_base64url(&invalid[4]),
             "tail-bit and alphabet refusals are distinct categories"
         );
+    }
+
+    #[test]
+    fn case_embeds_subject_matches_whole_tokens_ignoring_case() {
+        assert!(case_embeds_subject("case-alice-1", "alice"));
+        assert!(case_embeds_subject("CASE.Alice_Bob:9", "alice-bob"));
+        assert!(case_embeds_subject("person-01", "person-01"));
+        assert!(!case_embeds_subject("case-malice-1", "alice"));
+        assert!(!case_embeds_subject("case-bob-alice", "alice-bob"));
+        assert!(!case_embeds_subject("a", "a-b"));
+        // An empty subject still splits into one empty token, which only an empty
+        // token in the case id can match.
+        assert!(case_embeds_subject("case--1", ""));
+        assert!(!case_embeds_subject("case-1", ""));
     }
 
     #[test]

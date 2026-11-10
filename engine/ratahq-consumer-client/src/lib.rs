@@ -2,59 +2,50 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
 pub use ratahq_contract::problem;
-
-use std::{
-    collections::BTreeMap,
-    fmt,
-    fs::OpenOptions,
-    io::{Read, Write},
-    path::Path,
-    sync::Mutex,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
-
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use ed25519_dalek::{Signer, SigningKey};
-use ratahq_contract::HistoryQueryError;
 pub use ratahq_contract::{
-    CLIENT_ASSERTION_TYPE, MAX_CONSUMER_IDENTIFIER_BYTES, MAX_IDEMPOTENCY_KEY_BYTES,
+    CLIENT_ASSERTION_TYPE, HistoryFilter, MAX_CONSUMER_IDENTIFIER_BYTES, MAX_IDEMPOTENCY_KEY_BYTES,
     MIN_IDEMPOTENCY_KEY_BYTES,
 };
+use reqwest::StatusCode;
 
-/// Canonical opaque consumer idempotency-key profile shared by transport and service.
-pub fn validate_idempotency_key(value: &str) -> Result<(), Error> {
-    if !ratahq_contract::valid_idempotency_key(value) {
-        return Err(Error::InvalidIdempotencyKey);
-    }
-    Ok(())
-}
+mod assertion;
+mod credential;
+mod endpoints;
+mod identity;
+mod management;
+mod onboarding;
+mod transport;
+mod validate;
+mod workload;
 
-/// Canonical configured/workload identifier profile.
-pub fn validate_consumer_identifier(value: &str) -> Result<(), Error> {
-    if !ratahq_contract::valid_consumer_identifier(value) {
-        return Err(Error::InvalidClientId);
-    }
-    Ok(())
-}
-use reqwest::{Client, Response, StatusCode, redirect::Policy};
-use serde::{Deserialize, Serialize};
+pub use credential::{
+    Credential, MAX_LOCAL_FILE_BYTES, PublicCredential, read_bounded, refuse_shared_file,
+};
+pub use onboarding::PreparedOnboarding;
+pub use transport::{
+    AssertionBearer, AssertionGrant, BoundedBodyError, ConsumerClient, build_http_client,
+    load_edge_roots, read_response_bounded,
+};
+pub use validate::{
+    PassportQuery, normalize_consumer_history_query, validate_consumer_identifier,
+    validate_idempotency_key, validate_origin, validate_supplied_assertion,
+    validate_token_audience_for,
+};
+
+#[cfg(test)]
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+#[cfg(test)]
 use serde_json::{Value, json};
-use url::Url;
-
-const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
-
-/// Largest credential or prepared-onboarding file the client reads. Both are a few hundred
-/// bytes; the cap only stops a wrong path (a device, a runaway file) from being read without
-/// end.
-pub const MAX_LOCAL_FILE_BYTES: u64 = 64 * 1024;
-
-/// Largest RATAHQ_EDGE_ROOT bundle read; a private edge root is a few KiB.
-const MAX_EDGE_ROOT_BYTES: u64 = 1024 * 1024;
-
-/// Refresh the cached bearer token this many seconds before `expires_at`.
-/// Tokens are short-lived workload credentials; cutting over early keeps a
-/// token valid for the whole request it authorizes.
-const TOKEN_REFRESH_SKEW_SECONDS: u64 = 30;
+#[cfg(test)]
+use std::sync::Mutex;
+#[cfg(test)]
+use std::{
+    fs::OpenOptions,
+    io::{Read, Write},
+    time::Duration,
+};
+#[cfg(test)]
+use transport::{MAX_RESPONSE_BYTES, TOKEN_REFRESH_SKEW_SECONDS, now, test_clock};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -72,7 +63,7 @@ pub enum Error {
     InvalidClientId,
     #[error("invalid passport page limit: expected a value from 1 through 200")]
     InvalidPassportLimit,
-    #[error("invalid passport source applications: expected up to 8 comma-free identifiers")]
+    #[error("invalid passport source applications: expected up to 8 canonical application ids")]
     InvalidPassportSources,
     #[error("invalid registration queue status: expected pending, approved, refused or all")]
     InvalidRegistrationStatus,
@@ -120,8 +111,6 @@ pub enum Error {
         code: Option<String>,
         detail: Option<String>,
         /// Numeric `Retry-After` seconds from the upstream problem response, when present.
-        /// This is additive so bridge callers can preserve retry guidance without parsing raw
-        /// headers; existing callers may ignore it with `..`.
         retry_after: Option<u64>,
     },
     #[error("RataHQ response was not valid JSON")]
@@ -136,186 +125,10 @@ fn format_optional(prefix: &str, value: Option<&str>) -> String {
     value.map_or_else(String::new, |v| format!("{prefix}{v}"))
 }
 
-/// A workload credential, including its private Ed25519 seed.
-///
-/// `Serialize` produces the private credential file format — seed included — and exists
-/// only to write that file (see [`Credential::save_new`]; the API bootstrap writes the same
-/// format). Never serialize a `Credential` into logs or responses: use [`Credential::public`].
-/// `Debug` redacts the seed.
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Credential {
-    client_id: String,
-    key_id: String,
-    seed: String,
-}
-
-impl fmt::Debug for Credential {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Credential")
-            .field("client_id", &self.client_id)
-            .field("key_id", &self.key_id)
-            .field("seed", &"[REDACTED]")
-            .finish()
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct PublicCredential {
-    pub client_id: String,
-    pub key_id: String,
-    pub verifying_key: [u8; 32],
-}
-
-#[derive(Serialize)]
-struct Header<'a> {
-    alg: &'static str,
-    kid: &'a str,
-    typ: &'static str,
-}
-#[derive(Serialize)]
-struct Claims<'a> {
-    iss: &'a str,
-    sub: &'a str,
-    aud: &'a str,
-    iat: u64,
-    exp: u64,
-    jti: String,
-}
-
-impl Credential {
-    pub fn generate(
-        client_id: impl Into<String>,
-        key_id: impl Into<String>,
-    ) -> Result<Self, Error> {
-        let client_id = client_id.into();
-        let key_id = key_id.into();
-        validate_consumer_identifier(&client_id).map_err(|_| Error::InvalidCredential)?;
-        validate_consumer_identifier(&key_id).map_err(|_| Error::InvalidCredential)?;
-        let mut seed = [0_u8; 32];
-        getrandom::fill(&mut seed).map_err(|_| Error::Random)?;
-        Ok(Self {
-            client_id,
-            key_id,
-            seed: URL_SAFE_NO_PAD.encode(seed),
-        })
-    }
-
-    fn signing_key(&self) -> Result<SigningKey, Error> {
-        validate_consumer_identifier(&self.client_id).map_err(|_| Error::InvalidCredential)?;
-        validate_consumer_identifier(&self.key_id).map_err(|_| Error::InvalidCredential)?;
-        let bytes = URL_SAFE_NO_PAD
-            .decode(&self.seed)
-            .map_err(|_| Error::InvalidCredential)?;
-        let seed: [u8; 32] = bytes.try_into().map_err(|_| Error::InvalidCredential)?;
-        Ok(SigningKey::from_bytes(&seed))
-    }
-
-    pub fn public(&self) -> Result<PublicCredential, Error> {
-        Ok(PublicCredential {
-            client_id: self.client_id.clone(),
-            key_id: self.key_id.clone(),
-            verifying_key: self.signing_key()?.verifying_key().to_bytes(),
-        })
-    }
-
-    pub fn load(path: impl AsRef<Path>) -> Result<Self, Error> {
-        let file = std::fs::File::open(path)?;
-        refuse_shared_credential_file(&file)?;
-        let bytes = read_local_file(file, Error::Io)?;
-        let value: Self = serde_json::from_slice(&bytes).map_err(|_| Error::InvalidCredential)?;
-        value.signing_key()?;
-        Ok(value)
-    }
-
-    pub fn save_new(&self, path: impl AsRef<Path>) -> Result<(), Error> {
-        self.signing_key()?;
-        let data = serde_json::to_vec_pretty(self).map_err(|_| Error::InvalidCredential)?;
-        write_new_private_json(path.as_ref(), &data, Error::InvalidCredential, Error::Io)
-    }
-
-    pub fn signed_assertion(&self, audience: &str, now: u64) -> Result<String, Error> {
-        let header = Header {
-            alg: "EdDSA",
-            kid: &self.key_id,
-            typ: "JWT",
-        };
-        let claims = Claims {
-            iss: &self.client_id,
-            sub: &self.client_id,
-            aud: audience,
-            iat: now,
-            exp: now + 120,
-            jti: random_id()?,
-        };
-        let h = URL_SAFE_NO_PAD
-            .encode(serde_json::to_vec(&header).map_err(|_| Error::InvalidCredential)?);
-        let c = URL_SAFE_NO_PAD
-            .encode(serde_json::to_vec(&claims).map_err(|_| Error::InvalidCredential)?);
-        let signing_input = format!("{h}.{c}");
-        let signature = self.signing_key()?.sign(signing_input.as_bytes());
-        Ok(format!(
-            "{signing_input}.{}",
-            URL_SAFE_NO_PAD.encode(signature.to_bytes())
-        ))
-    }
-}
-
-/// Read a `RATAHQ_EDGE_ROOT` PEM bundle: bounded, and holding at least one certificate. Every
-/// HTTP client that talks to the edge (this client, and callers that build their own, such as the
-/// shell's readiness probe) must load the trust anchors the same way.
-pub fn load_edge_roots(path: &Path) -> Result<Vec<reqwest::Certificate>, Error> {
-    let file = std::fs::File::open(path).map_err(|_| Error::InvalidEdgeRoot)?;
-    let pem = read_bounded(file, MAX_EDGE_ROOT_BYTES)
-        .map_err(|_| Error::InvalidEdgeRoot)?
-        .ok_or(Error::InvalidEdgeRoot)?;
-    let roots = reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| Error::InvalidEdgeRoot)?;
-    if roots.is_empty() {
-        return Err(Error::InvalidEdgeRoot);
-    }
-    Ok(roots)
-}
-
-/// Read at most `limit` bytes; `Ok(None)` when the source holds more.
-fn read_bounded(reader: impl Read, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
-    let mut bytes = Vec::new();
-    reader
-        .take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    Ok((bytes.len() as u64 <= limit).then_some(bytes))
-}
-
-fn read_local_file(
-    file: std::fs::File,
-    io_error: fn(std::io::Error) -> Error,
-) -> Result<Vec<u8>, Error> {
-    read_bounded(file, MAX_LOCAL_FILE_BYTES)
-        .map_err(io_error)?
-        .ok_or(Error::LocalFileTooLarge {
-            limit: MAX_LOCAL_FILE_BYTES,
-        })
-}
-
-/// The seed is a private key and the documented contract is mode 0600: on unix, refuse a
-/// credential file granting any group or other permission (as ssh does for private keys).
-/// Checked on the opened file, so the mode belongs to the bytes actually read.
-#[cfg(unix)]
-fn refuse_shared_credential_file(file: &std::fs::File) -> Result<(), Error> {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = file.metadata()?.permissions().mode() & 0o777;
-    if mode & 0o077 != 0 {
-        return Err(Error::CredentialPermissions { mode });
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn refuse_shared_credential_file(_file: &std::fs::File) -> Result<(), Error> {
-    Ok(())
-}
-
-fn random_id() -> Result<String, Error> {
+/// A fresh idempotency key (also used for assertion `jti`s and temporary file names): 16 bytes
+/// from the operating-system CSPRNG as 32 lowercase hex characters, so every one of its 128 bits
+/// is random. Inside the contract's 22..=128 URL-safe grammar.
+pub fn generate_idempotency_key() -> Result<String, Error> {
     let mut value = [0_u8; 16];
     getrandom::fill(&mut value).map_err(|_| Error::Random)?;
     Ok(value
@@ -326,1016 +139,40 @@ fn random_id() -> Result<String, Error> {
             out
         }))
 }
-fn now() -> Result<u64, Error> {
-    #[cfg(test)]
-    if let Some(forced) = test_clock::get() {
-        return Ok(forced);
-    }
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| Error::Clock)
-        .map(|d| d.as_secs())
-}
-
-#[cfg(test)]
-mod test_clock {
-    use std::cell::Cell;
-
-    thread_local! {
-        static NOW: Cell<Option<u64>> = const { Cell::new(None) };
-    }
-
-    pub fn get() -> Option<u64> {
-        NOW.with(Cell::get)
-    }
-
-    pub fn set(value: u64) {
-        NOW.with(|cell| cell.set(Some(value)));
-    }
-
-    pub fn clear() {
-        NOW.with(|cell| cell.set(None));
-    }
-}
-
-const PREPARED_ONBOARDING_SCHEMA: &str = "ratahq-prepared-onboarding/1";
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PreparedOnboardingRecord {
-    schema: String,
-    application_id: String,
-    created_at_unix_seconds: u64,
-    idempotency_key: String,
-}
-
-/// Durable onboarding attempt: the exact `created_at_unix_seconds` and
-/// idempotency key the service fingerprints together with `application_id`.
-///
-/// The in-process [`ConsumerClient`] cache reuses this record for the same
-/// application and key. That cache does not survive process restart. Persist
-/// the record with [`PreparedOnboarding::save_new`] / [`Self::load_or_create`]
-/// (the CLI writes `<credential>.onboard.<application-id>.json` by default)
-/// and replay it with [`ConsumerClient::onboard_prepared`]. Deleting the file
-/// and retrying in a later second with the same key changes the fingerprint.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PreparedOnboarding {
-    application_id: String,
-    created_at_unix_seconds: u64,
-    idempotency_key: String,
-}
-
-impl PreparedOnboarding {
-    pub fn prepare(application_id: &str, idempotency: Option<&str>) -> Result<Self, Error> {
-        validate_consumer_identifier(application_id).map_err(|_| Error::InvalidApplicationId)?;
-        let idempotency_key = match idempotency {
-            Some(value) => {
-                validate_idempotency_key(value).map_err(|_| Error::InvalidIdempotencyKey)?;
-                value.to_owned()
-            }
-            None => random_id()?,
-        };
-        Ok(Self {
-            application_id: application_id.to_owned(),
-            created_at_unix_seconds: now()?,
-            idempotency_key,
-        })
-    }
-
-    pub fn load(path: impl AsRef<Path>) -> Result<Self, Error> {
-        let file = std::fs::File::open(path).map_err(Error::PreparedOnboardingIo)?;
-        let bytes = read_local_file(file, Error::PreparedOnboardingIo)?;
-        let record: PreparedOnboardingRecord =
-            serde_json::from_slice(&bytes).map_err(|_| Error::InvalidPreparedOnboarding)?;
-        if record.schema != PREPARED_ONBOARDING_SCHEMA {
-            return Err(Error::InvalidPreparedOnboarding);
-        }
-        let prepared = Self {
-            application_id: record.application_id,
-            created_at_unix_seconds: record.created_at_unix_seconds,
-            idempotency_key: record.idempotency_key,
-        };
-        prepared.validate()?;
-        Ok(prepared)
-    }
-
-    pub fn save_new(&self, path: impl AsRef<Path>) -> Result<(), Error> {
-        self.validate()?;
-        let record = PreparedOnboardingRecord {
-            schema: PREPARED_ONBOARDING_SCHEMA.to_owned(),
-            application_id: self.application_id.clone(),
-            created_at_unix_seconds: self.created_at_unix_seconds,
-            idempotency_key: self.idempotency_key.clone(),
-        };
-        let data =
-            serde_json::to_vec_pretty(&record).map_err(|_| Error::InvalidPreparedOnboarding)?;
-        write_new_private_json(
-            path.as_ref(),
-            &data,
-            Error::InvalidPreparedOnboarding,
-            Error::PreparedOnboardingIo,
-        )
-    }
-
-    /// Load an existing prepared request, or create and persist one.
-    ///
-    /// If two processes race on the same path, the loser loads the winner's
-    /// bytes so both send the fingerprint already hashed by the service.
-    pub fn load_or_create(
-        path: impl AsRef<Path>,
-        application_id: &str,
-        idempotency: Option<&str>,
-    ) -> Result<Self, Error> {
-        let path = path.as_ref();
-        if path.exists() {
-            return Self::load_matching(path, application_id, idempotency);
-        }
-        let prepared = Self::prepare(application_id, idempotency)?;
-        match prepared.save_new(path) {
-            Ok(()) => Ok(prepared),
-            Err(Error::AlreadyExists) => Self::load_matching(path, application_id, idempotency),
-            Err(error) => Err(error),
-        }
-    }
-
-    fn load_matching(
-        path: &Path,
-        application_id: &str,
-        idempotency: Option<&str>,
-    ) -> Result<Self, Error> {
-        let prepared = Self::load(path)?;
-        if prepared.application_id != application_id {
-            return Err(Error::PreparedOnboardingMismatch);
-        }
-        if let Some(key) = idempotency
-            && prepared.idempotency_key != key
-        {
-            return Err(Error::PreparedOnboardingMismatch);
-        }
-        Ok(prepared)
-    }
-
-    fn validate(&self) -> Result<(), Error> {
-        validate_consumer_identifier(&self.application_id)
-            .map_err(|_| Error::InvalidPreparedOnboarding)?;
-        validate_idempotency_key(&self.idempotency_key)
-            .map_err(|_| Error::InvalidPreparedOnboarding)?;
-        Ok(())
-    }
-
-    pub fn application_id(&self) -> &str {
-        &self.application_id
-    }
-
-    pub fn created_at_unix_seconds(&self) -> u64 {
-        self.created_at_unix_seconds
-    }
-
-    pub fn idempotency_key(&self) -> &str {
-        &self.idempotency_key
-    }
-
-    pub fn http_body(&self) -> Value {
-        json!({
-            "created_at_unix_seconds": self.created_at_unix_seconds,
-            "application_id": self.application_id,
-        })
-    }
-
-    pub fn http_body_bytes(&self) -> Result<Vec<u8>, Error> {
-        serde_json::to_vec(&self.http_body()).map_err(|_| Error::InvalidPreparedOnboarding)
-    }
-}
-
-fn write_new_private_json(
-    path: &Path,
-    data: &[u8],
-    invalid_path: Error,
-    io_error: fn(std::io::Error) -> Error,
-) -> Result<(), Error> {
-    if path.exists() {
-        return Err(Error::AlreadyExists);
-    }
-    let parent = path
-        .parent()
-        .filter(|value| !value.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let name = path.file_name().ok_or(invalid_path)?.to_string_lossy();
-    let temporary = parent.join(format!(".{name}.{}.tmp", random_id()?));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&temporary).map_err(io_error)?;
-    if let Err(error) = file
-        .write_all(data)
-        .and_then(|_| file.write_all(b"\n"))
-        .and_then(|_| file.sync_all())
-    {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(io_error(error));
-    }
-    drop(file);
-    if let Err(error) = std::fs::hard_link(&temporary, path) {
-        let _ = std::fs::remove_file(&temporary);
-        return if error.kind() == std::io::ErrorKind::AlreadyExists {
-            Err(Error::AlreadyExists)
-        } else {
-            Err(io_error(error))
-        };
-    }
-    std::fs::remove_file(&temporary).map_err(io_error)?;
-    Ok(())
-}
-
-/// Complete binding for one authorized Passport projection page.
-///
-/// Identifiers are opaque. In particular, `after_claim_id` is sent exactly as
-/// the service returned it; the SDK does not parse or assign meaning to it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PassportQuery<'a> {
-    pub subject: &'a str,
-    pub owner_presentation_grant_id: &'a str,
-    pub purpose: &'a str,
-    pub recipient: &'a str,
-    pub period_starts_at_unix_seconds: u64,
-    pub period_ends_at_unix_seconds: u64,
-    pub after_claim_id: Option<&'a str>,
-    pub limit: Option<u16>,
-    /// Explicit source applications for cross-application selection. Sent on the wire as one
-    /// comma-separated `sources` query parameter, so each entry must be a canonical
-    /// application id (which can never contain a comma). Empty reads the caller's own scope
-    /// only.
-    pub sources: &'a [&'a str],
-}
-
-impl PassportQuery<'_> {
-    pub fn validate(&self) -> Result<(), Error> {
-        validate_subject_identifier(self.subject)?;
-        validate_projection_binding(self.owner_presentation_grant_id)?;
-        validate_projection_binding(self.purpose)?;
-        validate_projection_binding(self.recipient)?;
-        if self.period_starts_at_unix_seconds > self.period_ends_at_unix_seconds {
-            return Err(Error::InvalidProjectionBinding);
-        }
-        if let Some(after_claim_id) = self.after_claim_id {
-            // `after_claim_id` carries the service's opaque composite cursor (URL-safe
-            // base64 of a complete record key), bounded well past a bare claim id.
-            validate_projection_cursor(after_claim_id)?;
-        }
-        if self.limit.is_some_and(|limit| !(1..=200).contains(&limit)) {
-            return Err(Error::InvalidPassportLimit);
-        }
-        if self.sources.len() > 8
-            || self
-                .sources
-                .iter()
-                .any(|source| source.is_empty() || source.contains(','))
-        {
-            return Err(Error::InvalidPassportSources);
-        }
-        Ok(())
-    }
-}
-
-pub struct ConsumerClient {
-    origin: Url,
-    token_audience: String,
-    http: Client,
-    credential: Credential,
-    token_cache: Mutex<TokenCache>,
-    token_refresh: tokio::sync::Mutex<()>,
-    /// Bound for waiting on `token_refresh`; equal to the HTTP timeout the client was built with.
-    http_timeout: Duration,
-    prepared_onboarding: Mutex<BTreeMap<(String, String), PreparedOnboarding>>,
-}
-
-/// A bearer token held in memory only: never logged, never written to disk,
-/// refreshed before it expires. `generation` identifies the install so a
-/// delayed 401 cannot drop a newer cache entry.
-struct CachedToken {
-    access_token: String,
-    expires_at: u64,
-    generation: u64,
-}
-
-struct TokenCache {
-    token: Option<CachedToken>,
-    /// Monotonic even when `token` is cleared, so a delayed 401 for an older
-    /// generation cannot erase a newer install that reused the empty slot.
-    last_generation: u64,
-}
-
-struct IssuedToken {
-    access_token: String,
-    generation: u64,
-}
-
-/// One exchange result, uncached. The bearer lives in the caller's frame only.
-struct ExchangedToken {
-    access_token: String,
-    expires_at: u64,
-    scope: Vec<String>,
-}
-
-/// The metadata an unlock check may show: expiry and scope, never the bearer.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AssertionGrant {
-    pub expires_at: u64,
-    pub scope: Vec<String>,
-}
-
-/// Exchange caller-supplied client assertions for single-use bearers.
-///
-/// Unlike [`ConsumerClient`], this holds no credential and keeps no token
-/// cache: each call exchanges the supplied assertion exactly once and uses
-/// the resulting bearer for one request. There is no 401 retry: with a fresh
-/// token a 401 is authoritative, and re-exchanging the same assertion would
-/// strike the service's assertion-replay protection. The shell's consumer
-/// console uses this so a browser can act as an approved workload while its
-/// seed never leaves the page.
-pub struct AssertionBearer {
-    http: Client,
-    origin: Url,
-}
-
-mod assertion;
-mod endpoints;
-mod identity;
-mod management;
-mod workload;
-
-/// Build the process transport used by workload clients and unauthenticated probes.
-///
-/// The caller still chooses the error mapping appropriate to its surface, but all
-/// request paths share the same redirect, proxy, and private-root policy.
-pub fn build_http_client(timeout: Duration) -> Result<Client, Error> {
-    // The origin is the only peer: never follow a redirect (the signed assertion and bearer
-    // would be re-sent to the Location) and never route through an ambient
-    // HTTP_PROXY/HTTPS_PROXY/ALL_PROXY, which would receive both.
-    let mut builder = Client::builder()
-        .timeout(timeout)
-        .redirect(Policy::none())
-        .no_proxy();
-    // A private edge is signed by its own root. RATAHQ_EDGE_ROOT names a PEM bundle of one
-    // or more root certificates that replaces the built-in web roots entirely: the origin
-    // must chain to one of those roots. It is a trust-anchor set, not a pin of one leaf.
-    let edge_root = std::env::var_os("RATAHQ_EDGE_ROOT");
-    if let Some(path) = &edge_root {
-        let roots = load_edge_roots(Path::new(path))?;
-        builder = builder.tls_built_in_root_certs(false);
-        for root in roots {
-            builder = builder.add_root_certificate(root);
-        }
-    }
-    // With RATAHQ_EDGE_ROOT set, a build failure is the root store refusing a certificate.
-    builder.build().map_err(|_| {
-        if edge_root.is_some() {
-            Error::InvalidEdgeRoot
-        } else {
-            Error::Transport
-        }
-    })
-}
-
-/// Shape-check a caller-supplied assertion before it travels: bounded, no
-/// control characters, three dot-separated parts. The service remains the
-/// cryptographic authority; this only keeps malformed input off the wire.
-/// Exported so the shell can refuse malformed browser input with 400 before
-/// calling into this crate.
-pub fn validate_supplied_assertion(assertion: &str) -> Result<(), Error> {
-    const MAX_ASSERTION_BYTES: usize = 4096;
-    if assertion.is_empty()
-        || assertion.len() > MAX_ASSERTION_BYTES
-        || assertion.chars().any(char::is_control)
-    {
-        return Err(Error::InvalidCredential);
-    }
-    let mut parts = assertion.split('.');
-    let shaped = matches!(
-        (parts.next(), parts.next(), parts.next(), parts.next()),
-        (Some(h), Some(c), Some(s), None) if !h.is_empty() && !c.is_empty() && !s.is_empty()
-    );
-    if !shaped {
-        return Err(Error::InvalidCredential);
-    }
-    Ok(())
-}
-
-async fn exchange_assertion(
-    http: &Client,
-    token_url: &Url,
-    client_id: &str,
-    assertion: &str,
-    current: u64,
-) -> Result<ExchangedToken, Error> {
-    let response = http
-        .post(token_url.clone())
-        .json(&json!({
-            "client_id": client_id,
-            "client_assertion_type": CLIENT_ASSERTION_TYPE,
-            "client_assertion": assertion
-        }))
-        .send()
-        .await
-        .map_err(|_| Error::Transport)?;
-    let value = parse(response).await?;
-    let token: TokenResponse = serde_json::from_value(value).map_err(|_| Error::ResponseJson)?;
-    if token.token_type != "Bearer"
-        || token.access_token.is_empty()
-        || token.access_token.len() > 256
-        || token.scope.is_empty()
-        || token.scope.len() > 32
-        || token.expires_at <= current
-    {
-        return Err(Error::ResponseJson);
-    }
-    Ok(ExchangedToken {
-        access_token: token.access_token,
-        expires_at: token.expires_at,
-        scope: token.scope,
-    })
-}
-
-async fn send_get(http: &Client, url: &Url, token: &str) -> Result<Value, Error> {
-    parse(
-        http.get(url.clone())
-            .bearer_auth(token)
-            .send()
-            .await
-            .map_err(|_| Error::Transport)?,
-    )
-    .await
-}
-
-async fn send_post(
-    http: &Client,
-    url: &Url,
-    body: &Value,
-    key: &str,
-    expected_epoch: Option<u64>,
-    owner_presentation_grant_id: Option<&str>,
-    token: &str,
-) -> Result<Value, Error> {
-    let mut request = http
-        .post(url.clone())
-        .bearer_auth(token)
-        .header("Idempotency-Key", key);
-    if let Some(epoch) = expected_epoch {
-        request = request.header("Expected-Participation-Epoch", epoch);
-    }
-    if let Some(grant_id) = owner_presentation_grant_id {
-        request = request.header("Owner-Presentation-Grant-Id", grant_id);
-    }
-    parse(
-        request
-            .json(body)
-            .send()
-            .await
-            .map_err(|_| Error::Transport)?,
-    )
-    .await
-}
-
-async fn send_public_post(http: &Client, url: &Url, body: &Value) -> Result<Value, Error> {
-    parse(
-        http.post(url.clone())
-            .json(body)
-            .send()
-            .await
-            .map_err(|_| Error::Transport)?,
-    )
-    .await
-}
-
-impl ConsumerClient {
-    pub fn new(
-        origin: &str,
-        token_audience: Option<&str>,
-        credential: Credential,
-        timeout: Duration,
-    ) -> Result<Self, Error> {
-        let origin = validate_origin(origin)?;
-        let token_endpoint = endpoints::token_url(&origin)?;
-        let token_audience = match token_audience {
-            Some(value) => validate_token_audience_for(&origin, value)?,
-            None => token_endpoint.as_str().to_owned(),
-        };
-        let http = build_http_client(timeout)?;
-        Ok(Self {
-            origin,
-            token_audience,
-            http,
-            credential,
-            token_cache: Mutex::new(TokenCache {
-                token: None,
-                last_generation: 0,
-            }),
-            token_refresh: tokio::sync::Mutex::new(()),
-            http_timeout: timeout,
-            prepared_onboarding: Mutex::new(BTreeMap::new()),
-        })
-    }
-
-    /// GET with exactly one retry: on a 401 the cached token is dropped only
-    /// if that request's generation is still current, then the request is sent
-    /// once more with a fresh token. Any other outcome, including a second
-    /// 401, is returned as-is. The token exchange itself is never retried.
-    async fn get_with_retry(&self, url: &Url) -> Result<Value, Error> {
-        let issued = self.token().await?;
-        match send_get(&self.http, url, &issued.access_token).await {
-            Err(error) if is_unauthorized(&error) => {
-                self.invalidate_generation(issued.generation);
-                let issued = self.token().await?;
-                send_get(&self.http, url, &issued.access_token).await
-            }
-            outcome => outcome,
-        }
-    }
-    /// Wait for the single refresh slot, but never longer than the configured HTTP timeout.
-    /// A refresh that is itself stuck on a slow token endpoint therefore delays a waiter by at
-    /// most one timeout period; the waiter then fails typed instead of queueing indefinitely.
-    async fn acquire_refresh_slot(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, Error> {
-        tokio::time::timeout(self.http_timeout, self.token_refresh.lock())
-            .await
-            .map_err(|_| Error::RefreshDeadline)
-    }
-
-    async fn token(&self) -> Result<IssuedToken, Error> {
-        let current = now()?;
-        if let Some(issued) = self.cached_token(current) {
-            return Ok(issued);
-        }
-        let _refresh = self.acquire_refresh_slot().await?;
-        let current = now()?;
-        if let Some(issued) = self.cached_token(current) {
-            return Ok(issued);
-        }
-        self.exchange_and_store(current).await
-    }
-    fn cached_token(&self, current: u64) -> Option<IssuedToken> {
-        self.token_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .token
-            .as_ref()
-            .filter(|cached| current + TOKEN_REFRESH_SKEW_SECONDS < cached.expires_at)
-            .map(|cached| IssuedToken {
-                access_token: cached.access_token.clone(),
-                generation: cached.generation,
-            })
-    }
-    async fn exchange_and_store(&self, current: u64) -> Result<IssuedToken, Error> {
-        let url = endpoints::token_url(&self.origin)?;
-        let assertion = self
-            .credential
-            .signed_assertion(&self.token_audience, current)?;
-        let exchanged = exchange_assertion(
-            &self.http,
-            &url,
-            &self.credential.client_id,
-            &assertion,
-            current,
-        )
-        .await?;
-        let access_token = exchanged.access_token.clone();
-        let mut cache = self
-            .token_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let generation = cache.last_generation.saturating_add(1);
-        cache.last_generation = generation;
-        cache.token = Some(CachedToken {
-            access_token: exchanged.access_token,
-            expires_at: exchanged.expires_at,
-            generation,
-        });
-        Ok(IssuedToken {
-            access_token,
-            generation,
-        })
-    }
-    fn invalidate_generation(&self, generation: u64) {
-        let mut cache = self
-            .token_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if cache
-            .token
-            .as_ref()
-            .is_some_and(|cached| cached.generation == generation)
-        {
-            cache.token = None;
-        }
-    }
-    async fn post(&self, path: &str, body: &Value, supplied: Option<&str>) -> Result<Value, Error> {
-        let url = endpoints::api_url(&self.origin, path)?;
-        self.post_url(&url, body, supplied, None, None).await
-    }
-    async fn post_url(
-        &self,
-        url: &Url,
-        body: &Value,
-        supplied: Option<&str>,
-        expected_epoch: Option<u64>,
-        owner_presentation_grant_id: Option<&str>,
-    ) -> Result<Value, Error> {
-        let key = match supplied {
-            Some(value) => {
-                validate_idempotency_key(value).map_err(|_| Error::InvalidIdempotencyKey)?;
-                value.to_owned()
-            }
-            None => random_id()?,
-        };
-        let issued = self.token().await?;
-        match send_post(
-            &self.http,
-            url,
-            body,
-            &key,
-            expected_epoch,
-            owner_presentation_grant_id,
-            &issued.access_token,
-        )
-        .await
-        {
-            Err(error) if is_unauthorized(&error) => {
-                self.invalidate_generation(issued.generation);
-                let issued = self.token().await?;
-                send_post(
-                    &self.http,
-                    url,
-                    body,
-                    &key,
-                    expected_epoch,
-                    owner_presentation_grant_id,
-                    &issued.access_token,
-                )
-                .await
-            }
-            outcome => outcome,
-        }
-    }
-}
-
-fn validate_claim_identifier(value: &str) -> Result<(), Error> {
-    validate_contribution_reference(value, 128)
-}
-
-/// The projection continuation cursor is the service's opaque `next_cursor`: URL-safe
-/// base64 of a complete `{tenant}\u{1f}{application}\u{1f}{claim_id}` record key, bounded
-/// to what the service itself validates (768 bytes covers any in-spec key).
-fn validate_projection_cursor(value: &str) -> Result<(), Error> {
-    validate_contribution_reference(value, 768)
-}
-
-fn validate_event_id(value: &str) -> Result<(), Error> {
-    if !ratahq_contract::valid_history_event_id(value) {
-        return Err(Error::InvalidHistoryCursor);
-    }
-    Ok(())
-}
-
-fn validate_management_history_query(query: &str) -> Result<String, Error> {
-    ratahq_contract::validate_management_history_query(query).map_err(|error| match error {
-        HistoryQueryError::InvalidCursor => Error::InvalidHistoryCursor,
-        _ => Error::InvalidHistoryQuery,
-    })
-}
-
-/// Keep the browser-facing history envelope out of the versioned API body. The BFF is allowed
-/// to send its client/assertion coordinates alongside the filters, but those values are used
-/// only by this method's authentication ceremony. Every actual filter is bounded here as well,
-/// before an HTTP request is made.
-pub fn normalize_consumer_history_query(query: &Value) -> Result<Value, Error> {
-    let object = query.as_object().ok_or(Error::InvalidHistoryQuery)?;
-    let mut output = serde_json::Map::new();
-    for (name, value) in object {
-        if matches!(name.as_str(), "client_id" | "client_assertion") {
-            continue;
-        }
-        if !matches!(
-            name.as_str(),
-            "cursor"
-                | "limit"
-                | "from_unix_seconds"
-                | "to_unix_seconds"
-                | "kind"
-                | "state"
-                | "query"
-        ) {
-            return Err(Error::InvalidHistoryQuery);
-        }
-        match name.as_str() {
-            "cursor" => {
-                if !value.is_null() {
-                    let cursor = value.as_str().ok_or(Error::InvalidHistoryCursor)?;
-                    if !ratahq_contract::valid_history_cursor(cursor) {
-                        return Err(Error::InvalidHistoryCursor);
-                    }
-                }
-            }
-            "limit" => {
-                if !value.is_null() {
-                    let limit = value.as_u64().ok_or(Error::InvalidHistoryQuery)?;
-                    if !(1..=u64::from(ratahq_contract::MAX_HISTORY_LIMIT)).contains(&limit) {
-                        return Err(Error::InvalidHistoryQuery);
-                    }
-                }
-            }
-            "from_unix_seconds" | "to_unix_seconds" => {
-                if !value.is_null() && value.as_u64().is_none() {
-                    return Err(Error::InvalidHistoryQuery);
-                }
-            }
-            "kind" => {
-                if let Some(kind) = value.as_str()
-                    && !ratahq_contract::valid_business_event_kind(kind)
-                {
-                    return Err(Error::InvalidHistoryQuery);
-                }
-                if !value.is_null() && value.as_str().is_none() {
-                    return Err(Error::InvalidHistoryQuery);
-                }
-            }
-            "state" | "query" => {
-                if let Some(text) = value.as_str() {
-                    if text.is_empty() || text.len() > 512 || text.chars().any(char::is_control) {
-                        return Err(Error::InvalidHistoryQuery);
-                    }
-                } else if !value.is_null() {
-                    return Err(Error::InvalidHistoryQuery);
-                }
-            }
-            _ => unreachable!(),
-        }
-        // `limit` is the one history field whose wire schema does not admit
-        // null. Browser envelopes carry it as `Option::None`, so omit that
-        // placeholder instead of forwarding a body that violates the
-        // versioned contract.
-        if name == "limit" && value.is_null() {
-            continue;
-        }
-        output.insert(name.clone(), value.clone());
-    }
-    let from = output.get("from_unix_seconds").and_then(Value::as_u64);
-    let to = output.get("to_unix_seconds").and_then(Value::as_u64);
-    if from.zip(to).is_some_and(|(from, to)| from > to) {
-        return Err(Error::InvalidHistoryQuery);
-    }
-    Ok(Value::Object(output))
-}
-
-fn validate_status_challenge_body(body: &Value) -> Result<(), Error> {
-    let object = body
-        .as_object()
-        .ok_or(Error::InvalidRegistrationStatusRequest)?;
-    for key in object.keys() {
-        if !matches!(key.as_str(), "application_id" | "key_id" | "verifying_key") {
-            return Err(Error::InvalidRegistrationStatusRequest);
-        }
-    }
-    let application_id = object
-        .get("application_id")
-        .and_then(Value::as_str)
-        .ok_or(Error::InvalidRegistrationStatusRequest)?;
-    let key_id = object
-        .get("key_id")
-        .and_then(Value::as_str)
-        .ok_or(Error::InvalidRegistrationStatusRequest)?;
-    validate_consumer_identifier(application_id)
-        .map_err(|_| Error::InvalidRegistrationStatusRequest)?;
-    validate_consumer_identifier(key_id).map_err(|_| Error::InvalidRegistrationStatusRequest)?;
-    let encoded = object
-        .get("verifying_key")
-        .and_then(Value::as_str)
-        .ok_or(Error::InvalidRegistrationStatusRequest)?;
-    if !ratahq_contract::valid_verifying_key(encoded) {
-        return Err(Error::InvalidRegistrationStatusRequest);
-    }
-    Ok(())
-}
-
-fn validate_status_check_body(body: &Value) -> Result<(), Error> {
-    let object = body
-        .as_object()
-        .ok_or(Error::InvalidRegistrationStatusRequest)?;
-    if object
-        .keys()
-        .any(|key| !matches!(key.as_str(), "challenge_id" | "proof"))
-    {
-        return Err(Error::InvalidRegistrationStatusRequest);
-    }
-    let challenge_id = object
-        .get("challenge_id")
-        .and_then(Value::as_str)
-        .ok_or(Error::InvalidRegistrationStatusRequest)?;
-    let proof = object
-        .get("proof")
-        .and_then(Value::as_str)
-        .ok_or(Error::InvalidRegistrationStatusRequest)?;
-    if challenge_id.is_empty()
-        || challenge_id.len() > 256
-        || challenge_id.chars().any(char::is_control)
-        || proof.is_empty()
-        || proof.len() > 16 * 1024
-        || proof.chars().any(char::is_control)
-        || proof.split('.').count() != 3
-    {
-        return Err(Error::InvalidRegistrationStatusRequest);
-    }
-    Ok(())
-}
-
-fn validate_subject_identifier(value: &str) -> Result<(), Error> {
-    validate_contribution_reference(value, 512)
-}
-
-/// Claim and subject references are opaque contribution vocabulary, not workload identifiers.
-/// Mirror the service boundary: bounded, non-empty UTF-8 without control characters. In
-/// particular, URI-shaped values are valid and `Url::path_segments_mut().push` safely encodes
-/// the embedded slashes as one HTTP path segment. The dot segments "." and ".." are the
-/// exception: `push` drops them (it resolves them against the path), so they are refused.
-fn validate_contribution_reference(value: &str, max_bytes: usize) -> Result<(), Error> {
-    if !ratahq_contract::valid_contribution_reference(value, max_bytes) {
-        return Err(Error::InvalidContributionIdentifier);
-    }
-    Ok(())
-}
-
-fn validate_projection_binding(value: &str) -> Result<(), Error> {
-    if value.is_empty() || value.len() > 512 || value.chars().any(char::is_control) {
-        return Err(Error::InvalidProjectionBinding);
-    }
-    Ok(())
-}
-
-fn validate_operation_id(operation_id: &str) -> Result<(), Error> {
-    if !ratahq_contract::valid_operation_id(operation_id) {
-        return Err(Error::InvalidOperationId);
-    }
-    Ok(())
-}
-
-fn is_unauthorized(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::Http { status, .. } if *status == StatusCode::UNAUTHORIZED
-    )
-}
-
-/// `Url::parse` trims surrounding whitespace and control characters and strips embedded
-/// tabs and newlines; refuse such input instead of letting the parser repair it.
-fn has_whitespace_or_control(input: &str) -> bool {
-    input
-        .chars()
-        .any(|character| character.is_whitespace() || character.is_control())
-}
-
-fn is_loopback_host(url: &Url) -> bool {
-    match url.host() {
-        Some(url::Host::Domain(domain)) => domain == "localhost",
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
-    }
-}
-
-/// Canonical consumer-identifier grammar (client, key, and application ids), shared with
-/// the service so shells and CLIs fail fast on the same rule the API enforces.
-pub fn valid_consumer_identifier(value: &str) -> bool {
-    ratahq_contract::valid_consumer_identifier(value)
-}
-
-/// Validate a RataHQ origin: `https://host[:port]`, or `http://` to a loopback host (a local
-/// proxy or SSH tunnel). The input must already be canonical — `Url::parse` would otherwise
-/// silently repair it (empty userinfo, `https:host`, dot segments, case, default port) — and
-/// may omit only the trailing `/`.
-pub fn validate_origin(input: &str) -> Result<Url, Error> {
-    if has_whitespace_or_control(input) {
-        return Err(Error::InvalidOrigin);
-    }
-    let url = Url::parse(input).map_err(|_| Error::InvalidOrigin)?;
-    if url.username() != ""
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || url.path() != "/"
-        || url.host().is_none()
-        || url.port() == Some(0)
-        || input.strip_suffix('/').unwrap_or(input) != url.as_str().trim_end_matches('/')
-    {
-        return Err(Error::InvalidOrigin);
-    }
-    if url.scheme() != "https" && !(url.scheme() == "http" && is_loopback_host(&url)) {
-        return Err(Error::InvalidOrigin);
-    }
-    Ok(url)
-}
-
-fn parse_token_audience(input: &str) -> Result<Url, Error> {
-    if has_whitespace_or_control(input) {
-        return Err(Error::InvalidTokenAudience);
-    }
-    let url = Url::parse(input).map_err(|_| Error::InvalidTokenAudience)?;
-    if url.scheme() != "https"
-        || url.username() != ""
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || url.path() != "/api/v1/token"
-        || url.host().is_none()
-        || url.port() == Some(0)
-        || url.as_str() != input
-    {
-        return Err(Error::InvalidTokenAudience);
-    }
-    Ok(url)
-}
-
-/// Form-only audience check, without the origin binding of [`validate_token_audience_for`].
-#[cfg(test)]
-fn validate_token_audience(input: &str) -> Result<String, Error> {
-    parse_token_audience(input).map(String::from)
-}
-
-/// Bind the audience to the origin. An assertion names the edge that may accept it, so for
-/// an `https` origin the audience must be that origin's own token endpoint; otherwise an
-/// assertion replayable at another edge would be handed to this one. The only supported
-/// split is an `http` loopback origin (SSH tunnel or local proxy to the edge, as the operator
-/// shell's management client uses), whose audience names the public edge it reaches.
-///
-/// Public so configuration layers (the shell) refuse exactly what [`ConsumerClient::new`] would,
-/// at configuration time, instead of mirroring these rules.
-pub fn validate_token_audience_for(origin: &Url, input: &str) -> Result<String, Error> {
-    let audience = parse_token_audience(input)?;
-    if origin.scheme() == "https"
-        && (audience.host() != origin.host()
-            || audience.port_or_known_default() != origin.port_or_known_default())
-    {
-        return Err(Error::InvalidTokenAudience);
-    }
-    Ok(audience.into())
-}
-
-async fn parse(mut response: Response) -> Result<Value, Error> {
-    let status = response.status();
-    let retry_after = response
-        .headers()
-        .get("retry-after")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<u64>().ok());
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_RESPONSE_BYTES)
-    {
-        return Err(Error::ResponseTooLarge);
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| Error::Transport)? {
-        if bytes.len() as u64 + chunk.len() as u64 > MAX_RESPONSE_BYTES {
-            return Err(Error::ResponseTooLarge);
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    if status.is_success() {
-        return serde_json::from_slice(&bytes).map_err(|_| Error::ResponseJson);
-    }
-    let problem: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    // Server-controlled text reaches terminals and logs through `Display`: drop control
-    // characters so it cannot carry ANSI escapes or forge extra lines.
-    let public = |name| {
-        problem.get(name).and_then(Value::as_str).map(|s| {
-            s.chars()
-                .filter(|character| !character.is_control())
-                .take(512)
-                .collect()
-        })
-    };
-    Err(Error::Http {
-        status,
-        code: public("code"),
-        detail: public("detail"),
-        retry_after,
-    })
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TokenResponse {
-    access_token: String,
-    token_type: String,
-    expires_at: u64,
-    scope: Vec<String>,
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+
+    /// Every generated key is 32 lowercase hex characters inside the contract grammar, and
+    /// across draws each of its 128 bit positions takes both values: no bit is fixed, as the
+    /// version and variant nibbles of a UUID v4 would be.
+    #[test]
+    fn generated_idempotency_keys_carry_128_random_bits() {
+        let mut ones = [0_u32; 128];
+        const DRAWS: u32 = 512;
+        for _ in 0..DRAWS {
+            let key = generate_idempotency_key().unwrap();
+            assert_eq!(key.len(), 32, "{key}");
+            assert!(
+                key.bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+                "{key}"
+            );
+            assert!(ratahq_contract::valid_idempotency_key(&key), "{key}");
+            let value = u128::from_str_radix(&key, 16).unwrap();
+            for (bit, count) in ones.iter_mut().enumerate() {
+                *count += u32::from((value >> bit) & 1 == 1);
+            }
+        }
+        // P(a fair bit is constant over 512 draws) = 2^-511 per bit.
+        for (bit, count) in ones.iter().enumerate() {
+            assert!(
+                (1..DRAWS).contains(count),
+                "bit {bit} was {count} of {DRAWS} draws"
+            );
+        }
+    }
     use std::io::ErrorKind;
     use std::net::{TcpListener, TcpStream};
     use std::sync::{
@@ -1398,11 +235,12 @@ mod tests {
         stream.write_all(&bytes).unwrap();
     }
 
-    /// Marks the child process spawned by [`run_isolated_child`]; child tests no-op without it.
+    /// Set in the child process [`run_isolated_child`] spawns.
     const ISOLATED_CHILD: &str = "RATAHQ_CONSUMER_CLIENT_ISOLATED_CHILD";
 
-    /// Re-run one child-only test of this binary in a child process with `env` applied, so
-    /// process-global variables (proxy, edge root) never leak into sibling tests. Returns
+    /// Re-run the calling test, by its own `test` name, in a child process with `env` applied, so
+    /// process-global variables (proxy, edge root) never leak into sibling tests. In the child the
+    /// same test function sees [`in_isolated_child`] and runs its child half instead. Returns
     /// only when the child ran exactly that one test and it passed.
     fn run_isolated_child(test: &str, env: &[(&str, String)]) {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
@@ -1433,7 +271,7 @@ mod tests {
         );
     }
 
-    fn is_isolated_child() -> bool {
+    fn in_isolated_child() -> bool {
         std::env::var_os(ISOLATED_CHILD).is_some()
     }
 
@@ -1441,11 +279,14 @@ mod tests {
     /// (signed assertion) and every bearer request must go to the configured origin only.
     #[test]
     fn environment_proxy_never_receives_the_assertion_or_bearer() {
+        if in_isolated_child() {
+            return child_request_ignores_environment_proxy();
+        }
         let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
         proxy.set_nonblocking(true).unwrap();
         let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
         run_isolated_child(
-            "tests::isolated_child_request_ignores_environment_proxy",
+            "tests::environment_proxy_never_receives_the_assertion_or_bearer",
             &[
                 ("HTTP_PROXY", proxy_url.clone()),
                 ("http_proxy", proxy_url.clone()),
@@ -1463,13 +304,17 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    // Runs its body only as the isolated child of environment_proxy_never_receives_the_assertion_or_bearer; a no-op otherwise.
-    // (Not #[ignore]: the process-journey gate refuses any ignored test.)
-    async fn isolated_child_request_ignores_environment_proxy() {
-        if !is_isolated_child() {
-            return;
-        }
+    /// The child half of `environment_proxy_never_receives_the_assertion_or_bearer`, run with
+    /// every proxy variable pointing at the parent's listener.
+    fn child_request_ignores_environment_proxy() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(child_request_ignores_environment_proxy_async());
+    }
+
+    async fn child_request_ignores_environment_proxy_async() {
         let origin = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = origin.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -1555,41 +400,15 @@ mod tests {
         );
     }
 
-    /// Finding 9: the seed is a private key; on unix a credential file granting any group or
-    /// other permission is refused rather than loaded.
-    #[cfg(unix)]
-    #[test]
-    fn credential_file_shared_with_group_or_others_is_refused() {
-        use std::os::unix::fs::PermissionsExt;
-        let credential = Credential::generate("client-mode", "key-mode").unwrap();
-        let path = std::env::temp_dir().join(format!(
-            "ratahq-credential-mode-{}.json",
-            random_id().unwrap()
-        ));
-        credential.save_new(&path).unwrap();
-        for mode in [0o640, 0o644, 0o604, 0o620, 0o660, 0o666] {
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
-            let error = Credential::load(&path).unwrap_err();
-            assert!(
-                matches!(error, Error::CredentialPermissions { mode: found } if found == mode),
-                "{mode:o} {error:?}"
-            );
-            assert!(error.to_string().contains("0600"), "{error}");
-        }
-        for mode in [0o600, 0o400] {
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
-            Credential::load(&path).unwrap();
-        }
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        std::fs::remove_file(path).unwrap();
-    }
-
     /// Finding 7: a missing prepared-onboarding file is reported as such, not as credential
     /// I/O.
     #[test]
     fn prepared_onboarding_io_is_not_reported_as_credential_io() {
         let missing = std::env::temp_dir()
-            .join(format!("ratahq-missing-{}", random_id().unwrap()))
+            .join(format!(
+                "ratahq-missing-{}",
+                generate_idempotency_key().unwrap()
+            ))
             .join("prepared.json");
         let error = PreparedOnboarding::load(&missing).unwrap_err();
         assert!(
@@ -1612,8 +431,13 @@ mod tests {
     /// isolated child.
     #[test]
     fn edge_root_requires_at_least_one_pem_certificate() {
-        let directory =
-            std::env::temp_dir().join(format!("ratahq-edge-root-{}", random_id().unwrap()));
+        if in_isolated_child() {
+            return child_edge_root_outcome();
+        }
+        let directory = std::env::temp_dir().join(format!(
+            "ratahq-edge-root-{}",
+            generate_idempotency_key().unwrap()
+        ));
         std::fs::create_dir(&directory).unwrap();
         let cases: [(&str, &[u8], &str); 5] = [
             ("valid.pem", TEST_EDGE_ROOT_PEM.as_bytes(), "ok"),
@@ -1634,7 +458,7 @@ mod tests {
             let path = directory.join(name);
             std::fs::write(&path, bytes).unwrap();
             run_isolated_child(
-                "tests::isolated_child_edge_root_outcome",
+                "tests::edge_root_requires_at_least_one_pem_certificate",
                 &[
                     ("RATAHQ_EDGE_ROOT", path.to_string_lossy().into_owned()),
                     ("RATAHQ_TEST_EDGE_ROOT_EXPECT", expect.to_owned()),
@@ -1642,7 +466,7 @@ mod tests {
             );
         }
         run_isolated_child(
-            "tests::isolated_child_edge_root_outcome",
+            "tests::edge_root_requires_at_least_one_pem_certificate",
             &[
                 (
                     "RATAHQ_EDGE_ROOT",
@@ -1653,7 +477,7 @@ mod tests {
         );
         #[cfg(unix)]
         run_isolated_child(
-            "tests::isolated_child_edge_root_outcome",
+            "tests::edge_root_requires_at_least_one_pem_certificate",
             &[
                 ("RATAHQ_EDGE_ROOT", "/dev/zero".to_owned()),
                 ("RATAHQ_TEST_EDGE_ROOT_EXPECT", "invalid".to_owned()),
@@ -1662,13 +486,9 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    #[test]
-    // Runs its body only as the isolated child of edge_root_requires_at_least_one_pem_certificate; a no-op otherwise.
-    // (Not #[ignore]: the process-journey gate refuses any ignored test.)
-    fn isolated_child_edge_root_outcome() {
-        if !is_isolated_child() {
-            return;
-        }
+    /// The child half of `edge_root_requires_at_least_one_pem_certificate`: construction
+    /// under the `RATAHQ_EDGE_ROOT` the parent set, against `RATAHQ_TEST_EDGE_ROOT_EXPECT`.
+    fn child_edge_root_outcome() {
         let outcome = ConsumerClient::new(
             "https://example.test",
             None,
@@ -1693,8 +513,10 @@ mod tests {
     /// a typed refusal rather than an unbounded read.
     #[test]
     fn oversized_local_files_are_refused_typed() {
-        let path =
-            std::env::temp_dir().join(format!("ratahq-oversized-{}.json", random_id().unwrap()));
+        let path = std::env::temp_dir().join(format!(
+            "ratahq-oversized-{}.json",
+            generate_idempotency_key().unwrap()
+        ));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -1791,41 +613,6 @@ mod tests {
         ));
     }
 
-    /// Finding 6: the origin is refused, not normalized, when the parser would have to repair
-    /// it; IPv6 loopback is an http loopback origin like 127.0.0.1.
-    #[test]
-    fn origin_must_already_be_canonical() {
-        for good in [
-            "https://example.test/",
-            "https://example.test:8443",
-            "http://[::1]:8080",
-            "http://[::1]:8080/",
-        ] {
-            assert!(validate_origin(good).is_ok(), "{good}");
-        }
-        for bad in [
-            " https://example.test",
-            "https://example.test ",
-            "https://example.test\n",
-            "https://example.test/\n",
-            "https://exa\tmple.test",
-            "\u{0}https://example.test",
-            "https://@example.test",
-            "https://:@example.test",
-            "https://example.test:0",
-            "http://127.0.0.1:0",
-            "https:example.test",
-            "https:\\\\example.test",
-            "https://example.test/a/..",
-            "https://example.test/./",
-            "https://example.test//",
-            "https://EXAMPLE.test",
-            "http://[::2]:8080",
-        ] {
-            assert!(validate_origin(bad).is_err(), "{bad:?}");
-        }
-    }
-
     /// Finding 3: an assertion signed for another edge must not be sent to this origin. The
     /// audience is refused unless it is canonical and names the origin's own scheme, host, and
     /// port; the one supported split is an http loopback origin (SSH tunnel or local proxy)
@@ -1910,34 +697,6 @@ mod tests {
                 matches!(new(origin, audience), Err(Error::InvalidTokenAudience)),
                 "{origin} {audience:?}"
             );
-        }
-    }
-
-    #[test]
-    fn origin_policy_is_fail_closed() {
-        for good in [
-            "https://example.test",
-            "http://localhost:8080",
-            "http://127.0.0.1:9",
-        ] {
-            assert!(validate_origin(good).is_ok(), "{good}");
-        }
-        assert!(validate_token_audience("https://example.test/api/v1/token").is_ok());
-        for bad in [
-            "http://example.test/api/v1/token",
-            "https://example.test/api/v1/token/",
-            "https://example.test/api/v1/contribution/typed-claims",
-        ] {
-            assert!(validate_token_audience(bad).is_err(), "{bad}");
-        }
-        for bad in [
-            "http://example.test",
-            "https://u:p@example.test",
-            "https://example.test/x",
-            "https://example.test?q=1",
-            "ftp://example.test",
-        ] {
-            assert!(validate_origin(bad).is_err(), "{bad}");
         }
     }
 
@@ -2159,11 +918,10 @@ mod tests {
             client.get_operator_history_detail(".").await,
             Err(Error::InvalidHistoryCursor)
         ));
-        let malformed_history = json!({
-            "client_id": "client-one",
-            "client_assertion": "header.payload.signature",
-            "limit": 201,
-        });
+        let malformed_history = HistoryFilter {
+            limit: Some(201),
+            ..HistoryFilter::default()
+        };
         let bearer = AssertionBearer::new("https://example.test", Duration::from_secs(1)).unwrap();
         assert!(matches!(
             bearer
@@ -2254,81 +1012,6 @@ mod tests {
         assert_eq!(status["status"], "pending");
         stop.store(true, Ordering::SeqCst);
         server.join().unwrap();
-    }
-
-    #[test]
-    fn jwt_has_exact_vocabulary_and_valid_signature() {
-        let credential = Credential::generate("client-one", "key-one").unwrap();
-        let jwt = credential
-            .signed_assertion("https://rata.test/api/v1/token", 100)
-            .unwrap();
-        let parts: Vec<_> = jwt.split('.').collect();
-        assert_eq!(parts.len(), 3);
-        let header: Value =
-            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0]).unwrap()).unwrap();
-        let claims: Value =
-            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
-        assert_eq!(header, json!({"alg":"EdDSA","kid":"key-one","typ":"JWT"}));
-        assert_eq!(claims.as_object().unwrap().len(), 6);
-        assert_eq!(claims["iss"], "client-one");
-        assert_eq!(claims["sub"], "client-one");
-        assert_eq!(claims["iat"], 100);
-        assert_eq!(claims["exp"], 220);
-        let public = credential.public().unwrap();
-        let key = VerifyingKey::from_bytes(&public.verifying_key).unwrap();
-        let signature = Signature::from_slice(&URL_SAFE_NO_PAD.decode(parts[2]).unwrap()).unwrap();
-        key.verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &signature)
-            .unwrap();
-        validate_consumer_identifier(claims["jti"].as_str().unwrap()).unwrap();
-        validate_idempotency_key(claims["jti"].as_str().unwrap()).unwrap();
-    }
-
-    #[test]
-    fn generated_jtis_always_match_the_server_identifier_grammar() {
-        let credential = Credential::generate("client-one", "key-one").unwrap();
-        for _ in 0..256 {
-            let jwt = credential
-                .signed_assertion("https://rata.test/api/v1/token", 100)
-                .unwrap();
-            let claims: Value = serde_json::from_slice(
-                &URL_SAFE_NO_PAD
-                    .decode(jwt.split('.').nth(1).unwrap())
-                    .unwrap(),
-            )
-            .unwrap();
-            let jti = claims["jti"].as_str().unwrap();
-            validate_consumer_identifier(jti).unwrap();
-            validate_idempotency_key(jti).unwrap();
-        }
-    }
-
-    #[test]
-    fn credential_file_is_private_strict_and_never_overwritten() {
-        let credential = Credential::generate("client-one", "key-one").unwrap();
-        let path =
-            std::env::temp_dir().join(format!("ratahq-credential-{}.json", random_id().unwrap()));
-        credential.save_new(&path).unwrap();
-        assert!(matches!(
-            credential.save_new(&path),
-            Err(Error::AlreadyExists)
-        ));
-        assert!(!format!("{credential:?}").contains(&credential.seed));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-        }
-        let mut value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        value["extra"] = json!(true);
-        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-        assert!(matches!(
-            Credential::load(&path),
-            Err(Error::InvalidCredential)
-        ));
-        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2946,6 +1629,52 @@ mod tests {
         server.join().unwrap();
     }
 
+    /// History reads travel as POST bodies but change nothing: they carry no idempotency key,
+    /// and the body is exactly the typed filter.
+    #[tokio::test(flavor = "current_thread")]
+    async fn history_reads_send_the_filter_without_an_idempotency_key() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (token_stream, _) = listener.accept().unwrap();
+            let (headers, _) = read_request(&token_stream);
+            assert!(headers.starts_with("POST /api/v1/token HTTP/1.1"));
+            respond(token_stream, "200 OK", token_body("rt1_history", 600));
+            for (path, body) in [
+                (
+                    "/api/v1/history",
+                    json!({"limit": 5, "kind": "claim-submitted"}),
+                ),
+                ("/api/v1/history/detail", json!({"event_id": "event-one"})),
+            ] {
+                let (stream, _) = listener.accept().unwrap();
+                let (headers, sent) = read_request(&stream);
+                assert!(
+                    headers.starts_with(&format!("POST {path} HTTP/1.1")),
+                    "{headers}"
+                );
+                assert!(
+                    !headers.to_ascii_lowercase().contains("idempotency-key"),
+                    "{headers}"
+                );
+                assert_eq!(sent, body);
+                respond(stream, "200 OK", json!({"events": []}));
+            }
+        });
+        let client = cached_test_client(&address);
+        let filter = HistoryFilter {
+            limit: Some(5),
+            kind: Some("claim-submitted".to_owned()),
+            ..HistoryFilter::default()
+        };
+        client.get_consumer_history(&filter).await.unwrap();
+        client
+            .get_consumer_history_detail("event-one")
+            .await
+            .unwrap();
+        server.join().unwrap();
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn lifecycle_and_scoped_reads_use_the_contribution_surface() {
         const CLAIM_ID: &str = "example://member/alex/event/3";
@@ -3229,8 +1958,12 @@ mod tests {
                     Err(_) => break,
                 }
             }
+            // A handler's assertion failure is the test's failure: re-raise it here so the
+            // caller's `server.join().unwrap()` fails instead of the panic being dropped.
             for child in children {
-                let _ = child.join();
+                if let Err(panic) = child.join() {
+                    std::panic::resume_unwind(panic);
+                }
             }
         })
     }
@@ -3397,8 +2130,10 @@ mod tests {
     #[test]
     fn remediation_sec_06_prepared_body_bytes_identical_across_seconds() {
         let time = ForcedTime::new(1_700_000_300);
-        let path =
-            std::env::temp_dir().join(format!("ratahq-prepared-{}.json", random_id().unwrap()));
+        let path = std::env::temp_dir().join(format!(
+            "ratahq-prepared-{}.json",
+            generate_idempotency_key().unwrap()
+        ));
         let _ = std::fs::remove_file(&path);
         let first = PreparedOnboarding::load_or_create(&path, "application-one", Some(ONBOARD_KEY))
             .unwrap();
@@ -3450,7 +2185,7 @@ mod tests {
 
         let path = std::env::temp_dir().join(format!(
             "ratahq-prepared-restart-{}.json",
-            random_id().unwrap()
+            generate_idempotency_key().unwrap()
         ));
         let _ = std::fs::remove_file(&path);
         let prepared =

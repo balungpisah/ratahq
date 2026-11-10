@@ -1,4 +1,4 @@
-// Shared browser encoding and randomness primitives for the demo surfaces.
+// Shared browser encoding, randomness and signing primitives for the shell's pages.
 // Every generated idempotency value comes from the Web Crypto CSPRNG; callers
 // may choose their byte length for a different protocol purpose.
 
@@ -35,8 +35,21 @@
     return [...raw].map((byte) => byte.toString(16).padStart(2, "0")).join("");
   }
 
+  // 16 CSPRNG bytes as 32 lowercase hex characters, as the Rust client generates them.
   function newIdempotencyKey() {
     return randomHex(16);
+  }
+
+  // A compact EdDSA JWS over `header` and `claims` with the 32-byte Ed25519 `seed`, through the
+  // vendored noble-ed25519 bundle (loaded after this file, so looked up at call time). The JSON
+  // property order of both objects is the signed byte order.
+  async function signCompactJws(header, claims, seed) {
+    const ed = globalThis.nobleEd25519 || globalThis.window?.nobleEd25519;
+    if (!ed || typeof ed.sign !== "function") throw new Error("noble-ed25519 is unavailable");
+    const utf8 = new TextEncoder();
+    const input = `${base64urlEncode(utf8.encode(JSON.stringify(header)))}.${base64urlEncode(utf8.encode(JSON.stringify(claims)))}`;
+    const signature = await ed.sign(utf8.encode(input), seed);
+    return `${input}.${base64urlEncode(signature)}`;
   }
 
   const api = Object.freeze({
@@ -44,6 +57,7 @@
     base64urlDecode,
     randomHex,
     newIdempotencyKey,
+    signCompactJws,
   });
   globalThis.ratahqWire = api;
   if (globalThis.window) globalThis.window.ratahqWire = api;

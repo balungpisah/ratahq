@@ -6,11 +6,19 @@
 
 "use strict";
 
-const { base64urlEncode, base64urlDecode, randomHex, newIdempotencyKey } = window.ratahqWire;
+const { base64urlEncode, base64urlDecode, randomHex, newIdempotencyKey, signCompactJws } = window.ratahqWire;
+const {
+  IDEMPOTENCY_KEY,
+  validIdentifier,
+  renderResult,
+  dateToUnixSeconds,
+  todayUTC,
+  copyText,
+  downloadText,
+  createJourney,
+} = window.ratahqUi;
 
 const ed = window.nobleEd25519;
-const IDENT = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
-const GRANT_ID = /^[A-Za-z0-9_-]{22,128}$/;
 const UTF8 = new TextEncoder();
 const MAX_JSON_BYTES = 1024 * 1024;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -147,96 +155,16 @@ function stepIsLocked(key) {
   return key !== "chooser" && key !== CREDENTIAL_STEP && credential.locked;
 }
 
-// The signing harness runs this file without a real DOM; every rail query
-// degrades to an empty list there while browsers get the live nodes.
-function journeyNodes(selector) {
-  return typeof document.querySelectorAll === "function" ? [...document.querySelectorAll(selector)] : [];
-}
-
-function updateRail() {
-  for (const button of journeyNodes(".rail-step")) {
-    const key = button.dataset.goto || "";
-    const locked = stepIsLocked(key);
-    const done = !locked && journeyDone.has(key);
-    const current = !locked && !done && state.journey.step === key;
-    button.classList.toggle("is-done", done);
-    button.classList.toggle("is-current", current);
-    button.classList.toggle("is-locked", locked);
-    button.classList.toggle("is-todo", !locked && !done && !current);
-    if (current) button.setAttribute("aria-current", "step");
-    else button.removeAttribute("aria-current");
-    if (locked) button.setAttribute("aria-disabled", "true");
-    else button.removeAttribute("aria-disabled");
-    const status = button.querySelector(".rail-step-status");
-    if (status) status.textContent = locked ? "🔒" : done ? "✓" : "";
-    button.title = locked ? "Unlock your credential first" : "";
-  }
-  for (const item of journeyNodes(".rail-intent")) {
-    const intent = item.dataset.intent || "";
-    const expanded = intent === state.journey.intent;
-    item.classList.toggle("is-active", expanded);
-    const header = item.querySelector(".rail-intent-button");
-    if (header) header.setAttribute("aria-expanded", expanded ? "true" : "false");
-    const list = item.querySelector(".rail-steps");
-    if (list) list.hidden = !expanded;
-    const note = item.querySelector(".rail-lock-note");
-    if (note) note.hidden = !(expanded && credential.locked);
-  }
-}
-
-function showPane(focus = true) {
-  const key = state.journey.step;
-  let pane = null;
-  for (const section of journeyNodes(".journey-step")) {
-    const active = section.dataset.step === key;
-    section.hidden = !active;
-    if (active) pane = section;
-  }
-  updateRail();
-  if (!pane) return;
-  pane.scrollIntoView({ behavior: "smooth", block: "start" });
-  if (focus) {
-    const heading = pane.querySelector("h2");
-    if (heading && typeof heading.focus === "function") heading.focus();
-  }
-}
-
-function goToStep(intent, key) {
-  if (intent === null || JOURNEY_INTENTS.has(intent)) state.journey.intent = intent;
-  state.journey.step = stepIsLocked(key) ? CREDENTIAL_STEP : key;
-  showPane();
-}
-
-function selectIntent(intent, focus = true) {
-  if (!JOURNEY_INTENTS.has(intent)) return;
-  state.journey.intent = intent;
-  const steps = journeyNodes(`.rail-step[data-intent="${intent}"]`).map((button) => button.dataset.goto || "");
-  let target;
-  if (credential.locked) target = CREDENTIAL_STEP;
-  else target = steps.find((key) => key !== CREDENTIAL_STEP && !journeyDone.has(key)) || steps[steps.length - 1] || CREDENTIAL_STEP;
-  state.journey.step = target;
-  showPane(focus);
-}
-
-function markDone(key) {
-  if (journeyDone.has(key)) return;
-  journeyDone.add(key);
-  updateRail();
-}
-function wireJourney() {
-  for (const button of journeyNodes(".rail-step")) {
-    button.addEventListener("click", () => goToStep(button.dataset.intent || null, button.dataset.goto || "chooser"));
-  }
-  for (const button of journeyNodes(".rail-intent-button")) {
-    button.addEventListener("click", () => {
-      const intent = button.closest(".rail-intent")?.dataset.intent || "";
-      selectIntent(intent);
-    });
-  }
-  for (const button of journeyNodes("[data-intent-pick]")) {
-    button.addEventListener("click", () => selectIntent(button.dataset.intentPick));
-  }
-}
+const rail = createJourney({
+  intents: JOURNEY_INTENTS,
+  position: () => state.journey,
+  done: journeyDone,
+  isLocked: stepIsLocked,
+  fallback: CREDENTIAL_STEP,
+  lockedTitle: "Unlock your credential first",
+});
+const { updateRail, showPane, goToStep, selectIntent, markDone } = rail;
+const wireJourney = rail.wire;
 const ACTION_SUBMITS = [
   "claimSubmit",
   "eventSubmit",
@@ -272,34 +200,6 @@ function setInvalid(node, invalid) {
   }
 }
 
-function renderResult(node, tone, title, rows) {
-  if (!has(node)) return;
-  node.className = `result-panel is-${tone}`;
-  node.innerHTML = "";
-  const heading = document.createElement("p");
-  heading.className = "result-head";
-  const dot = document.createElement("span");
-  dot.className = `status-dot is-${tone}`;
-  dot.setAttribute("aria-hidden", "true");
-  const text = document.createElement("span");
-  text.textContent = title;
-  heading.append(dot, text);
-  node.appendChild(heading);
-  if (Array.isArray(rows) && rows.length > 0) {
-    const list = document.createElement("dl");
-    list.className = "result-facts";
-    for (const [term, value] of rows) {
-      if (value === undefined || value === null || value === "") continue;
-      const dt = document.createElement("dt");
-      dt.textContent = String(term);
-      const dd = document.createElement("dd");
-      dd.textContent = String(value);
-      list.append(dt, dd);
-    }
-    node.appendChild(list);
-  }
-}
-
 function appendRaw(node, value) {
   if (!has(node)) return;
   const details = document.createElement("details");
@@ -331,10 +231,6 @@ function formatJson(value) {
   }
 }
 
-function validIdentifier(value, max = 128) {
-  return typeof value === "string" && value.length >= 1 && value.length <= max && IDENT.test(value);
-}
-
 function validText(value, maxBytes) {
   return typeof value === "string" && value.length > 0
     && !/[\u0000-\u001f\u007f-\u009f\uD800-\uDFFF]/u.test(value)
@@ -342,12 +238,12 @@ function validText(value, maxBytes) {
 }
 
 function validGrant(value) {
-  return typeof value === "string" && GRANT_ID.test(value);
+  return typeof value === "string" && IDEMPOTENCY_KEY.test(value);
 }
 
 // Byte-compatible with the Rust client's signed_assertion. Keep header and claim
 // property order stable: the Rust interop test verifies the exact signing bytes.
-async function signAssertion() {
+function signAssertion() {
   const now = Math.floor(Date.now() / 1000);
   const header = { alg: "EdDSA", kid: credential.keyId, typ: "JWT" };
   const claims = {
@@ -358,9 +254,7 @@ async function signAssertion() {
     exp: now + 120,
     jti: randomHex(16),
   };
-  const signingInput = `${base64urlEncode(new TextEncoder().encode(JSON.stringify(header)))}.${base64urlEncode(new TextEncoder().encode(JSON.stringify(claims)))}`;
-  const signature = await ed.sign(new TextEncoder().encode(signingInput), credential.seed);
-  return `${signingInput}.${base64urlEncode(signature)}`;
+  return signCompactJws(header, claims, credential.seed);
 }
 
 function stableJson(value) {
@@ -543,26 +437,6 @@ function authFailure(result) {
     "invalid-client-assertion",
     "unauthorized-client",
   ].includes(problemCode(result));
-}
-
-function dateToUnixSeconds(value, endOfDay = false) {
-  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
-  const [year, month, day] = value.split("-").map(Number);
-  const millis = Date.UTC(year, month - 1, day, endOfDay ? 23 : 0, endOfDay ? 59 : 0, endOfDay ? 59 : 0);
-  const date = new Date(millis);
-  if (
-    date.getUTCFullYear() !== year ||
-    date.getUTCMonth() !== month - 1 ||
-    date.getUTCDate() !== day ||
-    !Number.isSafeInteger(millis / 1000)
-  ) return null;
-  return millis / 1000;
-}
-
-function todayUTC(offsetDays = 0) {
-  const now = new Date(Date.now());
-  const start = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) + offsetDays * 86400000;
-  return new Date(start).toISOString().slice(0, 10);
 }
 
 function parseJsonTextarea(node, label) {
@@ -942,47 +816,12 @@ function setResponseTools(copyNode, downloadNode, kind, value) {
   setDisabled(downloadNode, false);
 }
 
-async function copyValue(value) {
-  const text = formatJson(value);
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Try a local textarea fallback below.
-  }
-  try {
-    const textarea = document.createElement("textarea");
-    textarea.value = text;
-    textarea.setAttribute("readonly", "true");
-    textarea.style.position = "fixed";
-    textarea.style.opacity = "0";
-    document.body.appendChild(textarea);
-    textarea.select();
-    const ok = document.execCommand?.("copy") === true;
-    textarea.remove();
-    return ok;
-  } catch {
-    return false;
-  }
+function copyValue(value) {
+  return copyText(formatJson(value));
 }
 
 function downloadValue(value, filename) {
-  try {
-    const blob = new Blob([formatJson(value)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = filename;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
-    return true;
-  } catch {
-    return false;
-  }
+  return downloadText(filename, formatJson(value), "application/json");
 }
 
 function actionRows(data, result = null) {

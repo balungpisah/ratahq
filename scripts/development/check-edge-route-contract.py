@@ -36,6 +36,8 @@ SHELL_ROUTES = (
     ("GET", "/static/app.css"),
     ("GET", "/static/join.js"),
     ("GET", "/static/consumer.js"),
+    ("GET", "/static/crypto.js"),
+    ("GET", "/static/ui.js"),
     ("GET", "/static/noble-ed25519.js"),
     ("GET", "/healthz"),
     ("GET", "/readyz"),
@@ -57,7 +59,7 @@ SHELL_ROUTES = (
     ("POST", "/consumer/history/detail"),
 )
 # Source of truth: the same build_router, operator side. The operator site forwards
-# only the console document, its two static assets, probes, and /operator/* JSON.
+# only the console document, its static assets, probes, and /operator/* JSON.
 PUBLIC_ROUTES = (
     ("GET", "/"),
     ("GET", "/join"),
@@ -79,6 +81,8 @@ PUBLIC_DENY_MESSAGE = "Not available here."
 OPERATOR_ROUTES = (
     ("GET", "/operator"),
     ("GET", "/static/operator.js"),
+    ("GET", "/static/crypto.js"),
+    ("GET", "/static/ui.js"),
     ("GET", "/static/app.css"),
     ("GET", "/healthz"),
     ("GET", "/readyz"),

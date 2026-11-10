@@ -21,7 +21,7 @@ use ed25519_dalek::{Signature, SigningKey, Verifier, VerifyingKey};
 use ratahq_consumer_client::Credential;
 use ratahq_shell::{
     app::{ShellState, build_router},
-    config::{DemoRoutes, ShellConfig},
+    config::ShellConfig,
 };
 
 const CLIENT_ID: &str = "consumer-harness";
@@ -37,19 +37,15 @@ fn manifest_dir() -> std::path::PathBuf {
 
 /// Serve the shell with no upstream: the bundle route never leaves the process.
 async fn served_bundle() -> Vec<u8> {
-    let config = ShellConfig {
-        listen: "127.0.0.1:0".parse().unwrap(),
-        base_url: "http://127.0.0.1:1".to_owned(),
-        token_audience: AUDIENCE.to_owned(),
-        credential: Credential::generate("client-harness", "key-harness").unwrap(),
-        client_id: "client-harness".to_owned(),
-        key_id: "key-harness".to_owned(),
-        management_base_url: None,
-        operator_token: None,
-        http_timeout: Duration::from_secs(5),
-        oidc: None,
-    };
-    let state = ShellState::from_config_with(&config, DemoRoutes::Enabled).unwrap();
+    let config = ShellConfig::builder(
+        "http://127.0.0.1:1",
+        AUDIENCE,
+        Credential::generate("client-harness", "key-harness").unwrap(),
+    )
+    .http_timeout(Duration::from_secs(5))
+    .build()
+    .unwrap();
+    let state = ShellState::new(config).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
@@ -249,6 +245,7 @@ const sandbox = {
 };
 vm.createContext(sandbox);
 vm.runInContext(readFileSync(join(staticDir, "crypto.js"), "utf8"), sandbox, { filename: "crypto.js" });
+vm.runInContext(readFileSync(join(staticDir, "ui.js"), "utf8"), sandbox, { filename: "ui.js" });
 vm.runInContext(readFileSync(join(staticDir, "app.js"), "utf8"), sandbox, { filename: "app.js" });
 
 const handle = "bc1432c1d2cee0edfe4373a48d807a17";

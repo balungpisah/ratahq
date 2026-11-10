@@ -12,6 +12,8 @@ const MAX_BACKOFF_MS = 60_000;
 const MAX_EVENTS = 500;
 
 const $ = (id) => document.getElementById(id);
+const { newIdempotencyKey } = window.ratahqWire;
+const { IDEMPOTENCY_KEY, createJourney } = window.ratahqUi;
 
 const el = {
   gateForm: $("gate-form"),
@@ -173,94 +175,19 @@ function stepIsLocked(key) {
   return key !== "chooser" && key !== CREDENTIAL_STEP && credentialLocked();
 }
 
-function journeyNodes(selector) {
-  return typeof document.querySelectorAll === "function" ? [...document.querySelectorAll(selector)] : [];
-}
-
-function updateRail() {
-  for (const button of journeyNodes(".rail-step")) {
-    const key = button.dataset.goto || "";
-    const locked = stepIsLocked(key);
-    const done = !locked && journeyDone.has(key);
-    const current = !locked && !done && state.journey.step === key;
-    button.classList.toggle("is-done", done);
-    button.classList.toggle("is-current", current);
-    button.classList.toggle("is-locked", locked);
-    if (locked) button.setAttribute("aria-disabled", "true");
-    else button.removeAttribute("aria-disabled");
-    const status = button.querySelector(".rail-step-status");
-    if (status) status.textContent = locked ? "🔒" : done ? "✓" : "";
-    button.title = locked ? "Unlock with the operator token first" : "";
-  }
-  for (const item of journeyNodes(".rail-intent")) {
-    const intent = item.dataset.intent || "";
-    const expanded = intent === state.journey.intent;
-    item.classList.toggle("is-active", expanded);
-    const header = item.querySelector(".rail-intent-button");
-    if (header) header.setAttribute("aria-expanded", expanded ? "true" : "false");
-    const list = item.querySelector(".rail-steps");
-    if (list) list.hidden = !expanded;
-    const note = item.querySelector(".rail-lock-note");
-    if (note) note.hidden = !(expanded && credentialLocked());
-  }
-}
-
-function showPane(focus = true) {
-  const key = state.journey.step;
-  let pane = null;
-  for (const section of journeyNodes(".journey-step")) {
-    const active = section.dataset.step === key;
-    section.hidden = !active;
-    if (active) pane = section;
-  }
-  updateRail();
-  if (!pane) return;
-  // Only user-initiated navigation scrolls and focuses; silent refreshes (lock,
-  // unlock, background fills) leave the page where the operator put it.
-  if (focus) {
-    pane.scrollIntoView({ behavior: "smooth", block: "start" });
-    const heading = pane.querySelector("h2");
-    if (heading && typeof heading.focus === "function") heading.focus();
-  }
-}
-
-function goToStep(intent, key) {
-  if (intent === null || JOURNEY_INTENTS.has(intent)) state.journey.intent = intent;
-  state.journey.step = stepIsLocked(key) ? CREDENTIAL_STEP : key;
-  showPane();
-}
-
-function selectIntent(intent, focus = true) {
-  if (!JOURNEY_INTENTS.has(intent)) return;
-  state.journey.intent = intent;
-  const steps = journeyNodes(`.rail-step[data-intent="${intent}"]`).map((button) => button.dataset.goto || "");
-  let target;
-  if (credentialLocked()) target = CREDENTIAL_STEP;
-  else target = steps.find((key) => key !== CREDENTIAL_STEP && !journeyDone.has(key)) || steps[steps.length - 1] || CREDENTIAL_STEP;
-  state.journey.step = target;
-  showPane(focus);
-}
-
-function markDone(key) {
-  if (journeyDone.has(key)) return;
-  journeyDone.add(key);
-  updateRail();
-}
-
-function wireJourney() {
-  for (const button of journeyNodes(".rail-step")) {
-    button.addEventListener("click", () => goToStep(button.dataset.intent || null, button.dataset.goto || "chooser"));
-  }
-  for (const button of journeyNodes(".rail-intent-button")) {
-    button.addEventListener("click", () => {
-      const intent = button.closest(".rail-intent")?.dataset.intent || "";
-      selectIntent(intent);
-    });
-  }
-  for (const button of journeyNodes("[data-intent-pick]")) {
-    button.addEventListener("click", () => selectIntent(button.dataset.intentPick));
-  }
-}
+// Only user-initiated navigation scrolls and focuses; silent refreshes (lock, unlock,
+// background fills) leave the page where the operator put it.
+const rail = createJourney({
+  intents: JOURNEY_INTENTS,
+  position: () => state.journey,
+  done: journeyDone,
+  isLocked: stepIsLocked,
+  fallback: CREDENTIAL_STEP,
+  lockedTitle: "Unlock with the operator token first",
+  scrollWhenSilent: false,
+});
+const { updateRail, showPane, goToStep, selectIntent, markDone } = rail;
+const wireJourney = rail.wire;
 
 // ---------------------------------------------------------------- Transport
 
@@ -438,12 +365,6 @@ function shortId(value) {
 // be a 404: no Check action is offered for identity-* journal entries.
 function operationCheckable(op) {
   return Boolean(op && op.operation_id) && !(typeof op.action === "string" && op.action.startsWith("identity-"));
-}
-
-function randomKey() {
-  const bytes = new Uint8Array(16);
-  crypto.getRandomValues(bytes);
-  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 const PROBE_LABEL = { ready: "Ready", "not-ready": "Not ready", unreachable: "Unreachable" };
@@ -1476,7 +1397,7 @@ async function submitOnboard(applicationId, idempotencyKey) {
         ["State", opState || "not reported"],
         ["Request", result.requestId],
       ], data);
-      el.onboardKey.value = randomKey();
+      el.onboardKey.value = newIdempotencyKey();
       if (operationId) el.lookupId.value = operationId;
       markDone("onboard.file");
       markDone("onboard.result");
@@ -1575,7 +1496,7 @@ async function submitLifecycle(pending) {
         ["Epochs now", `client ${epoch("client_epoch")} · key ${epoch("key_epoch")} · grant ${epoch("grant_epoch")}`],
         ["Request", result.requestId],
       ], data);
-      el.lifecycleKey.value = randomKey();
+      el.lifecycleKey.value = newIdempotencyKey();
       el.lifecycleCreated.value = "";
       if (operationId) el.lifecycleLookupId.value = operationId;
       markDone("lifecycle.compose");
@@ -1968,7 +1889,7 @@ function reviewDecision(request, approve, reason) {
     && existing.reason === normalizedReason;
   state.pendingDecision = sameDecision
     ? existing
-    : { requestId, applicationId: request.application_id, approve, reason: normalizedReason, key: randomKey(), recordChecked: false };
+    : { requestId, applicationId: request.application_id, approve, reason: normalizedReason, key: newIdempotencyKey(), recordChecked: false };
   state.pendingDecision.recordChecked = false;
   el.confirmHeading.textContent = approve ? "Confirm registration approval" : "Confirm registration refusal";
   el.confirmAccept.textContent = approve ? "Approve request" : "Refuse request";
@@ -2192,8 +2113,8 @@ async function enterLive(status) {
   showView("live");
   renderRoster();
   renderAttention();
-  el.onboardKey.value = el.onboardKey.value || randomKey();
-  el.lifecycleKey.value = el.lifecycleKey.value || randomKey();
+  el.onboardKey.value = el.onboardKey.value || newIdempotencyKey();
+  el.lifecycleKey.value = el.lifecycleKey.value || newIdempotencyKey();
   syncLifecycleKeyFields();
   markDone(CREDENTIAL_STEP);
   showPane(false);
@@ -2284,7 +2205,7 @@ for (const button of el.feedFilters) {
 }
 
 el.onboardKeyRegen.addEventListener("click", () => {
-  el.onboardKey.value = randomKey();
+  el.onboardKey.value = newIdempotencyKey();
 });
 
 el.onboardForm.addEventListener("submit", (event) => {
@@ -2296,7 +2217,7 @@ el.onboardForm.addEventListener("submit", (event) => {
     el.onboardApp.focus();
     return;
   }
-  if (!/^[A-Za-z0-9_-]{22,128}$/.test(key)) {
+  if (!IDEMPOTENCY_KEY.test(key)) {
     renderResult(el.onboardResult, "refused", "Not sent", [["Reason", "Idempotency key must be 22–128 characters of A–Z, a–z, 0–9, - or _."]]);
     el.onboardKey.focus();
     return;
@@ -2360,7 +2281,7 @@ for (const radio of document.querySelectorAll('input[name="lifecycle-action"]'))
 }
 
 el.lifecycleKeyRegen.addEventListener("click", () => {
-  el.lifecycleKey.value = randomKey();
+  el.lifecycleKey.value = newIdempotencyKey();
   el.lifecycleCreated.value = "";
 });
 
@@ -2396,7 +2317,7 @@ el.lifecycleForm.addEventListener("submit", (event) => {
   if (keyEpoch === null) return;
   const grantEpoch = readEpoch(el.lifecycleEpochGrant, "Grant");
   if (grantEpoch === null) return;
-  if (!/^[A-Za-z0-9_-]{22,128}$/.test(key)) {
+  if (!IDEMPOTENCY_KEY.test(key)) {
     renderResult(el.lifecycleResult, "refused", "Not sent", [["Reason", "Idempotency key must be 22–128 characters of A–Z, a–z, 0–9, - or _."]]);
     el.lifecycleKey.focus();
     return;
@@ -2564,12 +2485,12 @@ const IDENTITY_TEMPLATES = {
 };
 
 function identityKey(action) {
-  if (!identity.keys.has(action)) identity.keys.set(action, randomKey());
+  if (!identity.keys.has(action)) identity.keys.set(action, newIdempotencyKey());
   return identity.keys.get(action);
 }
 
 function identityCaseId() {
-  return `case-${randomKey().slice(0, 12)}`;
+  return `case-${newIdempotencyKey().slice(0, 12)}`;
 }
 
 function identityTemplate() {

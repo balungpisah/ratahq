@@ -9,8 +9,8 @@
 "use strict";
 
 const ed = window.nobleEd25519;
-const { base64urlEncode, base64urlDecode, randomHex, newIdempotencyKey } = window.ratahqWire;
-const IDENT = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
+const { base64urlEncode, base64urlDecode, randomHex, newIdempotencyKey, signCompactJws } = window.ratahqWire;
+const { validIdentifier, renderResult } = window.ratahqUi;
 const CLIENT_ID = /^client-[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
 const STATUS_PROOF_TYPE = "ratahq-registration-status+jwt";
 const STATUS_REFRESH_MS = 30_000;
@@ -86,31 +86,6 @@ const statusState = {
   lastResult: null,
 };
 
-function renderResult(node, tone, title, rows = []) {
-  node.className = `result-panel is-${tone}`;
-  node.replaceChildren();
-  const heading = document.createElement("p");
-  heading.className = "result-head";
-  const dot = document.createElement("span");
-  dot.className = `status-dot is-${tone}`;
-  dot.setAttribute("aria-hidden", "true");
-  const text = document.createElement("span");
-  text.textContent = title;
-  heading.append(dot, text);
-  node.appendChild(heading);
-  if (rows.length === 0) return;
-  const list = document.createElement("dl");
-  list.className = "result-facts";
-  for (const [term, value] of rows) {
-    const dt = document.createElement("dt");
-    dt.textContent = term;
-    const dd = document.createElement("dd");
-    dd.textContent = value == null ? "" : String(value);
-    list.append(dt, dd);
-  }
-  node.appendChild(list);
-}
-
 function clearResult(node) {
   node.className = "result-panel";
   node.replaceChildren();
@@ -133,10 +108,6 @@ function problemRows(result) {
     ["Detail", typeof data.detail === "string" ? data.detail : ""],
     ["Request", typeof data.request_id === "string" ? data.request_id : ""],
   ].filter(([, value]) => value !== "");
-}
-
-function validIdentifier(value, max) {
-  return typeof value === "string" && value.length >= 1 && value.length <= max && IDENT.test(value);
 }
 
 function parseSubjects(raw) {
@@ -716,9 +687,7 @@ async function signApplicantProof(challenge, credential) {
     key_id: credential.keyId,
     verifying_key: credential.verifyingB64,
   };
-  const input = `${base64urlEncode(new TextEncoder().encode(JSON.stringify(header)))}.${base64urlEncode(new TextEncoder().encode(JSON.stringify(claims)))}`;
-  const signature = await ed.sign(new TextEncoder().encode(input), credential.seed);
-  return `${input}.${base64urlEncode(signature)}`;
+  return signCompactJws(header, claims, credential.seed);
 }
 
 function normalizeStatus(data) {

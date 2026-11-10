@@ -6,6 +6,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod support;
+
 use std::{
     net::SocketAddr,
     sync::{
@@ -62,11 +64,7 @@ async fn submit(
     if state.problem_mode {
         // Known code, deliberately wrong status: the shell must emit the
         // table's canonical 404, not the upstream 400.
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"code": "claim-not-found", "detail": "gone"})),
-        )
-            .into_response();
+        return support::problem(StatusCode::BAD_REQUEST, "claim-not-found", "gone");
     }
     let _: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
     (
@@ -111,14 +109,11 @@ fn history_event(event_id: &str) -> serde_json::Value {
 async fn history_page(body: axum::body::Bytes) -> axum::response::Response {
     let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
     if parsed.get("client_id").is_some() || parsed.get("client_assertion").is_some() {
-        return (
+        return support::problem(
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "code": "malformed-request",
-                "detail": "history auth coordinates must stay out of the API body"
-            })),
-        )
-            .into_response();
+            "malformed-request",
+            "history auth coordinates must stay out of the API body",
+        );
     }
     (
         StatusCode::OK,
@@ -269,14 +264,11 @@ async fn file_registration(body: axum::body::Bytes) -> axum::response::Response 
         && parsed.get("seed").is_none()
         && parsed.get("idempotency_key").is_none();
     if !shape_ok {
-        return (
+        return support::problem(
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "code": "malformed-request",
-                "detail": "upstream mock: filing body is not the contract shape"
-            })),
-        )
-            .into_response();
+            "malformed-request",
+            "upstream mock: filing body is not the contract shape",
+        );
     }
     (
         StatusCode::OK,
@@ -293,11 +285,12 @@ async fn file_registration(body: axum::body::Bytes) -> axum::response::Response 
         .into_response()
 }
 
-async fn mgmt_fallback(State(state): State<MockState>) -> impl axum::response::IntoResponse {
+async fn mgmt_fallback(State(state): State<MockState>) -> axum::response::Response {
     state.mgmt_hits.fetch_add(1, Ordering::SeqCst);
-    (
+    support::problem(
         StatusCode::INTERNAL_SERVER_ERROR,
-        Json(serde_json::json!({"code": "serialization", "detail": "must never happen"})),
+        "serialization",
+        "must never happen",
     )
 }
 
@@ -543,11 +536,11 @@ async fn fixture_named(problem_mode: bool, with_management: bool, name: &str) ->
                 let mgmt_hits = Arc::clone(&mgmt_hits);
                 async move {
                     mgmt_hits.fetch_add(1, Ordering::SeqCst);
-                    (
+                    support::problem(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(serde_json::json!({"code": "serialization", "detail": "unexpected management path"})),
+                        "serialization",
+                        "unexpected management path",
                     )
-                        .into_response()
                 }
             }
         });
@@ -557,29 +550,18 @@ async fn fixture_named(problem_mode: bool, with_management: bool, name: &str) ->
             .unwrap();
     });
     let mgmt_origin = format!("http://{mgmt_addr}");
-    let (management_base_url, operator_token) = if with_management {
-        (Some(mgmt_origin), Some(std::fs::read(&token_path).unwrap()))
-    } else {
-        (None, None)
-    };
-    let config = ShellConfig {
-        listen: "127.0.0.1:0".parse().unwrap(),
-        base_url: mock_origin,
-        token_audience: "https://ratahq.internal/api/v1/token".to_owned(),
-        credential: Credential::load(&cred_path).unwrap(),
-        client_id: "client-one".to_owned(),
-        key_id: "key-one".to_owned(),
-        management_base_url,
-        operator_token,
-        http_timeout: Duration::from_secs(10),
-        oidc: None,
-    };
-    let demo_routes = if with_management {
-        DemoRoutes::Disabled
-    } else {
-        DemoRoutes::Enabled
-    };
-    let state = ShellState::from_config_with(&config, demo_routes).unwrap();
+    let mut config = ShellConfig::builder(
+        mock_origin,
+        "https://ratahq.internal/api/v1/token",
+        Credential::load(&cred_path).unwrap(),
+    )
+    .http_timeout(Duration::from_secs(10));
+    if with_management {
+        config = config
+            .management(mgmt_origin, std::fs::read(&token_path).unwrap())
+            .demo_routes(DemoRoutes::Disabled);
+    }
+    let state = ShellState::new(config.build().unwrap()).unwrap();
     let shell_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let shell_addr: SocketAddr = shell_listener.local_addr().unwrap();
     let shell_task = tokio::spawn(async move {
@@ -1103,6 +1085,23 @@ async fn join_filing_rejects_secrets_and_bad_shapes() {
         let problem: serde_json::Value = response.json().await.unwrap();
         assert_eq!(problem["code"], "malformed-request", "{label}");
     }
+}
+
+/// A filing is JSON: another declared type is refused with `415` and never forwarded.
+#[tokio::test]
+async fn join_filing_refuses_a_non_json_content_type() {
+    let fx = fixture(false, false).await;
+    let response = client()
+        .post(format!("{}/join/requests", fx.shell_base))
+        .header("content-type", "text/plain")
+        .body(filing_body().to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 415);
+    let problem: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(problem["code"], "unsupported-media-type");
+    assert_eq!(fx.token_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

@@ -298,18 +298,3 @@ mod tests {
         assert_eq!(future.counts.ready, Duration::ZERO);
     }
 }
-#[derive(Default)]
-pub struct Samples(Vec<Duration>);
-
-impl Samples {
-    pub fn push(&mut self, value: Duration) {
-        self.0.push(value);
-    }
-    pub fn median_us(&self) -> f64 {
-        let mut values = self.0.clone();
-        values.sort();
-        values
-            .get(values.len() / 2)
-            .map_or(0.0, |value| value.as_secs_f64() * 1e6)
-    }
-}

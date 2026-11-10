@@ -19,13 +19,14 @@
 //! **What must not survive it (P6).** [`verify_residue_free`] audits an executed artifact
 //! for any surviving mention of the revoked anchor group: in a node atom, in a sink atom,
 //! in the anchor vector, or in a principal budget sink that names the group. Residue is a
-//! typed refusal naming where it was found, never a warning.
+//! typed refusal naming where it was found, never a warning, and a group the artifact has
+//! never heard of is refused rather than certified clean.
 //!
 //! **The normalization consequence (P7).** Anchor weights are normalized to sum one, so
 //! revoking one anchor rescales every surviving group's restart share by exactly the
 //! normalization ratio: revoking one of three equal anchors scales survivors by exactly
-//! `(1/2) / (1/3) = 3/2`. `normalization_ratio` computes that ratio from two artifacts
-//! so the consumer-facing consequence is checkable rather than asserted.
+//! `(1/2) / (1/3) = 3/2`. Both artifacts carry their anchor vectors, so the ratio is
+//! checkable from them rather than asserted.
 //!
 //! **The stable score (P9), and how far it is proven.** The ledger records, and this
 //! module repeats without softening it: *absolute scores are not comparable across
@@ -51,24 +52,9 @@ use crate::{
     domain::SubjectId,
     error::EngineError,
     execution::{ExecutionArtifact, TraceAtom},
-    pipeline::ObservationSnapshot,
-    rational::Rational,
+    pipeline::{ObservationSnapshot, anchor_subject_of},
+    rational::{Rational, bounded_sum},
 };
-
-/// The prefix the pipeline gives every designated anchor's group, from
-/// [`crate::pipeline::ObservationSnapshot::to_mechanism_manifest`].
-#[cfg(test)]
-pub const ANCHOR_GROUP_PREFIX: &str = "anchor-group:";
-
-/// The anchor group a designated subject originates mass under.
-#[cfg(test)]
-pub fn anchor_group_of(subject: &SubjectId) -> String {
-    format!("{ANCHOR_GROUP_PREFIX}{subject}")
-}
-
-// --------------------------------------------------------------------------
-// P6: snapshot-level revocation.
-// --------------------------------------------------------------------------
 
 /// Revoke one subject's anchor designation, returning the revoked snapshot.
 ///
@@ -122,10 +108,6 @@ pub fn revoke_anchor(
     Ok(revoked)
 }
 
-// --------------------------------------------------------------------------
-// P6: the residue audit over an executed artifact.
-// --------------------------------------------------------------------------
-
 /// Audit an executed artifact for any surviving trace of a revoked anchor group.
 ///
 /// The artifact is validated first; an invalid artifact refuses before any audit claim is
@@ -150,6 +132,12 @@ pub fn revoke_anchor(
 /// plain per-subject principal budget sink keyed `principal:<ex-anchor>`. Revocation
 /// removes a designation, not a person: the ex-anchor may still be an ordinary source of
 /// support and still spends its own budget. Flagging those would refuse correct artifacts.
+///
+/// A clean verdict needs a group that existed: `revoked_group` must be
+/// [`crate::pipeline::anchor_group_of`] of a subject the artifact still names, as a node
+/// terminal or as a hop endpoint. Otherwise the audit refuses with
+/// [`EngineError::UnknownAnchorGroup`], because "no trace survives" is vacuously true of a
+/// group nobody ever held — a typo would certify clean.
 pub fn verify_residue_free(
     artifact: &ExecutionArtifact,
     revoked_group: &str,
@@ -188,6 +176,23 @@ pub fn verify_residue_free(
     if artifact.anchor_vector.contains_key(revoked_group) {
         return Err(residue("the anchor vector".to_owned()));
     }
+    let known = anchor_subject_of(revoked_group).is_some_and(|subject| {
+        let hops = || {
+            artifact
+                .nodes
+                .iter()
+                .flat_map(|node| &node.atoms)
+                .chain(artifact.sinks.iter().flat_map(|sink| &sink.atoms))
+                .flat_map(|atom| &atom.hops)
+        };
+        artifact.nodes.iter().any(|node| node.subject == subject)
+            || hops().any(|hop| hop.source == subject || hop.target == subject)
+    });
+    if !known {
+        return Err(EngineError::UnknownAnchorGroup {
+            group: revoked_group.to_owned(),
+        });
+    }
     Ok(())
 }
 
@@ -195,10 +200,6 @@ pub fn verify_residue_free(
 fn atom_index_naming(atoms: &[TraceAtom], group: &str) -> Option<usize> {
     atoms.iter().position(|atom| atom.anchor_group == group)
 }
-
-// --------------------------------------------------------------------------
-// P9: the revocation-stable anchor-relative score.
-// --------------------------------------------------------------------------
 
 /// The anchor-relative score report: for every node and every designated anchor group,
 /// that node's mass from that group divided by the group's normalized restart weight.
@@ -232,16 +233,6 @@ pub struct AnchorRelativeScores {
     pub group_mass: BTreeMap<SubjectId, BTreeMap<String, Rational>>,
 }
 
-impl AnchorRelativeScores {
-    /// One subject's anchor-relative vector, or `None` when the artifact had no terminal
-    /// ledger for that subject at all. A subject present with no mass yields an all-zero
-    /// vector, which is a different fact and is reported as such.
-    #[cfg(test)]
-    pub fn for_subject(&self, subject: &SubjectId) -> Option<&BTreeMap<String, Rational>> {
-        self.scores.get(subject)
-    }
-}
-
 /// Compute the revocation-stable anchor-relative scores of an executed artifact.
 ///
 /// For every node and every designated anchor group: the sum of that node's atom mass
@@ -261,48 +252,43 @@ pub fn anchor_relative_scores(
     let mut scores = BTreeMap::new();
     let mut group_mass = BTreeMap::new();
     for node in &artifact.nodes {
-        // Dense in the designated groups: an unmentioned group scores exactly zero.
-        let mut mass: BTreeMap<String, Rational> = artifact
-            .anchor_vector
-            .keys()
-            .map(|group| (group.clone(), Rational::zero()))
-            .collect();
+        let mut atoms_by_group: BTreeMap<&str, Vec<&Rational>> = BTreeMap::new();
         for atom in &node.atoms {
-            let entry = mass.get_mut(&atom.anchor_group).ok_or_else(|| {
-                // Unreachable after validation, which refuses undesignated groups; kept as
-                // a refusal rather than a panic so the fail-closed contract is total.
-                EngineError::ArtifactRefused {
-                    reason: format!(
-                        "trace atom names undesignated anchor group {}",
-                        atom.anchor_group
-                    ),
-                }
-            })?;
-            *entry = &*entry + &atom.mass;
+            atoms_by_group
+                .entry(atom.anchor_group.as_str())
+                .or_default()
+                .push(&atom.mass);
         }
-        let relative = mass
-            .iter()
-            .map(|(group, value)| {
-                let weight = artifact.anchor_vector.get(group).ok_or_else(|| {
-                    EngineError::ArtifactRefused {
-                        reason: format!("anchor group {group} has no normalized weight"),
-                    }
-                })?;
-                let score = value.checked_div(weight).ok_or_else(|| {
-                    // Unreachable after validation (weights are strictly positive); kept
-                    // as a refusal so the fail-closed contract is total, never a panic.
-                    EngineError::ArtifactRefused {
+        // Dense in the designated groups: an unmentioned group scores exactly zero.
+        // Validation already refused atoms of undesignated groups.
+        let mut mass = BTreeMap::new();
+        let mut relative = BTreeMap::new();
+        for (group, weight) in &artifact.anchor_vector {
+            let group_total = bounded_sum(
+                atoms_by_group.remove(group.as_str()).unwrap_or_default(),
+                &format!("the {group} atoms of node {}", node.subject),
+            )?;
+            // Validation refuses non-positive weights, so this division cannot fail; it
+            // refuses rather than panics if that ever changes.
+            let score =
+                group_total
+                    .checked_div(weight)
+                    .ok_or_else(|| EngineError::ArtifactRefused {
                         reason: format!("anchor group {group} has a zero weight"),
-                    }
-                })?;
-                if !score.is_encodable() {
-                    return Err(EngineError::DerivedValueUnencodable {
-                        context: format!("anchor-relative score for group {group}"),
-                    });
-                }
-                Ok((group.clone(), score))
-            })
-            .collect::<Result<BTreeMap<String, Rational>, EngineError>>()?;
+                    })?;
+            if !group_total.is_encodable() {
+                return Err(EngineError::DerivedValueUnencodable {
+                    context: format!("group mass of node {} for group {group}", node.subject),
+                });
+            }
+            if !score.is_encodable() {
+                return Err(EngineError::DerivedValueUnencodable {
+                    context: format!("anchor-relative score for group {group}"),
+                });
+            }
+            mass.insert(group.clone(), group_total);
+            relative.insert(group.clone(), score);
+        }
         scores.insert(node.subject.clone(), relative);
         group_mass.insert(node.subject.clone(), mass);
     }
@@ -313,62 +299,6 @@ pub fn anchor_relative_scores(
         scores,
         group_mass,
     })
-}
-
-// --------------------------------------------------------------------------
-// P7: the normalization statement.
-// --------------------------------------------------------------------------
-
-/// The exact factor by which a surviving anchor group's normalized restart weight changed
-/// across a revocation: `after_weight / before_weight`.
-///
-/// This is the consumer-facing consequence of P7 made checkable. Because anchor weights
-/// are normalized to sum one, every surviving group's share scales by exactly this ratio;
-/// revoking one of three equal anchors gives `(1/2) / (1/3) = 3/2`.
-///
-/// Both artifacts are validated first. The group must survive: it must appear in BOTH
-/// anchor vectors, or the request refuses with [`EngineError::AnchorGroupAbsent`] naming
-/// which side lacked it. There is no ratio for a group that was itself revoked, and
-/// returning one would invite the reader to treat a revoked group as merely rescaled.
-#[cfg(test)]
-pub fn normalization_ratio(
-    before: &ExecutionArtifact,
-    after: &ExecutionArtifact,
-    group: &str,
-) -> Result<Rational, EngineError> {
-    before.validate()?;
-    after.validate()?;
-    let before_weight =
-        before
-            .anchor_vector
-            .get(group)
-            .ok_or_else(|| EngineError::AnchorGroupAbsent {
-                group: group.to_owned(),
-                side: "before",
-            })?;
-    let after_weight =
-        after
-            .anchor_vector
-            .get(group)
-            .ok_or_else(|| EngineError::AnchorGroupAbsent {
-                group: group.to_owned(),
-                side: "after",
-            })?;
-    // Validation guarantees strictly positive weights; checked division keeps the
-    // fail-closed contract total rather than resting on a panic path.
-    let ratio =
-        after_weight
-            .checked_div(before_weight)
-            .ok_or_else(|| EngineError::AnchorGroupAbsent {
-                group: group.to_owned(),
-                side: "before",
-            })?;
-    if !ratio.is_encodable() {
-        return Err(EngineError::DerivedValueUnencodable {
-            context: format!("normalization ratio for group {group}"),
-        });
-    }
-    Ok(ratio)
 }
 
 #[cfg(test)]
@@ -386,7 +316,7 @@ mod tests {
         },
         pipeline::{
             AnchorDesignation, ConsumerId, DependencyId, DisplayAnnex, MechanismManifest,
-            Observation, SnapshotEpoch,
+            Observation, SnapshotEpoch, anchor_group_of,
         },
         roster::FirstPartyControlRoster,
     };
@@ -395,13 +325,73 @@ mod tests {
         SubjectId::new(format!("person-{index:02}")).unwrap()
     }
 
+    trait ScoreReadings {
+        /// One subject's anchor-relative vector, or `None` when the artifact had no
+        /// terminal for that subject at all; a present subject with no mass is all-zero.
+        fn for_subject(&self, subject: &SubjectId) -> Option<&BTreeMap<String, Rational>>;
+    }
+
+    impl ScoreReadings for AnchorRelativeScores {
+        fn for_subject(&self, subject: &SubjectId) -> Option<&BTreeMap<String, Rational>> {
+            self.scores.get(subject)
+        }
+    }
+
+    /// The exact factor by which a surviving anchor group's normalized restart weight changed
+    /// across a revocation: `after_weight / before_weight`.
+    ///
+    /// This is the consumer-facing consequence of P7 made checkable. Because anchor weights
+    /// are normalized to sum one, every surviving group's share scales by exactly this ratio;
+    /// revoking one of three equal anchors gives `(1/2) / (1/3) = 3/2`.
+    ///
+    /// Both artifacts are validated first. The group must survive: it must appear in BOTH
+    /// anchor vectors, or the request refuses with [`EngineError::AnchorGroupAbsent`] naming
+    /// which side lacked it. There is no ratio for a group that was itself revoked, and
+    /// returning one would invite the reader to treat a revoked group as merely rescaled.
+    fn normalization_ratio(
+        before: &ExecutionArtifact,
+        after: &ExecutionArtifact,
+        group: &str,
+    ) -> Result<Rational, EngineError> {
+        before.validate()?;
+        after.validate()?;
+        let before_weight =
+            before
+                .anchor_vector
+                .get(group)
+                .ok_or_else(|| EngineError::AnchorGroupAbsent {
+                    group: group.to_owned(),
+                    side: "before",
+                })?;
+        let after_weight =
+            after
+                .anchor_vector
+                .get(group)
+                .ok_or_else(|| EngineError::AnchorGroupAbsent {
+                    group: group.to_owned(),
+                    side: "after",
+                })?;
+        // Validation guarantees strictly positive weights; checked division keeps the
+        // fail-closed contract total rather than resting on a panic path.
+        let ratio = after_weight.checked_div(before_weight).ok_or_else(|| {
+            EngineError::AnchorGroupAbsent {
+                group: group.to_owned(),
+                side: "before",
+            }
+        })?;
+        if !ratio.is_encodable() {
+            return Err(EngineError::DerivedValueUnencodable {
+                context: format!("normalization ratio for group {group}"),
+            });
+        }
+        Ok(ratio)
+    }
+
     fn group(index: usize) -> String {
         anchor_group_of(&person(index))
     }
 
-    // ----------------------------------------------------------------------
     // Snapshot fixtures (A).
-    // ----------------------------------------------------------------------
 
     fn observation(source: usize, target: usize, affirmative: u32, adverse: u32) -> Observation {
         Observation {
@@ -468,9 +458,7 @@ mod tests {
         snapshot.to_mechanism_manifest(&roster()).unwrap()
     }
 
-    // ----------------------------------------------------------------------
     // Artifact fixtures (B, C, D).
-    // ----------------------------------------------------------------------
 
     fn hop(source: usize, target: usize) -> SourceHopReceipt {
         SourceHopReceipt {
@@ -570,9 +558,7 @@ mod tests {
         )
     }
 
-    // ----------------------------------------------------------------------
     // A: snapshot-level revocation.
-    // ----------------------------------------------------------------------
 
     #[test]
     fn revocation_leaves_no_ghost_in_the_manifest() {
@@ -656,15 +642,13 @@ mod tests {
         );
     }
 
-    // ----------------------------------------------------------------------
     // B: the residue audit.
-    // ----------------------------------------------------------------------
 
     #[test]
     fn a_clean_revoked_artifact_is_residue_free() {
-        verify_residue_free(&after_artifact(), &group(2)).unwrap();
         // The ex-anchor remains an ordinary subject: a hop sourced from it and its own
-        // principal budget sink are not residue.
+        // principal budget sink are not residue, and its presence is what lets the audit
+        // certify that the group it once held left no trace.
         let mut ordinary = after_artifact();
         ordinary
             .nodes
@@ -679,6 +663,32 @@ mod tests {
             unused_budget: Rational::zero(),
         });
         verify_residue_free(&ordinary, &group(2)).unwrap();
+
+        // An ex-anchor that is only a terminal, never a hop endpoint, is known as well.
+        let mut terminal_only = after_artifact();
+        terminal_only.nodes.push(node(2, Vec::new()));
+        verify_residue_free(&terminal_only, &group(2)).unwrap();
+    }
+
+    #[test]
+    fn a_group_the_artifact_never_heard_of_is_refused_not_certified() {
+        // The revoked artifact names person-02 nowhere, so it cannot certify anything about
+        // person-02's group; neither can it about a typo or a malformed name.
+        for group_name in [
+            group(2),
+            "anchor-group:person-99".to_owned(),
+            "anchor-group:person-5".to_owned(),
+            format!("{}x", group(0)),
+            "person-05".to_owned(),
+        ] {
+            assert_eq!(
+                verify_residue_free(&after_artifact(), &group_name).unwrap_err(),
+                EngineError::UnknownAnchorGroup {
+                    group: group_name.clone()
+                },
+                "{group_name}"
+            );
+        }
     }
 
     #[test]
@@ -793,9 +803,7 @@ mod tests {
         }
     }
 
-    // ----------------------------------------------------------------------
     // C: the anchor-relative stable score.
-    // ----------------------------------------------------------------------
 
     #[test]
     fn anchor_relative_scores_are_revocation_invariant_while_absolute_values_move() {
@@ -863,6 +871,30 @@ mod tests {
     }
 
     #[test]
+    fn an_unencodable_group_mass_refuses_with_a_typed_error() {
+        // Two encodable masses of one group whose exact sum has a ~128-digit denominator;
+        // the other group's masses bring the node value back to an encodable 2.
+        let big_a = format!("1{}7", "0".repeat(58));
+        let big_a_minus_one = format!("1{}6", "0".repeat(58));
+        let big_b = format!("1{}9", "0".repeat(58));
+        let big_b_minus_one = format!("1{}8", "0".repeat(58));
+        let parse = |value: String| value.parse::<Rational>().unwrap();
+        let mut artifact = after_artifact();
+        let atoms = vec![
+            atom(0, 5, parse(format!("1/{big_a}"))),
+            atom(0, 5, parse(format!("1/{big_b}"))),
+            atom(1, 5, parse(format!("{big_a_minus_one}/{big_a}"))),
+            atom(1, 5, parse(format!("{big_b_minus_one}/{big_b}"))),
+        ];
+        artifact.nodes[0] = node(5, atoms);
+        assert_eq!(artifact.nodes[0].value, Rational::new(2, 1));
+        assert!(matches!(
+            anchor_relative_scores(&artifact),
+            Err(EngineError::DerivedValueUnencodable { context }) if context.starts_with("group mass")
+        ));
+    }
+
+    #[test]
     fn anchor_relative_scoring_validates_the_artifact_first() {
         let mut authorized = after_artifact();
         authorized.production_authorized = true;
@@ -881,9 +913,7 @@ mod tests {
         ));
     }
 
-    // ----------------------------------------------------------------------
     // D: the normalization statement.
-    // ----------------------------------------------------------------------
 
     #[test]
     fn revoking_one_of_three_equal_anchors_scales_survivors_by_exactly_three_halves() {
@@ -953,17 +983,22 @@ mod tests {
         );
     }
 
-    // ----------------------------------------------------------------------
     // Determinism and serde.
-    // ----------------------------------------------------------------------
 
     #[test]
     fn scores_are_deterministic_and_round_trip_through_serde() {
         let artifact = before_artifact();
         let expected = anchor_relative_scores(&artifact).unwrap();
-        for _ in 0..5 {
-            assert_eq!(anchor_relative_scores(&artifact).unwrap(), expected);
-        }
+        // The wire spelling of one subject's vector: masses 1/12, 1/24 and 1/8 over
+        // weights of 1/3 each, as exact canonical rationals.
+        assert_eq!(
+            serde_json::to_value(&expected.scores[&person(5)]).unwrap(),
+            serde_json::json!({
+                group(0): "1/4",
+                group(1): "1/8",
+                group(2): "3/8",
+            })
+        );
         // Node order in the artifact is not identity of the report.
         let mut reordered = artifact.clone();
         reordered.nodes.reverse();

@@ -1,10 +1,9 @@
 //! Contribution, presentation grants, projection and workload history operations.
 
-use super::{
-    ConsumerClient, Error, PassportQuery, endpoints, normalize_consumer_history_query,
-    validate_idempotency_key,
-};
+use ratahq_contract::HistoryFilter;
 use serde_json::Value;
+
+use crate::{ConsumerClient, Error, PassportQuery, endpoints, validate::validate_history_filter};
 
 impl ConsumerClient {
     pub async fn submit_typed_claim(
@@ -61,9 +60,9 @@ impl ConsumerClient {
         owner_presentation_grant_id: &str,
         idempotency: Option<&str>,
     ) -> Result<Value, Error> {
-        validate_idempotency_key(owner_presentation_grant_id)
+        crate::validate::validate_idempotency_key(owner_presentation_grant_id)
             .map_err(|_| Error::InvalidProjectionBinding)?;
-        let url = endpoints::api_url(&self.origin, "api/v1/passport/grants")?;
+        let url = endpoints::passport_grants_url(&self.origin)?;
         self.post_url(
             &url,
             body,
@@ -81,20 +80,9 @@ impl ConsumerClient {
         owner_presentation_grant_id: &str,
         subject: &str,
     ) -> Result<Value, Error> {
-        validate_idempotency_key(owner_presentation_grant_id)
-            .map_err(|_| Error::InvalidProjectionBinding)?;
-        let mut url = self
-            .origin
-            .join("api/v1/passport/grants/")
-            .map_err(|_| Error::InvalidOrigin)?;
-        url.path_segments_mut()
-            .map_err(|_| Error::InvalidOrigin)?
-            .pop_if_empty()
-            .push(owner_presentation_grant_id);
-        {
-            let mut pairs = url.query_pairs_mut();
-            pairs.append_pair("subject", subject);
-        }
+        let mut url =
+            endpoints::passport_grant_url(&self.origin, owner_presentation_grant_id, None)?;
+        url.query_pairs_mut().append_pair("subject", subject);
         self.get_with_retry(&url).await
     }
 
@@ -141,16 +129,16 @@ impl ConsumerClient {
     /// names only `{key, declarations, mapping_hops}`; the parameter set, ledger keys, and
     /// manifest governor are service-held governed configuration.
     pub async fn derive_passport_reliability(&self, body: &Value) -> Result<Value, Error> {
-        self.post("api/v1/passport/reliability-derivation", body, None)
-            .await
+        let url = endpoints::passport_reliability_derivation_url(&self.origin)?;
+        self.post_url(&url, body, None, None, None).await
     }
 
     /// Project Contextual Passport v2 room moderation. The body is
     /// `{room_id, grouping, input}`; the room declaration and moderation policy are
     /// catalog-owned, and the grouping must name the caller's own tenant/application/room.
     pub async fn project_passport_room_moderation(&self, body: &Value) -> Result<Value, Error> {
-        self.post("api/v1/passport/room-moderation-projection", body, None)
-            .await
+        let url = endpoints::passport_room_moderation_url(&self.origin)?;
+        self.post_url(&url, body, None, None, None).await
     }
 
     pub async fn get_passport_projection(&self, query: &PassportQuery<'_>) -> Result<Value, Error> {
@@ -159,27 +147,28 @@ impl ConsumerClient {
     }
 
     /// Read the workload's own committed business history.
-    pub async fn get_consumer_history(&self, query: &Value) -> Result<Value, Error> {
-        let body = normalize_consumer_history_query(query)?;
+    pub async fn get_consumer_history(&self, filter: &HistoryFilter) -> Result<Value, Error> {
+        validate_history_filter(filter)?;
+        let body = serde_json::to_value(filter).map_err(|_| Error::InvalidHistoryQuery)?;
         let url = endpoints::history_url(&self.origin)?;
-        self.post_url(&url, &body, None, None, None).await
+        self.post_read_url(&url, &body).await
     }
 
     /// Read one history event under the workload's own authorization.
     pub async fn get_consumer_history_detail(&self, event_id: &str) -> Result<Value, Error> {
         let (url, body) = endpoints::history_detail_request(&self.origin, event_id)?;
-        self.post_url(&url, &body, None, None, None).await
+        self.post_read_url(&url, &body).await
     }
 
     /// File a self-service registration request. The body carries public key material only;
-    /// applicant secrets never leave the applicant. Any submission-scoped credential files.
+    /// applicant secrets never leave the applicant.
     pub async fn file_registration_request(
         &self,
         body: &Value,
         idempotency: Option<&str>,
     ) -> Result<Value, Error> {
-        self.post("api/v1/registration-requests", body, idempotency)
-            .await
+        let url = endpoints::registration_filing_url(&self.origin)?;
+        self.post_url(&url, body, idempotency, None, None).await
     }
 
     /// Shared POST for the grant lifecycle routes: the grant id lives in the path segment
@@ -191,17 +180,8 @@ impl ConsumerClient {
         owner_presentation_grant_id: &str,
         idempotency: Option<&str>,
     ) -> Result<Value, Error> {
-        validate_idempotency_key(owner_presentation_grant_id)
-            .map_err(|_| Error::InvalidProjectionBinding)?;
-        let mut url = self
-            .origin
-            .join("api/v1/passport/grants/")
-            .map_err(|_| Error::InvalidOrigin)?;
-        url.path_segments_mut()
-            .map_err(|_| Error::InvalidOrigin)?
-            .pop_if_empty()
-            .push(owner_presentation_grant_id)
-            .push(action);
+        let url =
+            endpoints::passport_grant_url(&self.origin, owner_presentation_grant_id, Some(action))?;
         self.post_url(
             &url,
             body,

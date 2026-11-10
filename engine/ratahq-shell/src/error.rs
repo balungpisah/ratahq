@@ -2,15 +2,18 @@
 //!
 //! Any `ratahq_consumer_client::Error` carrying an upstream problem `code`
 //! from the closed consumer table passes through with the table's canonical
-//! status and that code. Everything else fails closed to
-//! `upstream-unavailable` 502. No new codes are invented for upstream
-//! failures, and no request bodies, tokens, or assertions are echoed.
+//! status and that code. A local input refusal maps to its closed 4xx code;
+//! everything else fails closed to `upstream-unavailable` 502. No new codes are
+//! invented, and no request bodies, tokens, or assertions are echoed.
+
+use std::time::Duration;
 
 use axum::{
     Json,
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use ratahq_consumer_client::Error as ClientError;
 use serde::Serialize;
 
 /// Canonical status for a closed-vocabulary code.
@@ -33,85 +36,95 @@ struct ProblemBody {
 /// Map a consumer-client error onto a closed-vocabulary problem. Known
 /// upstream codes pass through with the table's canonical status (not the
 /// upstream status, so a weird upstream still fails closed to our table).
-/// Anything without a known code becomes 502 `upstream-unavailable`.
-pub fn map_client_error(error: ratahq_consumer_client::Error) -> (StatusCode, String, String) {
+/// A refusal of the caller's own input is the 4xx it deserves; everything the
+/// caller cannot fix is 502 `upstream-unavailable`. The match is exhaustive: a
+/// new client error variant must be classified here.
+pub fn map_client_error(error: ClientError) -> (StatusCode, String, String) {
+    let input =
+        |status: StatusCode, code: &str, detail: &str| (status, code.to_owned(), detail.to_owned());
+    let malformed = |detail: &str| input(StatusCode::BAD_REQUEST, "malformed-request", detail);
     match error {
-        ratahq_consumer_client::Error::Http { code, detail, .. } => {
+        ClientError::Http { code, detail, .. } => {
             if let Some(code) = code.as_deref()
                 && let Some(status) = canonical_status(code)
             {
                 let detail = detail.unwrap_or_else(|| "upstream refused the request".to_owned());
                 return (status, code.to_owned(), truncate(detail));
             }
-            (
-                StatusCode::BAD_GATEWAY,
-                "upstream-unavailable".to_owned(),
-                "upstream is unavailable".to_owned(),
-            )
+            upstream_unavailable()
         }
-        ratahq_consumer_client::Error::InvalidOperationId => (
-            StatusCode::BAD_REQUEST,
-            "malformed-request".to_owned(),
-            "operation_id must be 64 lowercase hexadecimal characters".to_owned(),
-        ),
-        ratahq_consumer_client::Error::InvalidContributionIdentifier => (
-            StatusCode::BAD_REQUEST,
-            "malformed-request".to_owned(),
-            "claim or subject identifier is invalid".to_owned(),
-        ),
-        ratahq_consumer_client::Error::InvalidExpectedParticipationEpoch
-        | ratahq_consumer_client::Error::InvalidProjectionBinding => (
-            StatusCode::BAD_REQUEST,
-            "malformed-request".to_owned(),
-            "contribution binding is invalid".to_owned(),
-        ),
-        ratahq_consumer_client::Error::InvalidIdempotencyKey => (
+        ClientError::InvalidOperationId => {
+            malformed("operation_id must be 64 lowercase hexadecimal characters")
+        }
+        ClientError::InvalidContributionIdentifier => {
+            malformed("claim or subject identifier is invalid")
+        }
+        ClientError::InvalidExpectedParticipationEpoch | ClientError::InvalidProjectionBinding => {
+            malformed("contribution binding is invalid")
+        }
+        ClientError::InvalidClientId => malformed("client id is invalid"),
+        ClientError::InvalidCredential => malformed("client id or client assertion is invalid"),
+        ClientError::InvalidIdentityCoordinate => {
+            malformed("identity subject, case, proposal kind or decision is invalid")
+        }
+        ClientError::InvalidRegistrationStatus => {
+            malformed("status must be pending, approved, refused or all")
+        }
+        ClientError::InvalidRegistrationStatusRequest => {
+            malformed("registration status request is invalid")
+        }
+        ClientError::InvalidHistoryQuery
+        | ClientError::InvalidHistoryCursor
+        | ClientError::InvalidPassportSources => malformed("read query is invalid"),
+        ClientError::InvalidPreparedOnboarding | ClientError::PreparedOnboardingMismatch => {
+            malformed("onboarding request does not match its application id or idempotency key")
+        }
+        ClientError::InvalidIdempotencyKey => input(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "idempotency-key-invalid".to_owned(),
-            "idempotency key is invalid".to_owned(),
+            "idempotency-key-invalid",
+            "idempotency key is invalid",
         ),
-        ratahq_consumer_client::Error::InvalidPassportLimit => (
+        ClientError::InvalidPassportLimit => input(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "owner-presentation-refused".to_owned(),
-            "passport page limit must be from 1 through 200".to_owned(),
+            "owner-presentation-refused",
+            "passport page limit must be from 1 through 200",
         ),
-        ratahq_consumer_client::Error::InvalidApplicationId => (
+        ClientError::InvalidApplicationId => input(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "application-context-invalid".to_owned(),
-            "application id is invalid".to_owned(),
+            "application-context-invalid",
+            "application id is invalid",
         ),
-        ratahq_consumer_client::Error::InvalidIdentityCoordinate => (
-            StatusCode::BAD_REQUEST,
-            "malformed-request".to_owned(),
-            "identity subject, case, proposal kind or decision is invalid".to_owned(),
-        ),
-        ratahq_consumer_client::Error::InvalidRegistrationStatus => (
-            StatusCode::BAD_REQUEST,
-            "malformed-request".to_owned(),
-            "status must be pending, approved, refused or all".to_owned(),
-        ),
-        ratahq_consumer_client::Error::InvalidHistoryQuery
-        | ratahq_consumer_client::Error::InvalidHistoryCursor
-        | ratahq_consumer_client::Error::InvalidPassportSources => (
-            StatusCode::BAD_REQUEST,
-            "malformed-request".to_owned(),
-            "read query is invalid".to_owned(),
-        ),
-        // Local credential/origin misconfiguration cannot happen per-request
-        // after a successful boot; transport and clock faults mean the
-        // upstream could not be reached or its reply could not be trusted.
-        _ => (
-            StatusCode::BAD_GATEWAY,
-            "upstream-unavailable".to_owned(),
-            "upstream is unavailable".to_owned(),
-        ),
+        // Origins, audience, edge root and the process credential are validated at boot, and
+        // no request path touches local files; the rest means the upstream could not be
+        // reached or its reply could not be trusted.
+        ClientError::InvalidOrigin
+        | ClientError::InvalidTokenAudience
+        | ClientError::InvalidEdgeRoot
+        | ClientError::PreparedOnboardingIo(_)
+        | ClientError::AlreadyExists
+        | ClientError::CredentialPermissions { .. }
+        | ClientError::Io(_)
+        | ClientError::LocalFileTooLarge { .. }
+        | ClientError::Clock
+        | ClientError::Random
+        | ClientError::Transport
+        | ClientError::RefreshDeadline
+        | ClientError::ResponseJson
+        | ClientError::ResponseTooLarge => upstream_unavailable(),
     }
 }
 
-/// Convert a typed-client failure into the shell problem envelope while retaining an upstream
-/// numeric `Retry-After` when the response was retryable. The ordinary problem mapping still
-/// supplies a safe closed-code default when the upstream omitted the header.
-pub fn client_error_response(error: ratahq_consumer_client::Error, request_id: &str) -> Response {
+fn upstream_unavailable() -> (StatusCode, String, String) {
+    (
+        StatusCode::BAD_GATEWAY,
+        "upstream-unavailable".to_owned(),
+        "upstream is unavailable".to_owned(),
+    )
+}
+
+/// Convert a typed-client failure into the shell problem envelope, keeping an upstream numeric
+/// `Retry-After` on a 429.
+pub fn client_error_response(error: ClientError, request_id: &str) -> Response {
     let (status, code, detail, retry_after) = map_client_error_with_retry(error);
     problem_response_with_retry(status, &code, detail, request_id, retry_after)
 }
@@ -119,10 +132,10 @@ pub fn client_error_response(error: ratahq_consumer_client::Error, request_id: &
 /// Preserve typed-client retry metadata for handlers that must also journal the mapped status
 /// and code before returning the problem response.
 pub fn map_client_error_with_retry(
-    error: ratahq_consumer_client::Error,
+    error: ClientError,
 ) -> (StatusCode, String, String, Option<u64>) {
     let retry_after = match &error {
-        ratahq_consumer_client::Error::Http { retry_after, .. } => *retry_after,
+        ClientError::Http { retry_after, .. } => *retry_after,
         _ => None,
     };
     let (status, code, detail) = map_client_error(error);
@@ -144,6 +157,23 @@ pub fn problem_response_with_retry(
         response.headers_mut().insert(header::RETRY_AFTER, value);
     }
     response
+}
+
+/// A shell rate-limit refusal: 429 whose `Retry-After` and detail name the real wait, in whole
+/// seconds rounded up, at least one.
+pub fn rate_limited(code: &str, detail: &str, wait: Duration, request_id: &str) -> Response {
+    let seconds = wait
+        .as_secs()
+        .saturating_add(u64::from(wait.subsec_nanos() > 0))
+        .max(1);
+    let unit = if seconds == 1 { "second" } else { "seconds" };
+    problem_response_with_retry(
+        StatusCode::TOO_MANY_REQUESTS,
+        code,
+        format!("{detail}; retry after {seconds} {unit}"),
+        request_id,
+        Some(seconds),
+    )
 }
 
 fn truncate(detail: String) -> String {
@@ -174,20 +204,6 @@ pub fn problem_response(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/problem+json"),
     );
-    // Preserve a useful retry contract even though the typed client exposes
-    // upstream problem bodies rather than transport headers. Filing capacity
-    // follows the public queue's one-per-ten-minute budget; applicant status
-    // capacity follows its 30-second polling bucket.
-    if status == StatusCode::TOO_MANY_REQUESTS {
-        let retry_after = match code {
-            "registration-queue-exhausted" => "600",
-            "registration-status-capacity-exhausted" => "30",
-            _ => "1",
-        };
-        response
-            .headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from_static(retry_after));
-    }
     response
 }
 
@@ -196,7 +212,6 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use ratahq_consumer_client::Error as ClientError;
     use reqwest::StatusCode as ReqwestStatus;
 
     #[test]
@@ -244,86 +259,137 @@ mod tests {
     }
 
     #[test]
-    fn rate_limit_problems_carry_retry_after() {
-        let filing = problem_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            "registration-queue-exhausted",
-            "queue is full".to_owned(),
+    fn retry_after_comes_only_from_a_real_delay() {
+        let upstream = client_error_response(
+            ClientError::Http {
+                status: ReqwestStatus::TOO_MANY_REQUESTS,
+                code: Some("registration-status-capacity-exhausted".to_owned()),
+                detail: Some("status service is limited".to_owned()),
+                retry_after: Some(17),
+            },
             "rqh-test-request",
         );
-        assert_eq!(filing.headers()[header::RETRY_AFTER], "600");
-
-        let short = problem_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            "status-capacity-exhausted",
-            "status checks are limited".to_owned(),
+        assert_eq!(upstream.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(upstream.headers()[header::RETRY_AFTER], "17");
+        let without = client_error_response(
+            ClientError::Http {
+                status: ReqwestStatus::TOO_MANY_REQUESTS,
+                code: Some("registration-queue-exhausted".to_owned()),
+                detail: None,
+                retry_after: None,
+            },
             "rqh-test-request",
         );
-        assert_eq!(short.headers()[header::RETRY_AFTER], "1");
-
-        let upstream_status = problem_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            "registration-status-capacity-exhausted",
-            "status service is limited".to_owned(),
-            "rqh-test-request",
-        );
-        assert_eq!(upstream_status.headers()[header::RETRY_AFTER], "30");
-
-        let (status, code, _) = map_client_error(ClientError::Http {
-            status: ReqwestStatus::TOO_MANY_REQUESTS,
-            code: Some("registration-status-capacity-exhausted".to_owned()),
-            detail: Some("status service is limited".to_owned()),
-            retry_after: None,
-        });
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(code, "registration-status-capacity-exhausted");
+        assert_eq!(without.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(without.headers().get(header::RETRY_AFTER).is_none());
+        for (wait, seconds) in [
+            (Duration::ZERO, "1"),
+            (Duration::from_millis(1), "1"),
+            (Duration::from_secs(1), "1"),
+            (Duration::from_millis(1_001), "2"),
+            (Duration::from_secs(600), "600"),
+        ] {
+            let limited = rate_limited("operation-capacity-exhausted", "busy", wait, "rqh-test");
+            assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(limited.headers()[header::RETRY_AFTER], seconds, "{wait:?}");
+        }
     }
 
+    /// Every client error variant, constructed. The `match` has no wildcard, so a new variant
+    /// does not compile until it is classified here too; the mapping itself is exhaustive.
     #[test]
-    fn local_input_errors_map_to_closed_codes() {
-        let (status, code, _) = map_client_error(ClientError::InvalidOperationId);
-        assert_eq!(
-            (status, code.as_str()),
-            (StatusCode::BAD_REQUEST, "malformed-request")
-        );
-        let (status, code, _) = map_client_error(ClientError::InvalidIdempotencyKey);
-        assert_eq!(
-            (status, code.as_str()),
-            (StatusCode::UNPROCESSABLE_ENTITY, "idempotency-key-invalid")
-        );
-        let (status, code, _) = map_client_error(ClientError::InvalidPassportLimit);
-        assert_eq!(
-            (status, code.as_str()),
-            (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "owner-presentation-refused"
-            )
-        );
-        for error in [
+    fn every_client_error_variant_has_a_deliberate_status_class() {
+        let io = || std::io::Error::other("io");
+        let variants = vec![
+            ClientError::InvalidCredential,
+            ClientError::InvalidOperationId,
+            ClientError::InvalidContributionIdentifier,
+            ClientError::InvalidExpectedParticipationEpoch,
+            ClientError::InvalidProjectionBinding,
+            ClientError::InvalidClientId,
+            ClientError::InvalidPassportLimit,
+            ClientError::InvalidPassportSources,
+            ClientError::InvalidRegistrationStatus,
             ClientError::InvalidHistoryQuery,
             ClientError::InvalidHistoryCursor,
-            ClientError::InvalidPassportSources,
-        ] {
-            let (status, code, _) = map_client_error(error);
-            assert_eq!(
-                (status, code.as_str()),
-                (StatusCode::BAD_REQUEST, "malformed-request")
-            );
-        }
-        assert!(canonical_status("idempotency-key-invalid").is_some());
-        assert!(canonical_status("application-context-invalid").is_some());
-    }
-
-    #[test]
-    fn transport_faults_are_502_without_new_codes() {
-        for error in [
-            ClientError::Transport,
-            ClientError::ResponseJson,
+            ClientError::InvalidRegistrationStatusRequest,
+            ClientError::InvalidApplicationId,
+            ClientError::InvalidIdentityCoordinate,
+            ClientError::InvalidIdempotencyKey,
+            ClientError::InvalidPreparedOnboarding,
+            ClientError::PreparedOnboardingIo(io()),
+            ClientError::PreparedOnboardingMismatch,
+            ClientError::AlreadyExists,
+            ClientError::CredentialPermissions { mode: 0o644 },
+            ClientError::Io(io()),
+            ClientError::InvalidOrigin,
+            ClientError::InvalidTokenAudience,
             ClientError::Clock,
-        ] {
+            ClientError::Random,
+            ClientError::Transport,
+            ClientError::RefreshDeadline,
+            ClientError::InvalidEdgeRoot,
+            ClientError::Http {
+                status: ReqwestStatus::BAD_REQUEST,
+                code: None,
+                detail: None,
+                retry_after: None,
+            },
+            ClientError::ResponseJson,
+            ClientError::ResponseTooLarge,
+            ClientError::LocalFileTooLarge { limit: 1 },
+        ];
+        for error in variants {
+            let caller_input = match &error {
+                ClientError::InvalidCredential
+                | ClientError::InvalidOperationId
+                | ClientError::InvalidContributionIdentifier
+                | ClientError::InvalidExpectedParticipationEpoch
+                | ClientError::InvalidProjectionBinding
+                | ClientError::InvalidClientId
+                | ClientError::InvalidPassportLimit
+                | ClientError::InvalidPassportSources
+                | ClientError::InvalidRegistrationStatus
+                | ClientError::InvalidHistoryQuery
+                | ClientError::InvalidHistoryCursor
+                | ClientError::InvalidRegistrationStatusRequest
+                | ClientError::InvalidApplicationId
+                | ClientError::InvalidIdentityCoordinate
+                | ClientError::InvalidIdempotencyKey
+                | ClientError::InvalidPreparedOnboarding
+                | ClientError::PreparedOnboardingMismatch => true,
+                ClientError::PreparedOnboardingIo(_)
+                | ClientError::AlreadyExists
+                | ClientError::CredentialPermissions { .. }
+                | ClientError::Io(_)
+                | ClientError::InvalidOrigin
+                | ClientError::InvalidTokenAudience
+                | ClientError::Clock
+                | ClientError::Random
+                | ClientError::Transport
+                | ClientError::RefreshDeadline
+                | ClientError::InvalidEdgeRoot
+                | ClientError::Http { .. }
+                | ClientError::ResponseJson
+                | ClientError::ResponseTooLarge
+                | ClientError::LocalFileTooLarge { .. } => false,
+            };
+            let label = format!("{error:?}");
             let (status, code, _) = map_client_error(error);
-            assert_eq!(status, StatusCode::BAD_GATEWAY);
-            assert_eq!(code, "upstream-unavailable");
+            if caller_input {
+                assert!(status.is_client_error(), "{label}: {status}");
+                assert_eq!(
+                    canonical_status(&code),
+                    Some(status),
+                    "{label}: {code} is not a registered code at its canonical status"
+                );
+            } else {
+                assert_eq!(
+                    (status, code.as_str()),
+                    (StatusCode::BAD_GATEWAY, "upstream-unavailable"),
+                    "{label}"
+                );
+            }
         }
     }
 

@@ -383,7 +383,7 @@ shell.{$DEVELOPMENT_DOMAIN} {
 
 	@operator_doc {
 		method GET
-		path /operator /static/operator.js /static/app.css /healthz /readyz
+		path /operator /static/operator.js /static/crypto.js /static/ui.js /static/app.css /healthz /readyz
 	}
 
 	handle @operator_doc {

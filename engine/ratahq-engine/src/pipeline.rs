@@ -19,25 +19,25 @@
 //! [`ExecutionAuthorization`] says in the manifest itself that this layer authorizes no
 //! execution. Per the register's open decisions the production doors — non-synthetic input,
 //! any mode other than internal experiment, and `production_authorized` — stay deliberately
-//! closed, and nothing reachable from a snapshot field opens them. Propagation, attribution
-//! (gates P4-P5) and revocation (P6-P7) are future increments; this increment implements
-//! P1-P3 only.
+//! closed, and nothing reachable from a snapshot field opens them.
 //!
 //! Everything here is fail-closed: an empty subject set, an unknown observation endpoint, a
 //! self-observation, an empty anchor set, a non-positive anchor weight, an observation with
 //! no observed count, a conflicting duplicate, and an incomplete roster all refuse the whole
-//! manifest with a typed [`EngineError`]. There is no partial manifest.
+//! manifest with a typed [`EngineError`]. There is no partial manifest. A manifest read back
+//! from outside the engine is checked twice: [`MechanismManifest::verify_digest`] proves its
+//! bytes match its digest, and [`MechanismManifest::validate_content`] proves the content is
+//! one this module could have built.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::{
-    domain::{SubjectControl, SubjectId},
+    domain::{
+        BudgetClass, ControlDisposition, SubjectControl, SubjectId, canonical_identifier,
+        influence_principal,
+    },
     error::EngineError,
     rational::Rational,
     roster::FirstPartyControlRoster,
@@ -47,77 +47,47 @@ use crate::{
 /// a mechanism change.
 pub const MECHANISM_SCHEMA_VERSION: &str = "ratahq-mechanism-manifest/1";
 
-macro_rules! delegated_identifier {
-    ($(#[$doc:meta])* $name:ident, $field:literal) => {
-        $(#[$doc])*
-        ///
-        /// Validated against the single canonical identifier grammar of
-        /// [`crate::domain`]: nonempty, at most 128 bytes, ASCII alphanumeric plus
-        /// `-`, `_`, `.`, starting and ending alphanumeric.
-        #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-        #[serde(transparent)]
-        pub struct $name(String);
+/// Prefix of every designated anchor's group name.
+pub const ANCHOR_GROUP_PREFIX: &str = "anchor-group:";
 
-        impl $name {
-            pub fn new(value: impl Into<String>) -> Result<Self, EngineError> {
-                let value = value.into();
-                // One grammar, one implementation: the domain validator is reused rather
-                // than restated, and only the reported field name differs.
-                SubjectId::new(value.as_str()).map_err(|error| match error {
-                    EngineError::InvalidIdentifier { reason, .. } => {
-                        EngineError::InvalidIdentifier {
-                            field: $field,
-                            reason,
-                        }
-                    }
-                    other => other,
-                })?;
-                Ok(Self(value))
-            }
-
-            pub fn as_str(&self) -> &str {
-                &self.0
-            }
-        }
-
-        impl fmt::Display for $name {
-            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str(&self.0)
-            }
-        }
-
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D: serde::Deserializer<'de>>(
-                deserializer: D,
-            ) -> Result<Self, D::Error> {
-                let value = String::deserialize(deserializer)?;
-                Self::new(value).map_err(serde::de::Error::custom)
-            }
-        }
-    };
+/// The anchor group a designated subject originates mass under: `anchor-group:<subject>`.
+/// This is the only place the name is formed.
+pub fn anchor_group_of(subject: &SubjectId) -> String {
+    format!("{ANCHOR_GROUP_PREFIX}{subject}")
 }
 
-delegated_identifier!(
+/// The subject an anchor-group name designates, when the name has exactly the
+/// [`anchor_group_of`] form.
+pub(crate) fn anchor_subject_of(group: &str) -> Option<SubjectId> {
+    let subject = SubjectId::new(group.strip_prefix(ANCHOR_GROUP_PREFIX)?).ok()?;
+    (anchor_group_of(&subject) == group).then_some(subject)
+}
+
+fn anchor_dependency_of(subject: &SubjectId) -> String {
+    format!("anchor-dependency:{subject}")
+}
+
+fn edge_id_of(source: &SubjectId, target: &SubjectId, dependency: &DependencyId) -> String {
+    format!("edge:{source}:{target}:{dependency}")
+}
+
+canonical_identifier!(
     /// The consumer whose snapshot this is.
     ConsumerId,
     "consumer_id"
 );
-delegated_identifier!(
+canonical_identifier!(
     /// The epoch the snapshot describes. Two snapshots of one consumer differ by epoch.
     SnapshotEpoch,
     "snapshot_epoch"
 );
-delegated_identifier!(
+canonical_identifier!(
     /// The observation slot: the dependency under which one source observed one target.
     /// Together with source and target it is the observation's identity, so two records
     /// sharing it are either the same observation or a refused conflict.
     DependencyId,
     "dependency_id"
 );
-
-// --------------------------------------------------------------------------
-// Input: the observation snapshot.
-// --------------------------------------------------------------------------
 
 /// One directed observation: how many times a source affirmed a target under one slot, and
 /// how many times it was adverse. Counts are exact integers; nothing here is a score.
@@ -127,9 +97,7 @@ pub struct Observation {
     pub source: SubjectId,
     pub target: SubjectId,
     pub dependency: DependencyId,
-    /// Affirmative observation count.
     pub affirmative: u32,
-    /// Adverse observation count.
     pub adverse: u32,
 }
 
@@ -200,10 +168,6 @@ pub struct ObservationSnapshot {
     pub display: DisplayAnnex,
 }
 
-// --------------------------------------------------------------------------
-// Output: the mechanism manifest.
-// --------------------------------------------------------------------------
-
 /// What this layer authorizes. One variant, deliberately: the snapshot→manifest adapter
 /// never authorizes execution, and no snapshot field can widen this.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -232,16 +196,16 @@ pub struct ExcludedObservation {
     pub reason: ExclusionReason,
 }
 
-/// Exact exclusion accounting. `admitted + excluded == canonical` always holds; the builder
-/// refuses rather than emitting a manifest whose accounting does not balance.
+/// Exact exclusion accounting over the observations left after identical duplicates
+/// collapsed. `admitted + excluded_total == canonical_observations` holds by construction,
+/// because every canonical observation lands in exactly one of the two lists;
+/// [`MechanismManifest::validate_content`] refuses a manifest read from outside where it
+/// does not.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExclusionAccounting {
-    /// Observations after identical duplicates collapsed.
     pub canonical_observations: u64,
-    /// Canonical observations that became edges.
     pub admitted: u64,
-    /// Canonical observations excluded, by reason and in total.
     pub excluded_adverse_majority: u64,
     pub excluded_tied: u64,
     pub excluded_total: u64,
@@ -322,7 +286,7 @@ impl MechanismManifest {
 
     /// Recompute the digest and compare. A manifest that fails this is refused, never used.
     pub fn verify_digest(&self) -> Result<(), EngineError> {
-        let recomputed = digest_of(&self.mechanism_bytes()?);
+        let recomputed = ratahq_canonical::sha256_digest(&self.mechanism_bytes()?);
         if recomputed == self.mechanism_sha256 {
             Ok(())
         } else {
@@ -332,6 +296,172 @@ impl MechanismManifest {
             })
         }
     }
+
+    /// Re-derive, for a manifest read from outside the engine, every invariant
+    /// [`ObservationSnapshot::to_mechanism_manifest`] guarantees by construction. A matching
+    /// digest only proves the bytes did not change after digesting, not that this engine's
+    /// rules produced them.
+    ///
+    /// Checked: the schema version; subjects canonically ordered with coherent budget
+    /// coordinates (own influence principal; an independent subject budgets under it, a
+    /// common-control subject under its control group); anchors nonempty, canonically
+    /// ordered, positive, designating manifest subjects under their canonical group and
+    /// dependency names; edges canonically ordered between distinct manifest subjects, each
+    /// a strict affirmative majority marked eligible, with `affirmative_strength` exactly
+    /// `affirmative / (affirmative + adverse)` and the source's identity and budget key;
+    /// exclusions canonically ordered, each genuinely unsupported under its stated reason and
+    /// on a slot no edge holds; and exclusion counts that match the lists.
+    pub fn validate_content(&self) -> Result<(), EngineError> {
+        let content = &self.mechanism;
+        let refuse = |reason: String| Err(EngineError::ManifestContentInvalid { reason });
+        if content.schema_version != MECHANISM_SCHEMA_VERSION {
+            return refuse(format!(
+                "unsupported schema version {}",
+                content.schema_version
+            ));
+        }
+        if content.subjects.is_empty() {
+            return refuse("manifest names no subjects".to_owned());
+        }
+        if !content
+            .subjects
+            .windows(2)
+            .all(|pair| pair[0].subject < pair[1].subject)
+        {
+            return refuse("subjects are not in strict canonical order".to_owned());
+        }
+        let mut control_of = BTreeMap::new();
+        for control in &content.subjects {
+            let principal = influence_principal(&control.subject);
+            let coherent = control.influence_principal == principal
+                && match &control.disposition {
+                    ControlDisposition::KnownIndependent => {
+                        control.budget_key == principal
+                            && control.budget_class == BudgetClass::Human
+                    }
+                    ControlDisposition::KnownCommonControl { control_group } => {
+                        &control.budget_key == control_group
+                            && control.budget_class == BudgetClass::CommonControl
+                    }
+                    ControlDisposition::UnknownOrUnavailable { .. } => false,
+                };
+            if !coherent {
+                return refuse(format!(
+                    "subject {} carries incoherent control coordinates",
+                    control.subject
+                ));
+            }
+            control_of.insert(&control.subject, control);
+        }
+
+        if content.anchors.is_empty() {
+            return refuse("manifest designates no anchor".to_owned());
+        }
+        if !content
+            .anchors
+            .windows(2)
+            .all(|pair| pair[0].subject < pair[1].subject)
+        {
+            return refuse("anchors are not in strict canonical order".to_owned());
+        }
+        for anchor in &content.anchors {
+            if !control_of.contains_key(&anchor.subject)
+                || anchor.anchor_group != anchor_group_of(&anchor.subject)
+                || anchor.dependency_id != anchor_dependency_of(&anchor.subject)
+                || anchor.raw_weight.is_zero()
+                || anchor.raw_weight.is_negative()
+            {
+                return refuse(format!(
+                    "anchor {} is not a canonical designation",
+                    anchor.subject
+                ));
+            }
+        }
+
+        let slot = |observation: &'_ Observation| {
+            (
+                observation.source.clone(),
+                observation.target.clone(),
+                observation.dependency.clone(),
+            )
+        };
+        if !content.edges.windows(2).all(|pair| {
+            (&pair[0].source, &pair[0].target, &pair[0].dependency)
+                < (&pair[1].source, &pair[1].target, &pair[1].dependency)
+        }) {
+            return refuse("edges are not in strict canonical order".to_owned());
+        }
+        let mut edge_slots = BTreeSet::new();
+        for edge in &content.edges {
+            let source = control_of.get(&edge.source);
+            let coherent = source.is_some_and(|control| {
+                edge.influence_principal == control.influence_principal
+                    && edge.budget_key == control.budget_key
+            }) && control_of.contains_key(&edge.target)
+                && edge.source != edge.target
+                && edge.eligible_affirmative
+                && edge.affirmative > edge.adverse
+                && edge.edge_id == edge_id_of(&edge.source, &edge.target, &edge.dependency)
+                && Rational::checked_ratio(
+                    edge.affirmative,
+                    u64::from(edge.affirmative) + u64::from(edge.adverse),
+                )
+                .is_some_and(|strength| strength == edge.affirmative_strength);
+            if !coherent {
+                return refuse(format!(
+                    "edge {} is not eligible affirmative support",
+                    edge.edge_id
+                ));
+            }
+            edge_slots.insert((
+                edge.source.clone(),
+                edge.target.clone(),
+                edge.dependency.clone(),
+            ));
+        }
+
+        let exclusions = &content.exclusions;
+        if !exclusions
+            .excluded
+            .windows(2)
+            .all(|pair| slot(&pair[0].observation) < slot(&pair[1].observation))
+        {
+            return refuse("exclusions are not in strict canonical order".to_owned());
+        }
+        for entry in &exclusions.excluded {
+            let observation = &entry.observation;
+            if !control_of.contains_key(&observation.source)
+                || !control_of.contains_key(&observation.target)
+                || observation.source == observation.target
+                || (observation.affirmative == 0 && observation.adverse == 0)
+                || observation.exclusion_reason() != Some(entry.reason)
+                || edge_slots.contains(&slot(observation))
+            {
+                return refuse(format!(
+                    "exclusion {}->{} ({}) is not a counted unsupported observation",
+                    observation.source, observation.target, observation.dependency
+                ));
+            }
+        }
+        let tied = exclusions
+            .excluded
+            .iter()
+            .filter(|entry| entry.reason == ExclusionReason::TiedNotSupport)
+            .count() as u64;
+        let excluded = exclusions.excluded.len() as u64;
+        let admitted = content.edges.len() as u64;
+        if exclusions.admitted != admitted
+            || exclusions.excluded_total != excluded
+            || exclusions.excluded_tied != tied
+            || exclusions.excluded_adverse_majority != excluded - tied
+            || exclusions.canonical_observations != admitted + excluded
+        {
+            return refuse(
+                "exclusion accounting does not match the edges and exclusions".to_owned(),
+            );
+        }
+        Ok(())
+    }
 }
 
 fn mechanism_bytes(content: &MechanismContent) -> Result<Vec<u8>, EngineError> {
@@ -339,16 +469,6 @@ fn mechanism_bytes(content: &MechanismContent) -> Result<Vec<u8>, EngineError> {
         reason: error.to_string(),
     })
 }
-
-fn digest_of(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    format!("sha256:{:x}", hasher.finalize())
-}
-
-// --------------------------------------------------------------------------
-// The pipeline.
-// --------------------------------------------------------------------------
 
 impl ObservationSnapshot {
     /// Validate, deduplicate and canonicalize the observations without building a manifest.
@@ -397,54 +517,54 @@ impl ObservationSnapshot {
         // exclusion is this layer's duty — and a counted one.
         let mut edges = Vec::new();
         let mut excluded = Vec::new();
-        for observation in observations.iter() {
-            match observation.exclusion_reason() {
-                Some(reason) => excluded.push(ExcludedObservation {
-                    observation: observation.clone(),
+        for observation in observations {
+            if let Some(reason) = observation.exclusion_reason() {
+                excluded.push(ExcludedObservation {
+                    observation,
                     reason,
-                }),
-                None => {
-                    let control = control_of.get(&observation.source).ok_or_else(|| {
-                        EngineError::RosterIncomplete {
-                            subject: observation.source.to_string(),
-                            reason_class: crate::error::REASON_ROSTER_ENTRY_ABSENT,
-                        }
-                    })?;
-                    let identity = format!(
-                        "{}:{}:{}",
-                        observation.source, observation.target, observation.dependency
-                    );
-                    let denominator =
-                        i64::from(observation.affirmative) + i64::from(observation.adverse);
-                    edges.push(SupportEdge {
-                        edge_id: format!("edge:{identity}"),
-                        source: observation.source.clone(),
-                        target: observation.target.clone(),
-                        dependency: observation.dependency.clone(),
-                        affirmative: observation.affirmative,
-                        adverse: observation.adverse,
-                        affirmative_strength: Rational::new(
-                            i64::from(observation.affirmative),
-                            denominator,
-                        ),
-                        influence_principal: control.influence_principal.clone(),
-                        budget_key: control.budget_key.clone(),
-                        eligible_affirmative: true,
-                    });
-                }
+                });
+                continue;
             }
-        }
-
-        let canonical_count = observations.len() as u64;
-        let admitted = edges.len() as u64;
-        let excluded_total = excluded.len() as u64;
-        if admitted + excluded_total != canonical_count {
-            return Err(EngineError::ExclusionAccountingUnbalanced {
-                canonical: canonical_count,
-                admitted,
-                excluded: excluded_total,
+            // Canonical observations have both endpoints in the population and the roster
+            // derivation covered the whole population, so this lookup fails only if those
+            // two functions stop agreeing; it refuses rather than panics.
+            let control = control_of.get(&observation.source).ok_or_else(|| {
+                EngineError::RosterIncomplete {
+                    subject: observation.source.to_string(),
+                    reason_class: crate::error::REASON_ROSTER_ENTRY_ABSENT,
+                }
+            })?;
+            // A strict affirmative majority has at least one affirmative count, so the
+            // denominator is positive.
+            let affirmative_strength = Rational::checked_ratio(
+                observation.affirmative,
+                u64::from(observation.affirmative) + u64::from(observation.adverse),
+            )
+            .ok_or_else(|| EngineError::UnobservedCount {
+                source_subject: observation.source.to_string(),
+                target_subject: observation.target.to_string(),
+                dependency: observation.dependency.to_string(),
+            })?;
+            edges.push(SupportEdge {
+                edge_id: edge_id_of(
+                    &observation.source,
+                    &observation.target,
+                    &observation.dependency,
+                ),
+                influence_principal: control.influence_principal.clone(),
+                budget_key: control.budget_key.clone(),
+                source: observation.source,
+                target: observation.target,
+                dependency: observation.dependency,
+                affirmative: observation.affirmative,
+                adverse: observation.adverse,
+                affirmative_strength,
+                eligible_affirmative: true,
             });
         }
+
+        let admitted = edges.len() as u64;
+        let excluded_total = excluded.len() as u64;
         let excluded_tied = excluded
             .iter()
             .filter(|entry| entry.reason == ExclusionReason::TiedNotSupport)
@@ -460,7 +580,7 @@ impl ObservationSnapshot {
             anchors,
             edges,
             exclusions: ExclusionAccounting {
-                canonical_observations: canonical_count,
+                canonical_observations: admitted + excluded_total,
                 admitted,
                 excluded_adverse_majority,
                 excluded_tied,
@@ -468,7 +588,7 @@ impl ObservationSnapshot {
                 excluded,
             },
         };
-        let mechanism_sha256 = digest_of(&mechanism_bytes(&content)?);
+        let mechanism_sha256 = ratahq_canonical::sha256_digest(&mechanism_bytes(&content)?);
         Ok(MechanismManifest {
             mechanism: content,
             mechanism_sha256,
@@ -518,8 +638,8 @@ impl ObservationSnapshot {
                     designation.subject.clone(),
                     ManifestAnchor {
                         subject: designation.subject.clone(),
-                        anchor_group: format!("anchor-group:{}", designation.subject),
-                        dependency_id: format!("anchor-dependency:{}", designation.subject),
+                        anchor_group: anchor_group_of(&designation.subject),
+                        dependency_id: anchor_dependency_of(&designation.subject),
                         raw_weight: designation.raw_weight.clone(),
                     },
                 )
@@ -738,17 +858,133 @@ mod tests {
             ExecutionAuthorization::Withheld
         );
 
-        // The digest is over exactly the mechanism bytes and verifies.
-        assert!(manifest.mechanism_sha256.starts_with("sha256:"));
+        // The digest is pinned: any change to the mechanism bytes this fixture produces is a
+        // mechanism change and must show up here, not slip through as a refactor.
+        assert_eq!(
+            manifest.mechanism_sha256,
+            "sha256:716f3928cb6c2a43adc442fbab1f4a7a3019497ea669c84ff6286ac59057ca40"
+        );
+        assert_eq!(
+            manifest.mechanism_sha256,
+            ratahq_canonical::sha256_digest(&serde_json::to_vec(&manifest.mechanism).unwrap())
+        );
         manifest.verify_digest().unwrap();
+        manifest.validate_content().unwrap();
+    }
 
-        // Determinism across five rebuilds.
-        let bytes = manifest.mechanism_bytes().unwrap();
-        for _ in 0..5 {
-            let again = build(&snapshot).unwrap();
-            assert_eq!(again.mechanism_bytes().unwrap(), bytes);
-            assert_eq!(again.mechanism_sha256, manifest.mechanism_sha256);
-            assert_eq!(again, manifest);
+    fn resealed(mut manifest: MechanismManifest) -> MechanismManifest {
+        manifest.mechanism_sha256 =
+            ratahq_canonical::sha256_digest(&manifest.mechanism_bytes().unwrap());
+        manifest
+    }
+
+    #[test]
+    fn hand_forged_manifest_content_is_refused_even_with_a_matching_digest() {
+        type Forgery = fn(&mut MechanismContent);
+        let forgeries: [(&str, Forgery); 18] = [
+            ("schema", |content| {
+                content.schema_version = "other/1".into()
+            }),
+            ("ineligible edge", |content| {
+                content.edges[0].eligible_affirmative = false;
+            }),
+            ("edge strength", |content| {
+                content.edges[0].affirmative_strength = Rational::new(1, 2);
+            }),
+            ("edge without majority", |content| {
+                let edge = &mut content.edges[0];
+                edge.adverse = edge.affirmative;
+                edge.affirmative_strength = Rational::new(1, 2);
+            }),
+            ("edge to an unknown subject", |content| {
+                content.edges[0].target = SubjectId::new("ghost").unwrap();
+            }),
+            ("edge budget key", |content| {
+                content.edges[0].budget_key = "principal:someone-else".into();
+            }),
+            ("edge identifier", |content| {
+                content.edges[0].edge_id = "edge:forged".into();
+            }),
+            ("duplicate edge", |content| {
+                let first = content.edges[0].clone();
+                content.edges.insert(0, first);
+            }),
+            ("anchor outside the subjects", |content| {
+                content.anchors[0].subject = SubjectId::new("ghost").unwrap();
+            }),
+            ("anchor group name", |content| {
+                content.anchors[0].anchor_group = "anchor-group:person-09".into();
+            }),
+            ("anchor weight", |content| {
+                content.anchors[0].raw_weight = Rational::zero()
+            }),
+            ("no anchor", |content| content.anchors.clear()),
+            ("admitted count", |content| content.exclusions.admitted += 1),
+            ("canonical count", |content| {
+                content.exclusions.canonical_observations += 1;
+            }),
+            ("tie counted as adverse", |content| {
+                content.exclusions.excluded_tied -= 1;
+                content.exclusions.excluded_adverse_majority += 1;
+            }),
+            ("supported observation excluded", |content| {
+                content.exclusions.excluded[0].observation.affirmative = 9;
+            }),
+            ("exclusion on an edge slot", |content| {
+                let edge = &content.edges[0];
+                content.exclusions.excluded[0].observation = Observation {
+                    source: edge.source.clone(),
+                    target: edge.target.clone(),
+                    dependency: edge.dependency.clone(),
+                    affirmative: 1,
+                    adverse: 1,
+                };
+                content.exclusions.excluded[0].reason = ExclusionReason::TiedNotSupport;
+                content.exclusions.excluded.sort();
+            }),
+            ("independent subject on a shared budget", |content| {
+                let index = content
+                    .subjects
+                    .iter()
+                    .position(|control| control.disposition == ControlDisposition::KnownIndependent)
+                    .unwrap();
+                content.subjects[index].budget_key =
+                    "control-group:operator-principal:employee.manager".into();
+            }),
+        ];
+        let genuine = build(&makeup_snapshot()).unwrap();
+        genuine.validate_content().unwrap();
+        for (label, forge) in forgeries {
+            let mut forged = genuine.clone();
+            forge(&mut forged.mechanism);
+            let forged = resealed(forged);
+            forged.verify_digest().unwrap();
+            assert!(
+                matches!(
+                    forged.validate_content(),
+                    Err(EngineError::ManifestContentInvalid { .. })
+                ),
+                "{label}: {:?}",
+                forged.validate_content()
+            );
+        }
+    }
+
+    #[test]
+    fn anchor_group_names_have_one_owner_and_an_exact_inverse() {
+        assert_eq!(anchor_group_of(&person(3)), "anchor-group:person-03");
+        assert_eq!(anchor_subject_of("anchor-group:person-03"), Some(person(3)));
+        for invalid in [
+            "person-03",
+            "anchor-group:",
+            "anchor-group:-x",
+            "Anchor-group:person-03",
+        ] {
+            assert_eq!(anchor_subject_of(invalid), None, "{invalid:?}");
+        }
+        let manifest = build(&makeup_snapshot()).unwrap();
+        for anchor in &manifest.mechanism.anchors {
+            assert_eq!(anchor.anchor_group, anchor_group_of(&anchor.subject));
         }
     }
 

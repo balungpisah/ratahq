@@ -16,7 +16,7 @@ fn main() {
                     stderr(),
                     "usage error: argument {raw:?} is not valid Unicode"
                 );
-                process::exit(2);
+                process::exit(ratahq_cli::EXIT_USAGE);
             }
         }
     }

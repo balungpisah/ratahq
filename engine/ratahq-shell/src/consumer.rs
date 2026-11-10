@@ -1,8 +1,8 @@
 //! Consumer console role: approved workloads acting through caller-signed assertions.
 //!
 //! Each request carries a `private_key_jwt` assertion signed in the browser
-//! from the consumer's own keypair. The shell shape-checks it, exchanges it
-//! exactly once via `AssertionBearer`, and forwards a single call; assertion
+//! from the consumer's own keypair. The shell exchanges it exactly once via
+//! `AssertionBearer` (which shape-checks it first) and forwards a single call; assertion
 //! and resulting token live in the request frame only — never logged, never
 //! stored, never cached, never retried (a second exchange of one assertion
 //! would strike the service's replay protection).
@@ -13,18 +13,15 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use ratahq_consumer_client::{
-    Error as ClientError, PassportQuery, normalize_consumer_history_query,
-};
+use ratahq_consumer_client::{HistoryFilter, PassportQuery};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::Value;
 
 use crate::{
     app::ShellState,
-    error::problem_response,
     extract::ShellBody,
     request_id::RequestId,
-    wire::{capacity_problem, idempotency_key, parse_json, upstream_response},
+    wire::{capacity_problem, idempotency_key, malformed_body, parse_json, upstream_response},
 };
 
 #[derive(Deserialize)]
@@ -81,23 +78,6 @@ struct DisputeBody {
     claim_id: String,
 }
 
-/// Browser history queries are intentionally a closed, bounded shape. The BFF
-/// forwards this typed filter to the service after exchanging the caller assertion
-/// once; it never accepts a raw upstream URL or an arbitrary query string.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HistoryBody {
-    client_id: String,
-    client_assertion: String,
-    cursor: Option<String>,
-    limit: Option<u16>,
-    from_unix_seconds: Option<u64>,
-    to_unix_seconds: Option<u64>,
-    kind: Option<String>,
-    state: Option<String>,
-    query: Option<String>,
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HistoryDetailBody {
@@ -106,54 +86,7 @@ struct HistoryDetailBody {
     event_id: String,
 }
 
-/// Mirror the service boundary (the shared consumer-identifier grammar). The
-/// service re-validates; this refuses browser mistakes with 400 before anything
-/// travels.
-fn valid_client_id(value: &str) -> bool {
-    ratahq_contract::valid_consumer_identifier(value)
-}
-
-/// Refusals are boxed: a `Response` is large and the success path must stay cheap.
-fn auth(
-    client_id: &str,
-    assertion: &str,
-    request_id: &RequestId,
-) -> Result<(String, String), Box<Response>> {
-    if !valid_client_id(client_id) {
-        return Err(Box::new(problem_response(
-            StatusCode::BAD_REQUEST,
-            "malformed-request",
-            "client id is invalid".to_owned(),
-            request_id.as_str(),
-        )));
-    }
-    if ratahq_consumer_client::validate_supplied_assertion(assertion).is_err() {
-        return Err(Box::new(problem_response(
-            StatusCode::BAD_REQUEST,
-            "malformed-request",
-            "client assertion is invalid".to_owned(),
-            request_id.as_str(),
-        )));
-    }
-    Ok((client_id.to_owned(), assertion.to_owned()))
-}
-
-fn demo_gated(state: &ShellState, request_id: &RequestId) -> Option<Response> {
-    if state.demo_routes().is_enabled() {
-        return None;
-    }
-    Some(problem_response(
-        StatusCode::NOT_FOUND,
-        "not-found",
-        "demo routes are disabled".to_owned(),
-        request_id.as_str(),
-    ))
-}
-
-pub async fn config(State(state): State<ShellState>, request_id: RequestId) -> Response {
-    if let Some(refused) = demo_gated(&state, &request_id) {
-        return refused;
-    }
+pub async fn config(State(state): State<ShellState>) -> Response {
     (
         StatusCode::OK,
         Json(serde_json::json!({"token_audience": state.token_audience()})),
@@ -169,24 +102,16 @@ pub async fn verify(
     headers: HeaderMap,
     ShellBody(body): ShellBody,
 ) -> Response {
-    if let Some(refused) = demo_gated(&state, &request_id) {
-        return refused;
-    }
     let parsed = match parse_json::<VerifyBody>(&headers, &body, &request_id) {
         Ok(parsed) => parsed,
         Err(response) => return *response,
     };
-    let (client_id, assertion) =
-        match auth(&parsed.client_id, &parsed.client_assertion, &request_id) {
-            Ok(pair) => pair,
-            Err(response) => return *response,
-        };
     let Ok(_permit) = state.try_upstream_permit() else {
         return capacity_problem(&request_id);
     };
     let client = state.assertion_client();
     let result = client
-        .verify(&client_id, &assertion)
+        .verify(&parsed.client_id, &parsed.client_assertion)
         .await
         .map(|grant| serde_json::json!({"expires_at": grant.expires_at, "scope": grant.scope}));
     upstream_response(result, None, &request_id)
@@ -198,18 +123,10 @@ pub async fn submit_claim(
     headers: HeaderMap,
     ShellBody(body): ShellBody,
 ) -> Response {
-    if let Some(refused) = demo_gated(&state, &request_id) {
-        return refused;
-    }
     let parsed = match parse_json::<SubmitClaimBody>(&headers, &body, &request_id) {
         Ok(parsed) => parsed,
         Err(response) => return *response,
     };
-    let (client_id, assertion) =
-        match auth(&parsed.client_id, &parsed.client_assertion, &request_id) {
-            Ok(pair) => pair,
-            Err(response) => return *response,
-        };
     let key = match idempotency_key(parsed.idempotency_key, &request_id) {
         Ok(key) => key,
         Err(response) => return *response,
@@ -220,8 +137,8 @@ pub async fn submit_claim(
     let client = state.assertion_client();
     let result = client
         .submit_typed_claim(
-            &client_id,
-            &assertion,
+            &parsed.client_id,
+            &parsed.client_assertion,
             &parsed.claim,
             parsed.expected_participation_epoch,
             &parsed.owner_presentation_grant_id,
@@ -237,18 +154,10 @@ pub async fn submit_lifecycle_event(
     headers: HeaderMap,
     ShellBody(body): ShellBody,
 ) -> Response {
-    if let Some(refused) = demo_gated(&state, &request_id) {
-        return refused;
-    }
     let parsed = match parse_json::<SubmitLifecycleBody>(&headers, &body, &request_id) {
         Ok(parsed) => parsed,
         Err(response) => return *response,
     };
-    let (client_id, assertion) =
-        match auth(&parsed.client_id, &parsed.client_assertion, &request_id) {
-            Ok(pair) => pair,
-            Err(response) => return *response,
-        };
     let key = match idempotency_key(parsed.idempotency_key, &request_id) {
         Ok(key) => key,
         Err(response) => return *response,
@@ -259,8 +168,8 @@ pub async fn submit_lifecycle_event(
     let client = state.assertion_client();
     let result = client
         .submit_lifecycle_event(
-            &client_id,
-            &assertion,
+            &parsed.client_id,
+            &parsed.client_assertion,
             &parsed.event,
             parsed.expected_participation_epoch,
             Some(key.as_str()),
@@ -275,18 +184,10 @@ pub async fn projection(
     headers: HeaderMap,
     ShellBody(body): ShellBody,
 ) -> Response {
-    if let Some(refused) = demo_gated(&state, &request_id) {
-        return refused;
-    }
     let parsed = match parse_json::<ProjectionBody>(&headers, &body, &request_id) {
         Ok(parsed) => parsed,
         Err(response) => return *response,
     };
-    let (client_id, assertion) =
-        match auth(&parsed.client_id, &parsed.client_assertion, &request_id) {
-            Ok(pair) => pair,
-            Err(response) => return *response,
-        };
     let Ok(_permit) = state.try_upstream_permit() else {
         return capacity_problem(&request_id);
     };
@@ -298,8 +199,8 @@ pub async fn projection(
         .collect::<Vec<_>>();
     let result = client
         .get_passport_projection(
-            &client_id,
-            &assertion,
+            &parsed.client_id,
+            &parsed.client_assertion,
             &PassportQuery {
                 subject: &parsed.subject,
                 owner_presentation_grant_id: &parsed.owner_presentation_grant_id,
@@ -322,85 +223,53 @@ pub async fn dispute_state(
     headers: HeaderMap,
     ShellBody(body): ShellBody,
 ) -> Response {
-    if let Some(refused) = demo_gated(&state, &request_id) {
-        return refused;
-    }
     let parsed = match parse_json::<DisputeBody>(&headers, &body, &request_id) {
         Ok(parsed) => parsed,
         Err(response) => return *response,
     };
-    let (client_id, assertion) =
-        match auth(&parsed.client_id, &parsed.client_assertion, &request_id) {
-            Ok(pair) => pair,
-            Err(response) => return *response,
-        };
     let Ok(_permit) = state.try_upstream_permit() else {
         return capacity_problem(&request_id);
     };
     let client = state.assertion_client();
     let result = client
-        .get_dispute_state(&client_id, &assertion, &parsed.claim_id)
+        .get_dispute_state(
+            &parsed.client_id,
+            &parsed.client_assertion,
+            &parsed.claim_id,
+        )
         .await;
     upstream_response(result, None, &request_id)
 }
 
-/// Read durable business history for the authenticated browser client. History
-/// is a service read with the same assertion boundary as Passport; the caller's
-/// assertion is never retried or put into the response.
+/// Read durable business history for the authenticated browser client. The body is the
+/// caller's `client_id` and `client_assertion` beside the contract's history filter fields;
+/// only the filter is forwarded, and the assertion is never retried or put into the response.
 pub async fn history(
     State(state): State<ShellState>,
     request_id: RequestId,
     headers: HeaderMap,
     ShellBody(body): ShellBody,
 ) -> Response {
-    if let Some(refused) = demo_gated(&state, &request_id) {
-        return refused;
-    }
-    let parsed = match parse_json::<HistoryBody>(&headers, &body, &request_id) {
-        Ok(parsed) => parsed,
-        Err(response) => return *response,
-    };
-    let envelope = json!({
-        "client_id": parsed.client_id,
-        "client_assertion": parsed.client_assertion,
-        "cursor": parsed.cursor,
-        "limit": parsed.limit,
-        "from_unix_seconds": parsed.from_unix_seconds,
-        "to_unix_seconds": parsed.to_unix_seconds,
-        "kind": parsed.kind,
-        "state": parsed.state,
-        "query": parsed.query,
-    });
-    let query = match normalize_consumer_history_query(&envelope) {
-        Ok(query) => query,
-        Err(ClientError::InvalidHistoryCursor) => {
-            return problem_response(
-                StatusCode::BAD_REQUEST,
-                "malformed-request",
-                "history cursor is invalid".to_owned(),
-                request_id.as_str(),
-            );
-        }
-        Err(_) => {
-            return problem_response(
-                StatusCode::BAD_REQUEST,
-                "malformed-request",
-                "history filter is invalid or exceeds its limit".to_owned(),
-                request_id.as_str(),
-            );
-        }
-    };
-    let (client_id, assertion) =
-        match auth(&parsed.client_id, &parsed.client_assertion, &request_id) {
-            Ok(pair) => pair,
+    let mut envelope =
+        match parse_json::<serde_json::Map<String, Value>>(&headers, &body, &request_id) {
+            Ok(envelope) => envelope,
             Err(response) => return *response,
         };
+    let (Some(Value::String(client_id)), Some(Value::String(client_assertion))) = (
+        envelope.remove("client_id"),
+        envelope.remove("client_assertion"),
+    ) else {
+        return malformed_body(&request_id);
+    };
+    let Ok(filter) = serde_json::from_value::<HistoryFilter>(Value::Object(envelope)) else {
+        return malformed_body(&request_id);
+    };
     let Ok(_permit) = state.try_upstream_permit() else {
         return capacity_problem(&request_id);
     };
     let client = state.assertion_client();
     let result = client
-        .get_consumer_history(&client_id, &assertion, &query)
+        .get_consumer_history(&client_id, &client_assertion, &filter)
         .await;
     upstream_response(result, None, &request_id)
 }
@@ -413,32 +282,20 @@ pub async fn history_detail(
     headers: HeaderMap,
     ShellBody(body): ShellBody,
 ) -> Response {
-    if let Some(refused) = demo_gated(&state, &request_id) {
-        return refused;
-    }
     let parsed = match parse_json::<HistoryDetailBody>(&headers, &body, &request_id) {
         Ok(parsed) => parsed,
         Err(response) => return *response,
     };
-    if !ratahq_contract::valid_history_event_id(&parsed.event_id) {
-        return problem_response(
-            StatusCode::BAD_REQUEST,
-            "malformed-request",
-            "event_id is invalid".to_owned(),
-            request_id.as_str(),
-        );
-    }
-    let (client_id, assertion) =
-        match auth(&parsed.client_id, &parsed.client_assertion, &request_id) {
-            Ok(pair) => pair,
-            Err(response) => return *response,
-        };
     let Ok(_permit) = state.try_upstream_permit() else {
         return capacity_problem(&request_id);
     };
     let client = state.assertion_client();
     let result = client
-        .get_consumer_history_detail(&client_id, &assertion, &parsed.event_id)
+        .get_consumer_history_detail(
+            &parsed.client_id,
+            &parsed.client_assertion,
+            &parsed.event_id,
+        )
         .await;
     upstream_response(result, None, &request_id)
 }

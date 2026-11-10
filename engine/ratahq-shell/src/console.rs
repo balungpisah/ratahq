@@ -12,6 +12,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use ratahq_consumer_client::{BoundedBodyError, read_response_bounded};
+use ratahq_telemetry::metrics;
 use serde::Serialize;
 
 pub const ACTIVITY_CAPACITY: usize = 500;
@@ -29,8 +31,8 @@ const MAX_ALERT_WINDOW: Duration = WINDOW_15M;
 const MAX_WINDOW_OBSERVATIONS: usize = 512;
 /// `abs(ratahq_clock_drift_seconds) > 0.5` in `alerts.yaml`.
 const CLOCK_DRIFT_SECONDS: f64 = 0.5;
-/// `RataHQSlowRequests` threshold; an exact `le="1"` boundary of `ratahq-api`'s
-/// `DURATION_BUCKETS`.
+/// `RataHQSlowRequests` threshold; an exact `le="1"` boundary of the shared
+/// `ratahq_telemetry::metrics::DURATION_BUCKETS` (asserted in the tests).
 pub const SLOW_REQUEST_SECONDS: f64 = 1.0;
 const MAX_METRICS_BYTES: u64 = 1024 * 1024;
 const MAX_SAMPLES: usize = 20_000;
@@ -53,10 +55,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 fn bounded_text(value: &str) -> String {
     value.chars().take(MAX_RECORDED_TEXT_CHARS).collect()
 }
-
-// ---------------------------------------------------------------------------------------------
-// Activity
-// ---------------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -202,7 +200,7 @@ pub fn extract_operation_id(value: &serde_json::Value) -> Option<String> {
         .get("result")
         .and_then(|result| result.get("operation_id"))
         .and_then(serde_json::Value::as_str)
-        .filter(|id| crate::config::valid_operation_id(id))
+        .filter(|id| ratahq_contract::valid_operation_id(id))
         .map(str::to_owned)
 }
 
@@ -215,10 +213,6 @@ pub fn extract_state(value: &serde_json::Value) -> Option<String> {
         .and_then(serde_json::Value::as_str)
         .map(bounded_text)
 }
-
-// ---------------------------------------------------------------------------------------------
-// Sampler model
-// ---------------------------------------------------------------------------------------------
 
 /// Upstream endpoints the sampler reads, with the pinned-root readiness client.
 #[derive(Clone)]
@@ -425,6 +419,9 @@ struct WindowObservation {
     counters: Vec<u64>,
     /// `(route, count, within_slow_threshold)` for routes exporting that bucket, sorted by route.
     latency: Vec<(String, u64, u64)>,
+    /// Some route reported latency but none exported the [`SLOW_REQUEST_SECONDS`] bucket, so
+    /// the slow-request rule cannot be evaluated.
+    slow_bucket_missing: bool,
 }
 
 impl WindowObservation {
@@ -450,6 +447,7 @@ impl WindowObservation {
         Self {
             at: now,
             counters,
+            slow_bucket_missing: latency.is_empty() && !metrics.latency.is_empty(),
             latency,
         }
     }
@@ -555,7 +553,8 @@ fn observe_windows(
 ///   exceeds `per_second`.
 /// - `SlowRequests`: some route served fewer than `quantile` of its window requests within
 ///   [`SLOW_REQUEST_SECONDS`]. Under Prometheus bucket interpolation that is exactly when the
-///   quantile exceeds the bucket boundary; routes without that bucket never fire.
+///   quantile exceeds the bucket boundary; routes without that bucket never fire, and when no
+///   route exports it the rule is `unknown`, not `ok`.
 fn windowed_state(history: &WindowHistory, index: usize, eval: Eval, now: Instant) -> &'static str {
     let Some(current) = history.observations.back() else {
         return "unknown";
@@ -571,6 +570,7 @@ fn windowed_state(history: &WindowHistory, index: usize, eval: Eval, now: Instan
         Eval::Rate {
             window, per_second, ..
         } => firing(counter_delta(window) as f64 / window.as_secs_f64() > per_second),
+        Eval::SlowRequests { .. } if current.slow_bucket_missing => "unknown",
         Eval::SlowRequests { window, quantile } => {
             let baseline = history.baseline(window, now);
             firing(current.latency.iter().any(|(route, count, within)| {
@@ -585,10 +585,6 @@ fn windowed_state(history: &WindowHistory, index: usize, eval: Eval, now: Instan
         _ => "unknown",
     }
 }
-
-// ---------------------------------------------------------------------------------------------
-// Console
-// ---------------------------------------------------------------------------------------------
 
 pub struct Console {
     started_at_unix_ms: u64,
@@ -1022,29 +1018,21 @@ async fn scrape(client: &reqwest::Client, url: &str) -> Result<ProcessMetrics, P
         code: "unparseable",
         http_status,
     };
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_METRICS_BYTES)
-    {
-        return Err(unparseable);
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| ProcessError {
-        code: "unreachable",
-        http_status,
-    })? {
-        if body.len() as u64 + chunk.len() as u64 > MAX_METRICS_BYTES {
-            return Err(unparseable);
-        }
-        body.extend_from_slice(&chunk);
-    }
+    let body = read_response_bounded(&mut response, MAX_METRICS_BYTES)
+        .await
+        .map_err(|error| match error {
+            BoundedBodyError::TooLarge => ProcessError {
+                code: "unparseable",
+                http_status,
+            },
+            BoundedBodyError::Transport(_) => ProcessError {
+                code: "unreachable",
+                http_status,
+            },
+        })?;
     let text = std::str::from_utf8(&body).map_err(|_| unparseable)?;
     process_metrics(&parse_prometheus(text)).ok_or(unparseable)
 }
-
-// ---------------------------------------------------------------------------------------------
-// Prometheus text parsing
-// ---------------------------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MetricSample {
@@ -1203,15 +1191,15 @@ pub fn process_metrics(samples: &[MetricSample]) -> Option<ProcessMetrics> {
     let mut histograms: BTreeMap<String, HistogramAcc> = BTreeMap::new();
     for sample in samples {
         match sample.name.as_str() {
-            "ratahq_build_info" => {
+            metrics::BUILD_INFO => {
                 known = true;
                 metrics.version = sample.label("version").map(str::to_owned);
             }
-            "ratahq_process_start_time_seconds" => {
+            metrics::PROCESS_START_TIME_SECONDS => {
                 known = true;
                 metrics.started_at_unix_seconds = finite(sample.value);
             }
-            "ratahq_readiness" => {
+            metrics::READINESS => {
                 known = true;
                 if let Some(name) = sample.label("component") {
                     let healthy = sample.value == 1.0;
@@ -1225,11 +1213,11 @@ pub fn process_metrics(samples: &[MetricSample]) -> Option<ProcessMetrics> {
                     }
                 }
             }
-            "ratahq_clock_drift_seconds" => {
+            metrics::CLOCK_DRIFT_SECONDS => {
                 known = true;
                 metrics.clock_drift_seconds = finite(sample.value);
             }
-            "ratahq_clock_steps_total" => {
+            metrics::CLOCK_STEPS_TOTAL => {
                 known = true;
                 match sample.label("direction") {
                     Some("backward") => metrics.clock_steps_backward = Some(count(sample.value)),
@@ -1237,7 +1225,7 @@ pub fn process_metrics(samples: &[MetricSample]) -> Option<ProcessMetrics> {
                     _ => {}
                 }
             }
-            "ratahq_http_requests_total" => {
+            metrics::HTTP_REQUESTS_TOTAL => {
                 known = true;
                 if let (Some(route), Some(method), Some(status)) = (
                     sample.label("route"),
@@ -1251,13 +1239,13 @@ pub fn process_metrics(samples: &[MetricSample]) -> Option<ProcessMetrics> {
                         .or_insert(0) += count(sample.value);
                 }
             }
-            "ratahq_http_problems_total" => {
+            metrics::HTTP_PROBLEMS_TOTAL => {
                 known = true;
                 if let Some(code) = sample.label("code") {
                     *problems.entry(code.to_owned()).or_insert(0) += count(sample.value);
                 }
             }
-            "ratahq_http_request_duration_seconds_bucket" => {
+            metrics::HTTP_REQUEST_DURATION_SECONDS_BUCKET => {
                 known = true;
                 if let (Some(route), Some(le)) = (sample.label("route"), sample.label("le"))
                     && let Some(le) = parse_value(le)
@@ -1269,13 +1257,13 @@ pub fn process_metrics(samples: &[MetricSample]) -> Option<ProcessMetrics> {
                         .push((le, sample.value));
                 }
             }
-            "ratahq_http_request_duration_seconds_sum" => {
+            metrics::HTTP_REQUEST_DURATION_SECONDS_SUM => {
                 known = true;
                 if let Some(route) = sample.label("route") {
                     histograms.entry(route.to_owned()).or_default().sum = finite(sample.value);
                 }
             }
-            "ratahq_http_request_duration_seconds_count" => {
+            metrics::HTTP_REQUEST_DURATION_SECONDS_COUNT => {
                 known = true;
                 if let Some(route) = sample.label("route") {
                     histograms.entry(route.to_owned()).or_default().count = finite(sample.value);
@@ -1349,10 +1337,6 @@ fn latency_view(route: String, mut acc: HistogramAcc) -> LatencyView {
         within_slow_threshold,
     }
 }
-
-// ---------------------------------------------------------------------------------------------
-// Alert evaluation
-// ---------------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug)]
 enum CounterSelector {
@@ -2666,19 +2650,58 @@ ratahq_http_request_duration_seconds_count{route="/slow"} 10
             "10m after the first pending sample"
         );
 
-        // No le="1" bucket: slow +Inf growth cannot be placed against the threshold.
+        // No le="1" bucket: slow +Inf growth cannot be placed against the threshold, so the
+        // rule cannot say "ok".
         let mut h = Harness::new();
         let without = |count| latency_metrics(old, &[("/unbucketed", count, None)]);
-        assert_eq!(h.alert_states(0, without(10))["RataHQSlowRequests"], "ok");
+        assert_eq!(
+            h.alert_states(0, without(10))["RataHQSlowRequests"],
+            "unknown"
+        );
         assert_eq!(
             h.alert_states(15, without(1000))["RataHQSlowRequests"],
-            "ok"
+            "unknown"
         );
 
         // Started within the window: its first observation's counts are all in the window.
         let mut h = Harness::new();
         let recent = latency_metrics(NOW_UNIX_S - 60.0, &[("/slow", 10, Some(5))]);
         assert_eq!(h.alert_states(0, recent)["RataHQSlowRequests"], "pending");
+    }
+
+    #[test]
+    fn slow_requests_are_unknown_only_when_no_route_exports_the_threshold_bucket() {
+        let old = NOW_UNIX_S - 86_400.0;
+        let state = |h: &mut Harness, metrics: ProcessMetrics| h.alert_states(0, metrics)["RataHQSlowRequests"];
+        assert_eq!(
+            state(&mut Harness::new(), latency_metrics(old, &[])),
+            "ok",
+            "no traffic yet"
+        );
+        assert_eq!(
+            state(
+                &mut Harness::new(),
+                latency_metrics(old, &[("/a", 5, None), ("/b", 7, None)])
+            ),
+            "unknown"
+        );
+        assert_eq!(
+            state(
+                &mut Harness::new(),
+                latency_metrics(old, &[("/a", 5, None), ("/b", 7, Some(7))])
+            ),
+            "ok",
+            "one route still exports the bucket"
+        );
+    }
+
+    #[test]
+    fn the_slow_threshold_is_an_exported_bucket_boundary() {
+        assert!(
+            ratahq_telemetry::metrics::DURATION_BUCKETS
+                .iter()
+                .any(|bound| bound.to_bits() == SLOW_REQUEST_SECONDS.to_bits())
+        );
     }
 
     #[test]

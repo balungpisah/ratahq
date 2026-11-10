@@ -105,9 +105,7 @@ impl CanonicalControlAuthority {
         verification_key: [u8; 32],
     ) -> Result<Self, EngineError> {
         let verification_key = VerifyingKey::from_bytes(&verification_key).map_err(|error| {
-            EngineError::ArtifactRefused {
-                reason: format!("invalid operator control-authority key: {error}"),
-            }
+            control_refusal(&format!("invalid operator control-authority key: {error}"))
         })?;
         Ok(Self {
             operator_principal,
@@ -182,46 +180,37 @@ impl CanonicalControlAuthority {
 }
 
 fn control_refusal(reason: &str) -> EngineError {
-    EngineError::ArtifactRefused {
-        reason: format!("control authority refused: {reason}"),
+    EngineError::ControlAuthorityRefused {
+        reason: reason.to_owned(),
     }
 }
 
-fn signing_bytes(snapshot: &ControlAuthoritySnapshot) -> Result<Vec<u8>, EngineError> {
-    let encoded =
-        serde_json::to_vec(snapshot).map_err(|error| control_refusal(&error.to_string()))?;
-    let mut message =
-        Vec::with_capacity(CONTROL_AUTHORITY_SIGNING_DOMAIN.len() + 8 + encoded.len());
-    message.extend_from_slice(CONTROL_AUTHORITY_SIGNING_DOMAIN.as_bytes());
-    message.extend_from_slice(&(encoded.len() as u64).to_be_bytes());
-    message.extend_from_slice(&encoded);
-    Ok(message)
+impl ControlAuthoritySnapshot {
+    /// The exact bytes the operator signs: the raw domain bytes (not length-prefixed), the
+    /// JSON encoding's length as a big-endian `u64`, then the JSON encoding. This layout is
+    /// older than `ratahq_canonical::signing_message` and differs from it; it is kept because
+    /// signed snapshots exist under it.
+    pub fn signing_message(&self) -> Result<Vec<u8>, EngineError> {
+        let encoded =
+            serde_json::to_vec(self).map_err(|error| control_refusal(&error.to_string()))?;
+        let mut message =
+            Vec::with_capacity(CONTROL_AUTHORITY_SIGNING_DOMAIN.len() + 8 + encoded.len());
+        message.extend_from_slice(CONTROL_AUTHORITY_SIGNING_DOMAIN.as_bytes());
+        message.extend_from_slice(&(encoded.len() as u64).to_be_bytes());
+        message.extend_from_slice(&encoded);
+        Ok(message)
+    }
 }
 
 fn verify_control_signature(
     key: &VerifyingKey,
     signed: &SignedControlAuthoritySnapshot,
 ) -> Result<(), EngineError> {
-    let bytes =
-        decode_hex(&signed.signature_hex).ok_or_else(|| control_refusal("malformed signature"))?;
-    let signature =
-        Signature::from_slice(&bytes).map_err(|_| control_refusal("malformed signature"))?;
-    key.verify_strict(&signing_bytes(&signed.snapshot)?, &signature)
+    let bytes = ratahq_canonical::decode_hex_fixed::<64>(&signed.signature_hex)
+        .map_err(|_| control_refusal("malformed signature"))?;
+    let signature = Signature::from_bytes(&bytes);
+    key.verify_strict(&signed.snapshot.signing_message()?, &signature)
         .map_err(|_| control_refusal("operator signature verification failed"))
-}
-
-fn decode_hex(value: &str) -> Option<Vec<u8>> {
-    if !value.len().is_multiple_of(2)
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-    {
-        return None;
-    }
-    (0..value.len())
-        .step_by(2)
-        .map(|index| u8::from_str_radix(&value[index..index + 2], 16).ok())
-        .collect()
 }
 
 fn validate_snapshot(snapshot: &ControlAuthoritySnapshot) -> Result<(), EngineError> {
@@ -398,14 +387,10 @@ mod tests {
         key: &SigningKey,
         snapshot: ControlAuthoritySnapshot,
     ) -> SignedControlAuthoritySnapshot {
-        let signature = key.sign(&signing_bytes(&snapshot).unwrap());
+        let signature = key.sign(&snapshot.signing_message().unwrap());
         SignedControlAuthoritySnapshot {
             snapshot,
-            signature_hex: signature
-                .to_bytes()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect(),
+            signature_hex: ratahq_canonical::encode_hex(&signature.to_bytes()),
         }
     }
 
@@ -441,10 +426,38 @@ mod tests {
         assert_eq!(one, two);
         assert_eq!(one.subjects[0].budget_key, one.subjects[1].budget_key);
         assert_eq!(one.subjects[0].budget_class, BudgetClass::CommonControl);
-        assert_eq!(
-            HIDDEN_COMMON_CONTROL_LIMITATION,
-            "hidden-common-control-is-not-observable-from-authenticated-roster-evidence"
+
+        // HIDDEN_COMMON_CONTROL_LIMITATION, executed: the same controller declaring bob under
+        // a second controller id is authenticated just as well, and bob gets his own budget.
+        let hidden = signed(
+            &key,
+            authority_snapshot(
+                1,
+                &[
+                    ("alice", "shared", 1, LifecycleState::Active),
+                    ("bob", "shared-alias", 1, LifecycleState::Active),
+                    ("carol", "solo", 1, LifecycleState::Active),
+                ],
+            ),
         );
+        let mut hidden_authority = canonical_authority(&key);
+        hidden_authority.install(&hidden).unwrap();
+        let undetected = hidden_authority.dispositions(&requested).unwrap();
+        assert_ne!(undetected, one);
+        for control in &undetected.subjects {
+            assert_eq!(control.disposition, ControlDisposition::KnownIndependent);
+            assert_eq!(control.budget_key, control.influence_principal);
+        }
+    }
+
+    #[test]
+    fn control_authority_signing_message_has_the_frozen_layout() {
+        let snapshot = authority_snapshot(1, &[("alice", "owner", 1, LifecycleState::Active)]);
+        let json = br#"{"operator_principal":"operator-principal","authority_epoch":1,"controllers":{"alice":"owner"},"lifecycle":{"alice":{"epoch":1,"state":"active"}}}"#;
+        let mut expected = b"ratahq:operator-control-authority:v1".to_vec();
+        expected.extend_from_slice(&(json.len() as u64).to_be_bytes());
+        expected.extend_from_slice(json);
+        assert_eq!(snapshot.signing_message().unwrap(), expected);
     }
 
     #[test]
@@ -459,7 +472,12 @@ mod tests {
             ControllerId::new("consumer-asserted-owner").unwrap(),
         );
         let mut authority = canonical_authority(&key);
-        assert!(authority.install(&document).is_err());
+        assert_eq!(
+            authority.install(&document).unwrap_err(),
+            EngineError::ControlAuthorityRefused {
+                reason: "operator signature verification failed".to_owned()
+            }
+        );
         assert!(authority.dispositions(&[subject("alice")]).is_err());
 
         let valid = signed(

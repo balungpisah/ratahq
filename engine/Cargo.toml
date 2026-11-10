@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "ratahq-canonical",
     "ratahq-engine",
     "ratahq-identifiers",
     "ratahq-telemetry",
@@ -33,6 +34,7 @@ expect_used = "deny"
 [workspace.dependencies]
 ratahq-telemetry = { path = "ratahq-telemetry" }
 hex = "0.4.3"
+ratahq-canonical = { path = "ratahq-canonical" }
 ratahq-engine = { path = "ratahq-engine" }
 ratahq-identifiers = { path = "ratahq-identifiers" }
 ratahq-store = { path = "ratahq-store" }

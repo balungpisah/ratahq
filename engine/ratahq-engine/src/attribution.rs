@@ -9,9 +9,9 @@
 //! What this module deliberately does NOT do:
 //!
 //! - it never infers a contribution, and never subtracts one run from another. An insider
-//!   anchor's injection is read DIRECTLY from the artifact it was measured in
-//!   (`AttributionSet::contribution_of`), which is the P5 reading "the attributed
-//!   contribution equals the measured captured gain";
+//!   anchor's injection is read DIRECTLY from the artifact it was measured in — the
+//!   contribution recorded under the insider's group in [`AttributionSet::subjects`] — which
+//!   is the P5 reading "the attributed contribution equals the measured captured gain";
 //! - it never estimates, rounds, or absorbs a remainder. Conservation is exact and
 //!   fail-closed: if a terminal's per-group contributions do not sum to exactly that
 //!   terminal's own recorded `value`, the whole attribution refuses with
@@ -47,7 +47,7 @@ use crate::{
     domain::SubjectId,
     error::EngineError,
     execution::{ExecutionArtifact, TraceAtom},
-    rational::Rational,
+    rational::{Rational, bounded_sum},
 };
 
 /// One anchor group's exact contribution to one terminal, with the complete receipt
@@ -73,17 +73,6 @@ pub struct TerminalAttribution {
     pub contributions: BTreeMap<String, AnchorContribution>,
 }
 
-impl TerminalAttribution {
-    /// The exact contribution of one anchor group, or zero when the group contributed
-    /// nothing to this terminal. Zero and absent are the same fact here.
-    #[cfg(test)]
-    pub fn contribution(&self, anchor_group: &str) -> Rational {
-        self.contributions
-            .get(anchor_group)
-            .map_or_else(Rational::zero, |contribution| contribution.total.clone())
-    }
-}
-
 /// The complete attribution of one executed artifact: every node terminal and every sink
 /// terminal, decomposed by anchor group, bound to the manifest digest it was executed from.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -97,39 +86,6 @@ pub struct AttributionSet {
     pub manifest_sha256: String,
     pub subjects: BTreeMap<SubjectId, TerminalAttribution>,
     pub sinks: BTreeMap<String, TerminalAttribution>,
-}
-
-impl AttributionSet {
-    /// The exact contribution one anchor group made to one subject, read directly from the
-    /// artifact's own atom mass. `None` when the subject has no terminal in the artifact at
-    /// all — an absent subject and a subject measured at zero are different facts, and a
-    /// typo must not read as "no influence". `Some(zero)` means the terminal exists and
-    /// this group bought none of it, which is itself an answer the artifact supports.
-    #[cfg(test)]
-    pub fn contribution_of(&self, subject: &SubjectId, anchor_group: &str) -> Option<Rational> {
-        self.subjects
-            .get(subject)
-            .map(|attribution| attribution.contribution(anchor_group))
-    }
-
-    /// The same reading for a sink terminal.
-    #[cfg(test)]
-    pub fn sink_contribution_of(&self, sink: &str, anchor_group: &str) -> Option<Rational> {
-        self.sinks
-            .get(sink)
-            .map(|attribution| attribution.contribution(anchor_group))
-    }
-
-    /// True when no node atom, sink atom or contribution anywhere names this anchor group.
-    /// This is the residue question gate P6 asks after a revocation, asked of both nodes
-    /// and sinks because mass that reached no node is parked in a sink.
-    #[cfg(test)]
-    pub fn names_anchor_group(&self, anchor_group: &str) -> bool {
-        self.subjects
-            .values()
-            .chain(self.sinks.values())
-            .any(|attribution| attribution.contributions.contains_key(anchor_group))
-    }
 }
 
 /// Attribute one executed artifact exactly.
@@ -166,36 +122,48 @@ fn decompose(
     atoms: &[TraceAtom],
     terminal: &str,
 ) -> Result<TerminalAttribution, EngineError> {
-    let mut contributions: BTreeMap<String, AnchorContribution> = BTreeMap::new();
-    for atom in atoms {
-        let contribution = contributions
-            .entry(atom.anchor_group.clone())
-            .or_insert_with(|| AnchorContribution {
-                total: Rational::zero(),
-                atoms: Vec::new(),
-            });
-        contribution.total = &contribution.total + &atom.mass;
-        contribution.atoms.push(atom.clone());
-    }
-
     // Canonical output: atoms within one contribution are ordered by their serialized
     // form, so two artifacts differing only in same-group atom order produce
     // byte-identical attributions.
-    for contribution in contributions.values_mut() {
-        contribution
-            .atoms
-            .sort_by_cached_key(|atom| serde_json::to_vec(atom).unwrap_or_default());
-        // A derived per-group total must stay inside the crate's own encodable bound;
-        // a value that does not would serialize into a document the crate's parser
-        // refuses, so it refuses here instead.
-        if !contribution.total.is_encodable() {
+    let mut grouped: BTreeMap<&str, Vec<(Vec<u8>, &TraceAtom)>> = BTreeMap::new();
+    for atom in atoms {
+        let key =
+            serde_json::to_vec(atom).map_err(|error| EngineError::DerivedValueUnencodable {
+                context: format!("trace atom of {terminal}: {error}"),
+            })?;
+        grouped
+            .entry(atom.anchor_group.as_str())
+            .or_default()
+            .push((key, atom));
+    }
+    let mut contributions = BTreeMap::new();
+    for (group, mut keyed) in grouped {
+        keyed.sort_by(|left, right| left.0.cmp(&right.0));
+        let total = bounded_sum(
+            keyed.iter().map(|(_, atom)| &atom.mass),
+            &format!("the {group} atoms of {terminal}"),
+        )?;
+        // A typed refusal naming the terminal, rather than the serializer's generic one.
+        if !total.is_encodable() {
             return Err(EngineError::DerivedValueUnencodable {
                 context: format!("attribution total for {terminal}"),
             });
         }
+        contributions.insert(
+            group.to_owned(),
+            AnchorContribution {
+                total,
+                atoms: keyed.into_iter().map(|(_, atom)| atom.clone()).collect(),
+            },
+        );
     }
 
-    let attributed = Rational::sum(contributions.values().map(|entry| &entry.total));
+    let attributed = bounded_sum(
+        contributions
+            .values()
+            .map(|entry: &AnchorContribution| &entry.total),
+        &format!("the contributions to {terminal}"),
+    )?;
     if &attributed != value {
         return Err(EngineError::AttributionUnconserved {
             terminal: terminal.to_owned(),
@@ -225,6 +193,42 @@ mod tests {
 
     const ANCHOR_00: &str = "anchor-group:person-00";
     const ANCHOR_01: &str = "anchor-group:person-01";
+
+    /// Readings the tests take of an attribution. An absent terminal is `None`, distinct
+    /// from a present terminal a group bought none of, which is `Some(zero)`.
+    fn contribution(attribution: &TerminalAttribution, anchor_group: &str) -> Rational {
+        attribution
+            .contributions
+            .get(anchor_group)
+            .map_or_else(Rational::zero, |contribution| contribution.total.clone())
+    }
+
+    trait Readings {
+        fn contribution_of(&self, subject: &SubjectId, anchor_group: &str) -> Option<Rational>;
+        fn sink_contribution_of(&self, sink: &str, anchor_group: &str) -> Option<Rational>;
+        fn names_anchor_group(&self, anchor_group: &str) -> bool;
+    }
+
+    impl Readings for AttributionSet {
+        fn contribution_of(&self, subject: &SubjectId, anchor_group: &str) -> Option<Rational> {
+            self.subjects
+                .get(subject)
+                .map(|attribution| contribution(attribution, anchor_group))
+        }
+
+        fn sink_contribution_of(&self, sink: &str, anchor_group: &str) -> Option<Rational> {
+            self.sinks
+                .get(sink)
+                .map(|attribution| contribution(attribution, anchor_group))
+        }
+
+        fn names_anchor_group(&self, anchor_group: &str) -> bool {
+            self.subjects
+                .values()
+                .chain(self.sinks.values())
+                .any(|attribution| attribution.contributions.contains_key(anchor_group))
+        }
+    }
 
     fn subject(value: &str) -> SubjectId {
         SubjectId::new(value).unwrap()
@@ -316,8 +320,8 @@ mod tests {
         let person_02 = attribution.subjects.get(&subject("person-02")).unwrap();
         assert_eq!(person_02.value, Rational::new(13, 224));
         // 1/56 + 1/112 = 3/112, and 3/112 + 1/32 = 13/224.
-        assert_eq!(person_02.contribution(ANCHOR_00), Rational::new(3, 112));
-        assert_eq!(person_02.contribution(ANCHOR_01), Rational::new(1, 32));
+        assert_eq!(contribution(person_02, ANCHOR_00), Rational::new(3, 112));
+        assert_eq!(contribution(person_02, ANCHOR_01), Rational::new(1, 32));
         assert_eq!(
             Rational::sum(person_02.contributions.values().map(|entry| &entry.total)),
             person_02.value
@@ -437,22 +441,28 @@ mod tests {
             insider.contribution_of(&subject("person-06"), "anchor-group:person-02"),
             Some(Rational::new(1, 24))
         );
-        let atoms = &insider
+        // Nothing is renormalized either: the anchor vector moved from halves to thirds, yet
+        // every terminal the baseline already had keeps its recorded contributions exactly,
+        // and the insider group appears nowhere but where its atom was recorded.
+        for (subject_id, baseline_terminal) in &baseline.subjects {
+            assert_eq!(
+                &insider.subjects[subject_id], baseline_terminal,
+                "{subject_id}"
+            );
+        }
+        assert_eq!(insider.sinks, baseline.sinks);
+        assert!(!baseline.names_anchor_group("anchor-group:person-02"));
+        let naming_insider: Vec<_> = insider
             .subjects
-            .get(&subject("person-06"))
-            .unwrap()
-            .contributions
-            .get("anchor-group:person-02")
-            .unwrap()
-            .atoms;
-        assert_eq!(
-            Rational::sum(atoms.iter().map(|atom| &atom.mass)),
-            atoms[0].mass
-        );
-        assert_eq!(
-            insider.contribution_of(&subject("person-06"), "anchor-group:person-02"),
-            Some(atoms[0].mass.clone())
-        );
+            .iter()
+            .filter(|(_, terminal)| {
+                terminal
+                    .contributions
+                    .contains_key("anchor-group:person-02")
+            })
+            .map(|(subject_id, _)| subject_id.as_str())
+            .collect();
+        assert_eq!(naming_insider, ["person-06"]);
     }
 
     #[test]

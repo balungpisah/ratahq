@@ -16,25 +16,25 @@
 //!
 //! [`ExecutionArtifact::validate`] is standalone structural bookkeeping. It does not prove
 //! the declared digest was authenticated against a stored manifest.
-//! [`ExecutionArtifact::verify_binding`] is the ingestion-time authenticated check: exact
-//! normalized restart weights, hop-edge membership for node **and** sink atoms, chain
-//! continuity, origin/terminal under the sink convention below, source control disposition,
-//! and principal-budget accounting. This crate ships no CLI; callers that print a digest
-//! from `validate` / [`crate::attribution::attribute`] / [`crate::anchor_relative_scores`]
-//! must not describe that digest as a verified binding.
+//! [`ExecutionArtifact::verify_binding`] is the ingestion-time authenticated check: the
+//! manifest's digest and content, exact normalized restart weights, hop-edge membership for
+//! node **and** sink atoms, chain continuity, origin/terminal under the sink convention below,
+//! source control disposition, and principal budget sinks naming manifest budget keys under
+//! their manifest budget class. Callers that print a digest from `validate` /
+//! [`crate::attribution::attribute`] / [`crate::anchor_relative_scores`] must not describe
+//! that digest as a verified binding.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    domain::{ControlDisposition, SubjectControl, SubjectId},
+    domain::{BudgetClass, ControlDisposition, SubjectControl, SubjectId},
     error::EngineError,
     pipeline::DependencyId,
-    rational::Rational,
+    rational::{Rational, bounded_sum},
 };
 
-/// Schema version of the artifact this boundary accepts.
 pub const EXECUTION_ARTIFACT_SCHEMA_VERSION: &str = "ratahq-execution-artifact/1";
 
 /// The only publication state this boundary accepts. The register keeps every mode other
@@ -136,13 +136,7 @@ impl ExecutionArtifact {
                 reason: "artifact claims production authority".to_owned(),
             });
         }
-        let digest_hex = self.manifest_sha256.strip_prefix("sha256:");
-        if !digest_hex.is_some_and(|hex| {
-            hex.len() == 64
-                && hex
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        }) {
+        if !ratahq_canonical::is_sha256_digest(&self.manifest_sha256) {
             return Err(EngineError::ArtifactRefused {
                 reason: "artifact does not bind a canonical manifest digest".to_owned(),
             });
@@ -160,7 +154,6 @@ impl ExecutionArtifact {
                 reason: "artifact anchor vector is empty".to_owned(),
             });
         }
-        let mut weight_sum = Rational::zero();
         for (group, weight) in &self.anchor_vector {
             if group.trim().is_empty() {
                 return Err(EngineError::ArtifactRefused {
@@ -172,8 +165,8 @@ impl ExecutionArtifact {
                     reason: format!("anchor group {group} has a non-positive weight"),
                 });
             }
-            weight_sum = &weight_sum + weight;
         }
+        let weight_sum = bounded_sum(self.anchor_vector.values(), "the anchor vector weights")?;
         if weight_sum != Rational::one() {
             return Err(EngineError::ArtifactRefused {
                 reason: format!("anchor vector weights sum to {weight_sum}, not one"),
@@ -192,7 +185,10 @@ impl ExecutionArtifact {
             // Conservation is a validity fact of the artifact itself, not a property one
             // downstream question checks and another skips: every terminal's atoms must
             // sum exactly to its value before any reader exists.
-            let attributed = Rational::sum(node.atoms.iter().map(|atom| &atom.mass));
+            let attributed = bounded_sum(
+                node.atoms.iter().map(|atom| &atom.mass),
+                &format!("the trace atoms of node {}", node.subject),
+            )?;
             if attributed != node.value {
                 return Err(EngineError::AttributionUnconserved {
                     terminal: node.subject.to_string(),
@@ -211,7 +207,10 @@ impl ExecutionArtifact {
             for atom in &sink.atoms {
                 self.validate_atom(atom)?;
             }
-            let attributed = Rational::sum(sink.atoms.iter().map(|atom| &atom.mass));
+            let attributed = bounded_sum(
+                sink.atoms.iter().map(|atom| &atom.mass),
+                &format!("the trace atoms of sink {}", sink.sink),
+            )?;
             if attributed != sink.value {
                 return Err(EngineError::AttributionUnconserved {
                     terminal: format!("sink {}", sink.sink),
@@ -228,14 +227,17 @@ impl ExecutionArtifact {
     ///
     /// This is the ingestion-time authenticated binding, distinct from
     /// [`ExecutionArtifact::validate`]:
-    /// - the digests must match and the manifest must verify its own digest;
+    /// - the digests must match, the manifest must verify its own digest, and its content
+    ///   must pass [`crate::pipeline::MechanismManifest::validate_content`];
     /// - every node terminal must name a manifest subject;
     /// - the anchor vector must cover exactly the manifest's designated groups **and**
     ///   carry the exact normalized restart weights derived from the manifest raw weights
     ///   (the derived weights must be canonically encodable; they are never rounded);
     /// - every hop on every node **and** sink atom is checked by one hop-binding validator:
     ///   manifest-edge membership, edge identity, source control disposition, chain
-    ///   continuity, origin, and terminal under the sink convention below.
+    ///   continuity, origin, and terminal under the sink convention below;
+    /// - every principal budget sink must name a budget key some manifest subject budgets
+    ///   under, with that subject's budget class.
     ///
     /// Sink convention: hop receipts travel only over manifest subjects and edges. A sink
     /// is extra-graph absorption of mass that did not remain at a node. Origin is still the
@@ -254,6 +256,7 @@ impl ExecutionArtifact {
     ) -> Result<(), EngineError> {
         self.validate()?;
         manifest.verify_digest()?;
+        manifest.validate_content()?;
         let refuse = |reason: String| Err(EngineError::ArtifactRefused { reason });
         if self.manifest_sha256 != manifest.mechanism_sha256 {
             return refuse(format!(
@@ -295,6 +298,25 @@ impl ExecutionArtifact {
         for sink in &self.sinks {
             for atom in &sink.atoms {
                 verify_atom_binding(atom, BoundTerminal::Sink(&sink.sink), &binding)?;
+            }
+        }
+        for sink in &self.principal_budget_sinks {
+            match binding.budget_classes.get(sink.budget_key.as_str()) {
+                Some(class) if sink.budget_class == class.as_str() => {}
+                Some(class) => {
+                    return refuse(format!(
+                        "principal budget sink {} carries class {} but the manifest budgets it as {}",
+                        sink.budget_key,
+                        sink.budget_class,
+                        class.as_str()
+                    ));
+                }
+                None => {
+                    return refuse(format!(
+                        "principal budget sink {} names no manifest budget key",
+                        sink.budget_key
+                    ));
+                }
             }
         }
         Ok(())
@@ -407,6 +429,7 @@ struct ManifestBinding<'a> {
     control_of: BTreeMap<&'a SubjectId, &'a SubjectControl>,
     edges: BTreeSet<(&'a SubjectId, &'a SubjectId, &'a str)>,
     edge_identity: BTreeMap<(&'a SubjectId, &'a SubjectId, &'a str), (&'a str, &'a str)>,
+    budget_classes: BTreeMap<&'a str, BudgetClass>,
 }
 
 impl<'a> ManifestBinding<'a> {
@@ -453,6 +476,12 @@ impl<'a> ManifestBinding<'a> {
                     )
                 })
                 .collect(),
+            budget_classes: manifest
+                .mechanism
+                .subjects
+                .iter()
+                .map(|control| (control.budget_key.as_str(), control.budget_class))
+                .collect(),
         }
     }
 }
@@ -466,13 +495,14 @@ enum BoundTerminal<'a> {
 fn expected_normalized_anchor_weights(
     manifest: &crate::pipeline::MechanismManifest,
 ) -> Result<BTreeMap<String, Rational>, EngineError> {
-    let total = Rational::sum(
+    let total = bounded_sum(
         manifest
             .mechanism
             .anchors
             .iter()
             .map(|anchor| &anchor.raw_weight),
-    );
+        "the manifest anchor raw weights",
+    )?;
     let mut expected = BTreeMap::new();
     for anchor in &manifest.mechanism.anchors {
         let weight =
@@ -794,19 +824,28 @@ mod tests {
         }
     }
 
+    /// The normalized restart weights of the two equal-weight anchors, by hand.
+    fn halves() -> BTreeMap<String, Rational> {
+        [
+            (group(0), Rational::new(1, 2)),
+            (group(1), Rational::new(1, 2)),
+        ]
+        .into()
+    }
+
     fn bound_artifact(
         manifest: &crate::pipeline::MechanismManifest,
+        anchor_vector: BTreeMap<String, Rational>,
         nodes: Vec<NodeTerminal>,
         sinks: Vec<SinkTerminal>,
         principal_budget_sinks: Vec<PrincipalBudgetSink>,
     ) -> ExecutionArtifact {
-        let expected = expected_normalized_anchor_weights(manifest).unwrap();
         ExecutionArtifact {
             schema_version: EXECUTION_ARTIFACT_SCHEMA_VERSION.to_owned(),
             manifest_sha256: manifest.mechanism_sha256.clone(),
             publication_state: EXECUTION_PUBLICATION_STATE.to_owned(),
             production_authorized: false,
-            anchor_vector: expected,
+            anchor_vector,
             nodes,
             sinks,
             principal_budget_sinks,
@@ -819,6 +858,7 @@ mod tests {
         let manifest = binding_manifest();
         let artifact = bound_artifact(
             &manifest,
+            halves(),
             vec![
                 node(0, vec![atom(0, Rational::new(1, 4), Vec::new())]),
                 node(
@@ -970,22 +1010,92 @@ mod tests {
         );
         assert_ne!(total, Rational::one());
 
-        let partial = bound_artifact(&manifest, Vec::new(), Vec::new(), Vec::new());
+        let partial = bound_artifact(&manifest, halves(), Vec::new(), Vec::new(), Vec::new());
         partial.verify_binding(&manifest).unwrap();
 
+        // Raw weights 1 and 3 normalize to exactly 1/4 and 3/4; equal halves do not bind.
         let unequal = binding_snapshot(Rational::one(), Rational::new(3, 1))
             .to_mechanism_manifest(&binding_roster())
             .unwrap();
-        let unequal_artifact = bound_artifact(&unequal, Vec::new(), Vec::new(), Vec::new());
-        assert_eq!(
-            unequal_artifact.anchor_vector.get(&group(0)).cloned(),
-            Some(Rational::new(1, 4))
+        let quarters: BTreeMap<String, Rational> = [
+            (group(0), Rational::new(1, 4)),
+            (group(1), Rational::new(3, 4)),
+        ]
+        .into();
+        bound_artifact(&unequal, quarters, Vec::new(), Vec::new(), Vec::new())
+            .verify_binding(&unequal)
+            .unwrap();
+        assert_refused(
+            bound_artifact(&unequal, halves(), Vec::new(), Vec::new(), Vec::new())
+                .verify_binding(&unequal),
+            "normalized restart weights",
         );
-        assert_eq!(
-            unequal_artifact.anchor_vector.get(&group(1)).cloned(),
-            Some(Rational::new(3, 4))
+    }
+
+    #[test]
+    fn principal_budget_sinks_bind_to_manifest_budget_keys_and_classes() {
+        let (manifest, mut artifact) = valid_bound_fixture();
+        artifact.principal_budget_sinks.push(PrincipalBudgetSink {
+            budget_key: "control-group:operator-principal:employee.manager".to_owned(),
+            budget_class: "common-control".to_owned(),
+            input_mass: Rational::new(1, 4),
+            allocated_mass: Rational::new(1, 4),
+            clipped_mass: Rational::zero(),
+            unused_budget: Rational::zero(),
+        });
+        artifact.verify_binding(&manifest).unwrap();
+
+        let (manifest, mut forged_key) = valid_bound_fixture();
+        forged_key.principal_budget_sinks[0].budget_key = "principal:person-99".to_owned();
+        forged_key.validate().unwrap();
+        assert_refused(
+            forged_key.verify_binding(&manifest),
+            "names no manifest budget key",
         );
-        unequal_artifact.verify_binding(&unequal).unwrap();
+
+        let (manifest, mut forged_class) = valid_bound_fixture();
+        forged_class.principal_budget_sinks[0].budget_class = "common-control".to_owned();
+        forged_class.validate().unwrap();
+        assert_refused(
+            forged_class.verify_binding(&manifest),
+            "but the manifest budgets it as human",
+        );
+    }
+
+    #[test]
+    fn binding_refuses_a_manifest_whose_content_was_forged_and_resealed() {
+        let (mut manifest, mut artifact) = valid_bound_fixture();
+        manifest.mechanism.edges[0].affirmative_strength = Rational::one();
+        manifest.mechanism_sha256 =
+            ratahq_canonical::sha256_digest(&manifest.mechanism_bytes().unwrap());
+        manifest.verify_digest().unwrap();
+        artifact.manifest_sha256 = manifest.mechanism_sha256.clone();
+        assert!(matches!(
+            artifact.verify_binding(&manifest),
+            Err(EngineError::ManifestContentInvalid { .. })
+        ));
+    }
+
+    #[test]
+    fn running_sums_over_artifact_mass_are_bounded() {
+        // Forty individually encodable masses over pairwise almost-coprime 64-digit
+        // denominators: their running total outgrows the bit bound long before the
+        // conservation check could compare it, and validation refuses instead of growing.
+        let largest: Rational = "9".repeat(64).parse().unwrap();
+        let mut artifact = minimal_artifact();
+        let template = artifact.nodes[0].atoms[0].clone();
+        artifact.nodes[0].atoms = (0..40)
+            .map(|index| TraceAtom {
+                mass: Rational::one()
+                    .checked_div(&(&largest - &Rational::from_integer(2 * index)))
+                    .unwrap(),
+                ..template.clone()
+            })
+            .collect();
+        assert!(matches!(
+            artifact.validate(),
+            Err(EngineError::DerivedValueUnencodable { context }) if context.contains("bits")
+        ));
     }
 
     #[test]

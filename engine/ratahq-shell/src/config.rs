@@ -1,11 +1,15 @@
 //! Startup-frozen process configuration. All values are read once at boot;
-//! there is no hot reload. Missing or malformed values refuse startup.
+//! there is no hot reload. Missing, malformed or contradictory values refuse startup.
+//!
+//! [`ShellConfig`] holds every setting and has one validator, `ShellConfig::validate`:
+//! [`ShellConfig::from_env`] reads the environment into it, tests build it with
+//! [`ShellConfig::builder`], and both pass through the same checks.
 
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use ratahq_consumer_client::{
-    AssertionBearer, ConsumerClient, Credential, Error as ClientError, validate_origin,
-    validate_token_audience_for,
+    AssertionBearer, ConsumerClient, Credential, Error as ClientError, read_bounded,
+    refuse_shared_file, validate_origin, validate_token_audience_for,
 };
 use subtle::ConstantTimeEq;
 
@@ -17,19 +21,32 @@ const MAX_SECRET_FILE_BYTES: usize = 4096;
 const MAX_ALLOWLIST_FILE_BYTES: u64 = 65536;
 const MAX_ALLOWLIST_ENTRIES: usize = 128;
 
-/// Everything the process needs after successful boot. Cloning is cheap
-/// where it matters (`Credential` clones its encoded seed string).
+const BASE_URL: &str = "RATAHQ_SHELL_BASE_URL";
+const TOKEN_AUDIENCE: &str = "RATAHQ_SHELL_TOKEN_AUDIENCE";
+const CREDENTIAL: &str = "RATAHQ_SHELL_CREDENTIAL";
+const MANAGEMENT_BASE_URL: &str = "RATAHQ_SHELL_MANAGEMENT_BASE_URL";
+const OPERATOR_TOKEN_FILE: &str = "RATAHQ_SHELL_OPERATOR_TOKEN_FILE";
+const HTTP_TIMEOUT_SECONDS: &str = "RATAHQ_SHELL_HTTP_TIMEOUT_SECONDS";
+const EDGE_ROOT: &str = "RATAHQ_EDGE_ROOT";
+
+/// Everything the process needs after successful boot.
 pub struct ShellConfig {
-    pub listen: SocketAddr,
-    pub base_url: String,
-    pub token_audience: String,
-    pub credential: Credential,
-    pub client_id: String,
-    pub key_id: String,
-    pub management_base_url: Option<String>,
-    pub operator_token: Option<Vec<u8>>,
-    pub http_timeout: Duration,
-    pub oidc: Option<OidcConfig>,
+    listen: SocketAddr,
+    base_url: String,
+    token_audience: String,
+    credential: Credential,
+    management: Option<Management>,
+    http_timeout: Duration,
+    oidc: Option<OidcConfig>,
+    demo_routes: DemoRoutes,
+    trusted_proxy: TrustedProxy,
+    adjudicator: Option<Credential>,
+}
+
+/// The operator role: the management origin and the operator bearer secret exist together.
+struct Management {
+    base_url: String,
+    operator_token: Vec<u8>,
 }
 
 /// Operator SSO via a generic OpenID Connect issuer. All-or-nothing with the
@@ -69,15 +86,19 @@ impl std::fmt::Debug for ShellConfig {
             .field("base_url", &self.base_url)
             .field("token_audience", &self.token_audience)
             .field("credential", &self.credential)
-            .field("client_id", &self.client_id)
-            .field("key_id", &self.key_id)
-            .field("management_base_url", &self.management_base_url)
+            .field(
+                "management_base_url",
+                &self.management.as_ref().map(|m| &m.base_url),
+            )
             .field(
                 "operator_token",
-                &self.operator_token.as_ref().map(|_| "[REDACTED]"),
+                &self.management.as_ref().map(|_| "[REDACTED]"),
             )
             .field("http_timeout", &self.http_timeout)
             .field("oidc", &self.oidc)
+            .field("demo_routes", &self.demo_routes)
+            .field("trusted_proxy", &self.trusted_proxy)
+            .field("adjudicator", &self.adjudicator)
             .finish()
     }
 }
@@ -86,6 +107,9 @@ impl std::fmt::Debug for ShellConfig {
 pub enum ConfigError {
     Missing(&'static str),
     Invalid(&'static str),
+    /// Settings that are each valid but contradict each other, or a startup step that failed;
+    /// the message is complete as written.
+    Refused(&'static str),
 }
 
 impl std::fmt::Display for ConfigError {
@@ -93,8 +117,30 @@ impl std::fmt::Display for ConfigError {
         match self {
             Self::Missing(name) => write!(f, "{name} is required"),
             Self::Invalid(name) => write!(f, "{name} is invalid"),
+            Self::Refused(message) => f.write_str(message),
         }
     }
+}
+
+/// Raw environment values, before validation.
+#[derive(Default)]
+struct EnvValues {
+    listen: String,
+    base_url: String,
+    token_audience: String,
+    credential_path: String,
+    management_base_url: Option<String>,
+    operator_token_file: Option<String>,
+    http_timeout: Option<String>,
+    oidc_issuer: Option<String>,
+    oidc_client_id: Option<String>,
+    oidc_secret_file: Option<String>,
+    oidc_allowlist_file: Option<String>,
+    oidc_redirect_url: Option<String>,
+    oidc_proxy_url: Option<String>,
+    demo_routes: Option<String>,
+    trusted_proxy: Option<String>,
+    adjudicator_file: Option<String>,
 }
 
 impl ShellConfig {
@@ -128,157 +174,328 @@ impl ShellConfig {
             Err(std::env::VarError::NotUnicode(_)) => Err(ConfigError::Invalid(name)),
             Ok(v) => oidc_optional_env(name, v),
         };
-
-        let listen_raw = get("RATAHQ_SHELL_LISTEN")?;
-        let base_url = get("RATAHQ_SHELL_BASE_URL")?;
-        let token_audience = get("RATAHQ_SHELL_TOKEN_AUDIENCE")?;
-        let credential_path = get("RATAHQ_SHELL_CREDENTIAL")?;
-        let management_base_url = get_opt("RATAHQ_SHELL_MANAGEMENT_BASE_URL")?;
-        let operator_token_file = get_opt("RATAHQ_SHELL_OPERATOR_TOKEN_FILE")?;
-        let timeout_raw = get_opt("RATAHQ_SHELL_HTTP_TIMEOUT_SECONDS")?;
-        let oidc_issuer = get_oidc_opt("RATAHQ_SHELL_OIDC_ISSUER")?;
-        let oidc_client_id = get_oidc_opt("RATAHQ_SHELL_OIDC_CLIENT_ID")?;
-        let oidc_secret_file = get_oidc_opt("RATAHQ_SHELL_OIDC_CLIENT_SECRET_FILE")?;
-        let oidc_allowlist_file = get_oidc_opt("RATAHQ_SHELL_OIDC_ALLOWLIST_FILE")?;
-        let oidc_redirect_url = get_oidc_opt("RATAHQ_SHELL_OIDC_REDIRECT_URL")?;
-        let oidc_proxy_url = get_oidc_opt("RATAHQ_SHELL_OIDC_EGRESS_PROXY")?;
-
-        Self::build(
-            &listen_raw,
-            &base_url,
-            &token_audience,
-            &credential_path,
-            management_base_url.as_deref(),
-            operator_token_file.as_deref(),
-            timeout_raw.as_deref(),
-            oidc_issuer.as_deref(),
-            oidc_client_id.as_deref(),
-            oidc_secret_file.as_deref(),
-            oidc_allowlist_file.as_deref(),
-            oidc_redirect_url.as_deref(),
-            oidc_proxy_url.as_deref(),
-        )
+        // These three distinguish an empty value from an absent one: empty is invalid.
+        let get_raw = |name: &'static str| match std::env::var(name) {
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => Err(ConfigError::Invalid(name)),
+            Ok(v) => Ok(Some(v)),
+        };
+        Self::from_values(EnvValues {
+            listen: get("RATAHQ_SHELL_LISTEN")?,
+            base_url: get(BASE_URL)?,
+            token_audience: get(TOKEN_AUDIENCE)?,
+            credential_path: get(CREDENTIAL)?,
+            management_base_url: get_opt(MANAGEMENT_BASE_URL)?,
+            operator_token_file: get_opt(OPERATOR_TOKEN_FILE)?,
+            http_timeout: get_opt(HTTP_TIMEOUT_SECONDS)?,
+            oidc_issuer: get_oidc_opt("RATAHQ_SHELL_OIDC_ISSUER")?,
+            oidc_client_id: get_oidc_opt("RATAHQ_SHELL_OIDC_CLIENT_ID")?,
+            oidc_secret_file: get_oidc_opt("RATAHQ_SHELL_OIDC_CLIENT_SECRET_FILE")?,
+            oidc_allowlist_file: get_oidc_opt("RATAHQ_SHELL_OIDC_ALLOWLIST_FILE")?,
+            oidc_redirect_url: get_oidc_opt("RATAHQ_SHELL_OIDC_REDIRECT_URL")?,
+            oidc_proxy_url: get_oidc_opt("RATAHQ_SHELL_OIDC_EGRESS_PROXY")?,
+            demo_routes: get_raw(DemoRoutes::ENV)?,
+            trusted_proxy: get_raw(TrustedProxy::ENV)?,
+            adjudicator_file: get_raw(AdjudicatorCredential::ENV)?,
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn build(
-        listen_raw: &str,
-        base_url: &str,
-        token_audience: &str,
-        credential_path: &str,
-        management_base_url: Option<&str>,
-        operator_token_file: Option<&str>,
-        timeout_raw: Option<&str>,
-        oidc_issuer: Option<&str>,
-        oidc_client_id: Option<&str>,
-        oidc_secret_file: Option<&str>,
-        oidc_allowlist_file: Option<&str>,
-        oidc_redirect_url: Option<&str>,
-        oidc_proxy_url: Option<&str>,
-    ) -> Result<Self, ConfigError> {
-        let listen: SocketAddr = listen_raw
+    fn from_values(values: EnvValues) -> Result<Self, ConfigError> {
+        let listen: SocketAddr = values
+            .listen
             .parse()
             .map_err(|_| ConfigError::Invalid("RATAHQ_SHELL_LISTEN"))?;
-        // The consumer client's own validators, not a mirror of them: config refuses exactly
-        // what `ConsumerClient::new` would, and names the variable that is wrong.
-        let base_origin =
-            validate_origin(base_url).map_err(|_| ConfigError::Invalid("RATAHQ_SHELL_BASE_URL"))?;
-        validate_token_audience_for(&base_origin, token_audience)
-            .map_err(|_| ConfigError::Invalid("RATAHQ_SHELL_TOKEN_AUDIENCE"))?;
-
-        if management_base_url.is_some() != operator_token_file.is_some() {
+        if values.management_base_url.is_some() != values.operator_token_file.is_some() {
             return Err(ConfigError::Invalid(
                 "RATAHQ_SHELL_MANAGEMENT_BASE_URL and RATAHQ_SHELL_OPERATOR_TOKEN_FILE must be set together",
             ));
         }
-        if let Some(url) = management_base_url {
-            // The management client reuses the public token audience, so the management origin
-            // must accept it too (an http loopback tunnel may; another https edge may not).
-            let management_origin = validate_origin(url)
-                .map_err(|_| ConfigError::Invalid("RATAHQ_SHELL_MANAGEMENT_BASE_URL"))?;
-            validate_token_audience_for(&management_origin, token_audience)
-                .map_err(|_| ConfigError::Invalid("RATAHQ_SHELL_MANAGEMENT_BASE_URL"))?;
-        }
-        let operator_token = match operator_token_file {
-            None => None,
-            Some(path) => Some(read_operator_token(path)?),
-        };
-
-        let http_timeout = match timeout_raw {
+        let http_timeout = match values.http_timeout.as_deref() {
             None => Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SECONDS),
-            Some(raw) => {
-                let secs: u64 = raw
-                    .parse()
-                    .map_err(|_| ConfigError::Invalid("RATAHQ_SHELL_HTTP_TIMEOUT_SECONDS"))?;
-                if secs == 0 || secs > MAX_HTTP_TIMEOUT_SECONDS {
-                    return Err(ConfigError::Invalid("RATAHQ_SHELL_HTTP_TIMEOUT_SECONDS"));
-                }
-                Duration::from_secs(secs)
-            }
+            Some(raw) => Duration::from_secs(
+                raw.parse()
+                    .map_err(|_| ConfigError::Invalid(HTTP_TIMEOUT_SECONDS))?,
+            ),
         };
-
-        let credential = Credential::load(PathBuf::from(credential_path))
-            .map_err(|_| ConfigError::Invalid("RATAHQ_SHELL_CREDENTIAL"))?;
-        let public = credential
-            .public()
-            .map_err(|_| ConfigError::Invalid("RATAHQ_SHELL_CREDENTIAL"))?;
-
+        let credential = Credential::load(PathBuf::from(&values.credential_path))
+            .map_err(|_| ConfigError::Invalid(CREDENTIAL))?;
+        let management = match (values.management_base_url, values.operator_token_file) {
+            (Some(base_url), Some(token_file)) => Some(Management {
+                base_url,
+                operator_token: read_secret_file(&token_file, OPERATOR_TOKEN_FILE, 0)?,
+            }),
+            _ => None,
+        };
         let oidc = build_oidc(
-            management_base_url.is_some(),
-            oidc_issuer,
-            oidc_client_id,
-            oidc_secret_file,
-            oidc_allowlist_file,
-            oidc_redirect_url,
-            oidc_proxy_url,
+            values.oidc_issuer.as_deref(),
+            values.oidc_client_id.as_deref(),
+            values.oidc_secret_file.as_deref(),
+            values.oidc_allowlist_file.as_deref(),
+            values.oidc_redirect_url.as_deref(),
+            values.oidc_proxy_url.as_deref(),
         )?;
-
-        Ok(Self {
+        let config = Self {
             listen,
-            base_url: base_url.to_owned(),
-            token_audience: token_audience.to_owned(),
+            base_url: values.base_url,
+            token_audience: values.token_audience,
             credential,
-            client_id: public.client_id,
-            key_id: public.key_id,
-            management_base_url: management_base_url.map(str::to_owned),
-            operator_token,
+            management,
             http_timeout,
             oidc,
-        })
+            demo_routes: DemoRoutes::parse(values.demo_routes.as_deref())?,
+            trusted_proxy: values
+                .trusted_proxy
+                .as_deref()
+                .map_or(Ok(TrustedProxy::None), TrustedProxy::parse)?,
+            adjudicator: values
+                .adjudicator_file
+                .as_deref()
+                .map(AdjudicatorCredential::load)
+                .transpose()?,
+        };
+        config.validate()?;
+        Ok(config)
     }
 
-    /// Upstream client for the public edge.
-    pub fn public_client(&self) -> Result<ConsumerClient, ConfigError> {
-        ConsumerClient::new(
+    /// Start a configuration for tests and embedders; [`ShellConfigBuilder::build`] runs the
+    /// same validator as [`Self::from_env`].
+    pub fn builder(
+        base_url: impl Into<String>,
+        token_audience: impl Into<String>,
+        credential: Credential,
+    ) -> ShellConfigBuilder {
+        ShellConfigBuilder {
+            config: Self {
+                listen: SocketAddr::from(([127, 0, 0, 1], 8890)),
+                base_url: base_url.into(),
+                token_audience: token_audience.into(),
+                credential,
+                management: None,
+                http_timeout: Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SECONDS),
+                oidc: None,
+                demo_routes: DemoRoutes::default(),
+                trusted_proxy: TrustedProxy::None,
+                adjudicator: None,
+            },
+        }
+    }
+
+    /// Every invariant between settings. The consumer client's own validators decide origins
+    /// and audience, so config refuses exactly what `ConsumerClient::new` would and names the
+    /// variable that is wrong.
+    fn validate(&self) -> Result<(), ConfigError> {
+        let base_origin =
+            validate_origin(&self.base_url).map_err(|_| ConfigError::Invalid(BASE_URL))?;
+        validate_token_audience_for(&base_origin, &self.token_audience)
+            .map_err(|_| ConfigError::Invalid(TOKEN_AUDIENCE))?;
+        if self.http_timeout.is_zero()
+            || self.http_timeout > Duration::from_secs(MAX_HTTP_TIMEOUT_SECONDS)
+        {
+            return Err(ConfigError::Invalid(HTTP_TIMEOUT_SECONDS));
+        }
+        let process = self
+            .credential
+            .public()
+            .map_err(|_| ConfigError::Invalid(CREDENTIAL))?;
+        if let Some(management) = &self.management {
+            // The management client reuses the public token audience, so the management origin
+            // must accept it too (an http loopback tunnel may; another https edge may not).
+            let origin = validate_origin(&management.base_url)
+                .map_err(|_| ConfigError::Invalid(MANAGEMENT_BASE_URL))?;
+            validate_token_audience_for(&origin, &self.token_audience)
+                .map_err(|_| ConfigError::Invalid(MANAGEMENT_BASE_URL))?;
+            if !(MIN_OPERATOR_TOKEN_BYTES..=MAX_SECRET_FILE_BYTES)
+                .contains(&management.operator_token.len())
+            {
+                return Err(ConfigError::Invalid(OPERATOR_TOKEN_FILE));
+            }
+            // The workbench holds the process credential without the operator bearer.
+            if self.demo_routes.is_enabled() {
+                return Err(ConfigError::Refused(
+                    "RATAHQ_SHELL_DEMO_ROUTES must be disabled when RATAHQ_SHELL_MANAGEMENT_BASE_URL is set",
+                ));
+            }
+        } else {
+            if self.oidc.is_some() {
+                return Err(ConfigError::Invalid(
+                    "RATAHQ_SHELL_OIDC_* requires the operator role (RATAHQ_SHELL_MANAGEMENT_BASE_URL)",
+                ));
+            }
+            if self.adjudicator.is_some() {
+                return Err(ConfigError::Refused(
+                    "RATAHQ_SHELL_ADJUDICATOR_CREDENTIAL_FILE requires the operator role",
+                ));
+            }
+        }
+        if let Some(adjudicator) = &self.adjudicator {
+            let public = adjudicator
+                .public()
+                .map_err(|_| ConfigError::Invalid(AdjudicatorCredential::ENV))?;
+            if public.client_id == process.client_id
+                || public.verifying_key == process.verifying_key
+            {
+                return Err(ConfigError::Refused(
+                    "RATAHQ_SHELL_ADJUDICATOR_CREDENTIAL_FILE must not be the management credential",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn listen(&self) -> SocketAddr {
+        self.listen
+    }
+    pub fn http_timeout(&self) -> Duration {
+        self.http_timeout
+    }
+    pub fn demo_routes(&self) -> DemoRoutes {
+        self.demo_routes
+    }
+    pub fn trusted_proxy(&self) -> &TrustedProxy {
+        &self.trusted_proxy
+    }
+    pub fn management_enabled(&self) -> bool {
+        self.management.is_some()
+    }
+    pub fn adjudicator_enabled(&self) -> bool {
+        self.adjudicator.is_some()
+    }
+
+    /// Split into what the running state holds. Only `ShellState::new` calls this, on a
+    /// validated config.
+    pub(crate) fn into_parts(self) -> Result<ConfigParts, ConfigError> {
+        let public = self
+            .credential
+            .public()
+            .map_err(|_| ConfigError::Invalid(CREDENTIAL))?;
+        let public_client = ConsumerClient::new(
             &self.base_url,
             Some(&self.token_audience),
             self.credential.clone(),
             self.http_timeout,
         )
-        .map_err(|error| client_config_error(&error, "RATAHQ_SHELL_BASE_URL"))
+        .map_err(|error| client_config_error(&error, BASE_URL))?;
+        let assertion_bearer = AssertionBearer::new(&self.base_url, self.http_timeout)
+            .map_err(|error| client_config_error(&error, BASE_URL))?;
+        let operator = match self.management {
+            None => None,
+            Some(management) => {
+                let client = ConsumerClient::new(
+                    &management.base_url,
+                    Some(&self.token_audience),
+                    self.credential.clone(),
+                    self.http_timeout,
+                )
+                .map_err(|error| client_config_error(&error, MANAGEMENT_BASE_URL))?;
+                let adjudicator = match self.adjudicator {
+                    None => None,
+                    Some(credential) => {
+                        let client_id = credential
+                            .public()
+                            .map_err(|_| ConfigError::Invalid(AdjudicatorCredential::ENV))?
+                            .client_id;
+                        let client = ConsumerClient::new(
+                            &management.base_url,
+                            Some(&self.token_audience),
+                            credential,
+                            self.http_timeout,
+                        )
+                        .map_err(|error| client_config_error(&error, AdjudicatorCredential::ENV))?;
+                        Some((client, client_id))
+                    }
+                };
+                Some(OperatorParts {
+                    base_url: management.base_url,
+                    operator_token: management.operator_token,
+                    client,
+                    adjudicator,
+                })
+            }
+        };
+        Ok(ConfigParts {
+            base_url: self.base_url,
+            token_audience: self.token_audience,
+            client_id: public.client_id,
+            key_id: public.key_id,
+            http_timeout: self.http_timeout,
+            public_client,
+            assertion_bearer,
+            operator,
+            oidc: self.oidc,
+            demo_routes: self.demo_routes,
+            trusted_proxy: self.trusted_proxy,
+        })
     }
+}
 
-    /// Exchange for browser-supplied consumer assertions. Holds no credential;
-    /// each call exchanges the supplied assertion exactly once.
-    pub fn assertion_bearer(&self) -> Result<AssertionBearer, ConfigError> {
-        AssertionBearer::new(&self.base_url, self.http_timeout)
-            .map_err(|error| client_config_error(&error, "RATAHQ_SHELL_BASE_URL"))
+/// A validated configuration with its upstream clients built.
+pub(crate) struct ConfigParts {
+    pub(crate) base_url: String,
+    pub(crate) token_audience: String,
+    pub(crate) client_id: String,
+    pub(crate) key_id: String,
+    pub(crate) http_timeout: Duration,
+    pub(crate) public_client: ConsumerClient,
+    pub(crate) assertion_bearer: AssertionBearer,
+    pub(crate) operator: Option<OperatorParts>,
+    pub(crate) oidc: Option<OidcConfig>,
+    pub(crate) demo_routes: DemoRoutes,
+    pub(crate) trusted_proxy: TrustedProxy,
+}
+
+pub(crate) struct OperatorParts {
+    pub(crate) base_url: String,
+    pub(crate) operator_token: Vec<u8>,
+    pub(crate) client: ConsumerClient,
+    pub(crate) adjudicator: Option<(ConsumerClient, String)>,
+}
+
+/// Builds a [`ShellConfig`] in code. Defaults: listen `127.0.0.1:8890`, no operator role,
+/// 10 s upstream timeout, no SSO, demo routes enabled, no trusted proxy, no adjudicator.
+pub struct ShellConfigBuilder {
+    config: ShellConfig,
+}
+
+impl ShellConfigBuilder {
+    pub fn listen(mut self, listen: SocketAddr) -> Self {
+        self.config.listen = listen;
+        self
     }
-
-    /// Upstream client for the management origin over the SSH tunnel. The
-    /// token audience stays the public HTTPS URL even though the request
-    /// travels through the tunnel.
-    pub fn management_client(&self) -> Option<Result<ConsumerClient, ConfigError>> {
-        let mgmt = self.management_base_url.as_deref()?;
-        Some(
-            ConsumerClient::new(
-                mgmt,
-                Some(&self.token_audience),
-                self.credential.clone(),
-                self.http_timeout,
-            )
-            .map_err(|error| client_config_error(&error, "RATAHQ_SHELL_MANAGEMENT_BASE_URL")),
-        )
+    /// The operator role: the management origin and the operator bearer secret.
+    pub fn management(
+        mut self,
+        base_url: impl Into<String>,
+        operator_token: impl Into<Vec<u8>>,
+    ) -> Self {
+        self.config.management = Some(Management {
+            base_url: base_url.into(),
+            operator_token: operator_token.into(),
+        });
+        self
+    }
+    pub fn http_timeout(mut self, timeout: Duration) -> Self {
+        self.config.http_timeout = timeout;
+        self
+    }
+    pub fn oidc(mut self, oidc: OidcConfig) -> Self {
+        self.config.oidc = Some(oidc);
+        self
+    }
+    pub fn demo_routes(mut self, demo_routes: DemoRoutes) -> Self {
+        self.config.demo_routes = demo_routes;
+        self
+    }
+    pub fn trusted_proxy(mut self, trusted_proxy: TrustedProxy) -> Self {
+        self.config.trusted_proxy = trusted_proxy;
+        self
+    }
+    pub fn adjudicator(mut self, credential: Credential) -> Self {
+        self.config.adjudicator = Some(credential);
+        self
+    }
+    pub fn build(self) -> Result<ShellConfig, ConfigError> {
+        self.config.validate()?;
+        Ok(self.config)
     }
 }
 
@@ -286,15 +503,14 @@ impl ShellConfig {
 /// every failure (a bad audience or edge root is not a bad base URL).
 fn client_config_error(error: &ClientError, origin_variable: &'static str) -> ConfigError {
     ConfigError::Invalid(match error {
-        ClientError::InvalidTokenAudience => "RATAHQ_SHELL_TOKEN_AUDIENCE",
-        ClientError::InvalidEdgeRoot => "RATAHQ_EDGE_ROOT",
+        ClientError::InvalidTokenAudience => TOKEN_AUDIENCE,
+        ClientError::InvalidEdgeRoot => EDGE_ROOT,
         _ => origin_variable,
     })
 }
 
 /// Whether the unauthenticated `/demo/*` workbench routes (and the workbench document `GET /`)
-/// exist in this process. Read from `RATAHQ_SHELL_DEMO_ROUTES`, separately from
-/// [`ShellConfig`] so existing constructions of that struct stay valid.
+/// exist in this process. Read from `RATAHQ_SHELL_DEMO_ROUTES`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DemoRoutes {
     /// Default when the variable is unset: the public workbench role.
@@ -310,14 +526,6 @@ impl DemoRoutes {
 
     /// Fail closed: unset means `enabled`; only the exact values `enabled` and `disabled` are
     /// accepted. Anything else (including empty or non-Unicode) refuses boot.
-    pub fn from_env() -> Result<Self, ConfigError> {
-        match std::env::var(Self::ENV) {
-            Err(std::env::VarError::NotPresent) => Self::parse(None),
-            Err(std::env::VarError::NotUnicode(_)) => Err(ConfigError::Invalid(Self::ENV)),
-            Ok(value) => Self::parse(Some(&value)),
-        }
-    }
-
     pub fn parse(raw: Option<&str>) -> Result<Self, ConfigError> {
         match raw {
             None | Some("enabled") => Ok(Self::Enabled),
@@ -332,8 +540,7 @@ impl DemoRoutes {
 }
 
 /// The operator console's identity adjudicator credential, read from
-/// `RATAHQ_SHELL_ADJUDICATOR_CREDENTIAL_FILE`, separately from [`ShellConfig`] like
-/// [`DemoRoutes`]. It is a different workload credential from the management credential and
+/// `RATAHQ_SHELL_ADJUDICATOR_CREDENTIAL_FILE`. It is a different workload credential from the management credential and
 /// must hold only the `identity-adjudication` scope upstream. Unset means the console has no
 /// identity section and every `/operator/identity/*` route is `404 not-found`. The file is
 /// loaded with the consumer client's owner-only (0600) check.
@@ -341,14 +548,6 @@ pub struct AdjudicatorCredential;
 
 impl AdjudicatorCredential {
     pub const ENV: &'static str = "RATAHQ_SHELL_ADJUDICATOR_CREDENTIAL_FILE";
-
-    pub fn from_env() -> Result<Option<Credential>, ConfigError> {
-        match std::env::var(Self::ENV) {
-            Err(std::env::VarError::NotPresent) => Ok(None),
-            Err(std::env::VarError::NotUnicode(_)) => Err(ConfigError::Invalid(Self::ENV)),
-            Ok(path) => Self::load(&path).map(Some),
-        }
-    }
 
     pub fn load(path: &str) -> Result<Credential, ConfigError> {
         if path.is_empty() || path.chars().any(char::is_control) {
@@ -364,7 +563,7 @@ impl AdjudicatorCredential {
 }
 
 /// The one reverse proxy whose `X-Forwarded-For` the demo rate limiter believes. Read from
-/// `RATAHQ_SHELL_TRUSTED_PROXY`, separately from [`ShellConfig`] like [`DemoRoutes`].
+/// `RATAHQ_SHELL_TRUSTED_PROXY`.
 ///
 /// Explicit, never inferred: unset means no proxy is trusted and every request is keyed on its
 /// connection peer. The value is one IP address, or one DNS name (for example the Compose service
@@ -380,14 +579,6 @@ pub enum TrustedProxy {
 
 impl TrustedProxy {
     pub const ENV: &'static str = "RATAHQ_SHELL_TRUSTED_PROXY";
-
-    pub fn from_env() -> Result<Self, ConfigError> {
-        match std::env::var(Self::ENV) {
-            Err(std::env::VarError::NotPresent) => Ok(Self::None),
-            Err(std::env::VarError::NotUnicode(_)) => Err(ConfigError::Invalid(Self::ENV)),
-            Ok(value) => Self::parse(&value),
-        }
-    }
 
     pub fn parse(raw: &str) -> Result<Self, ConfigError> {
         let invalid = ConfigError::Invalid(Self::ENV);
@@ -413,14 +604,6 @@ impl TrustedProxy {
     }
 }
 
-fn read_operator_token(path: &str) -> Result<Vec<u8>, ConfigError> {
-    read_secret_file(
-        path,
-        "RATAHQ_SHELL_OPERATOR_TOKEN_FILE",
-        MIN_OPERATOR_TOKEN_BYTES,
-    )
-}
-
 /// Read one secret file with the credential-file contract: on unix, refuse a
 /// file granting any group or other permission (checked on the opened file so
 /// the mode belongs to the bytes actually read), tolerate one trailing
@@ -431,29 +614,15 @@ fn read_secret_file(
     name: &'static str,
     min_bytes: usize,
 ) -> Result<Vec<u8>, ConfigError> {
-    use std::io::Read as _;
     let file = std::fs::File::open(path).map_err(|_| ConfigError::Invalid(name))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = file
-            .metadata()
-            .map_err(|_| ConfigError::Invalid(name))?
-            .permissions()
-            .mode()
-            & 0o777;
-        if mode & 0o077 != 0 {
-            return Err(ConfigError::Invalid(name));
-        }
-    }
-    let mut bytes = Vec::new();
-    file.take(u64::try_from(MAX_SECRET_FILE_BYTES + 2).unwrap_or(u64::MAX))
-        .read_to_end(&mut bytes)
-        .map_err(|_| ConfigError::Invalid(name))?;
-    // Over the cap plus one tolerated newline: too long however trimmed.
-    if bytes.len() > MAX_SECRET_FILE_BYTES + 1 {
-        return Err(ConfigError::Invalid(name));
-    }
+    refuse_shared_file(&file).map_err(|_| ConfigError::Invalid(name))?;
+    // The cap plus one tolerated newline; anything longer is too long however trimmed.
+    let bytes = read_bounded(
+        file,
+        u64::try_from(MAX_SECRET_FILE_BYTES + 1).unwrap_or(u64::MAX),
+    )
+    .map_err(|_| ConfigError::Invalid(name))?
+    .ok_or(ConfigError::Invalid(name))?;
     let mut trimmed: &[u8] = &bytes;
     if let Some(stripped) = trimmed.strip_suffix(b"\n") {
         trimmed = stripped;
@@ -516,16 +685,11 @@ fn read_allowlist(
     path: &str,
     issuer: &str,
 ) -> Result<std::collections::BTreeSet<(String, String)>, ConfigError> {
-    use std::io::Read as _;
     const NAME: &str = "RATAHQ_SHELL_OIDC_ALLOWLIST_FILE";
     let file = std::fs::File::open(path).map_err(|_| ConfigError::Invalid(NAME))?;
-    let mut bytes = Vec::new();
-    file.take(MAX_ALLOWLIST_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| ConfigError::Invalid(NAME))?;
-    if bytes.len() as u64 > MAX_ALLOWLIST_FILE_BYTES {
-        return Err(ConfigError::Invalid(NAME));
-    }
+    let bytes = read_bounded(file, MAX_ALLOWLIST_FILE_BYTES)
+        .map_err(|_| ConfigError::Invalid(NAME))?
+        .ok_or(ConfigError::Invalid(NAME))?;
     let text = String::from_utf8(bytes).map_err(|_| ConfigError::Invalid(NAME))?;
     let mut entries = std::collections::BTreeSet::new();
     let mut lines = 0_usize;
@@ -557,7 +721,6 @@ fn read_allowlist(
     Ok(entries)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn oidc_optional_env(name: &'static str, value: String) -> Result<Option<String>, ConfigError> {
     if value.is_empty() {
         return Ok(None);
@@ -569,7 +732,6 @@ fn oidc_optional_env(name: &'static str, value: String) -> Result<Option<String>
 }
 
 fn build_oidc(
-    operator_role: bool,
     issuer: Option<&str>,
     client_id: Option<&str>,
     secret_file: Option<&str>,
@@ -594,11 +756,6 @@ fn build_oidc(
     if present != 6 {
         return Err(ConfigError::Invalid(
             "RATAHQ_SHELL_OIDC_ISSUER, RATAHQ_SHELL_OIDC_CLIENT_ID, RATAHQ_SHELL_OIDC_CLIENT_SECRET_FILE, RATAHQ_SHELL_OIDC_ALLOWLIST_FILE, RATAHQ_SHELL_OIDC_REDIRECT_URL and RATAHQ_SHELL_OIDC_EGRESS_PROXY must be set together",
-        ));
-    }
-    if !operator_role {
-        return Err(ConfigError::Invalid(
-            "RATAHQ_SHELL_OIDC_* requires the operator role (RATAHQ_SHELL_MANAGEMENT_BASE_URL)",
         ));
     }
     let (
@@ -651,32 +808,6 @@ pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     left.ct_eq(right).into()
 }
 
-/// Generate a random 128-bit idempotency key as 32 lowercase hex chars.
-/// 32 chars of `[0-9a-f]` satisfy the 22..128 `[A-Za-z0-9-_]` grammar.
-pub fn generate_idempotency_key() -> Option<String> {
-    let mut bytes = [0_u8; 16];
-    getrandom::fill(&mut bytes).ok()?;
-    // RFC 4122 version 4 shaping so the value is a UUID v4 hex.
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let mut out = String::with_capacity(32);
-    for byte in bytes {
-        out.push(char::from_digit(u32::from(byte >> 4), 16)?);
-        out.push(char::from_digit(u32::from(byte & 0x0f), 16)?);
-    }
-    Some(out)
-}
-
-/// 64 lowercase hex operation id, same grammar as the consumer API.
-pub fn valid_operation_id(value: &str) -> bool {
-    ratahq_contract::valid_operation_id(value)
-}
-
-/// Idempotency-key grammar shared with the service: 22..128 `[A-Za-z0-9-_]`.
-pub fn valid_idempotency_key(value: &str) -> bool {
-    ratahq_contract::valid_idempotency_key(value)
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -691,7 +822,7 @@ mod tests {
         let directory = std::env::temp_dir().join(format!(
             "ratahq-shell-config-{}-{}",
             std::process::id(),
-            generate_idempotency_key().unwrap()
+            ratahq_consumer_client::generate_idempotency_key().unwrap()
         ));
         std::fs::create_dir(&directory).unwrap();
         let credential_path = directory.join("credential.json");
@@ -707,25 +838,19 @@ mod tests {
             std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
         let token = token_path.to_string_lossy().into_owned();
-        let outcome = ShellConfig::build(
-            "127.0.0.1:8890",
-            base_url,
-            token_audience,
-            &credential_path.to_string_lossy(),
-            management_base_url,
-            management_base_url.map(|_| token.as_str()),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let outcome = ShellConfig::from_values(EnvValues {
+            listen: "127.0.0.1:8890".to_owned(),
+            base_url: base_url.to_owned(),
+            token_audience: token_audience.to_owned(),
+            credential_path: credential_path.to_string_lossy().into_owned(),
+            management_base_url: management_base_url.map(str::to_owned),
+            operator_token_file: management_base_url.map(|_| token.clone()),
+            demo_routes: management_base_url.map(|_| "disabled".to_owned()),
+            ..EnvValues::default()
+        });
         std::fs::remove_dir_all(directory).unwrap();
         outcome
     }
-
     /// Config refuses exactly what the consumer client refuses, at boot, naming the variable.
     #[test]
     fn origins_and_audience_use_the_consumer_client_rules() {
@@ -821,29 +946,6 @@ mod tests {
     }
 
     #[test]
-    fn operation_id_validation_matches_consumer_grammar() {
-        assert!(valid_operation_id(&"a".repeat(64)));
-        assert!(valid_operation_id(&"0123456789abcdef".repeat(4)));
-        assert!(!valid_operation_id(""));
-        assert!(!valid_operation_id(&"a".repeat(63)));
-        assert!(!valid_operation_id(&"a".repeat(65)));
-        assert!(!valid_operation_id(&"A".repeat(64)));
-        assert!(!valid_operation_id(&"g".repeat(64)));
-    }
-
-    #[test]
-    fn idempotency_grammar_accepts_generated_keys() {
-        for _ in 0..64 {
-            let key = generate_idempotency_key().unwrap();
-            assert_eq!(key.len(), 32);
-            assert!(valid_idempotency_key(&key));
-        }
-        assert!(!valid_idempotency_key("short"));
-        assert!(!valid_idempotency_key("has whitespace here 12345"));
-        assert!(!valid_idempotency_key(&"x".repeat(129)));
-    }
-
-    #[test]
     fn constant_time_compare_is_exact() {
         assert!(constant_time_eq(
             b"secret-token-value",
@@ -870,22 +972,6 @@ mod tests {
         assert!(constant_time_eq(&[], &[]));
     }
 
-    #[test]
-    fn remediation_sec_risk_03_idempotency_grammar_matches_service_profile() {
-        assert!(valid_idempotency_key("a234567890123456789012"));
-        assert!(valid_idempotency_key(&"z".repeat(128)));
-        for invalid in [
-            "a23456789012345678901",
-            "a2345678901234567890.2",
-            "a2345678901234567890~2",
-            "a2345678901234567890 2",
-            "a2345678901234567890,2",
-        ] {
-            assert!(!valid_idempotency_key(invalid), "{invalid}");
-        }
-        assert!(!valid_idempotency_key(&"z".repeat(129)));
-    }
-
     #[cfg(unix)]
     #[test]
     fn operator_token_file_refuses_group_or_other_access() {
@@ -893,7 +979,7 @@ mod tests {
         let directory = std::env::temp_dir().join(format!(
             "ratahq-shell-token-{}-{}",
             std::process::id(),
-            generate_idempotency_key().unwrap()
+            ratahq_consumer_client::generate_idempotency_key().unwrap()
         ));
         std::fs::create_dir(&directory).unwrap();
         let token_path = directory.join("operator-token");
@@ -901,13 +987,13 @@ mod tests {
         for mode in [0o644, 0o640, 0o604] {
             std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(mode)).unwrap();
             assert!(
-                read_operator_token(token_path.to_str().unwrap()).is_err(),
+                read_secret_file(token_path.to_str().unwrap(), OPERATOR_TOKEN_FILE, 0).is_err(),
                 "mode {mode:03o} must refuse"
             );
         }
         std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(
-            read_operator_token(token_path.to_str().unwrap()).unwrap(),
+            read_secret_file(token_path.to_str().unwrap(), OPERATOR_TOKEN_FILE, 0).unwrap(),
             b"operator-token-0123456789"
         );
         std::fs::remove_dir_all(&directory).unwrap();
@@ -915,113 +1001,98 @@ mod tests {
 
     #[test]
     fn env_parsing_fails_closed() {
-        // Missing everything refuses.
+        let values = |overrides: fn(&mut EnvValues)| {
+            let mut values = EnvValues {
+                listen: "127.0.0.1:8890".to_owned(),
+                base_url: "https://ratahq.internal".to_owned(),
+                token_audience: "https://ratahq.internal/api/v1/token".to_owned(),
+                credential_path: "/nonexistent/cred.json".to_owned(),
+                ..EnvValues::default()
+            };
+            overrides(&mut values);
+            ShellConfig::from_values(values)
+        };
         assert!(
-            ShellConfig::build(
-                "", "", "", "", None, None, None, None, None, None, None, None, None,
-            )
-            .is_err(),
+            ShellConfig::from_values(EnvValues::default()).is_err(),
             "empty listen must fail"
         );
-        // Management URL without token file refuses.
         assert_eq!(
-            ShellConfig::build(
-                "127.0.0.1:8890",
-                "https://ratahq.internal",
-                "https://ratahq.internal/api/v1/token",
-                "/nonexistent/cred.json",
-                Some("http://127.0.0.1:18791"),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-            .unwrap_err(),
+            values(|v| v.management_base_url = Some("http://127.0.0.1:18791".to_owned()))
+                .unwrap_err(),
             ConfigError::Invalid(
                 "RATAHQ_SHELL_MANAGEMENT_BASE_URL and RATAHQ_SHELL_OPERATOR_TOKEN_FILE must be set together"
             )
         );
-        // Token file without management URL refuses.
-        assert!(
-            ShellConfig::build(
-                "127.0.0.1:8890",
-                "https://ratahq.internal",
-                "https://ratahq.internal/api/v1/token",
-                "/nonexistent/cred.json",
-                None,
-                Some("/tmp/token"),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-            .is_err()
-        );
-        // Bad timeout refuses.
-        assert!(
-            ShellConfig::build(
-                "127.0.0.1:8890",
-                "https://ratahq.internal",
-                "https://ratahq.internal/api/v1/token",
-                "/nonexistent/cred.json",
-                None,
-                None,
-                Some("0"),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-            .is_err()
-        );
-        assert!(
-            ShellConfig::build(
-                "127.0.0.1:8890",
-                "https://ratahq.internal",
-                "https://ratahq.internal/api/v1/token",
-                "/nonexistent/cred.json",
-                None,
-                None,
-                Some("99999"),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-            .is_err()
-        );
-        // Plain-http public origin refuses.
-        assert!(
-            ShellConfig::build(
-                "127.0.0.1:8890",
-                "http://ratahq.internal",
-                "https://ratahq.internal/api/v1/token",
-                "/nonexistent/cred.json",
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-            .is_err()
-        );
+        assert!(values(|v| v.operator_token_file = Some("/tmp/token".to_owned())).is_err());
+        assert!(values(|v| v.http_timeout = Some("0".to_owned())).is_err());
+        assert!(values(|v| v.http_timeout = Some("99999".to_owned())).is_err());
+        assert!(values(|v| v.base_url = "http://ratahq.internal".to_owned()).is_err());
     }
 
+    fn built(builder: ShellConfigBuilder) -> Result<(), ConfigError> {
+        builder.build().map(|_| ())
+    }
+
+    fn builder() -> ShellConfigBuilder {
+        ShellConfig::builder(
+            "https://ratahq.internal",
+            "https://ratahq.internal/api/v1/token",
+            Credential::generate("client-one", "key-one").unwrap(),
+        )
+    }
+
+    #[test]
+    fn the_validator_refuses_contradictory_settings() {
+        built(builder()).unwrap();
+        let operator = || {
+            builder()
+                .management(
+                    "http://127.0.0.1:18791",
+                    b"operator-token-0123456789".to_vec(),
+                )
+                .demo_routes(DemoRoutes::Disabled)
+        };
+        built(operator()).unwrap();
+        assert_eq!(
+            built(operator().demo_routes(DemoRoutes::Enabled)),
+            Err(ConfigError::Refused(
+                "RATAHQ_SHELL_DEMO_ROUTES must be disabled when RATAHQ_SHELL_MANAGEMENT_BASE_URL is set"
+            ))
+        );
+        // The byte floor of the operator secret holds however the secret arrives.
+        assert_eq!(
+            built(
+                builder()
+                    .management("http://127.0.0.1:18791", b"too-short".to_vec())
+                    .demo_routes(DemoRoutes::Disabled)
+            ),
+            Err(ConfigError::Invalid(OPERATOR_TOKEN_FILE))
+        );
+        for timeout in [
+            Duration::ZERO,
+            Duration::from_secs(MAX_HTTP_TIMEOUT_SECONDS + 1),
+        ] {
+            assert_eq!(
+                built(builder().http_timeout(timeout)),
+                Err(ConfigError::Invalid(HTTP_TIMEOUT_SECONDS))
+            );
+        }
+        let adjudicator = Credential::generate("client-adjudicator", "key-adjudicator").unwrap();
+        built(operator().adjudicator(adjudicator.clone())).unwrap();
+        assert_eq!(
+            built(builder().adjudicator(adjudicator)),
+            Err(ConfigError::Refused(
+                "RATAHQ_SHELL_ADJUDICATOR_CREDENTIAL_FILE requires the operator role"
+            ))
+        );
+        let reused = Credential::generate("client-one", "key-other").unwrap();
+        assert_eq!(
+            built(operator().adjudicator(reused)),
+            Err(ConfigError::Refused(
+                "RATAHQ_SHELL_ADJUDICATOR_CREDENTIAL_FILE must not be the management credential"
+            ))
+        );
+    }
     #[test]
     fn demo_routes_parsing_fails_closed() {
         assert_eq!(DemoRoutes::parse(None), Ok(DemoRoutes::Enabled), "unset");
@@ -1063,7 +1134,7 @@ mod tests {
             let directory = std::env::temp_dir().join(format!(
                 "ratahq-shell-oidc-{}-{}",
                 std::process::id(),
-                generate_idempotency_key().unwrap()
+                ratahq_consumer_client::generate_idempotency_key().unwrap()
             ));
             std::fs::create_dir(&directory).unwrap();
             let secret_path = directory.join("client-secret");
@@ -1099,30 +1170,9 @@ mod tests {
         format!("{OIDC_ISSUER} subject-alice\n{OIDC_ISSUER} subject-bob\n")
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn oidc_build(
-        operator_role: bool,
-        issuer: Option<&str>,
-        client_id: Option<&str>,
-        secret_file: Option<&str>,
-        allowlist_file: Option<&str>,
-        redirect_url: Option<&str>,
-        proxy_url: Option<&str>,
-    ) -> Result<Option<OidcConfig>, ConfigError> {
-        build_oidc(
-            operator_role,
-            issuer,
-            client_id,
-            secret_file,
-            allowlist_file,
-            redirect_url,
-            proxy_url,
-        )
-    }
-
     #[test]
     fn oidc_absent_by_default() {
-        let outcome = oidc_build(true, None, None, None, None, None, None).unwrap();
+        let outcome = build_oidc(None, None, None, None, None, None).unwrap();
         assert!(outcome.is_none());
     }
 
@@ -1144,8 +1194,7 @@ mod tests {
     #[test]
     fn oidc_partial_config_refuses() {
         let files = OidcFiles::write(b"client-secret-0123456789", &oidc_allowlist());
-        let outcome = oidc_build(
-            true,
+        let outcome = build_oidc(
             Some(OIDC_ISSUER),
             Some("client-one"),
             None,
@@ -1162,26 +1211,26 @@ mod tests {
     #[test]
     fn oidc_without_operator_role_refuses() {
         let files = OidcFiles::write(b"client-secret-0123456789", &oidc_allowlist());
-        let outcome = oidc_build(
-            false,
+        let oidc = build_oidc(
             Some(OIDC_ISSUER),
             Some("client-one"),
             Some(&files.secret),
             Some(&files.allowlist),
             Some(OIDC_REDIRECT),
             Some(OIDC_PROXY),
-        );
+        )
+        .unwrap()
+        .unwrap();
+        let outcome = built(builder().oidc(oidc));
         assert!(
             matches!(outcome, Err(ConfigError::Invalid(_))),
             "{outcome:?}"
         );
     }
-
     #[test]
     fn oidc_happy_path_parses() {
         let files = OidcFiles::write(b"client-secret-0123456789", &oidc_allowlist());
-        let config = oidc_build(
-            true,
+        let config = build_oidc(
             Some(OIDC_ISSUER),
             Some("client-one"),
             Some(&files.secret),
@@ -1238,8 +1287,7 @@ mod tests {
             (OIDC_ISSUER, OIDC_REDIRECT, "http://"),
             (OIDC_ISSUER, OIDC_REDIRECT, "not a url"),
         ] {
-            let outcome = oidc_build(
-                true,
+            let outcome = build_oidc(
                 Some(issuer),
                 Some("client-one"),
                 Some(&files.secret),
@@ -1255,8 +1303,7 @@ mod tests {
     fn oidc_client_id_and_secret_refuse() {
         let files = OidcFiles::write(b"client-secret-0123456789", &oidc_allowlist());
         for client_id in ["", "has space", "has\ttab", &"x".repeat(257)] {
-            let outcome = oidc_build(
-                true,
+            let outcome = build_oidc(
                 Some(OIDC_ISSUER),
                 Some(client_id),
                 Some(&files.secret),
@@ -1267,8 +1314,7 @@ mod tests {
             assert!(outcome.is_err(), "{client_id:?}");
         }
         for secret in ["/nonexistent/secret", ""] {
-            let outcome = oidc_build(
-                true,
+            let outcome = build_oidc(
                 Some(OIDC_ISSUER),
                 Some("client-one"),
                 Some(secret),
@@ -1279,8 +1325,7 @@ mod tests {
             assert!(outcome.is_err(), "{secret:?}");
         }
         let short = OidcFiles::write(b"tiny", &oidc_allowlist());
-        let outcome = oidc_build(
-            true,
+        let outcome = build_oidc(
             Some(OIDC_ISSUER),
             Some("client-one"),
             Some(&short.secret),
@@ -1313,8 +1358,7 @@ mod tests {
             many.as_str(),
         ] {
             let candidate = OidcFiles::write(b"client-secret-0123456789", body);
-            let outcome = oidc_build(
-                true,
+            let outcome = build_oidc(
                 Some(OIDC_ISSUER),
                 Some("client-one"),
                 Some(&files.secret),
@@ -1330,8 +1374,7 @@ mod tests {
     fn oidc_allowlist_tolerates_comments_and_blank_lines() {
         let body = format!("# operators\n\n{OIDC_ISSUER} subject-alice\n   \n# end\n");
         let files = OidcFiles::write(b"client-secret-0123456789", &body);
-        let config = oidc_build(
-            true,
+        let config = build_oidc(
             Some(OIDC_ISSUER),
             Some("client-one"),
             Some(&files.secret),

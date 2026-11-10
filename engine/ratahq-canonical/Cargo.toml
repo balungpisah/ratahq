@@ -1,0 +1,12 @@
+[package]
+name = "ratahq-canonical"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "The single owner of RataHQ's canonical byte rules: length-prefixed signing messages, strict lowercase hex, sha256 digest strings"
+
+[dependencies]
+sha2.workspace = true
+
+[lints]
+workspace = true

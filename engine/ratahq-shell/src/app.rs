@@ -1,8 +1,8 @@
 //! Router, shared state, and response hardening.
 //!
 //! Same-origin only: no CORS headers are ever emitted. API and problem
-//! responses carry `default-src 'none'`; the workbench document permits only
-//! its same-origin script, style, form submissions, and BFF connections.
+//! responses carry `default-src 'none'`; documents and static assets permit only
+//! same-origin script, style, form submissions, and BFF connections.
 
 use std::{
     net::SocketAddr,
@@ -17,7 +17,7 @@ use axum::{
     http::{HeaderName, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{MethodRouter, get, post},
 };
 use ratahq_consumer_client::{
     AssertionBearer, ConsumerClient, Error as ConsumerClientError, build_http_client,
@@ -29,10 +29,10 @@ use tokio::{
 
 use crate::{
     client_ip::{TrustedProxies, client_key},
-    config::{ConfigError, DemoRoutes, ShellConfig, TrustedProxy},
+    config::{ConfigError, DemoRoutes, ShellConfig},
     console::{Console, EventBody, EventLevel, Sample, SampleTargets},
     demo,
-    error::problem_response,
+    error::{problem_response, rate_limited},
     operator,
     rate_limit::RateLimiter,
     request_id::RequestId,
@@ -46,19 +46,9 @@ const DEMO_RATE_BURST: u32 = 20;
 const MAX_UPSTREAM_CALLS: usize = 32;
 const API_CSP: &str = "default-src 'none'; frame-ancestors 'none'";
 const DOC_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
-
-static INDEX_HTML: &str = include_str!("../static/index.html");
-static LANDING_HTML: &str = include_str!("../static/landing.html");
-static APP_JS: &str = include_str!("../static/app.js");
-static APP_CSS: &str = include_str!("../static/app.css");
-static OPERATOR_HTML: &str = include_str!("../static/operator.html");
-static OPERATOR_JS: &str = include_str!("../static/operator.js");
-static JOIN_HTML: &str = include_str!("../static/join.html");
-static JOIN_JS: &str = include_str!("../static/join.js");
-static CONSUMER_HTML: &str = include_str!("../static/consumer.html");
-static CONSUMER_JS: &str = include_str!("../static/consumer.js");
-static CRYPTO_JS: &str = include_str!("../static/crypto.js");
-static NOBLE_ED25519_JS: &str = include_str!("../static/vendor/noble-ed25519-1.2.6.js");
+const OPERATOR_PREFIX: &str = "/operator";
+const HEALTHZ: &str = "/healthz";
+const READYZ: &str = "/readyz";
 
 /// Shared process state. Cheap to clone; constructed once at boot.
 #[derive(Clone)]
@@ -73,11 +63,7 @@ struct StateInner {
     key_id: String,
     public_client: Arc<ConsumerClient>,
     assertion_bearer: Arc<AssertionBearer>,
-    management_client: Option<Arc<ConsumerClient>>,
-    /// The identity adjudicator client (its own credential, over the management origin).
-    adjudicator_client: Option<Arc<ConsumerClient>>,
-    adjudicator_client_id: Option<String>,
-    operator_token: Option<Vec<u8>>,
+    operator: Option<Arc<OperatorRole>>,
     readiness_client: reqwest::Client,
     readiness_url: Arc<str>,
     readiness_permit: Arc<Semaphore>,
@@ -90,118 +76,79 @@ struct StateInner {
     sessions: SessionTable,
     trusted_proxies: Arc<TrustedProxies>,
     console: Console,
-    sample_targets: Option<SampleTargets>,
     demo_routes: DemoRoutes,
 }
 
+/// The operator role: present exactly when the operator bearer, the management client and the
+/// upstream sample targets all exist, so a passed operator gate proves all three.
+pub(crate) struct OperatorRole {
+    token: Vec<u8>,
+    management: Arc<ConsumerClient>,
+    sample_targets: SampleTargets,
+    adjudicator: Option<Arc<Adjudicator>>,
+}
+
+/// The identity adjudicator: its own credential over the management origin.
+pub(crate) struct Adjudicator {
+    pub(crate) client: Arc<ConsumerClient>,
+    pub(crate) client_id: String,
+}
+
+impl OperatorRole {
+    pub(crate) fn token(&self) -> &[u8] {
+        &self.token
+    }
+    pub(crate) fn management(&self) -> &ConsumerClient {
+        &self.management
+    }
+    pub(crate) fn adjudicator(&self) -> Option<&Arc<Adjudicator>> {
+        self.adjudicator.as_ref()
+    }
+}
+
 impl ShellState {
-    /// Build with the default (enabled) demo routes.
-    pub fn from_config(config: &ShellConfig) -> Result<Self, &'static str> {
-        Self::from_config_with(config, DemoRoutes::Enabled)
-    }
-
-    pub fn from_config_with(
-        config: &ShellConfig,
-        demo_routes: DemoRoutes,
-    ) -> Result<Self, &'static str> {
-        Self::from_config_full(config, demo_routes, TrustedProxy::None)
-    }
-
-    /// `trusted_proxy` names the one reverse proxy whose `X-Forwarded-For` keys the demo rate
-    /// limit. A named proxy is resolved here, so call this from a blocking context.
-    pub fn from_config_full(
-        config: &ShellConfig,
-        demo_routes: DemoRoutes,
-        trusted_proxy: TrustedProxy,
-    ) -> Result<Self, &'static str> {
-        Self::from_config_adjudicated(config, demo_routes, trusted_proxy, None)
-    }
-
-    /// As [`Self::from_config_full`], plus the optional identity adjudicator credential for the
-    /// operator console. It needs the operator role (management origin and operator token) and
-    /// must be a different client and key from the process (management) credential.
-    pub fn from_config_adjudicated(
-        config: &ShellConfig,
-        demo_routes: DemoRoutes,
-        trusted_proxy: TrustedProxy,
-        adjudicator: Option<ratahq_consumer_client::Credential>,
-    ) -> Result<Self, &'static str> {
-        let public_client = Arc::new(config.public_client().map_err(client_refusal)?);
-        let assertion_bearer = Arc::new(config.assertion_bearer().map_err(client_refusal)?);
-        let management_client = config
-            .management_client()
-            .transpose()
-            .map_err(client_refusal)?
-            .map(Arc::new);
-        if management_client.is_some() != config.operator_token.is_some() {
-            return Err("management and operator token must agree");
-        }
-        if management_client.is_some() && demo_routes.is_enabled() {
-            return Err("demo routes must be disabled when management is configured");
-        }
-        let (adjudicator_client, adjudicator_client_id) = match adjudicator {
-            None => (None, None),
-            Some(credential) => {
-                let Some(management) = config.management_base_url.as_deref() else {
-                    return Err(
-                        "RATAHQ_SHELL_ADJUDICATOR_CREDENTIAL_FILE requires the operator role",
-                    );
-                };
-                let public = credential
-                    .public()
-                    .map_err(|_| "RATAHQ_SHELL_ADJUDICATOR_CREDENTIAL_FILE is invalid")?;
-                let process = config
-                    .credential
-                    .public()
-                    .map_err(|_| "RATAHQ_SHELL_CREDENTIAL is invalid")?;
-                if public.client_id == process.client_id
-                    || public.verifying_key == process.verifying_key
-                {
-                    return Err(
-                        "RATAHQ_SHELL_ADJUDICATOR_CREDENTIAL_FILE must not be the management credential",
-                    );
-                }
-                let client = ConsumerClient::new(
-                    management,
-                    Some(&config.token_audience),
-                    credential,
-                    config.http_timeout,
-                )
-                .map_err(|_| "RATAHQ_SHELL_ADJUDICATOR_CREDENTIAL_FILE client failed")?;
-                (Some(Arc::new(client)), Some(public.client_id))
-            }
-        };
-        let oidc = match config.oidc.as_ref() {
+    /// Build the clients a validated configuration names. A named trusted proxy is resolved
+    /// here, so call this from a blocking context when the config names one.
+    pub fn new(config: ShellConfig) -> Result<Self, ConfigError> {
+        let parts = config.into_parts()?;
+        let oidc = match parts.oidc.as_ref() {
             None => None,
             Some(oidc) => Some(
-                crate::oidc::OidcState::build(oidc, config.http_timeout)
-                    .ok_or("oidc http client could not be built")?,
+                crate::oidc::OidcState::build(oidc, parts.http_timeout)
+                    .ok_or(ConfigError::Refused("oidc http client could not be built"))?,
             ),
         };
-        let readiness_client = readiness_client(config.http_timeout)?;
+        let readiness_client = readiness_client(parts.http_timeout)?;
         let readiness_url: Arc<str> =
-            format!("{}/readyz", config.base_url.trim_end_matches('/')).into();
-        let sample_targets = config.management_base_url.as_deref().map(|management| {
-            let management = management.trim_end_matches('/');
-            SampleTargets {
-                client: readiness_client.clone(),
-                edge_readyz: Arc::clone(&readiness_url),
-                management_readyz: format!("{management}/readyz").into(),
-                metrics: format!("{management}/metrics").into(),
-            }
+            format!("{}/readyz", parts.base_url.trim_end_matches('/')).into();
+        let operator = parts.operator.map(|operator| {
+            let management = operator.base_url.trim_end_matches('/');
+            Arc::new(OperatorRole {
+                token: operator.operator_token,
+                management: Arc::new(operator.client),
+                sample_targets: SampleTargets {
+                    client: readiness_client.clone(),
+                    edge_readyz: Arc::clone(&readiness_url),
+                    management_readyz: format!("{management}/readyz").into(),
+                    metrics: format!("{management}/metrics").into(),
+                },
+                adjudicator: operator.adjudicator.map(|(client, client_id)| {
+                    Arc::new(Adjudicator {
+                        client: Arc::new(client),
+                        client_id,
+                    })
+                }),
+            })
         });
         Ok(Self {
             inner: Arc::new(StateInner {
-                base_url: config.base_url.clone(),
-                token_audience: config.token_audience.clone(),
-                client_id: config.client_id.clone(),
-                key_id: config.key_id.clone(),
-                public_client,
-                assertion_bearer,
-                management_client,
-                adjudicator_client,
-                adjudicator_client_id,
-                operator_token: config.operator_token.clone(),
+                base_url: parts.base_url,
+                token_audience: parts.token_audience,
+                client_id: parts.client_id,
+                key_id: parts.key_id,
+                public_client: Arc::new(parts.public_client),
+                assertion_bearer: Arc::new(parts.assertion_bearer),
+                operator,
                 readiness_client,
                 readiness_url,
                 readiness_permit: Arc::new(Semaphore::new(1)),
@@ -218,10 +165,9 @@ impl ShellState {
                 ),
                 oidc,
                 sessions: SessionTable::new(),
-                trusted_proxies: TrustedProxies::new(trusted_proxy),
+                trusted_proxies: TrustedProxies::new(parts.trusted_proxy),
                 console: Console::new(),
-                sample_targets,
-                demo_routes,
+                demo_routes: parts.demo_routes,
             }),
         })
     }
@@ -239,7 +185,7 @@ impl ShellState {
         &self.inner.key_id
     }
     pub fn management_enabled(&self) -> bool {
-        self.inner.management_client.is_some()
+        self.inner.operator.is_some()
     }
     pub fn public_client(&self) -> Arc<ConsumerClient> {
         Arc::clone(&self.inner.public_client)
@@ -247,25 +193,11 @@ impl ShellState {
     pub fn assertion_client(&self) -> Arc<AssertionBearer> {
         Arc::clone(&self.inner.assertion_bearer)
     }
-    pub fn management_client(&self) -> Option<Arc<ConsumerClient>> {
-        self.inner.management_client.as_ref().map(Arc::clone)
-    }
-    /// The identity adjudicator client, when the console was given its own credential.
-    pub fn adjudicator_client(&self) -> Option<Arc<ConsumerClient>> {
-        self.inner.adjudicator_client.as_ref().map(Arc::clone)
-    }
-    pub fn adjudicator_client_id(&self) -> Option<&str> {
-        self.inner.adjudicator_client_id.as_deref()
-    }
-    pub fn operator_token(&self) -> Option<&[u8]> {
-        self.inner.operator_token.as_deref()
+    pub(crate) fn operator(&self) -> Option<&Arc<OperatorRole>> {
+        self.inner.operator.as_ref()
     }
     pub fn demo_routes(&self) -> DemoRoutes {
         self.inner.demo_routes
-    }
-    /// The console activity feed has a consumer only when the operator role exists.
-    fn records_activity(&self) -> bool {
-        self.inner.operator_token.is_some()
     }
     pub fn console(&self) -> &Console {
         &self.inner.console
@@ -276,29 +208,31 @@ impl ShellState {
     pub fn oidc(&self) -> Option<&crate::oidc::OidcState> {
         self.inner.oidc.as_ref()
     }
-    pub fn login_allowed(&self, ip: std::net::IpAddr) -> bool {
-        self.inner.login_limiter.allow(ip)
+    /// `Ok` when an operator login from `ip` may proceed; otherwise the wait for its next token.
+    pub fn login_check(&self, ip: std::net::IpAddr) -> Result<(), Duration> {
+        self.inner.login_limiter.check(ip)
     }
     pub fn trusted_proxies(&self) -> &Arc<TrustedProxies> {
         &self.inner.trusted_proxies
     }
-    /// Shared, TTL-cached upstream sample; `None` when the operator role is disabled.
-    pub(crate) async fn sample(&self) -> Option<Arc<Sample>> {
-        let targets = self.inner.sample_targets.as_ref()?;
-        Some(self.inner.console.sample(targets).await)
+    /// The shared, TTL-cached upstream sample for an operator role.
+    pub(crate) async fn sample(&self, role: &OperatorRole) -> Arc<Sample> {
+        self.inner.console.sample(&role.sample_targets).await
     }
     /// Sample upstream every `period` so alert windows and `for:` durations accumulate without an
     /// open console. Uses the console's single-flight sample; `None` when the operator role is
     /// disabled.
     pub fn spawn_alert_sampler(&self, period: Duration) -> Option<tokio::task::JoinHandle<()>> {
-        self.inner.sample_targets.as_ref()?;
+        self.inner.operator.as_ref()?;
         let state = self.clone();
         Some(tokio::spawn(async move {
             let mut ticks = tokio::time::interval(period);
             ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
             loop {
                 ticks.tick().await;
-                let _ = state.sample().await;
+                if let Some(role) = state.operator() {
+                    let _ = state.sample(role).await;
+                }
             }
         }))
     }
@@ -322,53 +256,275 @@ impl ShellState {
     }
 }
 
-/// Startup refusal naming the variable a client construction failure is about.
-fn client_refusal(error: ConfigError) -> &'static str {
-    let (ConfigError::Invalid(name) | ConfigError::Missing(name)) = error;
-    match name {
-        "RATAHQ_SHELL_BASE_URL" => "RATAHQ_SHELL_BASE_URL is invalid",
-        "RATAHQ_SHELL_TOKEN_AUDIENCE" => "RATAHQ_SHELL_TOKEN_AUDIENCE is invalid",
-        "RATAHQ_SHELL_MANAGEMENT_BASE_URL" => "RATAHQ_SHELL_MANAGEMENT_BASE_URL is invalid",
-        "RATAHQ_EDGE_ROOT" => "RATAHQ_EDGE_ROOT is invalid",
-        _ => "upstream client failed",
-    }
-}
-
 /// The unauthenticated readiness probe gets the same transport policy as the consumer client:
 /// no redirects, no ambient HTTP(S)_PROXY/ALL_PROXY (a proxy could answer `/readyz` for the
 /// edge), and `RATAHQ_EDGE_ROOT` loaded as a bounded PEM bundle with at least one certificate
 /// that replaces the built-in roots.
-fn readiness_client(timeout: std::time::Duration) -> Result<reqwest::Client, &'static str> {
+fn readiness_client(timeout: Duration) -> Result<reqwest::Client, ConfigError> {
     build_http_client(timeout).map_err(|error| match error {
-        ConsumerClientError::InvalidEdgeRoot => "RATAHQ_EDGE_ROOT is invalid",
-        _ => "upstream readiness client failed",
+        ConsumerClientError::InvalidEdgeRoot => ConfigError::Invalid("RATAHQ_EDGE_ROOT"),
+        _ => ConfigError::Refused("upstream readiness client failed"),
     })
+}
+
+static INDEX_HTML: &str = include_str!("../static/index.html");
+static LANDING_HTML: &str = include_str!("../static/landing.html");
+static APP_JS: &str = include_str!("../static/app.js");
+static APP_CSS: &str = include_str!("../static/app.css");
+static OPERATOR_HTML: &str = include_str!("../static/operator.html");
+static OPERATOR_JS: &str = include_str!("../static/operator.js");
+static JOIN_HTML: &str = include_str!("../static/join.html");
+static JOIN_JS: &str = include_str!("../static/join.js");
+static CONSUMER_HTML: &str = include_str!("../static/consumer.html");
+static CONSUMER_JS: &str = include_str!("../static/consumer.js");
+static CRYPTO_JS: &str = include_str!("../static/crypto.js");
+static UI_JS: &str = include_str!("../static/ui.js");
+static NOBLE_ED25519_JS: &str = include_str!("../static/vendor/noble-ed25519-1.2.6.js");
+
+/// Vendored noble-ed25519 bundle for in-page key handling. Pinned and hash-recorded; see
+/// `static/vendor/README.md`.
+///
+/// The bundle is bare CommonJS: it fills a free `exports` binding at load and
+/// reads it back at every call (`exports.utils.sha512`), so `exports` must
+/// last as long as the page — a shim that deletes it breaks signing, and any
+/// inline shim is blocked by `script-src 'self'` regardless. The wrap below
+/// is the whole shim: an IIFE scopes `exports` (and every other top-level
+/// bundle binding — a bare `const crypto` used to shadow `window.crypto`
+/// realm-wide and break `crypto.randomUUID()` in the join page) while the
+/// postlude publishes the filled object where the pages expect it. Strict
+/// mode is kept on both sides of the wrapper.
+const NOBLE_PRELUDE: &str =
+    "\"use strict\";window.nobleEd25519=(function(){\"use strict\";var exports={};";
+const NOBLE_POSTLUDE: &str = ";return exports;})();";
+
+static NOBLE_WRAPPED_JS: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+    let mut wrapped =
+        Vec::with_capacity(NOBLE_PRELUDE.len() + NOBLE_ED25519_JS.len() + NOBLE_POSTLUDE.len());
+    wrapped.extend_from_slice(NOBLE_PRELUDE.as_bytes());
+    wrapped.extend_from_slice(NOBLE_ED25519_JS.as_bytes());
+    wrapped.extend_from_slice(NOBLE_POSTLUDE.as_bytes());
+    wrapped
+});
+
+const HTML: &str = "text/html; charset=utf-8";
+const JAVASCRIPT: &str = "application/javascript; charset=utf-8";
+const CSS: &str = "text/css; charset=utf-8";
+
+/// Which process role serves a static file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ServedBy {
+    Every,
+    /// Without the operator role the console unlock can never complete (session exchange is
+    /// unmounted), so its document falls through to the `404 not-found` fallback.
+    OperatorRole,
+    DemoRoutes,
+}
+
+#[derive(Clone, Copy)]
+enum Source {
+    Text(&'static str),
+    NobleBundle,
+}
+
+struct StaticFile {
+    path: &'static str,
+    content_type: &'static str,
+    source: Source,
+    served_by: ServedBy,
+}
+
+/// Every document and static asset the shell serves. `/static/*` entries are inert,
+/// credential-free content; `crypto.js`, `ui.js` and `app.css` are shared with the operator
+/// console, so they are served by every role.
+static STATIC_FILES: &[StaticFile] = &[
+    StaticFile {
+        path: "/",
+        content_type: HTML,
+        source: Source::Text(LANDING_HTML),
+        served_by: ServedBy::DemoRoutes,
+    },
+    StaticFile {
+        path: "/workbench",
+        content_type: HTML,
+        source: Source::Text(INDEX_HTML),
+        served_by: ServedBy::DemoRoutes,
+    },
+    StaticFile {
+        path: "/join",
+        content_type: HTML,
+        source: Source::Text(JOIN_HTML),
+        served_by: ServedBy::DemoRoutes,
+    },
+    StaticFile {
+        path: "/consumer",
+        content_type: HTML,
+        source: Source::Text(CONSUMER_HTML),
+        served_by: ServedBy::DemoRoutes,
+    },
+    StaticFile {
+        path: OPERATOR_PREFIX,
+        content_type: HTML,
+        source: Source::Text(OPERATOR_HTML),
+        served_by: ServedBy::OperatorRole,
+    },
+    StaticFile {
+        path: "/static/app.js",
+        content_type: JAVASCRIPT,
+        source: Source::Text(APP_JS),
+        served_by: ServedBy::Every,
+    },
+    StaticFile {
+        path: "/static/app.css",
+        content_type: CSS,
+        source: Source::Text(APP_CSS),
+        served_by: ServedBy::Every,
+    },
+    StaticFile {
+        path: "/static/operator.js",
+        content_type: JAVASCRIPT,
+        source: Source::Text(OPERATOR_JS),
+        served_by: ServedBy::Every,
+    },
+    StaticFile {
+        path: "/static/crypto.js",
+        content_type: JAVASCRIPT,
+        source: Source::Text(CRYPTO_JS),
+        served_by: ServedBy::Every,
+    },
+    StaticFile {
+        path: "/static/ui.js",
+        content_type: JAVASCRIPT,
+        source: Source::Text(UI_JS),
+        served_by: ServedBy::Every,
+    },
+    StaticFile {
+        path: "/static/join.js",
+        content_type: JAVASCRIPT,
+        source: Source::Text(JOIN_JS),
+        served_by: ServedBy::DemoRoutes,
+    },
+    StaticFile {
+        path: "/static/consumer.js",
+        content_type: JAVASCRIPT,
+        source: Source::Text(CONSUMER_JS),
+        served_by: ServedBy::DemoRoutes,
+    },
+    StaticFile {
+        path: "/static/noble-ed25519.js",
+        content_type: JAVASCRIPT,
+        source: Source::NobleBundle,
+        served_by: ServedBy::DemoRoutes,
+    },
+];
+
+/// Marks a response as a served static file: it gets the document CSP and is not console
+/// activity.
+#[derive(Clone, Copy)]
+struct StaticResponse;
+
+fn static_asset(file: &'static StaticFile) -> MethodRouter<ShellState> {
+    get(move || async move {
+        let bytes: &'static [u8] = match file.source {
+            Source::Text(text) => text.as_bytes(),
+            Source::NobleBundle => NOBLE_WRAPPED_JS.as_slice(),
+        };
+        let mut response = (StatusCode::OK, Body::from(bytes)).into_response();
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(file.content_type),
+        );
+        response.extensions_mut().insert(StaticResponse);
+        response
+    })
+}
+
+/// A per-client token bucket in front of a group of routes: the limiter, and the closed code
+/// and detail of its 429.
+#[derive(Clone, Copy)]
+struct RateLimit {
+    limiter: fn(&ShellState) -> &RateLimiter,
+    code: &'static str,
+    detail: &'static str,
+}
+
+const DEMO_LIMIT: RateLimit = RateLimit {
+    limiter: |state| &state.inner.rate_limiter,
+    code: "operation-capacity-exhausted",
+    detail: "demo request capacity is exhausted",
+};
+const JOIN_LIMIT: RateLimit = RateLimit {
+    limiter: |state| &state.inner.join_limiter,
+    code: "operation-capacity-exhausted",
+    detail: "registration filing capacity is exhausted",
+};
+/// Applicant status has its own bucket so an applicant can poll a pending request without
+/// consuming the filing bucket.
+const STATUS_LIMIT: RateLimit = RateLimit {
+    limiter: |state| &state.inner.status_limiter,
+    code: "status-capacity-exhausted",
+    detail: "status checks are temporarily limited",
+};
+
+fn limited(
+    router: axum::Router<ShellState>,
+    state: &ShellState,
+    limit: RateLimit,
+) -> axum::Router<ShellState> {
+    router.layer(middleware::from_fn_with_state(
+        (state.clone(), limit),
+        rate_limit,
+    ))
+}
+
+/// Per client IP. The key is the connection peer, except that from the one configured trusted
+/// proxy it is the rightmost `X-Forwarded-For` entry (see `client_ip`). Forwarded headers from
+/// any other peer are ignored. In-process callers without connection info are allowed through
+/// (only the real listener enforces).
+async fn rate_limit(
+    State((state, limit)): State<(ShellState, RateLimit)>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let outcome = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .map_or(Ok(()), |info| {
+            let key = client_key(info.0.ip(), request.headers(), &state.inner.trusted_proxies);
+            (limit.limiter)(&state).check(key)
+        });
+    match outcome {
+        Ok(()) => next.run(request).await,
+        Err(wait) => {
+            let request_id = RequestId::from_extensions(request.extensions());
+            rate_limited(limit.code, limit.detail, wait, request_id.as_str())
+        }
+    }
 }
 
 /// When [`DemoRoutes::Disabled`], `/demo/*` and the workbench document `GET /` are not routed at
 /// all, so they fall through to the `404 not-found` fallback and no handler can reach the
-/// process credential without the operator bearer. `/static/*` stays: it is inert, credential-free
-/// content and `/static/app.css` also styles the operator console.
+/// process credential without the operator bearer. Shared `/static/*` assets stay: they are
+/// inert, credential-free content.
 pub fn build_router(state: ShellState) -> axum::Router {
-    let demo_routes = axum::Router::new()
-        .route("/contribution/typed-claims", post(demo::submit))
-        .route(
-            "/contribution/lifecycle-events",
-            post(demo::submit_lifecycle_event),
-        )
-        .route(
-            "/contribution/claims/{claim_id}/dispute-state",
-            get(demo::dispute_state),
-        )
-        .route(
-            "/passport/subjects/{subject}/projection",
-            get(demo::passport_projection),
-        )
-        .route_layer(axum::extract::DefaultBodyLimit::max(MAX_DEMO_BODY_BYTES))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            demo_rate_limit,
-        ));
+    let demo_routes = limited(
+        axum::Router::new()
+            .route("/contribution/typed-claims", post(demo::submit))
+            .route(
+                "/contribution/lifecycle-events",
+                post(demo::submit_lifecycle_event),
+            )
+            .route(
+                "/contribution/claims/{claim_id}/dispute-state",
+                get(demo::dispute_state),
+            )
+            .route(
+                "/passport/subjects/{subject}/projection",
+                get(demo::passport_projection),
+            )
+            .route_layer(axum::extract::DefaultBodyLimit::max(MAX_DEMO_BODY_BYTES)),
+        &state,
+        DEMO_LIMIT,
+    );
 
     let mut operator_routes = axum::Router::new()
         .route("/status", get(operator::status))
@@ -470,60 +626,60 @@ pub fn build_router(state: ShellState) -> axum::Router {
     let operator_routes =
         operator_routes.route_layer(axum::extract::DefaultBodyLimit::max(MAX_DEMO_BODY_BYTES));
 
-    let join_routes = axum::Router::new()
-        .route("/requests", post(crate::join::file))
-        .route_layer(axum::extract::DefaultBodyLimit::max(MAX_DEMO_BODY_BYTES))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            join_rate_limit,
-        ));
-    let join_status_routes = axum::Router::new()
-        .route("/status/challenge", post(crate::join::status_challenge))
-        .route("/status", post(crate::join::status))
-        .route_layer(axum::extract::DefaultBodyLimit::max(MAX_DEMO_BODY_BYTES))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            status_rate_limit,
-        ));
+    let join_routes = limited(
+        axum::Router::new()
+            .route("/requests", post(crate::join::file))
+            .route_layer(axum::extract::DefaultBodyLimit::max(MAX_DEMO_BODY_BYTES)),
+        &state,
+        JOIN_LIMIT,
+    );
+    let join_status_routes = limited(
+        axum::Router::new()
+            .route("/status/challenge", post(crate::join::status_challenge))
+            .route("/status", post(crate::join::status))
+            .route_layer(axum::extract::DefaultBodyLimit::max(MAX_DEMO_BODY_BYTES)),
+        &state,
+        STATUS_LIMIT,
+    );
 
     // Approved-consumer actions over caller-signed assertions. Same demo
     // limiter and body cap as the workbench proxy: public, per-IP, bounded.
-    let consumer_routes = axum::Router::new()
-        .route("/config", get(crate::consumer::config))
-        .route("/verify", post(crate::consumer::verify))
-        .route("/typed-claims", post(crate::consumer::submit_claim))
-        .route(
-            "/lifecycle-events",
-            post(crate::consumer::submit_lifecycle_event),
-        )
-        .route("/projection", post(crate::consumer::projection))
-        .route("/dispute-state", post(crate::consumer::dispute_state))
-        .route("/history", post(crate::consumer::history))
-        .route("/history/detail", post(crate::consumer::history_detail))
-        .route_layer(axum::extract::DefaultBodyLimit::max(MAX_DEMO_BODY_BYTES))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            demo_rate_limit,
-        ));
+    let consumer_routes = limited(
+        axum::Router::new()
+            .route("/config", get(crate::consumer::config))
+            .route("/verify", post(crate::consumer::verify))
+            .route("/typed-claims", post(crate::consumer::submit_claim))
+            .route(
+                "/lifecycle-events",
+                post(crate::consumer::submit_lifecycle_event),
+            )
+            .route("/projection", post(crate::consumer::projection))
+            .route("/dispute-state", post(crate::consumer::dispute_state))
+            .route("/history", post(crate::consumer::history))
+            .route("/history/detail", post(crate::consumer::history_detail))
+            .route_layer(axum::extract::DefaultBodyLimit::max(MAX_DEMO_BODY_BYTES)),
+        &state,
+        DEMO_LIMIT,
+    );
 
+    let operator_role = state.operator().is_some();
+    let demo = state.demo_routes().is_enabled();
     let mut router = axum::Router::new()
-        .route("/healthz", get(health))
-        .route("/readyz", get(ready))
-        .route("/static/app.js", get(app_js))
-        .route("/static/app.css", get(app_css))
-        .route("/operator", get(operator_page))
-        .route("/static/operator.js", get(operator_js))
-        .nest("/operator", operator_routes);
-    if state.demo_routes().is_enabled() {
+        .route(HEALTHZ, get(health))
+        .route(READYZ, get(ready))
+        .nest(OPERATOR_PREFIX, operator_routes);
+    for file in STATIC_FILES {
+        let served = match file.served_by {
+            ServedBy::Every => true,
+            ServedBy::OperatorRole => operator_role,
+            ServedBy::DemoRoutes => demo,
+        };
+        if served {
+            router = router.route(file.path, static_asset(file));
+        }
+    }
+    if demo {
         router = router
-            .route("/", get(landing))
-            .route("/workbench", get(workbench))
-            .route("/join", get(join_page))
-            .route("/consumer", get(consumer_page))
-            .route("/static/join.js", get(join_js))
-            .route("/static/consumer.js", get(consumer_js))
-            .route("/static/crypto.js", get(crypto_js))
-            .route("/static/noble-ed25519.js", get(noble_ed25519_js))
             .nest("/demo", demo_routes)
             .nest("/join", join_routes)
             .nest("/join", join_status_routes)
@@ -570,120 +726,6 @@ async fn ready(State(state): State<ShellState>, request_id: RequestId) -> Respon
     }
 }
 
-/// The public landing page. Zero scripts: pure entry points and positioning.
-async fn landing() -> Response {
-    let mut response = (StatusCode::OK, LANDING_HTML).into_response();
-    set_content_type(&mut response, "text/html; charset=utf-8");
-    response
-}
-
-async fn workbench() -> Response {
-    let mut response = (StatusCode::OK, INDEX_HTML).into_response();
-    set_content_type(&mut response, "text/html; charset=utf-8");
-    response
-}
-
-async fn app_js() -> Response {
-    let mut response = (StatusCode::OK, APP_JS).into_response();
-    set_content_type(&mut response, "application/javascript; charset=utf-8");
-    response
-}
-
-/// The operator console document. Served only when management is enabled: without it the
-/// unlock form can never complete (session exchange is unmounted), so the page falls
-/// through to the same `404 not-found` as the JSON routes.
-async fn operator_page(State(state): State<ShellState>, request_id: RequestId) -> Response {
-    if !state.management_enabled() {
-        return fallback(request_id).await;
-    }
-    let mut response = (StatusCode::OK, OPERATOR_HTML).into_response();
-    set_content_type(&mut response, "text/html; charset=utf-8");
-    response
-}
-
-async fn operator_js() -> Response {
-    let mut response = (StatusCode::OK, OPERATOR_JS).into_response();
-    set_content_type(&mut response, "application/javascript; charset=utf-8");
-    response
-}
-
-async fn app_css() -> Response {
-    let mut response = (StatusCode::OK, APP_CSS).into_response();
-    set_content_type(&mut response, "text/css; charset=utf-8");
-    response
-}
-
-/// The self-service join document. Served only with demo routes: the operator shell has no
-/// public filing surface.
-async fn join_page() -> Response {
-    let mut response = (StatusCode::OK, JOIN_HTML).into_response();
-    set_content_type(&mut response, "text/html; charset=utf-8");
-    response
-}
-
-async fn join_js() -> Response {
-    let mut response = (StatusCode::OK, JOIN_JS).into_response();
-    set_content_type(&mut response, "application/javascript; charset=utf-8");
-    response
-}
-
-/// The approved-consumer console document. Served only with demo routes, next
-/// to the join surface it continues.
-async fn consumer_page() -> Response {
-    let mut response = (StatusCode::OK, CONSUMER_HTML).into_response();
-    set_content_type(&mut response, "text/html; charset=utf-8");
-    response
-}
-
-async fn consumer_js() -> Response {
-    let mut response = (StatusCode::OK, CONSUMER_JS).into_response();
-    set_content_type(&mut response, "application/javascript; charset=utf-8");
-    response
-}
-
-async fn crypto_js() -> Response {
-    let mut response = (StatusCode::OK, CRYPTO_JS).into_response();
-    set_content_type(&mut response, "application/javascript; charset=utf-8");
-    response
-}
-
-/// Vendored noble-ed25519 bundle for in-page key handling. Pinned and hash-recorded; see
-/// `static/vendor/README.md`.
-///
-/// The bundle is bare CommonJS: it fills a free `exports` binding at load and
-/// reads it back at every call (`exports.utils.sha512`), so `exports` must
-/// last as long as the page — a shim that deletes it breaks signing, and any
-/// inline shim is blocked by `script-src 'self'` regardless. The wrap below
-/// is the whole shim: an IIFE scopes `exports` (and every other top-level
-/// bundle binding — a bare `const crypto` used to shadow `window.crypto`
-/// realm-wide and break `crypto.randomUUID()` in the join page) while the
-/// postlude publishes the filled object where the pages expect it. Strict
-/// mode is kept on both sides of the wrapper.
-const NOBLE_PRELUDE: &str =
-    "\"use strict\";window.nobleEd25519=(function(){\"use strict\";var exports={};";
-const NOBLE_POSTLUDE: &str = ";return exports;})();";
-
-static NOBLE_WRAPPED_JS: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
-    let mut wrapped =
-        Vec::with_capacity(NOBLE_PRELUDE.len() + NOBLE_ED25519_JS.len() + NOBLE_POSTLUDE.len());
-    wrapped.extend_from_slice(NOBLE_PRELUDE.as_bytes());
-    wrapped.extend_from_slice(NOBLE_ED25519_JS.as_bytes());
-    wrapped.extend_from_slice(NOBLE_POSTLUDE.as_bytes());
-    wrapped
-});
-
-async fn noble_ed25519_js() -> Response {
-    let mut response = (StatusCode::OK, NOBLE_WRAPPED_JS.clone()).into_response();
-    set_content_type(&mut response, "application/javascript; charset=utf-8");
-    response
-}
-
-fn set_content_type(response: &mut Response, value: &'static str) {
-    response
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static(value));
-}
-
 async fn fallback(request_id: RequestId) -> Response {
     problem_response(
         StatusCode::NOT_FOUND,
@@ -700,106 +742,6 @@ async fn method_not_allowed(request_id: RequestId) -> Response {
         "method not allowed for this route".to_owned(),
         request_id.as_str(),
     )
-}
-
-/// Demo rate limit: per client IP. The key is the connection peer, except that from the one
-/// configured trusted proxy it is the rightmost `X-Forwarded-For` entry (see `client_ip`).
-/// Forwarded headers from any other peer are ignored. In-process callers without connection
-/// info are allowed through (only the real listener enforces).
-async fn demo_rate_limit(
-    State(state): State<ShellState>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let request_id = RequestId::from_extensions(request.extensions());
-    let allow = request
-        .extensions()
-        .get::<axum::extract::ConnectInfo<SocketAddr>>()
-        .is_none_or(|info| {
-            let key = client_key(info.0.ip(), request.headers(), &state.inner.trusted_proxies);
-            state.inner.rate_limiter.allow(key)
-        });
-    if allow {
-        next.run(request).await
-    } else {
-        let mut response = problem_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            "operation-capacity-exhausted",
-            "demo request capacity is exhausted; retry after 1 second".to_owned(),
-            request_id.as_str(),
-        );
-        response.headers_mut().insert(
-            HeaderName::from_static("retry-after"),
-            HeaderValue::from_static("1"),
-        );
-        response
-    }
-}
-
-/// Join rate limit: per client IP, burst 3 with one filing per ten minutes. Key extraction
-/// matches the demo limiter; in-process callers without connection info are allowed through
-/// (only the real listener enforces).
-async fn join_rate_limit(
-    State(state): State<ShellState>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let request_id = RequestId::from_extensions(request.extensions());
-    let allow = request
-        .extensions()
-        .get::<axum::extract::ConnectInfo<SocketAddr>>()
-        .is_none_or(|info| {
-            let key = client_key(info.0.ip(), request.headers(), &state.inner.trusted_proxies);
-            state.inner.join_limiter.allow(key)
-        });
-    if allow {
-        next.run(request).await
-    } else {
-        let mut response = problem_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            "operation-capacity-exhausted",
-            "registration filing capacity is exhausted; retry after 600 seconds".to_owned(),
-            request_id.as_str(),
-        );
-        response.headers_mut().insert(
-            HeaderName::from_static("retry-after"),
-            HeaderValue::from_static("600"),
-        );
-        response
-    }
-}
-
-/// Applicant status has its own bucket so an applicant can poll a pending
-/// request without consuming the filing bucket. The retry delay is explicit
-/// and machine-readable for browser guidance.
-async fn status_rate_limit(
-    State(state): State<ShellState>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let request_id = RequestId::from_extensions(request.extensions());
-    let allow = request
-        .extensions()
-        .get::<axum::extract::ConnectInfo<SocketAddr>>()
-        .is_none_or(|info| {
-            let key = client_key(info.0.ip(), request.headers(), &state.inner.trusted_proxies);
-            state.inner.status_limiter.allow(key)
-        });
-    if allow {
-        next.run(request).await
-    } else {
-        let mut response = problem_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            "status-capacity-exhausted",
-            "status checks are temporarily limited; retry after 30 seconds".to_owned(),
-            request_id.as_str(),
-        );
-        response.headers_mut().insert(
-            HeaderName::from_static("retry-after"),
-            HeaderValue::from_static("30"),
-        );
-        response
-    }
 }
 
 /// Logs `http-request-abandoned` when dropped while armed: the request future was dropped
@@ -868,14 +810,16 @@ async fn observe(State(state): State<ShellState>, mut request: Request, next: Ne
     let mut response = next.run(request).await;
     abandoned.disarm();
     let status = response.status();
-    harden_headers(&mut response, &path, request_id.as_str());
+    let static_file = response.extensions().get::<StaticResponse>().is_some();
+    harden_headers(&mut response, static_file, request_id.as_str());
     let is_problem = response
         .headers()
         .get(header::CONTENT_TYPE)
         .is_some_and(|v| v == "application/problem+json");
     let code = if is_problem { "problem" } else { "ok" };
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    if state.records_activity() && !is_console_poll(&method, &path, status) {
+    // The console activity feed has a consumer only when the operator role exists.
+    if state.operator().is_some() && !is_console_poll(&method, &path, static_file, status) {
         state.console().record(
             EventLevel::for_status(status.as_u16()),
             EventBody::Request {
@@ -926,20 +870,26 @@ fn recorded_method(method: &axum::http::Method) -> &'static str {
 
 /// Successful GET/HEAD requests the console itself polls; recording them would drown the feed.
 /// Refusals on these paths (for example operator 401s) are still recorded.
-fn is_console_poll(method: &axum::http::Method, path: &str, status: StatusCode) -> bool {
+fn is_console_poll(
+    method: &axum::http::Method,
+    path: &str,
+    static_file: bool,
+    status: StatusCode,
+) -> bool {
     let read = method == axum::http::Method::GET || method == axum::http::Method::HEAD;
     let succeeded = status.is_success() || status.is_redirection();
     read && succeeded
-        && (path == "/"
-            || path == "/workbench"
-            || path == "/operator"
-            || path == "/healthz"
-            || path == "/readyz"
-            || path.starts_with("/static/")
-            || path.starts_with("/operator/"))
+        && (static_file
+            || path == HEALTHZ
+            || path == READYZ
+            || path
+                .strip_prefix(OPERATOR_PREFIX)
+                .is_some_and(|rest| rest.starts_with('/')))
 }
 
-fn harden_headers(response: &mut Response<Body>, path: &str, request_id: &str) {
+/// Served documents and static assets get the document CSP; everything else, including every
+/// JSON route and problem body, keeps the API CSP.
+fn harden_headers(response: &mut Response<Body>, static_file: bool, request_id: &str) {
     let headers = response.headers_mut();
     headers.remove(header::CONTENT_LENGTH);
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -949,11 +899,7 @@ fn harden_headers(response: &mut Response<Body>, path: &str, request_id: &str) {
     );
     headers.insert(
         HeaderName::from_static("content-security-policy"),
-        HeaderValue::from_static(if is_document_path(path) {
-            DOC_CSP
-        } else {
-            API_CSP
-        }),
+        HeaderValue::from_static(if static_file { DOC_CSP } else { API_CSP }),
     );
     headers.insert(
         HeaderName::from_static("referrer-policy"),
@@ -965,23 +911,13 @@ fn harden_headers(response: &mut Response<Body>, path: &str, request_id: &str) {
     // Same-origin only: no CORS headers are ever set. Their absence is the policy.
 }
 
-/// Documents get the document CSP; everything under `/operator/` is JSON and keeps the API CSP.
-fn is_document_path(path: &str) -> bool {
-    path == "/"
-        || path == "/workbench"
-        || path == "/operator"
-        || path == "/join"
-        || path == "/consumer"
-        || path.starts_with("/static/")
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::*;
     use crate::{
-        config::{ShellConfig, TrustedProxy},
+        config::{ShellConfigBuilder, TrustedProxy},
         telemetry::captured_log_lines,
     };
     use ratahq_consumer_client::Credential;
@@ -992,6 +928,22 @@ mod tests {
     };
 
     const OPERATOR_TOKEN: &str = "sec13-operator-secret-do-not-log";
+    const AUDIENCE: &str = "https://ratahq.internal/api/v1/token";
+
+    fn config(base_url: &str) -> ShellConfigBuilder {
+        ShellConfig::builder(
+            base_url,
+            AUDIENCE,
+            Credential::generate("client-one", "key-one").unwrap(),
+        )
+        .http_timeout(Duration::from_millis(250))
+    }
+
+    fn operator_config(base_url: &str) -> ShellConfigBuilder {
+        config(base_url)
+            .management(base_url, OPERATOR_TOKEN.as_bytes().to_vec())
+            .demo_routes(DemoRoutes::Disabled)
+    }
     const BODY_SECRET: &str = "sec13_body_secret_must_not_be_logged";
     const INBOUND_ID: &str = "rqh-deadbeefdeadbeef";
 
@@ -1002,26 +954,12 @@ mod tests {
     }
 
     async fn spawn_shell(with_management: bool) -> LiveShell {
-        let credential = Credential::generate("client-one", "key-one").unwrap();
-        let public = credential.public().unwrap();
-        let config = ShellConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            base_url: "http://127.0.0.1:1".to_owned(),
-            token_audience: "https://ratahq.internal/api/v1/token".to_owned(),
-            credential,
-            client_id: public.client_id,
-            key_id: public.key_id,
-            management_base_url: with_management.then(|| "http://127.0.0.1:1".to_owned()),
-            operator_token: with_management.then(|| OPERATOR_TOKEN.as_bytes().to_vec()),
-            http_timeout: Duration::from_millis(250),
-            oidc: None,
-        };
-        let demo_routes = if with_management {
-            DemoRoutes::Disabled
+        let config = if with_management {
+            operator_config("http://127.0.0.1:1")
         } else {
-            DemoRoutes::Enabled
+            config("http://127.0.0.1:1")
         };
-        let state = ShellState::from_config_with(&config, demo_routes).unwrap();
+        let state = ShellState::new(config.build().unwrap()).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let serve_state = state.clone();
@@ -1042,24 +980,15 @@ mod tests {
 
     #[test]
     fn management_with_demo_routes_is_refused() {
-        let credential = Credential::generate("client-one", "key-one").unwrap();
-        let public = credential.public().unwrap();
-        let config = ShellConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            base_url: "http://127.0.0.1:1".to_owned(),
-            token_audience: "https://ratahq.internal/api/v1/token".to_owned(),
-            credential,
-            client_id: public.client_id,
-            key_id: public.key_id,
-            management_base_url: Some("http://127.0.0.1:1".to_owned()),
-            operator_token: Some(OPERATOR_TOKEN.as_bytes().to_vec()),
-            http_timeout: Duration::from_millis(250),
-            oidc: None,
-        };
-        assert!(ShellState::from_config_with(&config, DemoRoutes::Enabled).is_err());
-        assert!(ShellState::from_config_with(&config, DemoRoutes::Disabled).is_ok());
+        assert!(
+            operator_config("http://127.0.0.1:1")
+                .demo_routes(DemoRoutes::Enabled)
+                .build()
+                .is_err()
+        );
+        let config = operator_config("http://127.0.0.1:1").build().unwrap();
+        assert!(ShellState::new(config).is_ok());
     }
-
     fn http_client() -> reqwest::Client {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
@@ -1321,7 +1250,7 @@ mod tests {
         let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let mut sample = None;
         for _ in 0..8 {
-            while live.state.inner.rate_limiter.allow(localhost) {}
+            while live.state.inner.rate_limiter.check(localhost).is_ok() {}
             let response = http_client()
                 .post(format!("{}/demo/contribution/typed-claims", live.base))
                 .header("x-request-id", INBOUND_ID)
@@ -1393,28 +1322,17 @@ mod tests {
     }
 
     async fn spawn_demo_shell(trusted_proxy: TrustedProxy) -> String {
-        let credential = Credential::generate("client-one", "key-one").unwrap();
-        let public = credential.public().unwrap();
-        let config = ShellConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            base_url: "http://127.0.0.1:1".to_owned(),
-            token_audience: "https://ratahq.internal/api/v1/token".to_owned(),
-            credential,
-            client_id: public.client_id,
-            key_id: public.key_id,
-            management_base_url: None,
-            operator_token: None,
-            http_timeout: Duration::from_millis(250),
-            oidc: None,
-        };
-        let state = if matches!(&trusted_proxy, TrustedProxy::Host(_)) {
-            tokio::task::spawn_blocking(move || {
-                ShellState::from_config_full(&config, DemoRoutes::Enabled, trusted_proxy)
-            })
-            .await
-            .unwrap()
+        let named = matches!(&trusted_proxy, TrustedProxy::Host(_));
+        let config = config("http://127.0.0.1:1")
+            .trusted_proxy(trusted_proxy)
+            .build()
+            .unwrap();
+        let state = if named {
+            tokio::task::spawn_blocking(move || ShellState::new(config))
+                .await
+                .unwrap()
         } else {
-            ShellState::from_config_full(&config, DemoRoutes::Enabled, trusted_proxy)
+            ShellState::new(config)
         }
         .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1514,11 +1432,12 @@ mod tests {
     const TEST_ROOT_ONE: &str = "-----BEGIN CERTIFICATE-----\nMIIBtDCCAVugAwIBAgIUHOCJNZxQaUVajvHUOVnr0sf6BCcwCgYIKoZIzj0EAwIw\nMDEuMCwGA1UEAwwlcmF0YWhxLWNvbnN1bWVyLWNsaWVudCB0ZXN0IGVkZ2Ugcm9v\ndDAeFw0yNjA5MjMyMTMwMzZaFw0zNjA5MjAyMTMwMzZaMDAxLjAsBgNVBAMMJXJh\ndGFocS1jb25zdW1lci1jbGllbnQgdGVzdCBlZGdlIHJvb3QwWTATBgcqhkjOPQIB\nBggqhkjOPQMBBwNCAASnY1XoRE2iVMQnfhBBwZy8dGCPJYc+iQzJgjWrj+/aIXpu\nvl8VAKnPk4PXPOrOyqKKdm4vpWPRV92LSD9MhsL1o1MwUTAdBgNVHQ4EFgQUt0G7\nQJBxpMe1+jdYKPGyNzvg58UwHwYDVR0jBBgwFoAUt0G7QJBxpMe1+jdYKPGyNzvg\n58UwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNHADBEAiBZwlWDRCkYoFhY\nn1ZaLpTMxRQ770es55Ra9s7cVJp1HwIgUdG5Kdp4dBDKyH9P0nDD9N13/iiO71MF\ntTeR/90sCfw=\n-----END CERTIFICATE-----\n";
     const TEST_ROOT_TWO: &str = "-----BEGIN CERTIFICATE-----\nMIIBqjCCAU+gAwIBAgIUSjc6nX37YeH+beQHIUyffJ5avGIwCgYIKoZIzj0EAwIw\nKjEoMCYGA1UEAwwfcmF0YWhxLXNoZWxsIHRlc3QgZWRnZSByb290IHR3bzAeFw0y\nNjA5MjMyMTUxMjNaFw0zNjA5MjAyMTUxMjNaMCoxKDAmBgNVBAMMH3JhdGFocS1z\naGVsbCB0ZXN0IGVkZ2Ugcm9vdCB0d28wWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC\nAAQ66QJtIKAYO+5WDPYbSIxGU4pev5ucVVyS2y4Or72atZ4SJ2p2rhLVdm5Khl9B\nv7SyVOPt7xzknAtxh7zvX67yo1MwUTAdBgNVHQ4EFgQU67odMry7+6+QqMmMktVO\nuT+THp0wHwYDVR0jBBgwFoAU67odMry7+6+QqMmMktVOuT+THp0wDwYDVR0TAQH/\nBAUwAwEB/zAKBggqhkjOPQQDAgNJADBGAiEA60Mdth6XczJwW6zOgXG9ioMJc0nF\nxfRC7xXxVF6d9BoCIQCr3DZ0RhkzZUWZ4VngtjzR3w96ujrv4vx1G8YRaa2MNQ==\n-----END CERTIFICATE-----\n";
 
-    /// Marks the child process spawned by [`run_isolated_child`]; child tests no-op without it.
+    /// Set in the child process [`run_isolated_child`] spawns.
     const ISOLATED_CHILD: &str = "RATAHQ_SHELL_ISOLATED_CHILD";
 
-    /// Re-run one child-only test of this binary in a child process with `env` applied, so
-    /// process-global variables (proxies, edge root) never leak into sibling tests.
+    /// Re-run the calling test, by its own `test` name, in a child process with `env` applied, so
+    /// process-global variables (proxies, edge root) never leak into sibling tests. In the child
+    /// the same test function sees [`in_isolated_child`] and runs its child half instead.
     fn run_isolated_child(test: &str, env: &[(&str, String)]) {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command.args(["--exact", test, "--nocapture", "--test-threads=1"]);
@@ -1548,7 +1467,7 @@ mod tests {
         );
     }
 
-    fn is_isolated_child() -> bool {
+    fn in_isolated_child() -> bool {
         std::env::var_os(ISOLATED_CHILD).is_some()
     }
 
@@ -1556,11 +1475,14 @@ mod tests {
     /// `/readyz` for the edge. It must never be consulted.
     #[test]
     fn readiness_probe_ignores_environment_proxies() {
+        if in_isolated_child() {
+            return child_readiness_ignores_proxy();
+        }
         let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         proxy.set_nonblocking(true).unwrap();
         let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
         run_isolated_child(
-            "app::tests::isolated_child_readiness_ignores_proxy",
+            "app::tests::readiness_probe_ignores_environment_proxies",
             &[
                 ("HTTP_PROXY", proxy_url.clone()),
                 ("http_proxy", proxy_url.clone()),
@@ -1576,13 +1498,17 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    // Runs its body only as the isolated child of readiness_probe_ignores_environment_proxies; a
-    // no-op otherwise. (Not #[ignore]: the process-journey gate refuses any ignored test.)
-    async fn isolated_child_readiness_ignores_proxy() {
-        if !is_isolated_child() {
-            return;
-        }
+    /// The child half of `readiness_probe_ignores_environment_proxies`, run with every proxy
+    /// variable pointing at the parent's listener.
+    fn child_readiness_ignores_proxy() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(child_readiness_ignores_proxy_async());
+    }
+
+    async fn child_readiness_ignores_proxy_async() {
         let client = readiness_client(Duration::from_secs(2)).unwrap();
         // Nothing listens on port 1: without a proxy the probe fails to connect. Through the
         // proxy it would have reached the parent's listener instead.
@@ -1606,10 +1532,13 @@ mod tests {
     /// least one certificate, so a multi-root bundle works and an empty or garbage file refuses.
     #[test]
     fn readiness_edge_root_is_a_bundle_with_at_least_one_certificate() {
+        if in_isolated_child() {
+            return child_readiness_edge_root();
+        }
         let directory = std::env::temp_dir().join(format!(
             "ratahq-shell-edge-root-{}-{}",
             std::process::id(),
-            crate::config::generate_idempotency_key().unwrap()
+            ratahq_consumer_client::generate_idempotency_key().unwrap()
         ));
         std::fs::create_dir(&directory).unwrap();
         let bundle = format!("{TEST_ROOT_ONE}{TEST_ROOT_TWO}");
@@ -1628,7 +1557,7 @@ mod tests {
             let path = directory.join(name);
             std::fs::write(&path, bytes).unwrap();
             run_isolated_child(
-                "app::tests::isolated_child_readiness_edge_root",
+                "app::tests::readiness_edge_root_is_a_bundle_with_at_least_one_certificate",
                 &[
                     ("RATAHQ_EDGE_ROOT", path.to_string_lossy().into_owned()),
                     ("RATAHQ_TEST_EDGE_ROOT_EXPECT", expect.to_owned()),
@@ -1636,7 +1565,7 @@ mod tests {
             );
         }
         run_isolated_child(
-            "app::tests::isolated_child_readiness_edge_root",
+            "app::tests::readiness_edge_root_is_a_bundle_with_at_least_one_certificate",
             &[
                 (
                     "RATAHQ_EDGE_ROOT",
@@ -1648,52 +1577,20 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    #[test]
-    // Runs its body only as the isolated child of
-    // readiness_edge_root_is_a_bundle_with_at_least_one_certificate; a no-op otherwise.
-    // (Not #[ignore]: the process-journey gate refuses any ignored test.)
-    fn isolated_child_readiness_edge_root() {
-        if !is_isolated_child() {
-            return;
-        }
+    /// The child half of `readiness_edge_root_is_a_bundle_with_at_least_one_certificate`.
+    fn child_readiness_edge_root() {
         let outcome = readiness_client(Duration::from_secs(1));
         match std::env::var("RATAHQ_TEST_EDGE_ROOT_EXPECT")
             .unwrap()
             .as_str()
         {
             "ok" => assert!(outcome.is_ok(), "{:?}", outcome.err()),
-            "invalid" => assert_eq!(outcome.err(), Some("RATAHQ_EDGE_ROOT is invalid")),
+            "invalid" => assert_eq!(
+                outcome.err(),
+                Some(ConfigError::Invalid("RATAHQ_EDGE_ROOT"))
+            ),
             other => panic!("unknown expectation {other}"),
         }
-    }
-
-    #[test]
-    fn client_construction_failures_name_the_wrong_variable() {
-        let credential = Credential::generate("client-one", "key-one").unwrap();
-        let public = credential.public().unwrap();
-        // Built directly (bypassing ShellConfig::build) so the client itself is what refuses.
-        let config = ShellConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            base_url: "https://ratahq.internal".to_owned(),
-            token_audience: "https://elsewhere.internal/api/v1/token".to_owned(),
-            credential,
-            client_id: public.client_id,
-            key_id: public.key_id,
-            management_base_url: None,
-            operator_token: None,
-            http_timeout: Duration::from_millis(250),
-            oidc: None,
-        };
-        assert_eq!(
-            config.public_client().err(),
-            Some(crate::config::ConfigError::Invalid(
-                "RATAHQ_SHELL_TOKEN_AUDIENCE"
-            ))
-        );
-        assert_eq!(
-            ShellState::from_config(&config).err(),
-            Some("RATAHQ_SHELL_TOKEN_AUDIENCE is invalid")
-        );
     }
 
     #[test]
@@ -1780,21 +1677,15 @@ mod tests {
             let _ = axum::serve(upstream_listener, upstream_router).await;
         });
 
-        let credential = Credential::generate("client-f03", "key-f03").unwrap();
-        let public = credential.public().unwrap();
-        let config = ShellConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            base_url: format!("http://{upstream_addr}"),
-            token_audience: "https://ratahq.internal/api/v1/token".to_owned(),
-            credential,
-            client_id: public.client_id,
-            key_id: public.key_id,
-            management_base_url: None,
-            operator_token: None,
-            http_timeout: Duration::from_secs(5),
-            oidc: None,
-        };
-        let state = ShellState::from_config_with(&config, DemoRoutes::Enabled).unwrap();
+        let config = ShellConfig::builder(
+            format!("http://{upstream_addr}"),
+            AUDIENCE,
+            Credential::generate("client-f03", "key-f03").unwrap(),
+        )
+        .http_timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+        let state = ShellState::new(config).unwrap();
 
         let held_permits: Vec<_> = (0..31)
             .map(|_| state.try_upstream_permit().unwrap())
@@ -1888,5 +1779,73 @@ mod tests {
         drop(held_permits);
         upstream_task.abort();
         let _ = upstream_task.await;
+    }
+
+    /// Static files come from one table: each is served with its content type and the document
+    /// CSP, the shared browser modules exist for the operator console, and a demo-only asset is
+    /// a plain API-CSP 404 there.
+    #[tokio::test]
+    async fn static_files_carry_their_type_and_the_document_policy() {
+        let operator = spawn_shell(true).await;
+        let demo = spawn_shell(false).await;
+        let get = |base: &str, path: &str| {
+            let url = format!("{base}{path}");
+            async move { http_client().get(url).send().await.unwrap() }
+        };
+        for (base, path, content_type) in [
+            (&operator.base, "/operator", "text/html; charset=utf-8"),
+            (
+                &operator.base,
+                "/static/operator.js",
+                "application/javascript; charset=utf-8",
+            ),
+            (
+                &operator.base,
+                "/static/crypto.js",
+                "application/javascript; charset=utf-8",
+            ),
+            (
+                &operator.base,
+                "/static/ui.js",
+                "application/javascript; charset=utf-8",
+            ),
+            (&operator.base, "/static/app.css", "text/css; charset=utf-8"),
+            (&demo.base, "/", "text/html; charset=utf-8"),
+            (&demo.base, "/consumer", "text/html; charset=utf-8"),
+            (
+                &demo.base,
+                "/static/noble-ed25519.js",
+                "application/javascript; charset=utf-8",
+            ),
+        ] {
+            let response = get(base, path).await;
+            assert_eq!(response.status(), 200, "{path}");
+            assert_eq!(response.headers()["content-type"], content_type, "{path}");
+            assert_eq!(
+                response.headers()["content-security-policy"],
+                DOC_CSP,
+                "{path}"
+            );
+        }
+        for (base, path) in [
+            (&operator.base, "/static/join.js"),
+            (&operator.base, "/consumer"),
+            (&demo.base, "/operator"),
+            (&demo.base, "/static/missing.js"),
+        ] {
+            let response = get(base, path).await;
+            assert_eq!(response.status(), 404, "{path}");
+            assert_eq!(
+                response.headers()["content-security-policy"],
+                API_CSP,
+                "{path}"
+            );
+        }
+        let noble = get(&demo.base, "/static/noble-ed25519.js")
+            .await
+            .text()
+            .await
+            .unwrap();
+        assert!(noble.starts_with(NOBLE_PRELUDE) && noble.ends_with(NOBLE_POSTLUDE));
     }
 }

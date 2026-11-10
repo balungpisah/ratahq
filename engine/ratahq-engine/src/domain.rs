@@ -5,8 +5,6 @@
 //! a separator. Ordering everywhere is `BTreeMap`/`BTreeSet` lexicographic so every derived
 //! structure is deterministic.
 
-use std::fmt;
-
 use ratahq_identifiers::{
     IdentifierValidation, validate_identifier as validate_canonical_identifier,
 };
@@ -16,17 +14,19 @@ use crate::error::EngineError;
 
 pub const MAX_IDENTIFIER_BYTES: usize = ratahq_identifiers::MAX_IDENTIFIER_BYTES;
 
+/// Every engine identifier type is declared through this one macro, so all of them share the
+/// grammar above and differ only in the field name a refusal reports.
 macro_rules! canonical_identifier {
     ($(#[$doc:meta])* $name:ident, $field:literal) => {
         $(#[$doc])*
-        #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+        #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize)]
         #[serde(transparent)]
         pub struct $name(String);
 
         impl $name {
-            pub fn new(value: impl Into<String>) -> Result<Self, EngineError> {
+            pub fn new(value: impl Into<String>) -> Result<Self, $crate::error::EngineError> {
                 let value = value.into();
-                validate_identifier($field, &value)?;
+                $crate::domain::validate_identifier($field, &value)?;
                 Ok(Self(value))
             }
 
@@ -35,22 +35,23 @@ macro_rules! canonical_identifier {
             }
         }
 
-        impl fmt::Display for $name {
-            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        impl std::fmt::Display for $name {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 formatter.write_str(&self.0)
             }
         }
 
-        impl<'de> Deserialize<'de> for $name {
+        impl<'de> serde::Deserialize<'de> for $name {
             fn deserialize<D: serde::Deserializer<'de>>(
                 deserializer: D,
             ) -> Result<Self, D::Error> {
-                let value = String::deserialize(deserializer)?;
+                let value = <String as serde::Deserialize>::deserialize(deserializer)?;
                 Self::new(value).map_err(serde::de::Error::custom)
             }
         }
     };
 }
+pub(crate) use canonical_identifier;
 
 canonical_identifier!(
     /// One canonical human or acting subject inside the operator's population.
@@ -100,6 +101,16 @@ pub enum BudgetClass {
     CommonControl,
 }
 
+impl BudgetClass {
+    /// The serialized name, as an execution artifact's principal budget sink spells it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Human => "human",
+            Self::CommonControl => "common-control",
+        }
+    }
+}
+
 /// The subject's own influence principal: `principal:<subject>`.
 pub fn influence_principal(subject: &SubjectId) -> String {
     format!("principal:{subject}")
@@ -114,20 +125,21 @@ pub fn common_control_budget_key(
     format!("control-group:{operator}:{controller}")
 }
 
-fn validate_identifier(field: &'static str, value: &str) -> Result<(), EngineError> {
+pub(crate) fn validate_identifier(field: &'static str, value: &str) -> Result<(), EngineError> {
     let reason = match validate_canonical_identifier(value) {
         IdentifierValidation::Valid => return Ok(()),
-        IdentifierValidation::Empty => "must be nonempty",
-        IdentifierValidation::ExceedsMaximumBytes => "exceeds 128 bytes",
-        IdentifierValidation::NonCanonicalCharacter => "contains a non-canonical character",
+        IdentifierValidation::Empty => "must be nonempty".to_owned(),
+        IdentifierValidation::ExceedsMaximumBytes => {
+            format!("exceeds {MAX_IDENTIFIER_BYTES} bytes")
+        }
+        IdentifierValidation::NonCanonicalCharacter => {
+            "contains a non-canonical character".to_owned()
+        }
         IdentifierValidation::InvalidBoundary => {
-            "must start and end with an alphanumeric character"
+            "must start and end with an alphanumeric character".to_owned()
         }
     };
-    Err(EngineError::InvalidIdentifier {
-        field,
-        reason: reason.to_owned(),
-    })
+    Err(EngineError::InvalidIdentifier { field, reason })
 }
 
 #[cfg(test)]
@@ -157,5 +169,8 @@ mod tests {
             common_control_budget_key(&operator, &controller),
             "control-group:operator-principal:adversary"
         );
+        for class in [BudgetClass::Human, BudgetClass::CommonControl] {
+            assert_eq!(serde_json::to_value(class).unwrap(), class.as_str());
+        }
     }
 }

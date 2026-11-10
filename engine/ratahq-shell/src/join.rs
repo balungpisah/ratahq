@@ -11,13 +11,12 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
-use ratahq_contract::{valid_consumer_identifier, valid_verifying_key};
 use serde::Deserialize;
 
 use crate::{
     app::ShellState,
     console::now_unix_ms,
-    error::{client_error_response, problem_response},
+    error::client_error_response,
     extract::ShellBody,
     request_id::RequestId,
     wire::{capacity_problem, idempotency_key, parse_json, upstream_response},
@@ -63,24 +62,12 @@ struct StatusProofBody {
 pub async fn file(
     State(state): State<ShellState>,
     request_id: RequestId,
+    headers: HeaderMap,
     ShellBody(body): ShellBody,
 ) -> Response {
-    if !state.demo_routes().is_enabled() {
-        return problem_response(
-            StatusCode::NOT_FOUND,
-            "not-found",
-            "demo routes are disabled".to_owned(),
-            request_id.as_str(),
-        );
-    }
-    let parsed: Result<FilingBody, _> = serde_json::from_slice(&body);
-    let Ok(parsed) = parsed else {
-        return problem_response(
-            StatusCode::BAD_REQUEST,
-            "malformed-request",
-            "request body is not the declared shape".to_owned(),
-            request_id.as_str(),
-        );
+    let parsed = match parse_json::<FilingBody>(&headers, &body, &request_id) {
+        Ok(parsed) => parsed,
+        Err(response) => return *response,
     };
     let key = match idempotency_key(parsed.idempotency_key, &request_id) {
         Ok(key) => key,
@@ -98,12 +85,7 @@ pub async fn file(
         "subjects": parsed.subjects,
     });
     let Ok(_permit) = state.try_upstream_permit() else {
-        return problem_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "dependency-unavailable",
-            "upstream request capacity is exhausted".to_owned(),
-            request_id.as_str(),
-        );
+        return capacity_problem(&request_id);
     };
     let public = state.public_client();
     let result = public
@@ -133,29 +115,10 @@ pub async fn status_challenge(
     headers: HeaderMap,
     ShellBody(body): ShellBody,
 ) -> Response {
-    if !state.demo_routes().is_enabled() {
-        return problem_response(
-            StatusCode::NOT_FOUND,
-            "not-found",
-            "demo routes are disabled".to_owned(),
-            request_id.as_str(),
-        );
-    }
     let parsed = match parse_json::<StatusChallengeBody>(&headers, &body, &request_id) {
         Ok(parsed) => parsed,
         Err(response) => return *response,
     };
-    if !valid_consumer_identifier(&parsed.application_id)
-        || !valid_consumer_identifier(&parsed.key_id)
-        || !valid_verifying_key(&parsed.verifying_key)
-    {
-        return problem_response(
-            StatusCode::BAD_REQUEST,
-            "malformed-request",
-            "application_id and key_id must be canonical identifiers and verifying_key must be 32-byte base64url".to_owned(),
-            request_id.as_str(),
-        );
-    }
     let request = serde_json::json!({
         "application_id": parsed.application_id,
         "key_id": parsed.key_id,
@@ -177,32 +140,10 @@ pub async fn status(
     headers: HeaderMap,
     ShellBody(body): ShellBody,
 ) -> Response {
-    if !state.demo_routes().is_enabled() {
-        return problem_response(
-            StatusCode::NOT_FOUND,
-            "not-found",
-            "demo routes are disabled".to_owned(),
-            request_id.as_str(),
-        );
-    }
     let parsed = match parse_json::<StatusProofBody>(&headers, &body, &request_id) {
         Ok(parsed) => parsed,
         Err(response) => return *response,
     };
-    if parsed.challenge_id.is_empty()
-        || parsed.challenge_id.len() > 256
-        || parsed.challenge_id.chars().any(char::is_control)
-        || parsed.proof.is_empty()
-        || parsed.proof.len() > 16 * 1024
-        || parsed.proof.chars().any(char::is_control)
-    {
-        return problem_response(
-            StatusCode::BAD_REQUEST,
-            "malformed-request",
-            "status challenge or proof is invalid".to_owned(),
-            request_id.as_str(),
-        );
-    }
     let request = serde_json::json!({
         "challenge_id": parsed.challenge_id,
         "proof": parsed.proof,

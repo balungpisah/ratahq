@@ -277,6 +277,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ratahq-canonical"
+version = "0.1.0"
+dependencies = [
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "ratahq-engine"
 version = "0.1.0"
 dependencies = [
@@ -284,10 +291,10 @@ dependencies = [
  "num-bigint",
  "num-rational",
  "num-traits",
+ "ratahq-canonical",
  "ratahq-identifiers",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "thiserror",
 ]
 

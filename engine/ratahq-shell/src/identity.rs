@@ -11,29 +11,26 @@
 //! Canonical person ids are shown to the logged-in operator (the console is an adjudicator
 //! tool) but never journaled: console journal entries name the case or proposal id instead.
 
-use std::future::Future;
 use std::sync::Arc;
 
 use axum::{
     Json,
-    extract::State,
-    http::{HeaderMap, StatusCode},
+    extract::{FromRequestParts, State},
+    http::{HeaderMap, StatusCode, request::Parts},
     response::{IntoResponse, Response},
 };
-use ratahq_consumer_client::{ConsumerClient, valid_consumer_identifier};
+use ratahq_contract::{case_embeds_subject, valid_consumer_identifier, valid_operation_id};
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
-    app::ShellState,
+    app::{Adjudicator, ShellState},
     console::{ManagementRecord, extract_operation_id},
-    error::{
-        client_error_response, map_client_error_with_retry, problem_response,
-        problem_response_with_retry,
-    },
+    error::problem_response,
     extract::{ShellBody, ShellPath},
     operator::{gate, gate_mutation},
     request_id::RequestId,
+    wire::{parse_json, read, required_idempotency_key, write},
 };
 
 /// Journal subject for person writes that name no case: the canonical id is never journaled.
@@ -42,25 +39,6 @@ const PERSON_JOURNAL_SUBJECT: &str = "identity-person";
 const CASE_JOURNAL_PLACEHOLDER: &str = "identity-case";
 /// Journal subject for a proposal path segment that is not a proposal id.
 const PROPOSAL_JOURNAL_PLACEHOLDER: &str = "identity-proposal";
-
-fn id_tokens(value: &str) -> Vec<String> {
-    value
-        .split(['-', '_', '.', ':'])
-        .map(str::to_ascii_lowercase)
-        .collect()
-}
-
-/// The service's whole-token check (ratahq-service `case_embeds_subject`): the case carries
-/// the subject as a run of whole `-`/`_`/`.`/`:`-separated tokens, ignoring case.
-fn case_embeds_subject(case: &str, subject: &str) -> bool {
-    let case = id_tokens(case);
-    let subject = id_tokens(subject);
-    !subject.is_empty()
-        && subject.len() <= case.len()
-        && case
-            .windows(subject.len())
-            .any(|window| window == subject.as_slice())
-}
 
 /// The case id to journal: the operator-typed id only when it is a canonical identifier that
 /// embeds none of the subjects the request names; otherwise a fixed placeholder, so a canonical
@@ -85,13 +63,9 @@ fn split_subjects(assignments: &serde_json::Map<String, Value>) -> Vec<&str> {
         .collect()
 }
 
-/// A proposal id is 64 lowercase hexadecimal characters; nothing else is journaled.
+/// A proposal id is an operation id; nothing else is journaled.
 fn journal_proposal(proposal_id: &str) -> Option<&str> {
-    (proposal_id.len() == 64
-        && proposal_id
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
-    .then_some(proposal_id)
+    valid_operation_id(proposal_id).then_some(proposal_id)
 }
 
 fn identity_disabled(request_id: &RequestId) -> Response {
@@ -103,65 +77,57 @@ fn identity_disabled(request_id: &RequestId) -> Response {
     )
 }
 
-fn malformed(request_id: &RequestId) -> Response {
-    problem_response(
-        StatusCode::BAD_REQUEST,
-        "malformed-request",
-        "request body is not the declared shape".to_owned(),
-        request_id.as_str(),
-    )
+/// The adjudicator, after the read gate. An absent adjudicator credential is `404` before any
+/// operator authentication.
+pub struct AdjudicatorRead(Arc<Adjudicator>);
+
+/// The adjudicator, after the mutation gate (bearer, or session plus CSRF token).
+pub struct AdjudicatorWrite(Arc<Adjudicator>);
+
+fn adjudicator(state: &ShellState) -> Option<Arc<Adjudicator>> {
+    state
+        .operator()
+        .and_then(|role| role.adjudicator())
+        .map(Arc::clone)
 }
 
-fn capacity(request_id: &RequestId) -> Response {
-    problem_response(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "dependency-unavailable",
-        "upstream request capacity is exhausted".to_owned(),
-        request_id.as_str(),
-    )
+impl FromRequestParts<ShellState> for AdjudicatorRead {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &ShellState,
+    ) -> Result<Self, Self::Rejection> {
+        let request_id = RequestId::from_extensions(&parts.extensions);
+        let adjudicator = adjudicator(state).ok_or_else(|| identity_disabled(&request_id))?;
+        gate(state, &parts.headers, &request_id).map_err(|refusal| *refusal)?;
+        Ok(Self(adjudicator))
+    }
 }
 
-/// The adjudicator client, after the read gate. Absent credential is `404` before any gate.
-fn read_access(
-    state: &ShellState,
-    headers: &HeaderMap,
-    request_id: &RequestId,
-) -> Result<Arc<ConsumerClient>, Box<Response>> {
-    let Some(client) = state.adjudicator_client() else {
-        return Err(Box::new(identity_disabled(request_id)));
-    };
-    gate(state, headers, request_id)?;
-    Ok(client)
-}
+impl FromRequestParts<ShellState> for AdjudicatorWrite {
+    type Rejection = Response;
 
-/// The adjudicator client, after the mutation gate (bearer, or session plus CSRF token).
-fn write_access(
-    state: &ShellState,
-    headers: &HeaderMap,
-    request_id: &RequestId,
-) -> Result<Arc<ConsumerClient>, Box<Response>> {
-    let Some(client) = state.adjudicator_client() else {
-        return Err(Box::new(identity_disabled(request_id)));
-    };
-    gate_mutation(state, headers, request_id)?;
-    Ok(client)
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &ShellState,
+    ) -> Result<Self, Self::Rejection> {
+        let request_id = RequestId::from_extensions(&parts.extensions);
+        let adjudicator = adjudicator(state).ok_or_else(|| identity_disabled(&request_id))?;
+        gate_mutation(state, &parts.headers, &request_id).map_err(|refusal| *refusal)?;
+        Ok(Self(adjudicator))
+    }
 }
 
 /// Parse a declared body and validate its idempotency key as the other operator writes do.
 fn parse_body<T: for<'de> Deserialize<'de>>(
+    headers: &HeaderMap,
     body: &[u8],
     request_id: &RequestId,
     key: impl Fn(&T) -> &str,
 ) -> Result<T, Box<Response>> {
-    let parsed: T = serde_json::from_slice(body).map_err(|_| Box::new(malformed(request_id)))?;
-    if !crate::config::valid_idempotency_key(key(&parsed)) {
-        return Err(Box::new(problem_response(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "idempotency-key-invalid",
-            "idempotency key is invalid".to_owned(),
-            request_id.as_str(),
-        )));
-    }
+    let parsed: T = parse_json(headers, body, request_id)?;
+    required_idempotency_key(key(&parsed).to_owned(), request_id)?;
     Ok(parsed)
 }
 
@@ -169,8 +135,10 @@ fn now_unix_seconds() -> u64 {
     crate::console::now_unix_ms() / 1000
 }
 
-/// Run one adjudication write under an upstream permit and journal it.
-async fn write<F, Fut>(
+/// Run one adjudication write and journal it. A malformed-request refusal means the
+/// coordinates themselves were not acceptable: it journals only fixed placeholders, never what
+/// the operator typed.
+async fn journaled<F, Fut>(
     state: &ShellState,
     request_id: &RequestId,
     action: &'static str,
@@ -180,14 +148,11 @@ async fn write<F, Fut>(
 ) -> Response
 where
     F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<Value, ratahq_consumer_client::Error>>,
+    Fut: std::future::Future<Output = Result<Value, ratahq_consumer_client::Error>>,
 {
     let console = state.console();
-    let journal = |status: StatusCode, code: Option<String>, value: Option<&Value>| {
-        // A malformed-request refusal means the coordinates themselves were not acceptable:
-        // journal only fixed placeholders for it, never what the operator typed.
-        let malformed = code.as_deref() == Some("malformed-request");
-        let (subject, request_id_param) = if malformed {
+    let journal = |status: StatusCode, code: Option<&str>, value: Option<&Value>| {
+        let (subject, request_id_param) = if code == Some("malformed-request") {
             (placeholder, None)
         } else {
             (journal_subject, request_id_param)
@@ -197,7 +162,7 @@ where
             subject,
             request_id_param,
             status: status.as_u16(),
-            code,
+            code: code.map(str::to_owned),
             request_id: request_id.as_str(),
             operation_id: value.and_then(extract_operation_id),
             last_state: value.and_then(|value| {
@@ -208,54 +173,15 @@ where
             }),
         });
     };
-    let Ok(_permit) = state.try_upstream_permit() else {
-        journal(
-            StatusCode::SERVICE_UNAVAILABLE,
-            Some("dependency-unavailable".to_owned()),
-            None,
-        );
-        return capacity(request_id);
-    };
-    match call().await {
-        Ok(value) => {
-            journal(StatusCode::OK, None, Some(&value));
-            (StatusCode::OK, Json(value)).into_response()
-        }
-        Err(error) => {
-            let (status, code, detail, retry_after) = map_client_error_with_retry(error);
-            journal(status, Some(code.clone()), None);
-            problem_response_with_retry(status, &code, detail, request_id.as_str(), retry_after)
-        }
-    }
-}
-
-async fn read<F, Fut>(state: &ShellState, request_id: &RequestId, call: F) -> Response
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<Value, ratahq_consumer_client::Error>>,
-{
-    let Ok(_permit) = state.try_upstream_permit() else {
-        return capacity(request_id);
-    };
-    match call().await {
-        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
-        Err(error) => client_error_response(error, request_id.as_str()),
-    }
+    write(state, request_id, journal, call).await
 }
 
 /// `GET /operator/identity`: whether the section exists, and which adjudicator it acts as.
-pub async fn status(
-    State(state): State<ShellState>,
-    request_id: RequestId,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(refusal) = read_access(&state, &headers, &request_id) {
-        return *refusal;
-    }
+pub async fn status(AdjudicatorRead(adjudicator): AdjudicatorRead) -> Response {
     (
         StatusCode::OK,
         Json(serde_json::json!({
-            "adjudicator_client_id": state.adjudicator_client_id(),
+            "adjudicator_client_id": adjudicator.client_id,
         })),
     )
         .into_response()
@@ -264,14 +190,13 @@ pub async fn status(
 pub async fn person(
     State(state): State<ShellState>,
     request_id: RequestId,
-    headers: HeaderMap,
+    AdjudicatorRead(adjudicator): AdjudicatorRead,
     ShellPath(subject): ShellPath<String>,
 ) -> Response {
-    let client = match read_access(&state, &headers, &request_id) {
-        Ok(client) => client,
-        Err(refusal) => return *refusal,
-    };
-    read(&state, &request_id, || client.get_identity_person(&subject)).await
+    read(&state, &request_id, || {
+        adjudicator.client.get_identity_person(&subject)
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -294,25 +219,24 @@ pub async fn open_case(
     State(state): State<ShellState>,
     request_id: RequestId,
     headers: HeaderMap,
+    AdjudicatorWrite(adjudicator): AdjudicatorWrite,
     ShellPath(subject): ShellPath<String>,
     ShellBody(body): ShellBody,
 ) -> Response {
-    let client = match write_access(&state, &headers, &request_id) {
-        Ok(client) => client,
+    let client = &adjudicator.client;
+    let parsed: OpenCaseBody = match parse_body(&headers, &body, &request_id, |b: &OpenCaseBody| {
+        &b.idempotency_key
+    }) {
+        Ok(parsed) => parsed,
         Err(refusal) => return *refusal,
     };
-    let parsed: OpenCaseBody =
-        match parse_body(&body, &request_id, |b: &OpenCaseBody| &b.idempotency_key) {
-            Ok(parsed) => parsed,
-            Err(refusal) => return *refusal,
-        };
     let upstream = serde_json::json!({
         "created_at_unix_seconds": now_unix_seconds(),
         "case": parsed.case,
         "decision": parsed.decision,
         "reason_class": parsed.reason_class,
     });
-    write(
+    journaled(
         &state,
         &request_id,
         "identity-case-open",
@@ -330,23 +254,22 @@ pub async fn close_case(
     State(state): State<ShellState>,
     request_id: RequestId,
     headers: HeaderMap,
+    AdjudicatorWrite(adjudicator): AdjudicatorWrite,
     ShellPath((subject, case)): ShellPath<(String, String)>,
     ShellBody(body): ShellBody,
 ) -> Response {
-    let client = match write_access(&state, &headers, &request_id) {
-        Ok(client) => client,
+    let client = &adjudicator.client;
+    let parsed: ReasonBody = match parse_body(&headers, &body, &request_id, |b: &ReasonBody| {
+        &b.idempotency_key
+    }) {
+        Ok(parsed) => parsed,
         Err(refusal) => return *refusal,
     };
-    let parsed: ReasonBody =
-        match parse_body(&body, &request_id, |b: &ReasonBody| &b.idempotency_key) {
-            Ok(parsed) => parsed,
-            Err(refusal) => return *refusal,
-        };
     let upstream = serde_json::json!({
         "created_at_unix_seconds": now_unix_seconds(),
         "reason_class": parsed.reason_class,
     });
-    write(
+    journaled(
         &state,
         &request_id,
         "identity-case-close",
@@ -369,16 +292,15 @@ async fn person_write(
     state: &ShellState,
     request_id: &RequestId,
     headers: &HeaderMap,
+    adjudicator: &Adjudicator,
     subject: &str,
     body: &[u8],
     compromise: bool,
 ) -> Response {
-    let client = match write_access(state, headers, request_id) {
-        Ok(client) => client,
-        Err(refusal) => return *refusal,
-    };
-    let parsed: ReasonBody = match parse_body(body, request_id, |b: &ReasonBody| &b.idempotency_key)
-    {
+    let client = &adjudicator.client;
+    let parsed: ReasonBody = match parse_body(headers, body, request_id, |b: &ReasonBody| {
+        &b.idempotency_key
+    }) {
         Ok(parsed) => parsed,
         Err(refusal) => return *refusal,
     };
@@ -388,7 +310,7 @@ async fn person_write(
     });
     let key = parsed.idempotency_key;
     if compromise {
-        write(
+        journaled(
             state,
             request_id,
             "identity-person-compromise",
@@ -398,7 +320,7 @@ async fn person_write(
         )
         .await
     } else {
-        write(
+        journaled(
             state,
             request_id,
             "identity-person-canonicalize",
@@ -414,20 +336,40 @@ pub async fn canonicalize(
     State(state): State<ShellState>,
     request_id: RequestId,
     headers: HeaderMap,
+    AdjudicatorWrite(adjudicator): AdjudicatorWrite,
     ShellPath(subject): ShellPath<String>,
     ShellBody(body): ShellBody,
 ) -> Response {
-    person_write(&state, &request_id, &headers, &subject, &body, false).await
+    person_write(
+        &state,
+        &request_id,
+        &headers,
+        &adjudicator,
+        &subject,
+        &body,
+        false,
+    )
+    .await
 }
 
 pub async fn compromise(
     State(state): State<ShellState>,
     request_id: RequestId,
     headers: HeaderMap,
+    AdjudicatorWrite(adjudicator): AdjudicatorWrite,
     ShellPath(subject): ShellPath<String>,
     ShellBody(body): ShellBody,
 ) -> Response {
-    person_write(&state, &request_id, &headers, &subject, &body, true).await
+    person_write(
+        &state,
+        &request_id,
+        &headers,
+        &adjudicator,
+        &subject,
+        &body,
+        true,
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -455,14 +397,13 @@ pub async fn propose_merge(
     State(state): State<ShellState>,
     request_id: RequestId,
     headers: HeaderMap,
+    AdjudicatorWrite(adjudicator): AdjudicatorWrite,
     ShellBody(body): ShellBody,
 ) -> Response {
-    let client = match write_access(&state, &headers, &request_id) {
-        Ok(client) => client,
-        Err(refusal) => return *refusal,
-    };
-    let parsed: MergeBody = match parse_body(&body, &request_id, |b: &MergeBody| &b.idempotency_key)
-    {
+    let client = &adjudicator.client;
+    let parsed: MergeBody = match parse_body(&headers, &body, &request_id, |b: &MergeBody| {
+        &b.idempotency_key
+    }) {
         Ok(parsed) => parsed,
         Err(refusal) => return *refusal,
     };
@@ -474,7 +415,7 @@ pub async fn propose_merge(
         "rebind": parsed.rebind,
         "reason_class": parsed.reason_class,
     });
-    write(
+    journaled(
         &state,
         &request_id,
         "identity-merge-propose",
@@ -492,14 +433,13 @@ pub async fn propose_split(
     State(state): State<ShellState>,
     request_id: RequestId,
     headers: HeaderMap,
+    AdjudicatorWrite(adjudicator): AdjudicatorWrite,
     ShellBody(body): ShellBody,
 ) -> Response {
-    let client = match write_access(&state, &headers, &request_id) {
-        Ok(client) => client,
-        Err(refusal) => return *refusal,
-    };
-    let parsed: SplitBody = match parse_body(&body, &request_id, |b: &SplitBody| &b.idempotency_key)
-    {
+    let client = &adjudicator.client;
+    let parsed: SplitBody = match parse_body(&headers, &body, &request_id, |b: &SplitBody| {
+        &b.idempotency_key
+    }) {
         Ok(parsed) => parsed,
         Err(refusal) => return *refusal,
     };
@@ -510,7 +450,7 @@ pub async fn propose_split(
         "assignments": parsed.assignments,
         "reason_class": parsed.reason_class,
     });
-    write(
+    journaled(
         &state,
         &request_id,
         "identity-split-propose",
@@ -527,16 +467,12 @@ pub async fn propose_split(
 async fn proposal(
     state: &ShellState,
     request_id: &RequestId,
-    headers: &HeaderMap,
+    adjudicator: &Adjudicator,
     kind: &'static str,
     proposal_id: &str,
 ) -> Response {
-    let client = match read_access(state, headers, request_id) {
-        Ok(client) => client,
-        Err(refusal) => return *refusal,
-    };
     read(state, request_id, || {
-        client.get_identity_proposal(kind, proposal_id)
+        adjudicator.client.get_identity_proposal(kind, proposal_id)
     })
     .await
 }
@@ -544,19 +480,19 @@ async fn proposal(
 pub async fn merge_proposal(
     State(state): State<ShellState>,
     request_id: RequestId,
-    headers: HeaderMap,
+    AdjudicatorRead(adjudicator): AdjudicatorRead,
     ShellPath(proposal_id): ShellPath<String>,
 ) -> Response {
-    proposal(&state, &request_id, &headers, "merge", &proposal_id).await
+    proposal(&state, &request_id, &adjudicator, "merge", &proposal_id).await
 }
 
 pub async fn split_proposal(
     State(state): State<ShellState>,
     request_id: RequestId,
-    headers: HeaderMap,
+    AdjudicatorRead(adjudicator): AdjudicatorRead,
     ShellPath(proposal_id): ShellPath<String>,
 ) -> Response {
-    proposal(&state, &request_id, &headers, "split", &proposal_id).await
+    proposal(&state, &request_id, &adjudicator, "split", &proposal_id).await
 }
 
 #[derive(Deserialize)]
@@ -572,15 +508,11 @@ async fn decide(
     state: &ShellState,
     request_id: &RequestId,
     headers: &HeaderMap,
-    kind: &'static str,
-    proposal_id: &str,
-    decision: &str,
+    adjudicator: &Adjudicator,
+    (kind, proposal_id, decision): (&'static str, &str, &str),
     body: &[u8],
 ) -> Response {
-    let client = match write_access(state, headers, request_id) {
-        Ok(client) => client,
-        Err(refusal) => return *refusal,
-    };
+    let client = &adjudicator.client;
     let action = match (kind, decision) {
         ("merge", "approve") => "identity-merge-approve",
         ("merge", "withdraw") => "identity-merge-withdraw",
@@ -597,11 +529,12 @@ async fn decide(
             );
         }
     };
-    let parsed: DecisionBody =
-        match parse_body(body, request_id, |b: &DecisionBody| &b.idempotency_key) {
-            Ok(parsed) => parsed,
-            Err(refusal) => return *refusal,
-        };
+    let parsed: DecisionBody = match parse_body(headers, body, request_id, |b: &DecisionBody| {
+        &b.idempotency_key
+    }) {
+        Ok(parsed) => parsed,
+        Err(refusal) => return *refusal,
+    };
     let mut upstream = serde_json::json!({
         "created_at_unix_seconds": now_unix_seconds(),
         "reason_class": parsed.reason_class,
@@ -610,7 +543,7 @@ async fn decide(
         upstream["expected_payload_digest"] = Value::String(digest);
     }
     let key = parsed.idempotency_key;
-    write(
+    journaled(
         state,
         request_id,
         action,
@@ -628,6 +561,7 @@ pub async fn decide_merge(
     State(state): State<ShellState>,
     request_id: RequestId,
     headers: HeaderMap,
+    AdjudicatorWrite(adjudicator): AdjudicatorWrite,
     ShellPath((proposal_id, decision)): ShellPath<(String, String)>,
     ShellBody(body): ShellBody,
 ) -> Response {
@@ -635,9 +569,8 @@ pub async fn decide_merge(
         &state,
         &request_id,
         &headers,
-        "merge",
-        &proposal_id,
-        &decision,
+        &adjudicator,
+        ("merge", &proposal_id, &decision),
         &body,
     )
     .await
@@ -647,6 +580,7 @@ pub async fn decide_split(
     State(state): State<ShellState>,
     request_id: RequestId,
     headers: HeaderMap,
+    AdjudicatorWrite(adjudicator): AdjudicatorWrite,
     ShellPath((proposal_id, decision)): ShellPath<(String, String)>,
     ShellBody(body): ShellBody,
 ) -> Response {
@@ -654,9 +588,8 @@ pub async fn decide_split(
         &state,
         &request_id,
         &headers,
-        "split",
-        &proposal_id,
-        &decision,
+        &adjudicator,
+        ("split", &proposal_id, &decision),
         &body,
     )
     .await

@@ -11,8 +11,8 @@ use ed25519_dalek::{Signer, SigningKey};
 use ratahq_engine::{
     ControlDisposition as EngineDisposition, ControllerId, OperatorPrincipal, SubjectId,
     roster::{
-        CONTROL_AUTHORITY_SIGNING_DOMAIN, CanonicalControlAuthority, ControlAuthoritySnapshot,
-        LifecycleState, SignedControlAuthoritySnapshot, SubjectLifecycle,
+        CanonicalControlAuthority, ControlAuthoritySnapshot, LifecycleState,
+        SignedControlAuthoritySnapshot, SubjectLifecycle,
     },
 };
 use serde::Serialize;
@@ -188,12 +188,7 @@ fn install(
     key: &SigningKey,
     snapshot: &ControlAuthoritySnapshot,
 ) -> Result<(), OracleError> {
-    let encoded = serde_json::to_vec(snapshot)?;
-    let mut message =
-        Vec::with_capacity(CONTROL_AUTHORITY_SIGNING_DOMAIN.len() + 8 + encoded.len());
-    message.extend_from_slice(CONTROL_AUTHORITY_SIGNING_DOMAIN.as_bytes());
-    message.extend_from_slice(&(encoded.len() as u64).to_be_bytes());
-    message.extend_from_slice(&encoded);
+    let message = snapshot.signing_message().map_err(engine_error)?;
     authority
         .install(&SignedControlAuthoritySnapshot {
             snapshot: snapshot.clone(),

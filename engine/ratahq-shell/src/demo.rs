@@ -12,9 +12,8 @@ use crate::{
     app::ShellState,
     extract::{ShellBody, ShellPath, ShellQuery},
     request_id::RequestId,
+    wire::{capacity_problem, idempotency_key, parse_json, upstream_response},
 };
-
-pub(crate) use crate::wire::{capacity_problem, idempotency_key, parse_json, upstream_response};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

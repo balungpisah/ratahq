@@ -50,6 +50,7 @@ function makeElement() {
     addEventListener() {},
     appendChild() {},
     append() {},
+    replaceChildren() {},
     setAttribute() {},
   };
 }
@@ -158,6 +159,26 @@ vm.runInContext(readFileSync(join(STATIC, "crypto.js"), "utf8"), sandbox, {
   filename: "crypto.js",
 });
 
+vm.runInContext(readFileSync(join(STATIC, "ui.js"), "utf8"), sandbox, {
+  filename: "ui.js",
+});
+if (!sandbox.window.ratahqUi || typeof sandbox.window.ratahqUi.renderResult !== "function") {
+  fail("ui.js did not publish window.ratahqUi");
+}
+
+// Record every outcome the page renders, so a refusal that stops a POST names its reason. The
+// page takes `renderResult` from window.ratahqUi when it loads, so wrap it first.
+const rendered = [];
+const sharedUi = sandbox.window.ratahqUi;
+sandbox.window.ratahqUi = Object.freeze({
+  ...sharedUi,
+  renderResult(target, kind, message, rows) {
+    rendered.push({ kind, message, rows });
+    return sharedUi.renderResult(target, kind, message, rows);
+  },
+});
+const renderedSoFar = () => JSON.stringify(rendered);
+
 vm.runInContext(readFileSync(join(STATIC, "consumer.js"), "utf8"), sandbox, {
   filename: "consumer.js",
 });
@@ -165,15 +186,6 @@ vm.runInContext(readFileSync(join(STATIC, "consumer.js"), "utf8"), sandbox, {
 if (typeof sandbox.unlock !== "function" || typeof sandbox.submitClaim !== "function") {
   fail("consumer.js did not define the expected page functions");
 }
-
-// Record every outcome the page renders, so a refusal that stops a POST names its reason.
-const rendered = [];
-const pageRenderResult = sandbox.renderResult;
-sandbox.renderResult = (target, kind, message, rows) => {
-  rendered.push({ kind, message, rows });
-  return pageRenderResult(target, kind, message, rows);
-};
-const renderedSoFar = () => JSON.stringify(rendered);
 
 const credentialJson = JSON.stringify({ client_id: CLIENT_ID, key_id: KEY_ID, seed: SEED_B64U });
 const fileEl = documentStub.getElementById("consumer-file");

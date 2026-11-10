@@ -12,6 +12,7 @@ use ratahq_consumer_client::Credential;
 use ratahq_shell::{
     app::{ShellState, build_router},
     config::{DemoRoutes, ShellConfig},
+    session::{LOGIN_BURST, LOGIN_REFILL_PER_SECOND},
 };
 use reqwest::header::HeaderMap;
 
@@ -19,22 +20,17 @@ const TOKEN: &str = "operator-session-test-token-5678";
 const DEAD_UPSTREAM: &str = "http://127.0.0.1:1";
 
 async fn spawn_shell(management: Option<String>) -> String {
-    let credential = Credential::generate("client-one", "key-one").unwrap();
-    let public = credential.public().unwrap();
-    let operator_token = management.as_ref().map(|_| TOKEN.as_bytes().to_vec());
-    let config = ShellConfig {
-        listen: "127.0.0.1:0".parse().unwrap(),
-        base_url: DEAD_UPSTREAM.to_owned(),
-        token_audience: "https://ratahq.internal/api/v1/token".to_owned(),
-        credential,
-        client_id: public.client_id,
-        key_id: public.key_id,
-        management_base_url: management,
-        operator_token,
-        http_timeout: Duration::from_secs(3),
-        oidc: None,
-    };
-    let state = ShellState::from_config_with(&config, DemoRoutes::Disabled).unwrap();
+    let mut config = ShellConfig::builder(
+        DEAD_UPSTREAM,
+        "https://ratahq.internal/api/v1/token",
+        Credential::generate("client-one", "key-one").unwrap(),
+    )
+    .http_timeout(Duration::from_secs(3))
+    .demo_routes(DemoRoutes::Disabled);
+    if let Some(management) = management {
+        config = config.management(management, TOKEN.as_bytes().to_vec());
+    }
+    let state = ShellState::new(config.build().unwrap()).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -339,4 +335,45 @@ async fn login_is_rate_limited() {
     let (status, _, body) = login(&shell, "wrong-token-value-0000").await;
     assert_eq!(status, 429, "{body}");
     assert_eq!(body["code"], "operation-capacity-exhausted");
+}
+
+/// The 429's `Retry-After` is the limiter's real wait: one token at the login refill rate.
+#[tokio::test]
+async fn login_retry_after_follows_the_refill_rate() {
+    let shell = spawn_shell(Some(DEAD_UPSTREAM.to_owned())).await;
+    for _ in 0..LOGIN_BURST {
+        let (status, _, _) = login(&shell, "wrong-token-value-0000").await;
+        assert_eq!(status, 401);
+    }
+    let (status, headers, body) = login(&shell, "wrong-token-value-0000").await;
+    assert_eq!(status, 429, "{body}");
+    let retry_after: u64 = headers["retry-after"].to_str().unwrap().parse().unwrap();
+    let one_token = (1.0 / LOGIN_REFILL_PER_SECOND).ceil() as u64;
+    assert!(
+        (one_token - 1..=one_token).contains(&retry_after),
+        "retry-after {retry_after}, one token takes {one_token} s"
+    );
+    assert!(
+        body["detail"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("retry after {retry_after} seconds")),
+        "{body}"
+    );
+}
+
+/// A login body is JSON: any other declared type is refused before the secret is read.
+#[tokio::test]
+async fn login_refuses_a_non_json_content_type() {
+    let shell = spawn_shell(Some(DEAD_UPSTREAM.to_owned())).await;
+    let response = client()
+        .post(format!("{shell}/operator/session"))
+        .header("content-type", "text/plain")
+        .body(serde_json::json!({"token": TOKEN}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 415);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["code"], "unsupported-media-type");
 }

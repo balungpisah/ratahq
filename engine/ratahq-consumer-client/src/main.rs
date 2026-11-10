@@ -3,7 +3,10 @@
 mod cli_commands;
 
 use cli_commands::Command;
-use ratahq_consumer_client::{ConsumerClient, Credential, PassportQuery, PreparedOnboarding};
+use ratahq_consumer_client::{
+    ConsumerClient, Credential, HistoryFilter, PassportQuery, PreparedOnboarding,
+    normalize_consumer_history_query,
+};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -285,13 +288,14 @@ async fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, Strin
             .await
             .map_err(|e| e.to_string()),
         Command::GetHistory => {
-            let body = if flags.contains_key("input") {
-                read_json_input(&flags, stdin)?
+            let filter = if flags.contains_key("input") {
+                normalize_consumer_history_query(&read_json_input(&flags, stdin)?)
+                    .map_err(|e| e.to_string())?
             } else {
-                serde_json::json!({})
+                HistoryFilter::default()
             };
             client(&flags, credential()?)?
-                .get_consumer_history(&body)
+                .get_consumer_history(&filter)
                 .await
                 .map_err(|e| e.to_string())
         }
