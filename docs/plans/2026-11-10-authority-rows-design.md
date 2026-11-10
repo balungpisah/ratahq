@@ -631,3 +631,57 @@ About 4–6 rows per person. At 5–10 µs per row single-threaded, that is roug
     phase 3 does.
 13. Determinism rule for `CowMap`: anything that feeds an output, a digest, a signature or a stored
     byte uses `sorted_iter`; `unordered_iter` is only for order-insensitive folds.
+
+## 12. Cryptographic review outcome — binding amendments (2026-11-10)
+
+An independent review read section 4 against the paper itself (Clarke, Devadas, van Dijk, Gassend,
+Suh, ASIACRYPT 2003: appendix B and corollary 4, Permuted-MSet-Add-Hash). Verdict: the keyed
+additive set sum behind a PRF head tag is that proven variant, with a PRF instead of a permutation
+(sound: the writer holds the sum) and the revision inside the tag (strictly better). No forgery or
+substitution attack was found on goals G1–G3. The following are part of the design from now on.
+
+Must-fix before phase 3:
+
+- **F1. The head tag covers everything in the head.** `head_tag = HMAC(K_head, signing_message(
+  domain, [operator, format, revision, n, D, clock_high_water, chain_length, chain_head_sha256]))`.
+  The Ed25519 signature is then attribution only. (Section 4 item 5 was wrong as written: the scalars
+  were covered only by the signature.)
+- **F2. The witness index is keyed and exact.** Index key = `HMAC(K_wit, signing_message(domain,
+  [collection, key]))` truncated to 128 bits, with a fifth HKDF label. Insert requires an empty slot;
+  Replace and Delete require a present slot; otherwise the command is refused before staging. (An API
+  client chooses assertion `jti` values and could otherwise grind a collision in an unkeyed index and
+  corrupt the in-memory sum for good.)
+- **F3. Byte encodings are pinned.** Tenant: absent = the single byte `0x00`; present = `0x01` then
+  the UTF-8 bytes; a present-but-empty tenant is refused on write and on load. Integers are
+  fixed-width big-endian (`schema_version` u16; `written_revision`, revision, `n` u64). `D` is 32
+  bytes little-endian. Negative SMALLINT/BIGINT values are refused at load. Hand-computed vectors pin
+  `M_row`, the term, `head_tag` and the token MAC.
+- **F4. The out-of-scope class, stated accurately.** The adversary can present any consistent
+  (head, row set) pair the writer ever sealed: (a) head and authority rows rolled back while other
+  tables stay current; (b) an older head over the current rows whenever the row set recurs (common
+  after an idle period, once replay rows are pruned); (c) candidates from aborted or ambiguous
+  commits. To narrow it, start-up refuses when any revision-stamped row in any table (token
+  `issued_revision`, operation receipts, business history) exceeds `head.revision`, and the
+  pre-genesis path refuses when any of those tables has rows. The custody secret is per deployment.
+- **F5. The sum never leaves the process.** `IntegrityState`'s `Debug` redacts it; no error, log line
+  or panic carries `D` or a term; a test fails if `Debug` output contains the sum.
+- **F6. Token loading.** Refuse `issued_revision > head.revision`; the decoded value must agree with
+  every column; `revoke_token` and the `revoked` field are deleted; per-client live-token counters
+  are rebuilt from rows (a fairness bound, not authority).
+- **F7. HMAC and HKDF.** Add RFC 4231 cases 1, 2, 3, 4, 6, 7; RFC 5869 A.2 and A.3; a generic
+  `hkdf_sha256_32(salt, ikm, info)` that the tests call; precomputed inner/outer states tested equal
+  to `hmac_sha256`; `authority_integrity` in the all-zero and reuse refusals; distinct info strings;
+  `subtle::ConstantTimeEq` for every tag comparison; the new domains in the workspace-wide
+  domain-distinctness test. Sub-keys are derived as `K_x = HMAC(IKM, info_x)` (RFC 5869 §3.3, valid
+  for a uniform input secret), so only the plain PRF assumption is used.
+
+Adopted recommendations:
+
+1. Start-up reads the head and every page inside one `REPEATABLE READ READ ONLY` transaction where
+   the adapter can; the per-page revision check stays as the fallback rule.
+2. Paging stops as soon as the row count exceeds the head's `n` (refuse; do not load the rest).
+3. `Replace` and `Delete` carry the expected old `row_mac`; a mismatch refuses the whole commit, so
+   tampering during a run is caught at the next touch.
+4. A later on-demand load recomputes a row's MAC from its fields and compares with the witness;
+   tenant-scoped loading will need per-partition sums in the head.
+5. The head JSON is parsed strictly (duplicate or unknown keys refuse).
