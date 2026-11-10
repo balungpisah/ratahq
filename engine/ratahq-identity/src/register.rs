@@ -35,9 +35,10 @@
 //! [`IdentityRegister::transition_membership`] with [`MembershipTransition::Reactivate`],
 //! which exists only for `suspended` and requires the adjudicator role.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 
 use ratahq_engine::{OperatorPrincipal, SubjectId};
+use ratahq_state::{CowMap, CowSet, Depth};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -77,6 +78,12 @@ pub use merge::{
     DualControlApproval, MergeAuthorization, MergeBindingOutcome, MergeMembershipOutcome,
     MergeRecord, MergedBinding, MergedMembership, SplitAssignment, SplitAuthorization,
 };
+#[path = "register_journal.rs"]
+mod journal;
+pub use journal::{Events, RetainedEvents};
+#[path = "register_rows.rs"]
+mod rows;
+pub use rows::{IDENTITY_COLLECTIONS, RegisterLoader};
 #[path = "register_invitations.rs"]
 mod invitations;
 #[path = "register_recovery.rs"]
@@ -96,6 +103,47 @@ use subject_commands::login_actor_ref;
 /// adapter to journal. Older events are dropped, so no command or read may decide anything
 /// from this journal: every fact a decision needs is state.
 pub const MAX_RETAINED_IDENTITY_EVENTS: usize = 16_384;
+
+/// Directory depth of each collection (see `ratahq_state::Depth`): population-scale ones at
+/// three levels, administrative ones at one or two.
+mod depths {
+    use ratahq_state::Depth;
+
+    pub(super) const POPULATION: Depth = Depth::Three;
+    pub(super) const APPLICATIONS: Depth = Depth::Two;
+    pub(super) const PROVIDER_ADAPTERS: Depth = Depth::One;
+    pub(super) const PROVIDER_ROUTES: Depth = Depth::Two;
+    pub(super) const INVITATIONS: Depth = Depth::Three;
+    pub(super) const RECOVERY_CODES: Depth = Depth::Three;
+    pub(super) const RECOVERY_ATTEMPTS: Depth = Depth::Two;
+    pub(super) const MERGES: Depth = Depth::Two;
+}
+
+/// A map of `depth` holding `entries`, with no touched keys: a base, not a change.
+fn base_map<K, V>(depth: Depth, entries: impl IntoIterator<Item = (K, V)>) -> CowMap<K, V>
+where
+    K: Ord + std::hash::Hash + Clone,
+    V: Clone,
+{
+    let mut map = CowMap::with_depth(depth);
+    for (key, value) in entries {
+        map.insert(key, value);
+    }
+    map.take_dirty();
+    map
+}
+
+fn base_set<K>(depth: Depth, keys: impl IntoIterator<Item = K>) -> CowSet<K>
+where
+    K: Ord + std::hash::Hash + Clone,
+{
+    let mut set = CowSet::with_depth(depth);
+    for key in keys {
+        set.insert(key);
+    }
+    set.take_dirty();
+    set
+}
 
 /// Every monotonic counter in this aggregate is bounded below `u64::MAX`. Restore refuses a
 /// counter parked at the ceiling, so producers refuse the advance that would publish
@@ -216,58 +264,56 @@ pub enum ResolutionOutcome {
 /// It deliberately does not derive `Deserialize`. A derived deserializer would trust arbitrary
 /// bytes to reconstruct the live aggregate, letting a crafted snapshot install duplicate or
 /// dangling reservations, a `next_membership_ordinal` of `u64::MAX`, or a live binding carrying
-/// a forged external key. Rehydration goes through [`IdentityRegister::restore_sealed`], which rebuilds
-/// the aggregate from the crate-private snapshot and rechecks the STRUCTURAL invariants listed
-/// on that method before returning it. That is not a proof of historical truth — see `restore`.
+/// a forged external key. Rehydration goes through [`IdentityRegister::restore_sealed`] or
+/// [`RegisterLoader`], which rebuild the aggregate from the crate-private snapshot or from its
+/// rows and recheck the same STRUCTURAL invariants, listed on `restore_sealed`, before
+/// returning it. That is not a proof of historical truth — see `restore`.
 /// It keeps `Serialize` so a store adapter can still journal the register.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct IdentityRegister {
     operator: OperatorPrincipal,
     #[serde(serialize_with = "crate::domain::serialize_handle_derivation_key")]
     handle_key: HandleDerivationKey,
-    applications: BTreeMap<ApplicationId, TenantId>,
+    applications: CowMap<ApplicationId, TenantId>,
     /// `provider_kind|canonical_issuer -> adapter`. Registered configuration: a login can only
     /// name an adapter that a privileged actor put here, so the namespace scope kind, sector,
     /// and canonicalization version are never a caller's choice.
-    provider_adapters: BTreeMap<String, ProviderAdapter>,
+    provider_adapters: CowMap<String, ProviderAdapter>,
     /// `application|route -> route`: per-application OIDC trust material registered by the
     /// owning tenant's administrator. The only source of verified provider logins.
-    provider_routes: BTreeMap<String, ProviderRoute>,
+    provider_routes: CowMap<String, ProviderRoute>,
     /// `invitation verifier -> record`: outstanding single-use first-binding invitations.
-    invitations: BTreeMap<String, InvitationRecord>,
+    invitations: CowMap<String, InvitationRecord>,
     /// `membership -> enrolled recovery-code set` (lookups and keyed verifiers only).
-    recovery_codes: BTreeMap<MembershipId, crate::recovery::RecoveryCodeSet>,
+    recovery_codes: CowMap<MembershipId, crate::recovery::RecoveryCodeSet>,
     /// `person -> begun recovery attempt`.
-    recovery_attempts: BTreeMap<SubjectId, crate::recovery::RecoveryAttempt>,
-    persons: BTreeMap<SubjectId, PersonRecord>,
-    memberships: BTreeMap<MembershipId, MembershipRecord>,
+    recovery_attempts: CowMap<SubjectId, crate::recovery::RecoveryAttempt>,
+    persons: CowMap<SubjectId, PersonRecord>,
+    memberships: CowMap<MembershipId, MembershipRecord>,
     /// `subject|application -> membership`, holding the pair reservation.
-    pair_reservations: BTreeMap<String, MembershipId>,
-    bindings: BTreeMap<BindingId, BindingRecord>,
+    pair_reservations: CowMap<String, MembershipId>,
+    bindings: CowMap<BindingId, BindingRecord>,
     /// Canonical external key -> the binding that holds its reservation.
-    key_reservations: BTreeMap<String, BindingId>,
-    issued_handles: BTreeSet<MembershipHandle>,
-    merges: BTreeMap<ResolutionCaseId, MergeRecord>,
-    splits: BTreeSet<ResolutionCaseId>,
+    key_reservations: CowMap<String, BindingId>,
+    issued_handles: CowSet<MembershipHandle>,
+    merges: CowMap<ResolutionCaseId, MergeRecord>,
+    splits: CowSet<ResolutionCaseId>,
     next_membership_ordinal: u64,
     next_binding_ordinal: u64,
     next_sequence: u64,
-    events: VecDeque<IdentityEvent>,
+    events: RetainedEvents,
     #[serde(skip)]
     indexes: RegisterIndexes,
 }
 
 fn revalidate_membership_tenant(
-    applications: &BTreeMap<ApplicationId, TenantId>,
+    owning_tenant: Option<&TenantId>,
     membership: &MembershipRecord,
 ) -> Result<(), IdentityError> {
-    let current = applications
-        .get(&membership.application)
-        .cloned()
-        .ok_or_else(|| IdentityError::ApplicationNotRegistered {
-            application: membership.application.to_string(),
-        })?;
-    if current != membership.tenant {
+    let current = owning_tenant.ok_or_else(|| IdentityError::ApplicationNotRegistered {
+        application: membership.application.to_string(),
+    })?;
+    if current != &membership.tenant {
         return Err(IdentityError::ApplicationTenantImmutable {
             application: membership.application.to_string(),
             owning_tenant: current.to_string(),
@@ -279,8 +325,9 @@ fn revalidate_membership_tenant(
 impl IdentityRegister {
     /// Apply a command to a working copy of the whole register and install it only after the
     /// command succeeds. Used only by merge and split, whose chains of individually authorized
-    /// transitions are not preflighted as a whole; the owning service holds its own first-touch
-    /// backup as well, so these two commands pay a second copy.
+    /// transitions are not preflighted as a whole. The copy shares every collection with the
+    /// register, so it costs one reference count per collection; a refusal drops it with the
+    /// keys it touched.
     fn transact<T>(
         &mut self,
         command: impl FnOnce(&mut Self) -> Result<T, IdentityError>,
@@ -293,35 +340,28 @@ impl IdentityRegister {
 
     /// Run a command whose every refusal is proved before its first write, so a refused
     /// command leaves the register unchanged without a working copy. Every public mutating
-    /// command runs through here, and under this crate's tests a refusal that wrote anything
-    /// panics, so the whole suite checks the proof.
+    /// command runs through here. Under this crate's tests a refusal that wrote anything
+    /// panics, and every command's targeted change set must equal the full row difference of
+    /// the states before and after it (`register_rows::assert_change_capture`), so the whole
+    /// suite checks both proofs.
     fn preflighted<T>(
         &mut self,
         command: impl FnOnce(&mut Self) -> Result<T, IdentityError>,
     ) -> Result<T, IdentityError> {
         #[cfg(test)]
-        let before = self.without_journal();
+        let (before, scope) = (self.clone(), rows::CommandScope::enter());
         let result = command(self);
         #[cfg(test)]
-        if let Err(error) = &result {
-            assert!(
-                self.without_journal() == before,
-                "a refused command ({error:?}) wrote state before refusing"
-            );
+        {
+            if let Err(error) = &result {
+                assert!(
+                    *self == before,
+                    "a refused command ({error:?}) wrote state before refusing"
+                );
+            }
+            self.assert_change_capture(&before, result.is_err(), &scope);
         }
         result
-    }
-
-    /// A copy of everything but the retained events. Only `append` touches the journal and it
-    /// always advances `next_sequence`, which the copy keeps, so comparing two copies still
-    /// sees every journalled write without copying up to the retention bound of events for
-    /// every command.
-    #[cfg(test)]
-    fn without_journal(&mut self) -> Self {
-        let events = std::mem::take(&mut self.events);
-        let copy = self.clone();
-        self.events = events;
-        copy
     }
 
     pub fn new(
@@ -331,24 +371,24 @@ impl IdentityRegister {
         let register = Self {
             operator,
             handle_key,
-            applications: BTreeMap::new(),
-            provider_adapters: BTreeMap::new(),
-            provider_routes: BTreeMap::new(),
-            invitations: BTreeMap::new(),
-            recovery_codes: BTreeMap::new(),
-            recovery_attempts: BTreeMap::new(),
-            persons: BTreeMap::new(),
-            memberships: BTreeMap::new(),
-            pair_reservations: BTreeMap::new(),
-            bindings: BTreeMap::new(),
-            key_reservations: BTreeMap::new(),
-            issued_handles: BTreeSet::new(),
-            merges: BTreeMap::new(),
-            splits: BTreeSet::new(),
+            applications: CowMap::with_depth(depths::APPLICATIONS),
+            provider_adapters: CowMap::with_depth(depths::PROVIDER_ADAPTERS),
+            provider_routes: CowMap::with_depth(depths::PROVIDER_ROUTES),
+            invitations: CowMap::with_depth(depths::INVITATIONS),
+            recovery_codes: CowMap::with_depth(depths::RECOVERY_CODES),
+            recovery_attempts: CowMap::with_depth(depths::RECOVERY_ATTEMPTS),
+            persons: CowMap::with_depth(depths::POPULATION),
+            memberships: CowMap::with_depth(depths::POPULATION),
+            pair_reservations: CowMap::with_depth(depths::POPULATION),
+            bindings: CowMap::with_depth(depths::POPULATION),
+            key_reservations: CowMap::with_depth(depths::POPULATION),
+            issued_handles: CowSet::with_depth(depths::POPULATION),
+            merges: CowMap::with_depth(depths::MERGES),
+            splits: CowSet::with_depth(depths::MERGES),
             next_membership_ordinal: 1,
             next_binding_ordinal: 1,
             next_sequence: 1,
-            events: VecDeque::new(),
+            events: RetainedEvents::empty(1),
             indexes: RegisterIndexes::default(),
         };
         (register, ConstitutionalBootstrap::new())
@@ -399,7 +439,7 @@ impl IdentityRegister {
 
     /// The bounded recent journal: the newest [`MAX_RETAINED_IDENTITY_EVENTS`] events, gapless
     /// and in sequence order, for a store adapter to journal. No decision reads it.
-    pub fn events(&self) -> &VecDeque<IdentityEvent> {
+    pub fn events(&self) -> &RetainedEvents {
         &self.events
     }
 
@@ -1953,7 +1993,7 @@ impl IdentityRegister {
     }
 
     fn revalidate_tenant(&self, membership: &MembershipRecord) -> Result<(), IdentityError> {
-        revalidate_membership_tenant(&self.applications, membership)
+        revalidate_membership_tenant(self.applications.get(&membership.application), membership)
     }
 
     /// Advance a membership's epochs without changing its state, and journal the exhaustive
@@ -2460,7 +2500,7 @@ impl IdentityRegister {
     ) -> Result<(), IdentityError> {
         let sequence = self.next_sequence;
         self.next_sequence = checked_advance(sequence, "sequence")?;
-        self.events.push_back(IdentityEvent {
+        let event = IdentityEvent {
             sequence,
             actor: cap.actor(),
             kind,
@@ -2475,10 +2515,8 @@ impl IdentityRegister {
             membership_epoch: refs.membership_epoch,
             binding_epoch: refs.binding_epoch,
             dependency_fence,
-        });
-        if self.events.len() > MAX_RETAINED_IDENTITY_EVENTS {
-            self.events.pop_front();
-        }
+        };
+        self.events.push(event, MAX_RETAINED_IDENTITY_EVENTS);
         #[cfg(test)]
         self.assert_indexes_match_a_rebuild();
         Ok(())
@@ -3826,7 +3864,7 @@ mod tests {
             .register_provider_adapter(&policy(), config.clone())
             .unwrap();
         assert_eq!(register.events().len(), before + 1);
-        let event = register.events().back().unwrap().clone();
+        let event = register.events().last().unwrap().clone();
         assert_eq!(
             event.kind,
             IdentityEventKind::ProviderAdapterRegistered {
@@ -3882,7 +3920,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(register.events().len(), before + 1);
-        let event = register.events().back().unwrap().clone();
+        let event = register.events().last().unwrap().clone();
         assert_eq!(
             event.kind,
             IdentityEventKind::ProviderNamespaceVersionAdvanced {
@@ -4584,7 +4622,12 @@ mod tests {
             register.membership(&membership).unwrap().state,
             MembershipState::Terminated
         );
-        for binding in register.register.bindings.values() {
+        for binding in register
+            .register
+            .bindings
+            .sorted_iter()
+            .map(|(_, binding)| binding)
+        {
             if binding.membership_id == membership {
                 assert!(
                     !binding.state.holds_reservation(),
@@ -4737,7 +4780,8 @@ mod tests {
                     let binding = register
                         .register
                         .bindings
-                        .values()
+                        .sorted_iter()
+                        .map(|(_, binding)| binding)
                         .find(|binding| binding.membership_id == membership)
                         .unwrap()
                         .binding_id
@@ -4839,7 +4883,8 @@ mod tests {
                 let binding = register
                     .register
                     .bindings
-                    .values()
+                    .sorted_iter()
+                    .map(|(_, binding)| binding)
                     .find(|binding| binding.membership_id == membership)
                     .unwrap()
                     .binding_id
@@ -4970,7 +5015,7 @@ mod tests {
         let events = register.events();
         assert_eq!(events.len(), MAX_RETAINED_IDENTITY_EVENTS);
         let newest = register.next_sequence - 1;
-        assert_eq!(events.back().unwrap().sequence, newest);
+        assert_eq!(events.last().unwrap().sequence, newest);
         let oldest = newest + 1 - MAX_RETAINED_IDENTITY_EVENTS as u64;
         for (offset, event) in events.iter().enumerate() {
             assert_eq!(event.sequence, oldest + offset as u64);
@@ -4978,7 +5023,7 @@ mod tests {
         // One more fact drops exactly the oldest one.
         flood_journal(&mut register, 1);
         assert_eq!(register.events().len(), MAX_RETAINED_IDENTITY_EVENTS);
-        assert_eq!(register.events().front().unwrap().sequence, oldest + 1);
+        assert_eq!(register.events().first().unwrap().sequence, oldest + 1);
         // The trimmed journal is an ordinary sealed state.
         let restored = restore_sealed_roundtrip(&register);
         assert_whole_state_eq(&register, &restored);

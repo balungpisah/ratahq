@@ -180,7 +180,7 @@ mod tests {
         let mut register = register();
         let before = register.events().len();
         with_route(&mut register, APP_A);
-        let event = register.events().back().unwrap();
+        let event = register.events().last().unwrap();
         assert_eq!(register.events().len(), before + 1);
         assert_eq!(event.actor.role, IdentityActorRole::TenantAdministrator);
         assert!(matches!(

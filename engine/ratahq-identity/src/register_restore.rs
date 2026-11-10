@@ -1,6 +1,8 @@
 //! Rehydration of a register from its serialized form: the crate-private snapshot shape and
 //! the structural checks every restored snapshot must pass before a register exists.
 
+use std::collections::BTreeMap;
+
 use super::*;
 
 /// The serialized form of an [`IdentityRegister`]. Deserializing goes through
@@ -535,7 +537,10 @@ impl RestoredRegisterView<'_> {
                     membership.membership_id, membership.subject
                 ));
             }
-            if let Err(error) = revalidate_membership_tenant(self.applications, membership) {
+            if let Err(error) = revalidate_membership_tenant(
+                self.applications.get(&membership.application),
+                membership,
+            ) {
                 return Self::refuse_restore(format!(
                     "membership {} tenant does not match the registered application: {error}",
                     membership.membership_id
@@ -578,6 +583,93 @@ impl RestoredRegisterView<'_> {
     }
 }
 
+/// Every collection a register is built from, decoded but not yet checked. Both rehydration
+/// paths produce it, a sealed snapshot through [`IdentityRegister::restore`] and a row set
+/// through [`super::RegisterLoader`], so both run exactly the same checks, backfills and index
+/// rebuild in [`Self::into_register`].
+pub(super) struct RegisterParts {
+    pub(super) operator: OperatorPrincipal,
+    pub(super) handle_key: HandleDerivationKey,
+    pub(super) applications: BTreeMap<ApplicationId, TenantId>,
+    pub(super) provider_adapters: BTreeMap<String, ProviderAdapter>,
+    pub(super) provider_routes: BTreeMap<String, ProviderRoute>,
+    pub(super) invitations: BTreeMap<String, InvitationRecord>,
+    pub(super) recovery_codes: BTreeMap<MembershipId, crate::recovery::RecoveryCodeSet>,
+    pub(super) recovery_attempts: BTreeMap<SubjectId, crate::recovery::RecoveryAttempt>,
+    pub(super) persons: BTreeMap<SubjectId, PersonRecord>,
+    pub(super) memberships: BTreeMap<MembershipId, MembershipRecord>,
+    pub(super) pair_reservations: BTreeMap<String, MembershipId>,
+    pub(super) bindings: BTreeMap<BindingId, BindingRecord>,
+    pub(super) key_reservations: BTreeMap<String, BindingId>,
+    pub(super) issued_handles: BTreeSet<MembershipHandle>,
+    pub(super) merges: BTreeMap<ResolutionCaseId, MergeRecord>,
+    pub(super) splits: BTreeSet<ResolutionCaseId>,
+    pub(super) next_membership_ordinal: u64,
+    pub(super) next_binding_ordinal: u64,
+    pub(super) next_sequence: u64,
+    /// In journal order.
+    pub(super) events: Vec<IdentityEvent>,
+}
+
+impl RegisterParts {
+    pub(super) fn into_register(mut self) -> Result<IdentityRegister, IdentityError> {
+        // A borrowed view runs every structural check before the register exists: input that
+        // violates an invariant can never produce even a transiently invalid register.
+        RestoredRegisterView {
+            applications: &self.applications,
+            provider_adapters: &self.provider_adapters,
+            provider_routes: &self.provider_routes,
+            invitations: &self.invitations,
+            recovery_codes: &self.recovery_codes,
+            recovery_attempts: &self.recovery_attempts,
+            persons: &self.persons,
+            memberships: &self.memberships,
+            pair_reservations: &self.pair_reservations,
+            bindings: &self.bindings,
+            key_reservations: &self.key_reservations,
+            issued_handles: &self.issued_handles,
+            merges: &self.merges,
+            splits: &self.splits,
+            next_membership_ordinal: self.next_membership_ordinal,
+            next_binding_ordinal: self.next_binding_ordinal,
+            next_sequence: self.next_sequence,
+            events: &self.events,
+            handle_key: &self.handle_key,
+        }
+        .validate_invariants()?;
+        backfill_compromise_recorders(&mut self.persons, &self.events);
+        backfill_departure_fences(&mut self.bindings, &self.memberships, &self.events);
+        let indexes = RegisterIndexes::rebuild(
+            self.memberships.values(),
+            self.bindings.values(),
+            self.recovery_codes.values(),
+        );
+        Ok(IdentityRegister {
+            operator: self.operator,
+            handle_key: self.handle_key,
+            applications: base_map(depths::APPLICATIONS, self.applications),
+            provider_adapters: base_map(depths::PROVIDER_ADAPTERS, self.provider_adapters),
+            provider_routes: base_map(depths::PROVIDER_ROUTES, self.provider_routes),
+            invitations: base_map(depths::INVITATIONS, self.invitations),
+            recovery_codes: base_map(depths::RECOVERY_CODES, self.recovery_codes),
+            recovery_attempts: base_map(depths::RECOVERY_ATTEMPTS, self.recovery_attempts),
+            persons: base_map(depths::POPULATION, self.persons),
+            memberships: base_map(depths::POPULATION, self.memberships),
+            pair_reservations: base_map(depths::POPULATION, self.pair_reservations),
+            bindings: base_map(depths::POPULATION, self.bindings),
+            key_reservations: base_map(depths::POPULATION, self.key_reservations),
+            issued_handles: base_set(depths::POPULATION, self.issued_handles),
+            merges: base_map(depths::MERGES, self.merges),
+            splits: base_set(depths::MERGES, self.splits),
+            next_membership_ordinal: self.next_membership_ordinal,
+            next_binding_ordinal: self.next_binding_ordinal,
+            next_sequence: self.next_sequence,
+            events: RetainedEvents::from_ordered(self.events, self.next_sequence),
+            indexes,
+        })
+    }
+}
+
 impl IdentityRegister {
     /// Rehydrate a register from unsealed bytes. Crate-private: tests and [`Self::restore_sealed`].
     pub(crate) fn restore(serialized: &[u8]) -> Result<Self, IdentityError> {
@@ -586,11 +678,6 @@ impl IdentityRegister {
                 reason: error.to_string(),
             }
         })?;
-        let provider_adapters = snapshot
-            .provider_adapters
-            .into_iter()
-            .map(|(key, adapter)| (key, adapter.into_adapter()))
-            .collect();
         let provider_routes = snapshot
             .provider_routes
             .into_iter()
@@ -599,60 +686,31 @@ impl IdentityRegister {
             .map_err(|error| IdentityError::RestoreInvariantViolated {
                 detail: format!("provider route failed revalidation: {error}"),
             })?;
-        let mut persons: BTreeMap<SubjectId, PersonRecord> = snapshot
-            .persons
-            .into_iter()
-            .map(|(subject, record)| (subject, record.into_record()))
-            .collect();
-        let mut bindings: BTreeMap<BindingId, BindingRecord> = snapshot
-            .bindings
-            .into_iter()
-            .map(|(id, record)| (id, record.into_record()))
-            .collect();
-        // A borrowed view runs every structural check before `Self` exists: bytes that violate
-        // an invariant can never produce even a transiently invalid register.
-        let view = RestoredRegisterView {
-            applications: &snapshot.applications,
-            provider_adapters: &provider_adapters,
-            provider_routes: &provider_routes,
-            invitations: &snapshot.invitations,
-            recovery_codes: &snapshot.recovery_codes,
-            recovery_attempts: &snapshot.recovery_attempts,
-            persons: &persons,
-            memberships: &snapshot.memberships,
-            pair_reservations: &snapshot.pair_reservations,
-            bindings: &bindings,
-            key_reservations: &snapshot.key_reservations,
-            issued_handles: &snapshot.issued_handles,
-            merges: &snapshot.merges,
-            splits: &snapshot.splits,
-            next_membership_ordinal: snapshot.next_membership_ordinal,
-            next_binding_ordinal: snapshot.next_binding_ordinal,
-            next_sequence: snapshot.next_sequence,
-            events: &snapshot.events,
-            handle_key: &snapshot.handle_key,
-        };
-        view.validate_invariants()?;
-        backfill_compromise_recorders(&mut persons, &snapshot.events);
-        backfill_departure_fences(&mut bindings, &snapshot.memberships, &snapshot.events);
-        let indexes = RegisterIndexes::rebuild(
-            snapshot.memberships.values(),
-            bindings.values(),
-            snapshot.recovery_codes.values(),
-        );
-        Ok(Self {
+        RegisterParts {
             operator: snapshot.operator,
             handle_key: snapshot.handle_key,
             applications: snapshot.applications,
-            provider_adapters,
+            provider_adapters: snapshot
+                .provider_adapters
+                .into_iter()
+                .map(|(key, adapter)| (key, adapter.into_adapter()))
+                .collect(),
             provider_routes,
             invitations: snapshot.invitations,
             recovery_codes: snapshot.recovery_codes,
             recovery_attempts: snapshot.recovery_attempts,
-            persons,
+            persons: snapshot
+                .persons
+                .into_iter()
+                .map(|(subject, record)| (subject, record.into_record()))
+                .collect(),
             memberships: snapshot.memberships,
             pair_reservations: snapshot.pair_reservations,
-            bindings,
+            bindings: snapshot
+                .bindings
+                .into_iter()
+                .map(|(id, record)| (id, record.into_record()))
+                .collect(),
             key_reservations: snapshot.key_reservations,
             issued_handles: snapshot.issued_handles,
             merges: snapshot.merges,
@@ -660,9 +718,9 @@ impl IdentityRegister {
             next_membership_ordinal: snapshot.next_membership_ordinal,
             next_binding_ordinal: snapshot.next_binding_ordinal,
             next_sequence: snapshot.next_sequence,
-            events: VecDeque::from(snapshot.events),
-            indexes,
-        })
+            events: snapshot.events,
+        }
+        .into_register()
     }
 }
 
@@ -981,52 +1039,14 @@ mod tests {
 
     #[test]
     fn a_restored_register_answers_every_indexed_lookup_like_the_live_one() {
-        let mut register = register();
-        let mut shown_codes = Vec::new();
-        for index in 0..24 {
-            let who = format!("person-{index:02}");
-            let (home, other) = if index % 2 == 0 {
-                (APP_A, APP_B)
-            } else {
-                (APP_B, APP_A)
-            };
-            let membership = settled_person(&mut register, &who, home, &format!("user-{index}"));
-            if index % 3 == 0 {
-                register
-                    .join_existing(&who, other, &format!("user-{index}-other"))
-                    .unwrap();
-            }
-            if index % 4 == 0 {
-                register
-                    .leave_as(&subject(&who), &application(home))
-                    .unwrap();
-                register.close_departure_as(&membership).unwrap();
-                register
-                    .join_existing(&who, home, &format!("user-{index}"))
-                    .unwrap();
-            }
-            if index % 5 == 0 {
-                let principal = oauth_login(&register, home, &format!("provider-{index}"));
-                register
-                    .link_as(&subject(&who), &application(home), &principal)
-                    .unwrap();
-            }
-            if index % 6 == 0 {
-                let cap = register.cap_for(
-                    &subject(&who),
-                    Some(&application(home)),
-                    SubjectSessionClass::Ordinary,
-                );
-                let material = codes(index as u8);
-                register
-                    .enroll_recovery_codes(&cap, &material, RECOVERY_BEGUN_AT)
-                    .unwrap();
-                shown_codes.push((material.expose_once(), cap.membership().unwrap().clone()));
-            }
-        }
+        let (register, shown_codes) = generated_register();
         let restored = restore_sealed_roundtrip(&register);
         assert_eq!(restored.indexes(), register.indexes());
-        for membership in register.memberships.values() {
+        for membership in register
+            .memberships
+            .sorted_iter()
+            .map(|(_, membership)| membership)
+        {
             let found = restored
                 .membership_by_handle(&membership.application, &membership.handle)
                 .unwrap();
@@ -1042,7 +1062,7 @@ mod tests {
                     .is_none()
             );
         }
-        for subject_id in register.persons.keys() {
+        for subject_id in register.persons.sorted_iter().map(|(subject, _)| subject) {
             let live: Vec<_> = register.memberships_of(subject_id).collect();
             let back: Vec<_> = restored.memberships_of(subject_id).collect();
             assert_eq!(live, back);
@@ -1402,5 +1422,28 @@ mod tests {
             assert_eq!(restored.seal(&signer).unwrap().snapshot, sealed.snapshot);
         }
         assert_whole_state_eq(&register, &restore_sealed_roundtrip(&register));
+    }
+
+    /// R8 phase 2a keeps the legacy sealed snapshot byte-identical. The digest, length and
+    /// signature were captured from this generator with the `BTreeMap`/`VecDeque` register
+    /// (commit `c9c5711`), before the collections became copy-on-write.
+    #[test]
+    fn legacy_seal_bytes_are_those_of_the_ordered_collections() {
+        use sha2::{Digest, Sha256};
+        let register = rich_register();
+        let (signer, verifying) = test_snapshot_authority();
+        let sealed = register.seal(&signer).unwrap();
+        assert_eq!(sealed.snapshot.len(), 199_910);
+        assert_eq!(
+            hex::encode(Sha256::digest(&sealed.snapshot)),
+            "dda8814298927eab465dcc4d67d1dab3f99d39b6951bd22e485df28e7f954996"
+        );
+        assert_eq!(
+            sealed.signature_hex,
+            "e5fe505a8b8ac68705fe703449dc1033890733f4e17c3b93bffd74ad6d22e37a\
+             4cdd446f3420f5cc255d0d36e49c996798d3a12057c4f869fdf039cb0b070d02"
+        );
+        let restored = IdentityRegister::restore_sealed(&sealed, &verifying).unwrap();
+        assert_eq!(restored.seal(&signer).unwrap().snapshot, sealed.snapshot);
     }
 }

@@ -695,7 +695,8 @@ pub(super) fn step_up_required(action: &'static str) -> IdentityError {
 pub(super) fn alice_binding(register: &IdentityRegister, membership: &MembershipId) -> BindingId {
     register
         .bindings
-        .values()
+        .sorted_iter()
+        .map(|(_, binding)| binding)
         .find(|binding| {
             &binding.membership_id == membership && binding.state == BindingState::Active
         })
@@ -783,6 +784,120 @@ pub(super) fn restore_signed_forgery(
         snapshot,
     };
     IdentityRegister::restore_sealed(&sealed, &verifying)
+}
+
+/// Shown recovery codes with the membership they recover.
+pub(super) type ShownCodes = Vec<(Vec<String>, MembershipId)>;
+
+/// Twenty-four people across both applications: second memberships, departures and rejoins,
+/// linked provider accounts and enrolled recovery-code sets.
+pub(super) fn generated_register() -> (RegisterHarness, ShownCodes) {
+    let mut register = register();
+    let mut shown_codes = Vec::new();
+    for index in 0..24 {
+        let who = format!("person-{index:02}");
+        let (home, other) = if index % 2 == 0 {
+            (APP_A, APP_B)
+        } else {
+            (APP_B, APP_A)
+        };
+        let membership = settled_person(&mut register, &who, home, &format!("user-{index}"));
+        if index % 3 == 0 {
+            register
+                .join_existing(&who, other, &format!("user-{index}-other"))
+                .unwrap();
+        }
+        if index % 4 == 0 {
+            register
+                .leave_as(&subject(&who), &application(home))
+                .unwrap();
+            register.close_departure_as(&membership).unwrap();
+            register
+                .join_existing(&who, home, &format!("user-{index}"))
+                .unwrap();
+        }
+        if index % 5 == 0 {
+            let principal = oauth_login(&register, home, &format!("provider-{index}"));
+            register
+                .link_as(&subject(&who), &application(home), &principal)
+                .unwrap();
+        }
+        if index % 6 == 0 {
+            let cap = register.cap_for(
+                &subject(&who),
+                Some(&application(home)),
+                SubjectSessionClass::Ordinary,
+            );
+            let material = codes(index as u8);
+            register
+                .enroll_recovery_codes(&cap, &material, RECOVERY_BEGUN_AT)
+                .unwrap();
+            shown_codes.push((material.expose_once(), cap.membership().unwrap().clone()));
+        }
+    }
+    (register, shown_codes)
+}
+
+/// [`generated_register`] plus one of every remaining stored entity: a provider route, an
+/// outstanding invitation, a merge with its split, a compromise and a begun recovery attempt.
+pub(super) fn rich_register() -> RegisterHarness {
+    let (mut register, shown_codes) = generated_register();
+    // The Ed25519 key only: the test RSA key is generated per process, so its modulus would
+    // make the sealed bytes differ between runs.
+    let mut route = tokens::route_config(APP_A, "primary");
+    route
+        .keys
+        .retain(|key| matches!(key, crate::provider_route::PinnedKey::Okp { .. }));
+    register
+        .register_provider_route(&registry(), &tenant_one(), route)
+        .unwrap();
+    let alice_a = settled_person(&mut register, "alice", APP_A, "user-1");
+    let (alice_b, _) = register.join_existing("alice", APP_B, "user-1b").unwrap();
+    let alias_b = settled_person(&mut register, "alias", APP_B, "user-2b");
+    register
+        .open_resolution_case(
+            &adjudicator(),
+            &subject("alias"),
+            case("case-merge"),
+            DuplicateRiskDecision::SuspectedDuplicate,
+            "identity-resolution-case-opened",
+        )
+        .unwrap();
+    merge(&mut register, BTreeSet::new());
+    register
+        .split_merge(
+            &adjudicator(),
+            SplitAuthorization {
+                case: case("case-split"),
+                merge_case: case("case-merge"),
+                assignments: BTreeMap::from([
+                    (
+                        alias_b,
+                        SplitAssignment::AssignTo {
+                            subject: subject("alias"),
+                        },
+                    ),
+                    (
+                        alice_b,
+                        SplitAssignment::RemainsWith {
+                            subject: subject("alice"),
+                        },
+                    ),
+                ]),
+            },
+        )
+        .unwrap();
+    register
+        .issue_invitation(&provisioner(), &alice_a, &secret(9), tokens::NOW)
+        .unwrap();
+    let (shown, _) = &shown_codes[0];
+    register
+        .record_compromise(&adjudicator(), &subject("person-00"), "account-takeover")
+        .unwrap();
+    register
+        .begin_recovery_with_code(&shown[0], RECOVERY_BEGUN_AT)
+        .unwrap();
+    register
 }
 
 pub(super) fn refused_with(result: Result<IdentityRegister, IdentityError>, fragment: &str) {

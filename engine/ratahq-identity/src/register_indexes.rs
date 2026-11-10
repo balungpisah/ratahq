@@ -7,9 +7,10 @@
 //! creation of a membership or binding and the installation or removal of a recovery-code set
 //! do.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use ratahq_engine::SubjectId;
+use ratahq_state::{CowMap, Depth};
 
 use crate::{
     domain::{BindingId, MembershipHandle, MembershipId},
@@ -17,23 +18,50 @@ use crate::{
     recovery::RecoveryCodeSet,
 };
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+// The inner sets stay ordered: commands walk a person's memberships and a membership's
+// bindings in id order, and that order decides the order their fence events are journalled.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct RegisterIndexes {
-    membership_by_handle: BTreeMap<MembershipHandle, MembershipId>,
-    memberships_of: BTreeMap<SubjectId, BTreeSet<MembershipId>>,
-    bindings_of: BTreeMap<MembershipId, BTreeSet<BindingId>>,
+    membership_by_handle: CowMap<MembershipHandle, MembershipId>,
+    memberships_of: CowMap<SubjectId, BTreeSet<MembershipId>>,
+    bindings_of: CowMap<MembershipId, BTreeSet<BindingId>>,
     /// Canonical key -> every binding ever created for it, terminal ones included.
-    bindings_by_key: BTreeMap<String, BTreeSet<BindingId>>,
-    recovery_lookup: BTreeMap<String, MembershipId>,
+    bindings_by_key: CowMap<String, BTreeSet<BindingId>>,
+    recovery_lookup: CowMap<String, MembershipId>,
+}
+
+impl Default for RegisterIndexes {
+    fn default() -> Self {
+        Self::with_depth(Depth::Three)
+    }
 }
 
 impl RegisterIndexes {
+    fn with_depth(depth: Depth) -> Self {
+        Self {
+            membership_by_handle: CowMap::with_depth(depth),
+            memberships_of: CowMap::with_depth(depth),
+            bindings_of: CowMap::with_depth(depth),
+            bindings_by_key: CowMap::with_depth(depth),
+            recovery_lookup: CowMap::with_depth(depth),
+        }
+    }
+
     pub(super) fn rebuild<'a>(
         memberships: impl IntoIterator<Item = &'a MembershipRecord>,
         bindings: impl IntoIterator<Item = &'a BindingRecord>,
         recovery_codes: impl IntoIterator<Item = &'a RecoveryCodeSet>,
     ) -> Self {
-        let mut indexes = Self::default();
+        Self::rebuild_at(Depth::Three, memberships, bindings, recovery_codes)
+    }
+
+    fn rebuild_at<'a>(
+        depth: Depth,
+        memberships: impl IntoIterator<Item = &'a MembershipRecord>,
+        bindings: impl IntoIterator<Item = &'a BindingRecord>,
+        recovery_codes: impl IntoIterator<Item = &'a RecoveryCodeSet>,
+    ) -> Self {
+        let mut indexes = Self::with_depth(depth);
         for membership in memberships {
             indexes.record_membership(membership);
         }
@@ -43,26 +71,33 @@ impl RegisterIndexes {
         for set in recovery_codes {
             indexes.record_recovery_codes(set);
         }
+        indexes.forget_touches();
         indexes
+    }
+
+    /// Indexes are derived, never written as rows: their touched keys are only dropped.
+    pub(super) fn forget_touches(&mut self) {
+        self.membership_by_handle.take_dirty();
+        self.memberships_of.take_dirty();
+        self.bindings_of.take_dirty();
+        self.bindings_by_key.take_dirty();
+        self.recovery_lookup.take_dirty();
     }
 
     pub(super) fn record_membership(&mut self, membership: &MembershipRecord) {
         self.membership_by_handle
             .insert(membership.handle.clone(), membership.membership_id.clone());
         self.memberships_of
-            .entry(membership.subject.clone())
-            .or_default()
+            .get_or_insert_with(membership.subject.clone(), BTreeSet::new)
             .insert(membership.membership_id.clone());
     }
 
     pub(super) fn record_binding(&mut self, binding: &BindingRecord) {
         self.bindings_of
-            .entry(binding.membership_id.clone())
-            .or_default()
+            .get_or_insert_with(binding.membership_id.clone(), BTreeSet::new)
             .insert(binding.binding_id.clone());
         self.bindings_by_key
-            .entry(binding.key.canonical())
-            .or_default()
+            .get_or_insert_with(binding.key.canonical(), BTreeSet::new)
             .insert(binding.binding_id.clone());
     }
 
@@ -122,10 +157,14 @@ impl super::IdentityRegister {
     /// Test-only: the live indexes equal a fresh rebuild from the records. Called after every
     /// journalled fact, so every command in the suite checks that its index updates are exact.
     pub(super) fn assert_indexes_match_a_rebuild(&self) {
-        let rebuilt = RegisterIndexes::rebuild(
-            self.memberships.values(),
-            self.bindings.values(),
-            self.recovery_codes.values(),
+        // Order-insensitive: every index is a map of sets keyed by the record. Equality is by
+        // content, so the copy is built at one level: a sparse three-level map allocates a
+        // directory node per entry, after every journalled fact of the suite.
+        let rebuilt = RegisterIndexes::rebuild_at(
+            Depth::One,
+            self.memberships.unordered_iter().map(|(_, record)| record),
+            self.bindings.unordered_iter().map(|(_, record)| record),
+            self.recovery_codes.unordered_iter().map(|(_, set)| set),
         );
         assert!(
             self.indexes == rebuilt,
@@ -135,5 +174,16 @@ impl super::IdentityRegister {
 
     pub(super) fn indexes(&self) -> &RegisterIndexes {
         &self.indexes
+    }
+}
+
+#[cfg(test)]
+impl RegisterIndexes {
+    pub(super) fn has_touches(&self) -> bool {
+        self.membership_by_handle.has_dirty()
+            || self.memberships_of.has_dirty()
+            || self.bindings_of.has_dirty()
+            || self.bindings_by_key.has_dirty()
+            || self.recovery_lookup.has_dirty()
     }
 }

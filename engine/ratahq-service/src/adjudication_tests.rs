@@ -230,7 +230,7 @@ async fn the_adjudication_scope_grants_the_adjudicator_role_and_each_case_write_
     // adjudicator client as the accountable actor. The role was never on the wire.
     let events = service.service().identity().events();
     assert_eq!(events.len(), events_before + 1);
-    let event = events.back().unwrap();
+    let event = events.last().unwrap();
     assert!(matches!(
         &event.kind,
         IdentityEventKind::ResolutionCaseOpened { case, state }
@@ -280,7 +280,7 @@ async fn the_adjudication_scope_grants_the_adjudicator_role_and_each_case_write_
         .unwrap();
     assert_eq!(closed.result.0.resolution, "settled");
     assert_eq!(closed.result.0.open_case, None);
-    let event = service.service().identity().events().back().unwrap();
+    let event = service.service().identity().events().last().unwrap();
     assert!(matches!(
         &event.kind,
         IdentityEventKind::ResolutionCaseClosed { case, state }
@@ -436,7 +436,7 @@ async fn canonicalize_adjudicates_only_a_provisional_person() {
         .unwrap();
     assert_eq!(canonical.result.0.disposition, "canonical");
     assert_eq!(canonical.result.0.case, None);
-    let event = service.service().identity().events().back().unwrap();
+    let event = service.service().identity().events().last().unwrap();
     assert!(matches!(
         &event.kind,
         IdentityEventKind::PersonDispositionChanged { before, after }
@@ -1346,7 +1346,7 @@ async fn compromise_suspends_every_membership_quarantines_bindings_and_journals_
         identity.membership(&membership).unwrap().state,
         ratahq_identity::MembershipState::Suspended
     );
-    let new_events: Vec<_> = identity.events().range(events_before..).collect();
+    let new_events: Vec<_> = identity.events().iter().skip(events_before).collect();
     assert!(new_events.iter().any(|event| matches!(
         &event.kind,
         IdentityEventKind::PersonControlChanged { after, .. } if after == "compromised"

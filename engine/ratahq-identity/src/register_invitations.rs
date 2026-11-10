@@ -53,10 +53,11 @@ impl IdentityRegister {
             let kept = |invitation: &InvitationRecord| {
                 invitation.expires_at > now && &invitation.membership != membership_id
             };
+            // Order-insensitive count.
             if register
                 .invitations
-                .values()
-                .filter(|invitation| kept(invitation))
+                .unordered_iter()
+                .filter(|(_, invitation)| kept(invitation))
                 .count()
                 >= MAX_OUTSTANDING_INVITATIONS
             {
@@ -182,9 +183,10 @@ impl IdentityRegister {
 
     /// Whether an outstanding, unexpired invitation exists for the membership.
     pub fn has_outstanding_invitation(&self, membership: &MembershipId, now: u64) -> bool {
-        self.invitations
-            .values()
-            .any(|invitation| &invitation.membership == membership && invitation.expires_at > now)
+        // Order-insensitive `any`.
+        self.invitations.unordered_iter().any(|(_, invitation)| {
+            &invitation.membership == membership && invitation.expires_at > now
+        })
     }
 }
 

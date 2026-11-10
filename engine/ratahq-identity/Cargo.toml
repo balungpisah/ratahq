@@ -23,6 +23,7 @@ ring = "0.17"
 ratahq-canonical.workspace = true
 ratahq-engine.workspace = true
 ratahq-identifiers.workspace = true
+ratahq-state.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -36,6 +37,11 @@ pretty_assertions.workspace = true
 # already in the lockfile. Production verification uses `ring`, not this crate.
 rand = "0.8"
 rsa = { version = "0.9", features = ["sha2"] }
+
+[[example]]
+name = "register_scale"
+# Subject capabilities come from the test-support mint; see the example's header.
+required-features = ["test-support"]
 
 [lints]
 workspace = true

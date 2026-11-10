@@ -1,6 +1,8 @@
 //! Person merge and erroneous-merge split for the identity register: the adjudicator's
 //! authorizations, the retained merge manifest, and the two commands.
 
+use std::collections::BTreeMap;
+
 use super::*;
 use crate::domain::ActorRef;
 
@@ -822,7 +824,7 @@ mod tests {
         register
             .record_dual_control_approval(&adjudicator(), approval, "second-review-concurs")
             .unwrap();
-        let event = register.events().back().unwrap();
+        let event = register.events().last().unwrap();
         assert_eq!(
             event.kind,
             IdentityEventKind::DualControlApproved {

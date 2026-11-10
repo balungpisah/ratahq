@@ -930,7 +930,8 @@ mod tests {
         let bob_membership = settled_person(&mut register, "bob", APP_A, "user-bob");
         let bob_binding = register
             .bindings
-            .values()
+            .sorted_iter()
+            .map(|(_, binding)| binding)
             .find(|binding| binding.membership_id == bob_membership)
             .unwrap()
             .binding_id
@@ -1838,7 +1839,8 @@ mod tests {
         register.close_departure(&departure, &membership).unwrap();
         let actions: Vec<_> = register
             .events()
-            .range(before..)
+            .iter()
+            .skip(before)
             .filter(|event| event.actor.role == IdentityActorRole::SubjectController)
             .collect();
         assert!(actions.len() >= 4, "{actions:?}");

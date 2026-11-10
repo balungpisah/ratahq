@@ -8,7 +8,8 @@
 //! application's one immutable owning tenant; an external principal or application account
 //! binds to exactly one canonical subject.
 //!
-//! Everything is deterministic (`BTreeMap`/`BTreeSet` ordering everywhere), fail-closed
+//! Everything is deterministic (every output, error choice and stored byte follows key order;
+//! the copy-on-write collections of `ratahq_state` say which iterations may not), fail-closed
 //! (missing, conflicting, or uncertain input refuses with a typed error and is never
 //! defaulted), and journalled (every accepted transition appends one
 //! [`event::IdentityEvent`] with a monotonic sequence, so a store adapter can persist the log
@@ -96,6 +97,8 @@
 //! exactly the set of repairs the merge records name, each named once; and that a recorded
 //! departure-fence cause sits only on a binding that fence revoked. The derived lookup
 //! indexes are rebuilt from the records, never read from the bytes.
+//! [`register::RegisterLoader`] runs the same checks over the register's rows, after
+//! deriving the reservation maps, the issued handles and the split set from the records.
 //!
 //! It is NOT a proof that the restored aggregate is semantically identical to the one that was
 //! written. It does not replay the event log against the state, does not verify that each
@@ -234,9 +237,10 @@ pub use provider_verify::{
 };
 pub use register::DualControlApproval;
 pub use register::{
-    CeremonyBranch, CeremonyRecord, CreateOrBindRequest, DuplicateRiskDecision, IdentityRegister,
-    MergeAuthorization, MergeBindingOutcome, MergeMembershipOutcome, MergeRecord, MergedBinding,
-    MergedMembership, ResolutionOutcome, SplitAssignment, SplitAuthorization,
+    CeremonyBranch, CeremonyRecord, CreateOrBindRequest, DuplicateRiskDecision, Events,
+    IDENTITY_COLLECTIONS, IdentityRegister, MergeAuthorization, MergeBindingOutcome,
+    MergeMembershipOutcome, MergeRecord, MergedBinding, MergedMembership, RegisterLoader,
+    ResolutionOutcome, RetainedEvents, SplitAssignment, SplitAuthorization,
     required_membership_roles,
 };
 pub use snapshot::{

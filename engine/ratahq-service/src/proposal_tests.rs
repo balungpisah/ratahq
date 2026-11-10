@@ -279,7 +279,8 @@ async fn two_adjudicators_merge_and_then_split_the_merge_under_dual_control() {
         .service()
         .identity()
         .events()
-        .range(events_before..)
+        .iter()
+        .skip(events_before)
         .collect();
     let approval = events
         .iter()

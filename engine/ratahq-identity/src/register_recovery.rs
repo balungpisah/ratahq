@@ -971,7 +971,8 @@ mod tests {
             .unwrap();
         let live: Vec<_> = register
             .bindings
-            .values()
+            .sorted_iter()
+            .map(|(_, binding)| binding)
             .filter(|binding| {
                 binding.membership_id == membership && binding.state == BindingState::Active
             })
@@ -1013,10 +1014,16 @@ mod tests {
                 "{code}"
             );
         }
-        assert_eq!(register.recovery_codes[&membership].generation, 1);
+        assert_eq!(
+            register.recovery_codes.get(&membership).unwrap().generation,
+            1
+        );
         // Re-enrolling replaces the set: the old codes stop working.
         let replaced = alice_enrols(&mut register, 2);
-        assert_eq!(register.recovery_codes[&membership].generation, 2);
+        assert_eq!(
+            register.recovery_codes.get(&membership).unwrap().generation,
+            2
+        );
         let mut probe = register.register.clone();
         assert_eq!(
             probe
@@ -1066,7 +1073,11 @@ mod tests {
         let alice = register.person(&subject("alice")).unwrap();
         assert_eq!(alice.control, ControlState::RecoveryHeld);
         assert_eq!(
-            register.recovery_attempts[&subject("alice")].quarantine_until,
+            register
+                .recovery_attempts
+                .get(&subject("alice"))
+                .unwrap()
+                .quarantine_until,
             AFTER_QUARANTINE
         );
         // The whole set is consumed: no other code of it works, nor the used one.
@@ -1135,7 +1146,10 @@ mod tests {
         let alice = register.person(&subject("alice")).unwrap();
         assert_eq!(alice.control, ControlState::Controlled);
         assert!(
-            register.recovery_attempts[&subject("alice")]
+            register
+                .recovery_attempts
+                .get(&subject("alice"))
+                .unwrap()
                 .contested_at
                 .is_some()
         );
@@ -1145,7 +1159,10 @@ mod tests {
         probe
             .transition_membership(
                 &policy(),
-                &register.recovery_attempts[&subject("alice")]
+                &register
+                    .recovery_attempts
+                    .get(&subject("alice"))
+                    .unwrap()
                     .membership
                     .clone(),
                 MembershipTransition::Restrict,
