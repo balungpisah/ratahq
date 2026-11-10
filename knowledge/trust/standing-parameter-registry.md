@@ -15,6 +15,8 @@ evidence_level: reasoned
 
 # Standing parameter registry
 
+> **Superseded for production, 2026-11-10.** The production-target disposition this card states as current (direct evidence/no propagation) was replaced on 2026-11-10 by the owner's written [live trust risk acceptance](live-trust-risk-acceptance-2026-11-10.md): RataHQ serves live trust opinions computed by [evidence-flow trust](evidence-flow-trust.md), a different method under governed releases. This registry is the parameter schema of `ContextualTypedLipschiTrust-Exp-1` only; the live method's parameter set is `TrustParameterSet` in `engine/ratahq-engine/src/trust/parameters.rs`.
+
 This registry is the complete parameter schema for **`ContextualTypedLipschiTrust-Exp-1`**. It supplies no production calibration. Direct evidence/no propagation is the only authorized production-target disposition, no implemented production surface is claimed, and all person-facing propagation configurations are unavailable.
 
 Every run binds one immutable signed `ParameterSetVersion` containing every applicable value, including an explicit `unset/refuse` or `not-applicable` state. Missing keys, wildcard defaults, environment values, library defaults, operator overrides and inheritance across mode/domain/proposition scopes invalidate the whole set. A selected value is a preregistered falsification input, not a safe value. Any change, rollback or renewal creates a signed successor and a new Phase-3 `DerivationSpecification`; no value changes mid-run.

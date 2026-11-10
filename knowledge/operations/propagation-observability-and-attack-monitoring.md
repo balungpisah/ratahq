@@ -15,6 +15,8 @@ evidence_level: reasoned
 
 # Propagation observability and attack monitoring
 
+> **Superseded for production, 2026-11-10.** The production-target disposition this card states as current (direct evidence/no propagation) was replaced on 2026-11-10 by the owner's written [live trust risk acceptance](../trust/live-trust-risk-acceptance-2026-11-10.md): RataHQ serves live trust opinions computed by [evidence-flow trust](../trust/evidence-flow-trust.md), a different method under governed releases. This contract still covers only that experiment; no monitoring contract for the live method is implemented.
+
 This contract applies only to offline and isolated-shadow evaluation of `ContextualTypedLipschiTrust-Exp-1`. The only authorized production-target disposition is direct evidence/no propagation; this card claims no implemented production surface. It defines measurements and safe reactions, not detector truth, implementation, numeric production thresholds, or authority to inspect protected linkage. An anomaly is a property of an evaluated run, graph slice, release, or telemetry surface. It is never automatically a fact about a person, alias, community, newcomer, pseudonymous participant, or marginalized group.
 
 ## Measurement record and denominator discipline

@@ -16,6 +16,8 @@ evidence_level: reasoned
 
 # Standing propagation offline oracle
 
+> **Superseded for production, 2026-11-10.** The production-target disposition this card states as current (direct evidence/no propagation) was replaced on 2026-11-10 by the owner's written [live trust risk acceptance](live-trust-risk-acceptance-2026-11-10.md): RataHQ serves live trust opinions computed by [evidence-flow trust](evidence-flow-trust.md), a different method under governed releases. The oracle's production doors stay closed; the live method does not run in the oracle, which serves as its independent cross-check.
+
 The isolated crate at `experiments/standing-propagation-oracle` is the first executable artifact for `ContextualTypedLipschiTrust-Exp-1`. It is an offline correctness oracle and structural falsification harness, not an application runtime or production library. It contains no HTTP server, worker runtime, database adapter, authoritative-state reader, deployment artifact, activation path, recipient output or person-facing integration.
 
 The executable accepts only visibly synthetic `internal-experiment` manifests. Common, recipient-relative and lawful-replay modes refuse before graph construction. Every successful artifact is labeled `quarantined-internal-experiment` with `production_authorized=false`. The only authorized production-target disposition remains direct evidence/no propagation.

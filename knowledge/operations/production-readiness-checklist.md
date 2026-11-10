@@ -14,6 +14,8 @@ evidence_level: reasoned
 
 # Production-readiness checklist
 
+> **2026-11-10.** The row "Architecture / propagation and rating enablement" below carries an applicability exception that expires at "propagation/rating launch" and whose compensating control is that "the engine ships no propagation rule". Live trust opinions ([evidence-flow trust](../trust/evidence-flow-trust.md)) launched on 2026-11-10 under the [live trust risk acceptance](../trust/live-trust-risk-acceptance-2026-11-10.md), so that exception has expired and its compensating control no longer holds. The row is left as recorded until the operator dispositions it again.
+
 This is the canonical production-readiness ledger, not a declaration that RataHQ is production-ready. The checklist structure is documented; every row remains `documented` until evidence from later architecture and implementation stages earns a higher state. **Documentation is not production readiness.**
 
 ## Completion semantics

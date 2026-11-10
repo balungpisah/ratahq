@@ -12,6 +12,7 @@ repository root to keep the top level clean — git history preserves the move.
 | [contextual-passport-v2-phase-5-design.md](contextual-passport-v2-phase-5-design.md) | 2026-09-02 | Phase 5 in-memory room-moderation projection; no person-facing score |
 | [internal-social-release-plan.md](internal-social-release-plan.md) | 2026-09 | Program contract for the two-channel Passport candidate |
 | [consumer-boundary-findings.md](consumer-boundary-findings.md) | 2026-09 | Scoped-gate timings and consumer-boundary findings from the contract work |
+| [2026-11-10-evidence-intake-and-live-trust.md](2026-11-10-evidence-intake-and-live-trust.md) | 2026-11-10 | Successor to the 2026-09-07 candidate-promotion decision: evidence routes and live trust opinions promoted on the owner's decision; EVIDENCE-UNBOUNDED-LIST still open |
 
 The root `PLAN.md` and `GATES.md` stay at top level: three checkers resolve
 them by path and dozens of dated records cite them there.

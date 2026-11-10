@@ -8,12 +8,14 @@ tags:
   - propagation
   - decision
 status: draft
-normative_stability: proposed
+normative_stability: superseded
 mechanism_maturity: candidate
 evidence_level: prior_art_supported
 ---
 
 # Standing propagation method selection
+
+> **Superseded for production, 2026-11-10.** The production-target disposition below (direct evidence/no propagation) was replaced by the owner's written [live trust risk acceptance](live-trust-risk-acceptance-2026-11-10.md); RataHQ serves live trust opinions computed by [evidence-flow trust](evidence-flow-trust.md). `ContextualTypedLipschiTrust-Exp-1` stays selected only for offline falsification, stays rejected by both campaigns, and did not go live. The decision below is kept as the record of what was selected on 2026-08-28.
 
 ## Decision
 

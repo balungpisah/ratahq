@@ -16,6 +16,8 @@ evidence_level: reasoned
 
 # First-party engine algorithm register
 
+> **2026-11-10.** The paragraph "The propagation rule (decided 2026-08-30): no propagation" under *Decided by the operator* is superseded by the [live trust risk acceptance](live-trust-risk-acceptance-2026-11-10.md), the new written risk-acceptance record that paragraph requires. Its "the engine ships no propagation rule" no longer holds: the engine's `trust` module computes [evidence-flow trust](evidence-flow-trust.md), served live under governed releases. The decided algorithms and accepted limitations above that paragraph are unchanged.
+
 ## Decision
 
 The research phase for a first-party ("Level A") engine is closed. The engine

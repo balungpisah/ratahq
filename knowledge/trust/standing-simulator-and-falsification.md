@@ -15,6 +15,8 @@ evidence_level: reasoned
 
 # Standing simulator and falsification
 
+> **Superseded for production, 2026-11-10.** The production-target disposition this card states as current (direct evidence/no propagation) was replaced on 2026-11-10 by the owner's written [live trust risk acceptance](live-trust-risk-acceptance-2026-11-10.md): RataHQ serves live trust opinions computed by [evidence-flow trust](evidence-flow-trust.md), a different method under governed releases. What this card says about `ContextualTypedLipschiTrust-Exp-1` is unchanged; that candidate stays an offline experiment, rejected, and did not go live.
+
 The simulator exists to reject unsafe or useless propagation. Its sole propagation candidate is `ContextualTypedLipschiTrust-Exp-1`; the only authorized production-target disposition is direct evidence/no propagation. Simulation, replay, convergence and a passing report do not authorize a person-facing output, production release, schema, service, dependency, threshold value, or claim that a synthetic attacker represents a real person.
 
 ## Frozen experiment and deterministic manifest

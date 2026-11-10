@@ -8,12 +8,14 @@ tags:
   - propagation
   - computation
 status: draft
-normative_stability: proposed
+normative_stability: superseded
 mechanism_maturity: candidate
 evidence_level: reasoned
 ---
 
 # Standing propagation computation contract
+
+> **Superseded for production, 2026-11-10.** This contract still defines the quarantined oracle's experiment. The calculation served live is a different one, [evidence-flow trust](evidence-flow-trust.md) (referral chain plus Beta posterior, not one standing mass), under the owner's written [live trust risk acceptance](live-trust-risk-acceptance-2026-11-10.md). Statements below that no implemented production surface is claimed apply to this method only.
 
 This card defines the exact semantic computation for **`ContextualTypedLipschiTrust-Exp-1`**. The method is selected only for preregistered offline simulation and non-person-affecting shadow falsification. The only authorized production-target disposition is direct evidence/no propagation; no implemented production surface is claimed. The formula is neither a production calibration nor a claim that clipping, convergence, or a source theorem makes propagation safe.
 

@@ -1,7 +1,8 @@
 # AGENTS.md — entry point for AI agents
 
 You are looking at **RataHQ**: a typed trust-ledger service — an Ed25519-keyed
-consumer API over append-only contribution records, backed by PostgreSQL,
+consumer API over append-only contribution records and platform-submitted
+evidence, with live per-area trust opinions, backed by PostgreSQL,
 shipped as a signed single-container release. If this file exists, every other
 doc you're about to read is authoritative *somewhere*; the problem is only
 knowing which ones you need. This is that map.
@@ -19,7 +20,8 @@ knowing which ones you need. This is that map.
 - Three personas, three surfaces:
   - **Authority operator** — runs RataHQ, decides registrations/lifecycle/disputes.
   - **Platform developer** — integrates a workload (claim submit, lifecycle,
-    projection, history). *This is the primary consumer.*
+    projection, history, evidence submit, trust opinion). *This is the primary
+    consumer.*
   - **End subject** — sees and contests their record via `contest_path`.
 
 ## Pick your path
@@ -56,11 +58,33 @@ knowing which ones you need. This is that map.
      credential bootstrap.
    - **Rust** — `engine/ratahq-consumer-client` (lib + `ratahq-consumer` CLI:
      `key generate`, `onboard`, `submit-typed-claim`, `submit-lifecycle-event`,
-     `get-passport-projection`, `get-history`, …).
+     `get-passport-projection`, `get-history`, `submit-evidence-record`,
+     `submit-evidence-transition`, `sign-evidence-record`, …).
    - **Anything else** — generate transport from `openapi.json`; the only
      hand-written part is ~30 lines of EdDSA assertion signing (see
      `GETTING-STARTED.md` Step 1).
-5. The browser shells are the interactive reference: `/workbench` (demo loop —
+5. **Submitting evidence** — `POST /api/v1/evidence/records` (seven record
+   kinds) and `/evidence/transitions` (seven lifecycle verbs), `trust-submit`
+   bearer, `Idempotency-Key` equal to the signed wire's own key. Sign the
+   canonical `content` bytes (README "Platform evidence intake" defines them)
+   with the client's registered Ed25519 workload key at its current key epoch;
+   every identifier starts `<application_id>:`. Clients: Rust
+   `ConsumerClient::submit_evidence_record` / `submit_evidence_transition`
+   (`sign_evidence_content`, `canonical_evidence_*_content`); Elixir
+   `Session.submit_evidence_record/2` / `submit_evidence_transition/2`.
+6. **Reading a trust opinion** — `POST /api/v1/passport/trust-opinion`
+   (`subject`, `context_id`, `view: community | personal`, `viewer` for
+   personal, the passport grant coordinates, `explain`); authorized like the
+   projection. No client function exists yet: call the route. At HEAD a
+   *release* — a governor-signed `ratahq-trust-release/1` (parameters, anchors,
+   optional verifiers, window) that the operator installs in the server configuration and that is
+   admitted at restart — is required per (application, context); without one
+   the answer is `200` with the abstention `release-unavailable`. Pending, not
+   in the code: built-in defaults with the platform as default anchor and
+   verifier (`docs/plans/2026-11-10-platform-trust-api.md` §4). Read
+   `abstentions` before any number: an abstention withholds values, it is not
+   a low value. Meaning: `knowledge/trust/evidence-flow-trust.md`.
+7. The browser shells are the interactive reference: `/workbench` (demo loop —
    bindings → compose → send → exchange), `/consumer` (real workload console —
    record / correct / inspect / reconcile journeys). Their JSON editors show
    the exact wire envelope.
@@ -78,7 +102,10 @@ knowing which ones you need. This is that map.
 
 1. `docs/architecture.md` then `engine/` — the Rust 2024 modular monolith
    (api, service, identity, tenancy, store, shell BFF, consumer client,
-   shared wire contract).
+   shared wire contract, canonical bytes, copy-on-write state, and the engine
+   with its `trust` and `beta` modules). The trust math is specified in
+   `docs/plans/2026-11-10-trust-math-v2.md`; `ratahq-cli trust --input <file>
+   [--exact] [--explain]` runs it offline on one self-contained request.
 2. `engine/ratahq-shell/README.md` for the BFF/console surfaces.
 3. `scripts/verify.sh` is the gate entry point.
 4. `knowledge/` is *why* a rule exists (OKF 0.2 bundle, index-linted); cite it,
@@ -98,8 +125,18 @@ knowing which ones you need. This is that map.
 - **Audit/gates/readiness-evidence and `docs/records/` are append-only.** Cite
   by date; do not rewrite. Prose pins exist — check file headers for status.
 - **`ratahq-cli` ≠ `ratahq-consumer`.** The first is the engine's offline
-  operator tool (manifests/rosters/scores); the second is the consumer client
+  operator tool (manifests/rosters/scores/`trust`); the second is the consumer client
   binary. Do not conflate them in docs or code.
+- **Never fabricate a trust release, anchors, verifiers or parameters.** They
+  are governance: a release is signed by the tenant's continuity governor and
+  installed by the operator. Never invent anchor handles or present a pending
+  default (`ratahq-trust-defaults/1`, platform handle) as existing.
+- **An abstention is not a low value.** Never render a withheld value as 0 or
+  as distrust; absent fields stay absent.
+- **A trust opinion is not a universal score.** It is one member, one context,
+  one view, with uncertainty and lineage; never present it as a person's
+  trustworthiness, and never merge it with the direct-evidence projection into
+  one number.
 - **Current state ≠ recorded state.** A `claim-submitted` row shows the state
   at commit; later lifecycle events may have changed it — the consoles render
   it as "… at commit" for a reason.

@@ -16,6 +16,8 @@ evidence_level: reasoned
 
 # Standing comparator readiness
 
+> **Superseded for production, 2026-11-10.** The production-target disposition this card states as current (direct evidence/no propagation) was replaced on 2026-11-10 by the owner's written [live trust risk acceptance](live-trust-risk-acceptance-2026-11-10.md): RataHQ serves live trust opinions computed by [evidence-flow trust](evidence-flow-trust.md), a different method under governed releases. What this card says about `ContextualTypedLipschiTrust-Exp-1` is unchanged; that candidate stays an offline experiment, rejected, and did not go live.
+
 Stage 14 closes the missing machinery exposed by [standing falsification pilot 1](standing-falsification-pilot-1.md). It does not find or validate an algorithm. The unchanged `ContextualTypedLipschiTrust-Exp-1` pair remains rejected, direct evidence/no propagation remains the only authorized production-target disposition, and no production surface exists.
 
 ## Executable comparison boundary

@@ -7,12 +7,14 @@ tags:
   - markov
   - propagation
 status: draft
-normative_stability: proposed
+normative_stability: superseded
 mechanism_maturity: candidate
 evidence_level: reasoned
 ---
 
 # Markov propagation hypothesis
+
+> **Superseded, 2026-11-10.** Neither this formula nor its Stage 11 successor is what RataHQ serves. The live calculation is [evidence-flow trust](evidence-flow-trust.md): a seed-rooted chain that carries referral weight only, followed by a Beta posterior over favourable and unfavourable evidence. It went live under the owner's written [live trust risk acceptance](live-trust-risk-acceptance-2026-11-10.md). The note and body below are kept as lineage.
 
 > **Historical candidate, superseded for current experimentation.** This card preserves the lineage and safety questions of the original Markov proposal. Stage 11 did not select this equation for production. It selected only [`ContextualTypedLipschiTrust-Exp-1`](standing-propagation-method-selection.md), whose exact positive-only clipped-restart computation is defined in the [standing propagation computation contract](standing-propagation-computation-contract.md), for preregistered offline and non-person-affecting shadow falsification. The only authorized production-target disposition is direct evidence/no propagation, no implemented production surface is claimed, and Common and recipient-relative propagation remain disabled. The [first cold-review reconciliation](../prior-art/standing-propagation-cold-review-reconciliation.md) preserves why the successor adds canonical principal/control budgeting, trace attribution, external mode scope and recipient-transition semantics without reviving this historical formula. The [renewed cold-review reconciliation](../prior-art/standing-propagation-renewed-cold-review-reconciliation.md) additionally requires typed semantic state to remain separate from principal/control budgeting and partitions every trace ledger into anchor-origin and depth-positive denominators.
 

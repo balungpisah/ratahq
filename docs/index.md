@@ -1,7 +1,8 @@
 # RataHQ documentation
 
 RataHQ is a typed trust-ledger service: an Ed25519-keyed consumer API over
-append-only contribution records, backed by PostgreSQL, shipped as a signed
+append-only contribution records and platform-submitted evidence, with live
+per-area trust opinions, backed by PostgreSQL, shipped as a signed
 single-container release. This wiki is the reading map — each page points at
 the authoritative file rather than duplicating it.
 
@@ -43,7 +44,8 @@ not a patched cryptographic library; remote CI and deployment are separate evide
 ## The repository map, once
 
 - [`engine/`](../engine/) — the Rust monolith (api, service, identity, tenancy, store,
-  shell BFF, consumer client, shared wire contract). All runtime behavior.
+  shell BFF, consumer client, shared wire contract, canonical bytes, copy-on-write state,
+  and the engine with its evidence-flow trust calculation). All runtime behavior.
 - [`api/`](../api/) — the versioned public contract: OpenAPI, schemas, fixtures, problem
   registry. The single source of truth for integrators.
 - [`sdk/`](../sdk/) — consumer client libraries (`elixir/` is the first-party Elixir client;

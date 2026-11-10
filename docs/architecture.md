@@ -16,12 +16,32 @@ boundaries:
 
 - `ratahq-identifiers` — the dependency-free canonical identifier byte grammar;
   domain crates retain their own identifier types and error vocabulary
+- `ratahq-canonical` — the one owner of canonical bytes: domain-separated
+  length-prefixed signing messages, strict lowercase hex and `sha256:` digest
+  strings; changing an output is a format change
+- `ratahq-state` — copy-on-write `CowMap` / `CowSet` (O(1) clone, per-key change
+  capture against a base copy) behind the identity register and the tenancy
+  registry ([authority-rows design](plans/2026-11-10-authority-rows-design.md) §2)
+- `ratahq-engine` — the first-party engine: exact roster, admission, pipeline,
+  attribution and revocation; `trust` (evidence-flow trust — signals, area graph,
+  referral chain, community and personal views, opinions, explanations, generic
+  over exact `Rational` and deterministic `Interval64`) and `beta` (certified
+  regularized incomplete Beta and its quantile). Specification:
+  [trust math v2](plans/2026-11-10-trust-math-v2.md); the concept is
+  [evidence-flow trust](../knowledge/trust/evidence-flow-trust.md)
+- `ratahq-cli` — the engine's offline file adapter (manifests, rosters, scores,
+  and `trust --input <file> [--exact] [--explain]`); it stores and publishes nothing
 - `ratahq-tenancy` — owns `TenantId`, `ApplicationId`, and `PolicyVersion`, plus
   the tenant/application registry every other crate consumes
 - `ratahq-identity` — the key register; every authenticated fact flows through
   here
 - `ratahq-service` `client_auth` — workload EdDSA assertion verification and the
   `rt1_` scoped bearer token it mints; there is no separate authentication crate
+- `ratahq-service` evidence and trust — `evidence_intake` (the one admission path
+  for the public evidence routes and the operator's `ratahq-api evidence`
+  commands), `evidence_persistence` (the durable, signed, journaled evidence
+  ledger), `trust_release` (governed `ratahq-trust-release/1`), `trust_evidence`
+  (ledger records → engine inputs) and `trust_opinion` (request, answer, cache)
 - `ratahq-api` — HTTP surface, typed `problem+json`, idempotency + replay
   enforcement, persistence wiring
 - `ratahq-contract` — the dependency-light wire contract: the closed problem
@@ -75,6 +95,18 @@ boundaries:
   transaction so status proofs need no service lock. Client authority also keeps
   `registration_approved_clients`, because archives expire while an
   approval-created client's origin must stay provable.
+  Authority as rows is in progress ([design](plans/2026-11-10-authority-rows-design.md)).
+  Migration `0009_authority_rows.sql` adds `authority_entities` and `authority_tokens`;
+  `ServiceStateStore::commit_authority` (head row, exact entity inserts/replaces/deletes
+  checked against the expected old row MAC, token rows, in the operation's serializable
+  transaction, no store-global journal append) and `authority_snapshot` (head and rows
+  from one snapshot) exist in both adapters with shared conformance suites, but nothing in
+  `ratahq-service` calls them: the sealed composite above is still the persisted authority.
+  The identity register and the tenancy registry hold their collections in `ratahq-state`
+  `CowMap`/`CowSet` and export rows (`rows`, `take_changes`, a loader), while their sealed
+  snapshots stay byte-identical; client authority and owner grants are not converted yet.
+  Identity keeps its event journal as a bounded retained window (16,384 newest events,
+  `MAX_RETAINED_IDENTITY_EVENTS`) sealed with the register; no command decides from it.
   The owning service holds identity, registry, client authority and owner grants as four
   copy-on-write `Arc` components. Writes and token exchanges remain serialized through the
   owned mutation path. Ordinary reads clone an immutable publication of the last
@@ -145,22 +177,75 @@ boundaries:
 - **Evidence isolation**: memory and PostgreSQL key records and lifecycle
   transitions by tenant. Reads, erasure, continuity rosters, and ledger rebuilds
   retain that tenant boundary; equal local IDs in different tenants are distinct.
-- **Authenticated derivation cuts**: reliability derivation and room moderation
-  share one `Arc`-backed cut per tenant in the contextual configuration. Every
-  lookup probes the gapless tenant journal high water; a changed revision rebuilds
-  and authenticates the cut, including its roster, before publication. An older
-  concurrent completion cannot replace a newer cached revision. Admission and
-  finalize authorization still run per request.
+- **Authenticated derivation cuts**: reliability derivation, room moderation and
+  trust opinions share one `Arc`-backed cut per tenant in the contextual
+  configuration (`open_authenticated_derivation_cut_cached` in
+  [`evidence_persistence.rs`](../engine/ratahq-service/src/evidence_persistence.rs)).
+  A lookup probes only the tenant journal head (`tenant_journal_head`: PostgreSQL
+  `MAX(tenant_sequence)`, one index descent, no gap check) and reuses the cut when the
+  head is unchanged. A changed head reopens the whole cut: it reads the tenant's complete
+  records, transitions, deliveries, journal witnesses and roster, revalidates and
+  re-verifies them, and accepts the cut only if the verified gapless high water
+  (`tenant_journal_high_water`: `COUNT(*)`/`MAX(tenant_sequence)` over the tenant
+  stream, [`journal.rs`](../engine/ratahq-store-postgres/src/journal.rs)) is equal
+  before and after. An older concurrent completion cannot replace a newer cached
+  revision. Admission and finalize authorization still run per request.
   Startup and sealed restore establish an empty cache; ordinary authority commits
   retain it. Entries have no TTL or eviction and remain until configuration
   replacement, while in-flight requests may retain older Arcs. Cooperative writes
   must advance the journal: same-revision out-of-band payload or key tampering is
-  not reauthenticated on a cache hit. PostgreSQL still performs its tenant-scoped
-  `COUNT(*)`/`MAX(tenant_sequence)` gap check on every lookup.
+  not reauthenticated on a cache hit. The full-tenant reopen is the open residual
+  EVIDENCE-UNBOUNDED-LIST ([decision record](records/2026-11-10-evidence-intake-and-live-trust.md)).
+- **Evidence intake**: `POST /api/v1/evidence/records` and `/transitions` and the
+  operator's `ratahq-api evidence admit|transition` all go through `EvidenceIntake`
+  ([`evidence_intake.rs`](../engine/ratahq-service/src/evidence_intake.rs)).
+  Authorization reads the published read authority; the write takes no service writer
+  lock and is not a sealed-state commit. Each tenant has one in-process
+  `DurableEvidenceLedger` handle behind an async mutex, opened lazily by a supervised task
+  that a departing request does not cancel; a handle poisoned by an uncertain store commit
+  is dropped and reopened from durable truth. A workload submission must be signed over
+  the canonical content bytes with the client's registered Ed25519 key at its current key
+  epoch, re-checked once the tenant's ledger is held; operator-configured trusted signers
+  serve only the offline tool. The ledger has its own delivery-key idempotency and one
+  atomic store write (row, delivery binding, tenant journal event). Before resyncing it
+  probes the MAX-only head; after a confirmed write it accepts its own sole journal delta
+  through one verified `COUNT(*)`/`MAX` probe, otherwise it rebuilds. Stored entries are
+  format `/3` and name the admitting authority (for a workload: client, key id, key epoch
+  and verifying key, inside the service MAC); older formats are refused by name.
+- **Trust serving**: `POST /api/v1/passport/trust-opinion` is prepared against the
+  published read authority exactly like the passport projection (owner-presentation
+  grant, admitted subject and viewer), computed without it, and released only after
+  reauthorization with fresh time; a release, anchor, verifier or decay bucket that changed
+  meanwhile answers `release-unavailable`
+  ([`persistence/trust.rs`](../engine/ratahq-service/src/persistence/trust.rs)). At HEAD
+  it requires a governed release `ratahq-trust-release/1` per (application, context):
+  parameters, anchors, optional verifiers and a window, signed by the tenant's continuity
+  governor (`ratahq-api trust-release sign`), installed in the runtime catalog's
+  `contextual_evidence.trust_releases`, admitted at start; a bad release refuses start, and
+  with none the answer is the abstention `release-unavailable`.
+  [`trust_evidence.rs`](../engine/ratahq-service/src/trust_evidence.rs) maps the cut's
+  own-application Active records in the context, from currently admitted sources only, to
+  engine inputs, with control from the continuity roster; only the release's verifiers
+  (outside the author's and subject's control groups) make resolutions count. One
+  `AreaGraph<Interval64>` per (tenant, application, context, release digest, decay
+  bucket, tenant journal head, non-admitted sources) is built in its own task on the trust
+  compute pool (two slots, separate from the passport pool; the tenant cut is opened
+  single-flight while holding a slot), single flight per key, in an LRU cache of
+  `trust_area_cache_entries` areas (default 8, at most 256); a newer bucket or head evicts
+  older entries of its scope. The community view's chain run is kept beside its graph and
+  up to 1,024 finished community opinions are memoized per entry; a personal view runs the
+  sparse chain from the viewer per request. Pending, not in the code: built-in defaults
+  `ratahq-trust-defaults/1` with the application's platform handle as default anchor and
+  verifier, and the release as an optional override
+  ([platform trust API](plans/2026-11-10-platform-trust-api.md) §4, §4a).
 
 ## Design vocabulary
 
 The conceptual layer lives in [`knowledge/architecture/`](../knowledge/architecture/)
 (typed claims, passport projections, standing/contribution semantics).
+The trust calculation served live is
+[evidence-flow trust](../knowledge/trust/evidence-flow-trust.md); the owner's written risk
+acceptance that put it live is
+[live trust risk acceptance](../knowledge/trust/live-trust-risk-acceptance-2026-11-10.md).
 [`docs/records/`](records/index.md) holds the frozen implementation-phase
 decisions that shaped it.

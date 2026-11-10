@@ -15,6 +15,8 @@ evidence_level: reasoned
 
 # Standing propagation stress scenarios
 
+> **Superseded for production, 2026-11-10.** The production-target disposition this card states as current (direct evidence/no propagation) was replaced on 2026-11-10 by the owner's written [live trust risk acceptance](live-trust-risk-acceptance-2026-11-10.md): RataHQ serves live trust opinions computed by [evidence-flow trust](evidence-flow-trust.md), a different method under governed releases. What this card says about `ContextualTypedLipschiTrust-Exp-1` is unchanged; that candidate stays an offline experiment, rejected, and did not go live.
+
 These scenarios apply to deterministic offline simulation and isolated shadow evaluation of `ContextualTypedLipschiTrust-Exp-1`. They are acceptance contracts, not evidence that a defense works. The only authorized production-target disposition is direct evidence/no propagation. Each scenario uses the measurement record, matched baselines and nonclaim actions in [propagation observability and attack monitoring](../operations/propagation-observability-and-attack-monitoring.md) and the deterministic program in [standing simulator and falsification](standing-simulator-and-falsification.md).
 
 In every scenario an anomaly may cap an already authorized influence class, add uncertainty, hold a release, trigger an aggregate investigation, force no propagation/unavailable, or disable an output class. It may never automatically create an adverse person fact, negative edge, identity link, guilt label, portable allegation, lower whole-person standing, or hidden reason. A structural test fails if its safe outcome depends on identifying a real attacker.

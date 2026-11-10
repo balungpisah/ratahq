@@ -16,6 +16,8 @@ evidence_level: reasoned
 
 # Standing anchor observability limit
 
+> **Superseded for production, 2026-11-10.** The production-target disposition this card states as current (direct evidence/no propagation) was replaced on 2026-11-10 by the owner's written [live trust risk acceptance](live-trust-risk-acceptance-2026-11-10.md): RataHQ serves live trust opinions computed by [evidence-flow trust](evidence-flow-trust.md), a different method under governed releases. This card's finding still holds for the live method: graph structure cannot establish anchor integrity, so anchors are governance and captured anchors give captured results.
+
 ## Decision
 
 Do not search for another graph formula to repair the captured-anchor failure. Preserve direct evidence/no propagation as the safe default. A future propagation candidate may use an anchor-assurance input only if that input is independently admissible, visible to the mechanism before execution, and tested as evidence rather than inferred from evaluator truth.
