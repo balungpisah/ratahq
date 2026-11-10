@@ -225,19 +225,18 @@ before the pass closes.
 
 | Wave | Scope | Status |
 | --- | --- | --- |
-| 1A-i | `ratahq-canonical` (R1) + engine/cli clean-up (R2 except executor) | done `5fb841b` |
+| 1A-i | `ratahq-canonical` (R1) + engine/cli clean-up (R2) | done `5fb841b` |
 | 1B | shell, consumer-client, contract additions, browser JS (R12) | done `5fb841b` |
-| 1A-ii(a) | trust math core: certified Beta quantile, `Scalar`/`Interval64`, clipped-restart chain, oracle cross-check (spec `2026-11-10-trust-math-v2.md` §5, §7, §8) | done `5fb841b` |
-| 1A-ii(b) | trust engine layer: signals, graph, last step, opinion, explanation, attack-bound tests, `ratahq-cli trust`, scaling (spec §3, §4, §6, §10) | done `2756523`; independent math review running |
-| 2A | identity + tenancy (R6, R7) | done `7c87ba7`; independent review running |
-| 2B | store + PostgreSQL internals and conformance (R9 non-surface part) | running |
-| 5 | platform evidence intake (R14; design `2026-11-10-platform-trust-api.md` §2) | next, after 2B |
-| 6 | live trust opinions: evidence→engine mapping, governed release, cache, route, contract, clients, end-to-end proof, knowledge card (R15; design §3–§5) | pending |
-| 7 | **scale**: authority as rows with change sets, keyed set digest, no population ceiling; measured capacity (R8, R9 surface part) — first item after the foundation | pending |
+| 1A-ii | trust math: certified quantile, chain, signals, graph, opinions, explanations, CLI | done `5fb841b`, `2756523`, `bb8c5f3` (independent math review: three attack bounds corrected) |
+| 2A | identity + tenancy (R6, R7) | done `7c87ba7`, `eb3b565` (independent review: legacy-state backfill added) |
+| 2B | store + PostgreSQL internals and conformance (R9 non-surface part) | done `f0a5b88` |
+| 5 | platform evidence intake (R14) | done `46d3333`, clients `6cdbe8a`; security-review fixes running (5c) |
+| 6 | live trust opinions (R15) with end-to-end proof | done `6ba8f3c`; independent review running |
+| 7 | **scale** (R8, design `2026-11-10-authority-rows-design.md`): phase 0 `c9c5711`, phase 1 `deff440` done; 2a identity and 2b tenancy on copy-on-write collections running; 2c client authority and owner grants, 3 integrity + shadow, 4 dual write, 5 flip, 6 deletion, 7 capacity measurement pending | in progress |
 | 3 | hardening: evidence ledger incremental authenticated view, paged store reads (R4, R5) | pending |
 | 4 | derivations and reliability arithmetic on the engine's certified quantile (R3) | pending |
 | 8 | service command skeleton (R10) + API (R11) | pending |
-| 9 | integration tests, gates, comments sweep, docs (R13) | pending |
+| 9 | integration tests, gates, comments sweep, docs, knowledge cards (R13) | pending |
 | 10 | full gate, independent review, re-survey until nothing worth fixing, push | pending |
 
 Order changed on the owner's instruction: foundation first (5, 6 and their end-to-end proof), then
@@ -260,3 +259,13 @@ hardening (3, 4, 7, 8, 9).
   step aggregates favourable and unfavourable evidence into a Beta posterior with a certified lower
   bound. Owner answers: both personal and community views; unfavourable evidence counts at the last
   step. The older executor plan (ExecutionArtifact producer) is dropped as surplus.
+- Foundation proven end to end (`6ba8f3c`): `process_proves_live_trust_opinions_match_an_independent_engine_run`
+  against the spawned binary and real PostgreSQL; `process-journey.sh` →
+  `PRODUCTION_CONSUMER_PROCESS_JOURNEY_OK` (five tests); `scripts/verify.sh` → `VERIFY_OK`.
+- Independent reviews so far: identity wave (changes requested → fixed `eb3b565`); trust math (no wrong
+  numbers; three attack bounds broken → corrected `bb8c5f3`); evidence intake (changes requested →
+  fix wave 5c); authority-rows cryptography (construction sound against the paper; seven must-fix
+  items adopted in the design, `d7d6d68`).
+- `ratahq-state` measured (release, 1,000,000 entries): clone 10–14 ns versus 77 ms for a deep copy;
+  clone + change one key + diff 3.0 µs.
+
