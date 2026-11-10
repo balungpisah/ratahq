@@ -100,16 +100,45 @@ Scope of the first release: one platform's own evidence (the requesting applicat
 other platforms of the same person enters later, discounted, through the owner-presented source
 grant that the passport projection already uses.
 
-## 4. Governed release
+## 4. Zero configuration by default (amended 2026-11-10, owner's instruction)
+
+The owner's rule: "the counting is Ratahq domain, the data feeding is platforms. so they can just
+directly use it without additional config." The first build required an operator-signed release in
+the server configuration and a restart before any answer; that is wrong for the product.
+
+- **RataHQ owns the counting rules.** A built-in default parameter set, versioned
+  (`ratahq-trust-defaults/1`), is used whenever no release is configured for the (application,
+  context). The lineage of every answer names the parameter digest and whether it is the default.
+- **The platform speaks as itself.** Every application has a reserved **platform handle**, derived
+  deterministically from its tenant and application ids — no provisioning step, no identity record
+  (it is not a person). A workload may name its own platform handle as the ACTOR of evidence it
+  submits (never as a subject, never another application's). Through it the platform states what it
+  knows first-hand: "this member completed these orders", "this member is staff", "this assessment
+  was confirmed by the outcome".
+- **Defaults for governance.** With no release: the only anchor is the application's platform handle
+  (one anchor group, quorum 1), and the only verifier is the platform handle. The community view is
+  therefore "what this platform knows and what the members it relies on say". A platform that never
+  speaks as itself gets, for the community view, the typed abstention `no-platform-attestation`
+  (nothing seeds it) — never a guess, and never a uniform seed over all accounts (that would hand
+  weight to fake accounts). The personal view needs no anchor and works from the first signal.
+- **In the engine's terms** the platform handle is a member with its own budget key and the budget
+  class of an independent principal; it is never a target and never appears as a referee's path
+  endpoint in an explanation other than as "the platform".
+- **A release stays possible and optional**: other anchors, verifiers or parameters for an
+  (application, context). Setting it without an operator and without a restart (a platform-facing
+  route) is a follow-up; the operator-signed catalog entry keeps working meanwhile.
+
+## 4a. Governed release (optional override)
 
 Trust is computed for an (application, area) only when the tenant's governor has signed a release:
 `ratahq-trust-release/1` — tenant, application, context id, the full `TrustParameterSet`, the anchor
 list (membership handle, anchor group, raw weight), the optional verifier list (membership handles
 whose resolutions count; the anchors when absent), effective and expiry times. It lives in the
 contextual evidence catalog beside the reliability parameter sets and room policies, is verified
-with the same governor keys, and is admitted at start. No release, an expired release, or an anchor
-that is not an active established member → the route answers with the typed abstention
-`release-unavailable`; nothing is computed with defaults.
+with the same governor keys, and is admitted at start. When a release IS configured and is expired, not yet
+effective, or names an anchor or verifier that is not an active established member, the route
+answers with the typed abstention `release-unavailable` (a broken override is not silently replaced
+by the defaults). When NO release is configured, the defaults of section 4 apply.
 
 ## 5. Serving opinions
 
