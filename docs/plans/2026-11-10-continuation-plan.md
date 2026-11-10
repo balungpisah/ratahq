@@ -353,3 +353,13 @@ trust cache and a cold open reads the whole tenant.
   (review item R3); it is fixed only on the unmerged branch `r8-4`.
 
 ## 7. Last gate and push
+
+- Full gate on `a73d349` (2026-11-10): `bash scripts/production-consumer/workspace-gate.sh` →
+  `PRODUCTION_CONSUMER_WORKSPACE_OK`, exit 0, 56 targets, 1,958 passed, 0 failed, 0 ignored.
+- The commits after `a73d349` on `main` change only files under `docs/plans/`.
+- Pushed to `origin/main` after that gate. `main` equals `origin/main`; the working tree is clean.
+- Branch `r8-4` is local only. It was not pushed, because its last commit is untested.
+- Journey gate last run on the merged tree of wave 6e (`372e3d7`): six named tests,
+  `PRODUCTION_CONSUMER_PROCESS_JOURNEY_OK`. The journey script was not run again after the R8
+  phase 3 merge; the full gate above ran `tests/production_consumer_process.rs` (7 passed, among
+  them the two live-trust proofs).

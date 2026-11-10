@@ -238,7 +238,8 @@ before the pass closes.
 | 2B | store + PostgreSQL internals and conformance (R9 non-surface part) | done `f0a5b88` |
 | 5 | platform evidence intake (R14) | done `46d3333`, clients `6cdbe8a`; security-review fixes `876ac2b` |
 | 6 | live trust opinions (R15) with end-to-end proof | done `6ba8f3c`; review fixes `6741f80`; zero configuration `35d83dc`, `372e3d7` |
-| 6f | member enrolment by the platform, claim by sign-in (design `2026-11-10-platform-trust-api.md` section 5a) | running on branch `w6f` |
+| 6f | member enrolment by the platform (design `2026-11-10-platform-trust-api.md` section 5a) | not built: design only, in `2026-11-10-continuation-plan.md` step A |
+| 6g | the person's claim by independent sign-in, account connection (section 5b) | not designed in detail; continuation plan step E |
 | 7 | **scale** (R8, design `2026-11-10-authority-rows-design.md`): phase 0 `c9c5711`, phase 1 `deff440`, 2a `a6a15d6`, 2b `68ce622`, 2c `ed40501`, 3 integrity + in-process shadow `2957b28` done (independent code review: no blocker or major; six minor items go into phase 4); 4 dual write paused on branch `r8-4` (one commit `dc136fd` plus uncommitted work in `.claude/worktrees/r8-4`), resumes after 6f; 5 flip, 6 deletion, 7 capacity measurement pending | in progress |
 | 3 | hardening: evidence ledger incremental authenticated view, paged store reads (R4, R5) | pending |
 | 4 | derivations and reliability arithmetic on the engine's certified quantile (R3) | pending |
@@ -313,3 +314,7 @@ hardening (3, 4, 7, 8, 9).
   `create_or_bind_from_login` had no production caller. Owner decision A recorded above; wave 6f
   builds `POST /api/v1/memberships`, `GET /api/v1/memberships/{handle}`, claim by sign-in and
   first-login creation. Account connection across platforms is step 2.
+- **Third full gate and push; session 1 closed (2026-11-10).** On `a73d349`: `workspace-gate.sh` →
+  `PRODUCTION_CONSUMER_WORKSPACE_OK`, 56 targets, 1,958 passed, 0 failed, 0 ignored. Pushed. Wave 6f
+  produced no code (design only); R8 phase 4 is saved untested on local branch `r8-4`
+  (`dc136fd`, `1e819dd`). The remaining work, in order, is in `2026-11-10-continuation-plan.md`.
