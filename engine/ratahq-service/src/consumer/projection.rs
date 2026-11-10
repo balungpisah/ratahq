@@ -253,7 +253,7 @@ impl ReadCore {
             {
                 return consumer_refusal(
                     "owner-presentation-refused",
-                    "an application-declared membership cannot be used as a cross-application source",
+                    "a source scope has no matching owner-presented grant",
                 );
             }
             // Claim rows cannot consent to cross-application selection: the source scope is

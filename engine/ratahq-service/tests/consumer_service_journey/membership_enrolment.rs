@@ -99,6 +99,62 @@ async fn membership_enrolment_replays_across_time_and_restart_without_new_identi
         })
     ));
     assert_eq!(service.revision(), revision);
+    let history = service
+        .read_authority_handle()
+        .consumer_business_history(
+            &consumer,
+            BusinessHistoryRequest {
+                kind: Some(BusinessEventKind::MembershipEnrolled),
+                ..BusinessHistoryRequest::default()
+            },
+            NOW + 2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(history.events.len(), 2);
+    let states: BTreeSet<_> = history
+        .events
+        .iter()
+        .map(|event| event.summary.state.as_deref())
+        .collect();
+    assert_eq!(
+        states,
+        BTreeSet::from([Some("created-unclaimed"), Some("existing-unclaimed")])
+    );
+    // A no-change enrolment receipt must remain exact even after the member leaves.
+    // The test-only subject capability performs the lifecycle change independently
+    // of any platform claim ceremony.
+    service
+        .commit(|owner| {
+            let application = ratahq_identity::ApplicationId::new(CONSUMER_APPLICATION)?;
+            let account = ratahq_identity::ApplicationUserId::new("account-one")?;
+            let subject = owner
+                .identity()
+                .account_membership(&application, &account)
+                .unwrap()
+                .subject
+                .clone();
+            let capability = owner.identity().test_subject_capability(
+                &subject,
+                Some(&application),
+                ratahq_identity::SubjectSessionClass::Ordinary,
+            )?;
+            let departure = owner.subject_leave_application(capability)?;
+            owner.subject_close_departure(&departure)
+        })
+        .await
+        .unwrap();
+    let revision = service.revision();
+    let after_departure = service
+        .enrol_member(
+            &consumer,
+            enrolment("enrol-existing", "account-one", NOW + 3),
+            NOW + 3,
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_departure.result_bytes, existing.result_bytes);
+    assert_eq!(service.revision(), revision);
 }
 
 #[tokio::test]
@@ -161,16 +217,81 @@ async fn assert_enrolled_source_refused(redeem_platform_invitation: bool) {
     let mut cross = projection_request_for(&caller_handle);
     cross.owner_presentation_grant_id = GRANT.to_owned();
     cross.sources = vec!["application-secondary".to_owned()];
+    let refused = service
+        .read_authority_handle()
+        .owner_presented_passport_projection(&caller, cross, || NOW)
+        .await
+        .unwrap_err();
     assert!(matches!(
-        service
-            .read_authority_handle()
-            .owner_presented_passport_projection(&caller, cross, || NOW)
-            .await,
-        Err(ServiceError::ConsumerRefused {
+        &refused,
+        ServiceError::ConsumerRefused {
             code: "owner-presentation-refused",
             ..
-        })
+        }
     ));
+
+    // The same workload, grants and read path admit an operator-established source.
+    // This control prevents a broken grant fixture from making the refusal pass.
+    let caller_control = provision_member(
+        &mut service,
+        "operator-control",
+        CONSUMER_APPLICATION,
+        TENANT,
+    )
+    .await;
+    let source_control = provision_member(
+        &mut service,
+        "operator-control",
+        "application-secondary",
+        TENANT,
+    )
+    .await;
+    const CONTROL_GRANT: &str = "grant-operator-control-0001";
+    standalone_grant(
+        &mut service,
+        &caller,
+        "caller-control-grant",
+        CONTROL_GRANT,
+        &caller_control,
+    )
+    .await;
+    standalone_grant(
+        &mut service,
+        &source,
+        "source-control-grant",
+        CONTROL_GRANT,
+        &source_control,
+    )
+    .await;
+    let mut control = projection_request_for(&caller_control);
+    control.owner_presentation_grant_id = CONTROL_GRANT.to_owned();
+    control.sources = vec!["application-secondary".to_owned()];
+    service
+        .read_authority_handle()
+        .owner_presented_passport_projection(&caller, control, || NOW)
+        .await
+        .unwrap();
+
+    let absent_source =
+        provision_member(&mut service, "absent-source", CONSUMER_APPLICATION, TENANT).await;
+    const ABSENT_GRANT: &str = "grant-absent-source-0001";
+    standalone_grant(
+        &mut service,
+        &caller,
+        "caller-absent-grant",
+        ABSENT_GRANT,
+        &absent_source,
+    )
+    .await;
+    let mut absent = projection_request_for(&absent_source);
+    absent.owner_presentation_grant_id = ABSENT_GRANT.to_owned();
+    absent.sources = vec!["application-secondary".to_owned()];
+    let absent = service
+        .read_authority_handle()
+        .owner_presented_passport_projection(&caller, absent, || NOW)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.to_string(), absent.to_string());
 }
 
 async fn redeem_platform_login(

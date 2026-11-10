@@ -318,3 +318,15 @@ hardening (3, 4, 7, 8, 9).
   `PRODUCTION_CONSUMER_WORKSPACE_OK`, 56 targets, 1,958 passed, 0 failed, 0 ignored. Pushed. Wave 6f
   produced no code (design only); R8 phase 4 is saved untested on local branch `r8-4`
   (`dc136fd`, `1e819dd`). The remaining work, in order, is in `2026-11-10-continuation-plan.md`.
+
+- **Step A review decisions (2026-11-11, integration still pending).** Historical application
+  declarations must survive unlink, merge and split without mapping an account to an unrelated
+  person; the operator is not an exception. Cross-application source refusals use the same detail
+  for absent, unconsented and application-declared members. New idempotency keys for an existing
+  account retain durable receipts: otherwise a retry after departure could create a new person
+  instead of replaying `created: false`. `membership-enrolled` records the completed command;
+  history state distinguishes `created-unclaimed` and `existing-unclaimed`, while the membership
+  response remains `unclaimed`. Exact replay emits no new event. Tests exercise replay after
+  restart and departure, source refusal before and after platform-provider invitation redemption,
+  an admitted operator-source control, and equal absent-source refusal text. This entry records
+  design and focused evidence only; it is not the step A merge or full-gate admission.

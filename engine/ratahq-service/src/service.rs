@@ -1978,7 +1978,7 @@ mod tests {
         assert!(
             matches!(
                 error,
-                ServiceError::PersistenceFailed { ref detail }
+                ServiceError::ConsumerRefused { code: "registration-capacity-exhausted", ref detail }
                     if detail.contains(&format!(
                         "({} bytes)",
                         crate::snapshot_capacity::OWNER_GRANT_PARTITION_BYTES
