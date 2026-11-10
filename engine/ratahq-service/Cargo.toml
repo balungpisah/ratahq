@@ -15,6 +15,7 @@ getrandom.workspace = true
 ratahq-contract.workspace = true
 ratahq-engine.workspace = true
 ratahq-identity.workspace = true
+ratahq-state.workspace = true
 ratahq-store.workspace = true
 ratahq-tenancy.workspace = true
 serde.workspace = true

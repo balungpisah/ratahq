@@ -6,8 +6,9 @@
 //! Its derived byte ledger tracks the exact canonical component length so capacity checks never
 //! re-serialize the grant maps.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use ratahq_state::{CowMap, Depth};
 use serde::{Deserialize, Serialize};
 
 use crate::client_auth::{
@@ -20,6 +21,10 @@ use crate::snapshot_capacity::{
 
 /// The only owner-grant state version restore accepts.
 const OWNER_GRANT_STATE_VERSION: u8 = 1;
+
+/// Grants one membership may hold in one application at once (lead decision 7), so one
+/// membership cannot exhaust its application's grants.
+pub const MAX_LIVE_OWNER_GRANTS_PER_MEMBERSHIP: usize = 64;
 
 /// Canonical bytes of the empty component. Every non-empty component adds its entry bytes
 /// plus one `,` separator per entry beyond the first in each map.
@@ -87,16 +92,18 @@ pub(crate) struct OwnerPresentationGrantQuery<'a> {
 #[serde(deny_unknown_fields)]
 pub struct OwnerGrantState {
     version: u8,
-    grants: BTreeMap<String, StoredOwnerPresentationGrant>,
-    consent_revisions: BTreeMap<String, u64>,
+    #[serde(deserialize_with = "crate::client_auth::cow::map_three")]
+    grants: CowMap<String, StoredOwnerPresentationGrant>,
+    #[serde(deserialize_with = "crate::client_auth::cow::map_three")]
+    consent_revisions: CowMap<String, u64>,
 }
 
 impl Default for OwnerGrantState {
     fn default() -> Self {
         Self {
             version: OWNER_GRANT_STATE_VERSION,
-            grants: BTreeMap::new(),
-            consent_revisions: BTreeMap::new(),
+            grants: CowMap::with_depth(Depth::Three),
+            consent_revisions: CowMap::with_depth(Depth::Three),
         }
     }
 }
@@ -174,11 +181,14 @@ impl OwnerGrantLedger {
     }
 }
 
-/// Owner-grant authority: the sealed state plus its derived byte ledger.
+/// Owner-grant authority: the sealed state plus what is derived from it — the byte ledger and
+/// the grant keys each membership holds, keyed like its consent revision
+/// (`{tenant}\u{1f}{application}\u{1f}{subject-handle}`). Neither is serialised or a row.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OwnerGrantAuthority {
     state: OwnerGrantState,
     ledger: OwnerGrantLedger,
+    memberships: CowMap<String, BTreeSet<String>>,
 }
 
 impl Default for OwnerGrantAuthority {
@@ -192,17 +202,67 @@ impl OwnerGrantAuthority {
         Self {
             state: OwnerGrantState::default(),
             ledger: OwnerGrantLedger::default(),
+            memberships: CowMap::with_depth(Depth::Three),
         }
     }
 
-    /// Restore a decoded component. Only version 1 restores; every retained byte must fit
-    /// the same scope, tenant and component quotas live admission enforces.
+    /// Every public mutating entry point runs through here. Each proves every refusal before
+    /// its first write; under test this is asserted, and so is that a successful command's
+    /// targeted change set equals the full row diff, its membership index a fresh rebuild, and
+    /// the row loader its restore (`owner_grants_rows`).
+    fn command<T>(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<T, ClientAuthError>,
+    ) -> Result<T, ClientAuthError> {
+        #[cfg(test)]
+        let before = self.clone();
+        let outcome = run(self);
+        // Index touches are never rows.
+        self.memberships.take_dirty();
+        #[cfg(test)]
+        self.assert_change_capture(&before, outcome.as_ref().err());
+        outcome
+    }
+
+    /// Restore a decoded component: the one validation path of the sealed restore and the row
+    /// loader. Only version 1 restores; every retained byte must fit the same scope, tenant
+    /// and component quotas live admission enforces; every grant's membership must have a
+    /// consent revision and hold at most [`MAX_LIVE_OWNER_GRANTS_PER_MEMBERSHIP`] grants.
     pub(crate) fn restore(state: OwnerGrantState) -> Result<Self, ClientAuthError> {
         if state.version != OWNER_GRANT_STATE_VERSION {
             return Err(ClientAuthError::UnsupportedStateVersion);
         }
         let ledger = owner_grant_state_ledger(&state)?;
-        Ok(Self { state, ledger })
+        let memberships = membership_index(&state);
+        // Order-insensitive: every violation refuses with the same error.
+        if memberships.unordered_iter().any(|(membership, grants)| {
+            grants.len() > MAX_LIVE_OWNER_GRANTS_PER_MEMBERSHIP
+                || !state.consent_revisions.contains_key(membership)
+        }) {
+            return Err(ClientAuthError::InvalidOperation);
+        }
+        Ok(Self {
+            state,
+            ledger,
+            memberships,
+        })
+    }
+
+    fn index_grant(&mut self, key: &str, grant: &StoredOwnerPresentationGrant) {
+        self.memberships
+            .get_or_insert_with(owner_grant_membership_key(grant), BTreeSet::new)
+            .insert(key.to_owned());
+    }
+
+    fn unindex_grant(&mut self, key: &str, grant: &StoredOwnerPresentationGrant) {
+        let membership = owner_grant_membership_key(grant);
+        let emptied = self.memberships.get_mut(&membership).is_some_and(|grants| {
+            grants.remove(key);
+            grants.is_empty()
+        });
+        if emptied {
+            self.memberships.remove(&membership);
+        }
     }
 
     /// The canonical sealed component bytes.
@@ -229,7 +289,8 @@ impl OwnerGrantAuthority {
     /// the stored tuple *and* identity binding is consent-neutral by construction and
     /// returns the current revision without advancing it.
     ///
-    /// New grants are byte-metered: the insert refuses, mutating nothing, when grant and
+    /// New grants are bounded: the insert refuses, mutating nothing, when the membership
+    /// already holds [`MAX_LIVE_OWNER_GRANTS_PER_MEMBERSHIP`] grants, or when grant and
     /// revision entries together would push their scope past
     /// [`MAX_OWNER_GRANT_APPLICATION_BYTES`], their tenant past
     /// [`MAX_OWNER_GRANT_TENANT_BYTES`], or the whole canonical component past
@@ -239,6 +300,16 @@ impl OwnerGrantAuthority {
     /// Returns the consent revision after the operation — the only value the caller may
     /// next offer as `expected_consent_revision` for this membership.
     pub(crate) fn insert_owner_presentation_grant(
+        &mut self,
+        grant: StoredOwnerPresentationGrant,
+        expected_consent_revision: u64,
+    ) -> Result<u64, ClientAuthError> {
+        self.command(|this| {
+            this.insert_owner_presentation_grant_now(grant, expected_consent_revision)
+        })
+    }
+
+    fn insert_owner_presentation_grant_now(
         &mut self,
         grant: StoredOwnerPresentationGrant,
         expected_consent_revision: u64,
@@ -274,6 +345,7 @@ impl OwnerGrantAuthority {
             grant_entry_added: Some(entry_bytes),
             grant_entry_removed: 0,
         })?;
+        self.index_grant(&key, &grant);
         self.state.grants.insert(key, grant);
         Ok(next_revision)
     }
@@ -282,6 +354,25 @@ impl OwnerGrantAuthority {
     /// Withdrawal is identity-free: it works on suspended or terminal-bound grants because
     /// revocation is never a term change.
     pub(crate) fn withdraw_owner_presentation_grant(
+        &mut self,
+        tenant_id: &str,
+        application_id: &str,
+        grant_id: &str,
+        subject: &str,
+        expected_consent_revision: u64,
+    ) -> Result<u64, ClientAuthError> {
+        self.command(|this| {
+            this.withdraw_owner_presentation_grant_now(
+                tenant_id,
+                application_id,
+                grant_id,
+                subject,
+                expected_consent_revision,
+            )
+        })
+    }
+
+    fn withdraw_owner_presentation_grant_now(
         &mut self,
         tenant_id: &str,
         application_id: &str,
@@ -307,7 +398,9 @@ impl OwnerGrantAuthority {
             grant_entry_added: None,
             grant_entry_removed: entry_bytes,
         })?;
-        self.state.grants.remove(&key);
+        if let Some(removed) = self.state.grants.remove(&key) {
+            self.unindex_grant(&key, &removed);
+        }
         Ok(next_revision)
     }
 
@@ -316,6 +409,16 @@ impl OwnerGrantAuthority {
     /// consent revision still applies, so a supersede replayed from a stale witness
     /// refuses rather than resurrecting superseded terms.
     pub(crate) fn supersede_owner_presentation_grant(
+        &mut self,
+        grant: StoredOwnerPresentationGrant,
+        expected_consent_revision: u64,
+    ) -> Result<u64, ClientAuthError> {
+        self.command(|this| {
+            this.supersede_owner_presentation_grant_now(grant, expected_consent_revision)
+        })
+    }
+
+    fn supersede_owner_presentation_grant_now(
         &mut self,
         grant: StoredOwnerPresentationGrant,
         expected_consent_revision: u64,
@@ -349,6 +452,27 @@ impl OwnerGrantAuthority {
     /// widen consent — so no re-admission is required; the revision still advances
     /// because effective consent changed.
     pub(crate) fn narrow_owner_presentation_grant(
+        &mut self,
+        tenant_id: &str,
+        application_id: &str,
+        grant_id: &str,
+        subject: &str,
+        period: (u64, u64),
+        expected_consent_revision: u64,
+    ) -> Result<u64, ClientAuthError> {
+        self.command(|this| {
+            this.narrow_owner_presentation_grant_now(
+                tenant_id,
+                application_id,
+                grant_id,
+                subject,
+                period,
+                expected_consent_revision,
+            )
+        })
+    }
+
+    fn narrow_owner_presentation_grant_now(
         &mut self,
         tenant_id: &str,
         application_id: &str,
@@ -419,16 +543,27 @@ impl OwnerGrantAuthority {
         application_id: &str,
         subject: &str,
     ) -> Result<usize, ClientAuthError> {
+        self.command(|this| {
+            this.reclaim_owner_grants_for_membership_now(tenant_id, application_id, subject)
+        })
+    }
+
+    fn reclaim_owner_grants_for_membership_now(
+        &mut self,
+        tenant_id: &str,
+        application_id: &str,
+        subject: &str,
+    ) -> Result<usize, ClientAuthError> {
         let scope_key = owner_grant_scope_key(tenant_id, application_id);
         let revision_key = owner_grant_consent_key(tenant_id, application_id, subject);
         let mut removals: Vec<(String, usize)> = Vec::new();
-        for (key, grant) in &self.state.grants {
-            if grant.tenant_id == tenant_id
-                && grant.application_id == application_id
-                && grant.subject == subject
-            {
-                removals.push((key.clone(), owner_grant_entry_bytes(key, grant)?));
-            }
+        for key in self.memberships.get(&revision_key).into_iter().flatten() {
+            let grant = self
+                .state
+                .grants
+                .get(key)
+                .ok_or(ClientAuthError::InvalidOperation)?;
+            removals.push((key.clone(), owner_grant_entry_bytes(key, grant)?));
         }
         let revision_entry = self
             .state
@@ -480,6 +615,7 @@ impl OwnerGrantAuthority {
         for (key, _) in &removals {
             self.state.grants.remove(key);
         }
+        self.memberships.remove(&revision_key);
         if revision_entry.is_some() {
             self.state.consent_revisions.remove(&revision_key);
         }
@@ -549,6 +685,15 @@ impl OwnerGrantAuthority {
         let current = current_entry.unwrap_or(0);
         if delta.expected_consent_revision != current {
             return Err(ClientAuthError::OwnerGrantStale);
+        }
+        if delta.grant_entry_added.is_some()
+            && delta.grant_entry_removed == 0
+            && self
+                .memberships
+                .get(&revision_key)
+                .is_some_and(|grants| grants.len() >= MAX_LIVE_OWNER_GRANTS_PER_MEMBERSHIP)
+        {
+            return Err(ClientAuthError::OwnerGrantCapacity);
         }
         let next_revision = current
             .checked_add(1)
@@ -679,6 +824,24 @@ fn owner_grant_key(grant: &StoredOwnerPresentationGrant) -> String {
     )
 }
 
+/// The consent-revision key of the membership a grant belongs to.
+fn owner_grant_membership_key(grant: &StoredOwnerPresentationGrant) -> String {
+    owner_grant_consent_key(&grant.tenant_id, &grant.application_id, &grant.subject)
+}
+
+/// Each membership's grant keys, from the grants alone.
+fn membership_index(state: &OwnerGrantState) -> CowMap<String, BTreeSet<String>> {
+    let mut memberships: CowMap<String, BTreeSet<String>> = CowMap::with_depth(Depth::Three);
+    // Order-insensitive fold: a set per membership.
+    for (key, grant) in state.grants.unordered_iter() {
+        memberships
+            .get_or_insert_with(owner_grant_membership_key(grant), BTreeSet::new)
+            .insert(key.clone());
+    }
+    memberships.take_dirty();
+    memberships
+}
+
 fn owner_grant_scope_key(tenant_id: &str, application_id: &str) -> String {
     format!("{tenant_id}\u{1f}{application_id}")
 }
@@ -740,7 +903,8 @@ fn owner_grant_state_ledger(state: &OwnerGrantState) -> Result<OwnerGrantLedger,
     let mut ledger = OwnerGrantLedger::default();
     let grant_bytes = charge_restored_grants(&mut ledger, &state.grants)?;
     let mut revision_bytes = 0_usize;
-    for (key, revision) in &state.consent_revisions {
+    // Order-insensitive: sums, and every malformed entry refuses with the same error.
+    for (key, revision) in state.consent_revisions.unordered_iter() {
         let Some((tenant_id, application_id, subject)) = parse_owner_grant_consent_key(key) else {
             return Err(ClientAuthError::InvalidOperation);
         };
@@ -799,10 +963,11 @@ fn owner_grant_entry_bytes(
 /// else is a corrupt or foreign state.
 fn charge_restored_grants(
     ledger: &mut OwnerGrantLedger,
-    grants: &BTreeMap<String, StoredOwnerPresentationGrant>,
+    grants: &CowMap<String, StoredOwnerPresentationGrant>,
 ) -> Result<usize, ClientAuthError> {
     let mut grant_bytes = 0_usize;
-    for (key, grant) in grants {
+    // Order-insensitive: sums, and every malformed grant refuses with the same error.
+    for (key, grant) in grants.unordered_iter() {
         if *key != owner_grant_key(grant) {
             return Err(ClientAuthError::InvalidOperation);
         }
@@ -1027,8 +1192,13 @@ mod owner_grant_isolation_tests {
     fn restore_accepts_only_current_grant_keys_at_the_current_version() {
         let grant_id = "grant-0000000000000001";
         let stored = grant("application-a", grant_id, "recipient");
+        // Admission records the membership's consent revision with its first grant.
         let current_state = |key: String, grant: StoredOwnerPresentationGrant| {
             let mut state = OwnerGrantState::default();
+            state.consent_revisions.insert(
+                owner_grant_consent_key(&grant.tenant_id, &grant.application_id, &grant.subject),
+                1,
+            );
             state.grants.insert(key, grant);
             state
         };
@@ -1295,3 +1465,11 @@ mod owner_grant_isolation_tests {
         assert_eq!(authority.ledger, OwnerGrantLedger::default());
     }
 }
+
+#[cfg(test)]
+#[path = "owner_grants_rows_tests.rs"]
+mod rows_tests;
+
+#[path = "owner_grants_rows.rs"]
+mod rows;
+pub use rows::{CONSENT_REVISION_ROWS, GRANT_ROWS, OwnerGrantLoader};

@@ -304,6 +304,9 @@ pub(crate) fn initial_management_authority() -> InitialManagementAuthority {
             replay_horizon_seconds: 610,
             max_assertion_replays: 10_000,
             max_tokens: 1_024,
+            max_live_assertions_per_client:
+                crate::client_auth::DEFAULT_MAX_LIVE_ASSERTIONS_PER_CLIENT,
+            max_live_tokens_per_client: crate::client_auth::DEFAULT_MAX_LIVE_TOKENS_PER_CLIENT,
         },
     }
 }

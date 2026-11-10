@@ -295,6 +295,10 @@ fn initial_authority() -> InitialManagementAuthority {
             replay_horizon_seconds: 610,
             max_assertion_replays: 128,
             max_tokens: 128,
+            max_live_assertions_per_client:
+                ratahq_service::client_auth::DEFAULT_MAX_LIVE_ASSERTIONS_PER_CLIENT,
+            max_live_tokens_per_client:
+                ratahq_service::client_auth::DEFAULT_MAX_LIVE_TOKENS_PER_CLIENT,
         },
     }
 }
@@ -1374,23 +1378,31 @@ async fn cross_tenant_replay_and_management_refuse_without_mutation() {
     .await;
 }
 
-fn share_policy(max_assertion_replays: usize, max_tokens: usize) -> RetentionPolicy {
+/// Per-client bounds, with global guards far above them, so every refusal below is a client's
+/// own bound.
+fn share_policy(
+    max_live_assertions_per_client: usize,
+    max_live_tokens_per_client: usize,
+) -> RetentionPolicy {
     RetentionPolicy {
         idempotency_max_age_seconds: 600,
         idempotency_max_future_skew_seconds: 10,
         replay_horizon_seconds: 610,
-        max_assertion_replays,
-        max_tokens,
+        max_assertion_replays: 128,
+        max_tokens: 128,
+        max_live_assertions_per_client,
+        max_live_tokens_per_client,
     }
 }
 
 #[tokio::test]
 async fn per_client_retention_shares_survive_restart_and_isolate_noisy_neighbors() {
-    // Assertion replays: A exhausts its two-entry share; B retains both of its entries across
-    // restart. Token capacity is deliberately larger so the refusal names assertion capacity.
+    // Assertion replays: A exhausts its own two-entry bound; B retains both of its entries
+    // across restart, where the counts are rebuilt from the restored entries. The token bound
+    // is deliberately larger so the refusal names assertion capacity.
     let assertion_store = InMemoryStore::new();
     let mut assertions =
-        initialized_two_tenants(assertion_store.clone(), share_policy(6, 9), 104).await;
+        initialized_two_tenants(assertion_store.clone(), share_policy(2, 3), 104).await;
     for (jti, entropy) in [
         ("assertion-share-a-one", 105),
         ("assertion-share-a-two", 106),
@@ -1449,10 +1461,10 @@ async fn per_client_retention_shares_survive_restart_and_isolate_noisy_neighbors
     )
     .await;
 
-    // Tokens: replay capacity is deliberately larger so A's third exact authentication reaches
-    // and is refused by its two-token share; B remains issuable before and after restart.
+    // Tokens: the replay bound is deliberately larger so A's third exact authentication reaches
+    // and is refused by its own two-token bound; B remains issuable before and after restart.
     let token_store = InMemoryStore::new();
-    let mut tokens = initialized_two_tenants(token_store.clone(), share_policy(9, 6), 110).await;
+    let mut tokens = initialized_two_tenants(token_store.clone(), share_policy(3, 2), 110).await;
     for (jti, entropy) in [("token-share-a-one", 111), ("token-share-a-two", 112)] {
         token(
             &mut tokens,

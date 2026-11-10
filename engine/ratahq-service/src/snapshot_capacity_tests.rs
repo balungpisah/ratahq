@@ -200,13 +200,20 @@ async fn ordinary_authority_and_grants_use_independent_budgets_through_commit_an
                 .cloned()
                 .unwrap();
             // Populate the owner-grant component inside this same staged candidate, without
-            // pretending one service command can publish multiple operation receipts.
+            // pretending one service command can publish multiple operation receipts. One
+            // membership holds at most `MAX_LIVE_OWNER_GRANTS_PER_MEMBERSHIP` grants, so the
+            // rest go to further holders.
+            let per_membership = crate::owner_grants::MAX_LIVE_OWNER_GRANTS_PER_MEMBERSHIP;
             for index in 1..200 {
                 let mut grant = template.clone();
                 grant.grant_id = format!("mixed_capacity_grant_{index:06}");
+                let holder = index / per_membership;
+                if holder > 0 {
+                    grant.subject = format!("mixed-capacity-holder-{holder:02}");
+                }
                 owner
                     .owner_grants_mut()
-                    .insert_owner_presentation_grant(grant, index)?;
+                    .insert_owner_presentation_grant(grant, (index % per_membership) as u64)?;
             }
             let owner_bytes = owner.core.owner_grants().serialized_len();
             // Identity + registry + client authority: the four-component total minus the
@@ -237,6 +244,20 @@ async fn ordinary_authority_and_grants_use_independent_budgets_through_commit_an
         .unwrap();
     service.commit(|_| Ok(())).await.unwrap();
     let restored = PersistedService::start(config(), store).await.unwrap();
+    let per_membership = crate::owner_grants::MAX_LIVE_OWNER_GRANTS_PER_MEMBERSHIP;
+    let (grant, revision) = restored
+        .service()
+        .core
+        .owner_grants()
+        .inspect_owner_presentation_grant(
+            "tenant-management",
+            CONSUMER_APPLICATION,
+            &format!("mixed_capacity_grant_{:06}", per_membership - 1),
+            &member.handle,
+        );
+    assert_eq!(revision, per_membership as u64);
+    assert_eq!(grant.unwrap().recipient, "r".repeat(512));
+    let last_holder = format!("mixed-capacity-holder-{:02}", 199 / per_membership);
     let (grant, revision) = restored
         .service()
         .core
@@ -245,9 +266,9 @@ async fn ordinary_authority_and_grants_use_independent_budgets_through_commit_an
             "tenant-management",
             CONSUMER_APPLICATION,
             "mixed_capacity_grant_000199",
-            &member.handle,
+            &last_holder,
         );
-    assert_eq!(revision, 200);
+    assert_eq!(revision, (199 % per_membership + 1) as u64);
     assert_eq!(grant.unwrap().recipient, "r".repeat(512));
 }
 

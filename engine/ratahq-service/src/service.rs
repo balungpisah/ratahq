@@ -17,7 +17,7 @@ use ratahq_identity::{
 };
 
 use crate::{
-    client_auth::{ClientAuthAuthority, ClientAuthState},
+    client_auth::ClientAuthAuthority,
     custody::{ConsumerHistoryCursorMac, CustodyMaterial, ServiceCustody},
     error::ServiceError,
     owner_grants::{OwnerGrantAuthority, OwnerGrantState},
@@ -1444,10 +1444,8 @@ fn decode_registry(
 mod write_path_profile;
 
 fn restore_client_authority(bytes: &[u8]) -> Result<ClientAuthAuthority, ServiceError> {
-    let state: ClientAuthState =
-        serde_json::from_slice(bytes).map_err(|error| ServiceError::StartRefused {
-            detail: format!("the bound client authority did not decode: {error}"),
-        })?;
+    let state = ClientAuthAuthority::decode_sealed_state(bytes)
+        .map_err(|detail| ServiceError::StartRefused { detail })?;
     Ok(ClientAuthAuthority::restore(state)?)
 }
 

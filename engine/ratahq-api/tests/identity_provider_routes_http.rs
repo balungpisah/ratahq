@@ -310,6 +310,10 @@ fn initial_authority(at: u64) -> InitialManagementAuthority {
             replay_horizon_seconds: 610,
             max_assertion_replays: 128,
             max_tokens: 128,
+            max_live_assertions_per_client:
+                ratahq_service::client_auth::DEFAULT_MAX_LIVE_ASSERTIONS_PER_CLIENT,
+            max_live_tokens_per_client:
+                ratahq_service::client_auth::DEFAULT_MAX_LIVE_TOKENS_PER_CLIENT,
         },
     }
 }

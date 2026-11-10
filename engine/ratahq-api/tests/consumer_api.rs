@@ -307,6 +307,10 @@ fn initial_authority(at: u64) -> InitialManagementAuthority {
             replay_horizon_seconds: 610,
             max_assertion_replays: 128,
             max_tokens: 128,
+            max_live_assertions_per_client:
+                ratahq_service::client_auth::DEFAULT_MAX_LIVE_ASSERTIONS_PER_CLIENT,
+            max_live_tokens_per_client:
+                ratahq_service::client_auth::DEFAULT_MAX_LIVE_TOKENS_PER_CLIENT,
         },
     }
 }
@@ -1133,7 +1137,6 @@ fn problem_vocabulary_keeps_private_client_reasons_opaque() {
         ClientAuthError::UnknownClient,
         ClientAuthError::ClientDisabled,
         ClientAuthError::InvalidToken,
-        ClientAuthError::TokenRevoked,
         ClientAuthError::TokenExpired,
         ClientAuthError::ContextMismatch,
         ClientAuthError::UnsupportedStateVersion,
