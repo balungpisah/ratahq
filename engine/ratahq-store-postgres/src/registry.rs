@@ -1,28 +1,19 @@
-//! Rosters, continuity rosters, observation snapshots, manifests, and artifacts.
+//! Rosters, observation snapshots, manifests, artifacts and the store-global journal.
 
 use crate::PostgresStore;
 use crate::journal::append_journal;
-use crate::rows::{
-    from_json, now_unix_seconds, read_failed, revision_for_row, revision_from_row, to_json,
-    verify_bytes_digest, verify_content_digest,
-};
+use crate::rows::{from_json, now_unix_seconds, read_failed, to_json, verify_content_digest};
 use crate::transaction::AttemptError;
 use ratahq_engine::{
     ExecutionArtifact, FirstPartyControlRoster, MechanismManifest, ObservationSnapshot,
     OperatorPrincipal,
 };
-use ratahq_store::{
-    SealedContinuityRoster, SnapshotRevision, StoreError, StoreEvent, StoredContinuityRoster,
-    bytes_sha256, check_continuity_roster, content_sha256,
-};
+use ratahq_store::{EngineArtifactStore, JournalRecord, StoreError, StoreEvent, content_sha256};
 use serde_json::Value;
 use sqlx::Row;
 
-impl PostgresStore {
-    pub(crate) async fn put_roster_impl(
-        &self,
-        roster: &FirstPartyControlRoster,
-    ) -> Result<(), StoreError> {
+impl EngineArtifactStore for PostgresStore {
+    async fn put_roster(&self, roster: &FirstPartyControlRoster) -> Result<(), StoreError> {
         let operator = roster.operator_principal.to_string();
         let digest = content_sha256(roster)?;
         let content = to_json(roster)?;
@@ -59,7 +50,7 @@ impl PostgresStore {
         .await
     }
 
-    pub(crate) async fn get_roster_impl(
+    async fn get_roster(
         &self,
         operator: &OperatorPrincipal,
     ) -> Result<Option<FirstPartyControlRoster>, StoreError> {
@@ -80,10 +71,7 @@ impl PostgresStore {
         Ok(Some(roster))
     }
 
-    pub(crate) async fn put_snapshot_impl(
-        &self,
-        snapshot: &ObservationSnapshot,
-    ) -> Result<(), StoreError> {
+    async fn put_snapshot(&self, snapshot: &ObservationSnapshot) -> Result<(), StoreError> {
         snapshot
             .validate_structure()
             .map_err(|error| StoreError::RecordRefused {
@@ -145,7 +133,7 @@ impl PostgresStore {
         .await
     }
 
-    pub(crate) async fn get_snapshot_impl(
+    async fn get_snapshot(
         &self,
         consumer_id: &str,
         snapshot_epoch: &str,
@@ -169,10 +157,7 @@ impl PostgresStore {
         Ok(Some(snapshot))
     }
 
-    pub(crate) async fn put_manifest_impl(
-        &self,
-        manifest: &MechanismManifest,
-    ) -> Result<(), StoreError> {
+    async fn put_manifest(&self, manifest: &MechanismManifest) -> Result<(), StoreError> {
         // Refused before storage: the store persists only what the engine itself accepts.
         manifest
             .verify_digest()
@@ -232,7 +217,7 @@ impl PostgresStore {
         .await
     }
 
-    pub(crate) async fn get_manifest_impl(
+    async fn get_manifest(
         &self,
         mechanism_sha256: &str,
     ) -> Result<Option<MechanismManifest>, StoreError> {
@@ -264,10 +249,7 @@ impl PostgresStore {
         Ok(Some(manifest))
     }
 
-    pub(crate) async fn put_artifact_impl(
-        &self,
-        artifact: &ExecutionArtifact,
-    ) -> Result<String, StoreError> {
+    async fn put_artifact(&self, artifact: &ExecutionArtifact) -> Result<String, StoreError> {
         // Refused before storage, same rule as manifests.
         artifact
             .validate()
@@ -355,7 +337,7 @@ impl PostgresStore {
         .await
     }
 
-    pub(crate) async fn get_artifact_impl(
+    async fn get_artifact(
         &self,
         artifact_sha256: &str,
     ) -> Result<Option<ExecutionArtifact>, StoreError> {
@@ -373,117 +355,19 @@ impl PostgresStore {
         Ok(Some(artifact))
     }
 
-    pub(crate) async fn put_continuity_roster_impl(
+    async fn journal(
         &self,
-        tenant_id: &str,
-        roster: &SealedContinuityRoster,
-        expected: Option<SnapshotRevision>,
-    ) -> Result<SnapshotRevision, StoreError> {
-        // Shared shape gate first: a malformed signature is RecordRefused here, never a
-        // PostgreSQL CHECK failure mapped to Backend, and never a compare-and-set outcome.
-        check_continuity_roster(tenant_id, roster)?;
-        let digest = bytes_sha256(&roster.roster_bytes);
-        let recorded_at = now_unix_seconds()?;
-        let tenant_id = tenant_id.to_owned();
-        let roster = roster.clone();
-
-        self.in_serializable_transaction(move |connection| {
-            let (tenant_id, digest, roster) = (tenant_id.clone(), digest.clone(), roster.clone());
-            Box::pin(async move {
-                // The compare half of the compare-and-set, read inside the same SERIALIZABLE
-                // transaction as the write so no concurrent publisher can slip a revision in
-                // between the read and the replace — the unfenced read-compare-write this
-                // shape closes. `FOR UPDATE` locks an existing row outright; when absent the
-                // insert below collides on the primary key or SSI aborts the loser, and the
-                // retry re-reads and resolves to a conflict rather than a clobber.
-                let current: Option<i64> = sqlx::query_scalar(
-                    "SELECT revision FROM continuity_rosters WHERE tenant_id = $1 FOR UPDATE",
-                )
-                .bind(&tenant_id)
-                .fetch_optional(&mut *connection)
-                .await?;
-                let current = current.map(revision_from_row).transpose()?;
-                if current != expected {
-                    // A LOGICAL refusal, not a serialization failure: the caller's belief
-                    // about the row is wrong, and re-running would only find the same wrong
-                    // belief. Nothing is written and nothing is journalled.
-                    return Err(AttemptError::Refused(StoreError::RevisionConflict {
-                        expected: expected.map(|revision| revision.0),
-                        found: current.map(|revision| revision.0),
-                    }));
-                }
-                let next = SnapshotRevision(match current {
-                    Some(revision) => {
-                        revision
-                            .0
-                            .checked_add(1)
-                            .ok_or_else(|| StoreError::Backend {
-                                reason: "continuity roster revision numbering is exhausted"
-                                    .to_owned(),
-                            })?
-                    }
-                    None => 1,
-                });
-                let next_column = revision_for_row(next)?;
-                // Whole replacement, like control rosters: history is in the journal, not
-                // in the overwritten row. Only the revision carries over, as `current + 1`.
-                sqlx::query("DELETE FROM continuity_rosters WHERE tenant_id = $1")
-                    .bind(&tenant_id)
-                    .execute(&mut *connection)
-                    .await?;
-                sqlx::query(
-                    "INSERT INTO continuity_rosters \
-                     (tenant_id, roster_bytes, roster_sha256, roster_signature, revision) \
-                     VALUES ($1, $2, $3, $4, $5)",
-                )
-                .bind(&tenant_id)
-                .bind(&roster.roster_bytes)
-                .bind(&digest)
-                .bind(&roster.signature_hex)
-                .bind(next_column)
-                .execute(&mut *connection)
-                .await?;
-                append_journal(
-                    connection,
-                    recorded_at,
-                    StoreEvent::ContinuityRosterReplaced {
-                        tenant_id,
-                        roster_sha256: digest,
-                    },
-                )
-                .await?;
-                Ok(next)
-            })
-        })
-        .await
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<JournalRecord>, StoreError> {
+        self.journal_impl(after_sequence, limit).await
     }
 
-    pub(crate) async fn get_continuity_roster_impl(
-        &self,
-        tenant_id: &str,
-    ) -> Result<Option<StoredContinuityRoster>, StoreError> {
-        let row = sqlx::query(
-            "SELECT roster_bytes, roster_sha256, roster_signature, revision \
-             FROM continuity_rosters WHERE tenant_id = $1",
-        )
-        .bind(tenant_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(read_failed)?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let bytes: Vec<u8> = row.try_get("roster_bytes").map_err(read_failed)?;
-        let digest: String = row.try_get("roster_sha256").map_err(read_failed)?;
-        let signature_hex: String = row.try_get("roster_signature").map_err(read_failed)?;
-        let stored_revision: i64 = row.try_get("revision").map_err(read_failed)?;
-        verify_bytes_digest(&bytes, &digest, "continuity roster")?;
-        Ok(Some(StoredContinuityRoster {
-            roster: SealedContinuityRoster {
-                roster_bytes: bytes,
-                signature_hex,
-            },
-            revision: revision_from_row(stored_revision)?,
-        }))
+    async fn journal_high_water(&self) -> Result<u64, StoreError> {
+        self.journal_high_water_impl().await
+    }
+
+    async fn journal_head(&self) -> Result<u64, StoreError> {
+        self.journal_head_impl().await
     }
 }

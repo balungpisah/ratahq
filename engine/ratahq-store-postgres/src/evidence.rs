@@ -1,17 +1,22 @@
-//! Immutable evidence records, lifecycle transitions, delivery bindings, and erasure.
+//! Immutable evidence records, lifecycle transitions, delivery bindings, erasure and
+//! continuity rosters.
 
 use crate::PostgresStore;
 use crate::journal::append_journal;
-use crate::rows::{now_unix_seconds, read_failed, verify_recomputed_digest};
+use crate::rows::{
+    now_unix_seconds, read_failed, revision_for_row, revision_from_row, verify_bytes_digest,
+};
 use crate::transaction::AttemptError;
 use ratahq_store::{
     EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload, EvidencePutOutcome,
-    EvidenceRecordEnvelope, EvidenceTransitionEnvelope, MAX_EVIDENCE_LIFECYCLE_REVISION,
-    StoreError, StoreEvent, StoredEvidenceRecord, StoredEvidenceRecordCoordinate,
-    StoredEvidenceTransition, StoredEvidenceTransitionCoordinate, bytes_sha256,
-    check_evidence_delivery_key, check_evidence_erasure_request, check_evidence_record_envelope,
+    EvidenceRecordEnvelope, EvidenceTransitionEnvelope, EvidenceV2Store,
+    MAX_EVIDENCE_LIFECYCLE_REVISION, SealedContinuityRoster, SnapshotRevision, StoreError,
+    StoreEvent, StoredContinuityRoster, StoredEvidenceRecord, StoredEvidenceRecordCoordinate,
+    StoredEvidenceTransition, StoredEvidenceTransitionCoordinate, TenantJournalRecord,
+    bytes_sha256, check_continuity_roster, check_evidence_delivery_key,
+    check_evidence_erasure_request, check_evidence_record_envelope,
     check_evidence_transition_envelope, check_sha256, check_store_key,
-    evidence_bytes_digest_matches, evidence_tombstone_witness,
+    evidence_record_witness_mismatch, evidence_transition_witness_mismatch,
 };
 use sqlx::Row;
 use std::collections::BTreeMap;
@@ -55,21 +60,6 @@ fn evidence_lifecycle_revision_for_row(revision: u64) -> Result<i64, AttemptErro
     })
 }
 
-/// Use the store contract's pure byte-witness predicate while retaining this adapter's
-/// established corruption wording. The fallback is only evaluated on a mismatch, where it
-/// constructs the exact `Backend` error returned by the pre-refactor decoder.
-fn verify_evidence_bytes_digest(
-    bytes: &[u8],
-    expected: &str,
-    label: &str,
-) -> Result<(), StoreError> {
-    if evidence_bytes_digest_matches(bytes, expected) {
-        Ok(())
-    } else {
-        verify_recomputed_digest(&bytes_sha256(bytes), expected, label)
-    }
-}
-
 /// Rebuild the contract's stored-record view from one row, fail-closed: an available
 /// payload whose digest no longer re-derives is corruption and is reported, never
 /// returned; a tombstoned payload carries no re-derivable content by design.
@@ -84,34 +74,24 @@ fn evidence_record_row(row: &sqlx::postgres::PgRow) -> Result<StoredEvidenceReco
     let tombstone_bytes: Option<Vec<u8>> = row.try_get("tombstone_bytes").map_err(read_failed)?;
     let tombstone_sha256: Option<String> = row.try_get("tombstone_sha256").map_err(read_failed)?;
     let lifecycle_revision: i64 = row.try_get("lifecycle_revision").map_err(read_failed)?;
-    let payload = match (record_bytes, tombstone_bytes, tombstone_sha256) {
-        // Available content carries no tombstone witness: its presence would mean the row
-        // was erased and then resurrected without going through `erase_evidence_record`.
-        (Some(bytes), None, None) => {
-            verify_evidence_bytes_digest(&bytes, &record_sha256, "evidence record")?;
-            EvidencePayload::Available {
-                record_bytes: bytes,
-            }
-        }
-        // An erased payload is non-reconstructing by design, but its tombstone bytes still
-        // carry a detached digest witness so storage corruption is caught on read, exactly
-        // like the available content witness above.
-        (None, Some(bytes), Some(witness)) => {
-            verify_evidence_bytes_digest(&bytes, &witness, "evidence record tombstone")?;
-            EvidencePayload::Erased {
-                tombstone_bytes: bytes,
-            }
-        }
+    let content_sha256 = record_bytes.as_deref().map(bytes_sha256);
+    let tombstone_bytes_sha256 = tombstone_bytes.as_deref().map(bytes_sha256);
+    if let Some(mismatch) = evidence_record_witness_mismatch(
+        &record_sha256,
+        content_sha256.as_deref(),
+        tombstone_bytes_sha256.as_deref(),
+        tombstone_sha256.as_deref(),
+    ) {
+        return Err(mismatch.into_store_error(&format!("{record_kind}/{record_id}")));
+    }
+    let payload = match (record_bytes, tombstone_bytes) {
+        (Some(record_bytes), None) => EvidencePayload::Available { record_bytes },
+        (None, Some(tombstone_bytes)) => EvidencePayload::Erased { tombstone_bytes },
         _ => {
-            return Err(StoreError::Backend {
-                reason: format!(
-                    "stored evidence record {record_kind}/{record_id} does not hold exactly \
-                     one payload form with its matching witness"
-                ),
-            });
+            return Err(ratahq_store::EvidenceWitnessMismatch::PayloadForm
+                .into_store_error(&format!("{record_kind}/{record_id}")));
         }
     };
-    let tombstone_witness = evidence_tombstone_witness(&payload);
     Ok(StoredEvidenceRecord {
         tenant_id: tenant_id.clone(),
         record_kind,
@@ -124,7 +104,7 @@ fn evidence_record_row(row: &sqlx::postgres::PgRow) -> Result<StoredEvidenceReco
         },
         payload,
         lifecycle_revision: evidence_lifecycle_revision_from_row(lifecycle_revision)?,
-        tombstone_sha256: tombstone_witness,
+        tombstone_sha256,
     })
 }
 
@@ -139,7 +119,11 @@ fn evidence_transition_row(
     let idempotency_key: String = row.try_get("idempotency_key").map_err(read_failed)?;
     let transition_sha256: String = row.try_get("transition_sha256").map_err(read_failed)?;
     let transition_bytes: Vec<u8> = row.try_get("transition_bytes").map_err(read_failed)?;
-    verify_evidence_bytes_digest(&transition_bytes, &transition_sha256, "evidence transition")?;
+    if let Some(mismatch) =
+        evidence_transition_witness_mismatch(&transition_sha256, &bytes_sha256(&transition_bytes))
+    {
+        return Err(mismatch.into_store_error(&transition_id));
+    }
     Ok(StoredEvidenceTransition {
         tenant_id: tenant_id.clone(),
         transition_id,
@@ -173,28 +157,15 @@ fn evidence_record_coordinate_row(
         row.try_get("tombstone_bytes_sha256").map_err(read_failed)?;
     let tombstone_sha256: Option<String> = row.try_get("tombstone_sha256").map_err(read_failed)?;
     let lifecycle_revision: i64 = row.try_get("lifecycle_revision").map_err(read_failed)?;
-    let erased = match (
-        record_bytes_sha256,
-        tombstone_bytes_sha256,
-        &tombstone_sha256,
+    if let Some(mismatch) = evidence_record_witness_mismatch(
+        &record_sha256,
+        record_bytes_sha256.as_deref(),
+        tombstone_bytes_sha256.as_deref(),
+        tombstone_sha256.as_deref(),
     ) {
-        (Some(recomputed), None, None) => {
-            verify_recomputed_digest(&recomputed, &record_sha256, "evidence record")?;
-            false
-        }
-        (None, Some(recomputed), Some(witness)) => {
-            verify_recomputed_digest(&recomputed, witness, "evidence record tombstone")?;
-            true
-        }
-        _ => {
-            return Err(StoreError::Backend {
-                reason: format!(
-                    "stored evidence record {record_kind}/{record_id} does not hold exactly \
-                     one payload form with its matching witness"
-                ),
-            });
-        }
-    };
+        return Err(mismatch.into_store_error(&format!("{record_kind}/{record_id}")));
+    }
+    let erased = tombstone_sha256.is_some();
     Ok(StoredEvidenceRecordCoordinate {
         tenant_id: tenant_id.clone(),
         record_kind,
@@ -224,7 +195,9 @@ fn evidence_transition_coordinate_row(
     let recomputed: String = row
         .try_get("transition_bytes_sha256")
         .map_err(read_failed)?;
-    verify_recomputed_digest(&recomputed, &transition_sha256, "evidence transition")?;
+    if let Some(mismatch) = evidence_transition_witness_mismatch(&transition_sha256, &recomputed) {
+        return Err(mismatch.into_store_error(&transition_id));
+    }
     Ok(StoredEvidenceTransitionCoordinate {
         tenant_id: tenant_id.clone(),
         transition_id,
@@ -239,12 +212,11 @@ fn evidence_transition_coordinate_row(
     })
 }
 
-impl PostgresStore {
-    pub(crate) async fn put_evidence_record_impl(
+impl EvidenceV2Store for PostgresStore {
+    async fn put_evidence_record(
         &self,
         envelope: &EvidenceRecordEnvelope,
     ) -> Result<EvidencePutOutcome, StoreError> {
-        // Refused before storage: the store persists only what its own gates accept.
         check_evidence_record_envelope(envelope)?;
         let digest = bytes_sha256(&envelope.record_bytes);
         let recorded_at = now_unix_seconds()?;
@@ -253,10 +225,6 @@ impl PostgresStore {
         self.in_serializable_transaction(move |connection| {
             let (digest, envelope) = (digest.clone(), envelope.clone());
             Box::pin(async move {
-                // Delivery identity is judged first: a bound key with this exact content is
-                // an idempotent no-op even when the record identity it names was later
-                // erased, because the binding exists for invalidation safety, not for
-                // content.
                 let bound: Option<String> = sqlx::query_scalar(
                     "SELECT bound_sha256 FROM evidence_deliveries \
                      WHERE tenant_id = $1 AND key_epoch = $2 AND idempotency_key = $3",
@@ -360,7 +328,7 @@ impl PostgresStore {
         .await
     }
 
-    pub(crate) async fn get_evidence_record_impl(
+    async fn get_evidence_record(
         &self,
         tenant_id: &str,
         record_kind: &str,
@@ -387,7 +355,7 @@ impl PostgresStore {
         evidence_record_row(&row).map(Some)
     }
 
-    pub(crate) async fn list_evidence_records_impl(
+    async fn list_evidence_records(
         &self,
         tenant_id: &str,
     ) -> Result<Vec<StoredEvidenceRecord>, StoreError> {
@@ -405,7 +373,7 @@ impl PostgresStore {
         rows.iter().map(evidence_record_row).collect()
     }
 
-    pub(crate) async fn list_evidence_record_coordinates_impl(
+    async fn list_evidence_record_coordinates(
         &self,
         tenant_id: &str,
     ) -> Result<Vec<StoredEvidenceRecordCoordinate>, StoreError> {
@@ -425,11 +393,10 @@ impl PostgresStore {
         rows.iter().map(evidence_record_coordinate_row).collect()
     }
 
-    pub(crate) async fn put_evidence_transition_impl(
+    async fn put_evidence_transition(
         &self,
         envelope: &EvidenceTransitionEnvelope,
     ) -> Result<EvidencePutOutcome, StoreError> {
-        // Refused before storage, same rule as evidence records.
         check_evidence_transition_envelope(envelope)?;
         let digest = bytes_sha256(&envelope.transition_bytes);
         let recorded_at = now_unix_seconds()?;
@@ -586,7 +553,7 @@ impl PostgresStore {
         .await
     }
 
-    pub(crate) async fn get_evidence_transition_impl(
+    async fn get_evidence_transition(
         &self,
         tenant_id: &str,
         transition_id: &str,
@@ -609,7 +576,7 @@ impl PostgresStore {
         evidence_transition_row(&row).map(Some)
     }
 
-    pub(crate) async fn list_evidence_transitions_impl(
+    async fn list_evidence_transitions(
         &self,
         tenant_id: &str,
     ) -> Result<Vec<StoredEvidenceTransition>, StoreError> {
@@ -626,11 +593,10 @@ impl PostgresStore {
         rows.iter().map(evidence_transition_row).collect()
     }
 
-    pub(crate) async fn erase_evidence_record_impl(
+    async fn erase_evidence_record(
         &self,
         request: &EvidenceErasureRequest,
     ) -> Result<(), StoreError> {
-        // Refused before storage: tombstone bounds and identities are gate judgements.
         check_evidence_erasure_request(request)?;
         let tombstone_sha256 = bytes_sha256(&request.tombstone_bytes);
         let recorded_at = now_unix_seconds()?;
@@ -748,7 +714,7 @@ impl PostgresStore {
         .await
     }
 
-    pub(crate) async fn get_evidence_delivery_impl(
+    async fn get_evidence_delivery(
         &self,
         delivery: &EvidenceDeliveryKey,
     ) -> Result<Option<String>, StoreError> {
@@ -770,7 +736,7 @@ impl PostgresStore {
         Ok(bound)
     }
 
-    pub(crate) async fn list_evidence_transition_coordinates_impl(
+    async fn list_evidence_transition_coordinates(
         &self,
         tenant_id: &str,
     ) -> Result<Vec<StoredEvidenceTransitionCoordinate>, StoreError> {
@@ -790,7 +756,7 @@ impl PostgresStore {
             .collect()
     }
 
-    pub(crate) async fn list_evidence_deliveries_impl(
+    async fn list_evidence_deliveries(
         &self,
         tenant_id: &str,
     ) -> Result<BTreeMap<EvidenceDeliveryKey, String>, StoreError> {
@@ -825,5 +791,137 @@ impl PostgresStore {
             deliveries.insert(key, bound_sha256);
         }
         Ok(deliveries)
+    }
+
+    async fn put_continuity_roster(
+        &self,
+        tenant_id: &str,
+        roster: &SealedContinuityRoster,
+        expected: Option<SnapshotRevision>,
+    ) -> Result<SnapshotRevision, StoreError> {
+        // Shared shape gate first: a malformed signature is RecordRefused here, never a
+        // PostgreSQL CHECK failure mapped to Backend, and never a compare-and-set outcome.
+        check_continuity_roster(tenant_id, roster)?;
+        let digest = bytes_sha256(&roster.roster_bytes);
+        let recorded_at = now_unix_seconds()?;
+        let tenant_id = tenant_id.to_owned();
+        let roster = roster.clone();
+
+        self.in_serializable_transaction(move |connection| {
+            let (tenant_id, digest, roster) = (tenant_id.clone(), digest.clone(), roster.clone());
+            Box::pin(async move {
+                // The compare half of the compare-and-set, read inside the same SERIALIZABLE
+                // transaction as the write so no concurrent publisher can slip a revision in
+                // between the read and the replace — the unfenced read-compare-write this
+                // shape closes. `FOR UPDATE` locks an existing row outright; when absent the
+                // insert below collides on the primary key or SSI aborts the loser, and the
+                // retry re-reads and resolves to a conflict rather than a clobber.
+                let current: Option<i64> = sqlx::query_scalar(
+                    "SELECT revision FROM continuity_rosters WHERE tenant_id = $1 FOR UPDATE",
+                )
+                .bind(&tenant_id)
+                .fetch_optional(&mut *connection)
+                .await?;
+                let current = current.map(revision_from_row).transpose()?;
+                if current != expected {
+                    // A LOGICAL refusal, not a serialization failure: the caller's belief
+                    // about the row is wrong, and re-running would only find the same wrong
+                    // belief. Nothing is written and nothing is journalled.
+                    return Err(AttemptError::Refused(StoreError::RevisionConflict {
+                        expected: expected.map(|revision| revision.0),
+                        found: current.map(|revision| revision.0),
+                    }));
+                }
+                let next = SnapshotRevision(match current {
+                    Some(revision) => {
+                        revision
+                            .0
+                            .checked_add(1)
+                            .ok_or_else(|| StoreError::Backend {
+                                reason: "continuity roster revision numbering is exhausted"
+                                    .to_owned(),
+                            })?
+                    }
+                    None => 1,
+                });
+                let next_column = revision_for_row(next)?;
+                // Whole replacement, like control rosters: history is in the journal, not
+                // in the overwritten row. Only the revision carries over, as `current + 1`.
+                sqlx::query("DELETE FROM continuity_rosters WHERE tenant_id = $1")
+                    .bind(&tenant_id)
+                    .execute(&mut *connection)
+                    .await?;
+                sqlx::query(
+                    "INSERT INTO continuity_rosters \
+                     (tenant_id, roster_bytes, roster_sha256, roster_signature, revision) \
+                     VALUES ($1, $2, $3, $4, $5)",
+                )
+                .bind(&tenant_id)
+                .bind(&roster.roster_bytes)
+                .bind(&digest)
+                .bind(&roster.signature_hex)
+                .bind(next_column)
+                .execute(&mut *connection)
+                .await?;
+                append_journal(
+                    connection,
+                    recorded_at,
+                    StoreEvent::ContinuityRosterReplaced {
+                        tenant_id,
+                        roster_sha256: digest,
+                    },
+                )
+                .await?;
+                Ok(next)
+            })
+        })
+        .await
+    }
+
+    async fn get_continuity_roster(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Option<StoredContinuityRoster>, StoreError> {
+        let row = sqlx::query(
+            "SELECT roster_bytes, roster_sha256, roster_signature, revision \
+             FROM continuity_rosters WHERE tenant_id = $1",
+        )
+        .bind(tenant_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(read_failed)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let bytes: Vec<u8> = row.try_get("roster_bytes").map_err(read_failed)?;
+        let digest: String = row.try_get("roster_sha256").map_err(read_failed)?;
+        let signature_hex: String = row.try_get("roster_signature").map_err(read_failed)?;
+        let stored_revision: i64 = row.try_get("revision").map_err(read_failed)?;
+        verify_bytes_digest(&bytes, &digest, "continuity roster")?;
+        Ok(Some(StoredContinuityRoster {
+            roster: SealedContinuityRoster {
+                roster_bytes: bytes,
+                signature_hex,
+            },
+            revision: revision_from_row(stored_revision)?,
+        }))
+    }
+
+    async fn tenant_journal(
+        &self,
+        tenant_id: &str,
+        after_tenant_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<TenantJournalRecord>, StoreError> {
+        self.tenant_journal_impl(tenant_id, after_tenant_sequence, limit)
+            .await
+    }
+
+    async fn tenant_journal_high_water(&self, tenant_id: &str) -> Result<u64, StoreError> {
+        self.tenant_journal_high_water_impl(tenant_id).await
+    }
+
+    async fn tenant_journal_head(&self, tenant_id: &str) -> Result<u64, StoreError> {
+        self.tenant_journal_head_impl(tenant_id).await
     }
 }

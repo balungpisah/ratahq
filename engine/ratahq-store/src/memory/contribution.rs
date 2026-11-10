@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use super::InMemoryStore;
+use super::{InMemoryStore, State};
 use ratahq_engine::OperatorPrincipal;
 
 use crate::{
@@ -8,9 +8,47 @@ use crate::{
     ContributionProjectionPage, ContributionProjectionQuery, ContributionProjectionState,
     ContributionRecordKind, StoreError, StoredContributionRecord,
     check_contribution_projection_query, check_contribution_record_chain,
-    check_contribution_record_key, check_stored_contribution_record,
-    contribution_projection_row_admitted,
+    check_contribution_record_key, check_contribution_scope_claims_read,
+    check_stored_contribution_record, contribution_kind_tag, contribution_projection_row_admitted,
 };
+
+/// The row at `index` of an operator's ledger, digest-checked.
+fn verified(
+    state: &State,
+    operator: &OperatorPrincipal,
+    index: Option<&usize>,
+) -> Result<Option<StoredContributionRecord>, StoreError> {
+    index
+        .and_then(|index| {
+            state
+                .contribution_records
+                .get(operator.as_str())
+                .and_then(|rows| rows.get(*index))
+        })
+        .map(|row| {
+            check_stored_contribution_record(row)?;
+            Ok(row.clone())
+        })
+        .transpose()
+}
+
+/// The latest claim version of every record key in `scope`, by record key.
+fn scope_claims<'a>(
+    state: &'a State,
+    operator: &OperatorPrincipal,
+    scope: &str,
+) -> impl Iterator<Item = (&'a str, &'a StoredContributionRecord)> + 'a {
+    let rows = state
+        .contribution_records
+        .get(operator.as_str())
+        .map_or(&[][..], Vec::as_slice);
+    state
+        .contribution_scope_claims
+        .get(&(operator.to_string(), scope.to_owned()))
+        .into_iter()
+        .flat_map(|claims| claims.iter())
+        .filter_map(move |(key, index)| rows.get(*index).map(|row| (key.as_str(), row)))
+}
 
 impl ContributionLedgerStore for InMemoryStore {
     async fn list_contribution_records(
@@ -57,19 +95,15 @@ impl ContributionLedgerStore for InMemoryStore {
     ) -> Result<Option<StoredContributionRecord>, StoreError> {
         check_contribution_record_key(record_key)?;
         self.with_state(|state| {
-            state
-                .contribution_records
-                .get(operator.as_str())
-                .and_then(|rows| {
-                    rows.iter()
-                        .rev()
-                        .find(|row| row.kind == kind && row.record_key == record_key)
-                })
-                .map(|row| {
-                    check_stored_contribution_record(row)?;
-                    Ok(row.clone())
-                })
-                .transpose()
+            verified(
+                state,
+                operator,
+                state.contribution_latest.get(&(
+                    operator.to_string(),
+                    contribution_kind_tag(kind),
+                    record_key.to_owned(),
+                )),
+            )
         })?
     }
 
@@ -81,18 +115,15 @@ impl ContributionLedgerStore for InMemoryStore {
     ) -> Result<Option<StoredContributionRecord>, StoreError> {
         check_contribution_record_key(scope_key)?;
         self.with_state(|state| {
-            state
-                .contribution_records
-                .get(operator.as_str())
-                .and_then(|rows| {
-                    rows.iter()
-                        .find(|row| row.kind == kind && row.scope_key == scope_key)
-                })
-                .map(|row| {
-                    check_stored_contribution_record(row)?;
-                    Ok(row.clone())
-                })
-                .transpose()
+            verified(
+                state,
+                operator,
+                state.contribution_first_in_scope.get(&(
+                    operator.to_string(),
+                    contribution_kind_tag(kind),
+                    scope_key.to_owned(),
+                )),
+            )
         })?
     }
 
@@ -102,22 +133,11 @@ impl ContributionLedgerStore for InMemoryStore {
         scope_key: &str,
         limit: u16,
     ) -> Result<Vec<StoredContributionRecord>, StoreError> {
-        check_contribution_record_key(scope_key)?;
-        if limit == 0 {
-            return Err(StoreError::Backend {
-                reason: "contribution scope read limit must be positive".to_owned(),
-            });
-        }
+        check_contribution_scope_claims_read(scope_key, limit)?;
         self.with_state(|state| {
-            let mut latest = BTreeMap::new();
-            if let Some(rows) = state.contribution_records.get(operator.as_str()) {
-                for row in rows.iter().filter(|row| {
-                    row.kind == ContributionRecordKind::Claim && row.scope_key == scope_key
-                }) {
-                    latest.insert(row.record_key.as_str(), row);
-                }
-            }
-            let mut newest: Vec<&StoredContributionRecord> = latest.into_values().collect();
+            let mut newest = scope_claims(state, operator, scope_key)
+                .map(|(_, row)| row)
+                .collect::<Vec<_>>();
             newest.sort_by_key(|row| {
                 (
                     std::cmp::Reverse(
@@ -146,15 +166,13 @@ impl ContributionLedgerStore for InMemoryStore {
     ) -> Result<ContributionProjectionPage, StoreError> {
         check_contribution_projection_query(query)?;
         self.with_state(|state| {
-            let mut latest = BTreeMap::new();
-            if let Some(rows) = state.contribution_records.get(operator.as_str()) {
-                for row in rows.iter().filter(|row| {
-                    row.kind == ContributionRecordKind::Claim
-                        && query.scope_keys.iter().any(|scope| scope == &row.scope_key)
-                }) {
-                    latest.insert(row.record_key.as_str(), row);
-                }
-            }
+            // The contract binds a record key to one scope, so the union over the authorized
+            // scopes holds each key at most once.
+            let latest = query
+                .scope_keys
+                .iter()
+                .flat_map(|scope| scope_claims(state, operator, scope))
+                .collect::<BTreeMap<_, _>>();
             let mut page = ContributionProjectionPage {
                 snapshot_revision: state
                     .service_snapshots
@@ -217,5 +235,189 @@ impl ContributionLedgerStore for InMemoryStore {
                 .collect();
             Ok(page)
         })?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::collections::BTreeMap;
+
+    use super::super::InMemoryStore;
+    use crate::conformance::support::{operation, projection_query, record, sealed, write};
+    use crate::*;
+    use ratahq_engine::OperatorPrincipal;
+
+    fn operator(value: &str) -> OperatorPrincipal {
+        OperatorPrincipal::new(value).unwrap()
+    }
+
+    #[tokio::test]
+    async fn contribution_reads_select_scope_versions_and_refuse_corruption() {
+        let store = InMemoryStore::new();
+        crate::conformance::check_contribution_reads_select_scope_versions(&store)
+            .await
+            .unwrap();
+        let principal = operator("read-scopes");
+        let rows = store.list_contribution_records(&principal).await.unwrap();
+        assert_eq!(rows.len(), 5);
+        // Payload digests are checked only for rows a read returns.
+        store
+            .with_state(|state| {
+                let stored = state
+                    .contribution_records
+                    .get_mut(principal.as_str())
+                    .unwrap();
+                for index in [0, 2, 3] {
+                    stored[index].record_bytes = b"corrupt-unselected-payload".to_vec();
+                }
+            })
+            .unwrap();
+        assert_eq!(
+            store
+                .contribution_projection(&principal, &projection_query("subject"))
+                .await
+                .unwrap()
+                .records,
+            vec![rows[1].clone(), rows[4].clone()]
+        );
+        assert!(matches!(
+            store.list_contribution_records(&principal).await,
+            Err(StoreError::Backend { .. })
+        ));
+        store
+            .with_state(|state| {
+                state
+                    .contribution_records
+                    .get_mut(principal.as_str())
+                    .unwrap()[1]
+                    .record_bytes = b"corrupt-before-cursor".to_vec();
+            })
+            .unwrap();
+        let mut cursor_query = projection_query("subject");
+        cursor_query.after_record_key = Some("alpha".to_owned());
+        let cursor_page = store
+            .contribution_projection(&principal, &cursor_query)
+            .await
+            .unwrap();
+        assert_eq!(cursor_page.records, vec![rows[4].clone()]);
+        assert_eq!(
+            cursor_page.counts_by_type,
+            BTreeMap::from([(
+                "work:review".to_owned(),
+                ContributionProjectionCounts {
+                    active: 2,
+                    disputed: 0
+                },
+            )])
+        );
+        assert!(matches!(
+            store
+                .contribution_projection(&principal, &projection_query("subject"))
+                .await,
+            Err(StoreError::Backend { .. })
+        ));
+
+        let damaged = operator("damaged");
+        let snapshot = sealed(b"sealed");
+        let update = [record(
+            ContributionRecordKind::Claim,
+            "zeta",
+            "subject",
+            b"zeta-v2",
+        )];
+        store
+            .put_service_snapshot(&damaged, &snapshot, None)
+            .await
+            .unwrap();
+        store
+            .put_service_snapshot_and_operation(
+                &damaged,
+                write(
+                    &snapshot,
+                    1,
+                    &operation("second", "second", 'b', 100),
+                    0,
+                    &update,
+                    0,
+                ),
+            )
+            .await
+            .unwrap();
+        store
+            .with_state(|state| {
+                state
+                    .contribution_records
+                    .get_mut(damaged.as_str())
+                    .unwrap()[0]
+                    .record_bytes = b"tampered".to_vec();
+            })
+            .unwrap();
+        assert!(matches!(
+            store.contribution_chain_head(&damaged).await,
+            Err(StoreError::Backend { .. })
+        ));
+        assert!(matches!(
+            store
+                .latest_contribution_record(&damaged, ContributionRecordKind::Claim, "zeta")
+                .await,
+            Err(StoreError::Backend { .. })
+        ));
+        assert!(matches!(
+            store
+                .first_contribution_record_in_scope(
+                    &damaged,
+                    ContributionRecordKind::Claim,
+                    "subject"
+                )
+                .await,
+            Err(StoreError::Backend { .. })
+        ));
+        assert!(matches!(
+            store
+                .contribution_projection(&damaged, &projection_query("subject"))
+                .await,
+            Err(StoreError::Backend { .. })
+        ));
+        assert!(matches!(
+            store.list_contribution_records(&damaged).await,
+            Err(StoreError::Backend { .. })
+        ));
+        store
+            .with_state(|state| {
+                let row = &mut state
+                    .contribution_records
+                    .get_mut(damaged.as_str())
+                    .unwrap()[0];
+                row.record_bytes = update[0].record_bytes.clone();
+                row.chain_sha256 = contribution_chain_genesis_sha256();
+            })
+            .unwrap();
+        assert!(matches!(
+            store.list_contribution_records(&damaged).await,
+            Err(StoreError::Backend { .. })
+        ));
+        store
+            .with_state(|state| {
+                state
+                    .contribution_records
+                    .get_mut(damaged.as_str())
+                    .unwrap()[0]
+                    .projection = None;
+            })
+            .unwrap();
+        assert!(matches!(
+            store
+                .latest_contribution_record(&damaged, ContributionRecordKind::Claim, "zeta")
+                .await,
+            Err(StoreError::Backend { .. })
+        ));
+        assert!(matches!(
+            store
+                .contribution_projection(&damaged, &projection_query("subject"))
+                .await,
+            Err(StoreError::Backend { .. })
+        ));
     }
 }

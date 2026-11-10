@@ -20,7 +20,7 @@ GRANT SELECT, INSERT, DELETE ON TABLE :"ratahq_schema".rosters TO :"ratahq_runti
 GRANT SELECT, INSERT ON TABLE :"ratahq_schema".snapshots TO :"ratahq_runtime_role";
 GRANT SELECT, INSERT ON TABLE :"ratahq_schema".manifests TO :"ratahq_runtime_role";
 GRANT SELECT, INSERT ON TABLE :"ratahq_schema".artifacts TO :"ratahq_runtime_role";
-GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE :"ratahq_schema".service_snapshots TO :"ratahq_runtime_role";
+GRANT SELECT, INSERT, UPDATE ON TABLE :"ratahq_schema".service_snapshots TO :"ratahq_runtime_role";
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE :"ratahq_schema".operations TO :"ratahq_runtime_role";
 GRANT SELECT, INSERT ON TABLE :"ratahq_schema".contribution_records TO :"ratahq_runtime_role";
 GRANT SELECT, INSERT, UPDATE ON TABLE :"ratahq_schema".contribution_projection_current TO :"ratahq_runtime_role";

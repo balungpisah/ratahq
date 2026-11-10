@@ -507,38 +507,49 @@ mod persist_07_store_tests {
     async fn remediation_persist_07_accepted_put_round_trips_and_over_budget_predicate_refuses() {
         let store = InMemoryStore::new();
         let principal = operator();
-        let first = SealedServiceSnapshot {
-            snapshot_bytes: b"persistable-v1".to_vec(),
+        let over_budget = SealedServiceSnapshot {
+            snapshot_bytes: vec![0; MAX_SERVICE_SNAPSHOT_BYTES + 1],
         };
-        let revision = ServiceStateStore::put_service_snapshot(&store, &principal, &first, None)
-            .await
-            .unwrap();
-        assert!(
-            check_encoded_len_against_budget(
-                MAX_SERVICE_SNAPSHOT_BYTES.saturating_add(1),
-                MAX_SERVICE_SNAPSHOT_BYTES,
-                "sealed service snapshot",
-            )
-            .is_err()
+        assert!(matches!(
+            ServiceStateStore::put_service_snapshot(&store, &principal, &over_budget, None).await,
+            Err(StoreError::RecordRefused { .. })
+        ));
+        assert_eq!(
+            ServiceStateStore::get_service_snapshot(&store, &principal)
+                .await
+                .unwrap(),
+            None
         );
+        assert!(store.journal(0, 10).await.unwrap().is_empty());
+
+        let at_budget = SealedServiceSnapshot {
+            snapshot_bytes: vec![1; MAX_SERVICE_SNAPSHOT_BYTES],
+        };
+        let revision =
+            ServiceStateStore::put_service_snapshot(&store, &principal, &at_budget, None)
+                .await
+                .unwrap();
         let held = ServiceStateStore::get_service_snapshot(&store, &principal)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(held.revision, revision);
-        assert_eq!(held.snapshot.snapshot_bytes, first.snapshot_bytes);
-
-        let second = SealedServiceSnapshot {
-            snapshot_bytes: b"persistable-v2".to_vec(),
-        };
-        ServiceStateStore::put_service_snapshot(&store, &principal, &second, Some(held.revision))
-            .await
-            .unwrap();
+        assert_eq!(held.snapshot, at_budget);
+        assert!(matches!(
+            ServiceStateStore::put_service_snapshot(
+                &store,
+                &principal,
+                &over_budget,
+                Some(held.revision)
+            )
+            .await,
+            Err(StoreError::RecordRefused { .. })
+        ));
         let after = ServiceStateStore::get_service_snapshot(&store, &principal)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(after.snapshot.snapshot_bytes, second.snapshot_bytes);
+        assert_eq!(after, held);
     }
 }
 

@@ -55,6 +55,40 @@ pub(crate) fn is_commit_abort_sqlstate(code: Option<&str>) -> bool {
     matches!(code, Some("40001" | "40P01"))
 }
 
+/// SQLSTATE class 23, integrity constraint violation: the server judged the input itself, so
+/// re-sending the identical statement can only be refused again.
+pub(crate) fn is_integrity_violation_sqlstate(code: Option<&str>) -> bool {
+    code.is_some_and(|code| code.starts_with("23"))
+}
+
+/// A failure to obtain a connection for an autocommit statement: the statement was never
+/// sent, so nothing was applied.
+pub(crate) fn autocommit_not_sent(error: sqlx::Error) -> StoreError {
+    StoreError::NotCommitted {
+        reason: describe_sql_error(&error, 1, false),
+    }
+}
+
+/// The failure of one autocommit statement after it was sent. The statement is its own
+/// transaction, so its answer is its commit, and the classification mirrors `COMMIT`'s:
+/// an integrity-constraint violation is a definitive refusal of the input
+/// ([`StoreError::RecordRefused`]); a serialization failure or deadlock is a definitive
+/// rollback ([`StoreError::NotCommitted`]); anything else — a lost connection, a
+/// cancellation, a server shutdown — may or may not have applied ([`StoreError::Backend`]).
+/// Call sites that map one constraint to a contract outcome (a duplicate key to
+/// `IdempotencyConflict`) do so before calling this.
+pub(crate) fn autocommit_failed(error: sqlx::Error) -> StoreError {
+    let code = sqlstate_of(&error);
+    let reason = describe_sql_error(&error, 1, false);
+    if is_integrity_violation_sqlstate(code.as_deref()) {
+        StoreError::RecordRefused { reason }
+    } else if is_commit_abort_sqlstate(code.as_deref()) {
+        StoreError::NotCommitted { reason }
+    } else {
+        StoreError::Backend { reason }
+    }
+}
+
 fn describe_sql_error(error: &sqlx::Error, attempts: u32, retryable: bool) -> String {
     match (sqlstate_of(error), retryable) {
         (Some(code), true) => {
@@ -161,5 +195,105 @@ impl PostgresStore {
 
         timing.mark("commit");
         Ok(value)
+    }
+}
+
+impl PostgresStore {
+    /// A writer connection for one autocommit statement, classified by
+    /// [`autocommit_not_sent`] when none can be had.
+    pub(crate) async fn autocommit_connection(
+        &self,
+    ) -> Result<sqlx::pool::PoolConnection<sqlx::Postgres>, StoreError> {
+        self.writer.acquire().await.map_err(autocommit_not_sent)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use sqlx::error::{DatabaseError, ErrorKind};
+    use std::borrow::Cow;
+
+    #[derive(Debug)]
+    struct Sqlstate(&'static str);
+
+    impl std::fmt::Display for Sqlstate {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(formatter, "synthetic error {}", self.0)
+        }
+    }
+
+    impl std::error::Error for Sqlstate {}
+
+    impl DatabaseError for Sqlstate {
+        fn message(&self) -> &str {
+            "synthetic"
+        }
+
+        fn code(&self) -> Option<Cow<'_, str>> {
+            Some(Cow::Borrowed(self.0))
+        }
+
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+
+        fn kind(&self) -> ErrorKind {
+            ErrorKind::Other
+        }
+    }
+
+    fn database(code: &'static str) -> sqlx::Error {
+        sqlx::Error::Database(Box::new(Sqlstate(code)))
+    }
+
+    #[test]
+    fn autocommit_failures_are_classified_by_where_and_why_they_failed() {
+        for error in [sqlx::Error::PoolTimedOut, sqlx::Error::PoolClosed] {
+            assert!(matches!(
+                autocommit_not_sent(error),
+                StoreError::NotCommitted { .. }
+            ));
+        }
+        for code in ["23514", "23505", "23502", "23503"] {
+            assert!(
+                matches!(
+                    autocommit_failed(database(code)),
+                    StoreError::RecordRefused { .. }
+                ),
+                "{code}"
+            );
+        }
+        for code in ["40001", "40P01"] {
+            assert!(
+                matches!(
+                    autocommit_failed(database(code)),
+                    StoreError::NotCommitted { .. }
+                ),
+                "{code}"
+            );
+        }
+        for error in [
+            database("57014"),
+            database("57P01"),
+            database("53300"),
+            sqlx::Error::Io(std::io::Error::other("connection reset")),
+            sqlx::Error::Protocol("unexpected message".to_owned()),
+        ] {
+            assert!(matches!(
+                autocommit_failed(error),
+                StoreError::Backend { .. }
+            ));
+        }
     }
 }

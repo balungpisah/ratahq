@@ -11,34 +11,17 @@
 //!
 //! # Semantics
 //!
-//! The in-memory reference in `ratahq_store::memory` fixes the semantics. This adapter
-//! reproduces them exactly and is tested against the same suite:
+//! `ratahq_store` fixes the contract and `ratahq_store::conformance` its executable form; the
+//! same suites run against this adapter in `tests/postgres_semantics.rs`. What is specific to
+//! PostgreSQL:
 //!
-//! - **Digest-keyed immutability.** Manifests and artifacts are keyed by their own content
-//!   digest; snapshots by `(consumer, epoch)`. A second put of identical content is an
-//!   idempotent no-op; different content under an existing key is
-//!   [`StoreError::ImmutableConflict`]. Conflict is decided by reading the existing row and
-//!   comparing, never by `ON CONFLICT DO UPDATE` — an upsert would silently destroy the
-//!   very conflict the contract requires be reported.
-//! - **Whole replacement for current state.** A roster put deletes and re-inserts the row
-//!   inside one transaction. History is in the journal, not in the overwritten row. A
-//!   complete sealed service snapshot is the sole operator revision authority, and its
-//!   replacement is **fenced**: the caller states the revision it believes the row holds, the
-//!   adapter compares that against the row read inside the same serializable transaction, and
-//!   a mismatch is [`StoreError::RevisionConflict`] with nothing written — no row change and
-//!   no journal append. Blind replace-whole is what let two writers clobber each other.
-//! - **Sealed service bytes are opaque.** Complete snapshots are stored in `bytea` and are
-//!   never parsed, decoded, or verified here. Reads fail closed on a corrupted row — the
-//!   stored `sha256` witness must re-derive from the bytes — but authenticity is the sealed
-//!   state's signatures' job, and verification belongs to the key holder, not this adapter.
-//! - **Gapless append-only journal.** Sequences start at 1 with no holes; see
-//!   [`migrations/0001_schema.sql`](../migrations) for why a PostgreSQL sequence is
-//!   deliberately not used.
-//! - **Nothing is validated away.** `manifest.verify_digest()`, `artifact.validate()`, and
-//!   `artifact.verify_binding()` against the already-stored manifest run before any artifact row
-//!   is written; a refusal produces [`StoreError::RecordRefused`] and no storage effect. Reads are
-//!   fail-closed too: a stored row whose digest no longer re-derives is reported as
-//!   [`StoreError::Backend`] rather than returned.
+//! - Immutable-record conflicts are decided by reading the existing row and comparing, never
+//!   by `ON CONFLICT DO UPDATE`: an upsert would silently destroy the conflict the contract
+//!   requires be reported.
+//! - The journal's gapless sequence is not a PostgreSQL sequence; see
+//!   [`migrations/0001_schema.sql`](../migrations) for why.
+//! - Sealed service bytes and opaque evidence payloads live in `bytea`, byte-transparent; their
+//!   detached `sha256` witnesses are re-derived on every read.
 //!
 //! # Projection parity tests
 //!
@@ -61,6 +44,12 @@
 //! exhausted — maps to [`StoreError::NotCommitted`] carrying the driver's reason: the
 //! transaction provably did not commit. Only a failure while awaiting `COMMIT` (other than a
 //! definitive `40001`/`40P01` abort) maps to the ambiguous [`StoreError::Backend`].
+//!
+//! Single-statement writes outside a transaction (subject sessions, registration archive
+//! backfill, status challenges) are classified by the same owner: a failure to obtain a
+//! connection is [`StoreError::NotCommitted`]; once the statement was sent, an integrity
+//! constraint violation is [`StoreError::RecordRefused`], a serialization abort or deadlock is
+//! [`StoreError::NotCommitted`], and anything else is the ambiguous [`StoreError::Backend`].
 //!
 //! A [`StoreError::RevisionConflict`] is **not** in that classification and can never enter
 //! the retry path: it is a decided outcome of the domain contract, raised by the attempt body
@@ -124,12 +113,13 @@
 //!
 //! # Internal layout
 //!
-//! The composed [`Store`](ratahq_store::Store) contract is implemented through its four
-//! domain traits, each delegating to private, concern-local implementations:
-//! `service_operations` owns the atomic commit stages; `contribution`, `evidence`, `registry`,
-//! `business_history`, `registration`, and `journal` own their entity SQL and row mapping.
-//! `connection` owns pools, migrations, and readiness; `transaction` owns complete-attempt retry
-//! and commit-error classification; `rows` contains shared decoding and integrity helpers.
+//! Each domain trait of the composed [`Store`](ratahq_store::Store) contract is implemented in
+//! its own module: `registry` (engine artifacts and the global journal), `service_operations`
+//! (service state, operations and the atomic commit, delegating history, registration and
+//! session SQL to `business_history`, `registration` and `subject_sessions`), `contribution`
+//! and `evidence`. `journal` owns journal appends and reads, `connection` owns pools,
+//! migrations and readiness, `transaction` owns complete-attempt retry and every
+//! driver-error classification, and `rows` holds shared decoding and integrity helpers.
 
 mod business_history;
 mod connection;
@@ -151,25 +141,9 @@ use crate::connection::{
     PoolPurpose, audit_runtime_pool, connect_pool, probe_writable_primary, run_migrations,
     verify_runtime_migrations,
 };
-use ratahq_engine::{
-    ExecutionArtifact, FirstPartyControlRoster, MechanismManifest, ObservationSnapshot,
-    OperatorPrincipal,
-};
-use ratahq_store::{
-    AtomicServiceOperationOutcome, BusinessHistoryEvent, BusinessHistoryPage, BusinessHistoryQuery,
-    BusinessHistoryWrite, ContributionChainHead, ContributionLedgerStore,
-    ContributionProjectionPage, ContributionProjectionQuery, ContributionRecordKind,
-    EngineArtifactStore, EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePutOutcome,
-    EvidenceRecordEnvelope, EvidenceTransitionEnvelope, EvidenceV2Store, JournalRecord,
-    OperationKey, OperationRecord, RegistrationArchiveRecord, SealedContinuityRoster,
-    SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore, SnapshotRevision,
-    StatusChallengeRecord, StoreError, StoredContinuityRoster, StoredContributionRecord,
-    StoredEvidenceRecord, StoredEvidenceRecordCoordinate, StoredEvidenceTransition,
-    StoredEvidenceTransitionCoordinate, StoredServiceSnapshot, TenantJournalRecord,
-};
+use ratahq_store::StoreError;
 use sqlx::postgres::PgConnectOptions;
 use sqlx::postgres::PgPool;
-use std::collections::BTreeMap;
 use std::str::FromStr;
 
 /// Bounded number of attempts for one mutating operation. The first attempt is included, so
@@ -288,461 +262,5 @@ impl PostgresStore {
     pub async fn check_runtime_liveness(&self) -> Result<(), StoreError> {
         probe_writable_primary(&self.pool).await?;
         probe_writable_primary(&self.writer).await
-    }
-}
-
-impl EngineArtifactStore for PostgresStore {
-    async fn put_roster(&self, roster: &FirstPartyControlRoster) -> Result<(), StoreError> {
-        self.put_roster_impl(roster).await
-    }
-
-    async fn get_roster(
-        &self,
-        operator: &OperatorPrincipal,
-    ) -> Result<Option<FirstPartyControlRoster>, StoreError> {
-        self.get_roster_impl(operator).await
-    }
-
-    async fn put_snapshot(&self, snapshot: &ObservationSnapshot) -> Result<(), StoreError> {
-        self.put_snapshot_impl(snapshot).await
-    }
-
-    async fn get_snapshot(
-        &self,
-        consumer_id: &str,
-        snapshot_epoch: &str,
-    ) -> Result<Option<ObservationSnapshot>, StoreError> {
-        self.get_snapshot_impl(consumer_id, snapshot_epoch).await
-    }
-
-    async fn put_manifest(&self, manifest: &MechanismManifest) -> Result<(), StoreError> {
-        self.put_manifest_impl(manifest).await
-    }
-
-    async fn get_manifest(
-        &self,
-        mechanism_sha256: &str,
-    ) -> Result<Option<MechanismManifest>, StoreError> {
-        self.get_manifest_impl(mechanism_sha256).await
-    }
-
-    async fn put_artifact(&self, artifact: &ExecutionArtifact) -> Result<String, StoreError> {
-        self.put_artifact_impl(artifact).await
-    }
-
-    async fn get_artifact(
-        &self,
-        artifact_sha256: &str,
-    ) -> Result<Option<ExecutionArtifact>, StoreError> {
-        self.get_artifact_impl(artifact_sha256).await
-    }
-
-    async fn journal(
-        &self,
-        after_sequence: u64,
-        limit: usize,
-    ) -> Result<Vec<JournalRecord>, StoreError> {
-        self.journal_impl(after_sequence, limit).await
-    }
-
-    async fn journal_high_water(&self) -> Result<u64, StoreError> {
-        self.journal_high_water_impl().await
-    }
-
-    async fn journal_head(&self) -> Result<u64, StoreError> {
-        self.journal_head_impl().await
-    }
-}
-
-impl ServiceStateStore for PostgresStore {
-    async fn put_service_snapshot(
-        &self,
-        operator: &OperatorPrincipal,
-        snapshot: &SealedServiceSnapshot,
-        expected: Option<SnapshotRevision>,
-    ) -> Result<SnapshotRevision, StoreError> {
-        self.put_service_snapshot_impl(operator, snapshot, expected)
-            .await
-    }
-
-    async fn get_service_snapshot(
-        &self,
-        operator: &OperatorPrincipal,
-    ) -> Result<Option<StoredServiceSnapshot>, StoreError> {
-        self.get_service_snapshot_impl(operator).await
-    }
-
-    fn writer_routed(self: &std::sync::Arc<Self>) -> std::sync::Arc<Self> {
-        // The serialized writer's own probes borrow the writer pool: a serving
-        // read burst cannot then delay the commit-critical read it holds up.
-        std::sync::Arc::new(Self {
-            pool: self.writer.clone(),
-            writer: self.writer.clone(),
-        })
-    }
-
-    async fn put_service_snapshot_and_operation(
-        &self,
-        operator: &OperatorPrincipal,
-        write: ServiceOperationWrite<'_>,
-    ) -> Result<AtomicServiceOperationOutcome, StoreError> {
-        self.put_service_snapshot_and_operation_impl(operator, write)
-            .await
-    }
-
-    async fn put_service_snapshot_and_operation_with_history(
-        &self,
-        operator: &OperatorPrincipal,
-        write: ServiceOperationWrite<'_>,
-        history: &BusinessHistoryWrite,
-    ) -> Result<AtomicServiceOperationOutcome, StoreError> {
-        self.put_service_snapshot_and_operation_with_history_impl(operator, write, history)
-            .await
-    }
-
-    async fn append_business_history(
-        &self,
-        operator: &OperatorPrincipal,
-        events: &[BusinessHistoryEvent],
-        retention_before_unix_seconds: u64,
-    ) -> Result<(), StoreError> {
-        self.append_business_history_impl(operator, events, retention_before_unix_seconds)
-            .await
-    }
-
-    async fn list_operations_for_history_backfill(
-        &self,
-        operator: &OperatorPrincipal,
-        after_created_at_unix_seconds: Option<u64>,
-        after_operation_id: Option<&str>,
-        limit: u16,
-    ) -> Result<Vec<OperationRecord>, StoreError> {
-        self.list_operations_for_history_backfill_impl(
-            operator,
-            after_created_at_unix_seconds,
-            after_operation_id,
-            limit,
-        )
-        .await
-    }
-
-    async fn business_history(
-        &self,
-        operator: &OperatorPrincipal,
-        query: &BusinessHistoryQuery,
-    ) -> Result<BusinessHistoryPage, StoreError> {
-        self.business_history_impl(operator, query).await
-    }
-
-    async fn business_history_detail(
-        &self,
-        operator: &OperatorPrincipal,
-        scope: &ratahq_store::HistoryScope,
-        event_id: &str,
-        retention_before_unix_seconds: u64,
-    ) -> Result<Option<BusinessHistoryEvent>, StoreError> {
-        self.business_history_detail_impl(operator, scope, event_id, retention_before_unix_seconds)
-            .await
-    }
-
-    async fn get_registration_archive(
-        &self,
-        operator: &OperatorPrincipal,
-        request_id: &str,
-    ) -> Result<Option<RegistrationArchiveRecord>, StoreError> {
-        self.get_registration_archive_impl(operator, request_id)
-            .await
-    }
-
-    async fn registration_archives(
-        &self,
-        operator: &OperatorPrincipal,
-        application_id: &str,
-        key_id: &str,
-        verifying_key: &[u8; 32],
-    ) -> Result<Vec<RegistrationArchiveRecord>, StoreError> {
-        self.registration_archives_impl(operator, application_id, key_id, verifying_key)
-            .await
-    }
-
-    async fn put_registration_archive(
-        &self,
-        operator: &OperatorPrincipal,
-        archive: &RegistrationArchiveRecord,
-    ) -> Result<(), StoreError> {
-        self.put_registration_archive_impl(operator, archive).await
-    }
-
-    async fn put_status_challenge(
-        &self,
-        operator: &OperatorPrincipal,
-        challenge: &StatusChallengeRecord,
-    ) -> Result<(), StoreError> {
-        self.put_status_challenge_impl(operator, challenge).await
-    }
-
-    async fn consume_status_challenge(
-        &self,
-        operator: &OperatorPrincipal,
-        challenge_id: &str,
-        now_unix_seconds: u64,
-    ) -> Result<Option<StatusChallengeRecord>, StoreError> {
-        self.consume_status_challenge_impl(operator, challenge_id, now_unix_seconds)
-            .await
-    }
-
-    async fn get_status_challenge(
-        &self,
-        operator: &OperatorPrincipal,
-        challenge_id: &str,
-    ) -> Result<Option<StatusChallengeRecord>, StoreError> {
-        self.get_status_challenge_impl(operator, challenge_id).await
-    }
-
-    async fn put_subject_session(
-        &self,
-        operator: &OperatorPrincipal,
-        session: &ratahq_store::SubjectSessionRecord,
-    ) -> Result<(), StoreError> {
-        self.put_subject_session_impl(operator, session).await
-    }
-
-    async fn get_subject_session(
-        &self,
-        operator: &OperatorPrincipal,
-        verifier: &str,
-    ) -> Result<Option<ratahq_store::SubjectSessionRecord>, StoreError> {
-        self.get_subject_session_impl(operator, verifier).await
-    }
-
-    async fn touch_subject_session(
-        &self,
-        operator: &OperatorPrincipal,
-        verifier: &str,
-        last_used_at_unix_seconds: u64,
-    ) -> Result<bool, StoreError> {
-        self.touch_subject_session_impl(operator, verifier, last_used_at_unix_seconds)
-            .await
-    }
-
-    async fn revoke_subject_session(
-        &self,
-        operator: &OperatorPrincipal,
-        verifier: &str,
-        reason: &str,
-        now_unix_seconds: u64,
-    ) -> Result<bool, StoreError> {
-        self.revoke_subject_session_impl(operator, verifier, reason, now_unix_seconds)
-            .await
-    }
-
-    async fn revoke_subject_session_family(
-        &self,
-        operator: &OperatorPrincipal,
-        family: &str,
-        reason: &str,
-        now_unix_seconds: u64,
-    ) -> Result<u64, StoreError> {
-        self.revoke_subject_session_family_impl(operator, family, reason, now_unix_seconds)
-            .await
-    }
-
-    async fn purge_subject_sessions(
-        &self,
-        operator: &OperatorPrincipal,
-        before_unix_seconds: u64,
-    ) -> Result<u64, StoreError> {
-        self.purge_subject_sessions_impl(operator, before_unix_seconds)
-            .await
-    }
-
-    async fn get_operation(
-        &self,
-        operator: &OperatorPrincipal,
-        key: &OperationKey,
-    ) -> Result<Option<OperationRecord>, StoreError> {
-        self.get_operation_impl(operator, key).await
-    }
-
-    async fn get_operation_by_id(
-        &self,
-        operator: &OperatorPrincipal,
-        operation_id: &str,
-    ) -> Result<Option<OperationRecord>, StoreError> {
-        self.get_operation_by_id_impl(operator, operation_id).await
-    }
-}
-
-impl ContributionLedgerStore for PostgresStore {
-    async fn list_contribution_records(
-        &self,
-        operator: &OperatorPrincipal,
-    ) -> Result<Vec<StoredContributionRecord>, StoreError> {
-        self.list_contribution_records_impl(operator).await
-    }
-
-    async fn contribution_chain_head(
-        &self,
-        operator: &OperatorPrincipal,
-    ) -> Result<Option<ContributionChainHead>, StoreError> {
-        self.contribution_chain_head_impl(operator).await
-    }
-
-    async fn latest_contribution_record(
-        &self,
-        operator: &OperatorPrincipal,
-        kind: ContributionRecordKind,
-        record_key: &str,
-    ) -> Result<Option<StoredContributionRecord>, StoreError> {
-        self.latest_contribution_record_impl(operator, kind, record_key)
-            .await
-    }
-
-    async fn first_contribution_record_in_scope(
-        &self,
-        operator: &OperatorPrincipal,
-        kind: ContributionRecordKind,
-        scope_key: &str,
-    ) -> Result<Option<StoredContributionRecord>, StoreError> {
-        self.first_contribution_record_in_scope_impl(operator, kind, scope_key)
-            .await
-    }
-
-    async fn contribution_scope_claims(
-        &self,
-        operator: &OperatorPrincipal,
-        scope_key: &str,
-        limit: u16,
-    ) -> Result<Vec<StoredContributionRecord>, StoreError> {
-        self.contribution_scope_claims_impl(operator, scope_key, limit)
-            .await
-    }
-
-    async fn contribution_projection(
-        &self,
-        operator: &OperatorPrincipal,
-        query: &ContributionProjectionQuery,
-    ) -> Result<ContributionProjectionPage, StoreError> {
-        self.contribution_projection_impl(operator, query).await
-    }
-}
-
-impl EvidenceV2Store for PostgresStore {
-    async fn put_evidence_record(
-        &self,
-        envelope: &EvidenceRecordEnvelope,
-    ) -> Result<EvidencePutOutcome, StoreError> {
-        self.put_evidence_record_impl(envelope).await
-    }
-
-    async fn get_evidence_record(
-        &self,
-        tenant_id: &str,
-        record_kind: &str,
-        record_id: &str,
-    ) -> Result<Option<StoredEvidenceRecord>, StoreError> {
-        self.get_evidence_record_impl(tenant_id, record_kind, record_id)
-            .await
-    }
-
-    async fn list_evidence_records(
-        &self,
-        tenant_id: &str,
-    ) -> Result<Vec<StoredEvidenceRecord>, StoreError> {
-        self.list_evidence_records_impl(tenant_id).await
-    }
-
-    async fn list_evidence_record_coordinates(
-        &self,
-        tenant_id: &str,
-    ) -> Result<Vec<StoredEvidenceRecordCoordinate>, StoreError> {
-        self.list_evidence_record_coordinates_impl(tenant_id).await
-    }
-
-    async fn put_evidence_transition(
-        &self,
-        envelope: &EvidenceTransitionEnvelope,
-    ) -> Result<EvidencePutOutcome, StoreError> {
-        self.put_evidence_transition_impl(envelope).await
-    }
-
-    async fn get_evidence_transition(
-        &self,
-        tenant_id: &str,
-        transition_id: &str,
-    ) -> Result<Option<StoredEvidenceTransition>, StoreError> {
-        self.get_evidence_transition_impl(tenant_id, transition_id)
-            .await
-    }
-
-    async fn list_evidence_transitions(
-        &self,
-        tenant_id: &str,
-    ) -> Result<Vec<StoredEvidenceTransition>, StoreError> {
-        self.list_evidence_transitions_impl(tenant_id).await
-    }
-
-    async fn list_evidence_transition_coordinates(
-        &self,
-        tenant_id: &str,
-    ) -> Result<Vec<StoredEvidenceTransitionCoordinate>, StoreError> {
-        self.list_evidence_transition_coordinates_impl(tenant_id)
-            .await
-    }
-
-    async fn erase_evidence_record(
-        &self,
-        request: &EvidenceErasureRequest,
-    ) -> Result<(), StoreError> {
-        self.erase_evidence_record_impl(request).await
-    }
-
-    async fn get_evidence_delivery(
-        &self,
-        delivery: &EvidenceDeliveryKey,
-    ) -> Result<Option<String>, StoreError> {
-        self.get_evidence_delivery_impl(delivery).await
-    }
-
-    async fn list_evidence_deliveries(
-        &self,
-        tenant_id: &str,
-    ) -> Result<BTreeMap<EvidenceDeliveryKey, String>, StoreError> {
-        self.list_evidence_deliveries_impl(tenant_id).await
-    }
-
-    async fn put_continuity_roster(
-        &self,
-        tenant_id: &str,
-        roster: &SealedContinuityRoster,
-        expected: Option<SnapshotRevision>,
-    ) -> Result<SnapshotRevision, StoreError> {
-        self.put_continuity_roster_impl(tenant_id, roster, expected)
-            .await
-    }
-
-    async fn get_continuity_roster(
-        &self,
-        tenant_id: &str,
-    ) -> Result<Option<StoredContinuityRoster>, StoreError> {
-        self.get_continuity_roster_impl(tenant_id).await
-    }
-
-    async fn tenant_journal(
-        &self,
-        tenant_id: &str,
-        after_tenant_sequence: u64,
-        limit: usize,
-    ) -> Result<Vec<TenantJournalRecord>, StoreError> {
-        self.tenant_journal_impl(tenant_id, after_tenant_sequence, limit)
-            .await
-    }
-
-    async fn tenant_journal_high_water(&self, tenant_id: &str) -> Result<u64, StoreError> {
-        self.tenant_journal_high_water_impl(tenant_id).await
-    }
-
-    async fn tenant_journal_head(&self, tenant_id: &str) -> Result<u64, StoreError> {
-        self.tenant_journal_head_impl(tenant_id).await
     }
 }

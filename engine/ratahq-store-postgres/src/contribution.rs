@@ -4,11 +4,12 @@ use crate::PostgresStore;
 use crate::rows::{read_failed, revision_from_row};
 use ratahq_engine::OperatorPrincipal;
 use ratahq_store::{
-    ContributionChainHead, ContributionProjectionCounts, ContributionProjectionFields,
-    ContributionProjectionPage, ContributionProjectionQuery, ContributionProjectionState,
-    ContributionRecordKind, MAX_CONTRIBUTION_PROJECTION_PAGE_BYTES, StoreError,
-    StoredContributionRecord, check_contribution_projection_query, check_contribution_record_chain,
-    check_contribution_record_key, check_stored_contribution_record,
+    ContributionChainHead, ContributionLedgerStore, ContributionProjectionCounts,
+    ContributionProjectionFields, ContributionProjectionPage, ContributionProjectionQuery,
+    ContributionProjectionState, ContributionRecordKind, MAX_CONTRIBUTION_PROJECTION_PAGE_BYTES,
+    StoreError, StoredContributionRecord, check_contribution_projection_query,
+    check_contribution_record_chain, check_contribution_record_key,
+    check_contribution_scope_claims_read, check_stored_contribution_record,
 };
 use sqlx::Row;
 
@@ -29,15 +30,6 @@ pub(crate) const CONTRIBUTION_COLUMNS_QUALIFIED: &str = "record.sequence, record
      record.projection_consent_start::text, record.projection_consent_end::text, \
      record.projection_activity_at::text, record.projection_confidential, \
      record.projection_signal_type, record.projection_state";
-
-/// The contribution projection used by the operation disposition CTE. Aliases are explicit so
-/// the row can be consumed by [`contribution_row`] alongside the other CTE outputs.
-pub(crate) const CONTRIBUTION_COLUMNS_LAST_RECORD: &str = "sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256, \
-     projection_grant_id, projection_purpose, projection_recipient, \
-     projection_consent_start::text AS projection_consent_start, \
-     projection_consent_end::text AS projection_consent_end, \
-     projection_activity_at::text AS projection_activity_at, projection_confidential, \
-     projection_signal_type, projection_state";
 
 pub(crate) fn contribution_kind_name(kind: ContributionRecordKind) -> &'static str {
     match kind {
@@ -214,8 +206,8 @@ pub(crate) fn contribution_row(
     Ok(record)
 }
 
-impl PostgresStore {
-    pub(crate) async fn list_contribution_records_impl(
+impl ContributionLedgerStore for PostgresStore {
+    async fn list_contribution_records(
         &self,
         operator: &OperatorPrincipal,
     ) -> Result<Vec<StoredContributionRecord>, StoreError> {
@@ -235,7 +227,7 @@ impl PostgresStore {
         Ok(records)
     }
 
-    pub(crate) async fn contribution_chain_head_impl(
+    async fn contribution_chain_head(
         &self,
         operator: &OperatorPrincipal,
     ) -> Result<Option<ContributionChainHead>, StoreError> {
@@ -258,7 +250,7 @@ impl PostgresStore {
             })
     }
 
-    pub(crate) async fn latest_contribution_record_impl(
+    async fn latest_contribution_record(
         &self,
         operator: &OperatorPrincipal,
         kind: ContributionRecordKind,
@@ -277,7 +269,7 @@ impl PostgresStore {
         row.as_ref().map(contribution_row).transpose()
     }
 
-    pub(crate) async fn first_contribution_record_in_scope_impl(
+    async fn first_contribution_record_in_scope(
         &self,
         operator: &OperatorPrincipal,
         kind: ContributionRecordKind,
@@ -299,18 +291,13 @@ impl PostgresStore {
     /// The self-view read: the current claim of every record key in one scope, newest first
     /// (activity time, then latest sequence) from the `contribution_projection_current_scope_recency`
     /// index, joined to its stored row by sequence and bounded to `limit + 1`.
-    pub(crate) async fn contribution_scope_claims_impl(
+    async fn contribution_scope_claims(
         &self,
         operator: &OperatorPrincipal,
         scope_key: &str,
         limit: u16,
     ) -> Result<Vec<StoredContributionRecord>, StoreError> {
-        check_contribution_record_key(scope_key)?;
-        if limit == 0 {
-            return Err(StoreError::Backend {
-                reason: "contribution scope read limit must be positive".to_owned(),
-            });
-        }
+        check_contribution_scope_claims_read(scope_key, limit)?;
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"SELECT {CONTRIBUTION_COLUMNS_QUALIFIED}
             FROM contribution_projection_current AS current
@@ -332,7 +319,7 @@ impl PostgresStore {
         rows.iter().map(contribution_row).collect()
     }
 
-    pub(crate) async fn contribution_projection_impl(
+    async fn contribution_projection(
         &self,
         operator: &OperatorPrincipal,
         query: &ContributionProjectionQuery,
@@ -379,9 +366,9 @@ impl PostgresStore {
                 ) AS node_counts
                 GROUP BY signal_type
             ), merged_keys AS MATERIALIZED (
-                -- The same record_key may be admitted under several authorized scopes;
-                -- dedupe the union before paginating it as one global order.
-                SELECT DISTINCT member.record_key
+                -- A record key is bound to one scope, so the union over the authorized
+                -- scopes holds each key at most once.
+                SELECT member.record_key
                 FROM partition CROSS JOIN cover CROSS JOIN LATERAL (
                     SELECT record_key FROM contribution_projection_members
                     WHERE partition_no = partition.partition_no

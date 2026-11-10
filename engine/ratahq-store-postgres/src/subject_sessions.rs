@@ -3,22 +3,18 @@
 use ratahq_engine::OperatorPrincipal;
 use ratahq_store::{
     MAX_AUXILIARY_PURGE_PER_COMMIT, StoreError, SubjectSessionRecord, check_subject_session,
+    check_subject_session_revocation_reason,
 };
 use sqlx::Row;
 use sqlx::postgres::PgRow;
 
 use crate::PostgresStore;
+use crate::transaction::autocommit_failed;
 
 fn representable(value: u64, label: &str) -> Result<i64, StoreError> {
     i64::try_from(value).map_err(|_| StoreError::RecordRefused {
         reason: format!("{label} is not PostgreSQL-representable"),
     })
-}
-
-fn not_committed(error: sqlx::Error) -> StoreError {
-    StoreError::NotCommitted {
-        reason: error.to_string(),
-    }
 }
 
 fn unreadable(error: impl std::fmt::Display) -> StoreError {
@@ -71,6 +67,7 @@ impl PostgresStore {
                 reason: "subject session operator does not match its store partition".to_owned(),
             });
         }
+        let mut connection = self.autocommit_connection().await?;
         sqlx::query(
             "INSERT INTO subject_sessions
              (operator_principal, verifier, verifier_key_version, family, application_id, class,
@@ -82,7 +79,7 @@ impl PostgresStore {
         .bind(&session.verifier)
         .bind(i16::try_from(session.verifier_key_version).map_err(|_| {
             StoreError::RecordRefused {
-                reason: "subject session key version is not representable".to_owned(),
+                reason: "subject session key version is not PostgreSQL-representable".to_owned(),
             }
         })?)
         .bind(&session.family)
@@ -112,7 +109,7 @@ impl PostgresStore {
                 .transpose()?,
         )
         .bind(&session.revocation_reason)
-        .execute(&self.writer)
+        .execute(&mut *connection)
         .await
         .map_err(|error| {
             if error
@@ -123,7 +120,7 @@ impl PostgresStore {
                     key: "subject-session".to_owned(),
                 }
             } else {
-                not_committed(error)
+                autocommit_failed(error)
             }
         })?;
         Ok(())
@@ -155,6 +152,7 @@ impl PostgresStore {
         verifier: &str,
         last_used_at_unix_seconds: u64,
     ) -> Result<bool, StoreError> {
+        let mut connection = self.autocommit_connection().await?;
         let result = sqlx::query(
             "UPDATE subject_sessions
              SET last_used_at_unix_seconds = GREATEST(last_used_at_unix_seconds, $3)
@@ -166,9 +164,9 @@ impl PostgresStore {
             last_used_at_unix_seconds,
             "session use time",
         )?)
-        .execute(&self.writer)
+        .execute(&mut *connection)
         .await
-        .map_err(not_committed)?;
+        .map_err(autocommit_failed)?;
         Ok(result.rows_affected() == 1)
     }
 
@@ -179,6 +177,9 @@ impl PostgresStore {
         reason: &str,
         now_unix_seconds: u64,
     ) -> Result<bool, StoreError> {
+        check_subject_session_revocation_reason(reason)?;
+        let revoked_at = representable(now_unix_seconds, "session revocation time")?;
+        let mut connection = self.autocommit_connection().await?;
         let result = sqlx::query(
             "UPDATE subject_sessions
              SET revoked_at_unix_seconds = $3, revocation_reason = $4
@@ -186,11 +187,11 @@ impl PostgresStore {
         )
         .bind(operator.as_str())
         .bind(verifier)
-        .bind(representable(now_unix_seconds, "session revocation time")?)
+        .bind(revoked_at)
         .bind(reason)
-        .execute(&self.writer)
+        .execute(&mut *connection)
         .await
-        .map_err(not_committed)?;
+        .map_err(autocommit_failed)?;
         Ok(result.rows_affected() == 1)
     }
 
@@ -201,6 +202,9 @@ impl PostgresStore {
         reason: &str,
         now_unix_seconds: u64,
     ) -> Result<u64, StoreError> {
+        check_subject_session_revocation_reason(reason)?;
+        let revoked_at = representable(now_unix_seconds, "session revocation time")?;
+        let mut connection = self.autocommit_connection().await?;
         let result = sqlx::query(
             "UPDATE subject_sessions
              SET revoked_at_unix_seconds = $3, revocation_reason = $4
@@ -208,11 +212,11 @@ impl PostgresStore {
         )
         .bind(operator.as_str())
         .bind(family)
-        .bind(representable(now_unix_seconds, "session revocation time")?)
+        .bind(revoked_at)
         .bind(reason)
-        .execute(&self.writer)
+        .execute(&mut *connection)
         .await
-        .map_err(not_committed)?;
+        .map_err(autocommit_failed)?;
         Ok(result.rows_affected())
     }
 
@@ -221,19 +225,21 @@ impl PostgresStore {
         operator: &OperatorPrincipal,
         before_unix_seconds: u64,
     ) -> Result<u64, StoreError> {
+        let cutoff = representable(before_unix_seconds, "session purge cutoff")?;
+        let mut connection = self.autocommit_connection().await?;
         let result = sqlx::query(
             "DELETE FROM subject_sessions WHERE (operator_principal, verifier) IN (
                  SELECT operator_principal, verifier FROM subject_sessions
                  WHERE operator_principal = $1 AND absolute_expires_at_unix_seconds < $2
-                 ORDER BY absolute_expires_at_unix_seconds
+                 ORDER BY absolute_expires_at_unix_seconds, verifier
                  LIMIT $3)",
         )
         .bind(operator.as_str())
-        .bind(representable(before_unix_seconds, "session purge cutoff")?)
+        .bind(cutoff)
         .bind(MAX_AUXILIARY_PURGE_PER_COMMIT as i64)
-        .execute(&self.writer)
+        .execute(&mut *connection)
         .await
-        .map_err(not_committed)?;
+        .map_err(autocommit_failed)?;
         Ok(result.rows_affected())
     }
 }

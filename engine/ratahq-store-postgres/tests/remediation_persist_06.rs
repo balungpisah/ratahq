@@ -1,9 +1,6 @@
-//! PERSIST-06: shared continuity-signature shape against both adapters.
-//!
-//! This crate does not use testcontainers; PostgreSQL evidence uses the existing
-//! `RATAHQ_TEST_DATABASE_URL` schema-isolation harness. When that variable is unset,
-//! adapter writes against PostgreSQL are not executed, but the shared validator table
-//! and the in-memory adapter still run. Tests are never ignored.
+//! PERSIST-06: the shared continuity-signature shape, CAS and conflict suite against
+//! PostgreSQL. The validator table and the in-memory run live in `ratahq-store`. Like
+//! `postgres_semantics`, this needs `RATAHQ_TEST_DATABASE_URL` and fails without it.
 
 #![allow(clippy::unwrap_used)]
 
@@ -14,7 +11,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use ratahq_store::{InMemoryStore, conformance::check_continuity_signature_store_conformance};
+use ratahq_store::conformance::check_continuity_signature_store_conformance;
 use ratahq_store_postgres::PostgresStore;
 use sqlx::{
     AssertSqlSafe,
@@ -58,9 +55,9 @@ fn unique_schema_name() -> String {
     name
 }
 
-async fn harness() -> Option<Harness> {
+async fn required_harness() -> Harness {
     let Ok(url) = env::var("RATAHQ_TEST_DATABASE_URL") else {
-        return None;
+        panic!("RATAHQ_TEST_DATABASE_URL is required for PERSIST-06 PostgreSQL evidence");
     };
     let admin = PgPool::connect(&url).await.unwrap();
     let schema = unique_schema_name();
@@ -72,37 +69,16 @@ async fn harness() -> Option<Harness> {
         .unwrap()
         .options([("search_path", schema.as_str())]);
     let store = PostgresStore::connect_with_options(options).await.unwrap();
-    Some(Harness {
+    Harness {
         admin,
         schema,
         store,
-    })
-}
-
-#[test]
-fn remediation_persist_06_validator_shape_table() {
-    ratahq_store::conformance::check_continuity_signature_shape_cases().unwrap();
-}
-
-#[tokio::test]
-async fn remediation_persist_06_memory_adapter_shape_cas_and_conflict() {
-    check_continuity_signature_store_conformance(&InMemoryStore::new())
-        .await
-        .unwrap();
+    }
 }
 
 #[tokio::test]
 async fn remediation_persist_06_postgres_adapter_shape_cas_and_conflict() {
-    let Some(harness) = harness().await else {
-        // No database: still execute the shared validator so this test is neither
-        // ignored nor vacuous. Adapter write coverage runs when the URL is set.
-        ratahq_store::conformance::check_continuity_signature_shape_cases().unwrap();
-        eprintln!(
-            "RATAHQ_TEST_DATABASE_URL unset: postgres adapter writes not executed; \
-             shared validator table still ran"
-        );
-        return;
-    };
+    let harness = required_harness().await;
     check_continuity_signature_store_conformance(&harness.store)
         .await
         .unwrap();

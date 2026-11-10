@@ -9,39 +9,122 @@ use super::{
     TenantJournalRecord, check_key, check_opaque_bytes, is_lowercase_hex, refused,
 };
 
-/// Recompute an opaque evidence payload digest and compare it with its witness.
-pub fn evidence_bytes_digest_matches(bytes: &[u8], expected: &str) -> bool {
-    super::bytes_sha256(bytes) == expected
+/// Why a stored evidence row no longer agrees with its detached witness. Every adapter judges
+/// rows with [`evidence_record_witness_mismatch`] / [`evidence_transition_witness_mismatch`] and
+/// reports a mismatch through [`EvidenceWitnessMismatch::into_store_error`]: corruption is
+/// reported, never returned.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum EvidenceWitnessMismatch {
+    /// The row does not hold exactly one payload form with its matching witness: available
+    /// content with a tombstone witness, or a tombstone without one.
+    PayloadForm,
+    /// Available content does not re-derive `record_sha256`.
+    RecordDigest {
+        expected: String,
+        recomputed: String,
+    },
+    /// Tombstone bytes do not re-derive `tombstone_sha256`.
+    TombstoneDigest {
+        expected: String,
+        recomputed: String,
+    },
+    /// Transition bytes do not re-derive `transition_sha256`.
+    TransitionDigest {
+        expected: String,
+        recomputed: String,
+    },
 }
 
-/// Return the detached witness carried by an evidence payload, if it is a tombstone.
-pub fn evidence_tombstone_witness(payload: &EvidencePayload) -> Option<String> {
-    match payload {
-        EvidencePayload::Available { .. } => None,
-        EvidencePayload::Erased { tombstone_bytes } => Some(super::bytes_sha256(tombstone_bytes)),
+impl EvidenceWitnessMismatch {
+    /// The fail-closed read error for the row named `identity`.
+    pub fn into_store_error(self, identity: &str) -> StoreError {
+        let reason = match self {
+            Self::PayloadForm => format!(
+                "stored evidence record {identity} does not hold exactly one payload form with \
+                 its matching witness"
+            ),
+            Self::RecordDigest {
+                expected,
+                recomputed,
+            } => format!(
+                "stored evidence record {identity} digest mismatch: expected {expected}, \
+                 recomputed {recomputed}"
+            ),
+            Self::TombstoneDigest {
+                expected,
+                recomputed,
+            } => format!(
+                "stored evidence record {identity} tombstone digest mismatch: expected \
+                 {expected}, recomputed {recomputed}"
+            ),
+            Self::TransitionDigest {
+                expected,
+                recomputed,
+            } => format!(
+                "stored evidence transition {identity} digest mismatch: expected {expected}, \
+                 recomputed {recomputed}"
+            ),
+        };
+        StoreError::Backend { reason }
     }
 }
 
-/// Verify the pure payload/witness coupling of one stored evidence record.
-///
-/// Available content must re-derive `record_sha256` and carry no tombstone witness.  Erased
-/// content must carry a tombstone witness that re-derives from the tombstone bytes.  Identity,
-/// bounds, and adapter-specific row-shape errors remain outside this predicate.
-pub fn evidence_record_witnesses_match(stored: &StoredEvidenceRecord) -> bool {
-    match (&stored.payload, stored.tombstone_sha256.as_deref()) {
-        (EvidencePayload::Available { record_bytes }, None) => {
-            evidence_bytes_digest_matches(record_bytes, &stored.record_sha256)
+/// Judge one stored record from the digests recomputed over whatever payload it holds:
+/// `content_sha256` when it holds content, `tombstone_bytes_sha256` when it holds a tombstone.
+/// Callers that hold the bytes hash them once; PostgreSQL coordinate listings pass digests the
+/// database recomputed without moving the bytes.
+pub fn evidence_record_witness_mismatch(
+    record_sha256: &str,
+    content_sha256: Option<&str>,
+    tombstone_bytes_sha256: Option<&str>,
+    tombstone_sha256: Option<&str>,
+) -> Option<EvidenceWitnessMismatch> {
+    match (content_sha256, tombstone_bytes_sha256, tombstone_sha256) {
+        (Some(recomputed), None, None) => {
+            (recomputed != record_sha256).then(|| EvidenceWitnessMismatch::RecordDigest {
+                expected: record_sha256.to_owned(),
+                recomputed: recomputed.to_owned(),
+            })
         }
-        (EvidencePayload::Erased { tombstone_bytes }, Some(witness)) => {
-            evidence_bytes_digest_matches(tombstone_bytes, witness)
+        (None, Some(recomputed), Some(witness)) => {
+            (recomputed != witness).then(|| EvidenceWitnessMismatch::TombstoneDigest {
+                expected: witness.to_owned(),
+                recomputed: recomputed.to_owned(),
+            })
         }
-        _ => false,
+        _ => Some(EvidenceWitnessMismatch::PayloadForm),
     }
 }
 
-/// Verify the pure content-witness coupling of one stored evidence transition.
-pub fn evidence_transition_witness_matches(stored: &StoredEvidenceTransition) -> bool {
-    evidence_bytes_digest_matches(&stored.transition_bytes, &stored.transition_sha256)
+/// [`evidence_record_witness_mismatch`] for a row whose payload bytes are in hand.
+pub fn stored_evidence_record_witness_mismatch(
+    stored: &StoredEvidenceRecord,
+) -> Option<EvidenceWitnessMismatch> {
+    let (content, tombstone) = match &stored.payload {
+        EvidencePayload::Available { record_bytes } => {
+            (Some(super::bytes_sha256(record_bytes)), None)
+        }
+        EvidencePayload::Erased { tombstone_bytes } => {
+            (None, Some(super::bytes_sha256(tombstone_bytes)))
+        }
+    };
+    evidence_record_witness_mismatch(
+        &stored.record_sha256,
+        content.as_deref(),
+        tombstone.as_deref(),
+        stored.tombstone_sha256.as_deref(),
+    )
+}
+
+/// Judge one stored transition from the digest recomputed over its bytes.
+pub fn evidence_transition_witness_mismatch(
+    transition_sha256: &str,
+    recomputed: &str,
+) -> Option<EvidenceWitnessMismatch> {
+    (recomputed != transition_sha256).then(|| EvidenceWitnessMismatch::TransitionDigest {
+        expected: transition_sha256.to_owned(),
+        recomputed: recomputed.to_owned(),
+    })
 }
 
 /// The delivery identity of one v2 evidence submission: `(tenant_id, key_epoch,

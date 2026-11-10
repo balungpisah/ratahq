@@ -83,46 +83,34 @@ impl HistoryScope {
     }
 }
 
-/// Whether two history scopes select the same committed event partition.
+/// Whether a stored history row is visible to a read under `query`.
 ///
-/// A workload scope is narrower than its tenant coordinate, but tenant-scoped history may
-/// read every workload in that tenant.  Consequently workload/workload requires all three
-/// coordinates to match, tenant/tenant compares the tenant id, and either scope kind compares
-/// only the tenant coordinate.  Both in-memory and PostgreSQL adapters use this predicate so
-/// their history authorization cannot drift.
-pub fn history_scope_matches(left: &HistoryScope, right: &HistoryScope) -> bool {
-    match (left, right) {
-        (
-            HistoryScope::Workload {
-                client_id: left_client,
-                application_id: left_application,
-                tenant_id: left_tenant,
-            },
-            HistoryScope::Workload {
-                client_id: right_client,
-                application_id: right_application,
-                tenant_id: right_tenant,
-            },
-        ) => {
-            left_client == right_client
-                && left_application == right_application
-                && left_tenant == right_tenant
+/// Rows are written under a workload scope only ([`check_business_history_event`] refuses a
+/// `Tenant` row); `Tenant` is a query scope. A row is visible when its workload lies inside
+/// the query: the same workload, or the same tenant. A row that is not workload-scoped is
+/// visible to nothing. Both adapters apply exactly this rule to list and detail reads.
+pub fn history_row_in_scope(row: &HistoryScope, query: &HistoryScope) -> bool {
+    let HistoryScope::Workload {
+        client_id,
+        application_id,
+        tenant_id,
+    } = row
+    else {
+        return false;
+    };
+    match query {
+        HistoryScope::Workload {
+            client_id: query_client,
+            application_id: query_application,
+            tenant_id: query_tenant,
+        } => {
+            client_id == query_client
+                && application_id == query_application
+                && tenant_id == query_tenant
         }
-        (HistoryScope::Tenant { tenant_id: left }, HistoryScope::Tenant { tenant_id: right }) => {
-            left == right
-        }
-        (
-            HistoryScope::Workload {
-                tenant_id: left, ..
-            },
-            HistoryScope::Tenant { tenant_id: right },
-        )
-        | (
-            HistoryScope::Tenant { tenant_id: left },
-            HistoryScope::Workload {
-                tenant_id: right, ..
-            },
-        ) => left == right,
+        HistoryScope::Tenant {
+            tenant_id: query_tenant,
+        } => tenant_id == query_tenant,
     }
 }
 
@@ -174,9 +162,6 @@ pub struct BusinessEventSummary {
     pub proposer_reason_class: Option<String>,
 }
 
-/// A committed, secret-free business history row. `event_position` is assigned by the store;
-/// callers leave it at zero. `service_revision` is the complete-state revision that committed
-/// the row and is filled by the store on write. `recorded_at_unix_seconds` is server time.
 fn default_business_history_provenance() -> String {
     // Migration 0002 predates the provenance field. Those rows were written by the same
     // atomic operation path, so deserializing an old event must preserve that meaning rather
@@ -184,6 +169,10 @@ fn default_business_history_provenance() -> String {
     "atomic-operation".to_owned()
 }
 
+/// A committed, secret-free business history row, written under a workload scope.
+/// `event_position` is assigned by the store; callers leave it at zero. `service_revision` is
+/// the complete-state revision that committed the row and is filled by the store on write.
+/// `recorded_at_unix_seconds` is server time.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BusinessHistoryEvent {
@@ -214,9 +203,8 @@ pub struct BusinessHistoryEvent {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BusinessHistoryWrite {
     pub events: Vec<BusinessHistoryEvent>,
-    /// History may only be appended alongside a newly committed service revision.  The store
-    /// derives this from the snapshot write, so this is a validation hint for adapters and is
-    /// not caller authority.
+    /// Service-proven history retention cutoff: the same commit purges, oldest first and at
+    /// most [`MAX_AUXILIARY_PURGE_PER_COMMIT`] rows, this operator's history recorded before it.
     pub retention_before_unix_seconds: u64,
     /// Registration filing/decision archive mutation committed alongside the operation when
     /// present. It stores only public key, contact and subject metadata; no seed or token.
@@ -281,6 +269,11 @@ pub struct StatusChallengeRecord {
 pub const MAX_SUBJECT_SESSION_LIFETIME_SECONDS: u64 = 24 * 60 * 60;
 /// Bytes of the opaque, tamper-evident session anchor the service persists.
 pub const MAX_SUBJECT_SESSION_ANCHOR_BYTES: usize = 4096;
+/// Session bounds shared by every adapter; they are exactly migration `0006`'s column checks.
+pub const MAX_SUBJECT_SESSION_CLASS_BYTES: usize = 64;
+pub const MAX_SUBJECT_SESSION_REVOCATION_REASON_BYTES: usize = 128;
+/// Verifier key versions are `1..=` this value: the PostgreSQL column is a positive `SMALLINT`.
+pub const MAX_SUBJECT_SESSION_VERIFIER_KEY_VERSION: u16 = i16::MAX as u16;
 
 /// One durable end-person session (`docs/plans/end-person-authentication.md` §3, P2).
 ///
@@ -435,6 +428,14 @@ pub trait ServiceStateStore: Send + Sync {
     /// and secret-free business events as one durable effect. The default implementation delegates
     /// writes without history; adapters publishing history override this method so a failed event
     /// insert cannot leave a committed operation without its history.
+    ///
+    /// Judgement order is the same as the method above: an exact existing operation replays
+    /// before any history or archive is judged, then the fences, then history and archive.
+    /// A history event id that is already stored (or repeats in the batch) is
+    /// `IdempotencyConflict`. A filing for a request that already has an archive is
+    /// `IdempotencyConflict`. A decision for a request without its filing is `RecordRefused`; a
+    /// decision with the stored decision's status is convergent (the commit succeeds and the
+    /// first ruling stands); a decision with a different status is `RecordRefused`.
     fn put_service_snapshot_and_operation_with_history(
         &self,
         operator: &OperatorPrincipal,
@@ -661,7 +662,8 @@ pub trait ServiceStateStore: Send + Sync {
         }
     }
 
-    /// Revoke one live session. Returns `false` when it is unknown or already revoked.
+    /// Revoke one live session. Returns `false` when it is unknown or already revoked. A reason
+    /// outside [`check_subject_session_revocation_reason`] is `RecordRefused`.
     fn revoke_subject_session(
         &self,
         operator: &OperatorPrincipal,
@@ -678,7 +680,8 @@ pub trait ServiceStateStore: Send + Sync {
         }
     }
 
-    /// Revoke every live session of one family. Returns how many were revoked.
+    /// Revoke every live session of one family. Returns how many were revoked. The reason is
+    /// judged like [`Self::revoke_subject_session`]'s.
     fn revoke_subject_session_family(
         &self,
         operator: &OperatorPrincipal,
@@ -696,7 +699,8 @@ pub trait ServiceStateStore: Send + Sync {
     }
 
     /// Delete sessions whose absolute expiry is before `before_unix_seconds`, at most
-    /// `MAX_AUXILIARY_PURGE_PER_COMMIT` per call. Returns how many were deleted.
+    /// [`MAX_AUXILIARY_PURGE_PER_COMMIT`] per call, oldest expiry first (then verifier).
+    /// Returns how many were deleted.
     fn purge_subject_sessions(
         &self,
         operator: &OperatorPrincipal,
@@ -757,13 +761,22 @@ pub const MAX_BUSINESS_HISTORY_PAGE: u16 = 200;
 pub const DEFAULT_BUSINESS_HISTORY_PAGE: u16 = 50;
 pub const DEFAULT_BUSINESS_HISTORY_RETENTION_SECONDS: u64 = 365 * 24 * 60 * 60;
 pub const MAX_BUSINESS_HISTORY_RETENTION_SECONDS: u64 = 10 * 365 * 24 * 60 * 60;
-/// Bounded oldest-first cleanup for auxiliary rows that share the service commit path.
+/// The one retention rule for rows that share the service commit path. Every adapter applies
+/// it exactly; nothing else deletes these rows.
 ///
-/// Registration archives, status challenges, subject sessions, and business-history rows all
-/// use this cap.  The old business-history name remains below as a compatibility alias for
-/// adapters and downstream callers compiled against the original store contract.
+/// - **Registration archives and status challenges** expire when their retention deadline or
+///   expiry is before the purge time. Each committed atomic operation purges its own operator's
+///   expired archives and challenges at the store's commit time; each status-challenge insert
+///   purges its own operator's expired challenges at the new challenge's issue time. Another
+///   operator's rows are never touched.
+/// - **Business history** rows recorded before a write's `retention_before_unix_seconds` are
+///   purged by that write. Reads apply their own cutoff, so a lagging purge never exposes them.
+/// - **Subject sessions** whose absolute expiry is before the cutoff are purged by
+///   [`ServiceStateStore::purge_subject_sessions`].
+///
+/// Each purge deletes at most this many rows of each kind, oldest first (deadline or expiry,
+/// then the row's identifier); a backlog drains over later calls.
 pub const MAX_AUXILIARY_PURGE_PER_COMMIT: usize = 1_000;
-pub const MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT: usize = MAX_AUXILIARY_PURGE_PER_COMMIT;
 /// Tenant-scoped history rows one list page examines, in position order, before the
 /// kind/state/time/workload/identifier filters apply. A selective filter therefore costs at most
 /// this many rows per page: when the window fills before `limit + 1` rows match, the page is
@@ -798,6 +811,9 @@ pub fn check_business_history_event(event: &BusinessHistoryEvent) -> Result<(), 
         return refused("business history schema version is unsupported");
     }
     check_history_scope(&event.scope)?;
+    if event.scope.workload_coordinates().is_none() {
+        return refused("business history rows are written under a workload scope");
+    }
     check_key(&event.actor_client_id, "business history actor client id")?;
     check_key(&event.target.resource_type, "business history target type")?;
     check_key(&event.target.resource_id, "business history target id")?;
@@ -942,7 +958,18 @@ pub fn check_subject_session(record: &SubjectSessionRecord) -> Result<(), StoreE
     check_sha256_hex(&record.verifier, "subject session verifier")?;
     check_key(&record.family, "subject session family")?;
     check_key(&record.application_id, "subject session application id")?;
-    check_key(&record.class, "subject session class")?;
+    check_bounded_text(
+        &record.class,
+        MAX_SUBJECT_SESSION_CLASS_BYTES,
+        "subject session class",
+    )?;
+    if record.verifier_key_version == 0
+        || record.verifier_key_version > MAX_SUBJECT_SESSION_VERIFIER_KEY_VERSION
+    {
+        return refused(format!(
+            "subject session verifier key version must be 1..={MAX_SUBJECT_SESSION_VERIFIER_KEY_VERSION}"
+        ));
+    }
     if record.anchor.is_empty() || record.anchor.len() > MAX_SUBJECT_SESSION_ANCHOR_BYTES {
         return refused("subject session anchor is out of bounds");
     }
@@ -957,10 +984,28 @@ pub fn check_subject_session(record: &SubjectSessionRecord) -> Result<(), StoreE
         return refused("subject session lifetime is out of bounds");
     }
     if let Some(reason) = &record.revocation_reason {
-        check_key(reason, "subject session revocation reason")?;
+        check_subject_session_revocation_reason(reason)?;
     }
     if record.revoked_at_unix_seconds.is_some() != record.revocation_reason.is_some() {
         return refused("subject session revocation time and reason must appear together");
+    }
+    Ok(())
+}
+
+/// The gate every adapter applies to the reason a revocation writes.
+pub fn check_subject_session_revocation_reason(reason: &str) -> Result<(), StoreError> {
+    check_bounded_text(
+        reason,
+        MAX_SUBJECT_SESSION_REVOCATION_REASON_BYTES,
+        "subject session revocation reason",
+    )
+}
+
+fn check_bounded_text(value: &str, maximum: usize, label: &str) -> Result<(), StoreError> {
+    if value.is_empty() || value.len() > maximum || value.contains('\0') {
+        return refused(format!(
+            "{label} must be nonempty, NUL-free and at most {maximum} bytes"
+        ));
     }
     Ok(())
 }
@@ -985,11 +1030,65 @@ pub fn check_status_challenge(record: &StatusChallengeRecord) -> Result<(), Stor
     if record.verifying_key.iter().all(|byte| *byte == 0) {
         return refused("status challenge verifying key is invalid");
     }
-    if record.expires_at_unix_seconds < record.issued_at_unix_seconds
+    if record.issued_at_unix_seconds == 0
+        || record.expires_at_unix_seconds > i64::MAX as u64
+        || record.expires_at_unix_seconds < record.issued_at_unix_seconds
         || record.expires_at_unix_seconds - record.issued_at_unix_seconds
             > STATUS_CHALLENGE_TTL_SECONDS
     {
-        return refused("status challenge lifetime exceeds the bounded window");
+        return refused("status challenge lifetime is outside its bounded window");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use crate::conformance::support::{history_event, workload};
+    use crate::*;
+
+    #[test]
+    fn provenance_validators_reject_retired_backfill_rows() {
+        let scope = workload(
+            "client-provenance",
+            "application-provenance",
+            "tenant-provenance",
+        );
+        let mut event = history_event(
+            "event-provenance",
+            scope,
+            200,
+            BusinessEventKind::ClaimSubmitted,
+        );
+        crate::check_business_history_event(&event).unwrap();
+        event.provenance = "sealed-state-backfill".to_owned();
+        assert!(matches!(
+            crate::check_business_history_event(&event),
+            Err(StoreError::RecordRefused { .. })
+        ));
+
+        let mut archive = RegistrationArchiveRecord {
+            operator_principal: "operator-provenance".to_owned(),
+            scope_tenant_id: Some("tenant-provenance".to_owned()),
+            request_id: "request-provenance".to_owned(),
+            application_id: "application-provenance".to_owned(),
+            key_id: "key-provenance".to_owned(),
+            verifying_key: [7_u8; 32],
+            contact: "applicant@example.test".to_owned(),
+            subjects: vec!["subject-provenance".to_owned()],
+            filed_at_unix_seconds: 200,
+            pending_expires_at_unix_seconds: 400,
+            retention_deadline_unix_seconds: 1_200,
+            provenance: "atomic-operation".to_owned(),
+            coverage_revision: 0,
+            decision: None,
+        };
+        crate::check_registration_archive(&archive).unwrap();
+        archive.provenance = "sealed-state-backfill".to_owned();
+        assert!(matches!(
+            crate::check_registration_archive(&archive),
+            Err(StoreError::RecordRefused { .. })
+        ));
+    }
 }

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use super::{InMemoryStore, append};
+use super::{InMemoryStore, State, append};
 
 use crate::{
     EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload, EvidencePutOutcome,
@@ -11,70 +11,50 @@ use crate::{
     TenantJournalRecord, bytes_sha256, check_continuity_roster, check_evidence_delivery_key,
     check_evidence_erasure_request, check_evidence_record_envelope,
     check_evidence_transition_envelope, check_sha256, check_store_key,
-    evidence_record_witnesses_match, evidence_tombstone_witness,
-    evidence_transition_witness_matches,
+    evidence_transition_witness_mismatch, stored_evidence_record_witness_mismatch,
 };
 
 fn verify_evidence_record_digests(stored: &StoredEvidenceRecord) -> Result<(), StoreError> {
-    if evidence_record_witnesses_match(stored) {
-        return Ok(());
-    }
-    match &stored.payload {
-        EvidencePayload::Available { record_bytes } => {
-            if bytes_sha256(record_bytes) != stored.record_sha256 {
-                return Err(StoreError::Backend {
-                    reason: format!(
-                        "stored evidence record {}/{} digest mismatch",
-                        stored.record_kind, stored.record_id
-                    ),
-                });
-            }
-            if stored.tombstone_sha256.is_some() {
-                return Err(StoreError::Backend {
-                    reason: format!(
-                        "available evidence record {}/{} carries a tombstone witness",
-                        stored.record_kind, stored.record_id
-                    ),
-                });
-            }
-        }
-        EvidencePayload::Erased { .. } => {
-            let Some(witness) = &stored.tombstone_sha256 else {
-                return Err(StoreError::Backend {
-                    reason: format!(
-                        "erased evidence record {}/{} has no tombstone witness",
-                        stored.record_kind, stored.record_id
-                    ),
-                });
-            };
-            if evidence_tombstone_witness(&stored.payload).as_deref() != Some(witness) {
-                return Err(StoreError::Backend {
-                    reason: format!(
-                        "stored evidence record {}/{} tombstone digest mismatch",
-                        stored.record_kind, stored.record_id
-                    ),
-                });
-            }
+    match stored_evidence_record_witness_mismatch(stored) {
+        None => Ok(()),
+        Some(mismatch) => {
+            Err(mismatch.into_store_error(&format!("{}/{}", stored.record_kind, stored.record_id)))
         }
     }
-    Ok(())
 }
 
-/// Fail closed on a corrupted transition row, on every read path (`get` and `list` alike).
 fn verify_evidence_transition_digests(stored: &StoredEvidenceTransition) -> Result<(), StoreError> {
-    if evidence_transition_witness_matches(stored) {
-        return Ok(());
+    match evidence_transition_witness_mismatch(
+        &stored.transition_sha256,
+        &bytes_sha256(&stored.transition_bytes),
+    ) {
+        None => Ok(()),
+        Some(mismatch) => Err(mismatch.into_store_error(&stored.transition_id)),
     }
-    if bytes_sha256(&stored.transition_bytes) != stored.transition_sha256 {
-        return Err(StoreError::Backend {
-            reason: format!(
-                "stored evidence transition {} digest mismatch",
-                stored.transition_id
-            ),
-        });
-    }
-    Ok(())
 }
+
+fn tenant_records<'a>(
+    state: &'a State,
+    tenant_id: &'a str,
+) -> impl Iterator<Item = &'a StoredEvidenceRecord> + 'a {
+    state
+        .evidence_records
+        .range((tenant_id.to_owned(), String::new(), String::new())..)
+        .take_while(move |((tenant, _, _), _)| tenant == tenant_id)
+        .map(|(_, stored)| stored)
+}
+
+fn tenant_transitions<'a>(
+    state: &'a State,
+    tenant_id: &'a str,
+) -> impl Iterator<Item = &'a StoredEvidenceTransition> + 'a {
+    state
+        .evidence_transitions
+        .range((tenant_id.to_owned(), String::new())..)
+        .take_while(move |((tenant, _), _)| tenant == tenant_id)
+        .map(|(_, stored)| stored)
+}
+
 impl EvidenceV2Store for InMemoryStore {
     async fn put_evidence_record(
         &self,
@@ -85,9 +65,6 @@ impl EvidenceV2Store for InMemoryStore {
         let recorded_at = self.now_unix_seconds()?;
         let envelope = envelope.clone();
         self.with_state(|state| {
-            // Delivery identity is judged first: a bound key with this exact content is an
-            // idempotent no-op even when the record identity it names was later erased,
-            // because the binding exists for invalidation safety, not for content.
             if let Some(bound) = state.evidence_deliveries.get(&envelope.delivery) {
                 if bound == &digest {
                     return Ok(EvidencePutOutcome::DuplicateDelivery);
@@ -176,10 +153,6 @@ impl EvidenceV2Store for InMemoryStore {
         );
         self.with_state(|state| match state.evidence_records.get(&identity) {
             Some(stored) => {
-                // Fail closed on a corrupted row: whichever payload the row holds must still
-                // re-derive its witness digest. Erasure replaces the content witness with a
-                // tombstone witness, so a disposition record cannot be rewritten in place
-                // without detection either.
                 verify_evidence_record_digests(stored)?;
                 Ok(Some(stored.clone()))
             }
@@ -193,18 +166,12 @@ impl EvidenceV2Store for InMemoryStore {
     ) -> Result<Vec<StoredEvidenceRecord>, StoreError> {
         crate::check_key(tenant_id, "evidence tenant id")?;
         self.with_state(|state| {
-            // The list path verifies every row's digest exactly like the get path and the
-            // PostgreSQL adapter: a rebuild cross-check over an unverified list would trust
-            // corrupted bytes the single-row read refuses.
-            let mut rows = Vec::with_capacity(state.evidence_records.len());
-            for stored in state.evidence_records.values() {
-                if stored.tenant_id != tenant_id {
-                    continue;
-                }
-                verify_evidence_record_digests(stored)?;
-                rows.push(stored.clone());
-            }
-            Ok(rows)
+            tenant_records(state, tenant_id)
+                .map(|stored| {
+                    verify_evidence_record_digests(stored)?;
+                    Ok(stored.clone())
+                })
+                .collect()
         })?
     }
 
@@ -214,15 +181,12 @@ impl EvidenceV2Store for InMemoryStore {
     ) -> Result<Vec<StoredEvidenceRecordCoordinate>, StoreError> {
         crate::check_key(tenant_id, "evidence tenant id")?;
         self.with_state(|state| {
-            let mut rows = Vec::with_capacity(state.evidence_records.len());
-            for stored in state.evidence_records.values() {
-                if stored.tenant_id != tenant_id {
-                    continue;
-                }
-                verify_evidence_record_digests(stored)?;
-                rows.push(StoredEvidenceRecordCoordinate::from(stored));
-            }
-            Ok(rows)
+            tenant_records(state, tenant_id)
+                .map(|stored| {
+                    verify_evidence_record_digests(stored)?;
+                    Ok(StoredEvidenceRecordCoordinate::from(stored))
+                })
+                .collect()
         })?
     }
 
@@ -364,17 +328,12 @@ impl EvidenceV2Store for InMemoryStore {
     ) -> Result<Vec<StoredEvidenceTransition>, StoreError> {
         crate::check_key(tenant_id, "evidence tenant id")?;
         self.with_state(|state| {
-            // The list path verifies every row's digest exactly like the get path and the
-            // PostgreSQL adapter.
-            let mut rows = Vec::with_capacity(state.evidence_transitions.len());
-            for stored in state.evidence_transitions.values() {
-                if stored.tenant_id != tenant_id {
-                    continue;
-                }
-                verify_evidence_transition_digests(stored)?;
-                rows.push(stored.clone());
-            }
-            Ok(rows)
+            tenant_transitions(state, tenant_id)
+                .map(|stored| {
+                    verify_evidence_transition_digests(stored)?;
+                    Ok(stored.clone())
+                })
+                .collect()
         })?
     }
 
@@ -384,15 +343,12 @@ impl EvidenceV2Store for InMemoryStore {
     ) -> Result<Vec<StoredEvidenceTransitionCoordinate>, StoreError> {
         crate::check_key(tenant_id, "evidence tenant id")?;
         self.with_state(|state| {
-            let mut rows = Vec::with_capacity(state.evidence_transitions.len());
-            for stored in state.evidence_transitions.values() {
-                if stored.tenant_id != tenant_id {
-                    continue;
-                }
-                verify_evidence_transition_digests(stored)?;
-                rows.push(StoredEvidenceTransitionCoordinate::from(stored));
-            }
-            Ok(rows)
+            tenant_transitions(state, tenant_id)
+                .map(|stored| {
+                    verify_evidence_transition_digests(stored)?;
+                    Ok(StoredEvidenceTransitionCoordinate::from(stored))
+                })
+                .collect()
         })?
     }
 
@@ -464,8 +420,6 @@ impl EvidenceV2Store for InMemoryStore {
                     record.payload = EvidencePayload::Erased {
                         tombstone_bytes: request.tombstone_bytes,
                     };
-                    // The tombstone is digest-witnessed like the content it replaced, so a
-                    // later read fails closed if the disposition record is tampered with.
                     record.tombstone_sha256 = Some(tombstone_sha256.clone());
                     append(
                         state,
@@ -499,10 +453,16 @@ impl EvidenceV2Store for InMemoryStore {
         check_store_key(tenant_id, "evidence tenant id")?;
         self.with_state(|state| {
             let mut deliveries = BTreeMap::new();
-            for (key, bound) in &state.evidence_deliveries {
-                if key.tenant_id != tenant_id {
-                    continue;
-                }
+            let first = EvidenceDeliveryKey {
+                tenant_id: tenant_id.to_owned(),
+                key_epoch: 0,
+                idempotency_key: String::new(),
+            };
+            for (key, bound) in state
+                .evidence_deliveries
+                .range(first..)
+                .take_while(|(key, _)| key.tenant_id == tenant_id)
+            {
                 check_evidence_delivery_key(key).map_err(|error| StoreError::Backend {
                     reason: format!("stored evidence delivery key is corrupt: {error}"),
                 })?;
@@ -523,8 +483,6 @@ impl EvidenceV2Store for InMemoryStore {
         roster: &SealedContinuityRoster,
         expected: Option<SnapshotRevision>,
     ) -> Result<SnapshotRevision, StoreError> {
-        // Shared shape gate first: a malformed signature is RecordRefused here, never a
-        // later backend surprise, and never a compare-and-set outcome.
         check_continuity_roster(tenant_id, roster)?;
         let digest = bytes_sha256(&roster.roster_bytes);
         let recorded_at = self.now_unix_seconds()?;
@@ -629,5 +587,654 @@ impl EvidenceV2Store for InMemoryStore {
                 .and_then(|stream| stream.last_key_value())
                 .map_or(0, |(tail, _)| *tail))
         })?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::super::InMemoryStore;
+    use crate::*;
+
+    fn delivery_key_for(tenant: &str, key: &str) -> EvidenceDeliveryKey {
+        EvidenceDeliveryKey {
+            tenant_id: tenant.to_owned(),
+            key_epoch: 1,
+            idempotency_key: key.to_owned(),
+        }
+    }
+
+    fn evidence_envelope_in(
+        tenant: &str,
+        id: &str,
+        key: &str,
+        bytes: &[u8],
+    ) -> EvidenceRecordEnvelope {
+        EvidenceRecordEnvelope {
+            record_kind: "typed-interaction-event".to_owned(),
+            record_id: id.to_owned(),
+            delivery: delivery_key_for(tenant, key),
+            record_bytes: bytes.to_vec(),
+        }
+    }
+
+    fn evidence_envelope(id: &str, key: &str, bytes: &[u8]) -> EvidenceRecordEnvelope {
+        evidence_envelope_in("tenant-1", id, key, bytes)
+    }
+
+    fn transition_envelope_in(
+        tenant: &str,
+        id: &str,
+        key: &str,
+        target_id: &str,
+        expected_lifecycle_revision: u64,
+        bytes: &[u8],
+    ) -> EvidenceTransitionEnvelope {
+        EvidenceTransitionEnvelope {
+            transition_id: id.to_owned(),
+            target_kind: "typed-interaction-event".to_owned(),
+            target_id: target_id.to_owned(),
+            delivery: delivery_key_for(tenant, key),
+            expected_lifecycle_revision,
+            transition_bytes: bytes.to_vec(),
+        }
+    }
+
+    fn transition_envelope(
+        id: &str,
+        key: &str,
+        target_id: &str,
+        expected_lifecycle_revision: u64,
+        bytes: &[u8],
+    ) -> EvidenceTransitionEnvelope {
+        transition_envelope_in(
+            "tenant-1",
+            id,
+            key,
+            target_id,
+            expected_lifecycle_revision,
+            bytes,
+        )
+    }
+
+    #[tokio::test]
+    async fn remediation_persist_03_transition_cas_is_atomic_and_duplicate_first() {
+        let store = InMemoryStore::new();
+        store
+            .put_evidence_record(&evidence_envelope("event-cas", "idem-record", b"wire"))
+            .await
+            .unwrap();
+        let left = transition_envelope("transition-left", "idem-left", "event-cas", 0, b"left");
+        let right = transition_envelope("transition-right", "idem-right", "event-cas", 0, b"right");
+
+        let (left_result, right_result) = tokio::join!(
+            store.put_evidence_transition(&left),
+            store.put_evidence_transition(&right)
+        );
+        let (winner, loser_delivery) = match (&left_result, &right_result) {
+            (
+                Ok(EvidencePutOutcome::Stored { .. }),
+                Err(StoreError::RevisionConflict {
+                    expected: Some(0),
+                    found: Some(1),
+                }),
+            ) => (&left, &right.delivery),
+            (
+                Err(StoreError::RevisionConflict {
+                    expected: Some(0),
+                    found: Some(1),
+                }),
+                Ok(EvidencePutOutcome::Stored { .. }),
+            ) => (&right, &left.delivery),
+            unexpected => panic!("expected one CAS winner and one stale loser, got {unexpected:?}"),
+        };
+
+        assert_eq!(
+            store
+                .get_evidence_record("tenant-1", "typed-interaction-event", "event-cas")
+                .await
+                .unwrap()
+                .unwrap()
+                .lifecycle_revision,
+            1
+        );
+        assert_eq!(
+            store
+                .list_evidence_transitions("tenant-1")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(store.journal(0, 100).await.unwrap().len(), 2);
+        assert_eq!(
+            store.get_evidence_delivery(loser_delivery).await.unwrap(),
+            None
+        );
+
+        let duplicate = EvidenceTransitionEnvelope {
+            expected_lifecycle_revision: MAX_EVIDENCE_LIFECYCLE_REVISION,
+            ..winner.clone()
+        };
+        assert_eq!(
+            store.put_evidence_transition(&duplicate).await.unwrap(),
+            EvidencePutOutcome::DuplicateDelivery
+        );
+        let stale = transition_envelope("transition-stale", "idem-stale", "event-cas", 0, b"stale");
+        assert!(matches!(
+            store.put_evidence_transition(&stale).await,
+            Err(StoreError::RevisionConflict {
+                expected: Some(0),
+                found: Some(1),
+            })
+        ));
+        assert_eq!(
+            store.get_evidence_delivery(&stale.delivery).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .list_evidence_transitions("tenant-1")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(store.journal(0, 100).await.unwrap().len(), 2);
+
+        store
+            .set_evidence_lifecycle_revision_for_test(
+                "tenant-1",
+                "typed-interaction-event",
+                "event-cas",
+                MAX_EVIDENCE_LIFECYCLE_REVISION,
+            )
+            .unwrap();
+        let exhausted = transition_envelope(
+            "transition-exhausted",
+            "idem-exhausted",
+            "event-cas",
+            MAX_EVIDENCE_LIFECYCLE_REVISION,
+            b"exhausted",
+        );
+        assert!(matches!(
+            store.put_evidence_transition(&exhausted).await,
+            Err(StoreError::Backend { .. })
+        ));
+        assert_eq!(
+            store
+                .get_evidence_delivery(&exhausted.delivery)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .list_evidence_transitions("tenant-1")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(store.journal(0, 100).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn continuity_rosters_replace_whole_and_journal() {
+        let store = InMemoryStore::new();
+        // A stand-in governor signature: the store never verifies it, but it must be the
+        // shared 128-lowercase-hex shape every adapter accepts.
+        let signature = "ab".repeat(64);
+        assert!(
+            store
+                .get_continuity_roster("tenant-1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // Empty bytes are no roster.
+        assert!(matches!(
+            store
+                .put_continuity_roster(
+                    "tenant-1",
+                    &SealedContinuityRoster {
+                        roster_bytes: Vec::new(),
+                        signature_hex: signature.clone(),
+                    },
+                    None
+                )
+                .await,
+            Err(StoreError::RecordRefused { .. })
+        ));
+        // An empty signature is no roster either: it could never be re-verified on open.
+        assert!(matches!(
+            store
+                .put_continuity_roster(
+                    "tenant-1",
+                    &SealedContinuityRoster {
+                        roster_bytes: b"continuity-v1".to_vec(),
+                        signature_hex: String::new(),
+                    },
+                    None
+                )
+                .await,
+            Err(StoreError::RecordRefused { .. })
+        ));
+        let first = SealedContinuityRoster {
+            roster_bytes: b"continuity-v1".to_vec(),
+            signature_hex: signature.clone(),
+        };
+        // The first write fences against "no row yet" and is assigned revision 1.
+        assert_eq!(
+            store
+                .put_continuity_roster("tenant-1", &first, None)
+                .await
+                .unwrap(),
+            SnapshotRevision(1)
+        );
+        let second = SealedContinuityRoster {
+            roster_bytes: b"continuity-v2".to_vec(),
+            signature_hex: signature.clone(),
+        };
+        // A stale write — one that still believes there is no row — is refused and writes
+        // nothing: the compare-and-set fence that makes publication non-clobbering.
+        assert!(matches!(
+            store.put_continuity_roster("tenant-1", &second, None).await,
+            Err(StoreError::RevisionConflict {
+                expected: None,
+                found: Some(1)
+            })
+        ));
+        // The correct fence advances the roster whole and is assigned revision 2.
+        assert_eq!(
+            store
+                .put_continuity_roster("tenant-1", &second, Some(SnapshotRevision(1)))
+                .await
+                .unwrap(),
+            SnapshotRevision(2)
+        );
+        // The newest roster wins whole; history is in the journal.
+        assert_eq!(
+            store
+                .get_continuity_roster("tenant-1")
+                .await
+                .unwrap()
+                .unwrap(),
+            StoredContinuityRoster {
+                roster: second,
+                revision: SnapshotRevision(2)
+            }
+        );
+        // Tenants are isolated.
+        assert!(
+            store
+                .get_continuity_roster("tenant-2")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let journal = store.journal(0, 100).await.unwrap();
+        assert_eq!(journal.len(), 2);
+        assert!(matches!(
+            &journal[1].event,
+            StoreEvent::ContinuityRosterReplaced {
+                tenant_id,
+                roster_sha256,
+            } if tenant_id == "tenant-1"
+                && roster_sha256 == &bytes_sha256(b"continuity-v2")
+        ));
+    }
+
+    #[tokio::test]
+    async fn evidence_reads_fail_closed_on_corrupted_bytes_get_and_list() {
+        // The store-contract digest witness: corrupting a row's bytes is refused on BOTH the
+        // single-row get and the whole-set list, for records and transitions alike. This is
+        // the parity the PostgreSQL adapter already enforced on its list paths.
+        let store = InMemoryStore::new();
+        store
+            .put_evidence_record(&evidence_envelope("event-1", "idem-1", b"wire-bytes"))
+            .await
+            .unwrap();
+        store
+            .put_evidence_transition(&transition_envelope(
+                "transition-1",
+                "idem-t1",
+                "event-1",
+                0,
+                b"transition-bytes",
+            ))
+            .await
+            .unwrap();
+
+        // Payload-free coordinates are exactly the full listing without the bytes.
+        let records = store.list_evidence_records("tenant-1").await.unwrap();
+        assert_eq!(
+            store
+                .list_evidence_record_coordinates("tenant-1")
+                .await
+                .unwrap(),
+            records
+                .iter()
+                .map(StoredEvidenceRecordCoordinate::from)
+                .collect::<Vec<_>>()
+        );
+        let transitions = store.list_evidence_transitions("tenant-1").await.unwrap();
+        assert_eq!(
+            store
+                .list_evidence_transition_coordinates("tenant-1")
+                .await
+                .unwrap(),
+            transitions
+                .iter()
+                .map(StoredEvidenceTransitionCoordinate::from)
+                .collect::<Vec<_>>()
+        );
+
+        // Corrupt the record's bytes behind the store's back, leaving its witness intact.
+        {
+            let mut state = store.state.lock().unwrap();
+            let record = state
+                .evidence_records
+                .get_mut(&(
+                    "tenant-1".to_owned(),
+                    "typed-interaction-event".to_owned(),
+                    "event-1".to_owned(),
+                ))
+                .unwrap();
+            record.payload = EvidencePayload::Available {
+                record_bytes: b"tampered-bytes".to_vec(),
+            };
+            let transition = state
+                .evidence_transitions
+                .get_mut(&("tenant-1".to_owned(), "transition-1".to_owned()))
+                .unwrap();
+            transition.transition_bytes = b"tampered-transition".to_vec();
+        }
+        assert!(matches!(
+            store
+                .get_evidence_record("tenant-1", "typed-interaction-event", "event-1")
+                .await,
+            Err(StoreError::Backend { .. })
+        ));
+        assert!(matches!(
+            store.list_evidence_records("tenant-1").await,
+            Err(StoreError::Backend { .. })
+        ));
+        assert!(matches!(
+            store
+                .get_evidence_transition("tenant-1", "transition-1")
+                .await,
+            Err(StoreError::Backend { .. })
+        ));
+        assert!(matches!(
+            store.list_evidence_transitions("tenant-1").await,
+            Err(StoreError::Backend { .. })
+        ));
+        assert!(matches!(
+            store.list_evidence_record_coordinates("tenant-1").await,
+            Err(StoreError::Backend { .. })
+        ));
+        assert!(matches!(
+            store.list_evidence_transition_coordinates("tenant-1").await,
+            Err(StoreError::Backend { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn corrupted_tombstone_bytes_are_refused_on_read() {
+        // A tombstone is non-reconstructing but still digest-witnessed: rewriting the
+        // disposition record in place is refused on read, exactly like content bytes.
+        let store = InMemoryStore::new();
+        store
+            .put_evidence_record(&evidence_envelope("event-1", "idem-1", b"wire-bytes"))
+            .await
+            .unwrap();
+        store
+            .put_evidence_transition(&transition_envelope(
+                "transition-erase",
+                "idem-t1",
+                "event-1",
+                0,
+                b"erasure-wire",
+            ))
+            .await
+            .unwrap();
+        store
+            .erase_evidence_record(&EvidenceErasureRequest {
+                tenant_id: "tenant-1".to_owned(),
+                record_kind: "typed-interaction-event".to_owned(),
+                record_id: "event-1".to_owned(),
+                erasure_transition_id: "transition-erase".to_owned(),
+                tombstone_bytes: b"tombstone-coordinates".to_vec(),
+            })
+            .await
+            .unwrap();
+        // The honest tombstone reads back with its witness satisfied.
+        let erased = store
+            .get_evidence_record("tenant-1", "typed-interaction-event", "event-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            erased.tombstone_sha256.as_deref(),
+            Some(bytes_sha256(b"tombstone-coordinates").as_str())
+        );
+        // Corrupt the tombstone bytes behind the store's back, leaving the witness intact.
+        {
+            let mut state = store.state.lock().unwrap();
+            let record = state
+                .evidence_records
+                .get_mut(&(
+                    "tenant-1".to_owned(),
+                    "typed-interaction-event".to_owned(),
+                    "event-1".to_owned(),
+                ))
+                .unwrap();
+            record.payload = EvidencePayload::Erased {
+                tombstone_bytes: b"a-different-tombstone".to_vec(),
+            };
+        }
+        assert!(matches!(
+            store
+                .get_evidence_record("tenant-1", "typed-interaction-event", "event-1")
+                .await,
+            Err(StoreError::Backend { .. })
+        ));
+        assert!(matches!(
+            store.list_evidence_records("tenant-1").await,
+            Err(StoreError::Backend { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn evidence_identities_are_tenant_partitioned() {
+        // Tenant partition is part of every evidence identity: the same
+        // `(record_kind, record_id)` and `transition_id` under two tenants are
+        // independent rows with independent lifecycle revisions, reads and lists
+        // never cross partitions, and foreign-target writes resolve as "not stored".
+        let store = InMemoryStore::new();
+        store
+            .put_evidence_record(&evidence_envelope("event-1", "idem-1", b"wire-bytes"))
+            .await
+            .unwrap();
+        // The same record identity under a different tenant is a different record, not a
+        // second admission of the first.
+        assert_eq!(
+            store
+                .put_evidence_record(&evidence_envelope_in(
+                    "tenant-2",
+                    "event-1",
+                    "idem-1",
+                    b"other-wire"
+                ))
+                .await
+                .unwrap(),
+            EvidencePutOutcome::Stored {
+                record_sha256: bytes_sha256(b"other-wire")
+            }
+        );
+        // Reads and lists are partition-scoped.
+        let one = store
+            .get_evidence_record("tenant-1", "typed-interaction-event", "event-1")
+            .await
+            .unwrap()
+            .unwrap();
+        let two = store
+            .get_evidence_record("tenant-2", "typed-interaction-event", "event-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(one.tenant_id, "tenant-1");
+        assert_eq!(two.tenant_id, "tenant-2");
+        assert_eq!(one.record_sha256, bytes_sha256(b"wire-bytes"));
+        assert_eq!(two.record_sha256, bytes_sha256(b"other-wire"));
+        assert_eq!(
+            store.list_evidence_records("tenant-1").await.unwrap().len(),
+            1
+        );
+        assert!(
+            store
+                .list_evidence_records("tenant-3")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .get_evidence_record("tenant-3", "typed-interaction-event", "event-1")
+                .await
+                .unwrap(),
+            None
+        );
+
+        // The same transition id under a different tenant is a different transition;
+        // lifecycle revisions are partition-local.
+        store
+            .put_evidence_transition(&transition_envelope(
+                "transition-1",
+                "idem-t1",
+                "event-1",
+                0,
+                b"transition-bytes",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .put_evidence_transition(&transition_envelope_in(
+                    "tenant-2",
+                    "transition-1",
+                    "idem-t1",
+                    "event-1",
+                    0,
+                    b"other-transition"
+                ))
+                .await
+                .unwrap(),
+            EvidencePutOutcome::Stored {
+                record_sha256: bytes_sha256(b"other-transition")
+            }
+        );
+        let one = store
+            .get_evidence_transition("tenant-1", "transition-1")
+            .await
+            .unwrap()
+            .unwrap();
+        let two = store
+            .get_evidence_transition("tenant-2", "transition-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(one.transition_bytes, b"transition-bytes".to_vec());
+        assert_eq!(two.transition_bytes, b"other-transition".to_vec());
+        assert_eq!(
+            store
+                .get_evidence_record("tenant-1", "typed-interaction-event", "event-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .lifecycle_revision,
+            1
+        );
+        assert_eq!(
+            store
+                .get_evidence_record("tenant-2", "typed-interaction-event", "event-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .lifecycle_revision,
+            1
+        );
+
+        // A transition can only resolve a record inside its own partition: a foreign
+        // target id resolves as "not stored", never as a cross-tenant CAS.
+        assert!(matches!(
+            store
+                .put_evidence_transition(&transition_envelope_in(
+                    "tenant-2",
+                    "transition-foreign",
+                    "idem-tf",
+                    "event-foreign",
+                    0,
+                    b"x"
+                ))
+                .await,
+            Err(StoreError::RecordRefused { .. })
+        ));
+
+        // Erasure resolves inside the named tenant partition only: naming a transition
+        // that exists in another tenant refuses rather than tombstoning foreign content.
+        store
+            .put_evidence_transition(&transition_envelope(
+                "transition-erase",
+                "idem-erase",
+                "event-1",
+                1,
+                b"erasure-wire",
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .erase_evidence_record(&EvidenceErasureRequest {
+                    tenant_id: "tenant-2".to_owned(),
+                    record_kind: "typed-interaction-event".to_owned(),
+                    record_id: "event-1".to_owned(),
+                    erasure_transition_id: "transition-erase".to_owned(),
+                    tombstone_bytes: b"cross-tenant-tombstone".to_vec(),
+                })
+                .await,
+            Err(StoreError::RecordRefused { .. })
+        ));
+        store
+            .erase_evidence_record(&EvidenceErasureRequest {
+                tenant_id: "tenant-1".to_owned(),
+                record_kind: "typed-interaction-event".to_owned(),
+                record_id: "event-1".to_owned(),
+                erasure_transition_id: "transition-erase".to_owned(),
+                tombstone_bytes: b"tombstone-coordinates".to_vec(),
+            })
+            .await
+            .unwrap();
+        // Tenant-1's record is tombstoned; tenant-2's same-identified record is untouched.
+        assert!(matches!(
+            store
+                .get_evidence_record("tenant-1", "typed-interaction-event", "event-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .payload,
+            EvidencePayload::Erased { .. }
+        ));
+        assert!(matches!(
+            store
+                .get_evidence_record("tenant-2", "typed-interaction-event", "event-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .payload,
+            EvidencePayload::Available { .. }
+        ));
     }
 }

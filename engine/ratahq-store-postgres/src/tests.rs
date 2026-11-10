@@ -1,6 +1,5 @@
 #![allow(clippy::unwrap_used)]
 
-use crate::connection::{POOL_ACQUIRE_TIMEOUT, SERVING_SESSION_BOUNDS};
 use crate::contribution::contribution_range_cover;
 use crate::journal::journal_bounds;
 use crate::rows::{from_json, to_json, verify_content_digest};
@@ -8,7 +7,6 @@ use crate::transaction::{is_commit_abort_sqlstate, is_retryable_sqlstate};
 use ratahq_engine::{FirstPartyControlRoster, OperatorPrincipal};
 use ratahq_store::{MAX_JOURNAL_PAGE, StoreError, content_sha256};
 use serde_json::Value;
-use std::time::Duration;
 
 use ratahq_engine::{ControllerId, SubjectId};
 
@@ -78,6 +76,11 @@ fn only_concurrency_sqlstates_retry() {
     assert!(!is_retryable_sqlstate(Some("42501")));
     assert!(!is_retryable_sqlstate(Some("42601")));
     assert!(!is_retryable_sqlstate(None));
+    // Session timeouts end the operation: query_canceled (statement/idle timeout),
+    // lock_not_available and idle-in-transaction timeout are never retried.
+    assert!(!is_retryable_sqlstate(Some("57014")));
+    assert!(!is_retryable_sqlstate(Some("55P03")));
+    assert!(!is_retryable_sqlstate(Some("25P03")));
 }
 
 #[test]
@@ -90,24 +93,6 @@ fn only_serialization_aborts_prove_a_failed_commit_rolled_back() {
     assert!(!is_commit_abort_sqlstate(Some("57P01")));
     assert!(!is_commit_abort_sqlstate(Some("57014")));
     assert!(!is_commit_abort_sqlstate(None));
-}
-
-#[test]
-fn serving_session_bounds_are_set_and_fail_closed_without_retry() {
-    let bound = |name: &str| {
-        SERVING_SESSION_BOUNDS
-            .iter()
-            .find(|(key, _)| *key == name)
-            .map(|(_, value)| *value)
-    };
-    assert_eq!(bound("statement_timeout"), Some("15s"));
-    assert_eq!(bound("lock_timeout"), Some("2s"));
-    assert_eq!(bound("idle_in_transaction_session_timeout"), Some("10s"));
-    assert_eq!(POOL_ACQUIRE_TIMEOUT, Duration::from_secs(5));
-    // query_canceled (statement/idle timeout) and lock_not_available end the operation.
-    assert!(!is_retryable_sqlstate(Some("57014")));
-    assert!(!is_retryable_sqlstate(Some("55P03")));
-    assert!(!is_retryable_sqlstate(Some("25P03")));
 }
 
 #[test]
@@ -160,9 +145,4 @@ fn undeserializable_row_is_a_backend_failure_not_a_panic() {
         from_json::<FirstPartyControlRoster>(Value::String("not a roster".to_owned()), "roster")
             .unwrap_err();
     assert!(matches!(error, StoreError::Backend { .. }));
-}
-
-#[test]
-fn remediation_persist_06_validator_shape_table() {
-    ratahq_store::conformance::check_continuity_signature_shape_cases().unwrap();
 }

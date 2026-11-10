@@ -6,9 +6,9 @@ use crate::transaction::AttemptError;
 use ratahq_engine::OperatorPrincipal;
 use ratahq_store::{
     BusinessHistoryEvent, BusinessHistoryPage, BusinessHistoryQuery,
-    MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT, MAX_BUSINESS_HISTORY_SCAN_WINDOW, SnapshotRevision,
-    StoreError, check_business_history_event, check_business_history_query, check_history_scope,
-    check_store_key, history_scope_matches,
+    MAX_AUXILIARY_PURGE_PER_COMMIT, MAX_BUSINESS_HISTORY_SCAN_WINDOW, SnapshotRevision, StoreError,
+    check_business_history_event, check_business_history_query, check_history_scope,
+    check_store_key, history_row_in_scope,
 };
 use sqlx::PgConnection;
 use sqlx::Row;
@@ -69,15 +69,15 @@ pub(crate) async fn append_business_history_rows(
 }
 
 /// Bounded, oldest-first business-history retention: each transaction erases at most
-/// [`MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT`] expired rows, so a long idle gap cannot turn the
-/// purge into an O(backlog) statement. Later appends drain the remainder.
+/// [`MAX_AUXILIARY_PURGE_PER_COMMIT`] expired rows, so a long idle gap cannot turn the purge
+/// into an O(backlog) statement. Later appends drain the remainder.
 pub(crate) async fn purge_business_history(
     connection: &mut PgConnection,
     operator: &str,
     retention_before: i64,
 ) -> Result<(), AttemptError> {
     let purge_limit =
-        i64::try_from(MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT).map_err(|_| StoreError::Backend {
+        i64::try_from(MAX_AUXILIARY_PURGE_PER_COMMIT).map_err(|_| StoreError::Backend {
             reason: "business history purge bound is not PostgreSQL-representable".to_owned(),
         })?;
     sqlx::query(
@@ -200,19 +200,19 @@ impl PostgresStore {
                         .to_owned(),
                 }
             })?;
+        // An operator without a stored snapshot reads at revision 0, exactly like the reference.
         let upper_revision = match query.upper_revision {
             Some(value) => value,
-            None => sqlx::query_scalar::<_, Option<i64>>(
+            None => sqlx::query_scalar::<_, i64>(
                 "SELECT revision FROM service_snapshots WHERE operator_principal = $1",
             )
             .bind(&operator_name)
-            .fetch_one(&self.pool)
+            .fetch_optional(&self.pool)
             .await
             .map_err(read_failed)?
             .map(revision_from_row)
             .transpose()?
-            .map(|revision| revision.0)
-            .unwrap_or(0),
+            .map_or(0, |revision| revision.0),
         };
         let after = query.cursor_position.unwrap_or(0);
         let scan_window =
@@ -259,8 +259,9 @@ impl PostgresStore {
                 AND history.event_position = scan_window.event_position
                WHERE history.service_revision <= $3
                  AND history.scope_tenant_id = $4
+                 AND scope_kind = 'workload'
                  AND (($5::text IS NULL AND $6::text IS NULL)
-                      OR (scope_kind = 'workload' AND scope_client_id = $5 AND scope_application_id = $6))
+                      OR (scope_client_id = $5 AND scope_application_id = $6))
                  AND ($7::text IS NULL OR event_kind = $7)
                  AND ($8::text IS NULL OR result_state = $8)
                  AND ($9::bigint IS NULL OR recorded_at_unix_seconds >= $9)
@@ -372,7 +373,7 @@ impl PostgresStore {
             return Ok(None);
         };
         let event = business_history_row(&row)?;
-        if !history_scope_matches(&event.scope, scope) {
+        if !history_row_in_scope(&event.scope, scope) {
             return Ok(None);
         }
         check_business_history_event(&event)?;

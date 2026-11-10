@@ -1,19 +1,22 @@
-use super::{
-    InMemoryStore, MemoryOperation, append, append_business_history_rows,
-    commit_service_operation_with_history, purge_expired_auxiliary_rows,
-};
 use ratahq_engine::OperatorPrincipal;
 
+use super::{InMemoryStore, MemoryOperation, State, append};
 use crate::{
     AtomicServiceOperationOutcome, BusinessHistoryEvent, BusinessHistoryPage, BusinessHistoryQuery,
-    BusinessHistoryWrite, MAX_BUSINESS_HISTORY_SCAN_WINDOW, MAX_OPERATION_HISTORY_BACKFILL_PAGE,
-    MAX_STORE_KEY_BYTES, OperationKey, OperationRecord, RegistrationArchiveRecord,
-    SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore, SnapshotRevision,
-    StatusChallengeRecord, StoreError, StoreEvent, StoredServiceSnapshot, SubjectSessionRecord,
-    bytes_sha256, check_business_history_event, check_business_history_query, check_history_scope,
-    check_operation_key, check_registration_archive, check_sealed_service_snapshot,
-    check_status_challenge, check_store_key, check_subject_session, history_scope_matches,
+    BusinessHistoryWrite, ContributionRecordKind, ContributionRecordWrite,
+    MAX_AUXILIARY_PURGE_PER_COMMIT, MAX_BUSINESS_HISTORY_SCAN_WINDOW,
+    MAX_OPERATION_HISTORY_BACKFILL_PAGE, MAX_OPERATION_PURGE_PER_COMMIT, MAX_STORE_KEY_BYTES,
+    OperationKey, OperationRecord, RegistrationArchiveRecord, SealedServiceSnapshot,
+    ServiceOperationWrite, ServiceStateStore, SnapshotRevision, StatusChallengeRecord, StoreError,
+    StoreEvent, StoredContributionRecord, StoredServiceSnapshot, SubjectSessionRecord,
+    bytes_sha256, check_business_history_event, check_business_history_query,
+    check_contribution_batch, check_history_scope, check_operation, check_operation_key,
+    check_registration_archive, check_sealed_service_snapshot, check_status_challenge,
+    check_store_key, check_subject_session, check_subject_session_revocation_reason,
+    contribution_chain_genesis_sha256, contribution_chain_step_sha256, contribution_kind_tag,
+    contribution_record_sha256, contribution_scope_moved, history_row_in_scope,
 };
+use std::collections::BTreeMap;
 
 impl ServiceStateStore for InMemoryStore {
     async fn put_service_snapshot(
@@ -108,13 +111,11 @@ impl ServiceStateStore for InMemoryStore {
         for event in events {
             check_business_history_event(event)?;
         }
-        let revision = self.with_state(|state| {
-            Ok(state
+        self.with_state(|state| {
+            let revision = state
                 .service_snapshots
                 .get(operator.as_str())
-                .map_or(0, |snapshot| snapshot.revision.0))
-        })??;
-        self.with_state(|state| {
+                .map_or(0, |snapshot| snapshot.revision.0);
             append_business_history_rows(
                 state,
                 operator.as_str(),
@@ -122,8 +123,7 @@ impl ServiceStateStore for InMemoryStore {
                 retention_before_unix_seconds,
                 revision,
             )
-        })??;
-        Ok(())
+        })?
     }
 
     async fn business_history(
@@ -136,27 +136,18 @@ impl ServiceStateStore for InMemoryStore {
             let rows = state
                 .business_history
                 .get(operator.as_str())
-                .cloned()
-                .unwrap_or_default();
+                .map_or(&[][..], Vec::as_slice);
             let upper_revision = query.upper_revision.unwrap_or_else(|| {
                 state
                     .service_snapshots
                     .get(operator.as_str())
-                    .map(|snapshot| snapshot.revision.0)
-                    .unwrap_or_else(|| {
-                        rows.iter()
-                            .map(|event| event.service_revision)
-                            .max()
-                            .unwrap_or(0)
-                    })
+                    .map_or(0, |snapshot| snapshot.revision.0)
             });
             let after = query.cursor_position.unwrap_or(0);
-            let scan_window = rows
-                .into_iter()
-                .filter(|event| {
-                    event.event_position > after
-                        && event.scope.tenant_id() == query.scope.tenant_id()
-                })
+            let start = rows.partition_point(|event| event.event_position <= after);
+            let scan_window = rows[start..]
+                .iter()
+                .filter(|event| event.scope.tenant_id() == query.scope.tenant_id())
                 .take(MAX_BUSINESS_HISTORY_SCAN_WINDOW)
                 .collect::<Vec<_>>();
             let last_examined = (scan_window.len() == MAX_BUSINESS_HISTORY_SCAN_WINDOW)
@@ -165,7 +156,7 @@ impl ServiceStateStore for InMemoryStore {
             let mut matching = scan_window.into_iter().filter(|event| {
                 event.service_revision <= upper_revision
                     && event.recorded_at_unix_seconds >= query.retention_before_unix_seconds
-                    && history_scope_matches(&event.scope, &query.scope)
+                    && history_row_in_scope(&event.scope, &query.scope)
                     && query.kind.is_none_or(|kind| event.kind == kind)
                     && query
                         .state
@@ -195,6 +186,7 @@ impl ServiceStateStore for InMemoryStore {
             let mut events = matching
                 .by_ref()
                 .take(query.limit as usize + 1)
+                .cloned()
                 .collect::<Vec<_>>();
             let next_cursor_position = if events.len() > query.limit as usize {
                 Some(events[query.limit as usize - 1].event_position)
@@ -240,8 +232,8 @@ impl ServiceStateStore for InMemoryStore {
         self.with_state(|state| {
             let mut rows = state
                 .operations
-                .iter()
-                .filter(|((stored_operator, _), _)| stored_operator == operator.as_str())
+                .range((operator.to_string(), minimal_operation_key())..)
+                .take_while(|((stored_operator, _), _)| stored_operator == operator.as_str())
                 .map(|(_, stored)| stored.verified_record())
                 .collect::<Result<Vec<_>, _>>()?;
             rows.sort_by(|left, right| {
@@ -277,18 +269,20 @@ impl ServiceStateStore for InMemoryStore {
             });
         }
         self.with_state(|state| {
-            Ok(state
-                .business_history
-                .get(operator.as_str())
-                .and_then(|events| {
-                    events.iter().find(|event| {
-                        event.event_id == event_id
-                            && event.recorded_at_unix_seconds >= retention_before_unix_seconds
-                            && history_scope_matches(&event.scope, scope)
-                    })
+            let position = state
+                .business_history_ids
+                .get(&(operator.to_string(), event_id.to_owned()))?;
+            let rows = state.business_history.get(operator.as_str())?;
+            let index = rows
+                .binary_search_by_key(position, |event| event.event_position)
+                .ok()?;
+            rows.get(index)
+                .filter(|event| {
+                    event.recorded_at_unix_seconds >= retention_before_unix_seconds
+                        && history_row_in_scope(&event.scope, scope)
                 })
-                .cloned())
-        })?
+                .cloned()
+        })
     }
 
     async fn get_registration_archive(
@@ -324,9 +318,8 @@ impl ServiceStateStore for InMemoryStore {
         verifying_key: &[u8; 32],
     ) -> Result<Vec<RegistrationArchiveRecord>, StoreError> {
         self.with_state(|state| {
-            let mut rows = state
-                .registration_archives
-                .values()
+            let mut rows = operator_range(&state.registration_archives, operator.as_str())
+                .map(|(_, archive)| archive)
                 .filter(|archive| {
                     archive.operator_principal == operator.as_str()
                         && archive.application_id == application_id
@@ -438,6 +431,7 @@ impl ServiceStateStore for InMemoryStore {
         reason: &str,
         now_unix_seconds: u64,
     ) -> Result<bool, StoreError> {
+        check_subject_session_revocation_reason(reason)?;
         self.with_state(|state| {
             match state
                 .subject_sessions
@@ -460,13 +454,15 @@ impl ServiceStateStore for InMemoryStore {
         reason: &str,
         now_unix_seconds: u64,
     ) -> Result<u64, StoreError> {
+        check_subject_session_revocation_reason(reason)?;
         self.with_state(|state| {
             let mut revoked = 0;
-            for ((owner, _), session) in state.subject_sessions.iter_mut() {
-                if owner == operator.as_str()
-                    && session.family == family
-                    && session.revoked_at_unix_seconds.is_none()
-                {
+            for ((_, _), session) in state
+                .subject_sessions
+                .range_mut((operator.to_string(), String::new())..)
+                .take_while(|((owner, _), _)| owner == operator.as_str())
+            {
+                if session.family == family && session.revoked_at_unix_seconds.is_none() {
                     session.revoked_at_unix_seconds = Some(now_unix_seconds);
                     session.revocation_reason = Some(reason.to_owned());
                     revoked += 1;
@@ -482,16 +478,12 @@ impl ServiceStateStore for InMemoryStore {
         before_unix_seconds: u64,
     ) -> Result<u64, StoreError> {
         self.with_state(|state| {
-            let expired = state
-                .subject_sessions
-                .iter()
-                .filter(|((owner, _), session)| {
-                    owner == operator.as_str()
-                        && session.absolute_expires_at_unix_seconds < before_unix_seconds
-                })
-                .map(|(key, _)| key.clone())
-                .take(crate::MAX_AUXILIARY_PURGE_PER_COMMIT)
-                .collect::<Vec<_>>();
+            let expired = oldest_expired(
+                &state.subject_sessions,
+                operator.as_str(),
+                |session| session.absolute_expires_at_unix_seconds,
+                before_unix_seconds,
+            );
             for key in &expired {
                 state.subject_sessions.remove(key);
             }
@@ -511,7 +503,7 @@ impl ServiceStateStore for InMemoryStore {
             });
         }
         self.with_state(|state| {
-            purge_expired_auxiliary_rows(state, challenge.issued_at_unix_seconds);
+            purge_expired_challenges(state, operator.as_str(), challenge.issued_at_unix_seconds);
             let key = (operator.to_string(), challenge.challenge_id.clone());
             if state.status_challenges.contains_key(&key) {
                 return Err(StoreError::IdempotencyConflict {
@@ -599,5 +591,719 @@ impl ServiceStateStore for InMemoryStore {
                 .map(MemoryOperation::verified_record)
                 .transpose()
         })?
+    }
+}
+
+/// One atomic service commit, in the contract's judgement order: input gates, exact replay,
+/// fences, then preflight and writes on a complete candidate that is published only when every
+/// step succeeded. The candidate clone models the PostgreSQL transaction: a late refusal
+/// cannot leave operation, snapshot, ledger, archive or history partially advanced.
+pub(super) fn commit_service_operation_with_history(
+    store: &InMemoryStore,
+    operator: &OperatorPrincipal,
+    write: ServiceOperationWrite<'_>,
+    history: &BusinessHistoryWrite,
+) -> Result<AtomicServiceOperationOutcome, StoreError> {
+    let ServiceOperationWrite {
+        snapshot,
+        expected,
+        operation,
+        prune_before_unix_seconds,
+        records,
+        expected_record_count,
+    } = write;
+    check_sealed_service_snapshot(snapshot)?;
+    check_operation(operation)?;
+    check_contribution_batch(records)?;
+    for event in &history.events {
+        check_business_history_event(event)?;
+    }
+    if let Some(archive) = &history.registration_archive {
+        check_registration_archive(archive)?;
+    }
+    let operator = operator.to_string();
+    let recorded_at = store.now_unix_seconds()?;
+    store.with_state(|base| {
+        if let Some(outcome) = replay(base, &operator, operation, prune_before_unix_seconds)? {
+            return Ok(outcome);
+        }
+        let mut state = base.clone();
+        // An expired row is past the replay horizon even while the amortized purge has not
+        // reached it: it neither replays nor conflicts, and the key binds fresh.
+        remove_operation(&mut state, &operator, &operation.key);
+        let current = state
+            .service_snapshots
+            .get(&operator)
+            .map(|stored| stored.revision);
+        if current != Some(expected) {
+            return Err(StoreError::RevisionConflict {
+                expected: Some(expected.0),
+                found: current.map(|revision| revision.0),
+            });
+        }
+        let last = state
+            .contribution_records
+            .get(&operator)
+            .and_then(|rows| rows.last());
+        let actual = last.map_or(0, |row| row.sequence);
+        if actual != expected_record_count {
+            return Err(StoreError::RevisionConflict {
+                expected: Some(expected_record_count),
+                found: Some(actual),
+            });
+        }
+        let head = match last {
+            Some(row) if contribution_record_sha256(&row.record_bytes) != row.record_sha256 => {
+                return Err(StoreError::Backend {
+                    reason: format!(
+                        "stored contribution record {} digest mismatch",
+                        row.sequence
+                    ),
+                });
+            }
+            Some(row) => row.chain_sha256.clone(),
+            None => contribution_chain_genesis_sha256(),
+        };
+        if let Some(bound) = state
+            .operation_ids
+            .get(&(operator.clone(), operation.operation_id.clone()))
+            .cloned()
+        {
+            let retained = state
+                .operations
+                .get(&(operator.clone(), bound.clone()))
+                .is_some_and(|stored| {
+                    stored.record.created_at_unix_seconds >= prune_before_unix_seconds
+                });
+            if retained {
+                return Err(StoreError::RecordRefused {
+                    reason: "operation id is already bound to a different operation key".to_owned(),
+                });
+            }
+            // The only binding is expired: release the identifier on this commit rather than
+            // whenever the amortized purge reaches the row.
+            remove_operation(&mut state, &operator, &bound);
+        }
+        let rows = state
+            .contribution_records
+            .get(&operator)
+            .map_or(&[][..], Vec::as_slice);
+        for record in records {
+            if let Some(index) = state.contribution_latest.get(&(
+                operator.clone(),
+                contribution_kind_tag(record.kind),
+                record.record_key.clone(),
+            )) && rows
+                .get(*index)
+                .is_none_or(|row| row.scope_key != record.scope_key)
+            {
+                return Err(StoreError::RecordRefused {
+                    reason: contribution_scope_moved(&record.record_key),
+                });
+            }
+        }
+        let additions = chain_additions(records, actual, head)?;
+        let next =
+            SnapshotRevision(
+                expected
+                    .0
+                    .checked_add(1)
+                    .ok_or_else(|| StoreError::Backend {
+                        reason: "service snapshot revision numbering is exhausted".to_owned(),
+                    })?,
+            );
+        // Retention runs after every fence, so a refused commit erases nothing.
+        purge_expired_operations(&mut state, &operator, prune_before_unix_seconds);
+        purge_expired_archives(&mut state, &operator, recorded_at);
+        purge_expired_challenges(&mut state, &operator, recorded_at);
+        insert_operation(&mut state, &operator, operation.clone());
+        state.service_snapshots.insert(
+            operator.clone(),
+            StoredServiceSnapshot {
+                snapshot: snapshot.clone(),
+                revision: next,
+            },
+        );
+        append_contribution_rows(&mut state, &operator, additions);
+        if let Some(archive) = &history.registration_archive {
+            persist_registration_archive(&mut state, &operator, archive)?;
+        }
+        if !history.events.is_empty() {
+            append_business_history_rows(
+                &mut state,
+                &operator,
+                &history.events,
+                history.retention_before_unix_seconds,
+                next.0,
+            )?;
+        }
+        append(
+            &mut state,
+            recorded_at,
+            StoreEvent::ServiceSnapshotReplaced {
+                operator_principal: operator,
+                service_snapshot_sha256: bytes_sha256(&snapshot.snapshot_bytes),
+            },
+        );
+        *base = state;
+        Ok(AtomicServiceOperationOutcome::Committed { revision: next })
+    })?
+}
+
+/// The disposition read: an exact retained operation under this key replays with the
+/// operator's current revision, a different meaning conflicts, and anything else is fresh.
+fn replay(
+    state: &State,
+    operator: &str,
+    operation: &OperationRecord,
+    prune_before_unix_seconds: u64,
+) -> Result<Option<AtomicServiceOperationOutcome>, StoreError> {
+    let Some(existing) = state
+        .operations
+        .get(&(operator.to_owned(), operation.key.clone()))
+        .filter(|stored| stored.record.created_at_unix_seconds >= prune_before_unix_seconds)
+    else {
+        return Ok(None);
+    };
+    let existing = existing.verified_record()?;
+    if existing.semantic_fingerprint_sha256 != operation.semantic_fingerprint_sha256 {
+        return Err(StoreError::IdempotencyConflict {
+            key: operation.key.idempotency_key.clone(),
+        });
+    }
+    let revision = state
+        .service_snapshots
+        .get(operator)
+        .map(|stored| stored.revision)
+        .ok_or_else(|| StoreError::Backend {
+            reason: "operation exists without an operator service revision".to_owned(),
+        })?;
+    Ok(Some(AtomicServiceOperationOutcome::Existing {
+        revision,
+        operation: Box::new(existing),
+    }))
+}
+
+fn chain_additions(
+    records: &[ContributionRecordWrite],
+    mut sequence: u64,
+    mut head: String,
+) -> Result<Vec<StoredContributionRecord>, StoreError> {
+    records
+        .iter()
+        .map(|record| {
+            sequence = sequence.checked_add(1).ok_or_else(|| StoreError::Backend {
+                reason: "contribution record sequence numbering is exhausted".to_owned(),
+            })?;
+            let record_sha256 = contribution_record_sha256(&record.record_bytes);
+            head = contribution_chain_step_sha256(
+                &head,
+                record.kind,
+                &record.record_key,
+                &record_sha256,
+            );
+            Ok(StoredContributionRecord {
+                sequence,
+                kind: record.kind,
+                record_key: record.record_key.clone(),
+                scope_key: record.scope_key.clone(),
+                record_bytes: record.record_bytes.clone(),
+                record_sha256,
+                chain_sha256: head.clone(),
+                projection: record.projection.clone(),
+            })
+        })
+        .collect()
+}
+
+fn append_contribution_rows(
+    state: &mut State,
+    operator: &str,
+    additions: Vec<StoredContributionRecord>,
+) {
+    let rows = state
+        .contribution_records
+        .entry(operator.to_owned())
+        .or_default();
+    for row in additions {
+        let index = rows.len();
+        let kind = contribution_kind_tag(row.kind);
+        state
+            .contribution_latest
+            .insert((operator.to_owned(), kind, row.record_key.clone()), index);
+        state
+            .contribution_first_in_scope
+            .entry((operator.to_owned(), kind, row.scope_key.clone()))
+            .or_insert(index);
+        if row.kind == ContributionRecordKind::Claim {
+            state
+                .contribution_scope_claims
+                .entry((operator.to_owned(), row.scope_key.clone()))
+                .or_default()
+                .insert(row.record_key.clone(), index);
+        }
+        rows.push(row);
+    }
+}
+
+fn persist_registration_archive(
+    state: &mut State,
+    operator: &str,
+    archive: &RegistrationArchiveRecord,
+) -> Result<(), StoreError> {
+    let key = (operator.to_owned(), archive.request_id.clone());
+    let refused = || StoreError::RecordRefused {
+        reason: "registration archive is missing its pending filing or already decided".to_owned(),
+    };
+    match (&archive.decision, state.registration_archives.get_mut(&key)) {
+        (None, None) => {
+            state.registration_archives.insert(key, archive.clone());
+        }
+        (None, Some(_)) => {
+            return Err(StoreError::IdempotencyConflict {
+                key: archive.request_id.clone(),
+            });
+        }
+        (Some(_), None) => return Err(refused()),
+        // The first decision replaces the pending row whole, deadline included: the decision
+        // deadline is supplied by the service at decision time.
+        (Some(_), Some(existing)) if existing.decision.is_none() => *existing = archive.clone(),
+        // A convergent re-decision commits a fresh operation and leaves the first ruling.
+        (Some(decision), Some(existing))
+            if existing
+                .decision
+                .as_ref()
+                .is_some_and(|current| current.status == decision.status) => {}
+        (Some(_), Some(_)) => return Err(refused()),
+    }
+    Ok(())
+}
+
+fn insert_operation(state: &mut State, operator: &str, record: OperationRecord) {
+    state.operation_ages.insert((
+        operator.to_owned(),
+        record.created_at_unix_seconds,
+        record.key.clone(),
+    ));
+    state.operation_ids.insert(
+        (operator.to_owned(), record.operation_id.clone()),
+        record.key.clone(),
+    );
+    state.operations.insert(
+        (operator.to_owned(), record.key.clone()),
+        MemoryOperation {
+            result_sha256: bytes_sha256(&record.result_bytes),
+            record,
+        },
+    );
+}
+
+fn remove_operation(state: &mut State, operator: &str, key: &OperationKey) {
+    if let Some(stored) = state.operations.remove(&(operator.to_owned(), key.clone())) {
+        state
+            .operation_ids
+            .remove(&(operator.to_owned(), stored.record.operation_id.clone()));
+        state.operation_ages.remove(&(
+            operator.to_owned(),
+            stored.record.created_at_unix_seconds,
+            key.clone(),
+        ));
+    }
+}
+
+/// Amortized purge: at most [`MAX_OPERATION_PURGE_PER_COMMIT`] expired rows of this operator,
+/// oldest first. Identifier reuse never waits for the drain: the commit releases an expired
+/// binding eagerly.
+fn purge_expired_operations(state: &mut State, operator: &str, before: u64) {
+    let expired = state
+        .operation_ages
+        .range((operator.to_owned(), 0, minimal_operation_key())..)
+        .take_while(|(owner, created_at, _)| owner == operator && *created_at < before)
+        .take(MAX_OPERATION_PURGE_PER_COMMIT)
+        .map(|(_, _, key)| key.clone())
+        .collect::<Vec<_>>();
+    for key in expired {
+        remove_operation(state, operator, &key);
+    }
+}
+
+fn minimal_operation_key() -> OperationKey {
+    OperationKey {
+        client_id: String::new(),
+        application_id: String::new(),
+        tenant_id: String::new(),
+        api_major: String::new(),
+        operation_kind: String::new(),
+        idempotency_key: String::new(),
+    }
+}
+
+/// The rows of one operator in a `(operator, id)`-keyed map.
+fn operator_range<'a, V>(
+    map: &'a BTreeMap<(String, String), V>,
+    operator: &'a str,
+) -> impl Iterator<Item = (&'a (String, String), &'a V)> + 'a {
+    map.range((operator.to_owned(), String::new())..)
+        .take_while(move |((owner, _), _)| owner == operator)
+}
+
+/// Oldest-first selection of at most [`MAX_AUXILIARY_PURGE_PER_COMMIT`] expired keys.
+fn oldest_expired<V>(
+    map: &BTreeMap<(String, String), V>,
+    operator: &str,
+    deadline: impl Fn(&V) -> u64,
+    now_unix_seconds: u64,
+) -> Vec<(String, String)> {
+    let mut expired = operator_range(map, operator)
+        .map(|(key, value)| (deadline(value), key))
+        .filter(|(deadline, _)| *deadline < now_unix_seconds)
+        .collect::<Vec<_>>();
+    expired.sort();
+    expired
+        .into_iter()
+        .take(MAX_AUXILIARY_PURGE_PER_COMMIT)
+        .map(|(_, key)| key.clone())
+        .collect()
+}
+
+fn purge_expired_archives(state: &mut State, operator: &str, now_unix_seconds: u64) {
+    for key in oldest_expired(
+        &state.registration_archives,
+        operator,
+        |archive| archive.retention_deadline_unix_seconds,
+        now_unix_seconds,
+    ) {
+        state.registration_archives.remove(&key);
+    }
+}
+
+fn purge_expired_challenges(state: &mut State, operator: &str, now_unix_seconds: u64) {
+    for key in oldest_expired(
+        &state.status_challenges,
+        operator,
+        |challenge| challenge.expires_at_unix_seconds,
+        now_unix_seconds,
+    ) {
+        state.status_challenges.remove(&key);
+    }
+}
+
+/// Append an ordered batch under fresh positions and purge, oldest first and bounded, the
+/// operator's rows recorded before `retention_before_unix_seconds`. A repeated event id
+/// refuses before anything changes.
+fn append_business_history_rows(
+    state: &mut State,
+    operator: &str,
+    events: &[BusinessHistoryEvent],
+    retention_before_unix_seconds: u64,
+    service_revision: u64,
+) -> Result<(), StoreError> {
+    let mut position = state
+        .business_history_high_water
+        .get(operator)
+        .copied()
+        .unwrap_or(0);
+    let mut batch = std::collections::BTreeSet::new();
+    let mut pending = Vec::with_capacity(events.len());
+    for source in events {
+        if state
+            .business_history_ids
+            .contains_key(&(operator.to_owned(), source.event_id.clone()))
+            || !batch.insert(source.event_id.as_str())
+        {
+            return Err(StoreError::IdempotencyConflict {
+                key: source.event_id.clone(),
+            });
+        }
+        position = position.checked_add(1).ok_or_else(|| StoreError::Backend {
+            reason: "business history position numbering is exhausted".to_owned(),
+        })?;
+        let mut event = source.clone();
+        event.event_position = position;
+        event.service_revision = service_revision;
+        if event.coverage_revision == 0 {
+            event.coverage_revision = service_revision;
+        }
+        pending.push(event);
+    }
+    for event in &pending {
+        state.business_history_ids.insert(
+            (operator.to_owned(), event.event_id.clone()),
+            event.event_position,
+        );
+    }
+    let rows = state
+        .business_history
+        .entry(operator.to_owned())
+        .or_default();
+    rows.extend(pending);
+    let mut expired = rows
+        .iter()
+        .filter(|event| event.recorded_at_unix_seconds < retention_before_unix_seconds)
+        .map(|event| (event.recorded_at_unix_seconds, event.event_position))
+        .collect::<Vec<_>>();
+    expired.sort_unstable();
+    expired.truncate(MAX_AUXILIARY_PURGE_PER_COMMIT);
+    if !expired.is_empty() {
+        let purged = expired
+            .into_iter()
+            .map(|(_, position)| position)
+            .collect::<std::collections::BTreeSet<_>>();
+        rows.retain(|event| {
+            let keep = !purged.contains(&event.event_position);
+            if !keep {
+                state
+                    .business_history_ids
+                    .remove(&(operator.to_owned(), event.event_id.clone()));
+            }
+            keep
+        });
+    }
+    state
+        .business_history_high_water
+        .insert(operator.to_owned(), position);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::super::InMemoryStore;
+    use crate::conformance::support::projection_fields;
+    use crate::*;
+    use ratahq_engine::OperatorPrincipal;
+
+    fn sealed(bytes: &[u8]) -> SealedServiceSnapshot {
+        SealedServiceSnapshot {
+            snapshot_bytes: bytes.to_vec(),
+        }
+    }
+
+    fn operator(value: &str) -> OperatorPrincipal {
+        OperatorPrincipal::new(value).unwrap()
+    }
+
+    #[tokio::test]
+    async fn atomic_late_failure_rolls_back_expired_operation_release() {
+        let store = InMemoryStore::new();
+        let principal = operator("operator-history-late-rollback");
+        store
+            .put_service_snapshot(&principal, &sealed(b"history-state-1"), None)
+            .await
+            .unwrap();
+        let old_key = OperationKey {
+            client_id: "client-history".to_owned(),
+            application_id: "application-history".to_owned(),
+            tenant_id: "tenant-history".to_owned(),
+            api_major: "v1".to_owned(),
+            operation_kind: "history-test".to_owned(),
+            idempotency_key: "history-old".to_owned(),
+        };
+        let old_operation = OperationRecord {
+            key: old_key.clone(),
+            operation_id: "operation-history-reused".to_owned(),
+            semantic_fingerprint_sha256: format!("sha256:{}", "a".repeat(64)),
+            created_at_unix_seconds: 1,
+            result_bytes: b"old-result".to_vec(),
+        };
+        let record = ContributionRecordWrite {
+            kind: ContributionRecordKind::Claim,
+            record_key: "tenant\u{1f}application\u{1f}claim".to_owned(),
+            scope_key: "tenant\u{1f}application\u{1f}subject".to_owned(),
+            record_bytes: b"claim-bytes".to_vec(),
+            projection: Some(projection_fields()),
+        };
+        store
+            .put_service_snapshot_and_operation(
+                &principal,
+                ServiceOperationWrite {
+                    snapshot: &sealed(b"history-state-2"),
+                    expected: SnapshotRevision(1),
+                    operation: &old_operation,
+                    prune_before_unix_seconds: 0,
+                    records: std::slice::from_ref(&record),
+                    expected_record_count: 0,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Corrupt only the stored witness. The late chain validation occurs after the expired
+        // operation-id binding would be released on a non-transactional implementation.
+        {
+            let mut state = store.state.lock().unwrap();
+            state
+                .contribution_records
+                .get_mut(principal.as_str())
+                .unwrap()[0]
+                .record_sha256 = format!("sha256:{}", "0".repeat(64));
+        }
+        let new_key = OperationKey {
+            idempotency_key: "history-new".to_owned(),
+            ..old_key.clone()
+        };
+        let new_operation = OperationRecord {
+            key: new_key.clone(),
+            operation_id: old_operation.operation_id.clone(),
+            semantic_fingerprint_sha256: format!("sha256:{}", "b".repeat(64)),
+            created_at_unix_seconds: 2,
+            result_bytes: b"new-result".to_vec(),
+        };
+        assert!(matches!(
+            store
+                .put_service_snapshot_and_operation(
+                    &principal,
+                    ServiceOperationWrite {
+                        snapshot: &sealed(b"history-state-3"),
+                        expected: SnapshotRevision(2),
+                        operation: &new_operation,
+                        prune_before_unix_seconds: 2,
+                        records: &[],
+                        expected_record_count: 1,
+                    },
+                )
+                .await,
+            Err(StoreError::Backend { .. })
+        ));
+        assert!(
+            store
+                .get_operation(&principal, &old_key)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .get_operation(&principal, &new_key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let state = store.state.lock().unwrap();
+        assert_eq!(
+            state
+                .service_snapshots
+                .get(principal.as_str())
+                .unwrap()
+                .revision,
+            SnapshotRevision(2)
+        );
+        assert_eq!(
+            state
+                .operation_ids
+                .get(&(principal.to_string(), old_operation.operation_id.clone())),
+            Some(&old_key)
+        );
+    }
+
+    /// Guarantee probe: asserts what the store holds, independent of the returned error.
+    /// `scripts/falsify_guards.py` reruns it with the fence disabled.
+    #[tokio::test]
+    async fn probe_a_stale_writer_changes_neither_bytes_nor_revision() {
+        let store = InMemoryStore::new();
+        let principal = operator("operator-principal");
+        store
+            .put_service_snapshot(&principal, &sealed(b"first"), None)
+            .await
+            .unwrap();
+        store
+            .put_service_snapshot(&principal, &sealed(b"second"), Some(SnapshotRevision(1)))
+            .await
+            .unwrap();
+        let _ = store
+            .put_service_snapshot(&principal, &sealed(b"clobber"), Some(SnapshotRevision(1)))
+            .await;
+        let read = store
+            .get_service_snapshot(&principal)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.snapshot, sealed(b"second"));
+        assert_eq!(read.revision, SnapshotRevision(2));
+    }
+
+    #[tokio::test]
+    async fn operation_creation_time_validator_is_postgres_safe() {
+        let base = OperationRecord {
+            key: OperationKey {
+                client_id: "client".to_owned(),
+                application_id: "application".to_owned(),
+                tenant_id: "tenant".to_owned(),
+                api_major: "v1".to_owned(),
+                operation_kind: "submission".to_owned(),
+                idempotency_key: "key".to_owned(),
+            },
+            operation_id: "operation".to_owned(),
+            semantic_fingerprint_sha256: format!("sha256:{}", "d".repeat(64)),
+            created_at_unix_seconds: 1,
+            result_bytes: b"result".to_vec(),
+        };
+        assert!(check_operation(&base).is_ok());
+        for invalid in [0, i64::MAX as u64 + 1] {
+            let operation = OperationRecord {
+                created_at_unix_seconds: invalid,
+                ..base.clone()
+            };
+            assert!(matches!(
+                check_operation(&operation),
+                Err(StoreError::RecordRefused { .. })
+            ));
+        }
+        let uppercase_digest = OperationRecord {
+            semantic_fingerprint_sha256: format!("sha256:{}", "A".repeat(64)),
+            ..base.clone()
+        };
+        assert!(matches!(
+            check_operation(&uppercase_digest),
+            Err(StoreError::RecordRefused { .. })
+        ));
+        let empty_lookup_key = OperationKey {
+            idempotency_key: String::new(),
+            ..base.key
+        };
+        let store = InMemoryStore::new();
+        assert!(matches!(
+            store
+                .get_operation(&operator("operator"), &empty_lookup_key)
+                .await,
+            Err(StoreError::RecordRefused { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn registration_archive_decision_copies_deadline_and_metadata() {
+        let store = InMemoryStore::new();
+        crate::conformance::check_registration_archive_filing_transitions_to_decision(&store)
+            .await
+            .unwrap();
+        let principal = operator("operator-archive-pending-decision");
+        let decided = store
+            .get_registration_archive(&principal, "request.archive")
+            .await
+            .unwrap()
+            .unwrap();
+        for field in ["operator", "request", "metadata"] {
+            let mut corrupt = decided.clone();
+            match field {
+                "operator" => corrupt.operator_principal = "operator-other".to_owned(),
+                "request" => corrupt.request_id = "request-other".to_owned(),
+                _ => corrupt.verifying_key = [0; 32],
+            }
+            store
+                .with_state(|state| {
+                    state
+                        .registration_archives
+                        .insert((principal.to_string(), decided.request_id.clone()), corrupt)
+                })
+                .unwrap();
+            assert!(
+                store
+                    .get_registration_archive(&principal, &decided.request_id)
+                    .await
+                    .is_err(),
+                "{field}"
+            );
+        }
     }
 }

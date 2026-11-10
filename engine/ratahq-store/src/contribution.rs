@@ -105,6 +105,10 @@ pub const MAX_CONTRIBUTION_RECORD_KEY_BYTES: usize = 1024;
 pub const MAX_CONTRIBUTION_RECORD_BYTES: usize = 1024 * 1024;
 pub const CONTRIBUTION_CHAIN_DOMAIN: &str = "ratahq-contribution-chain/1";
 
+/// Greatest `limit` a projection or self-view scope read accepts. Both reads return at most
+/// `limit + 1` rows.
+pub const MAX_CONTRIBUTION_SCOPE_CLAIMS_PAGE: u16 = 200;
+
 /// Additional applications selected beyond the caller's own contribution scope.
 pub const MAX_PROJECTION_SOURCES: usize = 8;
 /// One caller scope plus every allowed foreign source.
@@ -159,6 +163,48 @@ pub fn split_contribution_projection_page(
     } else {
         (rows, false)
     })
+}
+
+/// The gate every adapter applies to one commit's contribution batch: every record is valid,
+/// and the batch binds each `(kind, record_key)` to one scope. Against stored rows the same
+/// rule holds: a `(kind, record_key)` keeps the scope of its first version, and an adapter
+/// refuses a commit that would move it.
+pub fn check_contribution_batch(records: &[ContributionRecordWrite]) -> Result<(), StoreError> {
+    let mut scopes = std::collections::BTreeMap::new();
+    for record in records {
+        check_contribution_record(record)?;
+        let kind = contribution_kind_tag(record.kind);
+        if let Some(scope) = scopes.insert((kind, record.record_key.as_str()), &record.scope_key)
+            && scope != &record.scope_key
+        {
+            return refused(contribution_scope_moved(&record.record_key));
+        }
+    }
+    Ok(())
+}
+
+/// Stable ordinal of a record kind, for keyed lookups that need `Ord`.
+pub(crate) fn contribution_kind_tag(kind: ContributionRecordKind) -> u8 {
+    match kind {
+        ContributionRecordKind::Claim => 0,
+        ContributionRecordKind::Event => 1,
+    }
+}
+
+/// The refusal reason for a record key that would change scope.
+pub fn contribution_scope_moved(record_key: &str) -> String {
+    format!("contribution record key {record_key} is already bound to another scope")
+}
+
+/// The gate every adapter applies to a self-view scope read.
+pub fn check_contribution_scope_claims_read(scope_key: &str, limit: u16) -> Result<(), StoreError> {
+    check_contribution_record_key(scope_key)?;
+    if !(1..=MAX_CONTRIBUTION_SCOPE_CLAIMS_PAGE).contains(&limit) {
+        return refused(format!(
+            "contribution scope read limit must be between 1 and {MAX_CONTRIBUTION_SCOPE_CLAIMS_PAGE}"
+        ));
+    }
+    Ok(())
 }
 
 pub fn check_contribution_record(record: &ContributionRecordWrite) -> Result<(), StoreError> {
@@ -226,8 +272,10 @@ pub fn check_contribution_projection_query(
     if let Some(cursor) = &query.after_record_key {
         check_contribution_record_key(cursor)?;
     }
-    if !(1..=200).contains(&query.limit) {
-        return refused("contribution projection limit must be between 1 and 200");
+    if !(1..=MAX_CONTRIBUTION_SCOPE_CLAIMS_PAGE).contains(&query.limit) {
+        return refused(format!(
+            "contribution projection limit must be between 1 and {MAX_CONTRIBUTION_SCOPE_CLAIMS_PAGE}"
+        ));
     }
     Ok(())
 }
@@ -409,7 +457,8 @@ pub trait ContributionLedgerStore: Send + Sync {
     /// eligibility or confidentiality, newest first — by activity time descending, then by the
     /// latest version's sequence descending — and bounded to `limit + 1` rows so the caller
     /// can tell a truncated list (the oldest are the ones left out). Verify every returned
-    /// payload's digest.
+    /// payload's digest. A read refused by [`check_contribution_scope_claims_read`] is
+    /// `RecordRefused`.
     fn contribution_scope_claims(
         &self,
         operator: &OperatorPrincipal,
@@ -447,5 +496,147 @@ pub trait ContributionLedgerStore: Send + Sync {
 fn contribution_ledger_unsupported() -> StoreError {
     StoreError::Backend {
         reason: "contribution ledger is not supported by this store implementation".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use crate::conformance::support::{projection_fields, projection_query};
+    use crate::*;
+
+    #[test]
+    fn contribution_projection_metadata_requires_bounded_canonical_shape_and_kind() {
+        let mut record = ContributionRecordWrite {
+            kind: ContributionRecordKind::Claim,
+            record_key: "tenant\u{1f}application\u{1f}claim".to_owned(),
+            scope_key: "tenant\u{1f}application\u{1f}subject".to_owned(),
+            record_bytes: b"opaque-not-json".to_vec(),
+            projection: Some(projection_fields()),
+        };
+        let invalid: &[fn(&mut crate::ContributionProjectionFields)] = &[
+            |fields| fields.grant_id.clear(),
+            |fields| fields.grant_id = "g".repeat(513),
+            |fields| fields.recipient = "r".repeat(513),
+            |fields| fields.recipient = "recipient\n".to_owned(),
+            |fields| fields.signal_type.clear(),
+            |fields| fields.signal_type = "é".repeat(129),
+            |fields| fields.purpose = "living-record".to_owned(),
+            |fields| fields.consent_start = 2,
+            |fields| {
+                fields.consent_start = 1;
+                fields.activity_at = 0;
+            },
+            |fields| fields.activity_at = 2,
+        ];
+        for change in invalid {
+            let mut fields = projection_fields();
+            fields.consent_end = 1;
+            change(&mut fields);
+            record.projection = Some(fields);
+            assert!(matches!(
+                check_contribution_record(&record),
+                Err(StoreError::RecordRefused { .. })
+            ));
+        }
+        for purpose in ["living_record", "standing_evidence", "safety"] {
+            let mut fields = projection_fields();
+            fields.grant_id = "é".repeat(256);
+            fields.recipient = "r".repeat(512);
+            fields.signal_type = "é".repeat(128);
+            fields.purpose = purpose.to_owned();
+            fields.consent_start = u64::MAX;
+            fields.activity_at = u64::MAX;
+            record.projection = Some(fields);
+            assert_eq!(check_contribution_record(&record), Ok(()));
+        }
+        record.projection = None;
+        assert!(matches!(
+            check_contribution_record(&record),
+            Err(StoreError::RecordRefused { .. })
+        ));
+        record.kind = ContributionRecordKind::Event;
+        assert_eq!(check_contribution_record(&record), Ok(()));
+        record.projection = Some(projection_fields());
+        assert!(matches!(
+            check_contribution_record(&record),
+            Err(StoreError::RecordRefused { .. })
+        ));
+    }
+
+    #[test]
+    fn contribution_projection_query_refuses_bad_coordinates_periods_and_bounds() {
+        let invalid: &[fn(&mut ContributionProjectionQuery)] = &[
+            |query| query.scope_keys.clear(),
+            |query| query.grant_id.clear(),
+            |query| query.grant_id = "g".repeat(513),
+            |query| query.recipient = "r".repeat(513),
+            |query| query.recipient = "recipient\0".to_owned(),
+            |query| query.purpose = "Safety".to_owned(),
+            |query| {
+                query.period_start = 2;
+                query.period_end = 1;
+            },
+            |query| query.after_record_key = Some(String::new()),
+            |query| query.after_record_key = Some("cursor\n".to_owned()),
+            |query| query.after_record_key = Some("é".repeat(513)),
+            |query| query.limit = 0,
+            |query| query.limit = 201,
+        ];
+        for change in invalid {
+            let mut query = projection_query("tenant\u{1f}application\u{1f}subject");
+            change(&mut query);
+            assert!(matches!(
+                check_contribution_projection_query(&query),
+                Err(StoreError::RecordRefused { .. })
+            ));
+        }
+        let mut query = projection_query("tenant\u{1f}application\u{1f}subject");
+        query.after_record_key = Some("é".repeat(512));
+        query.period_start = u64::MAX;
+        assert_eq!(check_contribution_projection_query(&query), Ok(()));
+        query.period_start = 0;
+        query.period_end = 0;
+        query.limit = 1;
+        assert_eq!(check_contribution_projection_query(&query), Ok(()));
+    }
+
+    #[test]
+    fn contribution_keys_allow_partition_separators_but_no_other_controls() {
+        let mut record = ContributionRecordWrite {
+            kind: crate::ContributionRecordKind::Claim,
+            record_key: "tenant\u{1f}application\u{1f}claim".to_owned(),
+            scope_key: "tenant\u{1f}application\u{1f}subject".to_owned(),
+            record_bytes: b"claim".to_vec(),
+            projection: Some(projection_fields()),
+        };
+        assert_eq!(check_contribution_record(&record), Ok(()));
+        for key in ["", "tenant\0claim", "tenant\nclaim", "tenant\u{7f}claim"] {
+            record.record_key = key.to_owned();
+            assert!(matches!(
+                check_contribution_record(&record),
+                Err(StoreError::RecordRefused { .. })
+            ));
+        }
+        record.record_key = "k".repeat(crate::MAX_CONTRIBUTION_RECORD_KEY_BYTES + 1);
+        assert!(matches!(
+            check_contribution_record(&record),
+            Err(StoreError::RecordRefused { .. })
+        ));
+        record.record_key = "valid".to_owned();
+        for scope in [
+            "",
+            "tenant\0subject",
+            "tenant\nsubject",
+            "tenant\u{7f}subject",
+            &"s".repeat(crate::MAX_CONTRIBUTION_RECORD_KEY_BYTES + 1),
+        ] {
+            record.scope_key = scope.to_owned();
+            assert!(matches!(
+                check_contribution_record(&record),
+                Err(StoreError::RecordRefused { .. })
+            ));
+        }
     }
 }

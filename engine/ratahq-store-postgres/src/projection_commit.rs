@@ -7,7 +7,7 @@
 use crate::rows::to_json;
 use crate::transaction::AttemptError;
 use ratahq_store::{
-    ContributionRecordWrite, MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT, StoreError, StoreEvent,
+    ContributionRecordWrite, MAX_AUXILIARY_PURGE_PER_COMMIT, StoreError, StoreEvent,
 };
 use sqlx::PgConnection;
 
@@ -42,12 +42,12 @@ pub(crate) async fn journal_snapshot_replacement(
                 recorded_at,
                 event: to_json(&event)?,
                 history_retention_before,
-                purge_limit: i64::try_from(MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT).map_err(
-                    |_| StoreError::Backend {
+                purge_limit: i64::try_from(MAX_AUXILIARY_PURGE_PER_COMMIT).map_err(|_| {
+                    StoreError::Backend {
                         reason: "business history purge bound is not PostgreSQL-representable"
                             .to_owned(),
-                    },
-                )?,
+                    }
+                })?,
             };
             if records.len() == 1 && update.try_fresh(connection).await? {
                 return Ok(());
@@ -69,14 +69,12 @@ pub(crate) async fn journal_snapshot_replacement(
             .bind(recorded_at)
             .bind(to_json(&event)?)
             .bind(history_retention_before)
-            .bind(
-                i64::try_from(MAX_BUSINESS_HISTORY_PURGE_PER_COMMIT).map_err(|_| {
-                    StoreError::Backend {
-                        reason: "business history purge bound is not PostgreSQL-representable"
-                            .to_owned(),
-                    }
-                })?,
-            )
+            .bind(i64::try_from(MAX_AUXILIARY_PURGE_PER_COMMIT).map_err(|_| {
+                StoreError::Backend {
+                    reason: "business history purge bound is not PostgreSQL-representable"
+                        .to_owned(),
+                }
+            })?)
             .execute(connection)
             .await?;
             Ok(())

@@ -2,7 +2,41 @@
 //!
 //! Every [`crate::Store`] adapter drives these suites from its own tests so the reference and
 //! each adapter judge identical fixtures. The module exists only under `cfg(test)` or the
-//! non-default `conformance` feature; production builds do not compile it.
+//! non-default `conformance` feature; production builds do not compile it. Suites that seed
+//! fixed operators expect a fresh store; corruption cases that need an adapter's own seam stay
+//! in that adapter's tests.
+
+macro_rules! ensure {
+    ($condition:expr, $($message:tt)+) => {
+        if !($condition) {
+            return Err(format!($($message)+));
+        }
+    };
+}
+
+macro_rules! ensure_eq {
+    ($left:expr, $right:expr, $($message:tt)+) => {{
+        let (left, right) = (&$left, &$right);
+        if left != right {
+            return Err(format!("{}: {:?} != {:?}", format!($($message)+), left, right));
+        }
+    }};
+}
+
+mod auxiliary;
+mod engine;
+mod evidence;
+mod history;
+mod operations;
+mod service_state;
+pub mod support;
+
+pub use auxiliary::*;
+pub use engine::*;
+pub use evidence::*;
+pub use history::*;
+pub use operations::*;
+pub use service_state::*;
 
 use std::collections::BTreeMap;
 
@@ -578,12 +612,16 @@ pub async fn check_contribution_projection_store_conformance<S: Store>(
             fields.activity_at = 0;
         }),
     ];
-    for scope in [
+    // A record key is bound to one scope, so each foreign scope holds its own key.
+    for (index, scope) in [
         "other-tenant\u{1f}application\u{1f}subject",
         "projection-tenant\u{1f}other-application\u{1f}subject",
         "projection-tenant\u{1f}application\u{1f}other-subject",
-    ] {
-        let mut record = claim("é", |_| {});
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut record = claim(&format!("é-{index}"), |_| {});
         record.scope_key = scope.to_owned();
         records.push(record);
     }
@@ -678,11 +716,14 @@ pub async fn check_contribution_projection_store_conformance<S: Store>(
     )
     .await?;
 
-    for scope in [
+    for (index, scope) in [
         "other-tenant\u{1f}application\u{1f}subject",
         "projection-tenant\u{1f}other-application\u{1f}subject",
         "projection-tenant\u{1f}application\u{1f}other-subject",
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         query.scope_keys = vec![scope.to_owned()];
         expect(
             store,
@@ -690,7 +731,7 @@ pub async fn check_contribution_projection_store_conformance<S: Store>(
             &query,
             true,
             &[("work:review", 1, 0)],
-            &[("é", Active)],
+            &[(&format!("é-{index}"), Active)],
         )
         .await?;
     }
@@ -872,12 +913,10 @@ pub async fn check_contribution_projection_store_conformance<S: Store>(
     Ok(())
 }
 
-/// Drive the projection byte budget through any [`Store`]: a page of large claims is split by
-/// stored payload bytes, not only by `limit`, always emits at least one item, and pages with the
-/// same exclusive cursor rule until every eligible claim is emitted exactly once.
 /// The self-view read: the latest version of every claim of exactly one scope, whatever its
 /// grant, purpose, eligibility or confidentiality; never another scope's, never an event row;
-/// newest first (activity time, then latest sequence) and bounded to `limit + 1`.
+/// newest first (activity time, then latest sequence) and bounded to `limit + 1`; a limit
+/// outside `1..=MAX_CONTRIBUTION_SCOPE_CLAIMS_PAGE` is `RecordRefused`.
 #[doc(hidden)]
 pub async fn check_contribution_scope_claims_conformance<S: Store>(
     store: &S,
@@ -1088,16 +1127,33 @@ pub async fn check_contribution_scope_claims_conformance<S: Store>(
     if !listed(store, &other_operator, &own, 10).await?.is_empty() {
         return Err("scope read must stay inside its operator".to_owned());
     }
-    if store
-        .contribution_scope_claims(&operator, &own, 0)
-        .await
-        .is_ok()
+    for limit in [0, crate::MAX_CONTRIBUTION_SCOPE_CLAIMS_PAGE + 1] {
+        let refused = store
+            .contribution_scope_claims(&operator, &own, limit)
+            .await;
+        if !matches!(refused, Err(StoreError::RecordRefused { .. })) {
+            return Err(format!(
+                "a scope read limit of {limit} must be RecordRefused, got {refused:?}"
+            ));
+        }
+    }
+    if listed(
+        store,
+        &operator,
+        &own,
+        crate::MAX_CONTRIBUTION_SCOPE_CLAIMS_PAGE,
+    )
+    .await?
+        != expected
     {
-        return Err("a zero scope read limit must refuse".to_owned());
+        return Err("a scope read at the maximum limit lists every claim".to_owned());
     }
     Ok(())
 }
 
+/// Drive the projection byte budget through any [`Store`]: a page of large claims is split by
+/// stored payload bytes, not only by `limit`, always emits at least one item, and pages with the
+/// same exclusive cursor rule until every eligible claim is emitted exactly once.
 #[doc(hidden)]
 pub async fn check_contribution_projection_byte_budget_conformance<S: Store>(
     store: &S,

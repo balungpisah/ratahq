@@ -1,25 +1,19 @@
-//! The in-memory reference suite, run against real PostgreSQL.
+//! The store contract, run against real PostgreSQL.
 //!
-//! These are the same semantic cases `ratahq_store::memory` proves, plus the cases only a
-//! database adapter can get wrong. They are the parity evidence: the adapter is admitted
-//! against the reference's semantics, not against its own idea of them.
+//! The shared `ratahq_store::conformance` suites run here exactly as they run against the
+//! in-memory reference, followed by the cases only a database adapter can get wrong
+//! (corruption through SQL, concurrency, session bounds, migrations, privileges).
 //!
 //! # Gating
 //!
-//! The dated-evaluation tests skip — passing, not failing — when `RATAHQ_TEST_DATABASE_URL`
-//! is unset. A skip is printed, and a skipped run is **not** evidence of anything: read the
-//! printed lines before believing this file proved something. Tests that are production
-//! admission evidence (the production-consumer state tests and every Contextual Passport v2
-//! evidence parity test) use `required_harness` instead and FAIL by name without the variable:
-//! an absent database is never turned into a green result for them. When the variable is set,
-//! each test creates a uniquely named schema in that database, runs the adapter's own
-//! migrations into it, and drops it after.
+//! Every test needs `RATAHQ_TEST_DATABASE_URL` and fails by name without it: an absent
+//! database is never a green result. Each test creates a uniquely named schema in that
+//! database, runs the adapter's own migrations into it, and drops it after.
 //!
 //! `#[sqlx::test]` and `testcontainers` are the preferred future harness recorded in the
 //! persistence decision. They are deliberately not used in this increment: `#[sqlx::test]`
 //! needs privileged per-test database creation, and `testcontainers` adds a Docker runtime
-//! dependency. Both remain the target once the adapter is a production admission candidate
-//! rather than a dated evaluation.
+//! dependency.
 
 #![allow(clippy::unwrap_used)]
 
@@ -31,12 +25,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use ratahq_engine::{
-    AnchorDesignation, ConsumerId, ControlDisposition, ControllerId, DependencyId,
-    EXECUTION_ARTIFACT_SCHEMA_VERSION, ExecutionArtifact, FirstPartyControlRoster,
-    MechanismManifest, NodeTerminal, Observation, ObservationSnapshot, OperatorPrincipal, Rational,
-    SnapshotEpoch, SourceHopReceipt, SubjectId, TraceAtom,
-};
+use ratahq_engine::{ControllerId, FirstPartyControlRoster, OperatorPrincipal, SubjectId};
 use ratahq_store::{
     AtomicServiceOperationOutcome, BusinessEventKind, BusinessEventSummary, BusinessHistoryEvent,
     BusinessHistoryQuery, BusinessHistoryWrite, ContributionLedgerStore,
@@ -44,11 +33,10 @@ use ratahq_store::{
     ContributionProjectionState, ContributionRecordKind, ContributionRecordWrite,
     EngineArtifactStore, EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload,
     EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceTransitionEnvelope, EvidenceV2Store,
-    HistoryScope, HistoryTarget, MAX_OPERATION_PURGE_PER_COMMIT, OperationKey, OperationRecord,
-    RegistrationArchiveDecision, RegistrationArchiveRecord, SealedContinuityRoster,
-    SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore, SnapshotRevision, StoreError,
-    StoreEvent, StoredContinuityRoster, StoredEvidenceRecordCoordinate,
-    StoredEvidenceTransitionCoordinate, bytes_sha256,
+    HistoryScope, HistoryTarget, OperationKey, OperationRecord, RegistrationArchiveRecord,
+    SealedContinuityRoster, SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore,
+    SnapshotRevision, StoreError, StoreEvent, StoredContinuityRoster,
+    StoredEvidenceRecordCoordinate, StoredEvidenceTransitionCoordinate, bytes_sha256,
 };
 use ratahq_store_postgres::PostgresStore;
 use sqlx::{
@@ -119,8 +107,6 @@ fn least_privilege_grants(schema: &str, role: &str) -> Vec<String> {
     grants
 }
 
-const SKIP_NOTICE: &str = "skipped: RATAHQ_TEST_DATABASE_URL unset";
-
 struct Harness {
     admin: PgPool,
     schema: String,
@@ -166,12 +152,13 @@ fn unique_schema_name() -> String {
     name
 }
 
-/// `None` means "no database configured, skip". Anything else failing is a real failure:
-/// once the operator points the suite at a database, a broken database is not a skip.
-async fn harness() -> Option<Harness> {
+/// Production-consumer persistence is a real PostgreSQL admission boundary: an absent database
+/// is never turned into a green result. Without `RATAHQ_TEST_DATABASE_URL` every test fails by
+/// name with the required variable in its message. Once the variable is set, a broken database
+/// is a failure too.
+async fn required_harness() -> Harness {
     let Ok(url) = env::var("RATAHQ_TEST_DATABASE_URL") else {
-        eprintln!("{SKIP_NOTICE}");
-        return None;
+        panic!("RATAHQ_TEST_DATABASE_URL is required for production-consumer PostgreSQL evidence");
     };
     let admin = PgPool::connect(&url).await.unwrap();
     let schema = unique_schema_name();
@@ -184,21 +171,11 @@ async fn harness() -> Option<Harness> {
         .unwrap()
         .options([("search_path", schema.as_str())]);
     let store = PostgresStore::connect_with_options(options).await.unwrap();
-    Some(Harness {
+    Harness {
         admin,
         schema,
         store,
-    })
-}
-
-/// Production-consumer persistence is a real PostgreSQL admission boundary. New coverage must
-/// never turn an absent database into a green result: callers either configure the database or
-/// receive an explicit failing test with the required variable in its message.
-async fn required_harness() -> Harness {
-    let Some(harness) = harness().await else {
-        panic!("RATAHQ_TEST_DATABASE_URL is required for production-consumer PostgreSQL evidence");
-    };
-    harness
+    }
 }
 
 #[tokio::test]
@@ -534,7 +511,6 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
         ("service_snapshots", "SELECT"),
         ("service_snapshots", "INSERT"),
         ("service_snapshots", "UPDATE"),
-        ("service_snapshots", "DELETE"),
         ("operations", "SELECT"),
         ("operations", "INSERT"),
         ("operations", "UPDATE"),
@@ -607,6 +583,7 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
     for (table, privilege) in [
         ("journal", "UPDATE"),
         ("journal", "DELETE"),
+        ("service_snapshots", "DELETE"),
         ("rosters", "UPDATE"),
         ("snapshots", "UPDATE"),
         ("snapshots", "DELETE"),
@@ -1166,104 +1143,16 @@ fn roster() -> FirstPartyControlRoster {
     }
 }
 
-fn roster_with_bob() -> FirstPartyControlRoster {
-    let mut value = roster();
-    value
-        .entries
-        .insert(subject("bob"), ControllerId::new("dave").unwrap());
-    value
-}
-
-fn snapshot(epoch: &str, affirmative: u32) -> ObservationSnapshot {
-    ObservationSnapshot {
-        consumer_id: ConsumerId::new("consumer.makeup").unwrap(),
-        snapshot_epoch: SnapshotEpoch::new(epoch).unwrap(),
-        subjects: vec![subject("alice"), subject("bob")],
-        anchors: vec![AnchorDesignation {
-            subject: subject("alice"),
-            raw_weight: Rational::one(),
-        }],
-        observations: vec![Observation {
-            source: subject("alice"),
-            target: subject("bob"),
-            dependency: DependencyId::new("review.a.b").unwrap(),
-            affirmative,
-            adverse: 0,
-        }],
-        display: Default::default(),
-    }
-}
-
-fn manifest() -> MechanismManifest {
-    snapshot("epoch.1", 2)
-        .to_mechanism_manifest(&roster_with_bob())
-        .unwrap()
-}
-
-/// A structurally valid artifact bound to `manifest_sha256`, with one anchor group carrying
-/// the whole restart weight and one traced terminal.
-fn artifact(manifest_sha256: &str, mass: Rational) -> ExecutionArtifact {
-    ExecutionArtifact {
-        schema_version: EXECUTION_ARTIFACT_SCHEMA_VERSION.to_owned(),
-        manifest_sha256: manifest_sha256.to_owned(),
-        publication_state: "quarantined-internal-experiment".to_owned(),
-        production_authorized: false,
-        anchor_vector: [("anchor-group:alice".to_owned(), Rational::one())].into(),
-        nodes: vec![NodeTerminal {
-            subject: subject("bob"),
-            value: mass.clone(),
-            atoms: vec![TraceAtom {
-                mass,
-                anchor_group: "anchor-group:alice".to_owned(),
-                hops: vec![SourceHopReceipt {
-                    source: subject("alice"),
-                    target: subject("bob"),
-                    influence_principal: "principal:alice".to_owned(),
-                    control_disposition: ControlDisposition::KnownIndependent,
-                    budget_key: "principal:alice".to_owned(),
-                    source_participation_epoch: "participation.alice".to_owned(),
-                    source_person_provenance_epoch: "provenance.alice".to_owned(),
-                    dependency: DependencyId::new("review.a.b").unwrap(),
-                }],
-            }],
-        }],
-        sinks: Vec::new(),
-        principal_budget_sinks: Vec::new(),
-    }
-}
-
 // --------------------------------------------------------------------------
 // The suite
 // --------------------------------------------------------------------------
 
 #[tokio::test]
 async fn rosters_replace_and_journal() {
-    let Some(harness) = harness().await else {
-        return;
-    };
-    let store = &harness.store;
-
-    store.put_roster(&roster()).await.unwrap();
-    let second = roster_with_bob();
-    store.put_roster(&second).await.unwrap();
-
-    let read = store
-        .get_roster(&OperatorPrincipal::new("operator-principal").unwrap())
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_rosters_replace_and_journal(&harness.store)
         .await
-        .unwrap()
         .unwrap();
-    // Replaced whole, not merged: the second roster is exactly what comes back.
-    assert_eq!(read, second);
-
-    let journal = store.journal(0, 10).await.unwrap();
-    assert_eq!(journal.len(), 2);
-    assert_eq!(journal[0].sequence, 1);
-    assert_eq!(journal[1].sequence, 2);
-    assert!(matches!(
-        journal[1].event,
-        StoreEvent::RosterReplaced { .. }
-    ));
-
     harness.teardown().await;
 }
 
@@ -1304,7 +1193,9 @@ fn history_event(
     BusinessHistoryEvent {
         event_id: event_id.to_owned(),
         schema_version: 1,
-        scope: HistoryScope::Tenant {
+        scope: HistoryScope::Workload {
+            client_id: "client.one".to_owned(),
+            application_id: "application.one".to_owned(),
             tenant_id: tenant_id.to_owned(),
         },
         actor_client_id: "client.one".to_owned(),
@@ -1338,230 +1229,15 @@ fn history_event(
 async fn registration_archive_pending_row_transitions_to_decision() {
     let harness = required_harness().await;
     let store = &harness.store;
+    ratahq_store::conformance::check_registration_archive_filing_transitions_to_decision(store)
+        .await
+        .unwrap();
     let operator = OperatorPrincipal::new("operator-archive-pending-decision").unwrap();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    let decided_archive = store
+        .get_registration_archive(&operator, "request.archive")
+        .await
         .unwrap()
-        .as_secs();
-    let verifying_key = [7_u8; 32];
-    let filing_archive = RegistrationArchiveRecord {
-        operator_principal: operator.to_string(),
-        scope_tenant_id: Some("tenant.one".to_owned()),
-        request_id: "request.archive".to_owned(),
-        application_id: "application.one".to_owned(),
-        key_id: "key.one".to_owned(),
-        verifying_key,
-        contact: "applicant@example.test".to_owned(),
-        subjects: vec!["subject.one".to_owned()],
-        filed_at_unix_seconds: now,
-        pending_expires_at_unix_seconds: now + 120,
-        retention_deadline_unix_seconds: now + 86_400,
-        provenance: "atomic-operation".to_owned(),
-        coverage_revision: 0,
-        decision: None,
-    };
-    let history_for = |archive, events| BusinessHistoryWrite {
-        events,
-        retention_before_unix_seconds: 0,
-        registration_archive: Some(archive),
-    };
-    let filing_event = history_event(
-        "archive-history-filing",
-        "tenant.one",
-        now,
-        "operation.filing",
-        BusinessEventKind::RegistrationFiled,
-    );
-
-    store
-        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
-        .await
         .unwrap();
-    let mut filing_operation = operation();
-    filing_operation.key.idempotency_key = "idem-filing".to_owned();
-    filing_operation.operation_id = "operation.filing".to_owned();
-    filing_operation.created_at_unix_seconds = now;
-    assert_eq!(
-        store
-            .put_service_snapshot_and_operation_with_history(
-                &operator,
-                ServiceOperationWrite {
-                    snapshot: &service_snapshot(b"filed"),
-                    expected: SnapshotRevision(1),
-                    operation: &filing_operation,
-                    prune_before_unix_seconds: 0,
-                    records: &[],
-                    expected_record_count: 0,
-                },
-                &history_for(filing_archive.clone(), vec![filing_event.clone()]),
-            )
-            .await
-            .unwrap(),
-        AtomicServiceOperationOutcome::Committed {
-            revision: SnapshotRevision(2)
-        }
-    );
-
-    let decision_is_json_null: bool = sqlx::query_scalar(AssertSqlSafe(format!(
-        "SELECT archive->'decision' = 'null'::jsonb FROM \"{}\".registration_archives \
-         WHERE operator_principal = $1 AND request_id = $2",
-        harness.schema
-    )))
-    .bind(operator.as_str())
-    .bind("request.archive")
-    .fetch_one(&harness.admin)
-    .await
-    .unwrap();
-    assert!(
-        decision_is_json_null,
-        "filing must persist JSON null decision"
-    );
-
-    let decided_archive = RegistrationArchiveRecord {
-        retention_deadline_unix_seconds: now + 86_401,
-        decision: Some(RegistrationArchiveDecision {
-            status: "approved".to_owned(),
-            decided_by_client_id: "manager.one".to_owned(),
-            decided_at_unix_seconds: now + 1,
-            operation_id: "operation.approval".to_owned(),
-            reason: None,
-            approved_client_id: Some("client.one".to_owned()),
-            approved_workload_id: Some("workload.one".to_owned()),
-            tenant_id: Some("tenant.one".to_owned()),
-        }),
-        ..filing_archive.clone()
-    };
-    let mut rollback_operation = operation();
-    rollback_operation.key.idempotency_key = "idem-approval-rollback".to_owned();
-    rollback_operation.operation_id = "operation.approval-rollback".to_owned();
-    rollback_operation.semantic_fingerprint_sha256 = digest('d');
-    rollback_operation.created_at_unix_seconds = now + 1;
-    assert!(matches!(
-        store
-            .put_service_snapshot_and_operation_with_history(
-                &operator,
-                ServiceOperationWrite {
-                    snapshot: &service_snapshot(b"approval-rollback"),
-                    expected: SnapshotRevision(2),
-                    operation: &rollback_operation,
-                    prune_before_unix_seconds: 0,
-                    records: &[],
-                    expected_record_count: 0,
-                },
-                &history_for(decided_archive.clone(), vec![filing_event.clone()],),
-            )
-            .await,
-        Err(StoreError::IdempotencyConflict { .. })
-    ));
-    assert_eq!(
-        store
-            .get_operation(&operator, &rollback_operation.key)
-            .await
-            .unwrap(),
-        None
-    );
-    assert_eq!(
-        store
-            .get_service_snapshot(&operator)
-            .await
-            .unwrap()
-            .unwrap()
-            .revision,
-        SnapshotRevision(2)
-    );
-    let pending_after_rollback = store
-        .registration_archives(&operator, "application.one", "key.one", &verifying_key)
-        .await
-        .unwrap();
-    assert_eq!(pending_after_rollback.len(), 1);
-    assert_eq!(pending_after_rollback[0], filing_archive);
-    let decision_is_still_json_null: bool = sqlx::query_scalar(AssertSqlSafe(format!(
-        "SELECT archive->'decision' = 'null'::jsonb FROM \"{}\".registration_archives \
-         WHERE operator_principal = $1 AND request_id = $2",
-        harness.schema
-    )))
-    .bind(operator.as_str())
-    .bind("request.archive")
-    .fetch_one(&harness.admin)
-    .await
-    .unwrap();
-    assert!(decision_is_still_json_null);
-
-    let mut approval_operation = operation();
-    approval_operation.key.idempotency_key = "idem-approval".to_owned();
-    approval_operation.operation_id = "operation.approval".to_owned();
-    approval_operation.semantic_fingerprint_sha256 = digest('c');
-    approval_operation.created_at_unix_seconds = now + 1;
-    assert_eq!(
-        store
-            .put_service_snapshot_and_operation_with_history(
-                &operator,
-                ServiceOperationWrite {
-                    snapshot: &service_snapshot(b"approved"),
-                    expected: SnapshotRevision(2),
-                    operation: &approval_operation,
-                    prune_before_unix_seconds: 0,
-                    records: &[],
-                    expected_record_count: 0,
-                },
-                &history_for(
-                    decided_archive.clone(),
-                    vec![history_event(
-                        "archive-history-approved",
-                        "tenant.one",
-                        now + 1,
-                        "operation.approval",
-                        BusinessEventKind::RegistrationApproved,
-                    )],
-                ),
-            )
-            .await
-            .unwrap(),
-        AtomicServiceOperationOutcome::Committed {
-            revision: SnapshotRevision(3)
-        }
-    );
-
-    let archives = store
-        .registration_archives(&operator, "application.one", "key.one", &verifying_key)
-        .await
-        .unwrap();
-    assert_eq!(archives.len(), 1);
-    assert_eq!(
-        archives[0]
-            .decision
-            .as_ref()
-            .map(|decision| decision.status.as_str()),
-        Some("approved")
-    );
-    assert_eq!(archives[0], decided_archive);
-
-    assert_eq!(
-        store
-            .get_registration_archive(&operator, "request.archive")
-            .await
-            .unwrap(),
-        Some(decided_archive.clone())
-    );
-    assert!(
-        store
-            .get_registration_archive(&operator, "request.missing")
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let other = OperatorPrincipal::new("operator-archive-other").unwrap();
-    assert!(
-        store
-            .get_registration_archive(&other, "request.archive")
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(matches!(
-        store.get_registration_archive(&operator, "").await,
-        Err(StoreError::RecordRefused { .. })
-    ));
     // JSON metadata must agree with both lookup identity and the indexed tenant scope.
     for (field, value) in [
         ("operator_principal", "operator-other"),
@@ -1587,6 +1263,112 @@ async fn registration_archive_pending_row_transitions_to_decision() {
         );
     }
 
+    let pending = OperatorPrincipal::new("operator-archive-json-null").unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let filing_archive = RegistrationArchiveRecord {
+        operator_principal: pending.to_string(),
+        scope_tenant_id: Some("tenant.one".to_owned()),
+        request_id: "request.archive".to_owned(),
+        application_id: "application.one".to_owned(),
+        key_id: "key.one".to_owned(),
+        verifying_key: [7_u8; 32],
+        contact: "applicant@example.test".to_owned(),
+        subjects: vec!["subject.one".to_owned()],
+        filed_at_unix_seconds: now,
+        pending_expires_at_unix_seconds: now + 120,
+        retention_deadline_unix_seconds: now + 86_400,
+        provenance: "atomic-operation".to_owned(),
+        coverage_revision: 0,
+        decision: None,
+    };
+    let filing_event = history_event(
+        "archive-history-filing",
+        "tenant.one",
+        now,
+        "operation.filing",
+        BusinessEventKind::RegistrationFiled,
+    );
+    let decision_is_json_null = || async {
+        sqlx::query_scalar::<_, bool>(AssertSqlSafe(format!(
+            "SELECT archive->'decision' = 'null'::jsonb FROM \"{}\".registration_archives \
+             WHERE operator_principal = $1 AND request_id = $2",
+            harness.schema
+        )))
+        .bind(pending.as_str())
+        .bind("request.archive")
+        .fetch_one(&harness.admin)
+        .await
+        .unwrap()
+    };
+    store
+        .put_service_snapshot(&pending, &service_snapshot(b"genesis"), None)
+        .await
+        .unwrap();
+    let mut filing_operation = operation();
+    filing_operation.key.idempotency_key = "idem-filing".to_owned();
+    filing_operation.operation_id = "operation.filing".to_owned();
+    filing_operation.created_at_unix_seconds = now;
+    store
+        .put_service_snapshot_and_operation_with_history(
+            &pending,
+            ServiceOperationWrite {
+                snapshot: &service_snapshot(b"filed"),
+                expected: SnapshotRevision(1),
+                operation: &filing_operation,
+                prune_before_unix_seconds: 0,
+                records: &[],
+                expected_record_count: 0,
+            },
+            &BusinessHistoryWrite {
+                events: vec![filing_event.clone()],
+                retention_before_unix_seconds: 0,
+                registration_archive: Some(filing_archive.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        decision_is_json_null().await,
+        "filing must persist JSON null decision"
+    );
+    let mut rollback_operation = operation();
+    rollback_operation.key.idempotency_key = "idem-approval-rollback".to_owned();
+    rollback_operation.operation_id = "operation.approval-rollback".to_owned();
+    rollback_operation.semantic_fingerprint_sha256 = digest('d');
+    rollback_operation.created_at_unix_seconds = now + 1;
+    let decided = RegistrationArchiveRecord {
+        decision: decided_archive.decision.clone(),
+        retention_deadline_unix_seconds: now + 86_401,
+        ..filing_archive
+    };
+    assert!(matches!(
+        store
+            .put_service_snapshot_and_operation_with_history(
+                &pending,
+                ServiceOperationWrite {
+                    snapshot: &service_snapshot(b"approval-rollback"),
+                    expected: SnapshotRevision(2),
+                    operation: &rollback_operation,
+                    prune_before_unix_seconds: 0,
+                    records: &[],
+                    expected_record_count: 0,
+                },
+                &BusinessHistoryWrite {
+                    events: vec![filing_event],
+                    retention_before_unix_seconds: 0,
+                    registration_archive: Some(decided),
+                },
+            )
+            .await,
+        Err(StoreError::IdempotencyConflict { .. })
+    ));
+    assert!(
+        decision_is_json_null().await,
+        "a rolled-back decision leaves JSON null"
+    );
     harness.teardown().await;
 }
 
@@ -1789,7 +1571,9 @@ async fn business_history_identifier_search_is_literal_across_adapters_and_pages
     }
     let mut foreign = events[0].clone();
     foreign.event_id = "foreign-history-under_1".to_owned();
-    foreign.scope = HistoryScope::Tenant {
+    foreign.scope = HistoryScope::Workload {
+        client_id: "client.one".to_owned(),
+        application_id: "application.one".to_owned(),
         tenant_id: "tenant.other".to_owned(),
     };
     events.push(foreign);
@@ -1955,423 +1739,44 @@ async fn business_history_identifier_search_is_literal_across_adapters_and_pages
 }
 
 /// A selective filter must not make one page walk the whole tenant history: each page examines
-/// at most `MAX_BUSINESS_HISTORY_SCAN_WINDOW` tenant rows, may come back short or empty with a
-/// continuation cursor, and the concatenated pages still equal the reference adapter's matches.
+/// at most `MAX_BUSINESS_HISTORY_SCAN_WINDOW` tenant rows.
 #[tokio::test]
 async fn business_history_selective_filters_page_through_bounded_scan_windows() {
     let harness = required_harness().await;
-    let postgres = &harness.store;
-    let memory = ratahq_store::InMemoryStore::new();
-    let operator = OperatorPrincipal::new("operator-history-scan-window").unwrap();
-    let window = ratahq_store::MAX_BUSINESS_HISTORY_SCAN_WINDOW;
-    let mut events = Vec::new();
-    for index in 0..(2 * window + 50) {
-        let foreign = index % 7 == 3;
-        let mut event = history_event(
-            &format!("window-{index}"),
-            if foreign {
-                "tenant.window.other"
-            } else {
-                "tenant.window"
-            },
-            200,
-            "operation.window",
-            if index % 500 == 499 {
-                BusinessEventKind::LifecycleChanged
-            } else {
-                BusinessEventKind::ClaimSubmitted
-            },
-        );
-        if index == 1_234 || index == 2 * window + 10 {
-            event.summary.idempotency_key = Some(format!("needle-{index}"));
-        }
-        events.push(event);
-    }
-    let snapshot = service_snapshot(b"history-scan-window-snapshot");
-    postgres
-        .put_service_snapshot(&operator, &snapshot, None)
-        .await
-        .unwrap();
-    memory
-        .put_service_snapshot(&operator, &snapshot, None)
-        .await
-        .unwrap();
-    for chunk in events.chunks(400) {
-        postgres
-            .append_business_history(&operator, chunk, 0)
-            .await
-            .unwrap();
-        memory
-            .append_business_history(&operator, chunk, 0)
-            .await
-            .unwrap();
-    }
-    let base = BusinessHistoryQuery {
-        scope: HistoryScope::Tenant {
-            tenant_id: "tenant.window".to_owned(),
-        },
-        cursor_position: None,
-        upper_revision: None,
-        limit: 20,
-        kind: None,
-        state: None,
-        from_unix_seconds: None,
-        to_unix_seconds: None,
-        identifier: None,
-        retention_before_unix_seconds: 0,
-    };
-    let tenant_rows = events
-        .iter()
-        .filter(|event| event.scope.tenant_id() == "tenant.window")
-        .count();
-    for (query, expected) in [
-        (
-            BusinessHistoryQuery {
-                identifier: Some("needle".to_owned()),
-                ..base.clone()
-            },
-            vec![
-                "window-1234".to_owned(),
-                format!("window-{}", 2 * window + 10),
-            ],
-        ),
-        (
-            BusinessHistoryQuery {
-                identifier: Some("no-such-identifier".to_owned()),
-                ..base.clone()
-            },
-            Vec::new(),
-        ),
-        (
-            BusinessHistoryQuery {
-                kind: Some(BusinessEventKind::LifecycleChanged),
-                ..base.clone()
-            },
-            events
-                .iter()
-                .filter(|event| {
-                    event.scope.tenant_id() == "tenant.window"
-                        && event.kind == BusinessEventKind::LifecycleChanged
-                })
-                .map(|event| event.event_id.clone())
-                .collect(),
-        ),
-    ] {
-        let mut query = query;
-        let mut actual = Vec::new();
-        let mut pages = 0;
-        loop {
-            let reference = memory.business_history(&operator, &query).await.unwrap();
-            let page = postgres.business_history(&operator, &query).await.unwrap();
-            assert_eq!(page, reference, "cursor {:?}", query.cursor_position);
-            pages += 1;
-            actual.extend(page.events.iter().map(|event| event.event_id.clone()));
-            let Some(cursor) = page.next_cursor_position else {
-                break;
-            };
-            assert!(cursor > query.cursor_position.unwrap_or(0));
-            query.cursor_position = Some(cursor);
-            query.upper_revision = Some(page.upper_revision);
-        }
-        assert_eq!(actual, expected, "{:?}", query.identifier);
-        assert!(pages <= tenant_rows.div_ceil(window) + 1, "{pages} pages");
-    }
-    let first = postgres
-        .business_history(
-            &operator,
-            &BusinessHistoryQuery {
-                identifier: Some("no-such-identifier".to_owned()),
-                ..base.clone()
-            },
-        )
-        .await
-        .unwrap();
-    assert!(first.events.is_empty());
-    assert!(first.next_cursor_position.is_some());
+    ratahq_store::conformance::check_business_history_selective_filters_scan_bounded_windows(
+        &harness.store,
+    )
+    .await
+    .unwrap();
     harness.teardown().await;
 }
 
 #[tokio::test]
 async fn operation_history_backfill_pages_by_stable_cursor_against_postgres() {
     let harness = required_harness().await;
-    let store = &harness.store;
-    let operator = OperatorPrincipal::new("operator-history-backfill-pg").unwrap();
-    store
-        .put_service_snapshot(&operator, &service_snapshot(b"backfill-genesis"), None)
-        .await
-        .unwrap();
-    let make_operation = |suffix: &str, created_at_unix_seconds: u64| {
-        let mut value = operation();
-        value.key.client_id = "client-history-backfill".to_owned();
-        value.key.application_id = "application-history-backfill".to_owned();
-        value.key.tenant_id = "tenant-history-backfill".to_owned();
-        value.key.operation_kind = "backfill-test".to_owned();
-        value.key.idempotency_key = format!("idem-backfill-{suffix}");
-        value.operation_id = format!("operation-backfill-{suffix}");
-        value.created_at_unix_seconds = created_at_unix_seconds;
-        value.result_bytes = format!("result-backfill-{suffix}").into_bytes();
-        value
-    };
-    let operations = [
-        make_operation("a", 100),
-        make_operation("b", 100),
-        make_operation("c", 101),
-    ];
-    for (index, value) in operations.iter().enumerate() {
-        store
-            .put_service_snapshot_and_operation(
-                &operator,
-                ServiceOperationWrite {
-                    snapshot: &service_snapshot(format!("backfill-state-{}", index + 2).as_bytes()),
-                    expected: SnapshotRevision(index as u64 + 1),
-                    operation: value,
-                    prune_before_unix_seconds: 0,
-                    records: &[],
-                    expected_record_count: 0,
-                },
-            )
-            .await
-            .unwrap();
-    }
-    let first = store
-        .list_operations_for_history_backfill(&operator, None, None, 2)
-        .await
-        .unwrap();
-    assert_eq!(
-        first
-            .iter()
-            .map(|value| value.operation_id.as_str())
-            .collect::<Vec<_>>(),
-        ["operation-backfill-a", "operation-backfill-b"]
-    );
-    let second = store
-        .list_operations_for_history_backfill(
-            &operator,
-            Some(first[1].created_at_unix_seconds),
-            Some(&first[1].operation_id),
-            2,
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        second
-            .iter()
-            .map(|value| value.operation_id.as_str())
-            .collect::<Vec<_>>(),
-        ["operation-backfill-c"]
-    );
-    assert!(matches!(
-        store
-            .list_operations_for_history_backfill(
-                &operator,
-                None,
-                None,
-                ratahq_store::MAX_OPERATION_HISTORY_BACKFILL_PAGE + 1,
-            )
-            .await,
-        Err(StoreError::RecordRefused { .. })
-    ));
-    assert!(matches!(
-        store
-            .list_operations_for_history_backfill(&operator, None, Some("operation-backfill-a"), 2)
-            .await,
-        Err(StoreError::RecordRefused { .. })
-    ));
+    ratahq_store::conformance::check_operation_history_backfill_pages_in_stable_order(
+        &harness.store,
+    )
+    .await
+    .unwrap();
     harness.teardown().await;
 }
 
 #[tokio::test]
 async fn business_history_reads_apply_retention_cutoff_against_postgres() {
     let harness = required_harness().await;
-    let store = &harness.store;
-    let operator = OperatorPrincipal::new("operator-history-retention-pg").unwrap();
-    let old = history_event(
-        "history-retention-old",
-        "tenant-history-retention-pg",
-        100,
-        "operation-history-old",
-        BusinessEventKind::ClaimSubmitted,
-    );
-    let current = history_event(
-        "history-retention-current",
-        "tenant-history-retention-pg",
-        200,
-        "operation-history-current",
-        BusinessEventKind::LifecycleChanged,
-    );
-    store
-        .put_service_snapshot(&operator, &service_snapshot(b"history-revision"), None)
+    ratahq_store::conformance::check_business_history_reads_apply_retention_cutoff(&harness.store)
         .await
         .unwrap();
-    store
-        .append_business_history(&operator, &[old.clone(), current.clone()], 0)
-        .await
-        .unwrap();
-    let query = BusinessHistoryQuery {
-        scope: HistoryScope::Tenant {
-            tenant_id: "tenant-history-retention-pg".to_owned(),
-        },
-        cursor_position: None,
-        upper_revision: None,
-        limit: 50,
-        kind: None,
-        state: None,
-        from_unix_seconds: None,
-        to_unix_seconds: None,
-        identifier: None,
-        retention_before_unix_seconds: 150,
-    };
-    let page = store.business_history(&operator, &query).await.unwrap();
-    assert_eq!(page.retention_before_unix_seconds, 150);
-    assert_eq!(page.events.len(), 1);
-    assert_eq!(page.events[0].event_id, current.event_id);
-    assert_eq!(page.events[0].event_position, 2);
-    assert_eq!(page.events[0].coverage_revision, 1);
-    assert!(
-        store
-            .business_history_detail(&operator, &query.scope, &old.event_id, 150)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let detail = match store
-        .business_history_detail(&operator, &query.scope, &current.event_id, 150)
-        .await
-        .unwrap()
-    {
-        Some(detail) => detail,
-        None => panic!("retained PostgreSQL history detail is missing"),
-    };
-    assert_eq!(detail.event_id, current.event_id);
-    assert_eq!(detail.event_position, 2);
-    let purging = history_event(
-        "history-retention-purging",
-        "tenant-history-retention-pg",
-        300,
-        "operation-history-purging",
-        BusinessEventKind::LifecycleChanged,
-    );
-    store
-        .append_business_history(&operator, std::slice::from_ref(&purging), 250)
-        .await
-        .unwrap();
-    assert!(
-        store
-            .business_history_detail(&operator, &query.scope, &old.event_id, 0)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let after_purge = history_event(
-        "history-retention-after-purge",
-        "tenant-history-retention-pg",
-        400,
-        "operation-history-after-purge",
-        BusinessEventKind::LifecycleChanged,
-    );
-    store
-        .append_business_history(&operator, std::slice::from_ref(&after_purge), 0)
-        .await
-        .unwrap();
-    let resumed = store
-        .business_history(
-            &operator,
-            &BusinessHistoryQuery {
-                cursor_position: Some(3),
-                retention_before_unix_seconds: 0,
-                ..query.clone()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(resumed.events.len(), 1);
-    assert_eq!(resumed.events[0].event_id, after_purge.event_id);
-    assert_eq!(resumed.events[0].event_position, 4);
     harness.teardown().await;
 }
 
 #[tokio::test]
 async fn history_batch_conflict_rolls_back_events_and_cursor_reservation() {
     let harness = required_harness().await;
-    let operator = OperatorPrincipal::new("history-reservation-rollback").unwrap();
-    let event = history_event(
-        "history-reserved-event",
-        "tenant-history-reservation",
-        100,
-        "operation-history-reservation",
-        BusinessEventKind::ClaimSubmitted,
-    );
-    let result = harness
-        .store
-        .append_business_history(&operator, &[event.clone(), event.clone()], 0)
-        .await;
-    assert!(
-        matches!(result, Err(StoreError::IdempotencyConflict { key }) if key == event.event_id)
-    );
-    let scope = HistoryScope::Tenant {
-        tenant_id: "tenant-history-reservation".to_owned(),
-    };
-    assert!(
-        harness
-            .store
-            .business_history_detail(&operator, &scope, &event.event_id, 0)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    harness
-        .store
-        .append_business_history(&operator, std::slice::from_ref(&event), 0)
+    ratahq_store::conformance::check_history_batch_conflict_appends_nothing(&harness.store)
         .await
         .unwrap();
-    let stored = harness
-        .store
-        .business_history_detail(&operator, &scope, &event.event_id, 0)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        stored.event_position, 1,
-        "failed batch must not consume positions"
-    );
-    let mut fresh = event.clone();
-    fresh.event_id = "fresh-around-conflict".to_owned();
-    let mut later = event.clone();
-    later.event_id = "later-around-conflict".to_owned();
-    let result = harness
-        .store
-        .append_business_history(&operator, &[fresh.clone(), event.clone(), later.clone()], 0)
-        .await;
-    assert!(
-        matches!(result, Err(StoreError::IdempotencyConflict { key }) if key == event.event_id)
-    );
-    for item in [&fresh, &later] {
-        assert!(
-            harness
-                .store
-                .business_history_detail(&operator, &scope, &item.event_id, 0)
-                .await
-                .unwrap()
-                .is_none()
-        );
-    }
-    harness
-        .store
-        .append_business_history(&operator, &[fresh.clone(), later.clone()], 0)
-        .await
-        .unwrap();
-    for (item, position) in [(&fresh, 2), (&later, 3)] {
-        assert_eq!(
-            harness
-                .store
-                .business_history_detail(&operator, &scope, &item.event_id, 0)
-                .await
-                .unwrap()
-                .unwrap()
-                .event_position,
-            position
-        );
-    }
     harness.teardown().await;
 }
 
@@ -4186,162 +3591,21 @@ async fn contribution_projection_pages_are_bounded_by_stored_bytes() {
 async fn contribution_records_are_atomic_fenced_replay_safe_and_digest_checked() {
     let harness = required_harness().await;
     let store = &harness.store;
-    let operator = OperatorPrincipal::new("operator-contributions").unwrap();
-    let initial = service_snapshot(b"initial");
-    store
-        .put_service_snapshot(&operator, &initial, None)
+    ratahq_store::conformance::check_atomic_records_are_fenced_exact_and_replay_safe(store)
         .await
         .unwrap();
-    let operation = operation();
-    let candidate = service_snapshot(b"with-contributions");
-    let records = [
-        ContributionRecordWrite {
-            kind: ContributionRecordKind::Claim,
-            record_key: "tenant\u{1f}application\u{1f}claim-1".to_owned(),
-            scope_key: "tenant\u{1f}application\u{1f}subject".to_owned(),
-            record_bytes: b"claim-bytes".to_vec(),
-            projection: Some(projection_fields()),
-        },
-        ContributionRecordWrite {
-            kind: ContributionRecordKind::Event,
-            record_key: "tenant\u{1f}application\u{1f}event-1".to_owned(),
-            scope_key: "tenant\u{1f}application\u{1f}claim-1".to_owned(),
-            record_bytes: b"event-bytes".to_vec(),
-            projection: None,
-        },
-    ];
-    assert_eq!(
-        store
-            .put_service_snapshot_and_operation(
-                &operator,
-                ServiceOperationWrite {
-                    snapshot: &candidate,
-                    expected: SnapshotRevision(1),
-                    operation: &operation,
-                    prune_before_unix_seconds: 0,
-                    records: &records,
-                    expected_record_count: 0,
-                },
-            )
-            .await
-            .unwrap(),
-        AtomicServiceOperationOutcome::Committed {
-            revision: SnapshotRevision(2)
-        },
-    );
-    let rows = store.list_contribution_records(&operator).await.unwrap();
-    assert_eq!(
-        rows.iter().map(|row| row.sequence).collect::<Vec<_>>(),
-        vec![1, 2]
-    );
-    assert_eq!(rows[0].kind, ContributionRecordKind::Claim);
-    assert_eq!(rows[1].kind, ContributionRecordKind::Event);
-    assert_eq!(rows[0].record_key, records[0].record_key);
-    assert_eq!(rows[1].record_key, records[1].record_key);
-    assert_eq!(rows[0].record_bytes, records[0].record_bytes);
-    assert_eq!(rows[1].record_bytes, records[1].record_bytes);
-    let committed = store.get_service_snapshot(&operator).await.unwrap();
-    let journal = store.journal(0, 100).await.unwrap();
-    let mut stale = operation.clone();
-    stale.key.idempotency_key = "stale-count".to_owned();
-    stale.operation_id = "operation.claim-update".to_owned();
-    assert_eq!(
-        store
-            .put_service_snapshot_and_operation(
-                &operator,
-                ServiceOperationWrite {
-                    snapshot: &initial,
-                    expected: SnapshotRevision(2),
-                    operation: &stale,
-                    prune_before_unix_seconds: 100,
-                    records: &records,
-                    expected_record_count: 0,
-                },
-            )
-            .await,
-        Err(StoreError::RevisionConflict {
-            expected: Some(0),
-            found: Some(2)
-        }),
-    );
-    assert_eq!(
-        store.get_service_snapshot(&operator).await.unwrap(),
-        committed
-    );
-    assert_eq!(
-        store.get_operation(&operator, &stale.key).await.unwrap(),
-        None
-    );
-    assert_eq!(
-        store
-            .get_operation(&operator, &operation.key)
-            .await
-            .unwrap(),
-        Some(operation.clone())
-    );
-    assert_eq!(
-        store.list_contribution_records(&operator).await.unwrap(),
-        rows
-    );
-    assert_eq!(store.journal(0, 100).await.unwrap(), journal);
-    assert!(matches!(
-        store
-            .put_service_snapshot_and_operation(
-                &operator,
-                ServiceOperationWrite {
-                    snapshot: &initial,
-                    expected: SnapshotRevision(1),
-                    operation: &operation,
-                    prune_before_unix_seconds: 100,
-                    records: &records,
-                    expected_record_count: 0,
-                },
-            )
-            .await
-            .unwrap(),
-        AtomicServiceOperationOutcome::Existing { .. },
-    ));
-    assert_eq!(
-        store.get_service_snapshot(&operator).await.unwrap(),
-        committed
-    );
-    assert_eq!(
-        store
-            .get_operation(&operator, &operation.key)
-            .await
-            .unwrap(),
-        Some(operation.clone())
-    );
-    assert_eq!(
-        store.list_contribution_records(&operator).await.unwrap(),
-        rows
-    );
-    assert_eq!(store.journal(0, 100).await.unwrap(), journal);
-    // Repeated claim keys append rather than replace; indexed reads choose the latest.
-    let updated = [ContributionRecordWrite {
-        record_bytes: b"claim-updated".to_vec(),
-        ..records[0].clone()
-    }];
-    store
-        .put_service_snapshot_and_operation(
-            &operator,
-            ServiceOperationWrite {
-                snapshot: &candidate,
-                expected: SnapshotRevision(2),
-                operation: &stale,
-                prune_before_unix_seconds: 0,
-                records: &updated,
-                expected_record_count: 2,
-            },
-        )
-        .await
-        .unwrap();
-    let updated_rows = store.list_contribution_records(&operator).await.unwrap();
-    assert_eq!(&updated_rows[..2], rows.as_slice());
-    assert_eq!(updated_rows[2].sequence, 3);
-    assert_eq!(updated_rows[2].record_bytes, updated[0].record_bytes);
     // A later row's database failure must also roll back an earlier current-index update.
-    let query = projection_query(&records[0].scope_key);
+    let operator = OperatorPrincipal::new("operator-principal").unwrap();
+    let updated_rows = store.list_contribution_records(&operator).await.unwrap();
+    assert_eq!(updated_rows.len(), 3);
+    let claim = ContributionRecordWrite {
+        kind: updated_rows[2].kind,
+        record_key: updated_rows[2].record_key.clone(),
+        scope_key: updated_rows[2].scope_key.clone(),
+        record_bytes: b"must-not-be-visible".to_vec(),
+        projection: updated_rows[2].projection.clone(),
+    };
+    let query = projection_query(&claim.scope_key);
     let projection_before = store
         .contribution_projection(&operator, &query)
         .await
@@ -4354,25 +3618,19 @@ async fn contribution_records_are_atomic_fenced_replay_safe_and_digest_checked()
     .execute(&harness.admin)
     .await
     .unwrap();
-    let mut rejected_operation = stale.clone();
+    let mut rejected_operation = operation();
     rejected_operation.key.idempotency_key = "projection-rollback".to_owned();
     rejected_operation.operation_id = "operation.projection-rollback".to_owned();
-    let mut rejected = updated[0].clone();
+    let mut rejected = claim.clone();
     rejected.record_key.push_str("-rejected");
     rejected.projection.as_mut().unwrap().state = ContributionProjectionState::Disputed;
-    let rollback_rows = [
-        ContributionRecordWrite {
-            record_bytes: b"must-not-be-visible".to_vec(),
-            ..updated[0].clone()
-        },
-        rejected,
-    ];
+    let rollback_rows = [claim, rejected];
     assert!(matches!(
         store
             .put_service_snapshot_and_operation(
                 &operator,
                 ServiceOperationWrite {
-                    snapshot: &candidate,
+                    snapshot: &service_snapshot(b"with-contributions"),
                     expected: SnapshotRevision(3),
                     operation: &rejected_operation,
                     prune_before_unix_seconds: 0,
@@ -4426,159 +3684,18 @@ async fn contribution_records_are_atomic_fenced_replay_safe_and_digest_checked()
 async fn contribution_indexed_reads_select_scope_versions_and_refuse_corruption() {
     let harness = required_harness().await;
     let store = &harness.store;
-    let principal = OperatorPrincipal::new("read-scopes").unwrap();
+    ratahq_store::conformance::check_contribution_reads_select_scope_versions(store)
+        .await
+        .unwrap();
     let snapshot = service_snapshot(b"sealed");
-    store
-        .put_service_snapshot(&principal, &snapshot, None)
-        .await
-        .unwrap();
-    assert_eq!(
-        store.contribution_chain_head(&principal).await.unwrap(),
-        None
-    );
-    let mut operation = operation();
-    let make_record = |kind, key: &str, scope: &str, bytes: &[u8]| ContributionRecordWrite {
-        kind,
-        record_key: key.to_owned(),
-        scope_key: scope.to_owned(),
-        record_bytes: bytes.to_vec(),
-        projection: (kind == ContributionRecordKind::Claim).then(projection_fields),
-    };
-    let records = [
-        make_record(ContributionRecordKind::Claim, "zeta", "subject", b"zeta-v1"),
-        make_record(
-            ContributionRecordKind::Claim,
-            "alpha",
-            "subject",
-            b"alpha-v1",
-        ),
-        make_record(ContributionRecordKind::Event, "event", "subject", b"event"),
-        make_record(
-            ContributionRecordKind::Claim,
-            "beta",
-            "other-subject",
-            b"beta",
-        ),
-    ];
-    store
-        .put_service_snapshot_and_operation(
-            &principal,
-            ServiceOperationWrite {
-                snapshot: &snapshot,
-                expected: SnapshotRevision(1),
-                operation: &operation,
-                prune_before_unix_seconds: 0,
-                records: &records,
-                expected_record_count: 0,
-            },
-        )
-        .await
-        .unwrap();
-    operation.operation_id = "second".to_owned();
-    operation.key.idempotency_key = "second".to_owned();
-    let update = [make_record(
-        ContributionRecordKind::Claim,
-        "zeta",
-        "subject",
-        b"zeta-v2",
-    )];
-    store
-        .put_service_snapshot_and_operation(
-            &principal,
-            ServiceOperationWrite {
-                snapshot: &snapshot,
-                expected: SnapshotRevision(2),
-                operation: &operation,
-                prune_before_unix_seconds: 0,
-                records: &update,
-                expected_record_count: 4,
-            },
-        )
-        .await
-        .unwrap();
-    let rows = store.list_contribution_records(&principal).await.unwrap();
-    let expected_head = records.iter().chain(update.iter()).fold(
-        ratahq_store::contribution_chain_genesis_sha256(),
-        |head, row| {
-            ratahq_store::contribution_chain_step_sha256(
-                &head,
-                row.kind,
-                &row.record_key,
-                &ratahq_store::contribution_record_sha256(&row.record_bytes),
-            )
-        },
-    );
-    assert_eq!(
-        store.contribution_chain_head(&principal).await.unwrap(),
-        Some(ratahq_store::ContributionChainHead {
-            sequence: 5,
-            chain_sha256: expected_head
-        })
-    );
-    assert_eq!(
-        store
-            .latest_contribution_record(&principal, ContributionRecordKind::Claim, "zeta")
-            .await
-            .unwrap(),
-        Some(rows[4].clone())
-    );
-    assert_eq!(
-        store
-            .first_contribution_record_in_scope(
-                &principal,
-                ContributionRecordKind::Claim,
-                "subject"
-            )
-            .await
-            .unwrap(),
-        Some(rows[0].clone())
-    );
-    assert_eq!(
-        store
-            .contribution_projection(&principal, &projection_query("subject"))
-            .await
-            .unwrap()
-            .records,
-        vec![rows[1].clone(), rows[4].clone()]
-    );
-    assert_eq!(
-        store
-            .latest_contribution_record(&principal, ContributionRecordKind::Claim, "missing")
-            .await
-            .unwrap(),
-        None
-    );
-    assert_eq!(
-        store
-            .first_contribution_record_in_scope(
-                &principal,
-                ContributionRecordKind::Claim,
-                "missing"
-            )
-            .await
-            .unwrap(),
-        None
-    );
-    assert!(
-        store
-            .contribution_projection(&principal, &projection_query("missing"))
-            .await
-            .unwrap()
-            .records
-            .is_empty()
-    );
-    assert_eq!(
-        store
-            .latest_contribution_record(
-                &OperatorPrincipal::new("other-operator").unwrap(),
-                ContributionRecordKind::Claim,
-                "zeta"
-            )
-            .await
-            .unwrap(),
-        None
-    );
     let damaged = OperatorPrincipal::new("damaged").unwrap();
+    let update = [ContributionRecordWrite {
+        kind: ContributionRecordKind::Claim,
+        record_key: "zeta".to_owned(),
+        scope_key: "subject".to_owned(),
+        record_bytes: b"zeta-v2".to_vec(),
+        projection: Some(projection_fields()),
+    }];
     store
         .put_service_snapshot(&damaged, &snapshot, None)
         .await
@@ -4589,7 +3706,7 @@ async fn contribution_indexed_reads_select_scope_versions_and_refuse_corruption(
             ServiceOperationWrite {
                 snapshot: &snapshot,
                 expected: SnapshotRevision(1),
-                operation: &operation,
+                operation: &operation(),
                 prune_before_unix_seconds: 0,
                 records: &update,
                 expected_record_count: 0,
@@ -4633,35 +3750,18 @@ async fn contribution_indexed_reads_select_scope_versions_and_refuse_corruption(
         Err(StoreError::Backend { .. })
     ));
     sqlx::query(AssertSqlSafe(format!(
-        "UPDATE \"{}\".contribution_records SET record_bytes = $1, chain_sha256 = $2 WHERE operator_principal = $3", harness.schema,
-    ))).bind(&update[0].record_bytes).bind(ratahq_store::contribution_chain_genesis_sha256()).bind(damaged.as_str()).execute(&harness.admin).await.unwrap();
+        "UPDATE \"{}\".contribution_records SET record_bytes = $1, chain_sha256 = $2 WHERE operator_principal = $3",
+        harness.schema,
+    )))
+    .bind(&update[0].record_bytes)
+    .bind(ratahq_store::contribution_chain_genesis_sha256())
+    .bind(damaged.as_str())
+    .execute(&harness.admin)
+    .await
+    .unwrap();
     assert!(matches!(
         store.list_contribution_records(&damaged).await,
         Err(StoreError::Backend { .. })
-    ));
-    let invalid_scope = [make_record(
-        ContributionRecordKind::Claim,
-        "valid",
-        "bad\nscope",
-        b"bytes",
-    )];
-    operation.operation_id = "invalid-scope".to_owned();
-    operation.key.idempotency_key = "invalid-scope".to_owned();
-    assert!(matches!(
-        store
-            .put_service_snapshot_and_operation(
-                &principal,
-                ServiceOperationWrite {
-                    snapshot: &snapshot,
-                    expected: SnapshotRevision(3),
-                    operation: &operation,
-                    prune_before_unix_seconds: 0,
-                    records: &invalid_scope,
-                    expected_record_count: 5,
-                },
-            )
-            .await,
-        Err(StoreError::RecordRefused { .. })
     ));
     harness.teardown().await;
 }
@@ -4933,147 +4033,12 @@ async fn contribution_projection_count_and_page_share_snapshot_during_lifecycle_
 async fn operation_id_lookup_is_exact_partitioned_pruned_and_unique() {
     let harness = required_harness().await;
     let store = &harness.store;
-    let operator_a = OperatorPrincipal::new("operation-id-a").unwrap();
-    let operator_b = OperatorPrincipal::new("operation-id-b").unwrap();
-    let initial = service_snapshot(b"initial");
-    for operator in [&operator_a, &operator_b] {
-        store
-            .put_service_snapshot(operator, &initial, None)
-            .await
-            .unwrap();
-    }
-    let operation_a = OperationRecord {
-        result_bytes: b"exact-result\0bytes".to_vec(),
-        ..operation()
-    };
-    let operation_b = OperationRecord {
-        result_bytes: b"other-operator".to_vec(),
-        ..operation_a.clone()
-    };
-    for (operator, record) in [(&operator_a, &operation_a), (&operator_b, &operation_b)] {
-        store
-            .put_service_snapshot_and_operation(
-                operator,
-                ServiceOperationWrite {
-                    snapshot: &initial,
-                    expected: SnapshotRevision(1),
-                    operation: record,
-                    prune_before_unix_seconds: 0,
-                    records: &[],
-                    expected_record_count: 0,
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            store
-                .get_operation_by_id(operator, &record.operation_id)
-                .await
-                .unwrap(),
-            Some(record.clone()),
-        );
-    }
-    assert_eq!(
-        store
-            .get_operation_by_id(&operator_a, "unknown")
-            .await
-            .unwrap(),
-        None
-    );
-    for invalid in [
-        "",
-        "bad\0id",
-        &"x".repeat(ratahq_store::MAX_STORE_KEY_BYTES + 1),
-    ] {
-        assert!(matches!(
-            store.get_operation_by_id(&operator_a, invalid).await,
-            Err(StoreError::RecordRefused { .. }),
-        ));
-    }
-    let duplicate = OperationRecord {
-        key: OperationKey {
-            idempotency_key: "different-key-same-id".to_owned(),
-            ..operation_a.key.clone()
-        },
-        ..operation_a.clone()
-    };
-    let snapshot_before = store.get_service_snapshot(&operator_a).await.unwrap();
-    let journal_before = store.journal(0, 100).await.unwrap();
-    assert!(matches!(
-        store
-            .put_service_snapshot_and_operation(
-                &operator_a,
-                ServiceOperationWrite {
-                    snapshot: &service_snapshot(b"must-not-commit"),
-                    expected: SnapshotRevision(2),
-                    operation: &duplicate,
-                    prune_before_unix_seconds: 0,
-                    records: &[],
-                    expected_record_count: 0,
-                },
-            )
-            .await,
-        Err(StoreError::RecordRefused { .. }),
-    ));
-    assert_eq!(
-        store.get_service_snapshot(&operator_a).await.unwrap(),
-        snapshot_before
-    );
-    assert_eq!(
-        store
-            .get_operation(&operator_a, &duplicate.key)
-            .await
-            .unwrap(),
-        None
-    );
-    assert_eq!(
-        store
-            .get_operation_by_id(&operator_a, &operation_a.operation_id)
-            .await
-            .unwrap(),
-        Some(operation_a.clone()),
-    );
-    assert_eq!(store.journal(0, 100).await.unwrap(), journal_before);
-    let newer = OperationRecord {
-        operation_id: "operation.new".to_owned(),
-        created_at_unix_seconds: operation_a.created_at_unix_seconds + 1,
-        ..duplicate
-    };
-    store
-        .put_service_snapshot_and_operation(
-            &operator_a,
-            ServiceOperationWrite {
-                snapshot: &initial,
-                expected: SnapshotRevision(2),
-                operation: &newer,
-                prune_before_unix_seconds: newer.created_at_unix_seconds,
-                records: &[],
-                expected_record_count: 0,
-            },
-        )
+    ratahq_store::conformance::check_operations_are_operator_partitioned_and_pruned(store)
         .await
         .unwrap();
-    assert_eq!(
-        store
-            .get_operation_by_id(&operator_a, &operation_a.operation_id)
-            .await
-            .unwrap(),
-        None,
-    );
-    assert_eq!(
-        store
-            .get_operation_by_id(&operator_b, &operation_b.operation_id)
-            .await
-            .unwrap(),
-        Some(operation_b),
-    );
-    assert_eq!(
-        store
-            .get_operation_by_id(&operator_a, &newer.operation_id)
-            .await
-            .unwrap(),
-        Some(newer.clone()),
-    );
+    let operator_a = OperatorPrincipal::new("operator-a").unwrap();
+    let newer =
+        ratahq_store::conformance::support::operation("new-key", "operation.a.new", 'c', 200);
     sqlx::query(AssertSqlSafe(format!(
         "UPDATE \"{}\".operations SET result_bytes = $1 WHERE operator_principal = $2 AND operation_id = $3",
         harness.schema,
@@ -5100,150 +4065,9 @@ async fn operation_id_lookup_is_exact_partitioned_pruned_and_unique() {
 #[tokio::test]
 async fn operation_purge_is_capped_oldest_first_and_releases_ids_eagerly() {
     let harness = required_harness().await;
-    let store = &harness.store;
-    let operator = OperatorPrincipal::new("operator-purge-cap").unwrap();
-    let initial = service_snapshot(b"initial");
-    store
-        .put_service_snapshot(&operator, &initial, None)
+    ratahq_store::conformance::check_operation_purge_is_capped_oldest_first_and_releases_ids_eagerly(&harness.store)
         .await
         .unwrap();
-    let operation_at = |index: usize, created_at: u64| {
-        let mut record = operation();
-        record.key.idempotency_key = format!("key-{index}");
-        record.operation_id = format!("operation-{index}");
-        record.created_at_unix_seconds = created_at;
-        record
-    };
-    let backlog = MAX_OPERATION_PURGE_PER_COMMIT + 5;
-    let mut revision = SnapshotRevision(1);
-    for index in 0..backlog {
-        let committed = store
-            .put_service_snapshot_and_operation(
-                &operator,
-                ServiceOperationWrite {
-                    snapshot: &initial,
-                    expected: revision,
-                    operation: &operation_at(index, 100 + index as u64),
-                    prune_before_unix_seconds: 0,
-                    records: &[],
-                    expected_record_count: 0,
-                },
-            )
-            .await
-            .unwrap();
-        revision = match committed {
-            AtomicServiceOperationOutcome::Committed { revision } => revision,
-            AtomicServiceOperationOutcome::Existing { .. } => {
-                panic!("fresh operation key replayed as existing");
-            }
-        };
-    }
-    let drain = operation_at(backlog, 10_000);
-    store
-        .put_service_snapshot_and_operation(
-            &operator,
-            ServiceOperationWrite {
-                snapshot: &initial,
-                expected: revision,
-                operation: &drain,
-                prune_before_unix_seconds: 5_000,
-                records: &[],
-                expected_record_count: 0,
-            },
-        )
-        .await
-        .unwrap();
-    revision = SnapshotRevision(revision.0 + 1);
-    for index in 0..MAX_OPERATION_PURGE_PER_COMMIT {
-        assert_eq!(
-            store
-                .get_operation(&operator, &operation_at(index, 0).key)
-                .await
-                .unwrap(),
-            None,
-            "expired row {index} below the purge cap must be gone"
-        );
-    }
-    for index in MAX_OPERATION_PURGE_PER_COMMIT..backlog {
-        assert!(
-            store
-                .get_operation(&operator, &operation_at(index, 0).key)
-                .await
-                .unwrap()
-                .is_some(),
-            "expired row {index} above the purge cap must stay readable"
-        );
-    }
-    // Expiry releases the identifier immediately even while the row lingers: rebind
-    // the newest lingering id to a fresh key on the very next commit.
-    let lingering = backlog - 1;
-    let mut rebound = operation_at(lingering, 10_000);
-    rebound.key.idempotency_key = "key-rebound".to_owned();
-    rebound.result_bytes = b"rebound".to_vec();
-    store
-        .put_service_snapshot_and_operation(
-            &operator,
-            ServiceOperationWrite {
-                snapshot: &initial,
-                expected: revision,
-                operation: &rebound,
-                prune_before_unix_seconds: 5_000,
-                records: &[],
-                expected_record_count: 0,
-            },
-        )
-        .await
-        .unwrap();
-    revision = SnapshotRevision(revision.0 + 1);
-    assert_eq!(
-        store
-            .get_operation(&operator, &operation_at(lingering, 0).key)
-            .await
-            .unwrap(),
-        None,
-        "rebinding an expired id releases its lingering row"
-    );
-    assert_eq!(
-        store
-            .get_operation_by_id(&operator, &rebound.operation_id)
-            .await
-            .unwrap(),
-        Some(rebound.clone()),
-    );
-    // The next commit drains the four rows the capped purge left behind.
-    let last = operation_at(backlog + 1, 10_000);
-    store
-        .put_service_snapshot_and_operation(
-            &operator,
-            ServiceOperationWrite {
-                snapshot: &initial,
-                expected: revision,
-                operation: &last,
-                prune_before_unix_seconds: 5_000,
-                records: &[],
-                expected_record_count: 0,
-            },
-        )
-        .await
-        .unwrap();
-    for index in MAX_OPERATION_PURGE_PER_COMMIT..lingering {
-        assert_eq!(
-            store
-                .get_operation(&operator, &operation_at(index, 0).key)
-                .await
-                .unwrap(),
-            None,
-            "expired row {index} must drain on a later commit"
-        );
-    }
-    assert_eq!(
-        store.get_operation(&operator, &rebound.key).await.unwrap(),
-        Some(rebound)
-    );
-    assert_eq!(
-        store.get_operation(&operator, &last.key).await.unwrap(),
-        Some(last)
-    );
     harness.teardown().await;
 }
 
@@ -5457,117 +4281,19 @@ async fn atomic_service_operation_is_concurrent_partitioned_and_restart_durable(
 
 #[tokio::test]
 async fn service_snapshots_replace_whole_and_journal() {
-    let Some(harness) = harness().await else {
-        return;
-    };
-    let store = &harness.store;
-    let operator = OperatorPrincipal::new("operator-principal").unwrap();
-
-    assert!(
-        store
-            .get_service_snapshot(&operator)
-            .await
-            .unwrap()
-            .is_none()
-    );
-
-    // Sealed bytes are binary and byte-transparent: NUL and high bytes must round trip
-    // through `bytea` unchanged, unlike the jsonb-backed records which refuse U+0000.
-    let first = service_snapshot(b"sealed\x00service\xffv1");
-    store
-        .put_service_snapshot(&operator, &first, None)
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_service_snapshots_replace_whole_and_journal(&harness.store)
         .await
         .unwrap();
-    assert_eq!(
-        store
-            .get_service_snapshot(&operator)
-            .await
-            .unwrap()
-            .unwrap()
-            .snapshot,
-        first
-    );
-
-    // Replaced whole, the newest sealed snapshot wins.
-    let second = service_snapshot(b"sealed-service-v2");
-    store
-        .put_service_snapshot(&operator, &second, Some(SnapshotRevision(1)))
-        .await
-        .unwrap();
-    let read = store
-        .get_service_snapshot(&operator)
-        .await
-        .unwrap()
-        .unwrap()
-        .snapshot;
-    assert_eq!(read, second);
-
-    let journal = store.journal(0, 10).await.unwrap();
-    assert_eq!(journal.len(), 2);
-    assert_eq!(journal[0].sequence, 1);
-    assert_eq!(journal[1].sequence, 2);
-    assert!(matches!(
-        &journal[1].event,
-        StoreEvent::ServiceSnapshotReplaced {
-            operator_principal,
-            service_snapshot_sha256,
-        } if operator_principal == "operator-principal"
-            && service_snapshot_sha256 == &bytes_sha256(b"sealed-service-v2")
-    ));
-
-    // Two operators do not see each other's snapshot.
-    let other = OperatorPrincipal::new("other-operator").unwrap();
-    assert!(store.get_service_snapshot(&other).await.unwrap().is_none());
-    store
-        .put_service_snapshot(&other, &service_snapshot(b"theirs"), None)
-        .await
-        .unwrap();
-    assert_eq!(
-        store
-            .get_service_snapshot(&operator)
-            .await
-            .unwrap()
-            .unwrap()
-            .snapshot,
-        second
-    );
-    assert_eq!(
-        store
-            .get_service_snapshot(&other)
-            .await
-            .unwrap()
-            .unwrap()
-            .snapshot,
-        service_snapshot(b"theirs")
-    );
-
     harness.teardown().await;
 }
 
 #[tokio::test]
 async fn empty_service_snapshots_are_refused_before_storage() {
-    let Some(harness) = harness().await else {
-        return;
-    };
-    let store = &harness.store;
-    let operator = OperatorPrincipal::new("operator-principal").unwrap();
-
-    assert!(matches!(
-        store
-            .put_service_snapshot(&operator, &service_snapshot(b""), None)
-            .await,
-        Err(StoreError::RecordRefused { .. })
-    ));
-    // No row, and nothing refused into the journal.
-    assert!(
-        store
-            .get_service_snapshot(&operator)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(store.journal(0, 10).await.unwrap().is_empty());
-
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_empty_service_snapshots_are_refused(&harness.store)
+        .await
+        .unwrap();
     harness.teardown().await;
 }
 
@@ -5581,237 +4307,45 @@ async fn empty_service_snapshots_are_refused_before_storage() {
 
 #[tokio::test]
 async fn service_snapshot_revisions_start_at_one_and_advance() {
-    let Some(harness) = harness().await else {
-        return;
-    };
-    let store = &harness.store;
-    let operator = OperatorPrincipal::new("operator-principal").unwrap();
-
-    // First write believes there is no row, and the row it creates is revision 1.
-    let first = service_snapshot(b"sealed-v1");
-    let revision = store
-        .put_service_snapshot(&operator, &first, None)
-        .await
-        .unwrap();
-    assert_eq!(revision, SnapshotRevision(1));
-    let read = store
-        .get_service_snapshot(&operator)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(read.snapshot, first);
-    assert_eq!(read.revision, SnapshotRevision(1));
-
-    // A correct expectation advances by exactly one, 1 -> 2 -> 3, and the read agrees each
-    // time. The returned revision is the one a caller must carry into its next write.
-    let second = service_snapshot(b"sealed-v2");
-    assert_eq!(
-        store
-            .put_service_snapshot(&operator, &second, Some(SnapshotRevision(1)))
-            .await
-            .unwrap(),
-        SnapshotRevision(2)
-    );
-    let read = store
-        .get_service_snapshot(&operator)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(read.snapshot, second);
-    assert_eq!(read.revision, SnapshotRevision(2));
-
-    let third = service_snapshot(b"sealed-v3");
-    assert_eq!(
-        store
-            .put_service_snapshot(&operator, &third, Some(SnapshotRevision(2)))
-            .await
-            .unwrap(),
-        SnapshotRevision(3)
-    );
-    let read = store
-        .get_service_snapshot(&operator)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(read.snapshot, third);
-    assert_eq!(read.revision, SnapshotRevision(3));
-
-    // Three accepted writes, three journal events, gapless.
-    let journal = store.journal(0, 10).await.unwrap();
-    assert_eq!(journal.len(), 3);
-    assert_eq!(
-        journal
-            .iter()
-            .map(|record| record.sequence)
-            .collect::<Vec<u64>>(),
-        vec![1, 2, 3]
-    );
-
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_service_snapshot_revisions_start_at_one_and_advance(
+        &harness.store,
+    )
+    .await
+    .unwrap();
     harness.teardown().await;
 }
 
 #[tokio::test]
 async fn identical_service_snapshot_bytes_still_advance_the_revision() {
-    let Some(harness) = harness().await else {
-        return;
-    };
-    let store = &harness.store;
-    let operator = OperatorPrincipal::new("operator-principal").unwrap();
-
-    // The revision is the row's version, not the content's: what is fenced is "did anyone
-    // else write since I read", never "did the content change". Byte-identical writes must
-    // therefore advance it, and must journal each time.
-    let same = service_snapshot(b"sealed-identical");
-    assert_eq!(
-        store
-            .put_service_snapshot(&operator, &same, None)
-            .await
-            .unwrap(),
-        SnapshotRevision(1)
-    );
-    assert_eq!(
-        store
-            .put_service_snapshot(&operator, &same, Some(SnapshotRevision(1)))
-            .await
-            .unwrap(),
-        SnapshotRevision(2)
-    );
-    let read = store
-        .get_service_snapshot(&operator)
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_identical_bytes_still_advance_the_revision(&harness.store)
         .await
-        .unwrap()
         .unwrap();
-    assert_eq!(read.snapshot, same);
-    assert_eq!(read.revision, SnapshotRevision(2));
-    assert_eq!(store.journal(0, 10).await.unwrap().len(), 2);
-
-    // And the now-stale revision 1 is refused even though the bytes would not have changed.
-    assert!(matches!(
-        store
-            .put_service_snapshot(&operator, &same, Some(SnapshotRevision(1)))
-            .await,
-        Err(StoreError::RevisionConflict {
-            expected: Some(1),
-            found: Some(2),
-        })
-    ));
-
     harness.teardown().await;
 }
 
 #[tokio::test]
 async fn a_stale_expectation_refuses_and_writes_nothing() {
-    let Some(harness) = harness().await else {
-        return;
-    };
-    let store = &harness.store;
-    let operator = OperatorPrincipal::new("operator-principal").unwrap();
-
-    let first = service_snapshot(b"sealed-v1");
-    store
-        .put_service_snapshot(&operator, &first, None)
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_stale_expectation_refuses_and_writes_nothing(&harness.store)
         .await
         .unwrap();
-    let second = service_snapshot(b"sealed-v2");
-    store
-        .put_service_snapshot(&operator, &second, Some(SnapshotRevision(1)))
-        .await
-        .unwrap();
-    let journal_before = store.journal(0, 100).await.unwrap();
-    assert_eq!(journal_before.len(), 2);
-
-    // A writer that read at revision 1 and is now two behind. The refusal names both sides.
-    let clobber = service_snapshot(b"sealed-clobber");
-    assert!(matches!(
-        store
-            .put_service_snapshot(&operator, &clobber, Some(SnapshotRevision(1)))
-            .await,
-        Err(StoreError::RevisionConflict {
-            expected: Some(1),
-            found: Some(2),
-        })
-    ));
-
-    // The stored row is exactly what it was: bytes and revision all unchanged.
-    let read = store
-        .get_service_snapshot(&operator)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(read.snapshot, second);
-    assert_eq!(read.revision, SnapshotRevision(2));
-
-    // And nothing was journalled. A conflict that still appended would be a silent
-    // half-write: history claiming a replacement that never happened.
-    assert_eq!(store.journal(0, 100).await.unwrap(), journal_before);
-
     harness.teardown().await;
 }
 
 #[tokio::test]
 async fn expectations_that_disagree_about_the_row_existing_refuse() {
-    let Some(harness) = harness().await else {
-        return;
-    };
-    let store = &harness.store;
-    let operator = OperatorPrincipal::new("operator-principal").unwrap();
-
-    // `Some(r)` against an absent row: the caller believes in a row that is not there.
-    assert!(matches!(
-        store
-            .put_service_snapshot(
-                &operator,
-                &service_snapshot(b"sealed-v1"),
-                Some(SnapshotRevision(1))
-            )
-            .await,
-        Err(StoreError::RevisionConflict {
-            expected: Some(1),
-            found: None,
-        })
-    ));
-    assert!(
-        store
-            .get_service_snapshot(&operator)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(store.journal(0, 100).await.unwrap().is_empty());
-
-    // `None` against an existing row: a fresh writer that never read must not clobber.
-    let stored = service_snapshot(b"sealed-v1");
-    store
-        .put_service_snapshot(&operator, &stored, None)
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_existence_expectations_refuse(&harness.store)
         .await
         .unwrap();
-    assert!(matches!(
-        store
-            .put_service_snapshot(&operator, &service_snapshot(b"sealed-clobber"), None)
-            .await,
-        Err(StoreError::RevisionConflict {
-            expected: None,
-            found: Some(1),
-        })
-    ));
-    let read = store
-        .get_service_snapshot(&operator)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(read.snapshot, stored);
-    assert_eq!(read.revision, SnapshotRevision(1));
-    // Exactly the one accepted write is in the journal.
-    assert_eq!(store.journal(0, 100).await.unwrap().len(), 1);
-
     harness.teardown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_service_snapshot_writers_leave_exactly_one_winner() {
-    let Some(harness) = harness().await else {
-        return;
-    };
+    let harness = required_harness().await;
     let operator = OperatorPrincipal::new("operator-principal").unwrap();
 
     // The race the fence exists for, driven through the real database rather than reasoned
@@ -5887,120 +4421,30 @@ async fn concurrent_service_snapshot_writers_leave_exactly_one_winner() {
 
 #[tokio::test]
 async fn immutable_records_are_idempotent_and_conflict_refused() {
-    let Some(harness) = harness().await else {
-        return;
-    };
-    let store = &harness.store;
-
-    store.put_snapshot(&snapshot("epoch.1", 2)).await.unwrap();
-    // Identical content: idempotent, and it must not journal a second time.
-    store.put_snapshot(&snapshot("epoch.1", 2)).await.unwrap();
-    assert!(matches!(
-        store.put_snapshot(&snapshot("epoch.1", 3)).await,
-        Err(StoreError::ImmutableConflict { .. })
-    ));
-    assert_eq!(store.journal(0, 10).await.unwrap().len(), 1);
-    assert_eq!(
-        store
-            .get_snapshot("consumer.makeup", "epoch.1")
-            .await
-            .unwrap()
-            .unwrap(),
-        snapshot("epoch.1", 2)
-    );
-
-    let manifest = manifest();
-    store.put_manifest(&manifest).await.unwrap();
-    store.put_manifest(&manifest).await.unwrap();
-    assert_eq!(
-        store
-            .get_manifest(&manifest.mechanism_sha256)
-            .await
-            .unwrap()
-            .unwrap(),
-        manifest
-    );
-    // One snapshot event and one manifest event: the idempotent repeats added nothing.
-    assert_eq!(store.journal(0, 10).await.unwrap().len(), 2);
-
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_immutable_records_are_idempotent_and_conflict_refused(
+        &harness.store,
+    )
+    .await
+    .unwrap();
     harness.teardown().await;
 }
 
 #[tokio::test]
 async fn artifacts_are_keyed_by_their_own_digest_and_conflict() {
-    let Some(harness) = harness().await else {
-        return;
-    };
-    let store = &harness.store;
-
-    let manifest = manifest();
-    store.put_manifest(&manifest).await.unwrap();
-    let first = artifact(&manifest.mechanism_sha256, Rational::new(1, 8));
-    let digest = store.put_artifact(&first).await.unwrap();
-    // Same content, same digest, no second row and no second journal event.
-    assert_eq!(store.put_artifact(&first).await.unwrap(), digest);
-    assert_eq!(store.get_artifact(&digest).await.unwrap().unwrap(), first);
-
-    // Different content is a different digest, so it is a different immutable record, not a
-    // conflict. The conflict case is a digest key holding different content, which the
-    // adapter can only reach by comparing what it read.
-    let second = artifact(&manifest.mechanism_sha256, Rational::new(1, 4));
-    let second_digest = store.put_artifact(&second).await.unwrap();
-    assert_ne!(second_digest, digest);
-
-    let journal = store.journal(0, 10).await.unwrap();
-    assert_eq!(journal.len(), 3);
-    assert!(matches!(
-        journal[2].event,
-        StoreEvent::ArtifactStored { .. }
-    ));
-
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_artifact_admission(&harness.store)
+        .await
+        .unwrap();
     harness.teardown().await;
 }
 
 #[tokio::test]
 async fn invalid_records_are_refused_before_storage() {
-    let Some(harness) = harness().await else {
-        return;
-    };
-    let store = &harness.store;
-
-    // A manifest whose declared digest does not re-derive is refused, never stored.
-    let mut tampered = manifest();
-    tampered.mechanism_sha256 = format!("sha256:{}", "0".repeat(64));
-    assert!(matches!(
-        store.put_manifest(&tampered).await,
-        Err(StoreError::RecordRefused { .. })
-    ));
-    assert!(
-        store
-            .get_manifest(&tampered.mechanism_sha256)
-            .await
-            .unwrap()
-            .is_none()
-    );
-
-    // An artifact claiming production authority fails its own `validate`, so it is refused.
-    let mut claiming_production = artifact(&manifest().mechanism_sha256, Rational::new(1, 8));
-    claiming_production.production_authorized = true;
-    assert!(matches!(
-        store.put_artifact(&claiming_production).await,
-        Err(StoreError::RecordRefused { .. })
-    ));
-
-    // An artifact whose anchor weights do not sum to one is refused too.
-    let mut unnormalized = artifact(&manifest().mechanism_sha256, Rational::new(1, 8));
-    unnormalized
-        .anchor_vector
-        .insert("anchor-group:bob".to_owned(), Rational::new(1, 2));
-    assert!(matches!(
-        store.put_artifact(&unnormalized).await,
-        Err(StoreError::RecordRefused { .. })
-    ));
-
-    // Nothing was refused into the journal.
-    assert!(store.journal(0, 10).await.unwrap().is_empty());
-
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_invalid_records_are_refused_before_storage(&harness.store)
+        .await
+        .unwrap();
     harness.teardown().await;
 }
 
@@ -6015,282 +4459,41 @@ async fn remediation_math_01_postgres_adapter_put_artifact_matrix() {
 
 #[tokio::test]
 async fn journal_pages_by_sequence() {
-    let Some(harness) = harness().await else {
-        return;
-    };
-    let store = &harness.store;
-
-    store.put_roster(&roster()).await.unwrap();
-    store.put_roster(&roster()).await.unwrap();
-    store.put_roster(&roster()).await.unwrap();
-
-    let page = store.journal(1, 1).await.unwrap();
-    assert_eq!(page.len(), 1);
-    assert_eq!(page[0].sequence, 2);
-    assert!(store.journal(3, 10).await.unwrap().is_empty());
-
-    // Gapless from 1, in order, with no holes left by a PostgreSQL sequence.
-    let all = store.journal(0, 100).await.unwrap();
-    let sequences: Vec<u64> = all.iter().map(|record| record.sequence).collect();
-    assert_eq!(sequences, vec![1, 2, 3]);
-    // A zero limit is an empty page, not an unbounded read.
-    assert!(store.journal(0, 0).await.unwrap().is_empty());
-    // The high-water probe agrees with the paged journal without loading it.
-    assert_eq!(store.journal_high_water().await.unwrap(), 3);
-    assert!(
-        store
-            .journal(store.journal_high_water().await.unwrap(), 10)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-
-    harness.teardown().await;
-}
-
-#[tokio::test]
-async fn journal_high_water_refuses_a_holed_journal() {
-    let Some(harness) = harness().await else {
-        return;
-    };
-    let store = &harness.store;
-
-    store.put_roster(&roster()).await.unwrap();
-    store.put_roster(&roster()).await.unwrap();
-    store.put_roster(&roster()).await.unwrap();
-    assert_eq!(store.journal_high_water().await.unwrap(), 3);
-    sqlx::query(AssertSqlSafe(format!(
-        "DELETE FROM \"{}\".journal WHERE \"sequence\" = 2",
-        harness.schema,
-    )))
-    .execute(&harness.admin)
-    .await
-    .unwrap();
-    assert!(matches!(
-        store.journal_high_water().await,
-        Err(StoreError::JournalNotGapless {
-            rows: 2,
-            high_water: 3
-        })
-    ));
-
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_journal_pages_by_sequence(&harness.store)
+        .await
+        .unwrap();
     harness.teardown().await;
 }
 
 #[tokio::test]
 async fn expired_operation_key_neither_replays_nor_conflicts() {
     let harness = required_harness().await;
-    let store = &harness.store;
-    let operator = OperatorPrincipal::new("operator-expired-key").unwrap();
-    let snapshot = service_snapshot(b"candidate");
-    store
-        .put_service_snapshot(&operator, &snapshot, None)
-        .await
-        .unwrap();
-    let original = operation();
-    store
-        .put_service_snapshot_and_operation(
-            &operator,
-            ServiceOperationWrite {
-                snapshot: &snapshot,
-                expected: SnapshotRevision(1),
-                operation: &original,
-                prune_before_unix_seconds: 0,
-                records: &[],
-                expected_record_count: 0,
-            },
-        )
-        .await
-        .unwrap();
-    let reused = OperationRecord {
-        operation_id: "operation.reused".to_owned(),
-        semantic_fingerprint_sha256: digest('c'),
-        created_at_unix_seconds: 10_000,
-        result_bytes: b"reused".to_vec(),
-        ..original.clone()
-    };
-    // Same key, new meaning, past the horizon: commits fresh, no idempotency conflict.
-    assert!(matches!(
-        store
-            .put_service_snapshot_and_operation(
-                &operator,
-                ServiceOperationWrite {
-                    snapshot: &snapshot,
-                    expected: SnapshotRevision(2),
-                    operation: &reused,
-                    prune_before_unix_seconds: 5_000,
-                    records: &[],
-                    expected_record_count: 0,
-                },
-            )
-            .await
-            .unwrap(),
-        AtomicServiceOperationOutcome::Committed {
-            revision: SnapshotRevision(3)
-        }
-    ));
-    assert_eq!(
-        store.get_operation(&operator, &original.key).await.unwrap(),
-        Some(reused.clone())
-    );
-    assert_eq!(
-        store
-            .get_operation_by_id(&operator, &original.operation_id)
-            .await
-            .unwrap(),
-        None
-    );
-    // Same key and exact meaning, past the horizon: no Existing replay; the write meets
-    // the revision fence like any new operation.
-    assert!(matches!(
-        store
-            .put_service_snapshot_and_operation(
-                &operator,
-                ServiceOperationWrite {
-                    snapshot: &snapshot,
-                    expected: SnapshotRevision(1),
-                    operation: &reused,
-                    prune_before_unix_seconds: 20_000,
-                    records: &[],
-                    expected_record_count: 0,
-                },
-            )
-            .await,
-        Err(StoreError::RevisionConflict { .. })
-    ));
-
+    ratahq_store::conformance::check_expired_operation_key_neither_replays_nor_conflicts(
+        &harness.store,
+    )
+    .await
+    .unwrap();
     harness.teardown().await;
 }
 
 #[tokio::test]
 async fn replay_does_not_release_an_unrelated_expired_operation_id() {
     let harness = required_harness().await;
-    let store = &harness.store;
-    let operator = OperatorPrincipal::new("operator-replay-retention").unwrap();
-    let snapshot = service_snapshot(b"candidate");
-    store
-        .put_service_snapshot(&operator, &snapshot, None)
-        .await
-        .unwrap();
-    let expired = operation();
-    let active = OperationRecord {
-        key: OperationKey {
-            idempotency_key: "active-key".to_owned(),
-            ..expired.key.clone()
-        },
-        operation_id: "operation.active".to_owned(),
-        created_at_unix_seconds: 10_000,
-        ..expired.clone()
-    };
-    for (index, record) in [&expired, &active].into_iter().enumerate() {
-        store
-            .put_service_snapshot_and_operation(
-                &operator,
-                ServiceOperationWrite {
-                    snapshot: &snapshot,
-                    expected: SnapshotRevision(index as u64 + 1),
-                    operation: record,
-                    prune_before_unix_seconds: 0,
-                    records: &[],
-                    expected_record_count: 0,
-                },
-            )
-            .await
-            .unwrap();
-    }
-    let journal_before = store.journal_head().await.unwrap();
-    // Exact replay is resolved from the committed key and semantic fingerprint. The incoming
-    // operation id and stale fences cannot change its outcome or trigger unrelated retention.
-    let replay = OperationRecord {
-        operation_id: expired.operation_id.clone(),
-        ..active.clone()
-    };
-    let outcome = store
-        .put_service_snapshot_and_operation(
-            &operator,
-            ServiceOperationWrite {
-                snapshot: &snapshot,
-                expected: SnapshotRevision(99),
-                operation: &replay,
-                prune_before_unix_seconds: 5_000,
-                records: &[],
-                expected_record_count: 99,
-            },
-        )
-        .await
-        .unwrap();
-    assert!(
-        matches!(outcome, AtomicServiceOperationOutcome::Existing { revision: SnapshotRevision(3), operation } if *operation == active)
-    );
-    assert_eq!(
-        store
-            .get_operation_by_id(&operator, &expired.operation_id)
-            .await
-            .unwrap(),
-        Some(expired.clone())
-    );
-    assert_eq!(store.journal_head().await.unwrap(), journal_before);
-    // A fresh key may subsequently reclaim that expired identifier inside its atomic commit.
-    let fresh = OperationRecord {
-        key: OperationKey {
-            idempotency_key: "fresh-key".to_owned(),
-            ..active.key.clone()
-        },
-        operation_id: expired.operation_id.clone(),
-        ..active.clone()
-    };
-    assert!(matches!(
-        store
-            .put_service_snapshot_and_operation(
-                &operator,
-                ServiceOperationWrite {
-                    snapshot: &snapshot,
-                    expected: SnapshotRevision(3),
-                    operation: &fresh,
-                    prune_before_unix_seconds: 5_000,
-                    records: &[],
-                    expected_record_count: 0,
-                }
-            )
-            .await
-            .unwrap(),
-        AtomicServiceOperationOutcome::Committed {
-            revision: SnapshotRevision(4)
-        }
-    ));
-    assert_eq!(
-        store.get_operation(&operator, &expired.key).await.unwrap(),
-        None
-    );
-    assert_eq!(
-        store
-            .get_operation_by_id(&operator, &fresh.operation_id)
-            .await
-            .unwrap(),
-        Some(fresh)
-    );
-    assert_eq!(
-        store
-            .get_operation_by_id(&operator, &active.operation_id)
-            .await
-            .unwrap(),
-        Some(active)
-    );
+    ratahq_store::conformance::check_replay_does_not_release_an_unrelated_expired_operation_id(
+        &harness.store,
+    )
+    .await
+    .unwrap();
     harness.teardown().await;
 }
 
 #[tokio::test]
 async fn journal_head_reports_the_last_sequence_without_gap_verification() {
-    let Some(harness) = harness().await else {
-        return;
-    };
-    let store = &harness.store;
-
-    assert_eq!(store.journal_head().await.unwrap(), 0);
-    store.put_roster(&roster()).await.unwrap();
-    store.put_roster(&roster()).await.unwrap();
-    store.put_roster(&roster()).await.unwrap();
-    assert_eq!(store.journal_head().await.unwrap(), 3);
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_journal_probes_before_hole(&harness.store)
+        .await
+        .unwrap();
     sqlx::query(AssertSqlSafe(format!(
         "DELETE FROM \"{}\".journal WHERE \"sequence\" = 2",
         harness.schema,
@@ -6298,50 +4501,24 @@ async fn journal_head_reports_the_last_sequence_without_gap_verification() {
     .execute(&harness.admin)
     .await
     .unwrap();
-    // The cheap probe still answers; the verified probe is the one that refuses.
-    assert_eq!(store.journal_head().await.unwrap(), 3);
-    assert!(matches!(
-        store.journal_high_water().await,
-        Err(StoreError::JournalNotGapless { .. })
-    ));
-
+    ratahq_store::conformance::check_journal_probes_after_hole(&harness.store)
+        .await
+        .unwrap();
     harness.teardown().await;
 }
 
 #[tokio::test]
 async fn absent_records_read_as_none() {
-    let Some(harness) = harness().await else {
-        return;
-    };
-    let store = &harness.store;
-
-    assert!(
-        store
-            .get_roster(&OperatorPrincipal::new("nobody").unwrap())
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        store
-            .get_snapshot("consumer.makeup", "epoch.absent")
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let absent = format!("sha256:{}", "0".repeat(64));
-    assert!(store.get_manifest(&absent).await.unwrap().is_none());
-    assert!(store.get_artifact(&absent).await.unwrap().is_none());
-    assert!(store.journal(0, 10).await.unwrap().is_empty());
-
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_absent_records_read_as_none(&harness.store)
+        .await
+        .unwrap();
     harness.teardown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_appends_keep_the_sequence_gapless() {
-    let Some(harness) = harness().await else {
-        return;
-    };
+    let harness = required_harness().await;
 
     // The gapless sequence is the one property a database cannot give for free: it is
     // produced by `MAX(sequence) + 1` under SERIALIZABLE plus the adapter's bounded retry.
@@ -6444,202 +4621,33 @@ fn evidence_transition_envelope(
 #[tokio::test]
 async fn evidence_records_are_immutable_and_deliveries_are_idempotent_against_postgres() {
     let harness = required_harness().await;
-    let store = &harness.store;
-
-    let first = store
-        .put_evidence_record(&evidence_envelope("event-1", "idem-1", b"wire-bytes"))
-        .await
-        .unwrap();
-    assert!(matches!(first, EvidencePutOutcome::Stored { .. }));
-
-    // Byte-identical redelivery under the same identity: an idempotent no-op.
-    assert_eq!(
-        store
-            .put_evidence_record(&evidence_envelope("event-1", "idem-1", b"wire-bytes"))
-            .await
-            .unwrap(),
-        EvidencePutOutcome::DuplicateDelivery
-    );
-    // Same delivery identity, different content: the key is already bound to meaning.
-    assert!(matches!(
-        store
-            .put_evidence_record(&evidence_envelope("event-2", "idem-1", b"other"))
-            .await,
-        Err(StoreError::IdempotencyConflict { .. })
-    ));
-    // Same record identity, different bytes: immutable records are never overwritten.
-    assert!(matches!(
-        store
-            .put_evidence_record(&evidence_envelope("event-1", "idem-2", b"tampered"))
-            .await,
-        Err(StoreError::ImmutableConflict { .. })
-    ));
-    // Same record identity, same bytes, NEW delivery identity: a record is admitted once.
-    assert!(matches!(
-        store
-            .put_evidence_record(&evidence_envelope("event-1", "idem-3", b"wire-bytes"))
-            .await,
-        Err(StoreError::RecordRefused { .. })
-    ));
-    // Every refusal wrote nothing and journalled nothing.
-    assert_eq!(
-        store.list_evidence_records("tenant-1").await.unwrap().len(),
-        1
-    );
-    assert_eq!(store.journal(0, 100).await.unwrap().len(), 1);
-
-    let read = store
-        .get_evidence_record("tenant-1", "typed-interaction-event", "event-1")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(read.record_sha256, bytes_sha256(b"wire-bytes"));
-    assert_eq!(
-        read.payload,
-        EvidencePayload::Available {
-            record_bytes: b"wire-bytes".to_vec()
-        }
-    );
-    assert_eq!(
-        store
-            .get_evidence_delivery(&evidence_delivery_key("idem-1"))
-            .await
-            .unwrap(),
-        Some(bytes_sha256(b"wire-bytes"))
-    );
-
+    ratahq_store::conformance::check_evidence_records_are_immutable_and_deliveries_are_idempotent(
+        &harness.store,
+    )
+    .await
+    .unwrap();
     harness.teardown().await;
 }
 
 #[tokio::test]
 async fn evidence_gates_refuse_invalid_input_before_storage_against_postgres() {
     let harness = required_harness().await;
-    let store = &harness.store;
-
-    // Empty bytes are nothing to store.
-    assert!(matches!(
-        store
-            .put_evidence_record(&evidence_envelope("event-1", "idem-1", b""))
-            .await,
-        Err(StoreError::RecordRefused { .. })
-    ));
-    // An empty record identity is refused.
-    let no_id = evidence_envelope("", "idem-1", b"wire-bytes");
-    assert!(matches!(
-        store.put_evidence_record(&no_id).await,
-        Err(StoreError::RecordRefused { .. })
-    ));
-    assert!(
-        store
-            .list_evidence_records("tenant-1")
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    assert!(store.journal(0, 100).await.unwrap().is_empty());
-
+    ratahq_store::conformance::check_evidence_gates_refuse_invalid_input_before_storage(
+        &harness.store,
+    )
+    .await
+    .unwrap();
     harness.teardown().await;
 }
 
 #[tokio::test]
 async fn transitions_require_their_stored_target_and_are_immutable_against_postgres() {
     let harness = required_harness().await;
-    let store = &harness.store;
-
-    // A transition about a record the store has never seen is refused, not archived.
-    assert!(matches!(
-        store
-            .put_evidence_transition(&evidence_transition_envelope(
-                "transition-1",
-                "idem-t1",
-                "event-1",
-                0,
-                b"transition-bytes"
-            ))
-            .await,
-        Err(StoreError::RecordRefused { .. })
-    ));
-    store
-        .put_evidence_record(&evidence_envelope("event-1", "idem-1", b"wire-bytes"))
-        .await
-        .unwrap();
-    assert!(matches!(
-        store
-            .put_evidence_transition(&evidence_transition_envelope(
-                "transition-1",
-                "idem-t1",
-                "event-1",
-                0,
-                b"transition-bytes"
-            ))
-            .await
-            .unwrap(),
-        EvidencePutOutcome::Stored { .. }
-    ));
-    // Delivery idempotency and identity immutability mirror the record rules.
-    assert_eq!(
-        store
-            .put_evidence_transition(&evidence_transition_envelope(
-                "transition-1",
-                "idem-t1",
-                "event-1",
-                ratahq_store::MAX_EVIDENCE_LIFECYCLE_REVISION,
-                b"transition-bytes"
-            ))
-            .await
-            .unwrap(),
-        EvidencePutOutcome::DuplicateDelivery
-    );
-    assert!(matches!(
-        store
-            .put_evidence_transition(&evidence_transition_envelope(
-                "transition-1",
-                "idem-t2",
-                "event-1",
-                1,
-                b"other-bytes"
-            ))
-            .await,
-        Err(StoreError::ImmutableConflict { .. })
-    ));
-    assert!(matches!(
-        store
-            .put_evidence_transition(&evidence_transition_envelope(
-                "transition-1",
-                "idem-t3",
-                "event-1",
-                1,
-                b"transition-bytes"
-            ))
-            .await,
-        Err(StoreError::RecordRefused { .. })
-    ));
-    let read = store
-        .get_evidence_transition("tenant-1", "transition-1")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(read.transition_sha256, bytes_sha256(b"transition-bytes"));
-    assert_eq!(read.target_id, "event-1");
-    assert_eq!(
-        store
-            .list_evidence_transitions("tenant-1")
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
-    assert_eq!(
-        store
-            .get_evidence_record("tenant-1", "typed-interaction-event", "event-1")
-            .await
-            .unwrap()
-            .unwrap()
-            .lifecycle_revision,
-        1
-    );
-    assert_eq!(store.journal(0, 100).await.unwrap().len(), 2);
-
+    ratahq_store::conformance::check_transitions_require_their_stored_target_and_are_immutable(
+        &harness.store,
+    )
+    .await
+    .unwrap();
     harness.teardown().await;
 }
 
@@ -6909,110 +4917,11 @@ async fn evidence_coordinate_listings_match_full_listings_and_fail_closed_agains
 #[tokio::test]
 async fn erasure_requires_its_stored_transition_and_tombstones_against_postgres() {
     let harness = required_harness().await;
-    let store = &harness.store;
-
-    store
-        .put_evidence_record(&evidence_envelope("event-1", "idem-1", b"wire-bytes"))
-        .await
-        .unwrap();
-    let erasure = EvidenceErasureRequest {
-        tenant_id: "tenant-1".to_owned(),
-        record_kind: "typed-interaction-event".to_owned(),
-        record_id: "event-1".to_owned(),
-        erasure_transition_id: "transition-erase".to_owned(),
-        tombstone_bytes: b"tombstone-coordinates".to_vec(),
-    };
-    // No stored erasure transition: erasure is refused, content survives.
-    assert!(matches!(
-        store.erase_evidence_record(&erasure).await,
-        Err(StoreError::RecordRefused { .. })
-    ));
-    // A stored transition targeting a DIFFERENT record does not authorize this erasure.
-    store
-        .put_evidence_record(&evidence_envelope("event-2", "idem-2", b"other-wire"))
-        .await
-        .unwrap();
-    store
-        .put_evidence_transition(&evidence_transition_envelope(
-            "transition-erase",
-            "idem-t1",
-            "event-2",
-            0,
-            b"erasure-wire",
-        ))
-        .await
-        .unwrap();
-    assert!(matches!(
-        store.erase_evidence_record(&erasure).await,
-        Err(StoreError::RecordRefused { .. })
-    ));
-    // The authoritative erasure transition, stored and targeting exactly this record.
-    store
-        .put_evidence_transition(&evidence_transition_envelope(
-            "transition-erase-1",
-            "idem-t2",
-            "event-1",
-            0,
-            b"erasure-wire-1",
-        ))
-        .await
-        .unwrap();
-    let erasure = EvidenceErasureRequest {
-        erasure_transition_id: "transition-erase-1".to_owned(),
-        ..erasure
-    };
-    store.erase_evidence_record(&erasure).await.unwrap();
-    // Re-erasure with the same tombstone is an idempotent no-op; a different tombstone
-    // conflicts. The tombstone is terminal in both cases.
-    store.erase_evidence_record(&erasure).await.unwrap();
-    let mut different = erasure.clone();
-    different.tombstone_bytes = b"other-tombstone".to_vec();
-    assert!(matches!(
-        store.erase_evidence_record(&different).await,
-        Err(StoreError::ImmutableConflict { .. })
-    ));
-
-    let erased = store
-        .get_evidence_record("tenant-1", "typed-interaction-event", "event-1")
-        .await
-        .unwrap()
-        .unwrap();
-    // Identity, delivery binding, and the original content witness survive; content
-    // does not, and the tombstone cannot reconstruct it.
-    assert_eq!(erased.record_sha256, bytes_sha256(b"wire-bytes"));
-    assert_eq!(erased.delivery, evidence_delivery_key("idem-1"));
-    assert_eq!(
-        erased.payload,
-        EvidencePayload::Erased {
-            tombstone_bytes: b"tombstone-coordinates".to_vec()
-        }
-    );
-    // The delivery binding survives erasure: a byte-identical redelivery is still a
-    // duplicate delivery, never a resurrection.
-    assert_eq!(
-        store
-            .put_evidence_record(&evidence_envelope("event-1", "idem-1", b"wire-bytes"))
-            .await
-            .unwrap(),
-        EvidencePutOutcome::DuplicateDelivery
-    );
-    // A NEW delivery identity cannot re-admit the erased record.
-    assert!(matches!(
-        store
-            .put_evidence_record(&evidence_envelope("event-1", "idem-fresh", b"wire-bytes"))
-            .await,
-        Err(StoreError::RecordRefused { .. })
-    ));
-    // Erasure journalled exactly once: idempotent re-erasure does not repeat history.
-    let journal = store.journal(0, 100).await.unwrap();
-    assert_eq!(
-        journal
-            .iter()
-            .filter(|record| matches!(record.event, StoreEvent::EvidenceRecordErased { .. }))
-            .count(),
-        1
-    );
-
+    ratahq_store::conformance::check_erasure_requires_its_stored_transition_and_tombstones(
+        &harness.store,
+    )
+    .await
+    .unwrap();
     harness.teardown().await;
 }
 
@@ -7871,9 +5780,7 @@ async fn a_write_that_cannot_begin_is_reported_not_committed() {
 
 #[tokio::test]
 async fn oversized_historical_service_snapshot_is_refused_before_transfer() {
-    let Some(harness) = harness().await else {
-        return;
-    };
+    let harness = required_harness().await;
     let operator = OperatorPrincipal::new("capacity-read-operator").unwrap();
     harness
         .store
@@ -8237,155 +6144,122 @@ async fn migration_0004_backfills_and_partitions_populated_legacy_evidence() {
 /// and purge in PostgreSQL exactly as in the reference adapter.
 #[tokio::test]
 async fn subject_sessions_persist_revoke_and_purge_like_memory() {
-    use ratahq_store::SubjectSessionRecord;
     let harness = required_harness().await;
-    let postgres = &harness.store;
-    let memory = ratahq_store::InMemoryStore::new();
-    let operator = OperatorPrincipal::new("operator-subject-sessions").unwrap();
-    let session = |verifier_byte: char, family: &str, expires: u64| SubjectSessionRecord {
-        operator_principal: operator.as_str().to_owned(),
-        verifier: verifier_byte.to_string().repeat(64),
-        verifier_key_version: 1,
-        family: family.to_owned(),
-        application_id: "app.one".to_owned(),
-        class: "ordinary".to_owned(),
-        anchor: b"{\"opaque\":true}".to_vec(),
-        issued_at_unix_seconds: 1_000,
-        last_used_at_unix_seconds: 1_000,
-        idle_timeout_seconds: 900,
-        absolute_expires_at_unix_seconds: expires,
-        revoked_at_unix_seconds: None,
-        revocation_reason: None,
-    };
-    let a = session('a', "membership.one", 1_000 + 8 * 3_600);
-    let b = session('b', "membership.one", 1_000 + 8 * 3_600);
-    let c = session('c', "membership.two", 1_100);
-    async fn exercise<S: ratahq_store::ServiceStateStore>(
-        store: &S,
-        operator: &OperatorPrincipal,
-        sessions: [&SubjectSessionRecord; 3],
-    ) -> Vec<String> {
-        let mut trace = Vec::new();
-        for session in sessions {
-            store.put_subject_session(operator, session).await.unwrap();
-        }
-        trace.push(format!(
-            "duplicate={:?}",
-            store
-                .put_subject_session(operator, sessions[0])
-                .await
-                .is_err()
-        ));
-        let mut bad = sessions[0].clone();
-        bad.verifier = "not-hex".to_owned();
-        trace.push(format!(
-            "malformed={:?}",
-            store.put_subject_session(operator, &bad).await.is_err()
-        ));
-        trace.push(format!(
-            "touch={:?}",
-            store
-                .touch_subject_session(operator, &sessions[0].verifier, 1_200)
-                .await
-                .unwrap()
-        ));
-        trace.push(format!(
-            "touch-back={:?}",
-            store
-                .touch_subject_session(operator, &sessions[0].verifier, 1_100)
-                .await
-                .unwrap()
-        ));
-        trace.push(format!(
-            "after-touch={:?}",
-            store
-                .get_subject_session(operator, &sessions[0].verifier)
-                .await
-                .unwrap()
-                .map(|s| s.last_used_at_unix_seconds)
-        ));
-        trace.push(format!(
-            "revoke-one={:?}/{:?}",
-            store
-                .revoke_subject_session(operator, &sessions[2].verifier, "logout", 1_150)
-                .await
-                .unwrap(),
-            store
-                .revoke_subject_session(operator, &sessions[2].verifier, "logout", 1_151)
-                .await
-                .unwrap()
-        ));
-        trace.push(format!(
-            "touch-revoked={:?}",
-            store
-                .touch_subject_session(operator, &sessions[2].verifier, 1_160)
-                .await
-                .unwrap()
-        ));
-        trace.push(format!(
-            "family={:?}",
-            store
-                .revoke_subject_session_family(operator, "membership.one", "epoch-changed", 1_300)
-                .await
-                .unwrap()
-        ));
-        let revoked = store
-            .get_subject_session(operator, &sessions[1].verifier)
-            .await
-            .unwrap()
-            .unwrap();
-        trace.push(format!(
-            "family-row={:?}/{:?}",
-            revoked.revoked_at_unix_seconds, revoked.revocation_reason
-        ));
-        trace.push(format!(
-            "purge={:?}",
-            store.purge_subject_sessions(operator, 2_000).await.unwrap()
-        ));
-        trace.push(format!(
-            "purged-gone={:?} kept={:?}",
-            store
-                .get_subject_session(operator, &sessions[2].verifier)
-                .await
-                .unwrap()
-                .is_none(),
-            store
-                .get_subject_session(operator, &sessions[0].verifier)
-                .await
-                .unwrap()
-                .is_some()
-        ));
-        trace.push(format!(
-            "other-operator={:?}",
-            store
-                .get_subject_session(
-                    &OperatorPrincipal::new("operator-other").unwrap(),
-                    &sessions[0].verifier
-                )
-                .await
-                .unwrap()
-                .is_none()
-        ));
-        trace
-    }
-    let expected = exercise(&memory, &operator, [&a, &b, &c]).await;
-    assert_eq!(exercise(postgres, &operator, [&a, &b, &c]).await, expected);
-    assert_eq!(
-        expected,
-        vec![
-            "duplicate=true",
-            "malformed=true",
-            "touch=true",
-            "touch-back=true",
-            "after-touch=Some(1200)",
-            "revoke-one=true/false",
-            "touch-revoked=false",
-            "family=2",
-            "family-row=Some(1300)/Some(\"epoch-changed\")",
-            "purge=1",
-            "purged-gone=true kept=true",
-            "other-operator=true",
-        ]
-    );
+    ratahq_store::conformance::check_subject_sessions_persist_revoke_and_purge(&harness.store)
+        .await
+        .unwrap();
+    harness.teardown().await;
+}
+
+// --------------------------------------------------------------------------
+// Shared contract suites with no earlier PostgreSQL copy
+// --------------------------------------------------------------------------
+
+#[tokio::test]
+async fn record_keys_are_bound_to_one_scope() {
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_record_key_is_bound_to_one_scope(&harness.store)
+        .await
+        .unwrap();
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn replay_precedes_history_and_archive_preflight() {
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_replay_precedes_history_and_archive_preflight(&harness.store)
+        .await
+        .unwrap();
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn history_rows_are_workload_scoped() {
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_history_rows_are_workload_scoped(&harness.store)
+        .await
+        .unwrap();
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn business_history_scopes_tenant_rows_and_uses_last_returned_cursor() {
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_business_history_tenant_reads_use_the_last_returned_cursor(
+        &harness.store,
+    )
+    .await
+    .unwrap();
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn business_history_append_preserves_explicit_coverage_revision() {
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_business_history_append_preserves_explicit_coverage_revision(
+        &harness.store,
+    )
+    .await
+    .unwrap();
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn atomic_history_preflight_keeps_snapshot_operation_and_rows_unchanged() {
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_atomic_history_conflict_keeps_snapshot_operation_and_rows(
+        &harness.store,
+    )
+    .await
+    .unwrap();
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn registration_redecision_outcomes() {
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_registration_redecision_outcomes(&harness.store)
+        .await
+        .unwrap();
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn commit_purges_only_its_own_operators_expired_archives() {
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_commit_purges_only_its_own_operators_expired_archives(
+        &harness.store,
+    )
+    .await
+    .unwrap();
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn status_challenge_insert_purges_expired_challenges() {
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_status_challenge_insert_purges_expired_challenges(
+        &harness.store,
+    )
+    .await
+    .unwrap();
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn subject_session_bounds_are_refused() {
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_subject_session_bounds_are_refused(&harness.store)
+        .await
+        .unwrap();
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn subject_session_purge_is_capped_oldest_first() {
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_subject_session_purge_is_capped_oldest_first(&harness.store)
+        .await
+        .unwrap();
     harness.teardown().await;
 }

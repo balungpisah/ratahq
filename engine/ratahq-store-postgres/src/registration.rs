@@ -2,11 +2,11 @@
 
 use crate::PostgresStore;
 use crate::rows::{from_json, read_failed, to_json};
-use crate::transaction::AttemptError;
+use crate::transaction::{AttemptError, autocommit_failed};
 use ratahq_engine::OperatorPrincipal;
 use ratahq_store::{
-    RegistrationArchiveRecord, StatusChallengeRecord, StoreError, check_registration_archive,
-    check_status_challenge, check_store_key,
+    MAX_AUXILIARY_PURGE_PER_COMMIT, RegistrationArchiveRecord, StatusChallengeRecord, StoreError,
+    check_registration_archive, check_status_challenge, check_store_key,
 };
 use serde_json::Value;
 use sqlx::PgConnection;
@@ -246,6 +246,7 @@ impl PostgresStore {
         }
         let bindings = registration_archive_bindings(archive)?;
         let expected_json = bindings.archive_json.clone();
+        let mut connection = self.autocommit_connection().await?;
         let result = sqlx::query(
             "INSERT INTO registration_archives
              (operator_principal, request_id, application_id, key_id, verifying_key,
@@ -264,11 +265,9 @@ impl PostgresStore {
         .bind(bindings.pending_expires_at_unix_seconds)
         .bind(bindings.retention_deadline_unix_seconds)
         .bind(bindings.archive_json)
-        .execute(&self.writer)
+        .execute(&mut *connection)
         .await
-        .map_err(|error| StoreError::NotCommitted {
-            reason: error.to_string(),
-        })?;
+        .map_err(autocommit_failed)?;
         if result.rows_affected() == 0 {
             let existing = sqlx::query_scalar::<_, Value>(
                 "SELECT archive FROM registration_archives
@@ -303,6 +302,33 @@ impl PostgresStore {
                 reason: "status challenge operator does not match its store partition".to_owned(),
             });
         }
+        let issued_at = i64::try_from(challenge.issued_at_unix_seconds).map_err(|_| {
+            StoreError::RecordRefused {
+                reason: "status challenge issue time is not PostgreSQL-representable".to_owned(),
+            }
+        })?;
+        let expires_at = i64::try_from(challenge.expires_at_unix_seconds).map_err(|_| {
+            StoreError::RecordRefused {
+                reason: "status challenge expiry is not PostgreSQL-representable".to_owned(),
+            }
+        })?;
+        let mut connection = self.autocommit_connection().await?;
+        // The retention rule: this operator's challenges that expired before the new one was
+        // issued go first, bounded and oldest first, so the public status endpoint cannot pile
+        // rows up between service commits. The purge is its own statement: committed cleanup
+        // is harmless even when the insert below is refused.
+        sqlx::query(
+            "DELETE FROM status_challenges WHERE ctid IN (
+                 SELECT ctid FROM status_challenges
+                 WHERE operator_principal = $1 AND expires_at_unix_seconds < $2
+                 ORDER BY expires_at_unix_seconds, challenge_id LIMIT $3)",
+        )
+        .bind(operator.as_str())
+        .bind(issued_at)
+        .bind(MAX_AUXILIARY_PURGE_PER_COMMIT as i64)
+        .execute(&mut *connection)
+        .await
+        .map_err(autocommit_failed)?;
         sqlx::query(
             "INSERT INTO status_challenges
              (operator_principal, challenge_id, application_id, key_id, verifying_key,
@@ -315,22 +341,9 @@ impl PostgresStore {
         .bind(&challenge.key_id)
         .bind(challenge.verifying_key.as_slice())
         .bind(&challenge.nonce_digest)
-        .bind(
-            i64::try_from(challenge.issued_at_unix_seconds).map_err(|_| {
-                StoreError::RecordRefused {
-                    reason: "status challenge issue time is not PostgreSQL-representable"
-                        .to_owned(),
-                }
-            })?,
-        )
-        .bind(
-            i64::try_from(challenge.expires_at_unix_seconds).map_err(|_| {
-                StoreError::RecordRefused {
-                    reason: "status challenge expiry is not PostgreSQL-representable".to_owned(),
-                }
-            })?,
-        )
-        .execute(&self.writer)
+        .bind(issued_at)
+        .bind(expires_at)
+        .execute(&mut *connection)
         .await
         .map_err(|error| {
             if error
@@ -341,9 +354,7 @@ impl PostgresStore {
                     key: challenge.challenge_id.clone(),
                 }
             } else {
-                StoreError::NotCommitted {
-                    reason: error.to_string(),
-                }
+                autocommit_failed(error)
             }
         })?;
         Ok(())
@@ -359,6 +370,7 @@ impl PostgresStore {
         let now = i64::try_from(now_unix_seconds).map_err(|_| StoreError::RecordRefused {
             reason: "status challenge clock is not PostgreSQL-representable".to_owned(),
         })?;
+        let mut connection = self.autocommit_connection().await?;
         let row = sqlx::query(
             "DELETE FROM status_challenges
              WHERE operator_principal = $1 AND challenge_id = $2
@@ -369,11 +381,9 @@ impl PostgresStore {
         .bind(operator.as_str())
         .bind(challenge_id)
         .bind(now)
-        .fetch_optional(&self.writer)
+        .fetch_optional(&mut *connection)
         .await
-        .map_err(|error| StoreError::NotCommitted {
-            reason: error.to_string(),
-        })?;
+        .map_err(autocommit_failed)?;
         let Some(row) = row else {
             return Ok(None);
         };
