@@ -77,7 +77,8 @@ pub(crate) mod byte_map {
     ) -> Result<CowMap<String, Vec<u8>>, D::Error> {
         let encoded: CowMap<String, String> = CowMap::deserialize_with_depth(deserializer, depth)?;
         let mut decoded = CowMap::with_depth(depth);
-        for (key, text) in encoded.unordered_iter() {
+        // In key order: the refusal names the first undecodable key.
+        for (key, text) in encoded.sorted_iter() {
             let bytes = STANDARD.decode(text.as_bytes()).map_err(|error| {
                 D::Error::custom(format!("sealed bytes for {key} are not base64: {error}"))
             })?;
