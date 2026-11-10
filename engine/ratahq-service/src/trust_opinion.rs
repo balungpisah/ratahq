@@ -122,8 +122,9 @@ pub enum TrustAbstention {
     /// `activity-attested` or `vouch`), anything about another member, so the chain seeded at it
     /// gives weight to nobody but the platform. Nothing is computed.
     NoPlatformAttestation,
-    /// A personal view's viewer holds no established continuity entry: whose budget the
-    /// viewer's reports spend is unknown, so the view is not computed.
+    /// A personal view's viewer has a continuity-roster entry that declares a disposition
+    /// other than `established`: whose budget the viewer's reports spend is unknown, so the
+    /// view is not computed. A viewer with no roster entry is provisional and is served.
     ViewerControlUnknown,
 }
 

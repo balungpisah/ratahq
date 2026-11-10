@@ -645,7 +645,7 @@ fn only_the_requesting_application_and_the_area_context_are_read() {
 }
 
 #[test]
-fn established_members_get_their_control_and_everyone_else_is_unknown() {
+fn roster_entries_decide_control_and_members_without_one_are_provisional() {
     let roster = roster(&[
         (
             handle(1),
@@ -672,11 +672,24 @@ fn established_members_get_their_control_and_everyone_else_is_unknown() {
     assert_eq!(control(1).budget_key, control(2).budget_key);
     assert_eq!(control(3).budget_class, MemberControl::Independent);
     assert_ne!(control(3).budget_key, control(1).budget_key);
-    for unknown in [4, 5, 6] {
+    assert_eq!(
+        control(4).budget_class,
+        MemberControl::Unknown,
+        "an entry that declares a disposition other than established"
+    );
+    assert_eq!(
+        control(4).budget_key.as_str(),
+        mapped_key("u", "ratahq-trust-unknown-control/1", &handle(4))
+    );
+    for unrostered in [5, 6] {
         assert_eq!(
-            control(unknown).budget_class,
-            MemberControl::Unknown,
-            "{unknown}"
+            control(unrostered).budget_class,
+            MemberControl::Provisional,
+            "{unrostered} has no roster entry"
+        );
+        assert_eq!(
+            control(unrostered).budget_key.as_str(),
+            mapped_key("n", "ratahq-trust-provisional/1", &handle(unrostered))
         );
     }
     assert_ne!(control(5).budget_key, control(6).budget_key);
@@ -687,7 +700,139 @@ fn established_members_get_their_control_and_everyone_else_is_unknown() {
             .evidence
             .members
             .iter()
-            .all(|member| member.budget_class == MemberControl::Unknown)
+            .all(|member| member.budget_class == MemberControl::Provisional)
+    );
+}
+
+fn mapped_key(prefix: &str, domain: &str, handle: &MembershipHandle) -> String {
+    format!(
+        "{prefix}-{}",
+        ratahq_canonical::sha256_hex(&ratahq_canonical::signing_message(
+            domain,
+            [handle.as_str()]
+        ))
+    )
+}
+
+/// The whole engine input for members without a roster entry, written out by hand: every
+/// field of every member, atom and judgement.
+#[test]
+fn a_member_without_a_roster_entry_is_a_provisional_source_with_its_own_budget() {
+    use ratahq_engine::trust::signal::{AreaEvidence, BudgetKey, Dependency, Member};
+    // 1 is established; 2 and 3 have no entry; 4 is declared contested.
+    let roster = roster(&[
+        (handle(1), "group-one", ContinuityDisposition::Established),
+        (handle(4), "group-four", ContinuityDisposition::Contested),
+    ]);
+    let records = vec![
+        active(observation("a1", 2, 3, AssessmentDirection::Favorable, 900)),
+        active(portable_claim("c1", 3, 1, 901)),
+        active(observation("a2", 4, 1, AssessmentDirection::Favorable, 902)),
+        active(observation("a3", 1, 2, AssessmentDirection::Adverse, 903)),
+    ];
+    let area = map_with(&records, Some(&roster), &[]);
+    let member = |n: u8, key: String, class: MemberControl| Member {
+        id: id(n),
+        budget_key: BudgetKey::new(key).unwrap(),
+        budget_class: class,
+    };
+    let mut members = vec![
+        member(
+            1,
+            format!(
+                "b-{}",
+                ratahq_canonical::sha256_hex(&ratahq_canonical::signing_message(
+                    "ratahq-trust-budget/1",
+                    ["group-one"]
+                ))
+            ),
+            MemberControl::Independent,
+        ),
+        member(
+            2,
+            mapped_key("n", "ratahq-trust-provisional/1", &handle(2)),
+            MemberControl::Provisional,
+        ),
+        member(
+            3,
+            mapped_key("n", "ratahq-trust-provisional/1", &handle(3)),
+            MemberControl::Provisional,
+        ),
+        member(
+            4,
+            mapped_key("u", "ratahq-trust-unknown-control/1", &handle(4)),
+            MemberControl::Unknown,
+        ),
+    ];
+    members.sort_by(|left, right| left.id.cmp(&right.id));
+    let dependency = |kind: &str, id: &str| {
+        Dependency::new(format!(
+            "d-{}",
+            ratahq_canonical::sha256_hex(&ratahq_canonical::signing_message(
+                "ratahq-trust-dependency/1",
+                [kind, &format!("{APP}:{id}")]
+            ))
+        ))
+        .unwrap()
+    };
+    let atom = |(source, target): (u8, u8),
+                polarity: Polarity,
+                class: EvidenceClass,
+                dependency: Dependency,
+                observed_at: u64| EvidenceAtom {
+        source: id(source),
+        target: id(target),
+        area: engine_area_id(&ContextId::new(CONTEXT).unwrap()).unwrap(),
+        polarity,
+        class,
+        dependency,
+        observed_at,
+    };
+    let mut atoms = vec![
+        atom(
+            (2, 3),
+            Polarity::Favourable,
+            EvidenceClass::ActivityAttested,
+            dependency("upstream-fact", "fact-a1"),
+            900,
+        ),
+        atom(
+            (3, 1),
+            Polarity::Favourable,
+            EvidenceClass::Vouch,
+            dependency("portable-claim", "c1"),
+            901,
+        ),
+        atom(
+            (4, 1),
+            Polarity::Favourable,
+            EvidenceClass::ActivityAttested,
+            dependency("upstream-fact", "fact-a2"),
+            902,
+        ),
+        atom(
+            (1, 2),
+            Polarity::Unfavourable,
+            EvidenceClass::ActivityAttested,
+            dependency("upstream-fact", "fact-a3"),
+            903,
+        ),
+    ];
+    atoms.sort_by(|left, right| {
+        (&left.source, &left.target, &left.dependency).cmp(&(
+            &right.source,
+            &right.target,
+            &right.dependency,
+        ))
+    });
+    assert_eq!(
+        area.evidence,
+        AreaEvidence {
+            members,
+            atoms,
+            endorsements: Vec::new(),
+            judgements: Vec::new(),
+        }
     );
 }
 
@@ -825,9 +970,13 @@ fn anchors_and_verifiers_must_all_be_established() {
     assert!(!all_established(Some(&roster), &[&handle(3)]));
     assert!(!all_established(None, &[&handle(1)]));
     assert!(!all_established(Some(&roster), &[&handle(1), &handle(1)]));
-    assert!(has_established_entry(Some(&roster), &handle(1)));
-    assert!(!has_established_entry(Some(&roster), &handle(2)));
-    assert!(!has_established_entry(None, &handle(1)));
+    assert!(declares_unknown_control(Some(&roster), &handle(2)));
+    assert!(!declares_unknown_control(Some(&roster), &handle(1)));
+    assert!(
+        !declares_unknown_control(Some(&roster), &handle(3)),
+        "a handle without an entry is provisional, not of declared unknown control"
+    );
+    assert!(!declares_unknown_control(None, &handle(1)));
 }
 
 // The platform handle (module docs; design §4).
@@ -880,7 +1029,7 @@ fn a_platform_observation_is_outcome_verified_without_a_resolution_or_judgement(
 
 #[test]
 fn the_platform_is_an_independent_member_with_its_own_budget_key_outside_the_roster() {
-    // No roster at all: every member is of unknown control except the platform.
+    // No roster at all: every member is provisional except the platform.
     let area = map_with(
         &[active(platform_observation(
             "p1",
@@ -902,7 +1051,7 @@ fn the_platform_is_an_independent_member_with_its_own_budget_key_outside_the_ros
     assert_eq!(platform_member.budget_key.as_str(), expected_key);
     assert_eq!(
         area.member(&handle(2)).unwrap().budget_class,
-        MemberControl::Unknown
+        MemberControl::Provisional
     );
     // Its budget key is never a roster group's, so it never shares control with a member.
     let area = map(&[

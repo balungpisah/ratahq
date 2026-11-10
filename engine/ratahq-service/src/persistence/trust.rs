@@ -13,7 +13,7 @@ use crate::{
     evidence_contracts::MembershipHandle,
     service::ReadCore,
     trust_evidence::{
-        AreaSelection, all_established, area_sources, has_established_entry, map_area,
+        AreaSelection, all_established, area_sources, declares_unknown_control, map_area,
     },
     trust_opinion::{
         AreaKey, AreaScope, CachedArea, ParameterSource, TRUST_OPINION_METHOD_ID, TrustAbstention,
@@ -180,7 +180,7 @@ async fn answer<S: Store>(
         evaluated_at_unix_seconds: bucket.map(|_| now),
     };
     if let Some(viewer) = &frame.viewer
-        && !has_established_entry(roster, viewer)
+        && declares_unknown_control(roster, viewer)
     {
         return Ok(frame.abstaining(TrustAbstention::ViewerControlUnknown, lineage));
     }

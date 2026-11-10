@@ -236,32 +236,21 @@ async fn open_started_service(
 }
 
 /// Build the `EvidenceKeyRegistry` for one process invocation the same way
-/// `ContextualEvidence::establish` builds the served one: attestation secret from custody,
-/// governor verifying keys derived from custody seeds, and every declared trusted signer.
-/// An absent attestation secret refuses when `require_attestation` holds, because every
-/// ledger mutation MACs its entry and a keyless mutation is a defect, not a mode.
+/// `ContextualEvidence::establish` builds the served one: the explicit attestation secret, the
+/// evidence master for tenants without an explicit entry, the explicit governor keys, and every
+/// declared trusted signer. Neither an attestation secret nor a master refuses when
+/// `require_attestation` holds, because every ledger mutation MACs its entry and a keyless
+/// mutation is a defect, not a mode.
 fn evidence_key_registry(
     custody: &ratahq_service::EvidenceCustodyMaterial,
     catalog: &ratahq_service::ContextualEvidenceCatalog,
     require_attestation: bool,
 ) -> Result<EvidenceKeyRegistry, String> {
-    let mut keys = EvidenceKeyRegistry::new();
-    match custody.attestation_secret {
-        Some(secret) => keys
-            .establish_attestation_secret(secret)
-            .map_err(|_| "custody attestation secret is refused".to_owned())?,
-        None if require_attestation => {
-            return Err("evidence custody has no attestation secret".to_owned());
-        }
-        None => {}
-    }
-    for governor in &custody.governor_signing_seeds {
-        let signing = SigningKey::from_bytes(&governor.seed);
-        keys.establish_continuity_governor(
-            governor.tenant_id.clone(),
-            signing.verifying_key().to_bytes(),
-        )
-        .map_err(|_| "custody governor key is refused".to_owned())?;
+    let mut keys = custody
+        .key_registry()
+        .map_err(|_| "custody evidence keys are refused".to_owned())?;
+    if require_attestation && !keys.has_attestation_secret() {
+        return Err("evidence custody has no attestation secret".to_owned());
     }
     for signer in &catalog.trusted_signers {
         let verifying = decode_verifying_key(&signer.verifying_key_hex)?;
@@ -555,15 +544,13 @@ async fn grouping_sign(runtime: &LoadedRuntime, path: &Path) -> Result<(), Strin
     let content: RoomInfluenceGroupingContent = read_input(path)?;
     check_grouping_content(&content)?;
     check_grouping_room_declared(&runtime.service_config.contextual_evidence, &content)?;
-    let governor = runtime
+    let seed = runtime
         .service_config
         .custody
         .evidence
-        .governor_signing_seeds
-        .iter()
-        .find(|material| material.tenant_id == content.tenant_id)
+        .governor_seed(&content.tenant_id)
         .ok_or_else(|| "grouping tenant has no governor seed in custody".to_owned())?;
-    let signing = SigningKey::from_bytes(&governor.seed);
+    let signing = SigningKey::from_bytes(&seed);
     let content_bytes =
         serde_json::to_vec(&content).map_err(|_| "grouping content does not encode".to_owned())?;
     let signature = signing.sign(&content_bytes).to_bytes();
@@ -591,15 +578,13 @@ fn trust_release_sign(runtime: &LoadedRuntime, path: &Path) -> Result<(), String
     content
         .check()
         .map_err(|error| format!("trust release content refused: {error}"))?;
-    let governor = runtime
+    let seed = runtime
         .service_config
         .custody
         .evidence
-        .governor_signing_seeds
-        .iter()
-        .find(|material| material.tenant_id == content.tenant_id)
+        .governor_seed(&content.tenant_id)
         .ok_or_else(|| "trust release tenant has no governor seed in custody".to_owned())?;
-    let signing = SigningKey::from_bytes(&governor.seed);
+    let signing = SigningKey::from_bytes(&seed);
     let content_bytes = content
         .signed_bytes()
         .map_err(|_| "trust release content does not encode".to_owned())?;
@@ -664,13 +649,11 @@ async fn roster_publish(runtime: LoadedRuntime, path: &Path) -> Result<(), Strin
     let catalog = runtime.service_config.contextual_evidence.clone();
     let tenant = ratahq_tenancy::domain::TenantId::new(roster.tenant_id.clone())
         .map_err(|_| "roster tenant id is invalid".to_owned())?;
-    let governor = custody
-        .governor_signing_seeds
-        .iter()
-        .find(|material| material.tenant_id == tenant)
+    let seed = custody
+        .governor_seed(&tenant)
         .ok_or_else(|| "roster tenant has no governor seed in custody".to_owned())?;
     let keys = evidence_key_registry(&custody, &catalog, false)?;
-    let signing = SigningKey::from_bytes(&governor.seed);
+    let signing = SigningKey::from_bytes(&seed);
 
     let (service, store) = open_started_service(runtime).await?;
     let mut entries = Vec::with_capacity(roster.entries.len());

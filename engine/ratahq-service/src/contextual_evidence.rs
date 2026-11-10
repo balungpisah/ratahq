@@ -6,9 +6,10 @@
 //! come from this operator-owned catalog, established once at startup and rebuilt identically on
 //! restore. Anything a request names but the catalog does not admit is refused, not defaulted.
 //!
-//! Custody holds the secrets (ledger attestation, per-tenant continuity-governor seeds);
-//! this module holds only the public governed material plus the per-request admission
-//! helpers that apply `now`-sensitive lifecycle windows.
+//! Custody holds the secrets (ledger attestation, per-tenant continuity-governor seeds, the
+//! evidence master that tenants without an explicit entry derive both from); this module holds
+//! only the public governed material plus the per-request admission helpers that apply
+//! `now`-sensitive lifecycle windows.
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -145,8 +146,9 @@ impl ContextualEvidence {
         custody: &ServiceCustody,
         catalog: &ContextualEvidenceCatalog,
     ) -> Result<Option<Self>, ServiceError> {
-        let custody_configured =
-            custody.evidence_attestation().is_some() || !custody.evidence_governors().is_empty();
+        let custody_configured = custody.evidence_attestation().is_some()
+            || !custody.evidence_governors().is_empty()
+            || custody.evidence_master().is_some();
         if !custody_configured && catalog.is_empty() {
             return Ok(None);
         }
@@ -156,6 +158,13 @@ impl ContextualEvidence {
             keys.establish_attestation_secret(secret).map_err(|error| {
                 ServiceError::StartRefused {
                     detail: format!("evidence attestation secret refused: {error}"),
+                }
+            })?;
+        }
+        if let Some(master) = custody.evidence_master() {
+            keys.establish_derivation_master(master).map_err(|error| {
+                ServiceError::StartRefused {
+                    detail: format!("evidence master secret refused: {error}"),
                 }
             })?;
         }
@@ -503,7 +512,8 @@ pub(crate) struct TrustServingParts {
     pub keys: EvidenceKeyRegistry,
     pub cut_cache: crate::evidence_persistence::DerivationCutCache,
     pub areas: TrustAreaCache,
-    /// `None` when custody holds no governor seed for the tenant: the cut cannot be sealed.
+    /// `None` when custody holds neither a governor seed for the tenant nor the evidence master:
+    /// the cut cannot be sealed.
     pub governor: Option<Arc<SigningKey>>,
 }
 

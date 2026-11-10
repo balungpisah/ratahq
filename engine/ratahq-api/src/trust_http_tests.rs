@@ -91,6 +91,7 @@ fn service_config(releases: Vec<TrustRelease>) -> ratahq_service::ServiceConfig 
             tenant_id: tenant(),
             seed: GOVERNOR_SEED,
         }],
+        master_secret: None,
     };
     config.contextual_evidence.trust_releases = releases;
     config

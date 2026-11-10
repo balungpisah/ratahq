@@ -64,10 +64,20 @@
 //! # Members and control
 //!
 //! Members are the actors and subjects of the atoms, the assessors of the judgement records and
-//! the anchors. A handle with an `established` roster entry gets the budget key of its control
-//! group and the class `independent`, or `common-control` when another member of this area shares
-//! the group; the platform handle is as above; any other handle has `unknown` control (a target,
-//! never a source).
+//! the anchors. The continuity roster refines them; it is not required
+//! (`docs/plans/2026-11-10-platform-trust-api.md` §4, "Two prerequisites … removed"):
+//!
+//! - a handle with an `established` roster entry gets the budget key of its control group and the
+//!   class `independent`, or `common-control` when another member of this area shares the group;
+//! - a handle whose roster entry declares another disposition (`contested`, `insufficient`) has
+//!   `unknown` control: a target, never a source;
+//! - a handle with no roster entry — every handle when the tenant published no roster — is
+//!   `provisional` with its own budget key: it counts, under the parameter set's (smaller)
+//!   provisional budget. Identity mints one membership per person per application, which is the
+//!   base protection; the roster adds knowledge of common control on top. Every source is a
+//!   currently admitted member (the caller excludes the others above), so for a target that is
+//!   not admitted the class changes no number;
+//! - the platform handle is as above.
 //!
 //! Because one person or controller has one budget, answers depend on the tenant's continuity
 //! roster: a platform can infer facts of its own tenant's roster from them (for example that two
@@ -92,7 +102,8 @@
 //!   `upstream-fact` or `portable-claim`.
 //! - area: `a-` + the same over `("ratahq-trust-area/1", [context_id])`.
 //! - budget key: `b-` + the same over `("ratahq-trust-budget/1", [control_group_id])`; a member
-//!   of unknown control gets its own `u-` + `("ratahq-trust-unknown-control/1", [handle])`.
+//!   of unknown control gets its own `u-` + `("ratahq-trust-unknown-control/1", [handle])`, a
+//!   provisional member its own `n-` + `("ratahq-trust-provisional/1", [handle])`.
 //!
 //! `signing_message` is `ratahq_canonical`'s length-prefixed, domain-separated encoding, so
 //! distinct inputs give distinct messages. The mapping stays inside this module and its callers
@@ -127,6 +138,7 @@ const AREA_DOMAIN: &str = "ratahq-trust-area/1";
 const BUDGET_DOMAIN: &str = "ratahq-trust-budget/1";
 const UNKNOWN_CONTROL_DOMAIN: &str = "ratahq-trust-unknown-control/1";
 const PLATFORM_BUDGET_DOMAIN: &str = "ratahq-trust-platform-budget/1";
+const PROVISIONAL_DOMAIN: &str = "ratahq-trust-provisional/1";
 
 fn hashed(prefix: &str, domain: &str, fields: &[&str]) -> String {
     let message = ratahq_canonical::signing_message(domain, fields);
@@ -260,11 +272,25 @@ fn platform_member(
 /// one-off graph: unknown control, its own budget key. Such a member reports nothing, so its
 /// control never changes a number.
 pub(crate) fn outside_member(handle: &MembershipHandle) -> Result<Member, MappingDefect> {
+    unknown_member(handle)
+}
+
+fn unknown_member(handle: &MembershipHandle) -> Result<Member, MappingDefect> {
     Ok(Member {
         id: engine_member_id(handle)?,
         budget_key: BudgetKey::new(hashed("u", UNKNOWN_CONTROL_DOMAIN, &[handle.as_str()]))
             .map_err(defect)?,
         budget_class: MemberControl::Unknown,
+    })
+}
+
+/// A member with no roster entry (module docs).
+fn provisional_member(handle: &MembershipHandle) -> Result<Member, MappingDefect> {
+    Ok(Member {
+        id: engine_member_id(handle)?,
+        budget_key: BudgetKey::new(hashed("n", PROVISIONAL_DOMAIN, &[handle.as_str()]))
+            .map_err(defect)?,
+        budget_class: MemberControl::Provisional,
     })
 }
 
@@ -294,6 +320,20 @@ fn in_context(record: &PersistedRecord, context: &ContextId) -> bool {
         .contexts
         .iter()
         .any(|reference| reference.context_id == *context)
+}
+
+/// Every handle the roster names, established or not.
+fn rostered(roster: Option<&CanonicalContinuityRosterWire>) -> BTreeSet<&MembershipHandle> {
+    roster
+        .map(|roster| {
+            roster
+                .content
+                .entries
+                .iter()
+                .map(|entry| &entry.membership_handle)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The control group of every handle the roster establishes.
@@ -478,6 +518,7 @@ pub(crate) fn map_area(
         .filter(|record| record.record.envelope().application_id == *selection.application)
         .collect();
     let groups = established_groups(roster);
+    let rostered = rostered(roster);
     let verifier = Verifier::new(&own, selection, &groups);
 
     let mut members = MemberIds::default();
@@ -629,7 +670,8 @@ pub(crate) fn map_area(
                     MemberControl::Independent
                 },
             },
-            None => outside_member(handle)?,
+            None if rostered.contains(handle) => unknown_member(handle)?,
+            None => provisional_member(handle)?,
         };
         engine_members.push(member);
     }
@@ -672,12 +714,13 @@ pub(crate) fn map_area(
     })
 }
 
-/// True when `handle` holds an `established` roster entry.
-pub(crate) fn has_established_entry(
+/// True when the roster names `handle` with a disposition other than `established`: its
+/// control is declared unknown. A handle the roster does not name is provisional, not unknown.
+pub(crate) fn declares_unknown_control(
     roster: Option<&CanonicalContinuityRosterWire>,
     handle: &MembershipHandle,
 ) -> bool {
-    established_groups(roster).contains_key(handle)
+    rostered(roster).contains(handle) && !established_groups(roster).contains_key(handle)
 }
 
 /// True when the `handles` are distinct and each holds an `established` roster entry: the

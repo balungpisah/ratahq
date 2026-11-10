@@ -20,7 +20,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use ratahq_service::{
     CANONICAL_CONTINUITY_ROSTER_SCHEMA, CanonicalContinuityRosterContent,
     CanonicalContinuityRosterWire, ContinuityDisposition, ContinuityEntry, ControlGroupId,
-    EvidenceKeyRegistry, IdentityMembershipProvisioning, MembershipHandle,
+    IdentityMembershipProvisioning, MembershipHandle,
 };
 use ratahq_store_postgres::PostgresStore;
 use serde::Deserialize;
@@ -180,19 +180,13 @@ pub(crate) async fn seed(
         Some(roster) => {
             let tenant = ratahq_tenancy::domain::TenantId::new(roster.tenant_id.clone())
                 .map_err(|_| "seed roster tenant id is invalid")?;
-            let governor = evidence_custody
-                .governor_signing_seeds
-                .iter()
-                .find(|material| material.tenant_id == tenant)
+            let seed = evidence_custody
+                .governor_seed(&tenant)
                 .ok_or("seed roster tenant has no governor seed in custody")?;
-            let signing = SigningKey::from_bytes(&governor.seed);
-            let mut keys = EvidenceKeyRegistry::new();
-            if let Some(secret) = evidence_custody.attestation_secret {
-                keys.establish_attestation_secret(secret)
-                    .map_err(|_| "custody attestation secret is refused")?;
-            }
-            keys.establish_continuity_governor(tenant.clone(), signing.verifying_key().to_bytes())
-                .map_err(|_| "custody governor key is refused")?;
+            let signing = SigningKey::from_bytes(&seed);
+            let keys = evidence_custody
+                .key_registry()
+                .map_err(|_| "custody evidence keys are refused")?;
 
             let mut entries = Vec::with_capacity(roster.entries.len());
             for entry in &roster.entries {

@@ -84,15 +84,29 @@ fn tenant() -> TenantId {
     TenantId::new(TENANT).unwrap()
 }
 
-fn config(releases: Vec<TrustRelease>) -> crate::ServiceConfig {
-    let mut config = crate::test_fixtures::config();
-    config.custody.evidence = EvidenceCustodyMaterial {
+/// The explicit evidence custody most tests run under: the attestation secret and the
+/// tenant's governor seed, no master.
+fn explicit_custody() -> EvidenceCustodyMaterial {
+    EvidenceCustodyMaterial {
         attestation_secret: Some(attestation_secret()),
         governor_signing_seeds: vec![GovernorSeedMaterial {
             tenant_id: tenant(),
             seed: GOVERNOR_SEED,
         }],
-    };
+        master_secret: None,
+    }
+}
+
+fn config(releases: Vec<TrustRelease>) -> crate::ServiceConfig {
+    config_with(explicit_custody(), releases)
+}
+
+fn config_with(
+    evidence: EvidenceCustodyMaterial,
+    releases: Vec<TrustRelease>,
+) -> crate::ServiceConfig {
+    let mut config = crate::test_fixtures::config();
+    config.custody.evidence = evidence;
     config.contextual_evidence = ContextualEvidenceCatalog {
         trust_releases: releases,
         ..ContextualEvidenceCatalog::default()
@@ -256,16 +270,29 @@ fn governor_keys() -> EvidenceKeyRegistry {
 }
 
 async fn publish_roster(store: &InMemoryStore, version: u64, established: &[&String]) {
+    let entries: Vec<(&String, ContinuityDisposition)> = established
+        .iter()
+        .map(|handle| (*handle, ContinuityDisposition::Established))
+        .collect();
+    publish_roster_entries(store, version, &entries).await;
+}
+
+/// A roster of `(handle, disposition)` entries, each in its own control group.
+async fn publish_roster_entries(
+    store: &InMemoryStore,
+    version: u64,
+    entries: &[(&String, ContinuityDisposition)],
+) {
     let content = CanonicalContinuityRosterContent {
         tenant_id: tenant(),
         roster_version: version,
-        entries: established
+        entries: entries
             .iter()
             .enumerate()
-            .map(|(index, handle)| ContinuityEntry {
+            .map(|(index, (handle, disposition))| ContinuityEntry {
                 membership_handle: MembershipHandle::new(handle.as_str()).unwrap(),
                 control_group_id: ControlGroupId::new(format!("control-{index}")).unwrap(),
-                disposition: ContinuityDisposition::Established,
+                disposition: *disposition,
             })
             .collect(),
     };
@@ -284,6 +311,15 @@ async fn publish_roster(store: &InMemoryStore, version: u64, established: &[&Str
 
 /// Restart the service over the same store with `releases` in its catalog.
 async fn restart(fixture: Fixture, releases: Vec<TrustRelease>) -> Fixture {
+    restart_with(fixture, explicit_custody(), releases).await
+}
+
+/// Restart the service over the same store under `evidence` custody.
+async fn restart_with(
+    fixture: Fixture,
+    evidence: EvidenceCustodyMaterial,
+    releases: Vec<TrustRelease>,
+) -> Fixture {
     let Fixture {
         service,
         store,
@@ -292,7 +328,7 @@ async fn restart(fixture: Fixture, releases: Vec<TrustRelease>) -> Fixture {
         memberships,
     } = fixture;
     drop(service);
-    let mut service = PersistedService::start(config(releases), store.clone())
+    let mut service = PersistedService::start(config_with(evidence, releases), store.clone())
         .await
         .unwrap();
     set_clock(&mut service);
@@ -1519,6 +1555,8 @@ async fn a_resource_ceiling_leaves_the_counts_absent() {
     assert!(wire.get("distinct_dependencies").is_none());
 }
 
+/// Only an entry that DECLARES a disposition other than established makes the viewer's control
+/// unknown; a viewer the roster does not name is provisional and is served.
 #[tokio::test]
 async fn a_viewer_without_an_established_entry_abstains_with_viewer_control_unknown() {
     let fixture = served().await;
@@ -1534,6 +1572,53 @@ async fn a_viewer_without_an_established_entry_abstains_with_viewer_control_unkn
         ],
     )
     .await;
+    let unrostered = read(
+        &fixture,
+        request(
+            &fixture,
+            TrustOpinionView::Personal,
+            Some(&fixture.members.silent),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        unrostered.abstentions,
+        vec![TrustAbstention::NoReachableReferee],
+        "a viewer without an entry is computed: it has no evidence, so it reaches nobody"
+    );
+    for (version, disposition) in [
+        (3, ContinuityDisposition::Contested),
+        (4, ContinuityDisposition::Insufficient),
+    ] {
+        publish_roster_entries(
+            &fixture.store,
+            version,
+            &[
+                (&members.anchor, ContinuityDisposition::Established),
+                (&members.referee, ContinuityDisposition::Established),
+                (&members.target, ContinuityDisposition::Established),
+                (&members.other, ContinuityDisposition::Established),
+                (&members.silent, disposition),
+            ],
+        )
+        .await;
+        let declared = read(
+            &fixture,
+            request(
+                &fixture,
+                TrustOpinionView::Personal,
+                Some(&fixture.members.silent),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            declared.abstentions,
+            vec![TrustAbstention::ViewerControlUnknown],
+            "{disposition:?}"
+        );
+    }
     let answer = read(
         &fixture,
         request(
@@ -2383,4 +2468,55 @@ async fn the_platform_resolves_its_own_outcome_never_its_own_assessment_and_rebu
     .await
     .unwrap();
     assert_eq!(again.outcome, DeliveryOutcome::DuplicateDelivery);
+}
+
+/// A viewer the roster does not name is a provisional member: its personal view is published,
+/// under the provisional budget. Before, it was answered `viewer-control-unknown`.
+#[tokio::test]
+async fn a_viewer_without_a_roster_entry_gets_a_published_personal_view() {
+    let fixture = unconfigured().await;
+    let established = read(&fixture, personal_from_anchor(&fixture))
+        .await
+        .unwrap();
+    assert!(established.abstentions.is_empty(), "{established:?}");
+    let members = &fixture.members;
+    publish_roster(
+        &fixture.store,
+        2,
+        &[
+            &members.referee,
+            &members.target,
+            &members.other,
+            &members.silent,
+        ],
+    )
+    .await;
+    let provisional = read(&fixture, personal_from_anchor(&fixture))
+        .await
+        .unwrap();
+    assert!(provisional.abstentions.is_empty(), "{provisional:?}");
+    assert!(provisional.expected.is_some() && provisional.band.is_some());
+    assert_default_lineage(&provisional);
+    assert_ne!(
+        provisional.favourable, established.favourable,
+        "the viewer's row now spends the provisional budget (1/4), not the independent one"
+    );
+}
+
+/// An explicit custody entry wins over the evidence master: a ledger and a roster written
+/// under the explicit keys still open once a master is added, which they could not if the
+/// tenant's keys were derived from it.
+#[tokio::test]
+async fn an_explicit_custody_entry_wins_over_the_evidence_master() {
+    let fixture = served().await;
+    let before = read(&fixture, community(&fixture)).await.unwrap();
+    let release = release(&fixture, WINDOW);
+    let mut with_master = explicit_custody();
+    with_master.master_secret = Some(core::array::from_fn(|index| {
+        (index as u8).wrapping_mul(7).wrapping_add(5)
+    }));
+    let fixture = restart_with(fixture, with_master, vec![release]).await;
+    let after = read(&fixture, community(&fixture)).await.unwrap();
+    assert_eq!(after, before);
+    assert_worked_vector(&after, &fixture);
 }

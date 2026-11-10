@@ -74,8 +74,16 @@ impl World {
 }
 
 async fn world(first: &[&'static str], second: &[&'static str]) -> World {
+    world_under(explicit_custody(), first, second).await
+}
+
+async fn world_under(
+    evidence: EvidenceCustodyMaterial,
+    first: &[&'static str],
+    second: &[&'static str],
+) -> World {
     let store = InMemoryStore::new();
-    let mut service = PersistedService::start(config(Vec::new()), store.clone())
+    let mut service = PersistedService::start(config_with(evidence, Vec::new()), store.clone())
         .await
         .unwrap();
     service
@@ -151,15 +159,28 @@ async fn world(first: &[&'static str], second: &[&'static str]) -> World {
 
 /// Publishes the tenant's continuity roster: `(role, control group)` entries, all established.
 async fn roster(world: &World, version: u64, entries: &[(&str, &str)]) {
+    let entries: Vec<(&str, &str, ContinuityDisposition)> = entries
+        .iter()
+        .map(|(role, group)| (*role, *group, ContinuityDisposition::Established))
+        .collect();
+    roster_declaring(world, version, &entries).await;
+}
+
+/// Publishes the tenant's continuity roster: `(role, control group, disposition)` entries.
+async fn roster_declaring(
+    world: &World,
+    version: u64,
+    entries: &[(&str, &str, ContinuityDisposition)],
+) {
     let content = CanonicalContinuityRosterContent {
         tenant_id: tenant(),
         roster_version: version,
         entries: entries
             .iter()
-            .map(|(role, group)| ContinuityEntry {
+            .map(|(role, group, disposition)| ContinuityEntry {
                 membership_handle: MembershipHandle::new(world.h(role)).unwrap(),
                 control_group_id: ControlGroupId::new(*group).unwrap(),
-                disposition: ContinuityDisposition::Established,
+                disposition: *disposition,
             })
             .collect(),
     };
@@ -512,6 +533,15 @@ async fn release_and_restart(world: World, governance: &Governance<'_>) -> World
 }
 
 async fn ask(world: &World, target: &str, viewer: Option<&str>, now: u64) -> TrustOpinionAnswer {
+    ask_result(world, target, viewer, now).await.unwrap()
+}
+
+async fn ask_result(
+    world: &World,
+    target: &str,
+    viewer: Option<&str>,
+    now: u64,
+) -> Result<TrustOpinionAnswer, ServiceError> {
     let request = TrustOpinionRequest {
         subject: world.h(target).to_owned(),
         context_id: ContextId::new(CONTEXT).unwrap(),
@@ -532,15 +562,13 @@ async fn ask(world: &World, target: &str, viewer: Option<&str>, now: u64) -> Tru
     };
     let authority = world.service.read_authority();
     let fetched = authority
-        .prepare_trust_opinion(&world.consumer, request, now)
-        .unwrap()
+        .prepare_trust_opinion(&world.consumer, request, now)?
         .fetch()
         .await;
     world
         .service
         .read_authority()
         .finalize_trust_opinion(fetched, now)
-        .unwrap()
 }
 
 // The expected side, written out by hand in the engine's terms.
@@ -571,6 +599,8 @@ enum Control<'a> {
     Independent(&'a str),
     Common(&'a str),
     Unknown,
+    /// No roster entry: its own budget key, the provisional class.
+    Provisional,
     /// The application's platform handle: its own budget key, independent by rule.
     Platform,
 }
@@ -597,6 +627,10 @@ impl Input {
             Control::Unknown => (
                 mapped("u", "ratahq-trust-unknown-control/1", &[handle]),
                 "unknown",
+            ),
+            Control::Provisional => (
+                mapped("n", "ratahq-trust-provisional/1", &[handle]),
+                "provisional",
             ),
             Control::Platform => (
                 mapped(
@@ -958,20 +992,22 @@ async fn scenario_another_application_of_the_tenant_changes_no_number() {
     assert_matches(&after, &expected, "after the second platform's evidence");
 }
 
-/// Two referees under one controller share one budget; a member without a continuity entry
-/// can be reported on but never reports.
+/// Two referees under one controller share one budget; a member whose continuity entry
+/// declares it contested can be reported on but never reports.
 #[tokio::test]
 async fn scenario_common_control_and_unknown_control() {
-    let roles = ["anchor", "referee-1", "referee-2", "target", "unrostered"];
+    let roles = ["anchor", "referee-1", "referee-2", "target", "contested"];
     let mut world = world(&roles, &[]).await;
-    roster(
+    use ContinuityDisposition::{Contested, Established};
+    roster_declaring(
         &world,
         1,
         &[
-            ("anchor", "control-anchor"),
-            ("referee-1", "control-shared"),
-            ("referee-2", "control-shared"),
-            ("target", "control-target"),
+            ("anchor", "control-anchor", Established),
+            ("referee-1", "control-shared", Established),
+            ("referee-2", "control-shared", Established),
+            ("target", "control-target", Established),
+            ("contested", "control-contested", Contested),
         ],
     )
     .await;
@@ -980,10 +1016,10 @@ async fn scenario_common_control_and_unknown_control() {
         &[
             vouch("a-r1", "anchor", "referee-1", AT),
             vouch("a-r2", "anchor", "referee-2", AT),
-            vouch("a-u", "anchor", "unrostered", AT),
+            vouch("a-c", "anchor", "contested", AT),
             vouch("r1-t", "referee-1", "target", AT + 1),
             vouch("r2-t", "referee-2", "target", AT + 1),
-            vouch("u-t", "unrostered", "target", AT + 1),
+            vouch("c-t", "contested", "target", AT + 1),
         ],
     )
     .await;
@@ -997,13 +1033,13 @@ async fn scenario_common_control_and_unknown_control() {
         .member(&world, "referee-1", Control::Common("control-shared"))
         .member(&world, "referee-2", Control::Common("control-shared"))
         .member(&world, "target", Control::Independent("control-target"))
-        .member(&world, "unrostered", Control::Unknown)
+        .member(&world, "contested", Control::Unknown)
         .atom(&world, ("anchor", "referee-1"), "vouch", "a-r1", AT)
         .atom(&world, ("anchor", "referee-2"), "vouch", "a-r2", AT)
-        .atom(&world, ("anchor", "unrostered"), "vouch", "a-u", AT)
+        .atom(&world, ("anchor", "contested"), "vouch", "a-c", AT)
         .atom(&world, ("referee-1", "target"), "vouch", "r1-t", AT + 1)
         .atom(&world, ("referee-2", "target"), "vouch", "r2-t", AT + 1)
-        .atom(&world, ("unrostered", "target"), "vouch", "u-t", AT + 1)
+        .atom(&world, ("contested", "target"), "vouch", "c-t", AT + 1)
         .run(
             &world,
             &governance.parameters,
@@ -1016,7 +1052,7 @@ async fn scenario_common_control_and_unknown_control() {
     assert!(
         referees
             .iter()
-            .all(|referee| referee.member != world.h("unrostered")),
+            .all(|referee| referee.member != world.h("contested")),
         "an unknown-control member never carries weight"
     );
 }
@@ -1468,4 +1504,255 @@ async fn scenario_zero_configuration_from_platform_and_member_signals() {
     );
     assert_matches(&personal, &expected, "personal after the platform speaks");
     assert!(personal.abstentions.is_empty(), "{personal:?}");
+}
+
+/// A new service instance over the same store under `evidence` custody, no release.
+async fn restart_under(world: World, evidence: EvidenceCustodyMaterial) -> World {
+    let World {
+        service,
+        store,
+        consumer,
+        second,
+        handles,
+        platforms,
+        deliveries,
+    } = world;
+    drop(service);
+    let mut service = PersistedService::start(config_with(evidence, Vec::new()), store.clone())
+        .await
+        .unwrap();
+    set_clock(&mut service);
+    World {
+        service,
+        store,
+        consumer,
+        second,
+        handles,
+        platforms,
+        deliveries,
+    }
+}
+
+/// Custody with no explicit entry for any tenant: only the evidence master.
+fn master_only(master: [u8; 32]) -> EvidenceCustodyMaterial {
+    EvidenceCustodyMaterial {
+        attestation_secret: None,
+        governor_signing_seeds: Vec::new(),
+        master_secret: Some(master),
+    }
+}
+
+fn master(salt: u8) -> [u8; 32] {
+    core::array::from_fn(|index| (index as u8).wrapping_mul(13).wrapping_add(salt))
+}
+
+/// Wave 6e (design §4, "Two prerequisites … removed"): the service configuration has NO
+/// evidence custody entry for the tenant and NO roster is published. Evidence is admitted under
+/// keys derived from the evidence master; every member is a provisional source with its own
+/// budget key, and every answer equals the engine run on the input written out by hand with
+/// those members. A second instance over the same store derives the same keys and gives the
+/// same answers; an instance with another master refuses the ledger instead of misreading it.
+#[tokio::test]
+async fn scenario_derived_custody_and_members_without_a_roster_entry() {
+    let mut world = world_under(
+        master_only(master(41)),
+        &["referee", "target", "viewer", "witness", "other"],
+        &[],
+    )
+    .await;
+    let platform = platform_handle_of(
+        &tenant(),
+        &ApplicationId::new(CONSUMER_APPLICATION).unwrap(),
+    );
+    world
+        .handles
+        .insert("platform", platform.as_str().to_owned());
+    world.platforms.insert("platform", FIRST);
+    feed(
+        &mut world,
+        &[
+            vouch("r-t-1", "referee", "target", AT),
+            observe("r-t-2", "referee", "target", AT + 1),
+            Fact::Assess {
+                id: "r-t-3",
+                by: "referee",
+                about: "target",
+                meaning: AssessmentMeaning::InferredCapability,
+                direction: AssessmentDirection::Adverse,
+                at: AT + 2,
+            },
+            vouch("v-r", "viewer", "referee", AT + 3),
+            observe("v-t", "viewer", "target", AT + 4),
+            vouch("v-w", "viewer", "witness", AT + 4),
+            Fact::Outcome {
+                id: "o-r-t-2",
+                by: "witness",
+                about: "target",
+                assessed: "r-t-2",
+                at: AT + 5,
+            },
+            observe("p-r", "platform", "referee", AT + 7),
+            observe("p-w", "platform", "witness", AT + 8),
+            observe("p-v", "platform", "viewer", AT + 8),
+            observe("p-t", "platform", "target", AT + 10),
+            Fact::Resolve {
+                id: "res-r-t-2",
+                by: "platform",
+                assessment: "r-t-2",
+                outcome: "o-r-t-2",
+                bearing: ResolutionBearing::Corroborates,
+                at: AT + 9,
+            },
+        ],
+    )
+    .await;
+    grants(&mut world, &["target"]).await;
+    let defaults = crate::trust_release::trust_defaults()
+        .unwrap()
+        .parameters
+        .set()
+        .clone();
+    let input = |control: &dyn Fn(&str) -> Control<'static>| {
+        let mut input = Input::default().member(&world, "platform", Control::Platform);
+        for role in ["referee", "target", "viewer", "witness"] {
+            input = input.member(&world, role, control(role));
+        }
+        input
+            .atom(&world, ("referee", "target"), "vouch", "r-t-1", AT)
+            .atom(
+                &world,
+                ("referee", "target"),
+                "outcome-verified",
+                "r-t-2",
+                AT + 1,
+            )
+            .polar_atom(
+                &world,
+                ("referee", "target"),
+                ("unfavourable", "vouch"),
+                "r-t-3",
+                AT + 2,
+            )
+            .atom(&world, ("viewer", "referee"), "vouch", "v-r", AT + 3)
+            .atom(
+                &world,
+                ("viewer", "target"),
+                "activity-attested",
+                "v-t",
+                AT + 4,
+            )
+            .atom(&world, ("viewer", "witness"), "vouch", "v-w", AT + 4)
+            .atom(
+                &world,
+                ("platform", "referee"),
+                "outcome-verified",
+                "p-r",
+                AT + 7,
+            )
+            .atom(
+                &world,
+                ("platform", "witness"),
+                "outcome-verified",
+                "p-w",
+                AT + 8,
+            )
+            .atom(
+                &world,
+                ("platform", "viewer"),
+                "outcome-verified",
+                "p-v",
+                AT + 8,
+            )
+            .atom(
+                &world,
+                ("platform", "target"),
+                "outcome-verified",
+                "p-t",
+                AT + 10,
+            )
+            .judgement(&world, "referee", "corroborated", "r-t-2")
+    };
+    let provisional = input(&|_| Control::Provisional);
+    let community = ask(&world, "target", None, NOW).await;
+    let now = community.lineage.evaluated_at_unix_seconds.unwrap();
+    let expected = provisional.run(
+        &world,
+        &defaults,
+        community_seeds(&world, &[("platform", "platform")]),
+        "target",
+        now,
+    );
+    assert_matches(&community, &expected, "community, provisional members");
+    assert!(community.abstentions.is_empty(), "{community:?}");
+    let personal = ask(&world, "target", Some("viewer"), NOW).await;
+    let expected_personal = provisional.run(
+        &world,
+        &defaults,
+        personal_seed(&world, "viewer"),
+        "target",
+        now,
+    );
+    assert_matches(
+        &personal,
+        &expected_personal,
+        "personal, provisional viewer",
+    );
+    assert!(personal.abstentions.is_empty(), "{personal:?}");
+    let as_independent = input(&|role| match role {
+        "referee" => Control::Independent("control-referee"),
+        "target" => Control::Independent("control-target"),
+        "viewer" => Control::Independent("control-viewer"),
+        _ => Control::Independent("control-witness"),
+    })
+    .run(
+        &world,
+        &defaults,
+        personal_seed(&world, "viewer"),
+        "target",
+        now,
+    );
+    assert_ne!(
+        expected_personal["opinion"]["values"], as_independent["opinion"]["values"],
+        "the provisional budget is what the members' rows spend"
+    );
+
+    let world = restart_under(world, master_only(master(41))).await;
+    assert_eq!(ask(&world, "target", None, NOW).await, community);
+    assert_eq!(ask(&world, "target", Some("viewer"), NOW).await, personal);
+    let mut world = world;
+    feed(&mut world, &[vouch("v-t-2", "viewer", "target", AT + 11)]).await;
+
+    let world = restart_under(world, master_only(master(42))).await;
+    assert!(
+        matches!(
+            ask_result(&world, "target", None, NOW).await,
+            Err(ServiceError::DurableStateUnreadable { .. })
+        ),
+        "a ledger admitted under derived keys does not open under another master"
+    );
+    let mut world = world;
+    world.deliveries += 1;
+    let delivery = key(&format!("scenario-{}", world.deliveries));
+    let request = fact_request(
+        &world,
+        &vouch("v-t-3", "viewer", "target", AT + 12),
+        &delivery,
+    );
+    let refused = world
+        .service
+        .read_authority()
+        .prepare_evidence_record(&world.consumer, &delivery, request, NOW)
+        .unwrap()
+        .submit(world.service.read_authority_handle())
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(ServiceError::ConsumerRefused {
+                code: "evidence-unavailable",
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
 }

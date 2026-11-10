@@ -354,6 +354,17 @@ impl Fixture {
         self.edit_config(|config| config["custody_bundle"]["sha256"] = json!(sha256(&bytes)));
     }
 
+    /// Add only the evidence master to the custody bundle, as `ratahq-api init` writes it: no
+    /// per-tenant evidence entry, so every tenant's evidence keys are derived from it.
+    pub(crate) fn enable_evidence_master(&self, master: [u8; 32]) {
+        let custody_path = self.root.join("custody.json");
+        let mut custody: Value = serde_json::from_slice(&fs::read(&custody_path).unwrap()).unwrap();
+        custody["evidence_master"] = json!(hex(&master));
+        let bytes = serde_json::to_vec(&custody).unwrap();
+        fs::write(&custody_path, &bytes).unwrap();
+        self.edit_config(|config| config["custody_bundle"]["sha256"] = json!(sha256(&bytes)));
+    }
+
     pub(crate) fn edit_config(&self, edit: impl FnOnce(&mut Value)) {
         let mut config: Value = serde_json::from_slice(&fs::read(&self.config).unwrap()).unwrap();
         edit(&mut config);
