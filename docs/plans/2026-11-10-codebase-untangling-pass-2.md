@@ -341,3 +341,13 @@ hardening (3, 4, 7, 8, 9).
   The real-binary/PostgreSQL zero-configuration proof passed through route enrolment with
   `PRODUCTION_CONSUMER_NAMED_TEST_OK: process_proves_zero_configuration_trust_from_platform_and_member_signals`
   and `PRODUCTION_CONSUMER_PROCESS_JOURNEY_OK`. Full merged-tree admission remains pending.
+
+- **Step A composed checks (2026-11-11).** Client `2a7e2e5` received independent worker review
+  with no blocker or major. Stored-state repair `3460418` received advisor and independent
+  review with no blocker or major: oversized stored bytes and decoded components retain
+  `PersistenceFailed`; write admission retains retryable `registration-capacity-exhausted`.
+  The original oversized-input assertion is restored. On the combined integration tree,
+  all four scoped gates (contract, public-contract, surface, contract-audit) passed, as did
+  the development edge contract and Markdown link checks. Identity lifecycle returned
+  `IDENTITY_LIFECYCLE_OK`; shell tests passed. The full workspace/PostgreSQL gate is pending;
+  this entry does not claim main admission.

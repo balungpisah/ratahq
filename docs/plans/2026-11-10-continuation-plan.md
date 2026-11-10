@@ -277,7 +277,8 @@ trust cache and a cold open reads the whole tenant.
 
 ### Smaller follow-ups (any time after step A)
 
-- Trust-opinion functions in the Rust client and the Elixir SDK (today: call the route).
+- [x] Trust-opinion functions in the Rust client and the Elixir SDK (step A:
+  `get_trust_opinion` in both clients; no idempotency header on this read).
 - A platform-facing settings route for the optional release (no operator in the path).
 - The explanation should label the platform's own handle.
 - Tuning of `ratahq-trust-defaults/1`; hearsay and endorsement on the wire; cross-platform evidence

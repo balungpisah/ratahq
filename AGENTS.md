@@ -79,7 +79,8 @@ knowing which ones you need. This is that map.
 6. **Reading a trust opinion** — `POST /api/v1/passport/trust-opinion`
    (`subject`, `context_id`, `view: community | personal`, `viewer` for
    personal, the passport grant coordinates, `explain`); authorized like the
-   projection. No client function exists yet: call the route. It works with
+   projection. Use Rust `ConsumerClient::get_trust_opinion` (also available on
+   `AssertionBearer`) or Elixir `Session.get_trust_opinion/2`. It works with
    no configuration: RataHQ's built-in counting rules (`ratahq-trust-defaults/1`)
    serve any context that appears in the application's evidence; the
    application's own **platform handle** (`GET /api/v1/evidence/platform-handle`)
