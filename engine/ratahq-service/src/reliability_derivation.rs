@@ -522,6 +522,31 @@ pub(crate) fn verify_snapshot_from_cut(
     Ok(())
 }
 
+/// The terminal resolution of each resolved assessment at `cutoff`: an Active resolution that
+/// occurred before the cutoff and was ingested by it. A missing key means unresolved; `None`
+/// marks several qualifying resolutions, so a caller cannot erase a durable binding or choose
+/// one favorable resolution from an ambiguous set. The reliability derivation and the trust
+/// evidence mapping (`crate::trust_evidence`) share this one definition.
+pub(crate) fn terminal_resolutions<'a>(
+    records: impl IntoIterator<Item = &'a DerivationLedgerRecord>,
+    cutoff: u64,
+) -> BTreeMap<&'a AssessmentId, Option<&'a ResolutionWire>> {
+    let mut resolutions: BTreeMap<&AssessmentId, Option<&ResolutionWire>> = BTreeMap::new();
+    for record in records {
+        if let PersistedRecord::Resolution { wire } = &record.record
+            && record.status == LifecycleStatus::Active
+            && wire.content.envelope.occurred_at < cutoff
+            && record.ingested_at_unix_seconds <= cutoff
+        {
+            resolutions
+                .entry(&wire.content.assessment_id)
+                .and_modify(|resolution| *resolution = None)
+                .or_insert(Some(wire));
+        }
+    }
+    resolutions
+}
+
 struct DeclaredTrial {
     facts: BTreeSet<UpstreamFactId>,
     matures_at_unix_seconds: u64,
@@ -561,21 +586,10 @@ fn derive_from_cut(
         .filter(|record| record.record.envelope().application_id == *application)
         .map(|record| (record.record.record_ref(), record))
         .collect();
-    // Missing means unresolved; None marks multiple qualifying resolutions. A caller cannot
-    // erase a durable binding or choose one favorable resolution from an ambiguous set.
-    let mut active_resolutions: BTreeMap<&AssessmentId, Option<&ResolutionWire>> = BTreeMap::new();
-    for record in record_index.values() {
-        if let PersistedRecord::Resolution { wire } = &record.record
-            && record.status == LifecycleStatus::Active
-            && wire.content.envelope.occurred_at < input.calculation_cutoff_unix_seconds
-            && record.ingested_at_unix_seconds <= input.calculation_cutoff_unix_seconds
-        {
-            active_resolutions
-                .entry(&wire.content.assessment_id)
-                .and_modify(|resolution| *resolution = None)
-                .or_insert(Some(wire));
-        }
-    }
+    let active_resolutions = terminal_resolutions(
+        record_index.values().copied(),
+        input.calculation_cutoff_unix_seconds,
+    );
     let source_control_group =
         match derivation_control_group_id(roster, &input.key.source_continuity) {
             Ok(group) => Some(group.as_str().to_owned()),

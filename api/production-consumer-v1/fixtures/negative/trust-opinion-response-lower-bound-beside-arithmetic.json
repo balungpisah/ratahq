@@ -1,0 +1,60 @@
+{
+  "result": {
+    "subject": "c47e2a9b05d13f86e1a4b7c2d9f0e358",
+    "area": "context-delivery",
+    "view": "community",
+    "favourable": "0.4999",
+    "unfavourable": "0.1667",
+    "evidence": "0.6666",
+    "expected": "0.5624",
+    "lower_bound": "0.1198",
+    "uncertainty": "0.7501",
+    "band": "weak",
+    "contributing_referees": 1,
+    "distinct_dependencies": 4,
+    "abstentions": [
+      "arithmetic-unavailable"
+    ],
+    "disputed_excluded": 0,
+    "lineage": {
+      "method_id": "ratahq-evidence-flow-trust/1",
+      "release_digest": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+      "parameter_digest": "sha256:7777777777777777777777777777777777777777777777777777777777777777",
+      "evidence_journal_head": 23
+    },
+    "explanation": {
+      "referees": [
+        {
+          "member": "1b6e0d4f8a2c47e9b3f5a1c09d7e2b68",
+          "referee_weight": "0.1666",
+          "weight": "0.6666",
+          "evidence": [
+            {
+              "class": "activity-attested",
+              "polarity": "favourable",
+              "amount": "1.0000"
+            },
+            {
+              "class": "vouch",
+              "polarity": "favourable",
+              "amount": "2.0000"
+            },
+            {
+              "class": "vouch",
+              "polarity": "unfavourable",
+              "amount": "1.0000"
+            }
+          ],
+          "path": {
+            "members": [
+              "8f3a7c2e91b04d6aa5c1e0f27b9d3c44",
+              "1b6e0d4f8a2c47e9b3f5a1c09d7e2b68"
+            ],
+            "mass": "0.0833"
+          }
+        }
+      ],
+      "omitted": 0
+    }
+  }
+}

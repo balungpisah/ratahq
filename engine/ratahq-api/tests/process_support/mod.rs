@@ -309,6 +309,11 @@ impl Fixture {
 
     pub(crate) fn launch(&mut self) {
         self.seed_identities();
+        self.spawn();
+    }
+
+    /// Start `serve` against the fixture as it stands, without seeding, and wait for readiness.
+    pub(crate) fn spawn(&mut self) {
         let child = Command::new(env!("CARGO_BIN_EXE_ratahq-api"))
             .arg("serve")
             .env("RATAHQ_CONFIG_PATH", &self.config)
@@ -331,6 +336,52 @@ impl Fixture {
             thread::sleep(Duration::from_millis(50));
         }
         panic!("ratahq-api did not become ready");
+    }
+
+    /// Add evidence custody (ledger attestation secret, the consumer tenant's continuity
+    /// governor seed) to the custody bundle and re-pin its digest in the runtime config.
+    pub(crate) fn enable_evidence_custody(&self, attestation: [u8; 32], governor_seed: [u8; 32]) {
+        let custody_path = self.root.join("custody.json");
+        let mut custody: Value = serde_json::from_slice(&fs::read(&custody_path).unwrap()).unwrap();
+        custody["evidence"] = json!({
+            "attestation_secret": hex(&attestation),
+            "continuity_governor_signing_seeds": [
+                {"tenant_id": self.names.tenant, "seed": hex(&governor_seed)}
+            ],
+        });
+        let bytes = serde_json::to_vec(&custody).unwrap();
+        fs::write(&custody_path, &bytes).unwrap();
+        self.edit_config(|config| config["custody_bundle"]["sha256"] = json!(sha256(&bytes)));
+    }
+
+    pub(crate) fn edit_config(&self, edit: impl FnOnce(&mut Value)) {
+        let mut config: Value = serde_json::from_slice(&fs::read(&self.config).unwrap()).unwrap();
+        edit(&mut config);
+        fs::write(&self.config, serde_json::to_vec(&config).unwrap()).unwrap();
+    }
+
+    /// Run one trusted offline command (`ratahq-api <words...> --file <input>`) against this
+    /// fixture and return its JSON receipt; a refusal fails the test with its stderr.
+    pub(crate) fn operator(&self, words: &[&str], name: &str, input: &Value) -> Value {
+        let path = self.root.join(name);
+        fs::write(&path, serde_json::to_vec_pretty(input).unwrap()).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_ratahq-api"))
+            .args(words)
+            .arg("--file")
+            .arg(&path)
+            .env("RATAHQ_CONFIG_PATH", &self.config)
+            .env("RATAHQ_DATABASE_URL", &self.database_url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "operator command {words:?} refused: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
     }
 
     pub(crate) fn stop_database_while_serving(&mut self) {

@@ -50,7 +50,7 @@ const STARTUP_AUDIT_TIMEOUT: Duration = Duration::from_secs(10);
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Includes sockets still receiving headers, before request admission.
 const MAX_CONNECTIONS: usize = 1024;
-const USAGE: &str = "usage:\n  ratahq-api [serve]\n  ratahq-api migrate-only\n  ratahq-api --migrate-only\n  ratahq-api seed --file <seed.json> [--bootstrap-summary <summary.json>]\n  ratahq-api init --directory <path> --public-origin <https-origin> [--listen <address>] [--container-paths] [--with-adjudicator | --adjudicators <1-5>]\n  ratahq-api evidence admit --file <bundle.json>\n  ratahq-api evidence transition --file <transitions.json>\n  ratahq-api evidence retention --file <query.json>\n  ratahq-api grouping sign --file <content.json>\n  ratahq-api roster publish --file <roster.json>\n  ratahq-api membership transition --file <transition.json>\n";
+const USAGE: &str = "usage:\n  ratahq-api [serve]\n  ratahq-api migrate-only\n  ratahq-api --migrate-only\n  ratahq-api seed --file <seed.json> [--bootstrap-summary <summary.json>]\n  ratahq-api init --directory <path> --public-origin <https-origin> [--listen <address>] [--container-paths] [--with-adjudicator | --adjudicators <1-5>]\n  ratahq-api evidence admit --file <bundle.json>\n  ratahq-api evidence transition --file <transitions.json>\n  ratahq-api evidence retention --file <query.json>\n  ratahq-api grouping sign --file <content.json>\n  ratahq-api trust-release sign --file <content.json>\n  ratahq-api roster publish --file <roster.json>\n  ratahq-api membership transition --file <transition.json>\n";
 
 #[derive(Debug, Eq, PartialEq)]
 enum Mode {
@@ -180,7 +180,7 @@ fn parse_mode(arguments: &[String]) -> Result<Mode, &'static str> {
         [command, ..]
             if matches!(
                 command.as_str(),
-                "evidence" | "grouping" | "roster" | "membership"
+                "evidence" | "grouping" | "trust-release" | "roster" | "membership"
             ) =>
         {
             operator::parse(arguments).map(Mode::Operator)

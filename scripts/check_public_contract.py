@@ -125,6 +125,8 @@ def main(root: pathlib.Path) -> None:
         "evidence-record-response": "evidence-record-response.schema.json",
         "evidence-transition-request": "evidence-transition-request.schema.json",
         "evidence-transition-response": "evidence-transition-response.schema.json",
+        "trust-opinion-request": "trust-opinion-request.schema.json",
+        "trust-opinion-response": "trust-opinion-response.schema.json",
     }
 
     def max_utf8_bytes(validator: Any, maximum: int, instance: Any, schema: Any) -> Iterator[Any]:

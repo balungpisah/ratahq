@@ -3,8 +3,8 @@
 //! Consumer workloads submit typed contribution claims and their lifecycle events, register
 //! and govern owner-presentation grants, file and decide application registrations, and read
 //! authorized projections and history. Every write is an exactly-once operation scoped to the
-//! authorized workload. No consumer surface emits contextual-orientation or propagated-standing
-//! output.
+//! authorized workload. The one propagated read is the trust opinion (`trust`), served only
+//! under a governor-signed trust release and never merged with the direct-evidence projection.
 
 mod access;
 mod adjudication;
@@ -20,6 +20,7 @@ mod provider_routes;
 mod registration;
 mod subject_actions;
 mod subject_invitations;
+mod trust;
 
 #[cfg(test)]
 pub(crate) use adjudication::case_embeds_subject as adjudication_case_embeds_subject;
@@ -115,6 +116,7 @@ pub use subject_invitations::{
 pub(crate) use subject_invitations::{
     parse_route_coordinates as subject_invitations_coordinates, subject_refused,
 };
+pub(crate) use trust::{TrustOpinionPlan, TrustServing};
 
 pub const MANAGEMENT_SCOPE: &str = "management-onboard";
 /// The separately accountable identity adjudicator's scope. Only a startup-installed

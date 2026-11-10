@@ -1,0 +1,13 @@
+{
+  "subject": "c47e2a9b05d13f86e1a4b7c2d9f0e358",
+  "context_id": "context-delivery",
+  "view": "personal",
+  "owner_presentation_grant_id": "owner-grant-example-0001",
+  "purpose": "standing_evidence",
+  "recipient": "example://member/one",
+  "period": {
+    "starts_at_unix_seconds": 1699999000,
+    "ends_at_unix_seconds": 1700001000
+  },
+  "explain": true
+}

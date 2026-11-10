@@ -25,3 +25,5 @@ mod remediation;
 mod subject_http_tests;
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+mod trust_http_tests;

@@ -968,6 +968,12 @@ fn build_consumer_router<S: Store + Clone + 'static>(
         &mut route_admissions,
         "/passport/room-moderation-projection",
         post(project_passport_room_moderation::<S>),
+    );
+    protected = register_post_read(
+        protected,
+        &mut route_admissions,
+        "/passport/trust-opinion",
+        post(get_trust_opinion::<S>),
     )
     .layer(DefaultBodyLimit::max(max_request_bytes));
     // Applicant status is authenticated by the dedicated proof domain, never by a workload
@@ -1883,6 +1889,30 @@ async fn project_passport_room_moderation<S: Store + Clone>(
     let (read, now) = state.read_for_authorized_now()?;
     read.finalize_room_moderation_authorization(fetched, now)
         .map(Json)
+        .map_err(map_protected_error)
+}
+
+/// `{ "result": answer }`: one live trust opinion for the target in one context, from the
+/// community or a viewer's point of view, under the governed trust release.
+#[derive(Debug, Serialize)]
+pub struct TrustOpinionResponse {
+    pub result: ratahq_service::TrustOpinionAnswer,
+}
+
+async fn get_trust_opinion<S: Store + Clone>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    StrictJson(request): StrictJson<ratahq_service::TrustOpinionRequest>,
+) -> Result<Json<TrustOpinionResponse>, ApiError> {
+    let prepared = {
+        let (read, now) = state.read_for_authorized_now()?;
+        read.prepare_trust_opinion(token.expose_to_service(), request, now)
+            .map_err(map_protected_error)?
+    };
+    let fetched = prepared.fetch().await;
+    let (read, now) = state.read_for_authorized_now()?;
+    read.finalize_trust_opinion(fetched, now)
+        .map(|result| Json(TrustOpinionResponse { result }))
         .map_err(map_protected_error)
 }
 

@@ -1,0 +1,440 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:trust-opinion-response",
+  "description": "One live trust opinion: favourable and unfavourable evidence, expected trust, its careful lower bound, uncertainty and strength band, or typed abstentions. It is one part of the passport, separate from the direct-evidence projection, and never merged into one number with it.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "result"
+  ],
+  "properties": {
+    "result": {
+      "$ref": "#/$defs/answer"
+    }
+  },
+  "$defs": {
+    "answer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "subject",
+        "area",
+        "view",
+        "abstentions",
+        "lineage"
+      ],
+      "properties": {
+        "subject": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "area": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/identifier"
+        },
+        "view": {
+          "enum": [
+            "community",
+            "personal"
+          ]
+        },
+        "viewer": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "favourable": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)\\.[0-9]{2,9}$",
+          "description": "A value on the release's decimal grid (2..9 places), exactly as the engine publishes it. Favourable evidence, expected trust and the lower bound are rounded down; unfavourable evidence and uncertainty up \u2014 the direction that claims less trust."
+        },
+        "unfavourable": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)\\.[0-9]{2,9}$",
+          "description": "A value on the release's decimal grid (2..9 places), exactly as the engine publishes it. Favourable evidence, expected trust and the lower bound are rounded down; unfavourable evidence and uncertainty up \u2014 the direction that claims less trust."
+        },
+        "evidence": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)\\.[0-9]{2,9}$",
+          "description": "A value on the release's decimal grid (2..9 places), exactly as the engine publishes it. Favourable evidence, expected trust and the lower bound are rounded down; unfavourable evidence and uncertainty up \u2014 the direction that claims less trust."
+        },
+        "expected": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)\\.[0-9]{2,9}$",
+          "description": "A value on the release's decimal grid (2..9 places), exactly as the engine publishes it. Favourable evidence, expected trust and the lower bound are rounded down; unfavourable evidence and uncertainty up \u2014 the direction that claims less trust."
+        },
+        "lower_bound": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)\\.[0-9]{2,9}$",
+          "description": "A value on the release's decimal grid (2..9 places), exactly as the engine publishes it. Favourable evidence, expected trust and the lower bound are rounded down; unfavourable evidence and uncertainty up \u2014 the direction that claims less trust."
+        },
+        "uncertainty": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)\\.[0-9]{2,9}$",
+          "description": "A value on the release's decimal grid (2..9 places), exactly as the engine publishes it. Favourable evidence, expected trust and the lower bound are rounded down; unfavourable evidence and uncertainty up \u2014 the direction that claims less trust."
+        },
+        "band": {
+          "enum": [
+            "none",
+            "weak",
+            "moderate",
+            "strong"
+          ]
+        },
+        "contributing_referees": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "distinct_dependencies": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "abstentions": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "no-evidence",
+              "insufficient-evidence",
+              "no-reachable-referee",
+              "target-unknown",
+              "resource-budget-exceeded",
+              "arithmetic-unavailable",
+              "release-unavailable"
+            ]
+          }
+        },
+        "disputed_excluded": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "lineage": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "method_id"
+          ],
+          "properties": {
+            "method_id": {
+              "const": "ratahq-evidence-flow-trust/1"
+            },
+            "release_digest": {
+              "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/digest"
+            },
+            "parameter_digest": {
+              "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/digest"
+            },
+            "evidence_journal_head": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "evaluated_at_unix_seconds": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "explanation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "referees",
+            "omitted"
+          ],
+          "properties": {
+            "withheld_because": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "enum": [
+                  "no-evidence",
+                  "insufficient-evidence",
+                  "no-reachable-referee",
+                  "target-unknown",
+                  "resource-budget-exceeded",
+                  "release-unavailable"
+                ]
+              }
+            },
+            "referees": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "member",
+                  "referee_weight",
+                  "weight",
+                  "evidence"
+                ],
+                "properties": {
+                  "member": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{32}$"
+                  },
+                  "referee_weight": {
+                    "type": "string",
+                    "pattern": "^(0|[1-9][0-9]*)\\.[0-9]{2,9}$",
+                    "description": "A value on the release's decimal grid (2..9 places), exactly as the engine publishes it. Favourable evidence, expected trust and the lower bound are rounded down; unfavourable evidence and uncertainty up \u2014 the direction that claims less trust."
+                  },
+                  "weight": {
+                    "type": "string",
+                    "pattern": "^(0|[1-9][0-9]*)\\.[0-9]{2,9}$",
+                    "description": "A value on the release's decimal grid (2..9 places), exactly as the engine publishes it. Favourable evidence, expected trust and the lower bound are rounded down; unfavourable evidence and uncertainty up \u2014 the direction that claims less trust."
+                  },
+                  "evidence": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "class",
+                        "polarity",
+                        "amount"
+                      ],
+                      "properties": {
+                        "class": {
+                          "enum": [
+                            "outcome-verified",
+                            "activity-attested",
+                            "vouch",
+                            "hearsay",
+                            "interaction"
+                          ]
+                        },
+                        "polarity": {
+                          "enum": [
+                            "favourable",
+                            "unfavourable"
+                          ]
+                        },
+                        "amount": {
+                          "type": "string",
+                          "pattern": "^(0|[1-9][0-9]*)\\.[0-9]{2,9}$",
+                          "description": "A value on the release's decimal grid (2..9 places), exactly as the engine publishes it. Favourable evidence, expected trust and the lower bound are rounded down; unfavourable evidence and uncertainty up \u2014 the direction that claims less trust."
+                        }
+                      }
+                    }
+                  },
+                  "path": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "members",
+                      "mass"
+                    ],
+                    "properties": {
+                      "members": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                          "type": "string",
+                          "pattern": "^[0-9a-f]{32}$"
+                        }
+                      },
+                      "mass": {
+                        "type": "string",
+                        "pattern": "^(0|[1-9][0-9]*)\\.[0-9]{2,9}$",
+                        "description": "A value on the release's decimal grid (2..9 places), exactly as the engine publishes it. Favourable evidence, expected trust and the lower bound are rounded down; unfavourable evidence and uncertainty up \u2014 the direction that claims less trust."
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "omitted": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "required": [
+                  "withheld_because"
+                ]
+              },
+              "then": {
+                "properties": {
+                  "referees": {
+                    "maxItems": 0
+                  },
+                  "omitted": {
+                    "const": 0
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "description": "An abstention that withholds the values leaves every value absent, never zero.",
+          "if": {
+            "properties": {
+              "abstentions": {
+                "contains": {
+                  "enum": [
+                    "no-evidence",
+                    "insufficient-evidence",
+                    "no-reachable-referee",
+                    "target-unknown",
+                    "resource-budget-exceeded",
+                    "release-unavailable"
+                  ]
+                }
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "favourable"
+                  ]
+                },
+                {
+                  "required": [
+                    "unfavourable"
+                  ]
+                },
+                {
+                  "required": [
+                    "evidence"
+                  ]
+                },
+                {
+                  "required": [
+                    "expected"
+                  ]
+                },
+                {
+                  "required": [
+                    "lower_bound"
+                  ]
+                },
+                {
+                  "required": [
+                    "uncertainty"
+                  ]
+                },
+                {
+                  "required": [
+                    "band"
+                  ]
+                }
+              ]
+            }
+          },
+          "else": {
+            "required": [
+              "favourable",
+              "unfavourable",
+              "evidence",
+              "expected",
+              "uncertainty",
+              "band"
+            ]
+          }
+        },
+        {
+          "description": "`arithmetic-unavailable` withholds the lower bound alone.",
+          "if": {
+            "properties": {
+              "abstentions": {
+                "contains": {
+                  "const": "arithmetic-unavailable"
+                }
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "lower_bound"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "description": "Nothing is computed without a serving release.",
+          "if": {
+            "properties": {
+              "abstentions": {
+                "contains": {
+                  "const": "release-unavailable"
+                }
+              }
+            }
+          },
+          "then": {
+            "allOf": [
+              {
+                "not": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "contributing_referees"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "distinct_dependencies"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "disputed_excluded"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "explanation"
+                      ]
+                    }
+                  ]
+                }
+              },
+              {
+                "properties": {
+                  "abstentions": {
+                    "maxItems": 1
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "view": {
+                "const": "personal"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "viewer"
+            ]
+          },
+          "else": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "viewer"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  }
+}

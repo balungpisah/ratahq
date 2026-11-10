@@ -1,0 +1,1288 @@
+//! Trust opinions through the persisted service over the in-memory store: evidence submitted
+//! through the workload evidence path, a published continuity roster, a registered
+//! owner-presentation grant and a governor-signed release (`docs/plans/2026-11-10-platform-
+//! trust-api.md` §4, §5), plus the cache's own behaviour.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc,
+        atomic::{AtomicU8, AtomicU64, Ordering},
+    },
+};
+
+use ed25519_dalek::{Signer, SigningKey};
+use ratahq_engine::{
+    Rational,
+    trust::{opinion::Band, parameters::TimeDecay},
+};
+use ratahq_store::InMemoryStore;
+use ratahq_tenancy::domain::{ApplicationId, TenantId};
+use serde::Serialize;
+
+use super::*;
+use crate::{
+    client_auth::{CLIENT_ASSERTION_TYPE, ClientAssertionRequest, TokenEntropy},
+    consumer::{
+        EvidenceRecordRequest, EvidenceTransitionRequest, ManagementOnboardingCommand,
+        RegisterOwnerPresentationGrantCommand, SubmittedEvidenceRecord,
+        SubmittedProtectedReference, SubmittedProvenance, WithdrawOwnerPresentationGrantCommand,
+    },
+    context_contracts::{
+        ContextId, PortabilityDefault, RegisteredEventType, RegisteredPurposeId, RoomId,
+        VisibilityDefault, VocabularyPackId,
+    },
+    contextual_evidence::ContextualEvidenceCatalog,
+    custody::{EvidenceCustodyMaterial, GovernorSeedMaterial},
+    evidence_contracts::*,
+    evidence_persistence::{
+        CANONICAL_CONTINUITY_ROSTER_SCHEMA, CanonicalContinuityRosterContent,
+        CanonicalContinuityRosterWire, ContinuityDisposition, ContinuityEntry, ControlGroupId,
+        EvidenceKeyRegistry, ObservationOpportunityId, ProvenanceChannel,
+        RecordAuthorityDeclaration, RetentionPolicy, publish_continuity_roster,
+    },
+    persistence::PersistedService,
+    test_fixtures::*,
+    trust_opinion::tests_support::{parameter_set, release_content, sign_release},
+    trust_release::TrustRelease,
+};
+
+const TENANT: &str = "tenant-management";
+const FOREIGN_APPLICATION: &str = "application-management";
+const CONTEXT: &str = "context-1";
+const GOVERNOR_SEED: [u8; 32] = [77; 32];
+const GRANT: &str = "grant-trust-opinion-target";
+const RECIPIENT: &str = "recipient-trust";
+static ENTROPY: AtomicU8 = AtomicU8::new(1);
+
+fn attestation_secret() -> [u8; 32] {
+    core::array::from_fn(|index| (index as u8).wrapping_mul(31).wrapping_add(17))
+}
+
+fn governor() -> SigningKey {
+    SigningKey::from_bytes(&GOVERNOR_SEED)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn digest(bytes: &[u8]) -> String {
+    ratahq_canonical::sha256_digest(bytes)
+}
+
+fn key(label: &str) -> String {
+    format!("trust_opinion_{label:_<20}")
+}
+
+fn local(id: &str) -> String {
+    format!("{CONSUMER_APPLICATION}:{id}")
+}
+
+fn tenant() -> TenantId {
+    TenantId::new(TENANT).unwrap()
+}
+
+fn config(releases: Vec<TrustRelease>) -> crate::ServiceConfig {
+    let mut config = crate::test_fixtures::config();
+    config.custody.evidence = EvidenceCustodyMaterial {
+        attestation_secret: Some(attestation_secret()),
+        governor_signing_seeds: vec![GovernorSeedMaterial {
+            tenant_id: tenant(),
+            seed: GOVERNOR_SEED,
+        }],
+    };
+    config.contextual_evidence = ContextualEvidenceCatalog {
+        trust_releases: releases,
+        ..ContextualEvidenceCatalog::default()
+    };
+    config
+}
+
+/// The members of the scenario: the anchor (also the personal viewer), the referee, the
+/// target, a fourth member the referee assessed with verified outcomes, a member with no
+/// evidence, and a member of another application.
+struct Members {
+    anchor: String,
+    referee: String,
+    target: String,
+    other: String,
+    silent: String,
+    foreign: String,
+}
+
+struct Fixture {
+    service: PersistedService<InMemoryStore>,
+    store: InMemoryStore,
+    consumer: String,
+    members: Members,
+}
+
+async fn token(
+    service: &mut PersistedService<InMemoryStore>,
+    client: &str,
+    kid: &str,
+    seed: u8,
+) -> String {
+    let entropy = ENTROPY.fetch_add(1, Ordering::Relaxed);
+    let jwt = assertion(client, kid, seed, &format!("trust-jti-{client}-{entropy}"));
+    let mut bytes = [entropy; 32];
+    bytes[0] = 0x6B;
+    service
+        .exchange_client_assertion(
+            ClientAssertionRequest {
+                client_id: client,
+                client_assertion_type: CLIENT_ASSERTION_TYPE,
+                client_assertion: &jwt,
+            },
+            TokenEntropy::from_csprng(bytes).unwrap(),
+            NOW,
+        )
+        .await
+        .unwrap()
+        .access_token
+}
+
+fn set_clock(service: &mut PersistedService<InMemoryStore>) {
+    let clock = Arc::new(AtomicU64::new(NOW));
+    service.set_evidence_clock(Arc::new(move || clock.load(Ordering::SeqCst)));
+}
+
+/// Genesis, onboarding, members, roster: everything a release needs to name its anchors.
+async fn provisioned() -> Fixture {
+    let store = InMemoryStore::new();
+    let mut service = PersistedService::start(config(Vec::new()), store.clone())
+        .await
+        .unwrap();
+    service
+        .genesis(
+            plan(),
+            ratahq_tenancy::domain::AttemptId::new(ATTEMPT).unwrap(),
+            ratahq_tenancy::domain::UnixSeconds(NOW),
+        )
+        .await
+        .unwrap();
+    service
+        .commit(|owner| owner.install_initial_management_authority(initial_management_authority()))
+        .await
+        .unwrap();
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        MANAGEMENT_KEY,
+        MANAGEMENT_SEED,
+    )
+    .await;
+    service
+        .onboard_workload(
+            &manager,
+            ManagementOnboardingCommand {
+                idempotency_key: key("onboard-consumer"),
+                created_at_unix_seconds: NOW,
+                application_id: CONSUMER_APPLICATION.to_owned(),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let consumer = token(&mut service, CONSUMER_CLIENT, CONSUMER_KEY, CONSUMER_SEED).await;
+    let mut handles = BTreeMap::new();
+    for (application, subject) in [
+        (CONSUMER_APPLICATION, "anchor"),
+        (CONSUMER_APPLICATION, "referee"),
+        (CONSUMER_APPLICATION, "target"),
+        (CONSUMER_APPLICATION, "other"),
+        (CONSUMER_APPLICATION, "silent"),
+        (FOREIGN_APPLICATION, "foreign"),
+    ] {
+        let provisioned = service
+            .commit(|owner| {
+                owner.provision_identity_membership(crate::IdentityMembershipProvisioning {
+                    application: application.to_owned(),
+                    tenant: TENANT.to_owned(),
+                    subject: subject.to_owned(),
+                    participation_epoch: format!("epoch-{subject}"),
+                    account_user: format!("user-{subject}"),
+                })
+            })
+            .await
+            .unwrap();
+        handles.insert(subject, provisioned.handle);
+    }
+    set_clock(&mut service);
+    let members = Members {
+        anchor: handles["anchor"].clone(),
+        referee: handles["referee"].clone(),
+        target: handles["target"].clone(),
+        other: handles["other"].clone(),
+        silent: handles["silent"].clone(),
+        foreign: handles["foreign"].clone(),
+    };
+    let fixture = Fixture {
+        service,
+        store,
+        consumer,
+        members,
+    };
+    let members = &fixture.members;
+    publish_roster(
+        &fixture.store,
+        1,
+        &[
+            &members.anchor,
+            &members.referee,
+            &members.target,
+            &members.other,
+            &members.silent,
+        ],
+    )
+    .await;
+    fixture
+}
+
+fn governor_keys() -> EvidenceKeyRegistry {
+    let mut keys = EvidenceKeyRegistry::new();
+    keys.establish_attestation_secret(attestation_secret())
+        .unwrap();
+    keys.establish_continuity_governor(tenant(), governor().verifying_key().to_bytes())
+        .unwrap();
+    keys
+}
+
+async fn publish_roster(store: &InMemoryStore, version: u64, established: &[&String]) {
+    let content = CanonicalContinuityRosterContent {
+        tenant_id: tenant(),
+        roster_version: version,
+        entries: established
+            .iter()
+            .enumerate()
+            .map(|(index, handle)| ContinuityEntry {
+                membership_handle: MembershipHandle::new(handle.as_str()).unwrap(),
+                control_group_id: ControlGroupId::new(format!("control-{index}")).unwrap(),
+                disposition: ContinuityDisposition::Established,
+            })
+            .collect(),
+    };
+    let bytes = serde_json::to_vec(&content).unwrap();
+    let signature = governor().sign(&bytes).to_bytes();
+    let wire = CanonicalContinuityRosterWire {
+        schema_version: CANONICAL_CONTINUITY_ROSTER_SCHEMA.to_owned(),
+        content_digest: digest(&bytes),
+        content,
+        signature_sha256: digest(&signature),
+    };
+    publish_continuity_roster(store, &governor_keys(), wire, &hex(&signature))
+        .await
+        .unwrap();
+}
+
+/// Restart the service over the same store with `releases` in its catalog.
+async fn restart(fixture: Fixture, releases: Vec<TrustRelease>) -> Fixture {
+    let Fixture {
+        service,
+        store,
+        consumer,
+        members,
+    } = fixture;
+    drop(service);
+    let mut service = PersistedService::start(config(releases), store.clone())
+        .await
+        .unwrap();
+    set_clock(&mut service);
+    Fixture {
+        service,
+        store,
+        consumer,
+        members,
+    }
+}
+
+fn release(fixture: &Fixture, window: (u64, u64)) -> TrustRelease {
+    release_with(fixture, window, parameter_set())
+}
+
+fn release_with(
+    fixture: &Fixture,
+    window: (u64, u64),
+    parameters: ratahq_engine::trust::parameters::TrustParameterSet,
+) -> TrustRelease {
+    sign_release(
+        release_content(
+            TENANT,
+            CONSUMER_APPLICATION,
+            CONTEXT,
+            &[&fixture.members.anchor],
+            parameters,
+            window,
+        ),
+        &governor(),
+    )
+}
+
+fn envelope(actor: &str, delivery: &str, occurred_at: u64) -> EvidenceEnvelope {
+    EvidenceEnvelope {
+        tenant_id: tenant(),
+        application_id: ApplicationId::new(CONSUMER_APPLICATION).unwrap(),
+        actor_handle: MembershipHandle::new(actor).unwrap(),
+        idempotency_key: IdempotencyKey::new(delivery).unwrap(),
+        key_epoch: 1,
+        contexts: BTreeSet::from([EvidenceContextRef {
+            context_id: ContextId::new(CONTEXT).unwrap(),
+            vocabulary_pack_id: VocabularyPackId::new("vocabulary-1").unwrap(),
+            vocabulary_pack_version: 1,
+        }]),
+        visibility: VisibilityDefault::PurposeBoundRecipient,
+        portability: PortabilityDefault::PortablePassportEvidence,
+        occurred_at,
+        expires_at: NOW + 10_000,
+    }
+}
+
+fn sign<C: Serialize>(content: &C) -> (String, String, String) {
+    let bytes = serde_json::to_vec(content).unwrap();
+    let signature = signing_key(CONSUMER_SEED).sign(&bytes).to_bytes();
+    (digest(&signature), digest(&bytes), hex(&signature))
+}
+
+fn submission(record: SubmittedEvidenceRecord, signature_hex: String) -> EvidenceRecordRequest {
+    EvidenceRecordRequest {
+        record,
+        signature_hex,
+        provenance: SubmittedProvenance {
+            channel: ProvenanceChannel::DirectObservation,
+            observation_opportunity_id: ObservationOpportunityId::new("opportunity-1").unwrap(),
+        },
+        authority: RecordAuthorityDeclaration {
+            purposes: BTreeSet::from([RegisteredPurposeId::new("moderation").unwrap()]),
+            conflicts: BTreeSet::new(),
+            independence_dependencies: BTreeSet::new(),
+        },
+        protected_references: vec![SubmittedProtectedReference {
+            content_sha256: digest(b"platform-held content"),
+        }],
+        retention: RetentionPolicy::RetainedUntilExpiry,
+    }
+}
+
+fn assessment(
+    id: &str,
+    actor: &str,
+    subject: &str,
+    meaning: AssessmentMeaning,
+    direction: AssessmentDirection,
+    occurred_at: u64,
+) -> EvidenceRecordRequest {
+    let content = AssessmentContent {
+        assessment_id: AssessmentId::new(local(id)).unwrap(),
+        envelope: envelope(actor, &key(id), occurred_at),
+        subject_handle: MembershipHandle::new(subject).unwrap(),
+        meaning,
+        direction,
+        upstream_fact: UpstreamFactId::new(local(&format!("fact-{id}"))).unwrap(),
+    };
+    let (signature_sha256, content_digest, signature_hex) = sign(&content);
+    submission(
+        SubmittedEvidenceRecord::Assessment {
+            wire: AssessmentWire {
+                schema_version: ASSESSMENT_SCHEMA.to_owned(),
+                content,
+                signature_sha256,
+                content_digest,
+            },
+        },
+        signature_hex,
+    )
+}
+
+fn outcome(
+    id: &str,
+    actor: &str,
+    subject: &str,
+    assessed: &str,
+    occurred_at: u64,
+) -> EvidenceRecordRequest {
+    let content = OutcomeContent {
+        outcome_id: OutcomeId::new(local(id)).unwrap(),
+        envelope: envelope(actor, &key(id), occurred_at),
+        subject_handle: MembershipHandle::new(subject).unwrap(),
+        outcome_type: OutcomeTypeId::new("delivered").unwrap(),
+        upstream_fact: UpstreamFactId::new(local(&format!("fact-{assessed}"))).unwrap(),
+        assessed_record: Some(AssessmentId::new(local(assessed)).unwrap()),
+    };
+    let (signature_sha256, content_digest, signature_hex) = sign(&content);
+    submission(
+        SubmittedEvidenceRecord::Outcome {
+            wire: OutcomeWire {
+                schema_version: OUTCOME_SCHEMA.to_owned(),
+                content,
+                signature_sha256,
+                content_digest,
+            },
+        },
+        signature_hex,
+    )
+}
+
+fn resolution(
+    id: &str,
+    actor: &str,
+    assessment: &str,
+    outcome: &str,
+    bearing: ResolutionBearing,
+    occurred_at: u64,
+) -> EvidenceRecordRequest {
+    let content = ResolutionContent {
+        resolution_id: ResolutionId::new(local(id)).unwrap(),
+        envelope: envelope(actor, &key(id), occurred_at),
+        assessment_id: AssessmentId::new(local(assessment)).unwrap(),
+        outcome_id: OutcomeId::new(local(outcome)).unwrap(),
+        bearing,
+        finding_justification: "independent finding".to_owned(),
+    };
+    let (signature_sha256, content_digest, signature_hex) = sign(&content);
+    submission(
+        SubmittedEvidenceRecord::Resolution {
+            wire: ResolutionWire {
+                schema_version: RESOLUTION_SCHEMA.to_owned(),
+                content,
+                signature_sha256,
+                content_digest,
+            },
+        },
+        signature_hex,
+    )
+}
+
+fn event(id: &str, actor: &str, subject: &str, occurred_at: u64) -> EvidenceRecordRequest {
+    let content = TypedInteractionEventContent {
+        event_id: EventId::new(local(id)).unwrap(),
+        envelope: envelope(actor, &key(id), occurred_at),
+        subject_handle: MembershipHandle::new(subject).unwrap(),
+        room_id: RoomId::new("room-1").unwrap(),
+        event_type: RegisteredEventType::new("typed-vote").unwrap(),
+        upstream_fact: UpstreamFactId::new(local(&format!("fact-{id}"))).unwrap(),
+    };
+    let (signature_sha256, content_digest, signature_hex) = sign(&content);
+    submission(
+        SubmittedEvidenceRecord::Event {
+            wire: TypedInteractionEventWire {
+                schema_version: TYPED_INTERACTION_EVENT_SCHEMA.to_owned(),
+                content,
+                signature_sha256,
+                content_digest,
+            },
+        },
+        signature_hex,
+    )
+}
+
+fn record_digest(request: &EvidenceRecordRequest) -> String {
+    crate::evidence_persistence::PersistedRecord::from(request.record.clone())
+        .content_digest()
+        .to_owned()
+}
+
+async fn submit(fixture: &Fixture, request: EvidenceRecordRequest) {
+    let header = crate::evidence_persistence::PersistedRecord::from(request.record.clone())
+        .envelope()
+        .idempotency_key
+        .as_str()
+        .to_owned();
+    fixture
+        .service
+        .read_authority()
+        .prepare_evidence_record(&fixture.consumer, &header, request, NOW)
+        .unwrap()
+        .submit()
+        .await
+        .unwrap();
+}
+
+/// The worked vector of `docs/plans/2026-11-10-trust-math-v2.md` §9 as ledger records: the
+/// anchor A vouches for the referee R and has one observation of R corroborated by an outcome;
+/// R vouches for the target T twice, observes T once and gives one adverse vouch; R's four
+/// observations of a fourth member resolve three times corroborating and once contradicting,
+/// so R's judgement records are 3 corroborated, 1 contradicted. Resolvers are distinct from the
+/// assessment and outcome actors, as the ledger requires.
+fn worked_vector(members: &Members) -> Vec<EvidenceRecordRequest> {
+    use AssessmentDirection::{Adverse, Favorable};
+    use AssessmentMeaning::{InferredCapability, Observation};
+    let (a, r, t, x) = (
+        members.anchor.as_str(),
+        members.referee.as_str(),
+        members.target.as_str(),
+        members.other.as_str(),
+    );
+    let t0 = NOW - 500;
+    let mut records = vec![
+        assessment("a-r-1", a, r, InferredCapability, Favorable, t0),
+        assessment("a-r-2", a, r, Observation, Favorable, t0),
+        outcome("o-a-r-2", x, r, "a-r-2", t0 + 10),
+        resolution(
+            "res-a-r-2",
+            t,
+            "a-r-2",
+            "o-a-r-2",
+            ResolutionBearing::Corroborates,
+            t0 + 20,
+        ),
+        assessment("r-t-1", r, t, InferredCapability, Favorable, t0),
+        assessment("r-t-2", r, t, InferredCapability, Favorable, t0 + 1),
+        assessment("r-t-3", r, t, Observation, Favorable, t0 + 2),
+        assessment("r-t-4", r, t, InferredCapability, Adverse, t0 + 3),
+    ];
+    for (case, bearing) in [
+        ("case-1", ResolutionBearing::Corroborates),
+        ("case-2", ResolutionBearing::Corroborates),
+        ("case-3", ResolutionBearing::Corroborates),
+        ("case-4", ResolutionBearing::Contradicts),
+    ] {
+        records.push(assessment(case, r, x, Observation, Favorable, t0));
+        records.push(outcome(&format!("o-{case}"), t, x, case, t0 + 10));
+        records.push(resolution(
+            &format!("res-{case}"),
+            a,
+            case,
+            &format!("o-{case}"),
+            bearing,
+            t0 + 20,
+        ));
+    }
+    records
+}
+
+async fn register_grant(fixture: &mut Fixture, period: (u64, u64)) {
+    let consumer = fixture.consumer.clone();
+    fixture
+        .service
+        .register_owner_presentation_grant(
+            &consumer,
+            RegisterOwnerPresentationGrantCommand {
+                idempotency_key: key("grant"),
+                created_at_unix_seconds: NOW,
+                owner_presentation_grant_id: GRANT.to_owned(),
+                subject: fixture.members.target.clone(),
+                purpose: ContributionPurpose::StandingEvidence,
+                recipient: RECIPIENT.to_owned(),
+                period: ContributionPeriod {
+                    starts_at_unix_seconds: period.0,
+                    ends_at_unix_seconds: period.1,
+                },
+                expected_consent_revision: 0,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+}
+
+const GRANT_PERIOD: (u64, u64) = (NOW - 1_000, NOW + 1_000);
+const WINDOW: (u64, u64) = (NOW - 1_000, NOW + 1_000);
+
+/// The scenario with its evidence, its grant and a release in effect.
+async fn served() -> Fixture {
+    let mut fixture = provisioned().await;
+    for record in worked_vector(&fixture.members) {
+        submit(&fixture, record).await;
+    }
+    register_grant(&mut fixture, GRANT_PERIOD).await;
+    let release = release(&fixture, WINDOW);
+    restart(fixture, vec![release]).await
+}
+
+fn request(fixture: &Fixture, view: TrustOpinionView, viewer: Option<&str>) -> TrustOpinionRequest {
+    TrustOpinionRequest {
+        subject: fixture.members.target.clone(),
+        context_id: ContextId::new(CONTEXT).unwrap(),
+        view,
+        viewer: viewer.map(str::to_owned),
+        owner_presentation_grant_id: GRANT.to_owned(),
+        purpose: ContributionPurpose::StandingEvidence,
+        recipient: RECIPIENT.to_owned(),
+        period: ContributionPeriod {
+            starts_at_unix_seconds: GRANT_PERIOD.0,
+            ends_at_unix_seconds: GRANT_PERIOD.1,
+        },
+        explain: true,
+    }
+}
+
+fn community(fixture: &Fixture) -> TrustOpinionRequest {
+    request(fixture, TrustOpinionView::Community, None)
+}
+
+async fn read(
+    fixture: &Fixture,
+    request: TrustOpinionRequest,
+) -> Result<TrustOpinionAnswer, ServiceError> {
+    read_at(fixture, request, NOW).await
+}
+
+async fn read_at(
+    fixture: &Fixture,
+    request: TrustOpinionRequest,
+    now: u64,
+) -> Result<TrustOpinionAnswer, ServiceError> {
+    let authority = fixture.service.read_authority();
+    let prepared = authority.prepare_trust_opinion(&fixture.consumer, request, now)?;
+    let fetched = prepared.fetch().await;
+    fixture
+        .service
+        .read_authority()
+        .finalize_trust_opinion(fetched, now)
+}
+
+fn code(result: Result<TrustOpinionAnswer, ServiceError>) -> &'static str {
+    match result {
+        Err(ServiceError::ConsumerRefused { code, .. }) => code,
+        other => panic!("expected a typed refusal, got {other:?}"),
+    }
+}
+
+fn assert_worked_vector(answer: &TrustOpinionAnswer, fixture: &Fixture) {
+    // The Interval64 golden values of the worked vector (`ratahq-cli` trust golden output).
+    assert_eq!(answer.favourable.as_deref(), Some("0.4999"));
+    assert_eq!(answer.unfavourable.as_deref(), Some("0.1667"));
+    assert_eq!(answer.evidence.as_deref(), Some("0.6666"));
+    assert_eq!(answer.expected.as_deref(), Some("0.5624"));
+    assert_eq!(answer.lower_bound.as_deref(), Some("0.1198"));
+    assert_eq!(answer.uncertainty.as_deref(), Some("0.7501"));
+    assert_eq!(answer.band, Some(Band::Weak));
+    assert_eq!(answer.contributing_referees, Some(1));
+    assert_eq!(answer.distinct_dependencies, Some(4));
+    assert!(answer.abstentions.is_empty());
+    assert_eq!(answer.disputed_excluded, Some(0));
+    let explanation = answer.explanation.as_ref().unwrap();
+    assert_eq!(explanation.referees.len(), 1);
+    let referee = &explanation.referees[0];
+    assert_eq!(referee.member, fixture.members.referee);
+    assert_eq!(referee.referee_weight, "0.1666");
+    assert_eq!(referee.weight, "0.6666");
+    assert_eq!(
+        referee.path.as_ref().unwrap().members,
+        vec![
+            fixture.members.anchor.clone(),
+            fixture.members.referee.clone()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn community_and_personal_opinions_reproduce_the_worked_vector() {
+    let fixture = served().await;
+    let answer = read(&fixture, community(&fixture)).await.unwrap();
+    assert_worked_vector(&answer, &fixture);
+    assert_eq!(answer.view, TrustOpinionView::Community);
+    assert_eq!(answer.subject, fixture.members.target);
+    assert_eq!(answer.area.as_str(), CONTEXT);
+    let lineage = &answer.lineage;
+    assert_eq!(lineage.method_id, "ratahq-evidence-flow-trust/1");
+    let release = release(&fixture, WINDOW);
+    assert_eq!(
+        lineage.release_digest.as_deref(),
+        Some(release.content_digest.as_str())
+    );
+    assert_eq!(
+        lineage.parameter_digest.as_deref(),
+        Some(digest(&serde_json::to_vec(&release.content.parameters).unwrap()).as_str())
+    );
+    assert!(lineage.evidence_journal_head.unwrap() > 0);
+    assert_eq!(
+        lineage.evaluated_at_unix_seconds, None,
+        "no decay is configured"
+    );
+
+    let personal = read(
+        &fixture,
+        request(
+            &fixture,
+            TrustOpinionView::Personal,
+            Some(&fixture.members.anchor),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_worked_vector(&personal, &fixture);
+    assert_eq!(
+        personal.viewer.as_deref(),
+        Some(fixture.members.anchor.as_str())
+    );
+}
+
+#[tokio::test]
+async fn a_repeated_read_is_served_from_the_cache_and_new_evidence_rebuilds() {
+    let fixture = served().await;
+    let first = read(&fixture, community(&fixture)).await.unwrap();
+    let second = read(&fixture, community(&fixture)).await.unwrap();
+    assert_eq!(first, second);
+    assert_eq!(fixture.service.read_authority().trust_area_builds(), 1);
+    let personal = request(
+        &fixture,
+        TrustOpinionView::Personal,
+        Some(&fixture.members.anchor),
+    );
+    read(&fixture, personal).await.unwrap();
+    assert_eq!(
+        fixture.service.read_authority().trust_area_builds(),
+        1,
+        "a personal view runs on the cached graph"
+    );
+
+    submit(
+        &fixture,
+        event(
+            "e-x-t",
+            &fixture.members.other,
+            &fixture.members.target,
+            NOW - 100,
+        ),
+    )
+    .await;
+    let after = read(&fixture, community(&fixture)).await.unwrap();
+    assert_eq!(fixture.service.read_authority().trust_area_builds(), 2);
+    assert!(
+        after.lineage.evidence_journal_head.unwrap() > first.lineage.evidence_journal_head.unwrap()
+    );
+    assert_ne!(after.favourable, first.favourable, "the interaction counts");
+    assert_eq!(after.distinct_dependencies, Some(5));
+}
+
+#[tokio::test]
+async fn concurrent_first_reads_share_one_build() {
+    let fixture = served().await;
+    let (left, right) = tokio::join!(
+        read(&fixture, community(&fixture)),
+        read(
+            &fixture,
+            request(
+                &fixture,
+                TrustOpinionView::Personal,
+                Some(&fixture.members.anchor)
+            )
+        ),
+    );
+    assert_worked_vector(&left.unwrap(), &fixture);
+    assert_worked_vector(&right.unwrap(), &fixture);
+    assert_eq!(fixture.service.read_authority().trust_area_builds(), 1);
+}
+
+#[tokio::test]
+async fn a_disputed_record_is_counted_and_left_out() {
+    let fixture = served().await;
+    let disputed = assessment(
+        "r-t-1",
+        &fixture.members.referee,
+        &fixture.members.target,
+        AssessmentMeaning::InferredCapability,
+        AssessmentDirection::Favorable,
+        NOW - 500,
+    );
+    let content = EvidenceLifecycleTransitionContent {
+        transition_id: TransitionId::new(local("dispute-r-t-1")).unwrap(),
+        actor_handle: MembershipHandle::new(fixture.members.target.as_str()).unwrap(),
+        idempotency_key: IdempotencyKey::new(key("dispute")).unwrap(),
+        key_epoch: 1,
+        target: EvidenceRecordRef::Assessment(AssessmentId::new(local("r-t-1")).unwrap()),
+        kind: TransitionKind::Dispute,
+        predecessor_digest: record_digest(&disputed),
+        justification: Some("the target contests this vouch".to_owned()),
+        successor: None,
+        occurred_at: NOW - 10,
+        expires_at: NOW + 1_000,
+    };
+    let (signature_sha256, content_digest, signature_hex) = sign(&content);
+    let transition = EvidenceTransitionRequest {
+        transition: EvidenceLifecycleTransitionWire {
+            schema_version: EVIDENCE_LIFECYCLE_TRANSITION_SCHEMA.to_owned(),
+            content,
+            signature_sha256,
+            content_digest,
+        },
+        signature_hex,
+        provenance: SubmittedProvenance {
+            channel: ProvenanceChannel::ConsumerDeclaration,
+            observation_opportunity_id: ObservationOpportunityId::new("opportunity-2").unwrap(),
+        },
+    };
+    fixture
+        .service
+        .read_authority()
+        .prepare_evidence_transition(&fixture.consumer, &key("dispute"), transition, NOW)
+        .unwrap()
+        .submit()
+        .await
+        .unwrap();
+    let answer = read(&fixture, community(&fixture)).await.unwrap();
+    assert_eq!(answer.disputed_excluded, Some(1));
+    assert_eq!(answer.distinct_dependencies, Some(3));
+    assert_ne!(answer.favourable.as_deref(), Some("0.4999"));
+}
+
+#[tokio::test]
+async fn members_without_evidence_get_the_engine_abstentions_and_no_numbers() {
+    let mut fixture = provisioned().await;
+    for record in worked_vector(&fixture.members) {
+        submit(&fixture, record).await;
+    }
+    register_grant(&mut fixture, GRANT_PERIOD).await;
+    let consumer = fixture.consumer.clone();
+    fixture
+        .service
+        .register_owner_presentation_grant(
+            &consumer,
+            RegisterOwnerPresentationGrantCommand {
+                idempotency_key: key("grant-silent"),
+                created_at_unix_seconds: NOW,
+                owner_presentation_grant_id: "grant-trust-opinion-silent".to_owned(),
+                subject: fixture.members.silent.clone(),
+                purpose: ContributionPurpose::StandingEvidence,
+                recipient: RECIPIENT.to_owned(),
+                period: ContributionPeriod {
+                    starts_at_unix_seconds: GRANT_PERIOD.0,
+                    ends_at_unix_seconds: GRANT_PERIOD.1,
+                },
+                expected_consent_revision: 0,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let release = release(&fixture, WINDOW);
+    let fixture = restart(fixture, vec![release]).await;
+
+    let unseen = read(
+        &fixture,
+        request(
+            &fixture,
+            TrustOpinionView::Personal,
+            Some(&fixture.members.silent),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        unseen.abstentions,
+        vec![TrustAbstention::NoReachableReferee]
+    );
+    assert_eq!(unseen.favourable, None);
+    assert_eq!(unseen.lower_bound, None);
+    assert_eq!(unseen.band, None);
+    assert_eq!(unseen.contributing_referees, Some(0));
+    let explanation = unseen.explanation.unwrap();
+    assert!(explanation.referees.is_empty());
+    assert_eq!(
+        explanation.withheld_because,
+        vec![TrustAbstention::NoReachableReferee]
+    );
+
+    let mut no_evidence = community(&fixture);
+    no_evidence.subject = fixture.members.silent.clone();
+    no_evidence.owner_presentation_grant_id = "grant-trust-opinion-silent".to_owned();
+    let answer = read(&fixture, no_evidence).await.unwrap();
+    assert_eq!(answer.abstentions, vec![TrustAbstention::NoEvidence]);
+    assert_eq!(answer.expected, None);
+    assert_eq!(answer.disputed_excluded, Some(0));
+}
+
+#[tokio::test]
+async fn release_unavailable_is_one_typed_answer_for_every_cause() {
+    let base = || async {
+        let mut fixture = provisioned().await;
+        for record in worked_vector(&fixture.members) {
+            submit(&fixture, record).await;
+        }
+        register_grant(&mut fixture, GRANT_PERIOD).await;
+        fixture
+    };
+    let assert_unavailable = |answer: TrustOpinionAnswer, digest: Option<&str>| {
+        assert_eq!(
+            answer.abstentions,
+            vec![TrustAbstention::ReleaseUnavailable]
+        );
+        assert_eq!(answer.favourable, None);
+        assert_eq!(answer.expected, None);
+        assert_eq!(answer.contributing_referees, None);
+        assert_eq!(answer.disputed_excluded, None);
+        assert_eq!(answer.explanation, None);
+        assert_eq!(answer.lineage.release_digest.as_deref(), digest);
+    };
+
+    let none = restart(base().await, Vec::new()).await;
+    assert_unavailable(read(&none, community(&none)).await.unwrap(), None);
+
+    let fixture = base().await;
+    let expired = release(&fixture, (NOW - 1_000, NOW));
+    let digest = expired.content_digest.clone();
+    let fixture = restart(fixture, vec![expired]).await;
+    assert_unavailable(
+        read(&fixture, community(&fixture)).await.unwrap(),
+        Some(&digest),
+    );
+
+    let fixture = base().await;
+    let future = release(&fixture, (NOW + 1, NOW + 1_000));
+    let digest = future.content_digest.clone();
+    let fixture = restart(fixture, vec![future]).await;
+    assert_unavailable(
+        read(&fixture, community(&fixture)).await.unwrap(),
+        Some(&digest),
+    );
+
+    // The anchor is an admitted member but its continuity entry is no longer established.
+    let fixture = base().await;
+    publish_roster(
+        &fixture.store,
+        2,
+        &[&fixture.members.referee, &fixture.members.target],
+    )
+    .await;
+    let current = release(&fixture, WINDOW);
+    let digest = current.content_digest.clone();
+    let fixture = restart(fixture, vec![current]).await;
+    let answer = read(&fixture, community(&fixture)).await.unwrap();
+    assert!(answer.lineage.evidence_journal_head.is_some());
+    assert_unavailable(answer, Some(&digest));
+
+    // An anchor that is not a member of this application.
+    let fixture = base().await;
+    let foreign = sign_release(
+        release_content(
+            TENANT,
+            CONSUMER_APPLICATION,
+            CONTEXT,
+            &[&fixture.members.foreign],
+            parameter_set(),
+            WINDOW,
+        ),
+        &governor(),
+    );
+    let digest = foreign.content_digest.clone();
+    let fixture = restart(fixture, vec![foreign]).await;
+    assert_unavailable(
+        read(&fixture, community(&fixture)).await.unwrap(),
+        Some(&digest),
+    );
+
+    // A release of another context does not serve this one.
+    let fixture = base().await;
+    let mut other_context = release(&fixture, WINDOW).content;
+    other_context.context_id = ContextId::new("context-2").unwrap();
+    let other_context = sign_release(other_context, &governor());
+    let fixture = restart(fixture, vec![other_context]).await;
+    assert_unavailable(read(&fixture, community(&fixture)).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn an_invalid_configured_release_refuses_start() {
+    let fixture = provisioned().await;
+    let store = fixture.store.clone();
+    let forged = sign_release(
+        release(&fixture, WINDOW).content,
+        &SigningKey::from_bytes(&[9; 32]),
+    );
+    let mut tampered = release(&fixture, WINDOW);
+    tampered.content.anchors[0].raw_weight = Rational::from_integer(2);
+    let mut unknown_schema = release(&fixture, WINDOW);
+    unknown_schema.schema_version = "ratahq-trust-release/0".to_owned();
+    let twice = vec![release(&fixture, WINDOW), release(&fixture, (NOW, NOW + 5))];
+    drop(fixture);
+    for releases in [vec![forged], vec![tampered], vec![unknown_schema], twice] {
+        let refused = PersistedService::start(config(releases), store.clone()).await;
+        assert!(
+            matches!(refused, Err(ServiceError::StartRefused { .. })),
+            "{:?}",
+            refused.err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_target_must_have_presented_a_matching_grant() {
+    let fixture = provisioned().await;
+    for record in worked_vector(&fixture.members) {
+        submit(&fixture, record).await;
+    }
+    let release = release(&fixture, WINDOW);
+    let fixture_without_grant = restart(fixture, vec![release.clone()]).await;
+    assert_eq!(
+        code(read(&fixture_without_grant, community(&fixture_without_grant)).await),
+        "owner-presentation-refused"
+    );
+
+    let mut fixture = fixture_without_grant;
+    register_grant(&mut fixture, GRANT_PERIOD).await;
+    let fixture = restart(fixture, vec![release.clone()]).await;
+    read(&fixture, community(&fixture)).await.unwrap();
+
+    let mut wider = community(&fixture);
+    wider.period.ends_at_unix_seconds += 1;
+    assert_eq!(
+        code(read(&fixture, wider).await),
+        "owner-presentation-refused"
+    );
+    let mut other_recipient = community(&fixture);
+    other_recipient.recipient = "recipient-other".to_owned();
+    assert_eq!(
+        code(read(&fixture, other_recipient).await),
+        "owner-presentation-refused"
+    );
+    let mut other_purpose = community(&fixture);
+    other_purpose.purpose = ContributionPurpose::LivingRecord;
+    assert_eq!(
+        code(read(&fixture, other_purpose).await),
+        "owner-presentation-refused"
+    );
+    let mut ended = community(&fixture);
+    ended.period.ends_at_unix_seconds = NOW - 1;
+    assert_eq!(
+        code(read(&fixture, ended).await),
+        "owner-presentation-refused",
+        "the period must cover the serving time"
+    );
+
+    let mut fixture = fixture;
+    let consumer = fixture.consumer.clone();
+    let target = fixture.members.target.clone();
+    fixture
+        .service
+        .withdraw_owner_presentation_grant(
+            &consumer,
+            WithdrawOwnerPresentationGrantCommand {
+                idempotency_key: key("withdraw-grant"),
+                created_at_unix_seconds: NOW,
+                owner_presentation_grant_id: GRANT.to_owned(),
+                subject: target,
+                expected_consent_revision: 1,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        code(read(&fixture, community(&fixture)).await),
+        "owner-presentation-refused"
+    );
+}
+
+#[tokio::test]
+async fn the_viewer_and_the_view_shape_are_checked() {
+    let fixture = served().await;
+    let foreign_viewer = request(
+        &fixture,
+        TrustOpinionView::Personal,
+        Some(&fixture.members.foreign),
+    );
+    assert_eq!(
+        code(read(&fixture, foreign_viewer).await),
+        "membership-not-admitted"
+    );
+    let unknown_viewer = request(&fixture, TrustOpinionView::Personal, Some(&"f".repeat(32)));
+    assert_eq!(
+        code(read(&fixture, unknown_viewer).await),
+        "membership-not-admitted"
+    );
+    let mut foreign_subject = community(&fixture);
+    foreign_subject.subject = fixture.members.foreign.clone();
+    assert_eq!(
+        code(read(&fixture, foreign_subject).await),
+        "membership-not-admitted"
+    );
+    assert_eq!(
+        code(
+            read(
+                &fixture,
+                request(
+                    &fixture,
+                    TrustOpinionView::Community,
+                    Some(&fixture.members.anchor)
+                )
+            )
+            .await
+        ),
+        "malformed-request"
+    );
+    assert_eq!(
+        code(
+            read(
+                &fixture,
+                request(&fixture, TrustOpinionView::Personal, None)
+            )
+            .await
+        ),
+        "malformed-request"
+    );
+}
+
+#[tokio::test]
+async fn decay_quantises_serving_time_and_a_new_bucket_rebuilds() {
+    let mut fixture = provisioned().await;
+    for record in worked_vector(&fixture.members) {
+        submit(&fixture, record).await;
+    }
+    register_grant(&mut fixture, GRANT_PERIOD).await;
+    let mut parameters = parameter_set();
+    parameters.time_decay.vouch = TimeDecay::Retention {
+        retention: Rational::new(1, 2),
+        bucket_seconds: 400,
+    };
+    let release = release_with(&fixture, WINDOW, parameters);
+    let fixture = restart(fixture, vec![release]).await;
+    let at = |now: u64| read_at(&fixture, community(&fixture), now);
+    let first = at(NOW).await.unwrap();
+    assert_eq!(
+        first.lineage.evaluated_at_unix_seconds,
+        Some(NOW - NOW % 400)
+    );
+    let same_bucket = at(NOW - NOW % 400 + 399).await.unwrap();
+    assert_eq!(same_bucket, first);
+    assert_eq!(fixture.service.read_authority().trust_area_builds(), 1);
+    let next_bucket = at(NOW - NOW % 400 + 400).await.unwrap();
+    assert_eq!(
+        next_bucket.lineage.evaluated_at_unix_seconds,
+        Some(NOW - NOW % 400 + 400)
+    );
+    assert_eq!(fixture.service.read_authority().trust_area_builds(), 2);
+    assert_ne!(
+        next_bucket.favourable, first.favourable,
+        "the referee's vouches aged one more bucket"
+    );
+}
+
+fn key_for(head: u64, release: &str, bucket: Option<u64>) -> AreaKey {
+    AreaKey {
+        scope: AreaScope {
+            tenant: tenant(),
+            application: ApplicationId::new(CONSUMER_APPLICATION).unwrap(),
+            context: ContextId::new(CONTEXT).unwrap(),
+            release_digest: release.to_owned(),
+            bucket,
+        },
+        journal_head: head,
+    }
+}
+
+fn empty_area() -> Arc<CachedArea> {
+    let mapped = crate::trust_evidence::map_area(
+        &[],
+        None,
+        &ApplicationId::new(CONSUMER_APPLICATION).unwrap(),
+        &ContextId::new(CONTEXT).unwrap(),
+        std::iter::empty(),
+        0,
+    )
+    .unwrap();
+    Arc::new(build_area(mapped, &parameter_set().validate().unwrap(), 0).unwrap())
+}
+
+async fn take(cache: &TrustAreaCache, key: AreaKey) -> Arc<CachedArea> {
+    cache
+        .get_or_build(key, || async { Ok(empty_area()) })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn every_key_component_selects_its_own_graph() {
+    let cache = TrustAreaCache::default();
+    let base = take(&cache, key_for(1, "release-a", None)).await;
+    assert!(Arc::ptr_eq(
+        &base,
+        &take(&cache, key_for(1, "release-a", None)).await
+    ));
+    assert_eq!(cache.builds(), 1);
+    take(&cache, key_for(1, "release-b", None)).await;
+    assert_eq!(cache.builds(), 2, "a release change rebuilds");
+    take(&cache, key_for(1, "release-a", Some(400))).await;
+    assert_eq!(cache.builds(), 3, "a bucket change rebuilds");
+    take(&cache, key_for(2, "release-a", None)).await;
+    assert_eq!(cache.builds(), 4, "a journal head change rebuilds");
+    assert!(
+        !cache.cached_keys().contains(&key_for(1, "release-a", None)),
+        "the newer head evicted the older one of its scope"
+    );
+}
+
+#[tokio::test]
+async fn an_older_completion_never_displaces_a_newer_head() {
+    let cache = TrustAreaCache::default();
+    let newer = take(&cache, key_for(5, "release-a", None)).await;
+    take(&cache, key_for(4, "release-a", None)).await;
+    assert_eq!(cache.cached_keys(), vec![key_for(5, "release-a", None)]);
+    assert!(Arc::ptr_eq(
+        &newer,
+        &take(&cache, key_for(5, "release-a", None)).await
+    ));
+}
+
+#[tokio::test]
+async fn single_flight_shares_one_build_and_a_failure_is_not_cached() {
+    let cache = TrustAreaCache::default();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let slow = {
+        let gate = Arc::clone(&gate);
+        let cache = cache.clone();
+        async move {
+            cache
+                .get_or_build(key_for(1, "release-a", None), || async move {
+                    gate.notified().await;
+                    Ok(empty_area())
+                })
+                .await
+                .unwrap()
+        }
+    };
+    let follower = {
+        let cache = cache.clone();
+        async move {
+            tokio::task::yield_now().await;
+            cache
+                .get_or_build(key_for(1, "release-a", None), || async {
+                    panic!("the follower must not build")
+                })
+                .await
+                .unwrap()
+        }
+    };
+    let release = async {
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        gate.notify_one();
+    };
+    let (left, right, ()) = tokio::join!(slow, follower, release);
+    assert!(Arc::ptr_eq(&left, &right));
+    assert_eq!(cache.builds(), 1);
+
+    let failed = cache
+        .get_or_build(key_for(2, "release-a", None), || async {
+            Err(ServiceError::ConsumerRefused {
+                code: "derivation-refused",
+                detail: "build failed".to_owned(),
+            })
+        })
+        .await;
+    assert!(failed.is_err());
+    take(&cache, key_for(2, "release-a", None)).await;
+    assert_eq!(cache.builds(), 3, "the failed build is retried");
+}
+
+#[tokio::test]
+async fn the_cache_holds_a_bounded_number_of_areas() {
+    let cache = TrustAreaCache::default();
+    for index in 0..(MAX_CACHED_AREAS as u64 + 8) {
+        take(&cache, key_for(1, &format!("release-{index:03}"), None)).await;
+    }
+    let keys = cache.cached_keys();
+    assert_eq!(keys.len(), MAX_CACHED_AREAS);
+    assert!(
+        !keys.contains(&key_for(1, "release-000", None)),
+        "least recently used goes first"
+    );
+}
+
+#[test]
+fn evaluation_time_is_constant_without_decay_and_the_bucket_start_with_it() {
+    assert_eq!(evaluation_time(None, 12_345), (None, u64::MAX));
+    assert_eq!(evaluation_time(Some(100), 12_345), (Some(12_300), 12_300));
+    assert_eq!(evaluation_time(Some(100), 12_300), (Some(12_300), 12_300));
+}

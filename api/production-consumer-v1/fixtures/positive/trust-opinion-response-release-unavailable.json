@@ -1,0 +1,13 @@
+{
+  "result": {
+    "subject": "c47e2a9b05d13f86e1a4b7c2d9f0e358",
+    "area": "context-unreleased",
+    "view": "community",
+    "abstentions": [
+      "release-unavailable"
+    ],
+    "lineage": {
+      "method_id": "ratahq-evidence-flow-trust/1"
+    }
+  }
+}

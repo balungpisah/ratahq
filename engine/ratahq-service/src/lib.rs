@@ -108,6 +108,9 @@ pub mod service;
 pub mod state_binding;
 #[cfg(test)]
 mod test_fixtures;
+mod trust_evidence;
+pub mod trust_opinion;
+pub mod trust_release;
 #[cfg(test)]
 pub(crate) use crate as service_api;
 #[cfg(test)]
@@ -166,6 +169,16 @@ pub use evidence_intake::{
     EvidenceIntake, EvidenceRecordReceipt, EvidenceRecordSubmission, EvidenceTransitionReceipt,
 };
 pub use persistence::evidence::{PreparedEvidenceRecord, PreparedEvidenceTransition};
+pub use persistence::trust::{FetchedTrustOpinion, PreparedTrustOpinion};
+pub use trust_opinion::{
+    MAX_CACHED_AREAS, MAX_EXPLAINED_REFEREES, TRUST_OPINION_METHOD_ID, TrustAbstention,
+    TrustClassEvidence, TrustExplanation, TrustLineage, TrustOpinionAnswer, TrustOpinionRequest,
+    TrustOpinionView, TrustPath, TrustRefereeExplanation,
+};
+pub use trust_release::{
+    MAX_TRUST_RELEASE_ANCHORS, TRUST_RELEASE_SCHEMA, TrustRelease, TrustReleaseAnchor,
+    TrustReleaseContent, TrustReleaseError,
+};
 
 pub use evidence_persistence::{
     CANONICAL_CONTINUITY_ROSTER_SCHEMA, CanonicalContinuityRosterContent,

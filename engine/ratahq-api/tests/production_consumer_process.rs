@@ -806,3 +806,874 @@ fn process_proves_backup_restore_into_isolated_database() {
         None,
     );
 }
+
+/// Wave 6 proof (`docs/plans/2026-11-10-platform-trust-api.md` §5): a platform feeds evidence
+/// through the public route and reads live community and personal trust opinions; every number,
+/// abstention and explanation entry equals an engine run on an engine input built by hand from
+/// the same scenario, never through the service's mapping.
+#[test]
+fn process_proves_live_trust_opinions_match_an_independent_engine_run() {
+    use trust_scenario::*;
+    let _guard = JOURNEY_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut fixture = Fixture::prepare("j7");
+    fixture.enable_evidence_custody(ATTESTATION_SECRET, GOVERNOR_SEED);
+    let handles = seed_members(&fixture);
+    let release = fixture.operator(
+        &["trust-release", "sign"],
+        "trust-release-content.json",
+        &release_content(&fixture, &handles),
+    );
+    assert_eq!(release["schema_version"], "ratahq-trust-release/1");
+    fixture.edit_config(|config| {
+        config["contextual_evidence"] = json!({ "trust_releases": [release.clone()] });
+    });
+    fixture.spawn();
+
+    let manager = access_token(&fixture.manager_token("manager-j7"));
+    let onboarding = onboard(&fixture, &manager, "onboard-j7");
+    assert_eq!(onboarding.status, 200, "{:?}", onboarding.body);
+    let consumer = access_token(&fixture.consumer_token("consumer-j7"));
+
+    for record in scenario(&fixture, &handles, false) {
+        let response = post_evidence(&fixture, &consumer, &record);
+        assert_eq!(
+            response.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&response.body).unwrap()["result"]["outcome"],
+            "accepted"
+        );
+    }
+
+    let missing_grant = opinion(
+        &fixture,
+        &consumer,
+        &opinion_request(
+            &fixture,
+            &handles,
+            None,
+            "owner-grant-missing",
+            TRUST_CONTEXT,
+        ),
+    );
+    let missing_projection = request(
+        &fixture.address,
+        "GET",
+        &format!(
+            "/api/v1/passport/subjects/{}/projection?owner_presentation_grant_id=owner-grant-missing&purpose=standing_evidence&recipient={RECIPIENT}&period_starts_at_unix_seconds={}&period_ends_at_unix_seconds={}",
+            handles["target"],
+            fixture.now - 3_600,
+            fixture.now + 3_600
+        ),
+        Some(&consumer),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        missing_grant.status,
+        422,
+        "{}",
+        String::from_utf8_lossy(&missing_grant.body)
+    );
+    assert_eq!(missing_projection.status, missing_grant.status);
+    let code = |response: &support::HttpResponse| {
+        serde_json::from_slice::<Value>(&response.body).unwrap()["code"].clone()
+    };
+    assert_eq!(code(&missing_grant), "owner-presentation-refused");
+    assert_eq!(code(&missing_projection), code(&missing_grant));
+
+    let grant = register_grant(&fixture, &consumer, &handles["target"]);
+    assert_eq!(
+        grant.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&grant.body)
+    );
+
+    let community_request = opinion_request(&fixture, &handles, None, GRANT, TRUST_CONTEXT);
+    let community = opinion(&fixture, &consumer, &community_request);
+    assert_eq!(
+        community.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&community.body)
+    );
+    let community_json: Value = serde_json::from_slice(&community.body).unwrap();
+    assert_matches_engine(
+        &community_json["result"],
+        &independent(&fixture, &handles, false, None),
+        "community",
+    );
+    assert_eq!(
+        community_json["result"]["lineage"]["method_id"],
+        "ratahq-evidence-flow-trust/1"
+    );
+    assert_eq!(
+        community_json["result"]["lineage"]["release_digest"],
+        release["content_digest"]
+    );
+    assert_eq!(
+        community_json["result"]["lineage"]["parameter_digest"],
+        // The digest covers the parameter set's own field order, not a re-sorted JSON map.
+        json!(format!(
+            "sha256:{}",
+            sha256(
+                &serde_json::to_vec(
+                    &serde_json::from_value::<ratahq_engine::trust::parameters::TrustParameterSet>(
+                        release["content"]["parameters"].clone()
+                    )
+                    .unwrap()
+                )
+                .unwrap()
+            )
+        ))
+    );
+    assert_eq!(community_json["result"]["disputed_excluded"], 0);
+    let first_head = community_json["result"]["lineage"]["evidence_journal_head"]
+        .as_u64()
+        .unwrap();
+
+    let personal = opinion(
+        &fixture,
+        &consumer,
+        &opinion_request(
+            &fixture,
+            &handles,
+            Some(&handles["viewer"]),
+            GRANT,
+            TRUST_CONTEXT,
+        ),
+    );
+    assert_eq!(
+        personal.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&personal.body)
+    );
+    let personal_json: Value = serde_json::from_slice(&personal.body).unwrap();
+    assert_matches_engine(
+        &personal_json["result"],
+        &independent(&fixture, &handles, false, Some("viewer")),
+        "personal",
+    );
+    assert_eq!(personal_json["result"]["viewer"], json!(handles["viewer"]));
+
+    // Same journal head, same release, no decay: the second read is the cached graph's answer.
+    let again = opinion(&fixture, &consumer, &community_request);
+    assert_eq!(again.status, 200);
+    assert_eq!(again.body, community.body);
+
+    let unreleased = opinion(
+        &fixture,
+        &consumer,
+        &opinion_request(
+            &fixture,
+            &handles,
+            None,
+            GRANT,
+            "context-process-unreleased",
+        ),
+    );
+    assert_eq!(
+        unreleased.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&unreleased.body)
+    );
+    let unreleased_json: Value = serde_json::from_slice(&unreleased.body).unwrap();
+    assert_eq!(
+        unreleased_json["result"]["abstentions"],
+        json!(["release-unavailable"])
+    );
+    for withheld in [
+        "favourable",
+        "unfavourable",
+        "expected",
+        "lower_bound",
+        "uncertainty",
+        "band",
+    ] {
+        assert!(
+            unreleased_json["result"].get(withheld).is_none(),
+            "{withheld}"
+        );
+    }
+
+    let extra = scenario(&fixture, &handles, true);
+    let response = post_evidence(&fixture, &consumer, extra.last().unwrap());
+    assert_eq!(
+        response.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    let after = opinion(&fixture, &consumer, &community_request);
+    assert_eq!(after.status, 200);
+    let after_json: Value = serde_json::from_slice(&after.body).unwrap();
+    assert!(
+        after_json["result"]["lineage"]["evidence_journal_head"]
+            .as_u64()
+            .unwrap()
+            > first_head
+    );
+    assert_ne!(
+        after_json["result"]["favourable"],
+        community_json["result"]["favourable"]
+    );
+    assert_matches_engine(
+        &after_json["result"],
+        &independent(&fixture, &handles, true, None),
+        "community after one more record",
+    );
+    fixture.stop();
+}
+
+mod trust_scenario {
+    //! The wave 6 process scenario and its independent engine construction.
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use ed25519_dalek::Signer;
+    use ratahq_engine::trust::{
+        number::Interval64,
+        request::{AreaRequest, Arithmetic, assess},
+    };
+    use ratahq_service::{
+        ASSESSMENT_SCHEMA, AssessmentContent, AssessmentDirection, AssessmentId, AssessmentMeaning,
+        AssessmentWire, ContextId, EvidenceContextRef, EvidenceEnvelope, EvidenceIdempotencyKey,
+        EvidenceRecordRequest, EvidenceRetentionPolicy, MembershipHandle, OUTCOME_SCHEMA,
+        ObservationOpportunityId, OutcomeContent, OutcomeId, OutcomeTypeId, OutcomeWire,
+        PortabilityDefault, ProvenanceChannel, RESOLUTION_SCHEMA, RecordAuthorityDeclaration,
+        RegisteredEventType, RegisteredPurposeId, ResolutionBearing, ResolutionContent,
+        ResolutionId, ResolutionWire, RoomId, SubmittedEvidenceRecord, SubmittedProtectedReference,
+        SubmittedProvenance, TYPED_INTERACTION_EVENT_SCHEMA, TypedInteractionEventContent,
+        TypedInteractionEventWire, UpstreamFactId, VisibilityDefault, VocabularyPackId,
+    };
+    use ratahq_tenancy::domain::{ApplicationId, TenantId};
+    use serde_json::{Value, json};
+
+    use super::support::{
+        Fixture, HttpResponse, request_with_command_headers, request_with_idempotency, sha256,
+        signing_key,
+    };
+
+    pub(crate) const ATTESTATION_SECRET: [u8; 32] = [
+        17, 48, 79, 110, 141, 172, 203, 234, 9, 40, 71, 102, 133, 164, 195, 226, 1, 32, 63, 94,
+        125, 156, 187, 218, 249, 24, 55, 86, 117, 148, 179, 210,
+    ];
+    pub(crate) const GOVERNOR_SEED: [u8; 32] = [77; 32];
+    pub(crate) const TRUST_CONTEXT: &str = "context-process-trust";
+    pub(crate) const GRANT: &str = "owner-grant-process-001";
+    pub(crate) const RECIPIENT: &str = "recipient-process-trust";
+    const MEMBERS: [&str; 6] = [
+        "anchor-one",
+        "anchor-two",
+        "referee",
+        "target",
+        "viewer",
+        "witness",
+    ];
+    /// The consumer client's registered workload key (`approved_package` seed 12).
+    const CONSUMER_KEY_SEED: u8 = 12;
+
+    /// Provision the six members and publish an established continuity roster for them
+    /// through the trusted `seed` channel; returns the derived handles by role.
+    pub(crate) fn seed_members(fixture: &Fixture) -> BTreeMap<&'static str, String> {
+        let application = &fixture.names.consumer_application;
+        let seed = json!({
+            "memberships": MEMBERS.iter().map(|member| json!({
+                "application": application,
+                "tenant": fixture.names.tenant,
+                "subject": format!("trust-{member}"),
+                "participation_epoch": format!("epoch-trust-{member}"),
+                "account_user": format!("user-trust-{member}"),
+            })).collect::<Vec<_>>(),
+            "continuity_roster": {
+                "tenant_id": fixture.names.tenant,
+                "roster_version": 1,
+                "entries": MEMBERS.iter().map(|member| json!({
+                    "application": application,
+                    "subject": format!("trust-{member}"),
+                    "control_group_id": format!("control-{member}"),
+                    "disposition": "established",
+                })).collect::<Vec<_>>(),
+            },
+        });
+        let receipt = fixture.operator(&["seed"], "trust-seed.json", &seed);
+        let mut handles = BTreeMap::new();
+        for record in receipt["memberships"].as_array().unwrap() {
+            let subject = record["subject"].as_str().unwrap();
+            let member = MEMBERS
+                .iter()
+                .find(|member| format!("trust-{member}") == subject)
+                .unwrap();
+            handles.insert(*member, record["handle"].as_str().unwrap().to_owned());
+        }
+        assert_eq!(handles.len(), MEMBERS.len(), "{receipt}");
+        handles
+    }
+
+    /// The worked vector's parameters (`docs/plans/2026-11-10-trust-math-v2.md` §9), no decay.
+    fn parameters() -> Value {
+        let disabled = json!({"kind": "disabled"});
+        json!({
+            "restart": "1/2", "decay": "1", "depth": 2, "prior_weight": "2", "base_rate": "1/2",
+            "judge_prior": "1/2", "judge_prior_weight": "2",
+            "class_weights": {"outcome-verified": "1", "activity-attested": "1", "vouch": "1",
+                "hearsay": "1", "interaction": "1"},
+            "endorsement_weight": "1",
+            "time_decay": {"outcome-verified": disabled, "activity-attested": disabled,
+                "vouch": disabled, "hearsay": disabled, "interaction": disabled},
+            "endorsement_decay": disabled,
+            "area_mapping": [],
+            "pair_cap": "1000000",
+            "budgets": {"independent": "1", "common_control": "1", "provisional": "1"},
+            "clip_cap": "1", "anchor_quorum": 1, "publication_floor": "0",
+            "bands": {"weak": "1/2", "moderate": "2", "strong": "8"},
+            "lower_tail": "1/20", "decimal_places": 4, "quantile_series_terms": 4096,
+            "ceilings": {"members": 1000, "atoms": 1000, "edges": 1000, "seed_groups": 8}
+        })
+    }
+
+    const ANCHORS: [(&str, &str); 2] = [
+        ("anchor-one", "anchor-group-one"),
+        ("anchor-two", "anchor-group-two"),
+    ];
+
+    pub(crate) fn release_content(
+        fixture: &Fixture,
+        handles: &BTreeMap<&'static str, String>,
+    ) -> Value {
+        json!({
+            "tenant_id": fixture.names.tenant,
+            "application_id": fixture.names.consumer_application,
+            "context_id": TRUST_CONTEXT,
+            "parameters": parameters(),
+            "anchors": ANCHORS.iter().map(|(member, group)| json!({
+                "membership_handle": handles[member],
+                "anchor_group": group,
+                "raw_weight": "1",
+            })).collect::<Vec<_>>(),
+            "effective_at_unix_seconds": fixture.now - 60,
+            "expires_at_unix_seconds": fixture.now + 3_600,
+        })
+    }
+
+    fn local(fixture: &Fixture, id: &str) -> String {
+        format!("{}:{id}", fixture.names.consumer_application)
+    }
+
+    fn delivery(id: &str) -> String {
+        format!("trust_process_{}", id.replace('-', "_"))
+            .chars()
+            .chain(std::iter::repeat('_'))
+            .take(30)
+            .collect()
+    }
+
+    fn envelope(fixture: &Fixture, actor: &str, id: &str, occurred_at: u64) -> EvidenceEnvelope {
+        EvidenceEnvelope {
+            tenant_id: TenantId::new(fixture.names.tenant.clone()).unwrap(),
+            application_id: ApplicationId::new(fixture.names.consumer_application.clone()).unwrap(),
+            actor_handle: MembershipHandle::new(actor).unwrap(),
+            idempotency_key: EvidenceIdempotencyKey::new(delivery(id)).unwrap(),
+            key_epoch: 1,
+            contexts: BTreeSet::from([EvidenceContextRef {
+                context_id: ContextId::new(TRUST_CONTEXT).unwrap(),
+                vocabulary_pack_id: VocabularyPackId::new("vocabulary-process").unwrap(),
+                vocabulary_pack_version: 1,
+            }]),
+            visibility: VisibilityDefault::PurposeBoundRecipient,
+            portability: PortabilityDefault::PortablePassportEvidence,
+            occurred_at,
+            expires_at: fixture.now + 86_400,
+        }
+    }
+
+    fn signed<C: serde::Serialize>(content: &C) -> (String, String, String) {
+        let bytes = serde_json::to_vec(content).unwrap();
+        let signature = signing_key(CONSUMER_KEY_SEED).sign(&bytes).to_bytes();
+        (
+            format!("sha256:{}", sha256(&signature)),
+            format!("sha256:{}", sha256(&bytes)),
+            super::support::hex(&signature),
+        )
+    }
+
+    fn submission(record: SubmittedEvidenceRecord, signature_hex: String) -> EvidenceRecordRequest {
+        EvidenceRecordRequest {
+            record,
+            signature_hex,
+            provenance: SubmittedProvenance {
+                channel: ProvenanceChannel::DirectObservation,
+                observation_opportunity_id: ObservationOpportunityId::new("opportunity-process")
+                    .unwrap(),
+            },
+            authority: RecordAuthorityDeclaration {
+                purposes: BTreeSet::from([RegisteredPurposeId::new("moderation").unwrap()]),
+                conflicts: BTreeSet::new(),
+                independence_dependencies: BTreeSet::new(),
+            },
+            protected_references: vec![SubmittedProtectedReference {
+                content_sha256: format!("sha256:{}", sha256(b"platform-held content")),
+            }],
+            retention: EvidenceRetentionPolicy::RetainedUntilExpiry,
+        }
+    }
+
+    /// One scenario record, as the platform sends it.
+    pub(crate) struct Record {
+        pub(crate) delivery: String,
+        pub(crate) body: EvidenceRecordRequest,
+    }
+
+    fn assessment(
+        fixture: &Fixture,
+        id: &str,
+        (actor, subject): (&str, &str),
+        meaning: AssessmentMeaning,
+        direction: AssessmentDirection,
+        occurred_at: u64,
+    ) -> Record {
+        let content = AssessmentContent {
+            assessment_id: AssessmentId::new(local(fixture, id)).unwrap(),
+            envelope: envelope(fixture, actor, id, occurred_at),
+            subject_handle: MembershipHandle::new(subject).unwrap(),
+            meaning,
+            direction,
+            upstream_fact: UpstreamFactId::new(local(fixture, &format!("fact-{id}"))).unwrap(),
+        };
+        let (signature_sha256, content_digest, signature_hex) = signed(&content);
+        Record {
+            delivery: delivery(id),
+            body: submission(
+                SubmittedEvidenceRecord::Assessment {
+                    wire: AssessmentWire {
+                        schema_version: ASSESSMENT_SCHEMA.to_owned(),
+                        content,
+                        signature_sha256,
+                        content_digest,
+                    },
+                },
+                signature_hex,
+            ),
+        }
+    }
+
+    /// The scenario, with `t` = the fixture's start time:
+    ///
+    /// - anchor-one vouches for the referee (inferred capability, favourable);
+    /// - anchor-two observes the referee; the witness records the outcome; the target resolves
+    ///   it as corroborating;
+    /// - the referee vouches for the target, observes the target (no resolution), and gives
+    ///   one adverse vouch;
+    /// - the viewer vouches for the referee;
+    /// - anchor-one interacts with the target (typed interaction event);
+    /// - `extra`: anchor-two then vouches for the target.
+    pub(crate) fn scenario(
+        fixture: &Fixture,
+        handles: &BTreeMap<&'static str, String>,
+        extra: bool,
+    ) -> Vec<Record> {
+        use AssessmentDirection::{Adverse, Favorable};
+        use AssessmentMeaning::{InferredCapability, Observation};
+        let h = |member: &str| handles[member].as_str();
+        let t = fixture.now;
+        let mut records = vec![
+            assessment(
+                fixture,
+                "a1-r",
+                (h("anchor-one"), h("referee")),
+                InferredCapability,
+                Favorable,
+                t - 300,
+            ),
+            assessment(
+                fixture,
+                "a2-r",
+                (h("anchor-two"), h("referee")),
+                Observation,
+                Favorable,
+                t - 290,
+            ),
+        ];
+        let outcome = OutcomeContent {
+            outcome_id: OutcomeId::new(local(fixture, "o-a2-r")).unwrap(),
+            envelope: envelope(fixture, h("witness"), "o-a2-r", t - 280),
+            subject_handle: MembershipHandle::new(h("referee")).unwrap(),
+            outcome_type: OutcomeTypeId::new("delivered").unwrap(),
+            upstream_fact: UpstreamFactId::new(local(fixture, "fact-a2-r")).unwrap(),
+            assessed_record: Some(AssessmentId::new(local(fixture, "a2-r")).unwrap()),
+        };
+        let (signature_sha256, content_digest, signature_hex) = signed(&outcome);
+        records.push(Record {
+            delivery: delivery("o-a2-r"),
+            body: submission(
+                SubmittedEvidenceRecord::Outcome {
+                    wire: OutcomeWire {
+                        schema_version: OUTCOME_SCHEMA.to_owned(),
+                        content: outcome,
+                        signature_sha256,
+                        content_digest,
+                    },
+                },
+                signature_hex,
+            ),
+        });
+        let resolution = ResolutionContent {
+            resolution_id: ResolutionId::new(local(fixture, "res-a2-r")).unwrap(),
+            envelope: envelope(fixture, h("target"), "res-a2-r", t - 270),
+            assessment_id: AssessmentId::new(local(fixture, "a2-r")).unwrap(),
+            outcome_id: OutcomeId::new(local(fixture, "o-a2-r")).unwrap(),
+            bearing: ResolutionBearing::Corroborates,
+            finding_justification: "the delivery was independently confirmed".to_owned(),
+        };
+        let (signature_sha256, content_digest, signature_hex) = signed(&resolution);
+        records.push(Record {
+            delivery: delivery("res-a2-r"),
+            body: submission(
+                SubmittedEvidenceRecord::Resolution {
+                    wire: ResolutionWire {
+                        schema_version: RESOLUTION_SCHEMA.to_owned(),
+                        content: resolution,
+                        signature_sha256,
+                        content_digest,
+                    },
+                },
+                signature_hex,
+            ),
+        });
+        records.extend([
+            assessment(
+                fixture,
+                "r-t-1",
+                (h("referee"), h("target")),
+                InferredCapability,
+                Favorable,
+                t - 260,
+            ),
+            assessment(
+                fixture,
+                "r-t-2",
+                (h("referee"), h("target")),
+                Observation,
+                Favorable,
+                t - 250,
+            ),
+            assessment(
+                fixture,
+                "r-t-3",
+                (h("referee"), h("target")),
+                InferredCapability,
+                Adverse,
+                t - 240,
+            ),
+            assessment(
+                fixture,
+                "v-r",
+                (h("viewer"), h("referee")),
+                InferredCapability,
+                Favorable,
+                t - 230,
+            ),
+        ]);
+        let event = TypedInteractionEventContent {
+            event_id: ratahq_service::EventId::new(local(fixture, "e-a1-t")).unwrap(),
+            envelope: envelope(fixture, h("anchor-one"), "e-a1-t", t - 220),
+            subject_handle: MembershipHandle::new(h("target")).unwrap(),
+            room_id: RoomId::new("room-process").unwrap(),
+            event_type: RegisteredEventType::new("typed-vote").unwrap(),
+            upstream_fact: UpstreamFactId::new(local(fixture, "fact-e-a1-t")).unwrap(),
+        };
+        let (signature_sha256, content_digest, signature_hex) = signed(&event);
+        records.push(Record {
+            delivery: delivery("e-a1-t"),
+            body: submission(
+                SubmittedEvidenceRecord::Event {
+                    wire: TypedInteractionEventWire {
+                        schema_version: TYPED_INTERACTION_EVENT_SCHEMA.to_owned(),
+                        content: event,
+                        signature_sha256,
+                        content_digest,
+                    },
+                },
+                signature_hex,
+            ),
+        });
+        if extra {
+            records.push(assessment(
+                fixture,
+                "a2-t",
+                (h("anchor-two"), h("target")),
+                InferredCapability,
+                Favorable,
+                t - 210,
+            ));
+        }
+        records
+    }
+
+    pub(crate) fn post_evidence(fixture: &Fixture, token: &str, record: &Record) -> HttpResponse {
+        request_with_idempotency(
+            &fixture.address,
+            "POST",
+            "/api/v1/evidence/records",
+            Some(token),
+            Some(&record.delivery),
+            Some(&serde_json::to_vec(&record.body).unwrap()),
+        )
+        .unwrap()
+    }
+
+    /// Registers the target's standalone owner-presentation grant (`GRANT`; the harness sends
+    /// it as the `Owner-Presentation-Grant-Id` header).
+    pub(crate) fn register_grant(fixture: &Fixture, token: &str, target: &str) -> HttpResponse {
+        let body = json!({
+            "subject": target,
+            "purpose": "standing_evidence",
+            "recipient": RECIPIENT,
+            "period_starts_at_unix_seconds": fixture.now - 3_600,
+            "period_ends_at_unix_seconds": fixture.now + 3_600,
+            "expected_consent_revision": 0,
+        });
+        request_with_command_headers(
+            &fixture.address,
+            "POST",
+            "/api/v1/passport/grants",
+            Some(token),
+            Some(&delivery("grant-target")),
+            Some(1),
+            Some(&serde_json::to_vec(&body).unwrap()),
+        )
+        .unwrap()
+    }
+
+    pub(crate) fn opinion_request(
+        fixture: &Fixture,
+        handles: &BTreeMap<&'static str, String>,
+        viewer: Option<&str>,
+        grant: &str,
+        context: &str,
+    ) -> Value {
+        let mut body = json!({
+            "subject": handles["target"],
+            "context_id": context,
+            "view": if viewer.is_some() { "personal" } else { "community" },
+            "owner_presentation_grant_id": grant,
+            "purpose": "standing_evidence",
+            "recipient": RECIPIENT,
+            "period": {
+                "starts_at_unix_seconds": fixture.now - 3_600,
+                "ends_at_unix_seconds": fixture.now + 3_600,
+            },
+            "explain": true,
+        });
+        if let Some(viewer) = viewer {
+            body["viewer"] = json!(viewer);
+        }
+        body
+    }
+
+    pub(crate) fn opinion(fixture: &Fixture, token: &str, body: &Value) -> HttpResponse {
+        super::request(
+            &fixture.address,
+            "POST",
+            "/api/v1/passport/trust-opinion",
+            Some(token),
+            Some(&serde_json::to_vec(body).unwrap()),
+        )
+        .unwrap()
+    }
+
+    /// `u64` length then bytes for each field: the length-prefixed encoding the service's
+    /// identifier rule names, written out here so the test does not call the service.
+    fn length_prefixed(fields: &[&str]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for field in fields {
+            bytes.extend_from_slice(&(field.len() as u64).to_be_bytes());
+            bytes.extend_from_slice(field.as_bytes());
+        }
+        bytes
+    }
+
+    fn mapped(prefix: &str, domain: &str, fields: &[&str]) -> String {
+        let mut all = vec![domain];
+        all.extend_from_slice(fields);
+        format!("{prefix}-{}", sha256(&length_prefixed(&all)))
+    }
+
+    fn fact(application: &str, id: &str) -> String {
+        mapped(
+            "d",
+            "ratahq-trust-dependency/1",
+            &["upstream-fact", &format!("{application}:fact-{id}")],
+        )
+    }
+
+    /// The engine input built by hand from the scenario, run through `ratahq_engine::trust`
+    /// in the production number system. Members are the handles themselves (32 lowercase hex).
+    pub(crate) fn independent(
+        fixture: &Fixture,
+        handles: &BTreeMap<&'static str, String>,
+        extra: bool,
+        viewer: Option<&str>,
+    ) -> Value {
+        let application = fixture.names.consumer_application.clone();
+        let area = mapped("a", "ratahq-trust-area/1", &[TRUST_CONTEXT]);
+        let mut roles: Vec<&str> = MEMBERS
+            .iter()
+            .copied()
+            .filter(|member| *member != "witness")
+            .collect();
+        roles.sort_by(|left, right| handles[left].cmp(&handles[right]));
+        let members: Vec<Value> = roles
+            .iter()
+            .map(|member| {
+                json!({
+                    "id": handles[member],
+                    "budget_key": mapped("b", "ratahq-trust-budget/1", &[&format!("control-{member}")]),
+                    "budget_class": "independent",
+                })
+            })
+            .collect();
+        let atom = |source: &str,
+                    target: &str,
+                    polarity: &str,
+                    class: &str,
+                    id: &str,
+                    observed_at: u64| {
+            json!({
+                "source": handles[source], "target": handles[target], "area": area,
+                "polarity": polarity, "class": class,
+                "dependency": fact(&application, id), "observed_at": observed_at,
+            })
+        };
+        let t = fixture.now;
+        let mut atoms = vec![
+            atom(
+                "anchor-one",
+                "referee",
+                "favourable",
+                "vouch",
+                "a1-r",
+                t - 300,
+            ),
+            atom(
+                "anchor-two",
+                "referee",
+                "favourable",
+                "outcome-verified",
+                "a2-r",
+                t - 290,
+            ),
+            atom("referee", "target", "favourable", "vouch", "r-t-1", t - 260),
+            atom(
+                "referee",
+                "target",
+                "favourable",
+                "activity-attested",
+                "r-t-2",
+                t - 250,
+            ),
+            atom(
+                "referee",
+                "target",
+                "unfavourable",
+                "vouch",
+                "r-t-3",
+                t - 240,
+            ),
+            atom("viewer", "referee", "favourable", "vouch", "v-r", t - 230),
+            atom(
+                "anchor-one",
+                "target",
+                "favourable",
+                "interaction",
+                "e-a1-t",
+                t - 220,
+            ),
+        ];
+        if extra {
+            atoms.push(atom(
+                "anchor-two",
+                "target",
+                "favourable",
+                "vouch",
+                "a2-t",
+                t - 210,
+            ));
+        }
+        let view = match viewer {
+            Some(viewer) => json!({"kind": "personal", "viewer": handles[viewer]}),
+            None => {
+                json!({"kind": "community", "anchors": ANCHORS.iter().map(|(member, group)| json!({
+                "member": handles[member], "group": group, "raw_weight": "1",
+            })).collect::<Vec<_>>()})
+            }
+        };
+        let request: AreaRequest = serde_json::from_value(json!({
+            "area": area,
+            "now": u64::MAX,
+            "parameters": parameters(),
+            "evidence": {
+                "members": members,
+                "atoms": atoms,
+                "judgements": [{
+                    "assessor": handles["anchor-two"], "area": area, "outcome": "corroborated",
+                    "dependency": fact(&application, "a2-r"),
+                }],
+            },
+            "view": view,
+            "targets": [handles["target"]],
+        }))
+        .unwrap();
+        let assessment = assess::<Interval64>(&request, Arithmetic::Interval64, Some(16)).unwrap();
+        let mut explanation = serde_json::to_value(&assessment.explanations.unwrap()[0]).unwrap();
+        explanation.as_object_mut().unwrap().remove("target");
+        json!({
+            "opinion": serde_json::to_value(&assessment.opinions[0]).unwrap(),
+            "explanation": explanation,
+        })
+    }
+
+    /// Every published number, abstention and explanation entry equals the engine's.
+    pub(crate) fn assert_matches_engine(served: &Value, engine: &Value, label: &str) {
+        let opinion = &engine["opinion"];
+        assert_eq!(
+            served["abstentions"], opinion["abstentions"],
+            "{label}: abstentions"
+        );
+        assert_eq!(
+            served["contributing_referees"], opinion["contributing_referees"],
+            "{label}: contributing referees"
+        );
+        assert_eq!(
+            served["distinct_dependencies"], opinion["distinct_dependencies"],
+            "{label}: distinct dependencies"
+        );
+        let values = &opinion["values"];
+        assert!(
+            values.is_object(),
+            "{label}: the scenario publishes values: {engine}"
+        );
+        for field in [
+            "favourable",
+            "unfavourable",
+            "evidence",
+            "expected",
+            "lower_bound",
+            "uncertainty",
+            "band",
+        ] {
+            assert_eq!(served[field], values[field], "{label}: {field}");
+        }
+        assert_eq!(
+            served["explanation"], engine["explanation"],
+            "{label}: explanation"
+        );
+    }
+}

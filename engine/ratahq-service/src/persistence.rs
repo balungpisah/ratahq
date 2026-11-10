@@ -128,6 +128,7 @@ use ratahq_tenancy::{
 pub mod evidence;
 pub mod registration_status;
 pub mod subject;
+pub mod trust;
 
 /// How many times a durable write is attempted before the service gives up.
 ///

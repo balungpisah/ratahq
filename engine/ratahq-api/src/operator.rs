@@ -15,6 +15,7 @@
 //! | `ratahq-api evidence transition --file transitions.json` | Submit signed lifecycle transitions (including erasure) through `EvidenceIntake::submit_transition`, the path the public evidence routes use. |
 //! | `ratahq-api evidence retention --file query.json` | Read one record's retention/erasure disposition. |
 //! | `ratahq-api grouping sign --file content.json` | Sign a `RoomInfluenceGroupingContent` under the tenant's custody governor seed and emit the POST-ready wire (the request body's `grouping` field). |
+//! | `ratahq-api trust-release sign --file content.json` | Check a `TrustReleaseContent` (the engine's parameter admission plus the release bounds), sign it under the tenant's custody governor seed and emit the wire for the runtime catalog's `contextual_evidence.trust_releases`. |
 //! | `ratahq-api roster publish --file roster.json` | Resolve a roster's entries through the live identity register (tenant-checked), sign under custody, publish durably. |
 //! | `ratahq-api membership invite --file invite.json` | DEVELOPMENT BUILDS ONLY (`dev-identity`): issue or replace one membership's first-binding invitation, printed once. Release builds refuse: applications issue invitations through `POST /api/v1/memberships/{handle}/invitations`. |
 //! | `ratahq-api membership transition --file transition.json` | Apply one operator membership lifecycle transition (never `leave` or `close-termination`, which are subject actions) through the sealed service commit path. |
@@ -34,7 +35,8 @@ use ratahq_service::{
     EvidenceRecordRef, EvidenceRecordSubmission, EvidenceRetentionPolicy, EvidenceSigner,
     MAX_CONTINUITY_ENTRIES, MAX_GROUP_IDENTIFIER_BYTES, MAX_ROOM_PARTICIPANTS, MembershipHandle,
     PersistedRecord, ProtectedContentReference, RecordAuthorityDeclaration, RoomInfluenceGrouping,
-    RoomInfluenceGroupingContent, TransitionSubmission, publish_continuity_roster,
+    RoomInfluenceGroupingContent, TransitionSubmission, TrustRelease, TrustReleaseContent,
+    publish_continuity_roster,
 };
 use ratahq_store::EvidenceV2Store;
 use ratahq_store_postgres::PostgresStore;
@@ -59,7 +61,7 @@ const READINESS_AUDIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// grow one journal entry without limit.
 const MAX_REASON_CLASS_BYTES: usize = 512;
 
-pub(crate) const OPERATOR_USAGE: &str = "trusted offline commands:\n  ratahq-api evidence admit --file <bundle.json>\n  ratahq-api evidence transition --file <transitions.json>\n  ratahq-api evidence retention --file <query.json>\n  ratahq-api grouping sign --file <content.json>\n  ratahq-api roster publish --file <roster.json>\n  ratahq-api membership transition --file <transition.json>\n  ratahq-api membership invite --file <invite.json>";
+pub(crate) const OPERATOR_USAGE: &str = "trusted offline commands:\n  ratahq-api evidence admit --file <bundle.json>\n  ratahq-api evidence transition --file <transitions.json>\n  ratahq-api evidence retention --file <query.json>\n  ratahq-api grouping sign --file <content.json>\n  ratahq-api trust-release sign --file <content.json>\n  ratahq-api roster publish --file <roster.json>\n  ratahq-api membership transition --file <transition.json>\n  ratahq-api membership invite --file <invite.json>";
 
 /// One parsed operator invocation. `main::parse_mode` recognizes the leading tokens and hands
 /// the whole argument vector here; only `parse` knows the subcommand grammar.
@@ -69,6 +71,7 @@ pub(crate) enum OperatorCommand {
     EvidenceTransition(PathBuf),
     EvidenceRetention(PathBuf),
     GroupingSign(PathBuf),
+    TrustReleaseSign(PathBuf),
     RosterPublish(PathBuf),
     MembershipTransition(PathBuf),
     MembershipInvite(PathBuf),
@@ -110,6 +113,13 @@ pub(crate) fn parse(arguments: &[String]) -> Result<OperatorCommand, &'static st
             _ if helpish(rest) => Ok(OperatorCommand::Help),
             _ => Err(OPERATOR_USAGE),
         },
+        [top, rest @ ..] if top == "trust-release" => match rest {
+            [sub, tail @ ..] if sub == "sign" => {
+                file_only(tail).map(OperatorCommand::TrustReleaseSign)
+            }
+            _ if helpish(rest) => Ok(OperatorCommand::Help),
+            _ => Err(OPERATOR_USAGE),
+        },
         [top, rest @ ..] if top == "roster" => match rest {
             [sub, tail @ ..] if sub == "publish" => {
                 file_only(tail).map(OperatorCommand::RosterPublish)
@@ -139,6 +149,7 @@ pub(crate) async fn run(runtime: LoadedRuntime, command: OperatorCommand) -> Res
         OperatorCommand::EvidenceTransition(path) => evidence_transition(runtime, &path).await,
         OperatorCommand::EvidenceRetention(path) => evidence_retention(runtime, &path).await,
         OperatorCommand::GroupingSign(path) => grouping_sign(&runtime, &path).await,
+        OperatorCommand::TrustReleaseSign(path) => trust_release_sign(&runtime, &path),
         OperatorCommand::RosterPublish(path) => roster_publish(runtime, &path).await,
         OperatorCommand::MembershipTransition(path) => membership_transition(runtime, &path).await,
         OperatorCommand::MembershipInvite(path) => membership_invite(runtime, &path).await,
@@ -565,6 +576,43 @@ async fn grouping_sign(runtime: &LoadedRuntime, path: &Path) -> Result<(), Strin
     };
     let value =
         serde_json::to_value(&grouping).map_err(|_| "grouping wire does not encode".to_owned())?;
+    print_receipt(value)
+}
+
+// --------------------------------------------------------------------------
+// trust-release sign
+// --------------------------------------------------------------------------
+
+/// Sign one `TrustReleaseContent` under the custody governor seed for `content.tenant_id`, the
+/// same seed and byte rule as `grouping sign`. The content is checked first with the served
+/// admission's own checks, so a signed release always admits at start. No store access.
+fn trust_release_sign(runtime: &LoadedRuntime, path: &Path) -> Result<(), String> {
+    let content: TrustReleaseContent = read_input(path)?;
+    content
+        .check()
+        .map_err(|error| format!("trust release content refused: {error}"))?;
+    let governor = runtime
+        .service_config
+        .custody
+        .evidence
+        .governor_signing_seeds
+        .iter()
+        .find(|material| material.tenant_id == content.tenant_id)
+        .ok_or_else(|| "trust release tenant has no governor seed in custody".to_owned())?;
+    let signing = SigningKey::from_bytes(&governor.seed);
+    let content_bytes = content
+        .signed_bytes()
+        .map_err(|_| "trust release content does not encode".to_owned())?;
+    let signature = signing.sign(&content_bytes).to_bytes();
+    let release = TrustRelease {
+        schema_version: ratahq_service::TRUST_RELEASE_SCHEMA.to_owned(),
+        content,
+        content_digest: sha256_prefixed(&content_bytes),
+        signature_sha256: sha256_prefixed(&signature),
+        signature_hex: crate::hex::encode(&signature),
+    };
+    let value = serde_json::to_value(&release)
+        .map_err(|_| "trust release wire does not encode".to_owned())?;
     print_receipt(value)
 }
 
@@ -1045,6 +1093,36 @@ mod tests {
 
     /// Governed-room-only: a catalog that declares no rooms admits no groupings at all,
     /// so signing must refuse — this is the regression for the removed empty-catalog bypass.
+    #[test]
+    fn trust_release_sign_parses_like_grouping_sign() {
+        let words = |words: &[&str]| {
+            words
+                .iter()
+                .map(|word| (*word).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            parse(&words(&["trust-release", "sign", "--file", "release.json"])),
+            Ok(OperatorCommand::TrustReleaseSign(PathBuf::from(
+                "release.json"
+            )))
+        );
+        assert_eq!(parse(&words(&["trust-release"])), Ok(OperatorCommand::Help));
+        assert_eq!(
+            parse(&words(&["trust-release", "sign", "release.json"])),
+            Err(OPERATOR_USAGE)
+        );
+        assert_eq!(
+            parse(&words(&[
+                "trust-release",
+                "verify",
+                "--file",
+                "release.json"
+            ])),
+            Err(OPERATOR_USAGE)
+        );
+    }
+
     #[test]
     fn grouping_sign_refuses_when_room_catalog_is_empty() {
         let catalog = ratahq_service::ContextualEvidenceCatalog::default();

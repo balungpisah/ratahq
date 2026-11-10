@@ -109,7 +109,7 @@
 
 	@passport_commands {
 		method POST
-		path /api/v1/passport/grants /api/v1/passport/reliability-derivation /api/v1/passport/room-moderation-projection
+		path /api/v1/passport/grants /api/v1/passport/reliability-derivation /api/v1/passport/room-moderation-projection /api/v1/passport/trust-opinion
 	}
 	handle @passport_commands {
 		reverse_proxy ratahq:8791

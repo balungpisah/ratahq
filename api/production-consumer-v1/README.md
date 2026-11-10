@@ -348,6 +348,70 @@ refusals are `422 evidence-record-invalid`; ledger or store unavailability is `5
 evidence-unavailable`, and the identical request may be retried. A deployment without evidence
 attestation custody refuses with `contextual-evidence-unconfigured`.
 
+## Live trust opinions
+
+`POST /api/v1/passport/trust-opinion` answers one question for one member (`subject`) in one
+context (`context_id`): what does this platform's evidence say about this member here, and how
+sure is it? It is a read (`trust-submit` workload bearer, no `Idempotency-Key`, strict JSON
+`schemas/trust-opinion-request.schema.json`), authorized exactly like the passport projection:
+the subject must have registered a standalone owner-presentation grant (`POST
+/api/v1/passport/grants`) to this `recipient` for this `purpose`, over a period that contains the
+requested `period` and the serving time; anything else is `422 owner-presentation-refused`, the
+projection's own refusal. The answer is one part of the passport, separate from the
+direct-evidence projection, and is never merged into one number with it.
+
+Two views. `community` starts from the governed anchors of the release; `personal` starts from
+one `viewer`, an Active membership of the calling application (otherwise `422
+membership-not-admitted`), so only members the viewer has first-hand evidence about, and the
+members they in turn speak for, can carry weight. A community request with a `viewer`, or a
+personal one without, is `400 malformed-request`.
+
+Nothing is computed until the tenant's continuity governor has signed a release
+`ratahq-trust-release/1` for this application and context: the full parameter set and the
+anchors (membership handle, anchor group, raw weight), with an effective window. The operator
+signs one with `ratahq-api trust-release sign --file <content.json>` and installs the printed wire
+in the runtime config's `contextual_evidence.trust_releases`; a release that is malformed,
+digest-mismatched or not signed by the governor refuses start. Without a serving release — none
+configured, outside its window, or an anchor that is not an Active member with an established
+continuity entry — the answer is `200` with the single abstention `release-unavailable` and no
+numbers.
+
+What the numbers mean (decimal strings on the release's grid, rounded in the direction that
+claims less trust):
+
+- `favourable`, `unfavourable`: the weight of evidence for and against the member. Each fact
+  counts once, at the weight of the most trusted member who reported it; a report from a member
+  nobody trusted in this context counts nothing. `evidence` is their sum.
+- `expected`: expected trust, between 0 and 1, starting from the release's base rate and moved
+  by the evidence.
+- `lower_bound`: a careful lower bound on trust — the value trust is unlikely to fall below
+  (the release's lower-tail quantile, certified).
+- `uncertainty`: how much the answer still rests on the prior rather than on evidence; 1 means
+  no evidence, it falls as evidence accumulates.
+- `band`: `none` | `weak` | `moderate` | `strong`, from the amount of evidence alone.
+- `contributing_referees`, `distinct_dependencies`, `disputed_excluded`: how many reporters
+  carried weight, how many distinct facts they reported, and how many disputed records were left
+  out.
+
+`abstentions` explain an answer that is not (fully) given: `no-evidence`,
+`insufficient-evidence`, `no-reachable-referee` (evidence exists, but nobody who reported it is
+trusted from this view), `target-unknown`, `resource-budget-exceeded`, `arithmetic-unavailable`
+(the lower bound alone is withheld) and `release-unavailable`. **An abstention is not a low
+value**: every value it withholds is absent from the answer, never zero, and an explanation then
+carries no number either. `explain: true` adds the contributing referees — each with its weight,
+its evidence by class, and its strongest path from a seed — naming only this application's
+membership handles. `lineage` names the method (`ratahq-evidence-flow-trust/1`), the release and
+parameter-set digests, and the evidence journal head the graph was built at; a new admitted
+record advances the head and the opinion with it. When the release configures time decay, the
+graph is evaluated at the start of the current decay bucket: opinions change at bucket boundaries,
+not continuously, and the bucket start is reported as `evaluated_at_unix_seconds`.
+
+Only the calling application's own Active evidence in the context enters: observation
+assessments as attested activity (raised to outcome-verified when a terminal resolution
+corroborates them, removed when one contradicts them), other assessments and portable claims as
+vouches, typed interaction events as interactions. Safety reports and boundary actions never
+enter; disputed, corrected, withdrawn, revoked and erased records never enter.
+
 The checker requires Python `jsonschema` 4.26 or newer. It checks every schema under Draft
 2020-12, recursively rejects network, escaping, or missing references, validates positive and
 boundary fixtures, proves negative fixtures fail, compares the runtime problem allowlist exactly

@@ -1,10 +1,10 @@
 //! Governed contextual-evidence serving configuration.
 //!
-//! The derivation routes (`derive_passport_reliability`, `project_room_moderation`) never
-//! accept caller-supplied authority: the parameter set, room declaration, moderation policy,
-//! vocabulary packs, mapping sets, and trusted signer keys all come from this operator-owned
-//! catalog, established once at startup and rebuilt identically on restore. Anything a
-//! request names but the catalog does not admit is refused, not defaulted.
+//! The derivation routes (`derive_passport_reliability`, `project_room_moderation`,
+//! `trust_opinion`) never accept caller-supplied authority: the parameter set, room declaration,
+//! moderation policy, trust releases, vocabulary packs, mapping sets, and trusted signer keys all
+//! come from this operator-owned catalog, established once at startup and rebuilt identically on
+//! restore. Anything a request names but the catalog does not admit is refused, not defaulted.
 //!
 //! Custody holds the secrets (ledger attestation, per-tenant continuity-governor seeds);
 //! this module holds only the public governed material plus the per-request admission
@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     consumer::{ReliabilityDerivationServingRequest, RoomModerationServingRequest},
     context_contracts::{
-        MappingSet, MappingSetId, MappingSetWire, RoomContextDeclaration,
+        ContextId, MappingSet, MappingSetId, MappingSetWire, RoomContextDeclaration,
         RoomContextDeclarationWire, RoomId, VocabularyPack, VocabularyPackId, VocabularyPackWire,
     },
     custody::ServiceCustody,
@@ -30,6 +30,8 @@ use crate::{
     room_moderation_projection::{
         RoomInfluenceGrouping, RoomModerationPolicy, check_snapshot_admissibility,
     },
+    trust_opinion::TrustAreaCache,
+    trust_release::{AdmittedTrustRelease, TrustRelease},
 };
 
 /// One evidence signer identity trusted for ledger ingestion, expressed as public material.
@@ -79,6 +81,9 @@ pub struct ContextualEvidenceCatalog {
     /// Mapping set wires; admitted per request against the admitted packs.
     #[serde(default)]
     pub mapping_sets: Vec<MappingSetWire>,
+    /// Governor-signed trust releases, at most one per (tenant, application, context).
+    #[serde(default)]
+    pub trust_releases: Vec<TrustRelease>,
 }
 
 impl ContextualEvidenceCatalog {
@@ -90,6 +95,7 @@ impl ContextualEvidenceCatalog {
             && self.rooms.is_empty()
             && self.vocabulary_packs.is_empty()
             && self.mapping_sets.is_empty()
+            && self.trust_releases.is_empty()
     }
 }
 
@@ -107,6 +113,8 @@ pub struct ContextualEvidence {
     vocabulary_packs: Vec<VocabularyPackWire>,
     /// Raw mapping set wires; admitted per request against the admitted packs.
     mapping_sets: Vec<MappingSetWire>,
+    trust_releases: BTreeMap<(TenantId, ApplicationId, ContextId), Arc<AdmittedTrustRelease>>,
+    trust_areas: TrustAreaCache,
 }
 
 fn decode_verifying_key(hex_value: &str) -> Result<[u8; 32], ServiceError> {
@@ -216,6 +224,31 @@ impl ContextualEvidence {
             }
         }
 
+        let mut trust_releases = BTreeMap::new();
+        for release in &catalog.trust_releases {
+            let admitted =
+                AdmittedTrustRelease::admit(release.clone(), &keys).map_err(|error| {
+                    ServiceError::StartRefused {
+                        detail: format!("trust release refused: {error}"),
+                    }
+                })?;
+            let content = &admitted.release.content;
+            let scope = (
+                content.tenant_id.clone(),
+                content.application_id.clone(),
+                content.context_id.clone(),
+            );
+            if trust_releases.insert(scope, Arc::new(admitted)).is_some() {
+                return Err(ServiceError::StartRefused {
+                    detail: format!(
+                        "context {} holds two trust releases under application {}",
+                        release.content.context_id.as_str(),
+                        release.content.application_id.as_str()
+                    ),
+                });
+            }
+        }
+
         Ok(Some(Self {
             keys,
             cut_cache: Default::default(),
@@ -223,6 +256,8 @@ impl ContextualEvidence {
             rooms,
             vocabulary_packs: catalog.vocabulary_packs.clone(),
             mapping_sets: catalog.mapping_sets.clone(),
+            trust_releases,
+            trust_areas: TrustAreaCache::default(),
         }))
     }
 
@@ -383,6 +418,50 @@ impl ContextualEvidence {
             governor,
         })
     }
+}
+
+impl ContextualEvidence {
+    /// The governed pieces one trust opinion needs, or `None` when no release is configured for
+    /// this workload and context. The window and anchors are checked by the caller.
+    pub(crate) fn trust_parts(
+        &self,
+        tenant: &TenantId,
+        application: &ApplicationId,
+        context: &ContextId,
+        custody: &ServiceCustody,
+    ) -> Option<TrustServingParts> {
+        let release =
+            self.trust_releases
+                .get(&(tenant.clone(), application.clone(), context.clone()))?;
+        Some(TrustServingParts {
+            tenant: tenant.clone(),
+            application: application.clone(),
+            release: Arc::clone(release),
+            keys: self.keys.clone(),
+            cut_cache: self.cut_cache.clone(),
+            areas: self.trust_areas.clone(),
+            governor: custody.evidence_governor(tenant),
+        })
+    }
+}
+
+#[cfg(test)]
+impl ContextualEvidence {
+    pub(crate) fn trust_area_builds(&self) -> u64 {
+        self.trust_areas.builds()
+    }
+}
+
+/// The governed pieces a detached trust-opinion fetch needs.
+pub(crate) struct TrustServingParts {
+    pub tenant: TenantId,
+    pub application: ApplicationId,
+    pub release: Arc<AdmittedTrustRelease>,
+    pub keys: EvidenceKeyRegistry,
+    pub cut_cache: crate::evidence_persistence::DerivationCutCache,
+    pub areas: TrustAreaCache,
+    /// `None` when custody holds no governor seed for the tenant: the cut cannot be sealed.
+    pub governor: Option<Arc<SigningKey>>,
 }
 
 /// The governed pieces a detached reliability fetch needs: nothing caller-supplied beyond the

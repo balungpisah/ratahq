@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:trust-opinion-request",
+  "description": "POST /passport/trust-opinion: the live trust opinion about one member (`subject`) in one context, from the community (the governed release's anchors) or from one viewer. The grant coordinates are the passport projection's: the subject's standalone owner-presentation grant to this recipient, for this purpose, over a period that contains the requested one and the serving time.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "subject",
+    "context_id",
+    "view",
+    "owner_presentation_grant_id",
+    "purpose",
+    "recipient",
+    "period"
+  ],
+  "properties": {
+    "subject": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$",
+      "description": "The target's membership handle in the calling application."
+    },
+    "context_id": {
+      "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/identifier"
+    },
+    "view": {
+      "enum": [
+        "community",
+        "personal"
+      ]
+    },
+    "viewer": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$",
+      "description": "Required for `personal`, refused for `community`: an Active membership of the calling application."
+    },
+    "owner_presentation_grant_id": {
+      "type": "string",
+      "minLength": 22,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_-]+$"
+    },
+    "purpose": {
+      "$ref": "urn:ratahq:production-consumer-v1:contribution-common#/$defs/purpose"
+    },
+    "recipient": {
+      "$ref": "urn:ratahq:production-consumer-v1:contribution-common#/$defs/text512"
+    },
+    "period": {
+      "$ref": "urn:ratahq:production-consumer-v1:contribution-common#/$defs/period"
+    },
+    "explain": {
+      "type": "boolean",
+      "default": false
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "view": {
+            "const": "personal"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "viewer"
+        ]
+      },
+      "else": {
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "viewer"
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

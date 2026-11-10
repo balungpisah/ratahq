@@ -43,6 +43,7 @@ expected_methods = {
     "/passport/grants/{grant_id}/narrow": "post",
     "/passport/reliability-derivation": "post",
     "/passport/room-moderation-projection": "post",
+    "/passport/trust-opinion": "post",
     "/evidence/records": "post",
     "/evidence/transitions": "post",
     "/contribution/claims/{claim_id}/dispute-state": "get",
