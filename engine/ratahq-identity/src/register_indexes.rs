@@ -4,8 +4,9 @@
 //! Never serialised: restore rebuilds them from the records. Every indexed attribute (a
 //! membership's handle and subject, a binding's membership and key, a recovery code's lookup)
 //! is fixed once its record exists, so state transitions never touch an index; only the
-//! creation of a membership or binding and the installation or removal of a recovery-code set
-//! do.
+//! creation of a membership, binding or merge and the installation or removal of a
+//! recovery-code set do. Merge indexes retain immutable manifest references; reads consult
+//! the manifest's current repair status.
 
 use std::collections::BTreeSet;
 
@@ -13,7 +14,7 @@ use ratahq_engine::SubjectId;
 use ratahq_state::{CowMap, Depth};
 
 use crate::{
-    domain::{BindingId, MembershipHandle, MembershipId},
+    domain::{BindingId, MembershipHandle, MembershipId, ResolutionCaseId},
     membership::{BindingRecord, MembershipRecord},
     recovery::RecoveryCodeSet,
 };
@@ -28,6 +29,7 @@ pub(super) struct RegisterIndexes {
     /// Canonical key -> every binding ever created for it, terminal ones included.
     bindings_by_key: CowMap<String, BTreeSet<BindingId>>,
     recovery_lookup: CowMap<String, MembershipId>,
+    merges_of: CowMap<MembershipId, BTreeSet<ResolutionCaseId>>,
 }
 
 impl Default for RegisterIndexes {
@@ -44,6 +46,7 @@ impl RegisterIndexes {
             bindings_of: CowMap::with_depth(depth),
             bindings_by_key: CowMap::with_depth(depth),
             recovery_lookup: CowMap::with_depth(depth),
+            merges_of: CowMap::with_depth(depth),
         }
     }
 
@@ -51,8 +54,9 @@ impl RegisterIndexes {
         memberships: impl IntoIterator<Item = &'a MembershipRecord>,
         bindings: impl IntoIterator<Item = &'a BindingRecord>,
         recovery_codes: impl IntoIterator<Item = &'a RecoveryCodeSet>,
+        merges: impl IntoIterator<Item = &'a super::MergeRecord>,
     ) -> Self {
-        Self::rebuild_at(Depth::Three, memberships, bindings, recovery_codes)
+        Self::rebuild_at(Depth::Three, memberships, bindings, recovery_codes, merges)
     }
 
     fn rebuild_at<'a>(
@@ -60,6 +64,7 @@ impl RegisterIndexes {
         memberships: impl IntoIterator<Item = &'a MembershipRecord>,
         bindings: impl IntoIterator<Item = &'a BindingRecord>,
         recovery_codes: impl IntoIterator<Item = &'a RecoveryCodeSet>,
+        merges: impl IntoIterator<Item = &'a super::MergeRecord>,
     ) -> Self {
         let mut indexes = Self::with_depth(depth);
         for membership in memberships {
@@ -70,6 +75,9 @@ impl RegisterIndexes {
         }
         for set in recovery_codes {
             indexes.record_recovery_codes(set);
+        }
+        for merge in merges {
+            indexes.record_merge(merge);
         }
         indexes.forget_touches();
         indexes
@@ -82,6 +90,27 @@ impl RegisterIndexes {
         self.bindings_of.take_dirty();
         self.bindings_by_key.take_dirty();
         self.recovery_lookup.take_dirty();
+        self.merges_of.take_dirty();
+    }
+
+    pub(super) fn record_merge(&mut self, merge: &super::MergeRecord) {
+        for entry in &merge.memberships {
+            for membership in [Some(&entry.origin_membership), merge_target(&entry.outcome)]
+                .into_iter()
+                .flatten()
+            {
+                self.merges_of
+                    .get_or_insert_with(membership.clone(), BTreeSet::new)
+                    .insert(merge.case.clone());
+            }
+        }
+    }
+
+    pub(super) fn merges_of(
+        &self,
+        membership: &MembershipId,
+    ) -> impl Iterator<Item = &ResolutionCaseId> {
+        self.merges_of.get(membership).into_iter().flatten()
     }
 
     pub(super) fn record_membership(&mut self, membership: &MembershipRecord) {
@@ -165,6 +194,7 @@ impl super::IdentityRegister {
             self.memberships.unordered_iter().map(|(_, record)| record),
             self.bindings.unordered_iter().map(|(_, record)| record),
             self.recovery_codes.unordered_iter().map(|(_, set)| set),
+            self.merges.unordered_iter().map(|(_, merge)| merge),
         );
         assert!(
             self.indexes == rebuilt,
@@ -185,5 +215,18 @@ impl RegisterIndexes {
             || self.bindings_of.has_dirty()
             || self.bindings_by_key.has_dirty()
             || self.recovery_lookup.has_dirty()
+            || self.merges_of.has_dirty()
+    }
+}
+
+pub(super) fn merge_target(outcome: &super::MergeMembershipOutcome) -> Option<&MembershipId> {
+    match outcome {
+        super::MergeMembershipOutcome::RemainedCurrent => None,
+        super::MergeMembershipOutcome::SupersededIntoExisting {
+            continuing_membership,
+        } => Some(continuing_membership),
+        super::MergeMembershipOutcome::SupersededWithSuccessor {
+            successor_membership,
+        } => Some(successor_membership),
     }
 }

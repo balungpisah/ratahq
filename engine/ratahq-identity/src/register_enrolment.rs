@@ -38,7 +38,11 @@ impl IdentityRegister {
                 account_user.clone(),
                 NamespaceVersion::new("v1")?,
             );
-            if working.account_membership(&cap.application, &account_user).is_some() {
+            if working.account_membership(&cap.application, &account_user).is_some()
+                || working.indexes.bindings_with_key(&BindingKey::ApplicationAccount(account.clone()).canonical())
+                    .filter_map(|id| working.bindings.get(id))
+                    .any(|binding| binding.proof_class == ProofClass::ApplicationDeclaration)
+            {
                 return Err(IdentityError::BindingKeyReserved {
                     key: BindingKey::ApplicationAccount(account).canonical(),
                 });
@@ -85,23 +89,84 @@ impl IdentityRegister {
             account_user.clone(),
             NamespaceVersion::new("v1").ok()?,
         );
-        self.indexes
+        let mut pending: Vec<_> = self
+            .indexes
             .bindings_with_key(&BindingKey::ApplicationAccount(account).canonical())
             .filter_map(|binding| self.bindings.get(binding))
-            .filter_map(|binding| self.memberships.get(&binding.membership_id))
-            .find(|membership| !membership.state.is_terminal())
+            // Rebound keys belong to their original relation's lineage, even after reversal.
+            .filter(|binding| binding.predecessor.is_none())
+            .map(|binding| binding.membership_id.clone())
+            .collect();
+        let mut visited = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id.clone()) {
+                continue;
+            }
+            let membership = self.memberships.get(&id)?;
+            if !membership.state.is_terminal() {
+                return Some(membership);
+            }
+            pending.extend(membership.successor.iter().cloned());
+            pending.extend(
+                self.memberships_of(&membership.subject)
+                    .filter(|next| next.predecessor.as_ref() == Some(&id))
+                    .map(|next| next.membership_id.clone()),
+            );
+            for case in self.indexes.merges_of(&id) {
+                let merge = self.merges.get(case)?;
+                if merge.split_repaired_by.is_none() {
+                    pending.extend(
+                        merge
+                            .memberships
+                            .iter()
+                            .filter(|entry| entry.origin_membership == id)
+                            .filter_map(|entry| indexes::merge_target(&entry.outcome))
+                            .cloned(),
+                    );
+                }
+            }
+        }
+        None
     }
 
     /// Historical application declaration, including revoked bindings. This is unclaimed
     /// provenance, never proof of a person claim; absence does not establish a claim.
+    /// The returned binding may belong to a predecessor or an unrepaired merge origin.
     pub fn membership_claim(&self, membership: &MembershipId) -> Option<&BindingRecord> {
-        self.indexes
-            .bindings_of(membership)
-            .filter_map(|binding| self.bindings.get(binding))
-            .find(|binding| {
-                &binding.membership_id == membership
-                    && binding.proof_class == ProofClass::ApplicationDeclaration
-            })
+        let mut pending = vec![membership.clone()];
+        let mut visited = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id.clone()) {
+                continue;
+            }
+            // Only original declarations establish provenance. Rebind copies are resolved
+            // through the merge manifest, whose reversal removes the mistaken attribution.
+            if let Some(binding) = self
+                .indexes
+                .bindings_of(&id)
+                .filter_map(|binding| self.bindings.get(binding))
+                .find(|binding| {
+                    binding.proof_class == ProofClass::ApplicationDeclaration
+                        && binding.predecessor.is_none()
+                })
+            {
+                return Some(binding);
+            }
+            pending.extend(self.memberships.get(&id)?.predecessor.iter().cloned());
+            for case in self.indexes.merges_of(&id) {
+                let merge = self.merges.get(case)?;
+                if merge.split_repaired_by.is_none() {
+                    pending.extend(
+                        merge
+                            .memberships
+                            .iter()
+                            .filter(|entry| indexes::merge_target(&entry.outcome) == Some(&id))
+                            .map(|entry| entry.origin_membership.clone()),
+                    );
+                }
+            }
+        }
+        None
     }
 }
 
@@ -363,74 +428,200 @@ mod tests {
     }
 
     #[test]
+    fn operator_rejoin_retains_the_declaration_of_its_predecessor() {
+        let mut harness = register();
+        let name = "enr-0123456789abcdef0123456789abcdef";
+        let first = harness
+            .register
+            .enrol_application_account(
+                &capability(EnrolmentOrigin::Workload),
+                ApplicationUserId::new("declared-user").unwrap(),
+                subject(name),
+                epoch("epoch-declared"),
+            )
+            .unwrap()
+            .membership
+            .unwrap();
+        harness
+            .leave_as(&subject(name), &application(APP_A))
+            .unwrap();
+        harness.close_departure_as(&first).unwrap();
+        let (next, _) = harness
+            .join_existing(name, APP_A, "operator-rejoin")
+            .unwrap();
+        assert!(harness.membership_claim(&next).is_some());
+        let restored = restore_sealed_roundtrip(&harness.register);
+        assert!(restored.membership_claim(&next).is_some());
+        assert_eq!(
+            restored
+                .account_membership(
+                    &application(APP_A),
+                    &ApplicationUserId::new("declared-user").unwrap()
+                )
+                .unwrap()
+                .membership_id,
+            next
+        );
+    }
+
+    #[test]
     fn merge_preserves_omitted_and_unlinked_declaration_provenance_after_restore() {
         for existing_target in [false, true] {
             for unlinked in [false, true] {
-                let mut harness = register();
-                settled_person(&mut harness, "alice", APP_B, "alice-user");
-                if existing_target {
-                    harness
-                        .join_existing("alice", APP_A, "alice-other")
-                        .unwrap();
+                for rebind in [false, true] {
+                    if unlinked && rebind {
+                        continue;
+                    }
+                    for ambiguous in [false, true] {
+                        let mut harness = register();
+                        settled_person(&mut harness, "alice", APP_B, "alice-user");
+                        if existing_target {
+                            harness
+                                .join_existing("alice", APP_A, "alice-other")
+                                .unwrap();
+                        }
+                        let duplicate = subject("enr-0123456789abcdef0123456789abcdef");
+                        let record = harness
+                            .register
+                            .enrol_application_account(
+                                &capability(EnrolmentOrigin::Workload),
+                                ApplicationUserId::new("declared-user").unwrap(),
+                                duplicate.clone(),
+                                epoch("epoch-declared"),
+                            )
+                            .unwrap();
+                        let source = record.membership.unwrap();
+                        let declaration = harness
+                            .membership_claim(&source)
+                            .unwrap()
+                            .binding_id
+                            .clone();
+                        if unlinked {
+                            harness.register.unlink_as(&declaration).unwrap();
+                        }
+                        harness
+                            .open_resolution_case(
+                                &adjudicator(),
+                                &duplicate,
+                                case("case-declaration"),
+                                DuplicateRiskDecision::SuspectedDuplicate,
+                                "identity-resolution-case-opened",
+                            )
+                            .unwrap();
+                        let merged = harness
+                            .merge_persons(
+                                &adjudicator(),
+                                MergeAuthorization {
+                                    case: case("case-declaration"),
+                                    continuing: subject("alice"),
+                                    duplicate: duplicate.clone(),
+                                    rebind: if rebind {
+                                        BTreeSet::from([declaration.clone()])
+                                    } else {
+                                        BTreeSet::new()
+                                    },
+                                },
+                            )
+                            .unwrap();
+                        let target = merged
+                            .memberships
+                            .iter()
+                            .find_map(|entry| match &entry.outcome {
+                                MergeMembershipOutcome::SupersededIntoExisting {
+                                    continuing_membership,
+                                } => Some(continuing_membership),
+                                MergeMembershipOutcome::SupersededWithSuccessor {
+                                    successor_membership,
+                                } => Some(successor_membership),
+                                _ => None,
+                            })
+                            .unwrap()
+                            .clone();
+                        let provenance = harness.membership_claim(&target).unwrap();
+                        assert_eq!(provenance.proof_class, ProofClass::ApplicationDeclaration);
+                        assert_eq!(provenance.key, harness.binding(&declaration).unwrap().key);
+                        let restored = restore_sealed_roundtrip(&harness.register);
+                        assert_whole_state_eq(&restored, &harness.register);
+                        assert_eq!(restored.membership_claim(&target), Some(provenance));
+                        let user = ApplicationUserId::new("declared-user").unwrap();
+                        assert_eq!(
+                            restored
+                                .account_membership(&application(APP_A), &user)
+                                .unwrap()
+                                .membership_id,
+                            target
+                        );
+                        let assignments = merged
+                            .memberships
+                            .iter()
+                            .map(|entry| {
+                                let assignment = if entry.origin_membership == source {
+                                    if ambiguous {
+                                        SplitAssignment::Ambiguous
+                                    } else {
+                                        SplitAssignment::AssignTo {
+                                            subject: duplicate.clone(),
+                                        }
+                                    }
+                                } else {
+                                    SplitAssignment::RemainsWith {
+                                        subject: entry.origin_subject.clone(),
+                                    }
+                                };
+                                (entry.origin_membership.clone(), assignment)
+                            })
+                            .collect();
+                        harness
+                            .split_merge(
+                                &adjudicator(),
+                                SplitAuthorization {
+                                    case: case("case-declaration-split"),
+                                    merge_case: case("case-declaration"),
+                                    assignments,
+                                },
+                            )
+                            .unwrap();
+                        let after = restore_sealed_roundtrip(&harness.register);
+                        assert_whole_state_eq(&after, &harness.register);
+                        if !ambiguous {
+                            let member = after
+                                .account_membership(&application(APP_A), &user)
+                                .unwrap();
+                            assert_eq!(member.subject, duplicate);
+                            assert!(after.membership_claim(&member.membership_id).is_some());
+                            if existing_target {
+                                assert!(after.membership_claim(&target).is_none());
+                                assert_ne!(member.membership_id, target);
+                            }
+                        } else if !existing_target {
+                            assert!(after.membership_claim(&target).is_some());
+                            assert_eq!(
+                                after
+                                    .account_membership(&application(APP_A), &user)
+                                    .unwrap()
+                                    .membership_id,
+                                target
+                            );
+                        } else {
+                            assert!(after.membership_claim(&target).is_none());
+                            assert!(
+                                after
+                                    .account_membership(&application(APP_A), &user)
+                                    .is_none()
+                            );
+                        }
+                        let mut replay = after.clone();
+                        assert!(matches!(
+                            replay.enrol_application_account(
+                                &capability(EnrolmentOrigin::Workload),
+                                user.clone(),
+                                subject("enr-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+                                epoch("epoch-retry"),
+                            ),
+                            Err(IdentityError::BindingKeyReserved { .. })
+                        ));
+                    }
                 }
-                let duplicate = subject("enr-0123456789abcdef0123456789abcdef");
-                let record = harness
-                    .register
-                    .enrol_application_account(
-                        &capability(EnrolmentOrigin::Workload),
-                        ApplicationUserId::new("declared-user").unwrap(),
-                        duplicate.clone(),
-                        epoch("epoch-declared"),
-                    )
-                    .unwrap();
-                let source = record.membership.unwrap();
-                let declaration = harness
-                    .membership_claim(&source)
-                    .unwrap()
-                    .binding_id
-                    .clone();
-                if unlinked {
-                    harness.register.unlink_as(&declaration).unwrap();
-                }
-                harness
-                    .open_resolution_case(
-                        &adjudicator(),
-                        &duplicate,
-                        case("case-declaration"),
-                        DuplicateRiskDecision::SuspectedDuplicate,
-                        "identity-resolution-case-opened",
-                    )
-                    .unwrap();
-                let merged = harness
-                    .merge_persons(
-                        &adjudicator(),
-                        MergeAuthorization {
-                            case: case("case-declaration"),
-                            continuing: subject("alice"),
-                            duplicate,
-                            rebind: BTreeSet::new(),
-                        },
-                    )
-                    .unwrap();
-                let target = merged
-                    .memberships
-                    .iter()
-                    .find_map(|entry| match &entry.outcome {
-                        MergeMembershipOutcome::SupersededIntoExisting {
-                            continuing_membership,
-                        } => Some(continuing_membership),
-                        MergeMembershipOutcome::SupersededWithSuccessor {
-                            successor_membership,
-                        } => Some(successor_membership),
-                        _ => None,
-                    })
-                    .unwrap();
-                let provenance = harness.membership_claim(target).unwrap();
-                assert_eq!(provenance.proof_class, ProofClass::ApplicationDeclaration);
-                assert_eq!(provenance.state, BindingState::Revoked);
-                assert_eq!(provenance.key, harness.binding(&declaration).unwrap().key);
-                let restored = restore_sealed_roundtrip(&harness.register);
-                assert_eq!(restored.membership_claim(target), Some(provenance));
             }
         }
     }

@@ -275,7 +275,6 @@ impl IdentityRegister {
                 });
             }
             let source_bindings = self.live_bindings_of(&source.membership_id);
-            let declaration = self.membership_claim(&source.membership_id).cloned();
             self.transition_membership(
                 cap,
                 &source.membership_id,
@@ -386,18 +385,6 @@ impl IdentityRegister {
                     });
                 }
             }
-            if let Some(declaration) = declaration
-                && self.membership_claim(&target).is_none()
-            {
-                self.attach_binding(
-                    cap,
-                    &target,
-                    declaration.key,
-                    ProofClass::ApplicationDeclaration,
-                    BindingCause::MergeRebind,
-                    BindingState::Revoked,
-                )?;
-            }
         }
 
         // Both person epochs validated before either person is touched.
@@ -437,6 +424,7 @@ impl IdentityRegister {
             bindings,
             split_repaired_by: None,
         };
+        self.indexes.record_merge(&record);
         self.merges.insert(case.clone(), record.clone());
         self.append(
             cap,
@@ -604,6 +592,14 @@ impl IdentityRegister {
                         MembershipState::Provisional,
                         CreationRoute::GovernedMigration,
                     )?;
+                    // A declaration follows the relation's recorded origin, not the person
+                    // mistakenly selected by the merge. No account-bearing binding is copied.
+                    let predecessor = if self.membership_claim(&merged.origin_membership).is_some()
+                    {
+                        merged.origin_membership.clone()
+                    } else {
+                        predecessor
+                    };
                     if let Some(record) = self.memberships.get_mut(&restored) {
                         record.predecessor = Some(predecessor);
                     }
