@@ -643,6 +643,7 @@ impl RegisterParts {
             self.memberships.values(),
             self.bindings.values(),
             self.recovery_codes.values(),
+            self.merges.values(),
         );
         Ok(IdentityRegister {
             operator: self.operator,
