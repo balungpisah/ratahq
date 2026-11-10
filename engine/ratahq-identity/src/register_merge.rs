@@ -275,6 +275,7 @@ impl IdentityRegister {
                 });
             }
             let source_bindings = self.live_bindings_of(&source.membership_id);
+            let declaration = self.membership_claim(&source.membership_id).cloned();
             self.transition_membership(
                 cap,
                 &source.membership_id,
@@ -384,6 +385,18 @@ impl IdentityRegister {
                         outcome: MergeBindingOutcome::Quarantined,
                     });
                 }
+            }
+            if let Some(declaration) = declaration
+                && self.membership_claim(&target).is_none()
+            {
+                self.attach_binding(
+                    cap,
+                    &target,
+                    declaration.key,
+                    ProofClass::ApplicationDeclaration,
+                    BindingCause::MergeRebind,
+                    BindingState::Revoked,
+                )?;
             }
         }
 

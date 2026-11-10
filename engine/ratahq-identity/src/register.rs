@@ -1820,7 +1820,7 @@ impl IdentityRegister {
                 action: "link a binding",
             });
         }
-        self.preflight_attach(&reserved, &authenticated.key().canonical())?;
+        self.preflight_attach(&reserved, &authenticated.key().canonical(), true)?;
         Ok(reserved)
     }
 
@@ -2236,7 +2236,8 @@ impl IdentityRegister {
         state: BindingState,
     ) -> Result<BindingId, IdentityError> {
         let canonical = key.canonical();
-        let next_binding_epoch = self.preflight_attach(membership_id, &canonical)?;
+        let next_binding_epoch =
+            self.preflight_attach(membership_id, &canonical, state.holds_reservation())?;
         let ordinal = self.next_binding_ordinal;
         let next_ordinal = checked_advance(ordinal, "binding")?;
         let binding_id = BindingId::new(format!("bnd-{ordinal:012}"))?;
@@ -2270,7 +2271,9 @@ impl IdentityRegister {
         };
         self.indexes.record_binding(&record);
         self.bindings.insert(binding_id.clone(), record);
-        self.key_reservations.insert(canonical, binding_id.clone());
+        if state.holds_reservation() {
+            self.key_reservations.insert(canonical, binding_id.clone());
+        }
         self.append(
             cap,
             IdentityEventKind::BindingCreated {
@@ -2292,15 +2295,16 @@ impl IdentityRegister {
         Ok(binding_id)
     }
 
-    /// Every refusal [`Self::attach_binding`] can make, without writing: the key is free, the
+    /// Every refusal [`Self::attach_binding`] can make, without writing: a reserved key is free, the
     /// membership admits a new binding, and both counters and the journal can advance.
     /// Returns the membership's next binding epoch.
     fn preflight_attach(
         &self,
         membership_id: &MembershipId,
         canonical_key: &str,
+        reserves_key: bool,
     ) -> Result<u64, IdentityError> {
-        if self.key_reservations.contains_key(canonical_key) {
+        if reserves_key && self.key_reservations.contains_key(canonical_key) {
             return Err(IdentityError::BindingKeyReserved {
                 key: canonical_key.to_owned(),
             });

@@ -10,8 +10,9 @@ impl IdentityRegister {
         subject: SubjectId,
         participation_epoch: ParticipationEpochId,
     ) -> Result<CeremonyRecord, IdentityError> {
-        self.preflighted(|register| register.transact(|working| {
-            let tenant = working.owning_tenant(&cap.application)?;
+        self.preflighted(|register| {
+            register.transact(|working| {
+                let tenant = working.owning_tenant(&cap.application)?;
             if tenant != cap.tenant {
                 return Err(IdentityError::ApplicationTenantImmutable {
                     application: cap.application.to_string(),
@@ -21,30 +22,56 @@ impl IdentityRegister {
             }
             if cap.origin == EnrolmentOrigin::Workload {
                 let suffix = subject.as_str().strip_prefix("enr-").unwrap_or("");
-                if suffix.len() != 32 || !suffix.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) {
-                    return Err(IdentityError::InvalidIdentifier { field: "subject", reason: "workload enrolment requires enr- followed by 32 lowercase hexadecimal digits".to_owned() });
+                if suffix.len() != 32
+                    || !suffix.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                {
+                    return Err(IdentityError::InvalidIdentifier {
+                        field: "subject",
+                        reason: "workload enrolment requires enr- followed by 32 lowercase hexadecimal digits".to_owned(),
+                    });
                 }
             }
             let (provisioner, policy, adjudicator) = cap.ceremony_roles();
+            let account = ApplicationAccountRef::new(
+                cap.application.clone(),
+                AccountNamespace::new("local")?,
+                account_user.clone(),
+                NamespaceVersion::new("v1")?,
+            );
             if working.account_membership(&cap.application, &account_user).is_some() {
-                return Err(IdentityError::BindingKeyReserved { key: BindingKey::ApplicationAccount(ApplicationAccountRef::new(cap.application.clone(), AccountNamespace::new("local")?, account_user, NamespaceVersion::new("v1")?)).canonical() });
+                return Err(IdentityError::BindingKeyReserved {
+                    key: BindingKey::ApplicationAccount(account).canonical(),
+                });
             }
-            let account = ApplicationAccountRef::new(cap.application.clone(), AccountNamespace::new("local")?, account_user, NamespaceVersion::new("v1")?);
             let proof = match cap.origin {
                 EnrolmentOrigin::Operator => ProofClass::ApplicationCredential,
                 EnrolmentOrigin::Workload => ProofClass::ApplicationDeclaration,
             };
-            let authenticated = AuthenticatedPrincipal::from_account_login(account, cap.application.clone(), proof)?;
-            let record = working.run_create_or_bind(&provisioner, CreateOrBindRequest {
-                authenticated, application: cap.application.clone(), route: CreationRoute::DirectSignup,
-                branch: CeremonyBranch::CreateProvisionalPerson { subject: subject.clone(), participation_epoch },
-            })?;
+            let authenticated = AuthenticatedPrincipal::from_account_login(
+                account, cap.application.clone(), proof,
+            )?;
+            let record = working.run_create_or_bind(
+                &provisioner,
+                CreateOrBindRequest {
+                    authenticated,
+                    application: cap.application.clone(),
+                    route: CreationRoute::DirectSignup,
+                    branch: CeremonyBranch::CreateProvisionalPerson {
+                        subject: subject.clone(), participation_epoch,
+                    },
+                },
+            )?;
             working.activate_participation_epoch(&policy, &subject)?;
             working.canonicalize_person(&adjudicator, &subject, "duplicate-review-complete")?;
-            let membership = record.membership.as_ref().ok_or_else(|| IdentityError::NamespaceUnsupported { detail: "create-or-bind returned no membership for a created person".to_owned() })?;
-            working.transition_membership(&provisioner, membership, MembershipTransition::Activate, "provisioning-activated")?;
+            let membership = record.membership.as_ref().ok_or_else(|| IdentityError::NamespaceUnsupported {
+                detail: "create-or-bind returned no membership for a created person".to_owned(),
+            })?;
+            working.transition_membership(
+                &provisioner, membership, MembershipTransition::Activate, "provisioning-activated",
+            )?;
             Ok(record)
-        }))
+            })
+        })
     }
 
     pub fn account_membership(
@@ -151,6 +178,20 @@ mod tests {
             )
             .unwrap();
         let membership = record.membership.unwrap();
+        let declaration_events: Vec<_> = register
+            .events()
+            .iter()
+            .filter(|event| event.proof_class == Some(ProofClass::ApplicationDeclaration))
+            .collect();
+        assert!(!declaration_events.is_empty());
+        for event in declaration_events {
+            assert_eq!(event.actor.actor_ref.as_str(), TEST_ACTOR_REF);
+            assert!(
+                serde_json::to_string(event)
+                    .unwrap()
+                    .contains("\"application-declaration\"")
+            );
+        }
         assert_eq!(
             register
                 .account_membership(&application(APP_A), &user)
@@ -267,20 +308,130 @@ mod tests {
 
     #[test]
     fn enrolment_rolls_back_when_a_later_ceremony_step_exhausts_the_journal() {
+        for remaining in [5, 6, 7] {
+            let mut harness = register();
+            harness.register.next_sequence = u64::MAX - remaining;
+            let before = harness.register.clone();
+            let mut bytes_before = Vec::new();
+            before.write_snapshot(&mut bytes_before).unwrap();
+            assert_eq!(
+                harness
+                    .register
+                    .enrol_application_account(
+                        &capability(EnrolmentOrigin::Operator),
+                        ApplicationUserId::new("user-1").unwrap(),
+                        subject("alice"),
+                        epoch("epoch-1")
+                    )
+                    .unwrap_err(),
+                IdentityError::OrdinalCeilingReached {
+                    counter: "sequence"
+                }
+            );
+            assert_eq!(harness.register, before);
+            let mut bytes_after = Vec::new();
+            harness.register.write_snapshot(&mut bytes_after).unwrap();
+            assert_eq!(bytes_after, bytes_before);
+        }
+    }
+
+    #[test]
+    fn enrolment_refuses_an_unknown_application_with_the_exact_error() {
         let mut harness = register();
-        harness.register.next_sequence = u64::MAX - 4;
+        let capability = test_bootstrap().grant_enrolment(
+            TenantId::new(TENANT).unwrap(),
+            application("unknown-app"),
+            ActorRef::new(TEST_ACTOR_REF).unwrap(),
+            EnrolmentOrigin::Workload,
+        );
         let before = harness.register.clone();
-        assert!(
+        assert_eq!(
             harness
                 .register
                 .enrol_application_account(
-                    &capability(EnrolmentOrigin::Operator),
+                    &capability,
                     ApplicationUserId::new("user-1").unwrap(),
-                    subject("alice"),
+                    subject("enr-0123456789abcdef0123456789abcdef"),
                     epoch("epoch-1")
                 )
-                .is_err()
+                .unwrap_err(),
+            IdentityError::ApplicationNotRegistered {
+                application: "unknown-app".to_owned()
+            }
         );
         assert_eq!(harness.register, before);
+    }
+
+    #[test]
+    fn merge_preserves_omitted_and_unlinked_declaration_provenance_after_restore() {
+        for existing_target in [false, true] {
+            for unlinked in [false, true] {
+                let mut harness = register();
+                settled_person(&mut harness, "alice", APP_B, "alice-user");
+                if existing_target {
+                    harness
+                        .join_existing("alice", APP_A, "alice-other")
+                        .unwrap();
+                }
+                let duplicate = subject("enr-0123456789abcdef0123456789abcdef");
+                let record = harness
+                    .register
+                    .enrol_application_account(
+                        &capability(EnrolmentOrigin::Workload),
+                        ApplicationUserId::new("declared-user").unwrap(),
+                        duplicate.clone(),
+                        epoch("epoch-declared"),
+                    )
+                    .unwrap();
+                let source = record.membership.unwrap();
+                let declaration = harness
+                    .membership_claim(&source)
+                    .unwrap()
+                    .binding_id
+                    .clone();
+                if unlinked {
+                    harness.register.unlink_as(&declaration).unwrap();
+                }
+                harness
+                    .open_resolution_case(
+                        &adjudicator(),
+                        &duplicate,
+                        case("case-declaration"),
+                        DuplicateRiskDecision::SuspectedDuplicate,
+                        "identity-resolution-case-opened",
+                    )
+                    .unwrap();
+                let merged = harness
+                    .merge_persons(
+                        &adjudicator(),
+                        MergeAuthorization {
+                            case: case("case-declaration"),
+                            continuing: subject("alice"),
+                            duplicate,
+                            rebind: BTreeSet::new(),
+                        },
+                    )
+                    .unwrap();
+                let target = merged
+                    .memberships
+                    .iter()
+                    .find_map(|entry| match &entry.outcome {
+                        MergeMembershipOutcome::SupersededIntoExisting {
+                            continuing_membership,
+                        } => Some(continuing_membership),
+                        MergeMembershipOutcome::SupersededWithSuccessor {
+                            successor_membership,
+                        } => Some(successor_membership),
+                        _ => None,
+                    })
+                    .unwrap();
+                let provenance = harness.membership_claim(target).unwrap();
+                assert_eq!(provenance.proof_class, ProofClass::ApplicationDeclaration);
+                assert_eq!(provenance.state, BindingState::Revoked);
+                assert_eq!(provenance.key, harness.binding(&declaration).unwrap().key);
+                let restored = restore_sealed_roundtrip(&harness.register);
+                assert_eq!(restored.membership_claim(target), Some(provenance));
+            }
+        }
     }
 }
