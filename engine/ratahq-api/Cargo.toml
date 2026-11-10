@@ -48,6 +48,8 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "signal", "sync", "time"] }
 
 [dev-dependencies]
+# Test builds run the R8 phase 3 authority-row shadow oracle after every commit.
+ratahq-service = { path = "../ratahq-service", features = ["authority-shadow-oracle"] }
 num-rational.workspace = true
 # DEV/TEST ONLY local OpenID provider for subject-login tests; never a normal dependency.
 ratahq-test-idp = { path = "../ratahq-test-idp" }

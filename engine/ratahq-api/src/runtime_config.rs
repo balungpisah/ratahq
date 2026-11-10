@@ -178,6 +178,10 @@ pub(crate) struct CustodyBundle {
     /// Absent together with `evidence`, the served evidence boundary is disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) evidence_master: Option<String>,
+    /// 64-hex authority-row integrity secret. `ratahq-api init` writes it; a bundle without it
+    /// predates R8 phase 3 and runs the in-process row shadow under a process-local key.
+    #[serde(default)]
+    pub(crate) authority_integrity: Option<String>,
 }
 
 /// Evidence custody: one service-held attestation secret plus per-tenant signing seeds for
@@ -520,6 +524,11 @@ fn load(config_path: &Path, database_url: String) -> Result<LoadedRuntime, Runti
                 state_binding: decode_secret(&custody.state_binding, "state binding")?,
                 registry_snapshot: decode_secret(&custody.registry_snapshot, "registry snapshot")?,
                 evidence: evidence_custody,
+                authority_integrity: custody
+                    .authority_integrity
+                    .as_deref()
+                    .map(|hex| decode_secret(hex, "authority integrity"))
+                    .transpose()?,
             },
             contextual_evidence: config.contextual_evidence,
         },
@@ -691,6 +700,7 @@ fn secret_error(label: &'static str) -> RuntimeConfigError {
         "evidence attestation" => RuntimeConfigError::new("evidence attestation key is invalid"),
         "evidence governor seed" => RuntimeConfigError::new("evidence governor seed is invalid"),
         "evidence master" => RuntimeConfigError::new("evidence master secret is invalid"),
+        "authority integrity" => RuntimeConfigError::new("authority integrity key is invalid"),
         _ => RuntimeConfigError::new("custody secret is invalid"),
     }
 }

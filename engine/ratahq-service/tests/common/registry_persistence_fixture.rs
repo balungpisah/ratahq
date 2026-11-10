@@ -65,6 +65,7 @@ pub fn config() -> ServiceConfig {
             state_binding: [5u8; 32],
             registry_snapshot: [6u8; 32],
             evidence: service_api::EvidenceCustodyMaterial::default(),
+            authority_integrity: Some([0xa1; 32]),
         },
         contextual_evidence: service_api::ContextualEvidenceCatalog::default(),
     }

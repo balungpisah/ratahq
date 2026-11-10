@@ -943,14 +943,32 @@ impl RataHqService {
     /// The persistence wrapper stages through [`Self::stage_command_on_checkpoint`] whenever it
     /// holds the sealed state live memory was decoded from, and falls back to this method
     /// otherwise (a restored snapshot that does not reseal byte-identically).
+    ///
+    /// Live memory is reinstalled by decode, so the command's change set for the authority-row
+    /// shadow is taken here, from the working copies against the pre-command components.
     pub(crate) fn stage_command<Outcome>(
         &mut self,
         current_revision: ratahq_store::SnapshotRevision,
         candidate_revision: ratahq_store::SnapshotRevision,
         command: impl FnOnce(&mut Self) -> Result<Outcome, ServiceError>,
-    ) -> Result<(Outcome, SealedServiceState, Option<PendingOperation>), ServiceError> {
+    ) -> Result<
+        (
+            Outcome,
+            SealedServiceState,
+            Option<PendingOperation>,
+            crate::authority_rows::ShadowInput,
+        ),
+        ServiceError,
+    > {
         let checkpoint = self.seal(current_revision)?;
         self.pending_operation = None;
+        self.dirty = ComponentTracker::default();
+        let before = LiveComponents {
+            identity: Some(Arc::clone(&self.core.identity)),
+            registry: Some(Arc::clone(&self.core.registry)),
+            client_auth: Some(Arc::clone(&self.core.client_auth)),
+            owner_grants: Some(Arc::clone(&self.core.owner_grants)),
+        };
         let expected_record_count = self.core.client_auth.contribution_record_count();
         let genesis_before = self.core.registry.genesis_disposition().cloned();
 
@@ -990,8 +1008,50 @@ impl RataHqService {
                 });
             }
         };
+        let shadow = match self.take_reference_changes(&before) {
+            Ok(shadow) => shadow,
+            Err(error) => {
+                self.reinstall_checkpoint(&checkpoint, current_revision)?;
+                return Err(error);
+            }
+        };
         self.reinstall_checkpoint(&checkpoint, current_revision)?;
-        Ok((outcome, candidate, pending_operation))
+        Ok((outcome, candidate, pending_operation, shadow))
+    }
+
+    /// The reference path's change set: every touched live component against its pre-command
+    /// `Arc` in `before`.
+    fn take_reference_changes(
+        &mut self,
+        before: &LiveComponents,
+    ) -> Result<crate::authority_rows::ShadowInput, ServiceError> {
+        let (Some(identity), Some(registry), Some(client_auth), Some(owner_grants)) = (
+            before.identity.as_deref(),
+            before.registry.as_deref(),
+            before.client_auth.as_deref(),
+            before.owner_grants.as_deref(),
+        ) else {
+            return Err(ServiceError::PersistenceFailed {
+                detail: "the reference staging path lost a pre-command component".to_owned(),
+            });
+        };
+        let dirty = self.dirty;
+        let scalars = self.core.client_auth.head_scalars();
+        let changes = crate::authority_rows::take_changes(
+            &crate::authority_rows::ComponentBases {
+                identity,
+                registry,
+                client_auth,
+                owner_grants,
+            },
+            crate::authority_rows::WorkingComponents {
+                identity: dirty.identity.then_some(&mut self.core.identity),
+                registry: dirty.registry.then_some(&mut self.core.registry),
+                client_auth: dirty.client_auth.then_some(&mut self.core.client_auth),
+                owner_grants: dirty.owner_grants.then_some(&mut self.core.owner_grants),
+            },
+        )?;
+        Ok(crate::authority_rows::ShadowInput { changes, scalars })
     }
 
     /// Stage one command exactly as [`Self::stage_command`] does, without re-sealing or
@@ -1654,6 +1714,7 @@ mod tests {
                 state_binding,
                 registry_snapshot: [6u8; 32],
                 evidence: crate::EvidenceCustodyMaterial::default(),
+                authority_integrity: Some([0xa1; 32]),
             },
             contextual_evidence: crate::ContextualEvidenceCatalog::default(),
         }
@@ -2220,5 +2281,17 @@ impl ReadCore {
     /// Read-only view of the tenant and application registry.
     pub fn registry(&self) -> &ApplicationRegistry {
         &self.registry
+    }
+
+    /// Shadow oracle only: whether the legacy seal of the live components fails to decode, so
+    /// a restart from the composite would refuse this state too.
+    #[cfg(any(test, feature = "authority-shadow-oracle"))]
+    pub(crate) fn legacy_round_trip_refuses(
+        &self,
+        revision: ratahq_store::SnapshotRevision,
+    ) -> bool {
+        self.seal(revision)
+            .and_then(|sealed| VerifiedComposite::decode(&self.custody, &sealed))
+            .is_err()
     }
 }

@@ -364,10 +364,11 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
             replay_horizon_seconds: 24 * 60 * 60 + 60,
             max_assertion_replays: 10_000,
             max_tokens: 1_024,
-            max_live_assertions_per_client:
-                ratahq_service::client_auth::DEFAULT_MAX_LIVE_ASSERTIONS_PER_CLIENT,
-            max_live_tokens_per_client:
-                ratahq_service::client_auth::DEFAULT_MAX_LIVE_TOKENS_PER_CLIENT,
+            // Until authority rows are the persisted authority
+            // (docs/plans/2026-11-10-authority-rows-design.md, phase 6) the global guards
+            // above still bound every client together, so one client gets an eighth of them.
+            max_live_assertions_per_client: 128,
+            max_live_tokens_per_client: 128,
         },
     };
 
@@ -380,7 +381,8 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
         evidence_attestation,
         evidence_governor_seed,
         evidence_master,
-    ] = random_distinct_secrets::<8>()?;
+        authority_integrity,
+    ] = random_distinct_secrets::<9>()?;
     let custody = CustodyBundle {
         identity_snapshot: hex::encode(&identity_snapshot),
         history_cursor_secret: hex::encode(&history_cursor_secret),
@@ -395,6 +397,7 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
             }],
         }),
         evidence_master: Some(hex::encode(&evidence_master)),
+        authority_integrity: Some(hex::encode(&authority_integrity)),
     };
     let genesis_bytes = json_bytes(&genesis_plan)?;
     let mut management_bootstrap = ManagementBootstrap::from(&initial_authority);

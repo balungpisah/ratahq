@@ -24,7 +24,15 @@ sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync"] }
+[features]
+# TEST HOOK ONLY (R8 phase 3): after every installed commit, load the authority-row shadow back
+# through the component loaders and the integrity checks and panic on any divergence. Integration
+# test builds enable it through the self dev-dependency below; never enabled in a release graph
+# (scripts/security/check_release_features.py).
+authority-shadow-oracle = []
+
 [dev-dependencies]
+ratahq-service = { path = ".", features = ["authority-shadow-oracle"] }
 # Test-only subject-capability forging for setups that need a person-mediated state (for
 # example recovery-held) without a login. Never a normal dependency feature.
 ratahq-identity = { workspace = true, features = ["test-support"] }

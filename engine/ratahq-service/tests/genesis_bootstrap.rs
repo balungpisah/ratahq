@@ -59,6 +59,7 @@ fn config_approving(plan: &GenesisRegistryPlan, attempt: &AttemptId) -> ServiceC
             state_binding: [5; 32],
             registry_snapshot: [6; 32],
             evidence: ratahq_service::EvidenceCustodyMaterial::default(),
+            authority_integrity: Some([0xa1; 32]),
         },
         contextual_evidence: ratahq_service::ContextualEvidenceCatalog::default(),
     }

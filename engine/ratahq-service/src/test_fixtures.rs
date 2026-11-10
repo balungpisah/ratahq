@@ -133,6 +133,7 @@ pub(crate) fn config() -> ServiceConfig {
             state_binding: [5; 32],
             registry_snapshot: [6; 32],
             evidence: crate::EvidenceCustodyMaterial::default(),
+            authority_integrity: Some([0xa1; 32]),
         },
         contextual_evidence: crate::ContextualEvidenceCatalog::default(),
     }
