@@ -904,6 +904,8 @@ def http_caddy_contract() -> None:
             ("POST", "/api/v1/token", b"{}"),
             ("GET", "/api/v1/subject/logout", None),
             ("POST", "/api/v1/subject/session", b"{}"),
+            ("POST", "/api/v1/memberships", b"{}"),
+            ("GET", "/api/v1/memberships/00112233445566778899aabbccddeeff", None),
             ("POST", "/api/v1/memberships/x/invitations", b"{}"),
             ("POST", "/api/v1/management/identity/applications/x/provider-routes", b"{}"),
             ("GET", "/operator", None),

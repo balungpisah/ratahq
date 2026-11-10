@@ -19,6 +19,8 @@ use std::{
 const MAX_INPUT_BYTES: u64 = 4 * 1024 * 1024;
 
 const USAGE: &str = r#"usage:
+  ratahq-consumer enrol-member --base-url <origin> --credential <file> --account-ref <id> [--idempotency-key <key>]
+  ratahq-consumer get-membership --base-url <origin> --credential <file> --membership-handle <handle>
   ratahq-consumer key generate --client-id <id> --key-id <id> --output <file>
   ratahq-consumer key public --credential <file>
   ratahq-consumer onboard --base-url <origin> --credential <file> --application-id <id> [--idempotency-key <key>] [--prepared-request <file>]
@@ -193,6 +195,17 @@ async fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, Strin
                     .map_err(|e| e.to_string())
             }
         }
+        Command::EnrolMember => client(&flags, credential()?)?
+            .enrol_member(
+                req(&flags, "account-ref")?,
+                flags.get("idempotency-key").map(String::as_str),
+            )
+            .await
+            .map_err(|e| e.to_string()),
+        Command::GetMembership => client(&flags, credential()?)?
+            .get_membership(req(&flags, "membership-handle")?)
+            .await
+            .map_err(|e| e.to_string()),
         Command::SubmitEvidenceRecord | Command::SubmitEvidenceTransition => {
             let unsigned = read_json_input(&flags, stdin)?;
             let client = client(&flags, credential()?)?;
@@ -450,6 +463,26 @@ mod tests {
         assert!(out.is_empty());
         assert!(String::from_utf8(err).unwrap().contains("usage"));
     }
+
+    #[test]
+    fn membership_commands_require_their_public_coordinates() {
+        for (command, expected_flag) in [
+            ("enrol-member", "--account-ref"),
+            ("get-membership", "--membership-handle"),
+        ] {
+            let (code, out, err) = run_args(&[
+                command,
+                "--base-url",
+                "http://127.0.0.1:1",
+                "--credential",
+                "missing.json",
+            ]);
+            assert_eq!(code, 2, "{command}: {err}");
+            assert!(out.is_empty(), "{command}");
+            assert!(err.contains(expected_flag), "{command}: {err}");
+        }
+    }
+
     #[test]
     fn key_generate_prints_public_material_only() {
         let path = std::env::temp_dir().join(format!("ratahq-cli-key-{}.json", std::process::id()));

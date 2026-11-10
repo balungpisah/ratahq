@@ -76,6 +76,19 @@ pub(crate) fn evidence_platform_handle_url(origin: &Url) -> Result<Url, Error> {
     api_url(origin, "api/v1/evidence/platform-handle")
 }
 
+pub(crate) fn membership_enrolment_url(origin: &Url) -> Result<Url, Error> {
+    api_url(origin, "api/v1/memberships")
+}
+
+pub(crate) fn trust_opinion_url(origin: &Url) -> Result<Url, Error> {
+    api_url(origin, "api/v1/passport/trust-opinion")
+}
+
+pub(crate) fn membership_url(origin: &Url, handle: &str) -> Result<Url, Error> {
+    crate::validate::validate_membership_handle(handle)?;
+    api_url_with_segments(origin, "api/v1/memberships/", &[handle])
+}
+
 pub(crate) fn contribution_dispute_url(origin: &Url, claim_id: &str) -> Result<Url, Error> {
     validate_claim_identifier(claim_id)?;
     api_url_with_segments(

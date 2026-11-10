@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:membership-enrol-request",
+  "description": "Enroll one account of the authenticated workload's application. The account_ref is an application-local stable identifier, not personal data; application and tenant coordinates come from the credential.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["account_ref"],
+  "properties": {
+    "account_ref": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "x-maxUtf8Bytes": 128,
+      "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$",
+      "description": "Stable application-local account identifier: ASCII letters, digits, dot, underscore, or hyphen; starts and ends with a letter or digit; at most 128 bytes. Do not send an email address, phone number, display name, or access token."
+    }
+  }
+}

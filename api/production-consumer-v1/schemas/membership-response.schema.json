@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:membership-response",
+  "description": "One membership admitted to the calling application's own workload. Unknown, foreign, and platform handles are refused alike. Step A always reports state unclaimed, independently of lifecycle.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["result"],
+  "properties": {
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["membership_handle", "state", "lifecycle"],
+      "properties": {
+        "membership_handle": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+        "state": {"type": "string", "enum": ["unclaimed"]},
+        "lifecycle": {
+          "type": "string",
+          "enum": ["provisional", "active", "restricted", "suspended", "leaving", "terminated", "superseded", "tombstoned"]
+        }
+      }
+    }
+  }
+}

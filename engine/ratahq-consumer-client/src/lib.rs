@@ -37,8 +37,8 @@ pub use transport::{
 };
 pub use validate::{
     PassportQuery, normalize_consumer_history_query, validate_consumer_identifier,
-    validate_idempotency_key, validate_origin, validate_supplied_assertion,
-    validate_token_audience_for,
+    validate_idempotency_key, validate_membership_account_ref, validate_membership_handle,
+    validate_origin, validate_supplied_assertion, validate_token_audience_for,
 };
 
 #[cfg(test)]
@@ -70,6 +70,10 @@ pub enum Error {
     InvalidProjectionBinding,
     #[error("invalid client id")]
     InvalidClientId,
+    #[error("invalid membership account reference")]
+    InvalidMembershipAccountRef,
+    #[error("invalid membership handle: expected 32 lowercase hexadecimal characters")]
+    InvalidMembershipHandle,
     #[error("invalid passport page limit: expected a value from 1 through 200")]
     InvalidPassportLimit,
     #[error("invalid passport source applications: expected up to 8 canonical application ids")]
@@ -218,9 +222,12 @@ mod tests {
                 })
                 .unwrap_or(0);
             if bytes.len() >= header_end + 4 + content_length {
-                let body =
+                let body = if content_length == 0 {
+                    Value::Null
+                } else {
                     serde_json::from_slice(&bytes[header_end + 4..header_end + 4 + content_length])
-                        .unwrap();
+                        .unwrap()
+                };
                 return (headers, body);
             }
         }
@@ -747,6 +754,14 @@ mod tests {
             Err(Error::InvalidApplicationId)
         ));
         assert!(matches!(
+            client.enrol_member("bad/account", None).await,
+            Err(Error::InvalidMembershipAccountRef)
+        ));
+        assert!(matches!(
+            client.get_membership(&"A".repeat(32)).await,
+            Err(Error::InvalidMembershipHandle)
+        ));
+        assert!(matches!(
             client
                 .submit_typed_claim(
                     &json!({}),
@@ -1100,6 +1115,139 @@ mod tests {
             .unwrap();
         assert_eq!(result["result"]["operation_id"], "test-operation");
         server.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn membership_client_uses_the_workload_routes_and_header_idempotency() {
+        const HANDLE: &str = "00112233445566778899aabbccddeeff";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (token_stream, _) = listener.accept().unwrap();
+            let (token_headers, token_body) = read_request(&token_stream);
+            assert!(token_headers.starts_with("POST /api/v1/token HTTP/1.1"));
+            assert_eq!(token_body["client_id"], "client-membership");
+            respond(
+                token_stream,
+                "200 OK",
+                json!({
+                    "access_token":"rt1_membership_token",
+                    "token_type":"Bearer",
+                    "expires_at":now().unwrap() + 600,
+                    "scope":["trust-submit"]
+                }),
+            );
+
+            let (enrol_stream, _) = listener.accept().unwrap();
+            let (enrol_headers, enrol_body) = read_request(&enrol_stream);
+            assert!(enrol_headers.starts_with("POST /api/v1/memberships HTTP/1.1"));
+            let normalized = enrol_headers.to_ascii_lowercase();
+            assert!(normalized.contains("authorization: bearer rt1_membership_token\r\n"));
+            assert!(normalized.contains("idempotency-key: membership_key_0000000001\r\n"));
+            assert_eq!(enrol_body, json!({"account_ref":"member-042"}));
+            respond(
+                enrol_stream,
+                "200 OK",
+                json!({
+                    "result": {
+                        "membership_handle": HANDLE,
+                        "state": "unclaimed",
+                        "created": true
+                    }
+                }),
+            );
+
+            let (read_stream, _) = listener.accept().unwrap();
+            let (read_headers, read_body) = read_request(&read_stream);
+            assert!(
+                read_headers.starts_with(&format!("GET /api/v1/memberships/{HANDLE} HTTP/1.1"))
+            );
+            let normalized = read_headers.to_ascii_lowercase();
+            assert!(normalized.contains("authorization: bearer rt1_membership_token\r\n"));
+            assert!(!normalized.contains("idempotency-key:"));
+            assert_eq!(read_body, json!(null));
+            respond(
+                read_stream,
+                "200 OK",
+                json!({
+                    "result": {
+                        "membership_handle": HANDLE,
+                        "state": "unclaimed",
+                        "lifecycle": "active"
+                    }
+                }),
+            );
+        });
+
+        let client = ConsumerClient::new(
+            &format!("http://{address}"),
+            None,
+            Credential::generate("client-membership", "key-membership").unwrap(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let enrolled = client
+            .enrol_member("member-042", Some("membership_key_0000000001"))
+            .await
+            .unwrap();
+        assert_eq!(enrolled["result"]["membership_handle"], HANDLE);
+        assert_eq!(enrolled["result"]["state"], "unclaimed");
+        let member = client.get_membership(HANDLE).await.unwrap();
+        assert_eq!(member["result"]["lifecycle"], "active");
+        server.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn trust_opinion_helpers_post_reads_without_idempotency() {
+        for supplied_assertion in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let body = json!({"subject":"00112233445566778899aabbccddeeff", "view":"community"});
+            let expected = body.clone();
+            let server = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let (headers, _) = read_request(&stream);
+                assert!(headers.starts_with("POST /api/v1/token HTTP/1.1"));
+                respond(stream, "200 OK", token_body("rt_trust_read", 600));
+                let (stream, _) = listener.accept().unwrap();
+                let (headers, received) = read_request(&stream);
+                assert!(headers.starts_with("POST /api/v1/passport/trust-opinion HTTP/1.1"));
+                let headers = headers.to_ascii_lowercase();
+                assert!(headers.contains("authorization: bearer rt_trust_read\r\n"));
+                assert!(!headers.contains("idempotency-key:"));
+                assert_eq!(received, expected);
+                respond(
+                    stream,
+                    "200 OK",
+                    json!({"result":{"abstentions":["no-platform-attestation"]}}),
+                );
+            });
+            let origin = format!("http://{address}");
+            let response = if supplied_assertion {
+                AssertionBearer::new(&origin, Duration::from_secs(5))
+                    .unwrap()
+                    .get_trust_opinion("client-trust", "header.claims.signature", &body)
+                    .await
+                    .unwrap()
+            } else {
+                ConsumerClient::new(
+                    &origin,
+                    None,
+                    Credential::generate("client-trust", "key-trust").unwrap(),
+                    Duration::from_secs(5),
+                )
+                .unwrap()
+                .get_trust_opinion(&body)
+                .await
+                .unwrap()
+            };
+            assert_eq!(
+                response["result"]["abstentions"][0],
+                "no-platform-attestation"
+            );
+            assert!(response["result"].get("value").is_none());
+            server.join().unwrap();
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -47,6 +47,8 @@ expected_methods = {
     "/evidence/records": "post",
     "/evidence/transitions": "post",
     "/evidence/platform-handle": "get",
+    "/memberships": "post",
+    "/memberships/{handle}": "get",
     "/contribution/claims/{claim_id}/dispute-state": "get",
     "/registration-requests": "post",
     "/management/registration-requests": "get",
