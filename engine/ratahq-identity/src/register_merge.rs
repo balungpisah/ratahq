@@ -424,6 +424,7 @@ impl IdentityRegister {
             bindings,
             split_repaired_by: None,
         };
+        self.indexes.record_merge(&record);
         self.merges.insert(case.clone(), record.clone());
         self.append(
             cap,
@@ -591,6 +592,14 @@ impl IdentityRegister {
                         MembershipState::Provisional,
                         CreationRoute::GovernedMigration,
                     )?;
+                    // A declaration follows the relation's recorded origin, not the person
+                    // mistakenly selected by the merge. No account-bearing binding is copied.
+                    let predecessor = if self.membership_claim(&merged.origin_membership).is_some()
+                    {
+                        merged.origin_membership.clone()
+                    } else {
+                        predecessor
+                    };
                     if let Some(record) = self.memberships.get_mut(&restored) {
                         record.predecessor = Some(predecessor);
                     }

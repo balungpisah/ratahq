@@ -13,12 +13,25 @@ use crate::{
         send_post, send_public_post, write_key,
     },
     validate::{
-        validate_caller, validate_history_filter, validate_origin, validate_status_challenge_body,
+        validate_caller, validate_history_filter, validate_membership_account_ref,
+        validate_membership_handle, validate_origin, validate_status_challenge_body,
         validate_status_check_body,
     },
 };
 
 impl AssertionBearer {
+    /// Exchange one supplied assertion and read a live trust opinion without an idempotency header.
+    pub async fn get_trust_opinion(
+        &self,
+        client_id: &str,
+        assertion: &str,
+        body: &Value,
+    ) -> Result<Value, Error> {
+        let url = endpoints::trust_opinion_url(&self.origin)?;
+        self.post_once(client_id, assertion, &url, body, PostHeaders::default())
+            .await
+    }
+
     pub fn new(origin: &str, timeout: Duration) -> Result<Self, Error> {
         let origin = validate_origin(origin)?;
         let http = build_http_client(timeout)?;
@@ -90,6 +103,43 @@ impl AssertionBearer {
             },
         )
         .await
+    }
+
+    /// Enrol one stable account reference with the supplied workload assertion.
+    pub async fn enrol_member(
+        &self,
+        client_id: &str,
+        assertion: &str,
+        account_ref: &str,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        validate_membership_account_ref(account_ref)?;
+        let url = endpoints::membership_enrolment_url(&self.origin)?;
+        let key = write_key(idempotency)?;
+        self.post_once(
+            client_id,
+            assertion,
+            &url,
+            &serde_json::json!({"account_ref": account_ref}),
+            PostHeaders {
+                idempotency_key: Some(&key),
+                expected_epoch: None,
+                owner_presentation_grant_id: None,
+            },
+        )
+        .await
+    }
+
+    /// Read one membership in the authenticated workload's own application.
+    pub async fn get_membership(
+        &self,
+        client_id: &str,
+        assertion: &str,
+        handle: &str,
+    ) -> Result<Value, Error> {
+        validate_membership_handle(handle)?;
+        let url = endpoints::membership_url(&self.origin, handle)?;
+        self.get_once(client_id, assertion, &url).await
     }
 
     /// Submit an evidence record signed where the seed lives (see

@@ -209,7 +209,9 @@ pub mod register;
 pub mod snapshot;
 pub mod subject;
 
-pub use capability::{ConstitutionalBootstrap, RoleCapability};
+pub use capability::{
+    ConstitutionalBootstrap, EnrolmentCapability, EnrolmentOrigin, RoleCapability,
+};
 pub use domain::{
     AccountNamespace, ActorRef, ApplicationAccountRef, ApplicationId, ApplicationRole,
     ApplicationUserId, AuthenticatedPrincipal, BindingId, BindingKey, ExternalPrincipalRef,

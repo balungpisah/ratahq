@@ -34,6 +34,17 @@ closed error registry, `GETTING-STARTED.md` for the onboarding ceremony.
     cacertfile: "edge-root.crt"
   )
 
+{:ok, member} =
+  RatahqConsumer.Session.enrol_member(session, "member-042",
+    idempotency_key: RatahqConsumer.Session.idempotency_key()
+  )
+
+{:ok, member_state} =
+  RatahqConsumer.Session.membership(session, member["result"]["membership_handle"])
+
+subject = member["result"]["membership_handle"]
+
+# With provisioned presentation bindings:
 {:ok, page} =
   RatahqConsumer.Session.projection(session, subject, [
     owner_presentation_grant_id: grant_id,
@@ -71,14 +82,23 @@ verifying_key = RatahqConsumer.Credentials.verifying_key(creds)   # hand to onbo
 :ok = RatahqConsumer.Credentials.save(creds, "consumer.json")    # 0600, never overwrites
 ```
 
-Send `verifying_key` to the authority operator with your `application_id`.
-Provisioning comes back as a `bootstrap-summary.json` (handle, context_ref,
-owner-presentation-grant, expected epoch) — the same file the workbench accepts.
+Send `verifying_key` to the authority operator with your `application_id`. Provisioning comes
+back as a `bootstrap-summary.json` (grant, expected epoch, context ref and demo bindings) — the
+same file the workbench accepts. The membership handle itself comes from operator provisioning
+or `Session.enrol_member/3` and is not in that summary.
 
-
-`subject` is the active, application-scoped membership handle supplied by trusted operator
-provisioning: 32 lowercase hexadecimal characters, not a canonical person ID. Workload
-credentials do not create identities or establish human consent.
+`Session.enrol_member/3` accepts a stable application-local `account_ref`, returns its
+application-scoped membership handle, and always reports `state: "unclaimed"` in this step. The
+same reference returns the current non-terminal membership's handle, including after its
+declaration binding is unlinked. Governed merge/split may change the current membership. A login
+through the application's own provider does not claim it or
+enable cross-application use. `Session.membership/2` (also `Session.get_membership/2`) reads the membership's current lifecycle
+for the caller's application. `Session.get_trust_opinion/2` posts the contract's JSON request to
+`/api/v1/passport/trust-opinion` as a read, without an idempotency key; inspect abstentions before
+using any values. A membership handle has 32 lowercase hexadecimal characters and
+is not a canonical person ID. Workload credentials do not establish human consent.
+Historical declared accounts remain reserved after departure or an ambiguous split; if no current
+membership resolves, workload enrolment cannot create a replacement in this step.
 
 For explicitly authorized cross-application selection, pass `sources: ["source-application"]`
 alongside `limit` in the projection options. Every source application must first register its

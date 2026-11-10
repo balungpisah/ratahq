@@ -9,6 +9,13 @@ use crate::{
 };
 
 impl ConsumerClient {
+    /// Read a live trust opinion. The JSON body carries the passport presentation bindings;
+    /// this read sends no Idempotency-Key and preserves abstentions and absent values.
+    pub async fn get_trust_opinion(&self, body: &Value) -> Result<Value, Error> {
+        let url = endpoints::trust_opinion_url(&self.origin)?;
+        self.post_read_url(&url, body).await
+    }
+
     pub async fn submit_typed_claim(
         &self,
         body: &Value,
@@ -49,6 +56,32 @@ impl ConsumerClient {
             None,
         )
         .await
+    }
+
+    /// Enrol one stable account reference from this application's workload.
+    /// The service returns the application-scoped membership handle; `account_ref`
+    /// is sent only in the JSON body and idempotency stays in its header.
+    pub async fn enrol_member(
+        &self,
+        account_ref: &str,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        crate::validate::validate_membership_account_ref(account_ref)?;
+        let url = endpoints::membership_enrolment_url(&self.origin)?;
+        self.post_url(
+            &url,
+            &serde_json::json!({"account_ref": account_ref}),
+            idempotency,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Read one membership in the authenticated workload's own application.
+    pub async fn get_membership(&self, handle: &str) -> Result<Value, Error> {
+        let url = endpoints::membership_url(&self.origin, handle)?;
+        self.get_with_retry(&url).await
     }
 
     /// Sign one evidence record with this client's credential and submit it. `unsigned` is

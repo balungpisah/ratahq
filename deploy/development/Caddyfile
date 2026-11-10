@@ -160,6 +160,23 @@
 		reverse_proxy ratahq:8791
 	}
 
+	# Workloads enrol and inspect only their own application's memberships.
+	@membership_enrolment {
+		method POST
+		path /api/v1/memberships
+	}
+	handle @membership_enrolment {
+		reverse_proxy ratahq:8791
+	}
+
+	@membership_read {
+		method GET
+		path_regexp membership_read ^/api/v1/memberships/[^/]+$
+	}
+	handle @membership_read {
+		reverse_proxy ratahq:8791
+	}
+
 	# First-binding invitations: the application's own workload credential (owner decision 1).
 	@membership_invitation {
 		method POST

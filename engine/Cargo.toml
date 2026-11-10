@@ -23,6 +23,11 @@ members = [
 edition = "2024"
 publish = false
 
+# LLVM shipped with Rust 1.97.1 can produce misaligned Mach-O string tables when
+# stripping proc-macros on macOS 27 (rust-lang/rust#157750).
+[profile.dev.build-override]
+strip = "none"
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 # Opt-in profiling and projection-parity integration-test builds.

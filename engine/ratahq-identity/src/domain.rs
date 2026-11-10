@@ -760,6 +760,8 @@ impl ProviderAdapter {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProofClass {
+    /// Declared by an application; never a verified proof class.
+    ApplicationDeclaration,
     /// A verified provider assertion from a versioned adapter.
     ProviderAssertion,
     /// An application-local credential check.
@@ -773,6 +775,7 @@ pub enum ProofClass {
 impl ProofClass {
     pub fn as_token(&self) -> &'static str {
         match self {
+            Self::ApplicationDeclaration => "application-declaration",
             Self::ProviderAssertion => "provider-assertion",
             Self::ApplicationCredential => "application-credential",
             Self::RecoveryChallenge => "recovery-challenge",

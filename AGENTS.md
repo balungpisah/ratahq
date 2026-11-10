@@ -44,8 +44,12 @@ knowing which ones you need. This is that map.
    `Owner-Presentation-Grant-Id`, `Expected-Participation-Epoch` headers.
    Provisioning hands back `bootstrap-summary.json` (grant, epoch,
    `demo_context_ref`, `demo_recipient`, `demo_purpose`, period) — the
-   membership handle itself comes from the provisioning operation, not that
-   file (`demo_subject` is a display alias).
+   membership handle itself comes from the provisioning operation or the platform's
+   `POST /api/v1/memberships` response, not that file (`demo_subject` is a display alias).
+   After onboarding, add an account with `{"account_ref":"your-local-user"}` and an
+   `Idempotency-Key` header. The issued membership is `unclaimed`; a sign-in through
+   the platform's own provider, including an invitation, does not claim it or open
+   cross-platform use. `GET /api/v1/memberships/{handle}` reads its state and lifecycle.
 3. `openapi.json` + `schemas/` for shapes; `fixtures/` for request/response
    examples that pass/fail each rule; `problem-types.json` for every `code`
    you can receive (`typed-claim-invalid`, `operation-not-found`,
@@ -75,7 +79,8 @@ knowing which ones you need. This is that map.
 6. **Reading a trust opinion** — `POST /api/v1/passport/trust-opinion`
    (`subject`, `context_id`, `view: community | personal`, `viewer` for
    personal, the passport grant coordinates, `explain`); authorized like the
-   projection. No client function exists yet: call the route. It works with
+   projection. Use Rust `ConsumerClient::get_trust_opinion` (also available on
+   `AssertionBearer`) or Elixir `Session.get_trust_opinion/2`. It works with
    no configuration: RataHQ's built-in counting rules (`ratahq-trust-defaults/1`)
    serve any context that appears in the application's evidence; the
    application's own **platform handle** (`GET /api/v1/evidence/platform-handle`)
@@ -117,8 +122,9 @@ knowing which ones you need. This is that map.
 
 ## Hard rules an AI must not violate
 
-- **Never mutate or guess provisioning state.** Membership handles, grants,
-  epochs, context refs come from operator provisioning — never fabricate a
+- **Never mutate or guess provisioning state.** Membership handles come from enrolment
+  or operator provisioning; grants, epochs and context refs come from their authority
+  operations — never fabricate a
   32-hex handle, never rename `demo_*` aliases into real ones.
 - **`/api/v1` is the only versioned path.** `/v1` was a corrected pre-release
   path and is not an alias; don't generate or assume it.
@@ -148,6 +154,17 @@ knowing which ones you need. This is that map.
 
 ## Verification loop
 
+- Local builds use [huacnlee/cargo](https://huacnlee.github.io/cargo/), installed as
+  `~/.cargo/bin/cargo`. Put `~/.cargo/bin` before Homebrew's rustup proxy on `PATH`;
+  `cargo --version` must name `huacnlee/cargo`. Agent shells can retain an older
+  `PATH`, so set that order explicitly when starting gates.
+- Let the fork share and collect build artifacts. Do not set `CARGO_TARGET_DIR`,
+  `build.target-dir`, or `build.build-dir`, and do not clean between worktrees.
+  During this continuation pass keep `CARGO_INCREMENTAL=0`; set
+  `CARGO_FORK_AUTO_UPDATE=0` during recorded gate runs so the tool version stays fixed.
+- `engine/Cargo.toml` disables stripping development build tools because Rust 1.97.1's
+  LLVM can emit a proc-macro library macOS 27 refuses to load. This preserves the
+  fork's shared cache and leaves release profiles unchanged.
 - `cargo test -p ratahq-shell` (engine) and `cd sdk/elixir && mix test`
   (Elixir SDK) are the two fast gates; `scripts/verify.sh` is the full one.
 - `include_str!` statics: shell edits require `cargo build -p ratahq-shell` +

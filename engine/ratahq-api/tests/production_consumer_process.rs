@@ -1048,7 +1048,7 @@ fn process_proves_live_trust_opinions_match_an_independent_engine_run() {
 /// Wave 6d/6e proof (`docs/plans/2026-11-10-platform-trust-api.md` §4, zero configuration):
 /// the server configuration names NO trust release, the custody bundle holds NO per-tenant
 /// evidence entry (only the evidence master `init` writes), and NO continuity roster is
-/// published. A platform is onboarded, its members are provisioned, it learns its platform
+/// published. A platform is onboarded, adds its members through the membership route, learns its platform
 /// handle from the route and feeds member and platform signals; without any restart it reads a
 /// personal opinion at once, a community opinion that abstains `no-platform-attestation` until
 /// the platform speaks as itself, and then a community opinion whose every number, abstention
@@ -1062,7 +1062,6 @@ fn process_proves_zero_configuration_trust_from_platform_and_member_signals() {
         .unwrap_or_else(|error| error.into_inner());
     let mut fixture = Fixture::prepare("j8");
     fixture.enable_evidence_master(EVIDENCE_MASTER);
-    let handles = provision_members(&fixture);
     let config: Value = serde_json::from_slice(&std::fs::read(&fixture.config).unwrap()).unwrap();
     assert!(
         config
@@ -1085,6 +1084,7 @@ fn process_proves_zero_configuration_trust_from_platform_and_member_signals() {
     let onboarding = onboard(&fixture, &manager, "onboard-j8");
     assert_eq!(onboarding.status, 200, "{:?}", onboarding.body);
     let consumer = access_token(&fixture.consumer_token("consumer-j8"));
+    let handles = enrol_members(&fixture, &consumer);
 
     let route = request(
         &fixture.address,
@@ -1276,9 +1276,40 @@ mod trust_scenario {
         seed(fixture, true)
     }
 
-    /// Provision the six members through the trusted `seed` channel and publish NO roster.
-    pub(crate) fn provision_members(fixture: &Fixture) -> BTreeMap<&'static str, String> {
-        seed(fixture, false)
+    /// Enrol every member through the workload route; no operator seed or roster is used.
+    pub(crate) fn enrol_members(fixture: &Fixture, token: &str) -> BTreeMap<&'static str, String> {
+        MEMBERS
+            .iter()
+            .map(|member| {
+                let body = serde_json::to_vec(&json!({
+                    "account_ref": format!("user-trust-{member}"),
+                }))
+                .unwrap();
+                let response = request_with_idempotency(
+                    &fixture.address,
+                    "POST",
+                    "/api/v1/memberships",
+                    Some(token),
+                    Some(&super::support::idempotency(&format!("enrol-{member}"))),
+                    Some(&body),
+                )
+                .unwrap();
+                assert_eq!(
+                    response.status,
+                    200,
+                    "{}",
+                    String::from_utf8_lossy(&response.body)
+                );
+                let result: Value = serde_json::from_slice(&response.body).unwrap();
+                assert_eq!(result["result"]["state"], "unclaimed", "{result}");
+                assert_eq!(result["result"]["created"], true, "{result}");
+                let handle = result["result"]["membership_handle"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                (*member, handle)
+            })
+            .collect()
     }
 
     fn seed(fixture: &Fixture, with_roster: bool) -> BTreeMap<&'static str, String> {

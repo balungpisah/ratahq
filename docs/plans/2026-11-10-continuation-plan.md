@@ -91,7 +91,9 @@ Build (choices already made by reading the code; confirm each while building):
      `InvitationRedemption` bindings (the first draft did; it is wrong).
    - In the source loop of `prepare_passport_read` (`consumer/projection.rs`) refuse, with the
      existing `owner-presentation-refused`, every cross-application source whose membership holds a
-     live `ApplicationDeclaration` binding — whether or not an application-route login is also bound.
+     historical `ApplicationDeclaration` provenance — whether or not an application-route login
+     is also bound. Unlinking, merging or splitting must not erase that provenance or associate
+     the account with another person's unrelated membership.
      Test it both ways: enrolled only, and enrolled + invitation redeemed through the platform's
      provider; both must be refused.
    - Do **not** refuse operator-provisioned members without a login: existing tests select them as
@@ -110,7 +112,8 @@ Build (choices already made by reading the code; confirm each while building):
 6. **Proof**: `process_proves_zero_configuration_trust_from_platform_and_member_signals` creates its
    members through `POST /api/v1/memberships`, not the operator tool.
 
-Open point for the lead: a new business-event kind lives in `ratahq-store` (`BusinessEventKind`).
+Confirmed while implementing: `BusinessEventKind` is defined in `ratahq-contract/src/history.rs`
+and re-exported by `ratahq-store`; enrolment uses `membership-enrolled`.
 
 Traps found while reading:
 - A workload with the submission scope can already issue invitations for its own memberships
@@ -274,7 +277,8 @@ trust cache and a cold open reads the whole tenant.
 
 ### Smaller follow-ups (any time after step A)
 
-- Trust-opinion functions in the Rust client and the Elixir SDK (today: call the route).
+- [x] Trust-opinion functions in the Rust client and the Elixir SDK (step A:
+  `get_trust_opinion` in both clients; no idempotency header on this read).
 - A platform-facing settings route for the optional release (no operator in the path).
 - The explanation should label the platform's own handle.
 - Tuning of `ratahq-trust-defaults/1`; hearsay and endorsement on the wire; cross-platform evidence
@@ -304,9 +308,17 @@ trust cache and a cold open reads the whole tenant.
   the worker commits on its branch; the lead merges with `git merge --no-ff`, runs the tests on the
   merged tree, then `git worktree remove` and `git branch -d`. Do **not** use the Agent tool's
   `isolation: "worktree"`: it created worktrees at a stale commit. One writer per crate at a time.
-- **Disk.** Each build tree is 4–16 GB. `export CARGO_INCREMENTAL=0`; check
-  `df -h /System/Volumes/Data | tail -1` before a long build and stop under 14 GB; `cargo clean`
-  between waves.
+- **Local Cargo and disk (owner correction, 2026-11-11).** Use
+  [huacnlee/cargo](https://huacnlee.github.io/cargo/), already installed at
+  `~/.cargo/bin/cargo`, for local builds. Its directory must precede Homebrew's rustup
+  proxy on `PATH`; verify the fork marker in `cargo --version` before building.
+  Agent shells may retain their startup `PATH`, so select it explicitly there. Remove
+  `CARGO_TARGET_DIR` overrides and let the fork share and collect artifacts; do not
+  `cargo clean` between worktrees. Keep `CARGO_INCREMENTAL=0` for this pass and disable
+  fork auto-update during recorded gates (`CARGO_FORK_AUTO_UPDATE=0`). Check
+  `df -h /System/Volumes/Data | tail -1` before a long build and stop under 14 GB.
+  If space is short, remove only this pass's inactive legacy build artifacts, after
+  confirming no build uses them. No capacity number is inferred from the tool's own benchmarks.
 - **Rules for every worker brief:** edit only the owned paths; no new external dependency; the
   workspace forbids `unsafe` and denies `unwrap`/`expect` outside tests; preserve wire formats,
   problem codes and sealed bytes unless the brief orders the change, and list every behaviour change;

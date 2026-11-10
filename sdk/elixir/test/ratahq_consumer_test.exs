@@ -276,6 +276,93 @@ defmodule RatahqConsumerTest do
     assert {:ok, _} = Session.submit_lifecycle_event(session, %{"kind" => "joined"}, 3)
   end
 
+  test "membership enrolment and reads use the workload contract routes" do
+    handle = "00112233445566778899aabbccddeeff"
+
+    transport = fn
+      {:post, url, headers, body} ->
+        if String.ends_with?(url, "/api/v1/token") do
+          {:ok, {200, [], @token_body}}
+        else
+          assert String.ends_with?(url, "/api/v1/memberships")
+
+          assert {"idempotency-key", "membership_key_0000000001"} =
+                   List.keyfind(headers, "idempotency-key", 0)
+
+          assert %{"account_ref" => "member-042"} = :json.decode(body)
+          refute String.contains?(body, "idempotency")
+
+          {:ok,
+           {200, [],
+            :json.encode(%{
+              "result" => %{
+                "membership_handle" => handle,
+                "state" => "unclaimed",
+                "created" => true
+              }
+            })}}
+        end
+
+      {:get, url, headers, nil} ->
+        assert String.ends_with?(url, "/api/v1/memberships/" <> handle)
+        refute List.keyfind(headers, "idempotency-key", 0)
+
+        {:ok,
+         {200, [],
+          :json.encode(%{
+            "result" => %{
+              "membership_handle" => handle,
+              "state" => "unclaimed",
+              "lifecycle" => "active"
+            }
+          })}}
+    end
+
+    session = session(transport: transport)
+
+    assert {:ok, %{"result" => %{"membership_handle" => ^handle, "created" => true}}} =
+             Session.enrol_member(session, "member-042",
+               idempotency_key: "membership_key_0000000001"
+             )
+
+    assert {:ok, %{"result" => %{"membership_handle" => ^handle, "state" => "unclaimed"}}} =
+             Session.membership(session, handle)
+  end
+
+  test "trust opinion is a POST read with no idempotency header" do
+    body = %{"subject" => "00112233445566778899aabbccddeeff", "view" => "community"}
+
+    transport = fn {:post, url, headers, encoded} ->
+      if String.ends_with?(url, "/api/v1/token") do
+        {:ok, {200, [], @token_body}}
+      else
+        assert String.ends_with?(url, "/api/v1/passport/trust-opinion")
+        refute List.keyfind(headers, "idempotency-key", 0)
+        assert :json.decode(encoded) == body
+
+        {:ok,
+         {200, [], :json.encode(%{"result" => %{"abstentions" => ["no-platform-attestation"]}})}}
+      end
+    end
+
+    assert {:ok, %{"result" => result}} =
+             Session.get_trust_opinion(session(transport: transport), body)
+
+    assert result["abstentions"] == ["no-platform-attestation"]
+    refute Map.has_key?(result, "value")
+  end
+
+  test "membership coordinates are refused locally" do
+    transport = fn _ -> flunk("invalid membership coordinates must not send a request") end
+    session = session(transport: transport)
+
+    assert {:error, %Error{reason: :invalid_membership_account_ref}} =
+             Session.enrol_member(session, "member/other")
+
+    assert {:error, %Error{reason: :invalid_membership_handle}} =
+             Session.get_membership(session, "A" <> String.duplicate("0", 31))
+  end
+
   test "projection sends all five required bindings" do
     transport = fn
       {:post, url, _h, _b} ->

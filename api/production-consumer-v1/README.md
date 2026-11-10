@@ -96,6 +96,41 @@ is terminal. Responses and business history carry key ids, never key material. R
 `identity-provider-route-invalid` (422). A route also pins its exact `authorization_endpoint` and
 `token_endpoint`; the token endpoint is the only URL a code exchange is ever sent to.
 
+Platform membership enrolment (owner decision A): `POST /api/v1/memberships` accepts exactly
+`{"account_ref":"<stable application-local id>"}` from a workload with the `trust-submit`
+scope. `account_ref` is a canonical identifier of 1–128 ASCII bytes: letters and digits plus
+`.`, `_`, or `-`, with an alphanumeric first and last character. It must be the application's
+stable account reference, not an email, phone number, display name, token, or other personal
+data. The tenant and application are resolved from the credential; neither can appear in the body.
+`Idempotency-Key` is mandatory exactly once in the header and forbidden in the body. The first
+enrolment returns `200 {"result":{"membership_handle":"…","state":"unclaimed","created":true}}`;
+an existing non-terminal membership for the same account returns the same handle with
+`created:false`, regardless of the new idempotency key. An exact retry of the same key and request
+returns the same receipt. Capacity exhaustion returns the existing typed retry-later problem
+`503 registration-capacity-exhausted` with `Retry-After`. This capacity refusal applies to
+general authority mutations that would exceed the sealed snapshot budget, not only enrolment.
+
+Each committed enrolment operation emits `membership-enrolled` history: `created-unclaimed`
+for a new member and `existing-unclaimed` for an existing member under a new key. The latter
+records a completed operation, not a second creation. Exact receipt replay emits no new event.
+Historical declared account keys remain reserved after departure or an ambiguous split. If no
+current membership resolves, the platform cannot enrol that account again in this step; no
+independent claim or platform rejoin ceremony is available yet.
+
+Every enrolled member is **unclaimed** in step A. That means the member is known to RataHQ through
+this platform only. Its evidence can count inside this application with a provisional budget;
+there is no cross-application source grant. A sign-in through the platform's own provider,
+including its invitation flow, does not claim the member. No claim ceremony is available in this
+step. The separate lifecycle field is one of `provisional`, `active`, `restricted`, `suspended`,
+`leaving`, `terminated`, `superseded`, or `tombstoned`.
+
+`GET /api/v1/memberships/{handle}` returns
+`{"result":{"membership_handle":"…","state":"unclaimed","lifecycle":"active"}}` for
+the caller's own application. It takes no idempotency key. Unknown and foreign handles are
+indistinguishable as `422 membership-not-admitted`; the platform handle is refused the same way.
+The POST and GET response shapes are in `schemas/membership-enrolment-response.schema.json` and
+`schemas/membership-response.schema.json`.
+
 First-binding invitations (owner decision 1): `POST /api/v1/memberships/{handle}/invitations`
 (`{created_at_unix_seconds}`, `Idempotency-Key`) is called by the application's **own** workload
 (`trust-submit`) for a membership of its own application. The response to the issuing request
@@ -284,8 +319,9 @@ Claim identifiers remain opaque bounded UTF-8 references, including URI-shaped v
 HTTP clients must percent-encode each claim ID as one path segment. Claim and projection
 subjects instead require an active application-scoped membership handle: 32 lowercase
 hexadecimal characters. Trusted operator provisioning uses the service-owned IdentityRegister;
-ordinary workload requests never create people or memberships. Workload authentication is not
-human consent. Example handles are illustrative, not registered identities.
+the narrow `POST /api/v1/memberships` enrolment route is the only workload operation that creates
+an application-local member. Workload authentication is not human consent. Example handles are
+illustrative, not registered identities.
 
 Reliability derivation and room moderation execute the governed computation against the
 authenticated tenant's persisted evidence and signed continuity material. Missing configured
@@ -424,16 +460,23 @@ Its rules (`docs/plans/2026-11-10-platform-trust-api.md` §4):
 
 ## Live trust opinions
 
+Rust clients expose `ConsumerClient::get_trust_opinion(&Value)` and
+`AssertionBearer::get_trust_opinion(client_id, assertion, &Value)`; Elixir exposes
+`Session.get_trust_opinion/2`. These post the request body as a read without `Idempotency-Key`
+and return the JSON response, preserving abstentions and absent values.
+
 `POST /api/v1/passport/trust-opinion` answers one question for one member (`subject`) in one
 context (`context_id`): what does this platform's evidence say about this member here, and how
 sure is it? RataHQ owns the counting; the platform feeds the data. Nothing has to be configured
-for it: once your application is onboarded, your members are provisioned and your evidence
-arrives, opinions are served — no release, no declaration of the context, no restart.
+for it: once your application is onboarded, your users are enrolled through
+`POST /api/v1/memberships` and your evidence arrives, opinions are served — no release, no
+declaration of the context, no restart.
 
 ### Zero configuration: the first path
 
-1. **Get onboarded** (`POST /api/v1/management/applications`) and get your members provisioned.
-   That is all: no evidence custody entry for your tenant and no continuity roster are needed
+1. **Get onboarded** (`POST /api/v1/management/applications`) and enrol your users through
+   `POST /api/v1/memberships`. Save each returned membership handle. That is all: no evidence
+   custody entry for your tenant and no continuity roster are needed
    (see [what you do not configure](#what-you-do-not-configure)).
 2. **(Optional) fetch your platform handle** — `GET /api/v1/evidence/platform-handle` — or compute
    it ([the platform handle](#the-platform-handle)).

@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:membership-enrolment-response",
+  "description": "The stable membership handle returned by workload enrolment. No claim ceremony exists in step A, so state is unclaimed.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["result"],
+  "properties": {
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["membership_handle", "state", "created"],
+      "properties": {
+        "membership_handle": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+        "state": {"type": "string", "enum": ["unclaimed"]},
+        "created": {"type": "boolean"}
+      }
+    }
+  }
+}

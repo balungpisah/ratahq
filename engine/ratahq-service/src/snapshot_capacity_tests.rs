@@ -284,7 +284,13 @@ async fn excessive_growth_preserves_live_and_durable_authority_and_does_not_pois
     let before_revision = service.revision();
     let result = service.commit(|owner| grow(owner, 0, 2_500)).await;
     assert!(
-        matches!(result, Err(ServiceError::PersistenceFailed { .. })),
+        matches!(
+            result,
+            Err(ServiceError::ConsumerRefused {
+                code: "registration-capacity-exhausted",
+                ..
+            })
+        ),
         "{result:?}"
     );
     assert_eq!(service.revision(), before_revision);

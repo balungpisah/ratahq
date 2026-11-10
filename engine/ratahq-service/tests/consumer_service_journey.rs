@@ -2,6 +2,9 @@
 
 mod common;
 
+#[path = "consumer_service_journey/membership_enrolment.rs"]
+mod membership_enrolment;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
