@@ -145,15 +145,27 @@ D stores, E identity/tenancy, S service core, F2 api, G shell/client, H tests).
 - **R7. Tenancy rules have one definition.** One capacity definition (E7); one reactivation predicate
   (E8); one emptiness list (E13); exhaustive resolution outcomes (E16); E22. Client lookup by
   (tenant, application) (B20).
-- **R8. A write costs what it changes (sealed format 11).** The sealed state becomes independently
-  digested components stored as separate rows: identity, registry, client authority, **sessions**
-  (tokens + assertion replay), **ledger head** (clock high-water + contribution chain head), owner
-  grants. A write serialises, hashes and stores only dirty components plus a small signed header;
-  untouched bytes are shared, not copied; observing time dirties nothing unless it advances. — C1, C2,
-  S1, S3 (part), S21 (part), D25, D24, S23.
-  Not in this pass: per-entity rows for people/memberships (the remaining people-count ceiling). The
-  designed next step is change-set persistence with a keyed incremental set digest; it is a new
-  persistence architecture and is raised to the owner.
+- **R8. Authority lives in rows; a write stores what it changed; no fixed population ceiling.**
+  (Revised 2026-11-10 on the owner's instruction: "we need to be able to scale this. why do we have
+  to have a limit anyway ?") Today identity, registry, client authority and owner grants are four
+  sealed blobs inside one snapshot row, rewritten, re-hashed and re-signed on every write, with one
+  shared 4 MiB budget. Every population ceiling in the system comes from that one choice: people and
+  memberships (estimated ~7,000, not measured), 4,096 application identifiers ever, 1,024 workload
+  clients ever, ~3,700 members per application that ever held a passport grant (estimate), ~1.7 token
+  exchanges per second. None of these is a requirement.
+  Redesign: each authority entity (person, membership, binding, reservation, recovery-code set,
+  invitation, merge record, application, credential epoch, client registration, grant, token,
+  owner-presentation grant, consent revision, …) is one row. A command produces a **change set**; the
+  change set is (1) the undo record that makes a refused command leave no trace, (2) the update to the
+  in-memory state and its derived indexes, and (3) the rows written in the same transaction as the
+  operation receipt. Integrity: every row carries a MAC under the service custody key; one small
+  signed header binds the revision and a keyed incremental set digest over all rows, so a row cannot
+  be forged, dropped or rolled back alone. Start-up loads and verifies rows instead of decoding blobs.
+  Ephemeral high-churn data (tokens, assertion replay) get their own table with expiry. The 4 MiB
+  budget and the per-collection ceilings are deleted; capacity is the database's and the instance's
+  memory, and is measured and stated.
+  Second step, not in this pass: load entities on demand so memory stops growing with population.
+  — C1, C2, S1, S3, S4, S21, E5 (remaining), E7 (the 4,096 ceiling), D25, D24, S23.
 - **R9. Store contract says what adapters must do; both adapters run one conformance suite.** Required
   trait methods, test doubles delegate (D14); dead surface removed (D3 engine-artifact store and global
   gapless journal append, D12, D13, D27); one retention rule, one replay order, one outcome per case
@@ -221,9 +233,9 @@ before the pass closes.
 | 2B | store + PostgreSQL internals and conformance (R9 non-surface part) | running |
 | 5 | platform evidence intake (R14; design `2026-11-10-platform-trust-api.md` §2) | next, after 2B |
 | 6 | live trust opinions: evidence→engine mapping, governed release, cache, route, contract, clients, end-to-end proof, knowledge card (R15; design §3–§5) | pending |
+| 7 | **scale**: authority as rows with change sets, keyed set digest, no population ceiling; measured capacity (R8, R9 surface part) — first item after the foundation | pending |
 | 3 | hardening: evidence ledger incremental authenticated view, paged store reads (R4, R5) | pending |
 | 4 | derivations and reliability arithmetic on the engine's certified quantile (R3) | pending |
-| 7 | sealed format 11 + store surface (R8, R9 surface part) | pending |
 | 8 | service command skeleton (R10) + API (R11) | pending |
 | 9 | integration tests, gates, comments sweep, docs (R13) | pending |
 | 10 | full gate, independent review, re-survey until nothing worth fixing, push | pending |
