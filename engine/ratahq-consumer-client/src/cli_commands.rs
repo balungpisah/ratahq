@@ -71,6 +71,14 @@ commands! {
         required: ["base-url", "credential", "input", "expected-participation-epoch"],
         optional: ["token-audience", "idempotency-key"]
     },
+    EnrolMember => "enrol-member" {
+        required: ["base-url", "credential", "account-ref"],
+        optional: ["token-audience", "idempotency-key"]
+    },
+    GetMembership => "get-membership" {
+        required: ["base-url", "credential", "membership-handle"],
+        optional: ["token-audience"]
+    },
     SubmitEvidenceRecord => "submit-evidence-record"
     | SubmitEvidenceTransition => "submit-evidence-transition" {
         required: ["base-url", "credential", "input"],
