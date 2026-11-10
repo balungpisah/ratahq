@@ -315,8 +315,9 @@ pub fn transition_name(from: State, to: State) -> Option<&'static str> {
     Some(name)
 }
 
-/// Whether this edge is a reactivation out of suspension.
-fn is_reactivation(from: State, to: State) -> bool {
+/// Whether this edge is a reactivation out of suspension: the one edge that must mint a new
+/// credential epoch.
+pub(crate) fn is_reactivation(from: State, to: State) -> bool {
     from == State::Suspended && matches!(to, State::Active | State::Restricted)
 }
 

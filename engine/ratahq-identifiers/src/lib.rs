@@ -4,6 +4,10 @@
 //! validation result, but it does not own any domain identifier newtype or domain error.  Each
 //! caller maps [`IdentifierValidation`] into its own public error vocabulary so constructor,
 //! deserialization, and error wording remain domain-specific.
+//!
+//! Callers rely on the grammar excluding `|`: identity and tenancy file records under
+//! `left|right` map keys built from canonical identifiers, and such a key is unambiguous only
+//! because no identifier can contain the separator.
 
 /// The maximum UTF-8 byte length of a canonical identifier.
 pub const MAX_IDENTIFIER_BYTES: usize = 128;
@@ -80,6 +84,22 @@ mod tests {
             IdentifierValidation::InvalidBoundary
         );
         assert_eq!(validate_identifier("a-b_c.d9"), IdentifierValidation::Valid);
+    }
+
+    #[test]
+    fn the_map_key_separator_is_never_part_of_an_identifier() {
+        for value in ["a|b", "|", "a|", "|a", "tenant|app", "a||b"] {
+            assert_eq!(
+                validate_identifier(value),
+                IdentifierValidation::NonCanonicalCharacter,
+                "{value}"
+            );
+        }
+        // So `left|right` splits back into exactly the two identifiers it joined.
+        let (left, right) = ("tenant-1.a_b", "app-2");
+        let key = format!("{left}|{right}");
+        assert_eq!(key.split('|').collect::<Vec<_>>(), [left, right]);
+        assert!(is_valid_identifier(left) && is_valid_identifier(right));
     }
 
     #[test]

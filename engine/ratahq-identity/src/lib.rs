@@ -19,8 +19,7 @@
 //! A token is unforgeable only if EVERY input to the mint that produces it is also
 //! unforgeable. Removing `Deserialize` from a token while its source record keeps public
 //! fields and a public constructor closes nothing at all — the forger simply builds the
-//! record and calls the mint. An earlier revision of this crate did exactly that and an
-//! adversarial review refused it. Each capability below is therefore gated end to end: the
+//! record and calls the mint. Each capability below is therefore gated end to end: the
 //! mint requires a value only the register (or a privileged registration step) can produce,
 //! and every persistence path goes through a crate-private wire type plus a revalidating
 //! `restore`.
@@ -35,14 +34,14 @@
 //! - **A login result cannot be constructed at all outside this crate.**
 //!   [`domain::AuthenticatedPrincipal`] has no public constructor and no `Deserialize`. Its
 //!   only public entry points are
-//!   [`register::IdentityRegister::subject_capability`] and the other login entries, which consume an ID token
+//!   [`register::IdentityRegister::login_session_capability`] and the other login entries, which consume an ID token
 //!   verified offline against a tenant-registered [`provider_route::ProviderRoute`], and
 //!   [`register::IdentityRegister::authenticate_account_login`], which only the operator
 //!   provisioning role may call and which requires the registry-consumed
 //!   `ApplicationId -> TenantId` fact.
 //! - **Person-mediated commands are bound to one subject.** Leave, close-departure, link,
 //!   unlink and begin-recovery take a [`subject::SubjectCapability`], minted only by
-//!   [`register::IdentityRegister::subject_capability`] from a verified provider login and
+//!   [`register::IdentityRegister::login_session_capability`] from a verified provider login and
 //!   refused for any other person, membership, binding or moved epoch. The constitutional
 //!   bootstrap cannot grant the subject-controller role.
 //! - **Callers cannot choose an external namespace.** [`domain::ExternalPrincipalRef`] has no
@@ -68,8 +67,12 @@
 //!   person epochs, membership epochs, binding epochs, binding revisions, rejoin ordinals, and
 //!   the event sequence — is `checked_add`-guarded, refuses the advance that would publish
 //!   unrestorable `u64::MAX`, and is validated BEFORE the first mutation of its command.
-//!   Create-or-bind, leave, close-departure, compromise, merge, split, and recovery completion
-//!   run on a working clone committed only on full success. Every successful seal restores.
+//!   Multi-record commands prove every refusal before their first write; merge and split, whose
+//!   chains of individually authorized transitions are not preflighted as a whole, run on a
+//!   working copy committed only on full success. Every successful seal restores.
+//! - **No decision reads the event journal.** It is a bounded recent window
+//!   ([`register::MAX_RETAINED_IDENTITY_EVENTS`]) for a store adapter; every fact a command
+//!   needs (who recorded a compromise, which bindings a departure fenced) is state.
 //!
 //! # What restore does and does not recheck
 //!
@@ -84,13 +87,18 @@
 //! register's own deriver produces from that membership's key, that no two memberships share
 //! one, and that the issued-handle set is exactly the set of membership handles; and that every
 //! registered provider adapter is filed under its own identity and would still pass its
-//! registration validator; and that every membership's stored tenant still matches the
-//! consumed `ApplicationId -> TenantId` map, using the same validator live commands use.
+//! registration validator; that every membership's stored tenant still matches the
+//! consumed `ApplicationId -> TenantId` map, using the same validator live commands use; that
+//! the retained journal is within its bound and strictly increasing; that the split set is
+//! exactly the set of repairs the merge records name, each named once; and that a recorded
+//! departure-fence cause sits only on a binding that fence revoked. The derived lookup
+//! indexes are rebuilt from the records, never read from the bytes.
 //!
 //! It is NOT a proof that the restored aggregate is semantically identical to the one that was
 //! written. It does not replay the event log against the state, does not verify that each
 //! record's epochs are consistent with the events that claim to have advanced them, and does
-//! not check predecessor/successor lineage, merge/split records, or creation routes. Signature
+//! not check predecessor/successor lineage, merge manifests beyond their repair link, or
+//! creation routes. Signature
 //! verification proves custody of the snapshot signing key and integrity of the bytes, not that
 //! the snapshot is historically true. This crate has no store, so none of that is exercised
 //! against a real one either.
@@ -209,9 +217,9 @@ pub use event::{
 };
 pub use invitation::{InvitationRecord, InvitationRedemption, InvitationSecret};
 pub use membership::{
-    ApplicationMembershipView, BindingCause, BindingRecord, BindingState, BindingTransition,
-    BoundedParticipationStatus, CreationRoute, MembershipRecord, MembershipState,
-    MembershipTransition, next_binding_state, next_membership_state,
+    ApplicationMembershipView, BindingCause, BindingFence, BindingRecord, BindingState,
+    BindingTransition, BoundedParticipationStatus, CreationRoute, MembershipRecord,
+    MembershipState, MembershipTransition, next_binding_state, next_membership_state,
 };
 pub use person::{
     ControlState, ParticipationEpochRecord, ParticipationEpochStatus, PersonDisposition,

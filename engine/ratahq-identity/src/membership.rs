@@ -374,6 +374,25 @@ impl BindingCause {
     }
 }
 
+/// Why a binding was fenced, where a later decision depends on the cause. Only the departure
+/// fence is recorded: a sign-in through a binding a leave revoked earns a departure session,
+/// and no other revocation does.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BindingFence {
+    /// Revoked by the leave or close of its own membership.
+    Departure,
+}
+
+impl BindingFence {
+    /// The journal reason class of the revocation that set this cause.
+    pub fn reason_class(self) -> &'static str {
+        match self {
+            Self::Departure => "departure-fence",
+        }
+    }
+}
+
 /// One external-principal or application-account binding.
 ///
 /// It does not derive `Deserialize`: its `key` carries the unforgeable [`BindingKey`], so a
@@ -393,6 +412,8 @@ pub struct BindingRecord {
     pub binding_epoch: u64,
     pub predecessor: Option<BindingId>,
     pub successor: Option<BindingId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fenced_by: Option<BindingFence>,
 }
 
 /// Crate-private deserialization mirror of [`BindingRecord`] for store rehydration only. The
@@ -411,6 +432,8 @@ pub(crate) struct StoredBindingRecord {
     binding_epoch: u64,
     predecessor: Option<BindingId>,
     successor: Option<BindingId>,
+    #[serde(default)]
+    fenced_by: Option<BindingFence>,
 }
 
 impl StoredBindingRecord {
@@ -426,6 +449,7 @@ impl StoredBindingRecord {
             binding_epoch: self.binding_epoch,
             predecessor: self.predecessor,
             successor: self.successor,
+            fenced_by: self.fenced_by,
         }
     }
 }

@@ -275,7 +275,12 @@ async fn two_adjudicators_merge_and_then_split_the_merge_under_dual_control() {
         .clone()
         .expect("merge record");
     assert_eq!(merge_record.continuing.as_str(), "alice");
-    let events = &service.service().identity().events()[events_before..];
+    let events: Vec<_> = service
+        .service()
+        .identity()
+        .events()
+        .range(events_before..)
+        .collect();
     let approval = events
         .iter()
         .find(|event| matches!(event.kind, IdentityEventKind::DualControlApproved { .. }))

@@ -130,7 +130,7 @@ impl ProviderLoginRejection {
 /// An ID token that verified against one route's pinned key set at one key-set version.
 ///
 /// No public constructor, not `Clone`, not `Deserialize`. Consumed by value by
-/// [`crate::register::IdentityRegister::subject_capability`],
+/// [`crate::register::IdentityRegister::login_session_capability`],
 /// [`crate::register::IdentityRegister::create_or_bind_from_login`] or
 /// [`crate::register::IdentityRegister::link_binding_from_login`].
 #[derive(Debug, Eq, PartialEq)]

@@ -1,8 +1,4 @@
 //! Compromise and recovery lifecycle for the identity register.
-//!
-//! Extracted from `register.rs` without behaviour change: inherent `impl` blocks
-//! may live in any module of the same crate, and this module sees the register's
-//! private items through its parent.
 
 use sha2::{Digest, Sha256};
 
@@ -12,8 +8,9 @@ use crate::domain::ActorRef;
 impl IdentityRegister {
     /// Record a compromise of person control: control moves to `compromised`, every
     /// pair-reserving membership is suspended, and every live binding is quarantined under
-    /// the exhaustive dependency fence. The whole command runs on a working clone after
-    /// preflighting every person/membership/binding epoch, revision, and event budget.
+    /// the exhaustive dependency fence. Every person/membership/binding epoch, revision, and
+    /// the event budget is preflighted, so a refusal writes nothing. The recording actor is
+    /// kept on the person: it may not complete the recovery that answers this compromise.
     pub fn record_compromise(
         &mut self,
         cap: &RoleCapability,
@@ -39,7 +36,7 @@ impl IdentityRegister {
                 action: "be recorded compromised again",
             });
         }
-        self.transact(|working| working.apply_record_compromise(cap, subject, reason_class))
+        self.preflighted(|register| register.apply_record_compromise(cap, subject, reason_class))
     }
 
     fn apply_record_compromise(
@@ -54,6 +51,7 @@ impl IdentityRegister {
         let before = person.control;
         person.control = ControlState::Compromised;
         person.person_epoch = person_epoch;
+        person.compromise_recorded_by = Some(cap.actor().actor_ref);
         self.append(
             cap,
             IdentityEventKind::PersonControlChanged {
@@ -108,25 +106,22 @@ impl IdentityRegister {
         let membership = match cap.relation.as_ref() {
             Some(relation) => relation.membership.clone(),
             None => self
-                .memberships
-                .values()
-                .find(|membership| {
-                    &membership.subject == subject && !membership.state.is_terminal()
-                })
+                .memberships_of(subject)
+                .find(|membership| !membership.state.is_terminal())
                 .map(|membership| membership.membership_id.clone())
                 .ok_or(IdentityError::RecoveryRefused {
                     reason: "no membership to recover through",
                 })?,
         };
-        self.transact(|working| {
-            working
+        self.preflighted(|register| {
+            register
                 .apply_begin_recovery(&cap.role, subject, &membership, now)
                 .map(|_| ())
         })
     }
 
     /// The control change, the attempt record and the revocation of every recovery-code set
-    /// of the person, journaled. Runs on the caller's working clone.
+    /// of the person, journaled. Every refusal precedes the first write.
     fn apply_begin_recovery(
         &mut self,
         cap: &RoleCapability,
@@ -144,33 +139,16 @@ impl IdentityRegister {
         if matches!(
             prior_control,
             ControlState::RecoveryHeld | ControlState::Uncontrolled
-        ) || matches!(
-            person.disposition,
-            PersonDisposition::Superseded { .. }
-                | PersonDisposition::Refused
-                | PersonDisposition::Retired
-        ) {
+        ) || !person.admits_relation()
+        {
             return Err(IdentityError::RecoveryRefused {
                 reason: "the person cannot begin recovery",
             });
         }
         // Whoever recorded the compromise this recovery answers may not also complete it.
-        let conflicted_adjudicators: Vec<ActorRef> = if prior_control == ControlState::Compromised {
-            self.events
-                .iter()
-                .rev()
-                .find(|event| {
-                    event.subject.as_ref() == Some(subject)
-                        && matches!(
-                            &event.kind,
-                            IdentityEventKind::PersonControlChanged { after, .. }
-                                if after == "compromised"
-                        )
-                })
-                .map(|event| vec![event.actor.actor_ref.clone()])
-                .unwrap_or_default()
-        } else {
-            Vec::new()
+        let conflicted_adjudicators: Vec<ActorRef> = match prior_control {
+            ControlState::Compromised => person.compromise_recorded_by.iter().cloned().collect(),
+            _ => Vec::new(),
         };
         let quarantine_until = now
             .checked_add(crate::recovery::RECOVERY_QUARANTINE_SECONDS)
@@ -178,14 +156,10 @@ impl IdentityRegister {
                 reason: "the quarantine end overflows",
             })?;
         let revoked: Vec<MembershipId> = self
-            .recovery_codes
-            .values()
-            .filter(|set| {
-                self.memberships
-                    .get(&set.membership)
-                    .is_some_and(|held| &held.subject == subject)
-            })
-            .map(|set| set.membership.clone())
+            .indexes
+            .memberships_of(subject)
+            .filter(|membership| self.recovery_codes.contains_key(*membership))
+            .cloned()
             .collect();
         self.require_sequence_headroom(2 + revoked.len() as u64)?;
         let person = self.person_mut(subject)?;
@@ -208,7 +182,7 @@ impl IdentityRegister {
         )?;
         // Every recovery code of the person is an affected authenticator: all sets go.
         for revoked_membership in revoked {
-            self.recovery_codes.remove(&revoked_membership);
+            self.remove_recovery_codes(&revoked_membership);
             self.append(
                 cap,
                 IdentityEventKind::RecoveryCodesRevoked,
@@ -293,12 +267,10 @@ impl IdentityRegister {
             });
         }
         let verifiers = material.verifiers(&self.handle_key);
-        let taken = self.recovery_codes.values().any(|set| {
-            set.membership != membership_id
-                && set
-                    .verifiers
-                    .keys()
-                    .any(|lookup| verifiers.contains_key(lookup))
+        let taken = verifiers.keys().any(|lookup| {
+            self.indexes
+                .recovery_membership(lookup)
+                .is_some_and(|holder| holder != &membership_id)
         });
         if taken {
             return Err(IdentityError::RecoveryRefused {
@@ -313,15 +285,12 @@ impl IdentityRegister {
             })?;
         self.require_sequence_headroom(1)?;
         let (application, tenant) = (membership.application.clone(), membership.tenant.clone());
-        self.recovery_codes.insert(
-            membership_id.clone(),
-            crate::recovery::RecoveryCodeSet {
-                membership: membership_id.clone(),
-                generation,
-                issued_at: now,
-                verifiers,
-            },
-        );
+        self.install_recovery_codes(crate::recovery::RecoveryCodeSet {
+            membership: membership_id.clone(),
+            generation,
+            issued_at: now,
+            verifiers,
+        });
         self.append(
             &cap.role,
             IdentityEventKind::RecoveryCodesEnrolled { generation },
@@ -357,9 +326,10 @@ impl IdentityRegister {
         let (lookup, secret) = crate::recovery::parse_presented(presented).ok_or_else(refused)?;
         let verifier = crate::recovery::keyed_verifier(&self.handle_key, &lookup, &secret);
         let membership_id = self
-            .recovery_codes
-            .values()
-            .find(|set| {
+            .indexes
+            .recovery_membership(&lookup)
+            .and_then(|membership| self.recovery_codes.get(membership))
+            .filter(|set| {
                 set.verifiers.get(&lookup).is_some_and(|stored| {
                     bool::from(subtle::ConstantTimeEq::ct_eq(
                         stored.as_bytes(),
@@ -379,15 +349,15 @@ impl IdentityRegister {
             "subject-recovery-{}",
             &hex::encode(digest)[..32]
         ))?);
-        self.transact(|working| {
-            working
+        self.preflighted(|register| {
+            register
                 .apply_begin_recovery(&role, &subject, &membership_id, now)
                 .map_err(|_| refused())?;
-            let membership = working
+            let membership = register
                 .memberships
                 .get(&membership_id)
                 .ok_or_else(refused)?;
-            let person = working.persons.get(&subject).ok_or_else(refused)?;
+            let person = register.persons.get(&subject).ok_or_else(refused)?;
             Ok(SubjectCapability {
                 role,
                 subject: subject.clone(),
@@ -430,16 +400,16 @@ impl IdentityRegister {
             .filter(|attempt| attempt.contested_at.is_none() && now < attempt.quarantine_until)
             .ok_or_else(refused)?;
         let subject = cap.subject.clone();
-        self.transact(|working| {
-            working.require_sequence_headroom(2)?;
-            let person = working.person_mut(&subject)?;
+        self.preflighted(|register| {
+            register.require_sequence_headroom(2)?;
+            let person = register.person_mut(&subject)?;
             if person.control != ControlState::RecoveryHeld {
                 return Err(refused());
             }
             let person_epoch = checked_advance(person.person_epoch, "person-epoch")?;
             person.control = attempt.prior_control;
             person.person_epoch = person_epoch;
-            working.append(
+            register.append(
                 &cap.role,
                 IdentityEventKind::RecoveryContested,
                 EventRefs {
@@ -451,7 +421,7 @@ impl IdentityRegister {
                 "recovery-contested",
                 DependencyFence::NONE,
             )?;
-            working.append(
+            register.append(
                 &cap.role,
                 IdentityEventKind::PersonControlChanged {
                     before: "recovery-held".to_owned(),
@@ -465,7 +435,7 @@ impl IdentityRegister {
                 "recovery-contested",
                 DependencyFence::EXHAUSTIVE,
             )?;
-            if let Some(record) = working.recovery_attempts.get_mut(&subject) {
+            if let Some(record) = register.recovery_attempts.get_mut(&subject) {
                 record.contested_at = Some(now);
             }
             Ok(())
@@ -492,10 +462,7 @@ impl IdentityRegister {
     /// its secret: the owning service's attempt-rate key, never shown to anyone.
     pub fn recovery_code_membership(&self, presented: &str) -> Option<&MembershipId> {
         let (lookup, _) = crate::recovery::parse_presented(presented)?;
-        self.recovery_codes
-            .values()
-            .find(|set| set.verifiers.contains_key(&lookup))
-            .map(|set| &set.membership)
+        self.indexes.recovery_membership(&lookup)
     }
 
     /// The recovery-code set generation of the capability's own membership, if enrolled.
@@ -518,14 +485,11 @@ impl IdentityRegister {
     /// transition only; an owning service must independently verify and bind any required
     /// recovery ceremony before invoking it.
     ///
-    /// Recovery mutates one person and every one of its live relations, so it holds the same
-    /// all-or-nothing discipline as merge and split: EVERY counter it will advance — the person
-    /// epoch and each relation's binding epoch — is validated before the first write, and the
-    /// whole command runs on a working clone committed only on full success. Before this,
-    /// `binding_epoch += 1` on a snapshot-installed ceiling epoch panicked in debug and wrapped
-    /// in release, after person control had already been flipped to `controlled` and its event
-    /// journalled — a partial mutation that left the register asserting a control state its own
-    /// relations contradicted.
+    /// Recovery mutates one person and every one of its live relations, all or nothing: EVERY
+    /// counter it will advance — the person epoch and each relation's binding epoch — and the
+    /// journal budget are validated before the first write, so one relation at its ceiling
+    /// refuses the whole recovery rather than restoring control over relations it could not
+    /// fence.
     ///
     /// P4: the person's recovery attempt must exist, be uncontested, and have sat out its
     /// quarantine at `now`; and the adjudicator must not be conflicted (it recorded the
@@ -578,9 +542,9 @@ impl IdentityRegister {
         {
             return Err(IdentityError::RecoveryAdjudicatorConflict);
         }
-        self.transact(|working| {
-            working.apply_complete_recovery(cap, subject)?;
-            working.recovery_attempts.remove(subject);
+        self.preflighted(|register| {
+            register.apply_complete_recovery(cap, subject)?;
+            register.recovery_attempts.remove(subject);
             Ok(())
         })
     }
@@ -608,11 +572,8 @@ impl IdentityRegister {
         // its ceiling refuses the whole recovery rather than fencing some relations and not
         // others.
         let live: Vec<MembershipId> = self
-            .memberships
-            .values()
-            .filter(|membership| {
-                &membership.subject == subject && membership.state.is_pair_reserving()
-            })
+            .memberships_of(subject)
+            .filter(|membership| membership.state.is_pair_reserving())
             .map(|membership| membership.membership_id.clone())
             .collect();
         for membership_id in &live {
@@ -675,5 +636,670 @@ impl IdentityRegister {
             )?;
         }
         Ok(())
+    }
+
+    /// Install (or replace) one membership's recovery-code set and its lookups.
+    fn install_recovery_codes(&mut self, set: crate::recovery::RecoveryCodeSet) {
+        if let Some(replaced) = self.recovery_codes.remove(&set.membership) {
+            self.indexes.forget_recovery_codes(&replaced);
+        }
+        self.indexes.record_recovery_codes(&set);
+        self.recovery_codes.insert(set.membership.clone(), set);
+    }
+
+    fn remove_recovery_codes(&mut self, membership: &MembershipId) {
+        if let Some(removed) = self.recovery_codes.remove(membership) {
+            self.indexes.forget_recovery_codes(&removed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use pretty_assertions::assert_eq;
+
+    use crate::register::test_support::*;
+
+    #[test]
+    fn a_second_compromise_of_a_compromised_person_is_refused_without_effect() {
+        let mut register = register();
+        settled_person(&mut register, "alice", APP_A, "user-1");
+        register
+            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
+            .unwrap();
+        let before = (*register).clone();
+        assert!(matches!(
+            register
+                .record_compromise(&adjudicator(), &subject("alice"), "credential-leak")
+                .unwrap_err(),
+            IdentityError::ControlNotCurrent {
+                control: "compromised",
+                ..
+            }
+        ));
+        // Nothing changed: no event, no epoch advance.
+        assert_whole_state_eq(&register, &before);
+        // The refusal does not mask the role gate.
+        assert!(matches!(
+            register
+                .record_compromise(&controller(), &subject("alice"), "credential-leak")
+                .unwrap_err(),
+            IdentityError::AuthorityInsufficient { .. }
+        ));
+    }
+
+    #[test]
+    fn compromise_suspends_every_membership_and_quarantines_every_binding() {
+        let mut register = register();
+        let membership = settled_person(&mut register, "alice", APP_A, "user-1");
+        let oauth = oauth_login(&register, APP_A, "provider-sub-1");
+        let binding = register
+            .link_as(&subject("alice"), &application(APP_A), &oauth)
+            .unwrap();
+        register
+            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
+            .unwrap();
+        assert_eq!(
+            register.person(&subject("alice")).unwrap().control,
+            ControlState::Compromised
+        );
+        assert_eq!(
+            register.membership(&membership).unwrap().state,
+            MembershipState::Suspended
+        );
+        assert_eq!(
+            register.binding(&binding).unwrap().state,
+            BindingState::Quarantined
+        );
+        // A quarantined binding keeps its reservation and resolves no ordinary login.
+        let view = register
+            .membership_view(&subject("alice"), &application(APP_A))
+            .unwrap();
+        assert_eq!(
+            register.resolve(
+                &oauth_key(&register, APP_A, "provider-sub-1"),
+                &application(APP_A)
+            ),
+            Ok(ResolutionOutcome::Suspended { view })
+        );
+        // Every compromise transition declares a dependency fence.
+        assert!(
+            register
+                .events()
+                .iter()
+                .filter(|event| event.reason_class == "account-takeover")
+                .all(
+                    |event| event.dependency_fence == DependencyFence::EXHAUSTIVE
+                        || event.dependency_fence == DependencyFence::BINDING_ONLY
+                )
+        );
+    }
+
+    #[test]
+    fn recovery_restores_control_without_reactivating_or_creating_anything() {
+        let mut register = register();
+        let membership = settled_person(&mut register, "alice", APP_A, "user-1");
+        register
+            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
+            .unwrap();
+        register.begin_recovery_as(&subject("alice")).unwrap();
+        assert_eq!(
+            register.person(&subject("alice")).unwrap().control,
+            ControlState::RecoveryHeld
+        );
+        let epoch_before = register.membership(&membership).unwrap().binding_epoch;
+        register
+            .complete_recovery(&other_adjudicator(), &subject("alice"), AFTER_QUARANTINE)
+            .unwrap();
+        assert_eq!(
+            register.person(&subject("alice")).unwrap().control,
+            ControlState::Controlled
+        );
+        assert!(register.membership(&membership).unwrap().binding_epoch > epoch_before);
+        // Recovery reactivates nothing by itself: the relation stays suspended, and only the
+        // person-level control fact was restored.
+        assert_eq!(
+            register.membership(&membership).unwrap().state,
+            MembershipState::Suspended
+        );
+        assert!(
+            !register
+                .membership(&membership)
+                .unwrap()
+                .state
+                .authorizes_effects()
+        );
+        // Reactivation is separately authorized, and only the adjudicator holds it.
+        assert!(matches!(
+            register
+                .transition_membership(
+                    &controller(),
+                    &membership,
+                    MembershipTransition::Reactivate,
+                    "post-recovery",
+                )
+                .unwrap_err(),
+            IdentityError::AuthorityInsufficient { .. }
+        ));
+        register
+            .transition_membership(
+                &adjudicator(),
+                &membership,
+                MembershipTransition::Reactivate,
+                "post-recovery",
+            )
+            .unwrap();
+        assert_eq!(
+            register.membership(&membership).unwrap().state,
+            MembershipState::Active
+        );
+        let alice = register.person(&subject("alice")).unwrap();
+        assert!(alice.control.is_current());
+        assert_eq!(alice.uncertainty(), None);
+    }
+
+    #[test]
+    fn recovery_cannot_be_completed_without_having_been_begun() {
+        let mut register = register();
+        settled_person(&mut register, "alice", APP_A, "user-1");
+        assert!(matches!(
+            register
+                .complete_recovery(&other_adjudicator(), &subject("alice"), AFTER_QUARANTINE)
+                .unwrap_err(),
+            IdentityError::ControlNotCurrent { .. }
+        ));
+    }
+
+    // Finding 6: recovery completion must journal one membership event per relation whose
+    // binding epoch it advances, so the event log can reconstruct those epochs.
+    #[test]
+    fn recovery_completion_journals_a_binding_epoch_fence_per_membership() {
+        let mut register = register();
+        let membership = settled_person(&mut register, "alice", APP_A, "user-1");
+        register
+            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
+            .unwrap();
+        register.begin_recovery_as(&subject("alice")).unwrap();
+        register
+            .complete_recovery(&other_adjudicator(), &subject("alice"), AFTER_QUARANTINE)
+            .unwrap();
+        let fences: Vec<_> = register
+            .events()
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event.kind,
+                    IdentityEventKind::MembershipBindingEpochFenced { .. }
+                )
+            })
+            .collect();
+        // Exactly one relation was fenced, and its event carries the advanced binding epoch.
+        assert_eq!(fences.len(), 1);
+        let fence = fences[0];
+        assert_eq!(fence.membership.as_ref(), Some(&membership));
+        assert_eq!(
+            fence.binding_epoch,
+            Some(register.membership(&membership).unwrap().binding_epoch)
+        );
+    }
+
+    /// MAJOR 5. `restore` admitted ceiling epochs, and `complete_recovery` then appended the
+    /// person event and flipped control to `controlled` before running `binding_epoch += 1`,
+    /// which panicked in debug and wrapped in release — a partial mutation reachable from bytes.
+    ///
+    /// Every counter is now validated at restore, and recovery pre-validates every advance it
+    /// will make before the first write and commits on a working clone.
+    #[test]
+    fn recovery_refuses_all_or_nothing_at_a_ceiling_binding_epoch() {
+        let mut register = register();
+        let membership = settled_person(&mut register, "alice", APP_A, "user-1");
+        register.begin_recovery_as(&subject("alice")).unwrap();
+
+        // A ceiling binding epoch is refused at restore outright.
+        let mut snapshot = serde_json::to_value(&*register).unwrap();
+        snapshot["memberships"][membership.as_str()]["binding_epoch"] = serde_json::json!(u64::MAX);
+        assert!(matches!(
+            IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap()).unwrap_err(),
+            IdentityError::RestoreInvariantViolated { .. }
+        ));
+
+        // One below the reserved ceiling is legitimate state, and recovery's FIRST completion
+        // consumes it to `MAX - 1`. The second relation-fencing advance would publish
+        // unrestorable `MAX`, so the whole command refuses.
+        snapshot["memberships"][membership.as_str()]["binding_epoch"] =
+            serde_json::json!(u64::MAX - 2);
+        register.register =
+            IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        register
+            .complete_recovery(&other_adjudicator(), &subject("alice"), AFTER_QUARANTINE)
+            .unwrap();
+        assert_eq!(
+            register.membership(&membership).unwrap().binding_epoch,
+            u64::MAX - 1
+        );
+
+        let before = serde_json::to_vec(&*register).unwrap();
+        register.begin_recovery_as(&subject("alice")).unwrap();
+        let control_before = register.person(&subject("alice")).unwrap().control;
+        let staged = serde_json::to_vec(&*register).unwrap();
+        assert_ne!(staged, before);
+        assert_eq!(
+            register
+                .complete_recovery(&other_adjudicator(), &subject("alice"), AFTER_QUARANTINE)
+                .unwrap_err(),
+            IdentityError::OrdinalCeilingReached {
+                counter: "binding-epoch"
+            }
+        );
+        // ALL of nothing: control was not flipped, no event was journalled, and the aggregate is
+        // byte-identical to the moment before the refused command.
+        assert_eq!(
+            register.person(&subject("alice")).unwrap().control,
+            control_before
+        );
+        assert_eq!(serde_json::to_vec(&*register).unwrap(), staged);
+    }
+
+    #[test]
+    fn remediation_idten_01_compromise_epoch_exhaustion_is_atomic_across_memberships() {
+        let mut register = register();
+        settled_person(&mut register, "alice", APP_A, "user-1");
+        let (second, _) = register.join_existing("alice", APP_B, "user-1b").unwrap();
+        register.register = restore_patched(&register, |snapshot| {
+            snapshot["memberships"][second.as_str()]["membership_epoch"] =
+                serde_json::json!(u64::MAX - 1);
+        });
+        let before = register.register.clone();
+        assert_eq!(
+            register
+                .record_compromise(&adjudicator(), &subject("alice"), "theft")
+                .unwrap_err(),
+            IdentityError::OrdinalCeilingReached {
+                counter: "membership-epoch"
+            }
+        );
+        assert_whole_state_eq(&register.register, &before);
+        assert_eq!(
+            register.person(&subject("alice")).unwrap().control,
+            ControlState::Controlled
+        );
+    }
+
+    #[test]
+    fn a_compromise_quarantines_every_live_binding_even_of_an_already_suspended_membership() {
+        let mut register = register();
+        let membership = login_settled_alice(&mut register);
+        // A binding linked before the compromise, then the membership is suspended first.
+        let second = alice_links_second(&mut register);
+        register
+            .transition_membership(
+                &mint(required_membership_roles(MembershipTransition::Suspend)[0]),
+                &membership,
+                MembershipTransition::Suspend,
+                "policy",
+            )
+            .unwrap();
+        assert_eq!(
+            register.binding(&second).unwrap().state,
+            BindingState::Active
+        );
+        register
+            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
+            .unwrap();
+        let live: Vec<_> = register
+            .bindings
+            .values()
+            .filter(|binding| {
+                binding.membership_id == membership && binding.state == BindingState::Active
+            })
+            .collect();
+        assert!(live.is_empty(), "{live:?}");
+        assert_eq!(
+            register.binding(&second).unwrap().state,
+            BindingState::Quarantined
+        );
+        for sub in ["sub-alice", "sub-alice-second"] {
+            assert!(
+                register
+                    .login_session_capability(fresh_login(&register, APP_A, sub), tokens::NOW)
+                    .is_err(),
+                "{sub}"
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_codes_need_a_step_up_and_only_keyed_verifiers_are_kept() {
+        let mut register = register();
+        let membership = login_settled_alice(&mut register);
+        let plain = alice_cap(&register);
+        assert_eq!(
+            register
+                .enroll_recovery_codes(&plain, &codes(1), RECOVERY_BEGUN_AT)
+                .unwrap_err(),
+            step_up_required("recovery-codes")
+        );
+        let shown = alice_enrols(&mut register, 1);
+        assert_eq!(shown.len(), crate::recovery::RECOVERY_CODES_PER_SET);
+        // At rest: lookups and keyed verifiers, never a secret or a shown code.
+        let snapshot = serde_json::to_string(&register.register).unwrap();
+        for code in &shown {
+            let secret = &code[27..];
+            assert!(
+                !snapshot.contains(code.as_str()) && !snapshot.contains(secret),
+                "{code}"
+            );
+        }
+        assert_eq!(register.recovery_codes[&membership].generation, 1);
+        // Re-enrolling replaces the set: the old codes stop working.
+        let replaced = alice_enrols(&mut register, 2);
+        assert_eq!(register.recovery_codes[&membership].generation, 2);
+        let mut probe = register.register.clone();
+        assert_eq!(
+            probe
+                .begin_recovery_with_code(&shown[0], RECOVERY_BEGUN_AT)
+                .unwrap_err(),
+            recovery_refused()
+        );
+        probe
+            .begin_recovery_with_code(&replaced[0], RECOVERY_BEGUN_AT)
+            .unwrap();
+        // The set survives a restore; a set for a missing membership does not.
+        let restored =
+            IdentityRegister::restore(&serde_json::to_vec(&register.register).unwrap()).unwrap();
+        assert_eq!(restored.recovery_codes, register.recovery_codes);
+        let mut forged = serde_json::to_value(&register.register).unwrap();
+        let sets = forged["recovery_codes"].as_object_mut().unwrap();
+        let set = sets.values().next().unwrap().clone();
+        sets.insert("membership-missing".to_owned(), set);
+        assert!(IdentityRegister::restore(&serde_json::to_vec(&forged).unwrap()).is_err());
+    }
+
+    #[test]
+    fn a_recovery_code_begins_recovery_once_and_every_refusal_looks_the_same() {
+        let mut register = register();
+        let membership = login_settled_alice(&mut register);
+        let shown = alice_enrols(&mut register, 1);
+        let before = register.register.clone();
+        // Malformed, unknown lookup, and right lookup with a wrong secret: one refusal.
+        let lookup_part = &shown[0][4..26];
+        let wrong_secret = format!("rc1_{lookup_part}_{}", "A".repeat(22));
+        let unknown = format!("rc1_{}_{}", "B".repeat(22), "A".repeat(22));
+        for bad in ["rc1_x", unknown.as_str(), wrong_secret.as_str()] {
+            assert_eq!(
+                register
+                    .begin_recovery_with_code(bad, RECOVERY_BEGUN_AT)
+                    .unwrap_err(),
+                recovery_refused(),
+                "{bad}"
+            );
+        }
+        assert_whole_state_eq(&before, &register);
+        let cap = register
+            .begin_recovery_with_code(&shown[3], RECOVERY_BEGUN_AT)
+            .unwrap();
+        assert_eq!(cap.class(), SubjectSessionClass::RightsRecovery);
+        assert_eq!(cap.membership(), Some(&membership));
+        let alice = register.person(&subject("alice")).unwrap();
+        assert_eq!(alice.control, ControlState::RecoveryHeld);
+        assert_eq!(
+            register.recovery_attempts[&subject("alice")].quarantine_until,
+            AFTER_QUARANTINE
+        );
+        // The whole set is consumed: no other code of it works, nor the used one.
+        assert!(register.recovery_codes.is_empty());
+        for code in [&shown[3], &shown[4]] {
+            assert_eq!(
+                register
+                    .begin_recovery_with_code(code, RECOVERY_BEGUN_AT + 1)
+                    .unwrap_err(),
+                recovery_refused()
+            );
+        }
+        // The session it anchors is the code-origin rights class, with no binding.
+        let anchor = register.session_anchor(&cap).unwrap();
+        assert!(anchor.recovery_code && anchor.binding.is_none());
+        let resumed = register.capability_from_anchor(&anchor).unwrap();
+        assert_eq!(resumed.class(), SubjectSessionClass::RightsRecovery);
+        // It reads only: no step-up, no leave, and it cannot contest its own recovery.
+        assert!(
+            register
+                .step_up(
+                    register.capability_from_anchor(&anchor).unwrap(),
+                    fresh_login(&register, APP_A, "sub-alice"),
+                    StepUpAction::Leave,
+                    STEP_UP_STARTED,
+                    tokens::NOW,
+                )
+                .is_err()
+        );
+        assert!(matches!(
+            register
+                .contest_recovery(&resumed, RECOVERY_BEGUN_AT + 10)
+                .unwrap_err(),
+            IdentityError::RecoveryRefused { .. }
+        ));
+        // A forged code-origin anchor (tag) mints nothing.
+        let mut forged = anchor.clone();
+        forged.membership_epoch += 1;
+        assert!(register.capability_from_anchor(&forged).is_err());
+    }
+
+    #[test]
+    fn a_still_working_provider_sign_in_contests_a_pending_recovery_during_its_quarantine() {
+        let mut register = register();
+        login_settled_alice(&mut register);
+        let shown = alice_enrols(&mut register, 1);
+        let code_cap = register
+            .begin_recovery_with_code(&shown[0], RECOVERY_BEGUN_AT)
+            .unwrap();
+        let code_anchor = register.session_anchor(&code_cap).unwrap();
+        // The real person's provider account still works: a rights-class sign-in.
+        let login = register
+            .login_session_capability(fresh_login(&register, APP_A, "sub-alice"), tokens::NOW)
+            .unwrap();
+        assert_eq!(login.class(), SubjectSessionClass::RightsRecovery);
+        assert_eq!(
+            register.recovery_status(&login).unwrap().quarantine_until,
+            AFTER_QUARANTINE
+        );
+        // Not after the quarantine ended.
+        let mut late = register.register.clone();
+        assert!(late.contest_recovery(&login, AFTER_QUARANTINE).is_err());
+        register
+            .contest_recovery(&login, RECOVERY_BEGUN_AT + 60)
+            .unwrap();
+        let alice = register.person(&subject("alice")).unwrap();
+        assert_eq!(alice.control, ControlState::Controlled);
+        assert!(
+            register.recovery_attempts[&subject("alice")]
+                .contested_at
+                .is_some()
+        );
+        // The code session is gone, a contested recovery never completes, even later.
+        assert!(register.capability_from_anchor(&code_anchor).is_err());
+        let mut probe = register.register.clone();
+        probe
+            .transition_membership(
+                &policy(),
+                &register.recovery_attempts[&subject("alice")]
+                    .membership
+                    .clone(),
+                MembershipTransition::Restrict,
+                "policy",
+            )
+            .unwrap();
+        assert_eq!(
+            register
+                .complete_recovery(&other_adjudicator(), &subject("alice"), AFTER_QUARANTINE)
+                .unwrap_err(),
+            IdentityError::RecoveryContested
+        );
+        // A second contest finds nothing.
+        let again = register
+            .login_session_capability(fresh_login(&register, APP_A, "sub-alice"), tokens::NOW)
+            .unwrap();
+        assert!(
+            register
+                .contest_recovery(&again, RECOVERY_BEGUN_AT + 61)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn completion_waits_for_the_quarantine_and_never_by_the_compromise_recorder() {
+        let mut register = register();
+        let membership = login_settled_alice(&mut register);
+        let shown = alice_enrols(&mut register, 1);
+        register
+            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
+            .unwrap();
+        // A compromised person reaches recovery through a code, with no provider account.
+        assert!(
+            register
+                .login_session_capability(fresh_login(&register, APP_A, "sub-alice"), tokens::NOW)
+                .is_err()
+        );
+        register
+            .begin_recovery_with_code(&shown[0], RECOVERY_BEGUN_AT)
+            .unwrap();
+        let early = AFTER_QUARANTINE - 1;
+        assert_eq!(
+            register
+                .complete_recovery(&other_adjudicator(), &subject("alice"), early)
+                .unwrap_err(),
+            IdentityError::RecoveryQuarantineActive
+        );
+        assert_eq!(
+            register
+                .complete_recovery(&adjudicator(), &subject("alice"), AFTER_QUARANTINE)
+                .unwrap_err(),
+            IdentityError::RecoveryAdjudicatorConflict
+        );
+        register
+            .complete_recovery(&other_adjudicator(), &subject("alice"), AFTER_QUARANTINE)
+            .unwrap();
+        let alice = register.person(&subject("alice")).unwrap();
+        assert_eq!(alice.control, ControlState::Controlled);
+        assert!(!register.recovery_attempts.contains_key(&subject("alice")));
+        // Completion revives nothing: the membership is still suspended, the old binding
+        // still quarantined; the person signs in again only through a new binding after an
+        // adjudicator reactivates the membership.
+        assert_eq!(
+            register.membership(&membership).unwrap().state,
+            MembershipState::Suspended
+        );
+        register
+            .issue_invitation(&provisioner(), &membership, &secret(9), tokens::NOW)
+            .unwrap();
+        register
+            .redeem_with(
+                &secret(9).expose_once(),
+                APP_A,
+                "sub-alice-new",
+                tokens::NOW,
+            )
+            .unwrap();
+        assert!(
+            register
+                .login_session_capability(fresh_login(&register, APP_A, "sub-alice"), tokens::NOW)
+                .is_err()
+        );
+        register
+            .transition_membership(
+                &mint(required_membership_roles(MembershipTransition::Reactivate)[0]),
+                &membership,
+                MembershipTransition::Reactivate,
+                "post-recovery",
+            )
+            .unwrap();
+        let normal = register
+            .login_session_capability(fresh_login(&register, APP_A, "sub-alice-new"), tokens::NOW)
+            .unwrap();
+        assert_eq!(normal.class(), SubjectSessionClass::Ordinary);
+    }
+
+    #[test]
+    fn recovery_never_revives_a_terminal_membership() {
+        let mut register = register();
+        login_settled_alice(&mut register);
+        let shown = alice_enrols(&mut register, 1);
+        let leave = alice_stepped_up(&register, StepUpAction::Leave);
+        register
+            .leave_application(&leave, &subject("alice"), &application(APP_A))
+            .unwrap();
+        // Leaving and terminated memberships' codes begin nothing.
+        assert_eq!(
+            register
+                .begin_recovery_with_code(&shown[0], RECOVERY_BEGUN_AT)
+                .unwrap_err(),
+            recovery_refused()
+        );
+        let departure = step_up_departure(&register, register.departure_capability(leave).unwrap());
+        let membership = departure.membership().unwrap().clone();
+        register.close_departure(&departure, &membership).unwrap();
+        assert_eq!(
+            register
+                .begin_recovery_with_code(&shown[1], RECOVERY_BEGUN_AT)
+                .unwrap_err(),
+            recovery_refused()
+        );
+        assert_eq!(
+            register.membership(&membership).unwrap().state,
+            MembershipState::Terminated
+        );
+    }
+
+    #[test]
+    fn a_recovery_attempt_survives_restore_and_a_forged_one_is_refused() {
+        let mut register = register();
+        login_settled_alice(&mut register);
+        let shown = alice_enrols(&mut register, 1);
+        register
+            .begin_recovery_with_code(&shown[0], RECOVERY_BEGUN_AT)
+            .unwrap();
+        let restored =
+            IdentityRegister::restore(&serde_json::to_vec(&register.register).unwrap()).unwrap();
+        assert_eq!(restored.recovery_attempts, register.recovery_attempts);
+        // A shortened quarantine, or an attempt for a person who is not recovery-held,
+        // fails revalidation.
+        let mut forged = serde_json::to_value(&register.register).unwrap();
+        forged["recovery_attempts"]["alice"]["quarantine_until"] =
+            serde_json::json!(RECOVERY_BEGUN_AT + 1);
+        assert!(IdentityRegister::restore(&serde_json::to_vec(&forged).unwrap()).is_err());
+        let mut forged = serde_json::to_value(&register.register).unwrap();
+        let attempt = forged["recovery_attempts"]["alice"].clone();
+        forged["recovery_attempts"]["bob"] = attempt;
+        assert!(IdentityRegister::restore(&serde_json::to_vec(&forged).unwrap()).is_err());
+    }
+
+    #[test]
+    fn the_compromise_recorder_stays_conflicted_after_the_journal_drops_its_event() {
+        let mut register = register();
+        login_settled_alice(&mut register);
+        let shown = alice_enrols(&mut register, 1);
+        register
+            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
+            .unwrap();
+        flood_journal(&mut register, MAX_RETAINED_IDENTITY_EVENTS + 1);
+        assert!(register.events().iter().all(|event| !matches!(
+            &event.kind,
+            IdentityEventKind::PersonControlChanged { after, .. } if after == "compromised"
+        )));
+        register.register = restore_sealed_roundtrip(&register);
+        register
+            .begin_recovery_with_code(&shown[0], RECOVERY_BEGUN_AT)
+            .unwrap();
+        assert_eq!(
+            register
+                .complete_recovery(&adjudicator(), &subject("alice"), AFTER_QUARANTINE)
+                .unwrap_err(),
+            IdentityError::RecoveryAdjudicatorConflict
+        );
+        register
+            .complete_recovery(&other_adjudicator(), &subject("alice"), AFTER_QUARANTINE)
+            .unwrap();
     }
 }

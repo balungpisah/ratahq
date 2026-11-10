@@ -210,7 +210,7 @@ fn genesis_installs_exact_management_pair() {
             Environment::Production,
             UnixSeconds(2_001)
         ),
-        Ok(ResolutionOutcome::Suspended { application })
+        Ok(ResolutionOutcome::NotYetServing { application })
             if application.as_str() == "management-application"
     ));
     let disposition = registry.genesis_disposition().unwrap();

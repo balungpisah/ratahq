@@ -1,11 +1,107 @@
-//! Person merge and erroneous-merge split for the identity register.
-//!
-//! Extracted from `register.rs` without behaviour change: inherent `impl` blocks
-//! may live in any module of the same crate. The shared journal helper `append`
-//! stays in the parent beside the other commands that call it.
+//! Person merge and erroneous-merge split for the identity register: the adjudicator's
+//! authorizations, the retained merge manifest, and the two commands.
 
 use super::*;
 use crate::domain::ActorRef;
+
+/// What a merge did to one membership. Nothing is bulk copied; each outcome names the exact
+/// individually authorized transition that was applied.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, tag = "outcome", rename_all = "kebab-case")]
+pub enum MergeMembershipOutcome {
+    /// The continuing person's own membership stayed current with advanced epochs.
+    RemainedCurrent,
+    /// The continuing person already held this pair; the duplicate's membership was
+    /// superseded and no authority was copied into the existing one.
+    SupersededIntoExisting { continuing_membership: MembershipId },
+    /// The continuing person held no membership here; the duplicate's was superseded and a
+    /// fresh provisional successor with a new ID and handle was created.
+    SupersededWithSuccessor { successor_membership: MembershipId },
+}
+
+/// The per-membership merge audit row. `origin_subject` is the load-bearing field: it is the
+/// human this relation belonged to *before* the merge, and an erroneous-merge split may
+/// assign the relation to that human and to no other.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergedMembership {
+    pub origin_subject: SubjectId,
+    pub origin_membership: MembershipId,
+    pub origin_state: MembershipState,
+    pub application: ApplicationId,
+    pub outcome: MergeMembershipOutcome,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, tag = "outcome", rename_all = "kebab-case")]
+pub enum MergeBindingOutcome {
+    /// Uniqueness or control was unresolved, so the binding kept its reservation and resolved
+    /// no login.
+    Quarantined,
+    /// Individually authorized and conflict-checked: the source was terminalized as
+    /// transferred and a fresh binding was created under the continuing relation.
+    Rebound { new_binding: BindingId },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergedBinding {
+    pub origin_subject: SubjectId,
+    pub origin_membership: MembershipId,
+    pub origin_binding: BindingId,
+    pub outcome: MergeBindingOutcome,
+}
+
+/// The complete before/after dependency manifest of one merge. It is retained so a later
+/// erroneous-merge split can reattribute every relation to the human it came from without
+/// guessing, and so no relation can be assigned to a different human.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeRecord {
+    pub case: ResolutionCaseId,
+    pub continuing: SubjectId,
+    pub duplicate: SubjectId,
+    pub memberships: Vec<MergedMembership>,
+    pub bindings: Vec<MergedBinding>,
+    /// Protected lineage between the erroneous merge and its repair.
+    pub split_repaired_by: Option<ResolutionCaseId>,
+}
+
+/// The adjudicator's merge authorization.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeAuthorization {
+    pub case: ResolutionCaseId,
+    pub continuing: SubjectId,
+    pub duplicate: SubjectId,
+    /// The bindings the adjudicator individually authorized to be rebound under fresh proof.
+    /// Everything not named here is quarantined: silence never rebinds.
+    pub rebind: BTreeSet<BindingId>,
+}
+
+/// How one pre-merge relation is reattributed by a split.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, tag = "assignment", rename_all = "kebab-case")]
+pub enum SplitAssignment {
+    /// Proven to remain with the human that currently holds it. Legal only where that human
+    /// is also the relation's recorded origin.
+    RemainsWith { subject: SubjectId },
+    /// Proven to belong to a different human than the post-merge holder. The named subject
+    /// must be the relation's recorded origin.
+    AssignTo { subject: SubjectId },
+    /// The proper claimant or source cannot yet be established. The relation is suspended and
+    /// its bindings quarantined until it can be.
+    Ambiguous,
+}
+
+/// The adjudicator's split authorization. Every membership the merge recorded must appear.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SplitAuthorization {
+    pub case: ResolutionCaseId,
+    pub merge_case: ResolutionCaseId,
+    pub assignments: BTreeMap<MembershipId, SplitAssignment>,
+}
 
 /// The frozen proposal a second adjudicator approves, as journalled by
 /// [`IdentityRegister::record_dual_control_approval`].
@@ -21,10 +117,6 @@ pub struct DualControlApproval<'a> {
 }
 
 impl IdentityRegister {
-    // -----------------------------------------------------------------------------------
-    // Merge and erroneous-merge split
-    // -----------------------------------------------------------------------------------
-
     /// Journal that a second, distinct adjudicator approved a frozen dual-control proposal.
     ///
     /// The owning service calls this in the same command as the [`Self::merge_persons`] or
@@ -141,11 +233,8 @@ impl IdentityRegister {
         }
 
         let duplicate_memberships: Vec<MembershipRecord> = self
-            .memberships
-            .values()
-            .filter(|membership| {
-                membership.subject == duplicate && membership.state.is_pair_reserving()
-            })
+            .memberships_of(&duplicate)
+            .filter(|membership| membership.state.is_pair_reserving())
             .cloned()
             .collect();
         if duplicate_memberships
@@ -273,8 +362,7 @@ impl IdentityRegister {
                 } else {
                     // An unrebound binding ends quarantined, keeping its reservation. A binding
                     // that is already quarantined is left as it is: re-issuing the Quarantine
-                    // edge would be an illegal transition, and before this was corrected an
-                    // already-quarantined source binding aborted the whole merge midway.
+                    // edge would be an illegal transition and abort the whole merge.
                     if record.state == BindingState::Active {
                         self.transition_binding(
                             cap,
@@ -671,4 +759,790 @@ fn refuse_frozen_control(
         });
     }
     Ok(())
+}
+
+/// A relation the merge superseded has no current holder, so it cannot "remain" with anyone.
+/// The adjudicator must assign it to its origin human or mark it ambiguous.
+fn remains_with_superseded(
+    merge_case: &ResolutionCaseId,
+    membership: &MembershipId,
+) -> IdentityError {
+    IdentityError::MergeCaseRefused {
+        case: merge_case.to_string(),
+        detail: format!(
+            "membership {membership} was superseded by the merge and has no current holder; \
+             assign it to its origin human or mark it ambiguous"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use pretty_assertions::assert_eq;
+
+    use crate::register::test_support::*;
+
+    #[test]
+    fn a_dual_control_approval_is_journalled_and_refuses_self_approval() {
+        let mut register = register();
+        let proposer = ActorRef::new("proposer-1").unwrap();
+        let approval = crate::DualControlApproval {
+            proposal: "proposal-1",
+            action: "merge",
+            case: &case("case-dual-1"),
+            proposer: &proposer,
+            proposer_reason_class: "same-human-evidence",
+        };
+        let before = register.events().len();
+        // The proposer itself cannot approve, and a non-adjudicator role is refused.
+        let own = test_bootstrap()
+            .grant(IdentityActorRole::IdentityAdjudicator, proposer.clone())
+            .unwrap();
+        assert!(matches!(
+            register
+                .record_dual_control_approval(&own, approval, "concurs")
+                .unwrap_err(),
+            IdentityError::AuthorityInsufficient { .. }
+        ));
+        assert!(matches!(
+            register
+                .record_dual_control_approval(&policy(), approval, "concurs")
+                .unwrap_err(),
+            IdentityError::AuthorityInsufficient { .. }
+        ));
+        assert_eq!(register.events().len(), before);
+        register
+            .record_dual_control_approval(&adjudicator(), approval, "second-review-concurs")
+            .unwrap();
+        let event = register.events().back().unwrap();
+        assert_eq!(
+            event.kind,
+            IdentityEventKind::DualControlApproved {
+                proposal: "proposal-1".to_owned(),
+                action: "merge".to_owned(),
+                case: case("case-dual-1"),
+                proposer,
+                proposer_reason_class: "same-human-evidence".to_owned(),
+            }
+        );
+        assert_eq!(event.actor.actor_ref.as_str(), TEST_ACTOR_REF);
+        assert_eq!(event.reason_class, "second-review-concurs");
+        let encoded = serde_json::to_value(event).unwrap();
+        assert_eq!(encoded["kind"]["kind"], "dual-control-approved");
+    }
+
+    #[test]
+    fn merge_and_split_refuse_a_compromised_or_recovery_held_person() {
+        let authorization = || MergeAuthorization {
+            case: case("case-merge"),
+            continuing: subject("alice"),
+            duplicate: subject("alias"),
+            rebind: BTreeSet::new(),
+        };
+        // Either person compromised or recovery-held freezes the merge, with no effect.
+        for (who, frozen) in [
+            ("alice", "compromised"),
+            ("alias", "compromised"),
+            ("alice", "recovery-held"),
+            ("alias", "recovery-held"),
+        ] {
+            let (mut register, ..) = merge_fixture();
+            if frozen == "compromised" {
+                register
+                    .record_compromise(&adjudicator(), &subject(who), "account-takeover")
+                    .unwrap();
+            } else {
+                register.begin_recovery_as(&subject(who)).unwrap();
+            }
+            let before = (*register).clone();
+            assert!(
+                matches!(
+                    register.merge_persons(&adjudicator(), authorization()).unwrap_err(),
+                    IdentityError::ControlNotCurrent { control, .. } if control == frozen
+                ),
+                "{who} {frozen}"
+            );
+            assert_whole_state_eq(&register, &before);
+        }
+
+        // A split of an applied merge is frozen the same way.
+        let (mut register, _alice_a, alice_b, alias_b) = merge_fixture();
+        merge(&mut register, BTreeSet::new());
+        register.begin_recovery_as(&subject("alice")).unwrap();
+        let before = (*register).clone();
+        let split = SplitAuthorization {
+            case: case("case-split"),
+            merge_case: case("case-merge"),
+            assignments: BTreeMap::from([
+                (
+                    alias_b,
+                    SplitAssignment::AssignTo {
+                        subject: subject("alias"),
+                    },
+                ),
+                (
+                    alice_b,
+                    SplitAssignment::RemainsWith {
+                        subject: subject("alice"),
+                    },
+                ),
+            ]),
+        };
+        assert!(matches!(
+            register.split_merge(&adjudicator(), split).unwrap_err(),
+            IdentityError::ControlNotCurrent {
+                control: "recovery-held",
+                ..
+            }
+        ));
+        assert_whole_state_eq(&register, &before);
+    }
+
+    #[test]
+    fn merge_supersedes_the_duplicate_relation_without_copying_authority() {
+        let (mut register, _alice_a, alice_b, alias_b) = merge_fixture();
+        let epochs_before = register.membership(&alice_b).unwrap().membership_epoch;
+        let record = merge(&mut register, BTreeSet::new());
+        // The duplicate's relation is superseded; the continuing relation stays current with
+        // advanced epochs and receives nothing.
+        assert_eq!(
+            register.membership(&alias_b).unwrap().state,
+            MembershipState::Superseded
+        );
+        assert_eq!(
+            register.membership(&alice_b).unwrap().state,
+            MembershipState::Active
+        );
+        assert!(register.membership(&alice_b).unwrap().membership_epoch > epochs_before);
+        // The duplicate record is a non-reusable alias of the continuing record.
+        assert_eq!(
+            register.person(&subject("alias")).unwrap().disposition,
+            PersonDisposition::Superseded {
+                continuing: subject("alice")
+            }
+        );
+        let alice = register.person(&subject("alice")).unwrap();
+        assert_eq!(alice.disposition, PersonDisposition::Canonical);
+        assert!(alice.control.is_current());
+        // Unauthorized bindings are quarantined, never silently moved.
+        assert!(
+            record
+                .bindings
+                .iter()
+                .all(|binding| binding.outcome == MergeBindingOutcome::Quarantined)
+        );
+        assert_eq!(
+            register.resolve(&account_key(APP_B, "user-2b"), &application(APP_B)),
+            Ok(ResolutionOutcome::Superseded)
+        );
+        // The audit trail records the human each relation came from.
+        let merged = record
+            .memberships
+            .iter()
+            .find(|entry| entry.origin_membership == alias_b)
+            .unwrap();
+        assert_eq!(merged.origin_subject, subject("alias"));
+        assert_eq!(
+            merged.outcome,
+            MergeMembershipOutcome::SupersededIntoExisting {
+                continuing_membership: alice_b
+            }
+        );
+    }
+
+    #[test]
+    fn merge_creates_a_provisional_successor_where_the_continuing_person_had_no_relation() {
+        let mut register = register();
+        let alice_a = settled_person(&mut register, "alice", APP_A, "user-1");
+        let alias_b = settled_person(&mut register, "alias", APP_B, "user-2b");
+        register
+            .open_resolution_case(
+                &adjudicator(),
+                &subject("alias"),
+                case("case-merge"),
+                DuplicateRiskDecision::SuspectedDuplicate,
+                "identity-resolution-case-opened",
+            )
+            .unwrap();
+        let source_binding = register
+            .events()
+            .iter()
+            .filter_map(|event| event.binding.clone())
+            .find(|id| {
+                register
+                    .binding(id)
+                    .is_some_and(|record| record.membership_id == alias_b)
+            })
+            .unwrap();
+        let record = merge(&mut register, BTreeSet::from([source_binding.clone()]));
+        let successor = record
+            .memberships
+            .iter()
+            .find_map(|entry| match &entry.outcome {
+                MergeMembershipOutcome::SupersededWithSuccessor {
+                    successor_membership,
+                } => Some(successor_membership.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let successor_record = register.membership(&successor).unwrap();
+        // A successor inherits no access: it is provisional, with a fresh ID and handle.
+        assert_eq!(successor_record.state, MembershipState::Provisional);
+        assert_eq!(successor_record.subject, subject("alice"));
+        assert_eq!(successor_record.predecessor, Some(alias_b.clone()));
+        assert_ne!(
+            successor_record.handle,
+            register.membership(&alias_b).unwrap().handle
+        );
+        assert_ne!(
+            successor_record.handle,
+            register.membership(&alice_a).unwrap().handle
+        );
+        // The explicitly authorized binding was terminalized and re-created, never moved.
+        assert_eq!(
+            register.binding(&source_binding).unwrap().state,
+            BindingState::Transferred
+        );
+        let rebound = record
+            .bindings
+            .iter()
+            .find_map(|entry| match &entry.outcome {
+                MergeBindingOutcome::Rebound { new_binding } => Some(new_binding.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            register.binding(&rebound).unwrap().predecessor,
+            Some(source_binding)
+        );
+        assert_eq!(register.binding(&rebound).unwrap().membership_id, successor);
+    }
+
+    #[test]
+    fn merge_refuses_without_the_duplicates_open_resolution_case_or_the_adjudicator_role() {
+        let mut register = register();
+        settled_person(&mut register, "alice", APP_A, "user-1");
+        settled_person(&mut register, "alias", APP_B, "user-2b");
+        let authorization = MergeAuthorization {
+            case: case("case-merge"),
+            continuing: subject("alice"),
+            duplicate: subject("alias"),
+            rebind: BTreeSet::new(),
+        };
+        assert!(matches!(
+            register
+                .merge_persons(&adjudicator(), authorization.clone())
+                .unwrap_err(),
+            IdentityError::MergeCaseRefused { .. }
+        ));
+        // Support-only approval is impossible: the role is checked too.
+        assert!(matches!(
+            register
+                .merge_persons(&mint(IdentityActorRole::SupportPersonnel), authorization)
+                .unwrap_err(),
+            IdentityError::AuthorityInsufficient { .. }
+        ));
+    }
+
+    #[test]
+    fn an_erroneous_merge_splits_back_to_the_humans_it_joined() {
+        let (mut register, _alice_a, alice_b, alias_b) = merge_fixture();
+        let merge_record = merge(&mut register, BTreeSet::new());
+        // The merge quarantined the duplicate's binding under its now-superseded relation. It
+        // still holds the key reservation, so the split must release it.
+        let quarantined_binding = merge_record
+            .bindings
+            .iter()
+            .find(|entry| entry.origin_membership == alias_b)
+            .map(|entry| entry.origin_binding.clone())
+            .unwrap();
+        assert_eq!(
+            register.binding(&quarantined_binding).unwrap().state,
+            BindingState::Quarantined
+        );
+        let assignments = BTreeMap::from([
+            (
+                alias_b.clone(),
+                SplitAssignment::AssignTo {
+                    subject: subject("alias"),
+                },
+            ),
+            (
+                alice_b.clone(),
+                SplitAssignment::RemainsWith {
+                    subject: subject("alice"),
+                },
+            ),
+        ]);
+        let epochs_before = register.membership(&alice_b).unwrap().membership_epoch;
+        register
+            .split_merge(
+                &adjudicator(),
+                SplitAuthorization {
+                    case: case("case-split"),
+                    merge_case: case("case-merge"),
+                    assignments,
+                },
+            )
+            .unwrap();
+        // The wrongly merged human is restored as a canonical record with fresh lineage.
+        let alias = register.person(&subject("alias")).unwrap();
+        assert_eq!(alias.disposition, PersonDisposition::Canonical);
+        assert_eq!(alias.restored_by_split, Some(case("case-split")));
+        // Nothing favourable came back with it: control must be re-established.
+        assert_eq!(alias.control, ControlState::Uncontrolled);
+        // The relation is restored as a fresh provisional membership, never revived.
+        let restored = register
+            .pair_reserving_membership(&subject("alias"), &application(APP_B))
+            .unwrap();
+        assert_eq!(restored.state, MembershipState::Provisional);
+        assert_ne!(restored.membership_id, alias_b);
+        assert_ne!(
+            restored.handle,
+            register.membership(&alias_b).unwrap().handle
+        );
+        assert_eq!(restored.predecessor, Some(alias_b.clone()));
+        // The quarantined binding under the superseded relation was released, not orphaned: it
+        // is revoked and its key reservation is free again. Before the repair it stayed
+        // quarantined and its reservation orphaned, so a later legitimate relink of the same key
+        // failed with BindingKeyReserved. `resolve` now reports the key as unbound.
+        assert_eq!(
+            register.binding(&quarantined_binding).unwrap().state,
+            BindingState::Revoked
+        );
+        assert_eq!(
+            register.resolve(&account_key(APP_B, "user-2b"), &application(APP_B)),
+            Ok(ResolutionOutcome::Unbound)
+        );
+        // The continuing person's own relation stays current, with advanced epochs.
+        assert_eq!(
+            register.membership(&alice_b).unwrap().state,
+            MembershipState::Active
+        );
+        assert!(register.membership(&alice_b).unwrap().membership_epoch > epochs_before);
+        // The merge keeps a protected lineage to its repair.
+        assert_eq!(
+            register
+                .merge_record(&case("case-merge"))
+                .unwrap()
+                .split_repaired_by,
+            Some(case("case-split"))
+        );
+        assert_eq!(merge_record.split_repaired_by, None);
+        // The same merge cannot be repaired twice.
+        assert!(matches!(
+            register
+                .split_merge(
+                    &adjudicator(),
+                    SplitAuthorization {
+                        case: case("case-split-2"),
+                        merge_case: case("case-merge"),
+                        assignments: BTreeMap::new(),
+                    },
+                )
+                .unwrap_err(),
+            IdentityError::MergeCaseRefused { .. }
+        ));
+    }
+
+    #[test]
+    fn a_split_refuses_to_launder_a_relation_onto_another_human() {
+        let (mut register, _alice_a, alice_b, alias_b) = merge_fixture();
+        merge(&mut register, BTreeSet::new());
+        let assignments = BTreeMap::from([
+            (
+                alias_b.clone(),
+                // The relation came from `alias`. Assigning it to `alice` would launder its
+                // whole claim history onto a different human.
+                SplitAssignment::AssignTo {
+                    subject: subject("alice"),
+                },
+            ),
+            (
+                alice_b,
+                SplitAssignment::RemainsWith {
+                    subject: subject("alice"),
+                },
+            ),
+        ]);
+        let error = register
+            .split_merge(
+                &adjudicator(),
+                SplitAuthorization {
+                    case: case("case-split"),
+                    merge_case: case("case-merge"),
+                    assignments,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(
+            error,
+            IdentityError::ClaimLaunderingRefused {
+                membership: alias_b.to_string(),
+                origin_subject: "alias".into(),
+                attempted_subject: "alice".into(),
+            }
+        );
+        // The refusal is atomic: nothing was half-applied.
+        assert_eq!(
+            register.person(&subject("alias")).unwrap().disposition,
+            PersonDisposition::Superseded {
+                continuing: subject("alice")
+            }
+        );
+        assert_eq!(
+            register
+                .merge_record(&case("case-merge"))
+                .unwrap()
+                .split_repaired_by,
+            None
+        );
+    }
+
+    #[test]
+    fn a_split_refuses_an_incomplete_or_foreign_assignment() {
+        let (mut register, _alice_a, alice_b, alias_b) = merge_fixture();
+        merge(&mut register, BTreeSet::new());
+        // Silence is not an assignment.
+        assert!(matches!(
+            register
+                .split_merge(
+                    &adjudicator(),
+                    SplitAuthorization {
+                        case: case("case-split"),
+                        merge_case: case("case-merge"),
+                        assignments: BTreeMap::from([(
+                            alias_b.clone(),
+                            SplitAssignment::Ambiguous
+                        )]),
+                    },
+                )
+                .unwrap_err(),
+            IdentityError::SplitAssignmentIncomplete { .. }
+        ));
+        // A membership the merge never moved cannot be assigned by the repair.
+        let foreign = register
+            .pair_reserving_membership(&subject("alice"), &application(APP_A))
+            .unwrap()
+            .membership_id
+            .clone();
+        assert!(matches!(
+            register
+                .split_merge(
+                    &adjudicator(),
+                    SplitAuthorization {
+                        case: case("case-split"),
+                        merge_case: case("case-merge"),
+                        assignments: BTreeMap::from([
+                            (alias_b, SplitAssignment::Ambiguous),
+                            (
+                                alice_b,
+                                SplitAssignment::RemainsWith {
+                                    subject: subject("alice")
+                                }
+                            ),
+                            (foreign, SplitAssignment::Ambiguous),
+                        ]),
+                    },
+                )
+                .unwrap_err(),
+            IdentityError::SplitAssignmentForeign { .. }
+        ));
+        // A merge that was never applied cannot be split.
+        assert!(matches!(
+            register
+                .split_merge(
+                    &adjudicator(),
+                    SplitAuthorization {
+                        case: case("case-split"),
+                        merge_case: case("case-never"),
+                        assignments: BTreeMap::new(),
+                    },
+                )
+                .unwrap_err(),
+            IdentityError::MergeCaseRefused { .. }
+        ));
+    }
+
+    #[test]
+    fn an_ambiguous_split_assignment_suspends_the_relation_until_the_claimant_is_known() {
+        let mut register = register();
+        settled_person(&mut register, "alice", APP_A, "user-1");
+        let alias_b = settled_person(&mut register, "alias", APP_B, "user-2b");
+        register
+            .open_resolution_case(
+                &adjudicator(),
+                &subject("alias"),
+                case("case-merge"),
+                DuplicateRiskDecision::SuspectedDuplicate,
+                "identity-resolution-case-opened",
+            )
+            .unwrap();
+        let record = merge(&mut register, BTreeSet::new());
+        let successor = record
+            .memberships
+            .iter()
+            .find_map(|entry| match &entry.outcome {
+                MergeMembershipOutcome::SupersededWithSuccessor {
+                    successor_membership,
+                } => Some(successor_membership.clone()),
+                _ => None,
+            })
+            .unwrap();
+        register
+            .split_merge(
+                &adjudicator(),
+                SplitAuthorization {
+                    case: case("case-split"),
+                    merge_case: case("case-merge"),
+                    assignments: BTreeMap::from([(alias_b, SplitAssignment::Ambiguous)]),
+                },
+            )
+            .unwrap();
+        // Until the proper claimant is established the relation is fenced, not guessed.
+        assert_eq!(
+            register.membership(&successor).unwrap().state,
+            MembershipState::Suspended
+        );
+    }
+
+    /// A merge that refuses PARTWAY THROUGH must leave the register byte-identical.
+    ///
+    /// The old version of this test only walked the success path, so the review called it
+    /// vacuous: deleting the working-clone rollback would not have failed it. This one drives a
+    /// merge that supersedes its first source relation, advances the continuing relation's
+    /// epochs, and only then hits the "continuing pair reservation is leaving" refusal on the
+    /// second relation — exactly the shape that used to leave a relation superseded with its
+    /// pair reservation dropped and no `MergeRecord` to repair from.
+    #[test]
+    fn a_merge_that_refuses_partway_through_rolls_back_completely() {
+        let mut register = register();
+        // The continuing human holds a relation in both applications.
+        let alice_a = settled_person(&mut register, "alice", APP_A, "user-1a");
+        let (alice_b, _) = register.join_existing("alice", APP_B, "user-1b").unwrap();
+        // The duplicate holds one in each too. APP_A is created first, so the merge processes
+        // it first and the refusal lands on the SECOND relation, after real mutation.
+        let alias_a = settled_person(&mut register, "alias", APP_A, "user-2a");
+        let (alias_b, _) = register.join_existing("alias", APP_B, "user-2b").unwrap();
+        assert!(alias_a < alias_b, "APP_A relation must be processed first");
+        // The continuing human's APP_B relation commits to departure. The merge cannot fold a
+        // leaving relation, but it only discovers that on the second iteration.
+        register
+            .transition_membership(
+                &controller(),
+                &alice_b,
+                MembershipTransition::Leave,
+                "authorized-departure",
+            )
+            .unwrap();
+        register
+            .open_resolution_case(
+                &adjudicator(),
+                &subject("alias"),
+                case("case-merge"),
+                DuplicateRiskDecision::SuspectedDuplicate,
+                "identity-resolution-case-opened",
+            )
+            .unwrap();
+
+        let before = serde_json::to_vec(&*register).unwrap();
+        let error = register
+            .merge_persons(
+                &adjudicator(),
+                MergeAuthorization {
+                    case: case("case-merge"),
+                    continuing: subject("alice"),
+                    duplicate: subject("alias"),
+                    rebind: BTreeSet::new(),
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(error, IdentityError::MergeCaseRefused { .. }));
+
+        // Nothing moved: not the state it had already superseded, not the epochs it had already
+        // advanced, not the pair reservation it had already dropped, and not the event log.
+        assert_eq!(serde_json::to_vec(&*register).unwrap(), before);
+        assert_eq!(
+            register.membership(&alias_a).unwrap().state,
+            MembershipState::Active
+        );
+        assert!(
+            register
+                .pair_reserving_membership(&subject("alias"), &application(APP_A))
+                .is_some()
+        );
+        assert_eq!(register.membership(&alice_a).unwrap().membership_epoch, 2);
+        assert!(register.merge_record(&case("case-merge")).is_none());
+
+        // And the same merge succeeds once the obstruction is gone, proving the refusal was the
+        // guard and not a broken fixture.
+        register.close_departure_as(&alice_b).unwrap();
+        assert!(
+            register
+                .merge_persons(
+                    &adjudicator(),
+                    MergeAuthorization {
+                        case: case("case-merge"),
+                        continuing: subject("alice"),
+                        duplicate: subject("alias"),
+                        rebind: BTreeSet::new(),
+                    },
+                )
+                .is_ok()
+        );
+    }
+
+    // Finding 3: an already-quarantined source binding must not abort a merge midway. Before
+    // the repair the merge superseded the source membership and dropped its pair reservation,
+    // then failed the illegal Quarantined -> Quarantine edge with no MergeRecord and no
+    // rollback.
+    #[test]
+    fn merge_succeeds_atomically_with_an_already_quarantined_source_binding() {
+        let (mut register, _alice_a, _alice_b, alias_b) = merge_fixture();
+        let source_binding = register
+            .events()
+            .iter()
+            .filter_map(|event| event.binding.clone())
+            .find(|id| {
+                register
+                    .binding(id)
+                    .is_some_and(|record| record.membership_id == alias_b)
+            })
+            .unwrap();
+        // Quarantine the duplicate's binding before the merge ever runs.
+        register
+            .transition_binding(
+                &adjudicator(),
+                &source_binding,
+                BindingTransition::Quarantine,
+                "pre-merge-quarantine",
+            )
+            .unwrap();
+        assert_eq!(
+            register.binding(&source_binding).unwrap().state,
+            BindingState::Quarantined
+        );
+        let record = merge(&mut register, BTreeSet::new());
+        // The merge now completes: the source relation is superseded and the already-quarantined
+        // binding is left quarantined, keeping its reservation.
+        assert_eq!(
+            register.membership(&alias_b).unwrap().state,
+            MembershipState::Superseded
+        );
+        assert_eq!(
+            register.binding(&source_binding).unwrap().state,
+            BindingState::Quarantined
+        );
+        assert!(
+            record
+                .bindings
+                .iter()
+                .any(|entry| entry.origin_binding == source_binding
+                    && entry.outcome == MergeBindingOutcome::Quarantined)
+        );
+    }
+
+    /// MAJOR 3. Split still orphaned a reservation. `transition_binding(Restore)` validated the
+    /// binding table and nothing else, so a binding whose membership the merge had already
+    /// superseded could be restored to `active`; split's repair then looked only for
+    /// `quarantined` and left the key reserved under a dead relation, so the legitimate relink
+    /// failed with `BindingKeyReserved`.
+    ///
+    /// Both halves are fixed: the restore is refused outright, and split releases whatever
+    /// still holds a reservation. Removing either guard makes this test fail.
+    #[test]
+    fn a_split_never_orphans_a_reservation_under_a_dead_relation() {
+        let (mut register, _alice_a, _alice_b, alias_b) = merge_fixture();
+        let source_binding = register
+            .events()
+            .iter()
+            .filter_map(|event| event.binding.clone())
+            .find(|id| {
+                register
+                    .binding(id)
+                    .is_some_and(|record| record.membership_id == alias_b)
+            })
+            .unwrap();
+        let reserved_key = register.binding(&source_binding).unwrap().key.clone();
+        merge(&mut register, BTreeSet::new());
+        // After the merge the relation is superseded and its binding is quarantined but still
+        // holds the reservation, which is the point of quarantine.
+        assert_eq!(
+            register.membership(&alias_b).unwrap().state,
+            MembershipState::Superseded
+        );
+        assert_eq!(
+            register.binding(&source_binding).unwrap().state,
+            BindingState::Quarantined
+        );
+
+        // Half one: the binding cannot be walked back to `active` under a superseded relation.
+        // A binding is subordinate to its membership and can never be more alive than it.
+        assert_eq!(
+            register
+                .transition_binding(
+                    &adjudicator(),
+                    &source_binding,
+                    BindingTransition::Restore,
+                    "review-cleared",
+                )
+                .unwrap_err(),
+            IdentityError::BindingMembershipStateIllegal {
+                binding: source_binding.to_string(),
+                membership: alias_b.to_string(),
+                membership_state: "superseded",
+                transition: "restore",
+            }
+        );
+
+        // Half two: the split releases it, so the restored human can prove the key again.
+        let alice_origin = register
+            .merge_record(&case("case-merge"))
+            .unwrap()
+            .memberships
+            .iter()
+            .find(|merged| merged.origin_subject == subject("alice"))
+            .unwrap()
+            .origin_membership
+            .clone();
+        register
+            .split_merge(
+                &adjudicator(),
+                SplitAuthorization {
+                    case: case("case-split"),
+                    merge_case: case("case-merge"),
+                    assignments: BTreeMap::from([
+                        (
+                            alias_b.clone(),
+                            SplitAssignment::AssignTo {
+                                subject: subject("alias"),
+                            },
+                        ),
+                        (
+                            alice_origin,
+                            SplitAssignment::RemainsWith {
+                                subject: subject("alice"),
+                            },
+                        ),
+                    ]),
+                },
+            )
+            .unwrap();
+        assert!(
+            register
+                .binding(&source_binding)
+                .unwrap()
+                .state
+                .is_terminal(),
+            "the reattributed binding must not keep holding the reservation"
+        );
+        // The reservation is genuinely free: the key resolves as unbound and a fresh binding
+        // for it succeeds rather than refusing with BindingKeyReserved.
+        assert_eq!(
+            register.resolve(&reserved_key, &application(APP_B)),
+            Ok(ResolutionOutcome::Unbound)
+        );
+    }
 }

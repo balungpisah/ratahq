@@ -4,7 +4,7 @@
 //! canonical subject and, for relation commands, exactly one membership and binding, with the
 //! epochs current when it was minted. It has no public constructor, no `Deserialize` and no
 //! `Clone`. The register mints it only from an [`crate::domain::AuthenticatedPrincipal`] that
-//! a verified provider login produced ([`crate::register::IdentityRegister::subject_capability`]);
+//! a verified provider login produced ([`crate::register::IdentityRegister::login_session_capability`]);
 //! the subject is resolved by the register from the principal's reserved binding, never named
 //! by the caller. Every subject command refuses with
 //! [`crate::error::IdentityError::SubjectMismatch`] when its arguments name another person,
@@ -168,8 +168,9 @@ impl SubjectSessionClass {
     }
 }
 
-/// Where a capability's authentication came from. Only a recovery-code origin (plan P4) may
-/// begin recovery; no production mint of it exists yet.
+/// Where a capability's authentication came from. Only a recovery-code origin (plan P4),
+/// minted by [`crate::register::IdentityRegister::begin_recovery_with_code`], may begin
+/// recovery.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SubjectOrigin {
     ProviderLogin,

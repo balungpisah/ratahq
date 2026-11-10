@@ -388,7 +388,7 @@ async fn genesis_commits_exact_plan_and_returns_revision_bound_receipt() {
             Environment::Production,
             UnixSeconds(2_000)
         ),
-        Ok(ResolutionOutcome::Suspended { .. })
+        Ok(ResolutionOutcome::NotYetServing { .. })
     ));
 
     let restarted = PersistedService::start(config(), store).await.unwrap();
@@ -535,7 +535,7 @@ async fn genesis_persistence_failures_never_publish_partial_success() {
             Environment::Production,
             UnixSeconds(2_000),
         ),
-        Ok(ResolutionOutcome::Suspended { .. })
+        Ok(ResolutionOutcome::NotYetServing { .. })
     ));
 
     let store = TestStore::default();
@@ -722,7 +722,7 @@ async fn cancelled_genesis_is_settled_only_by_restart() {
                     Environment::Production,
                     UnixSeconds(2_000),
                 ),
-                Ok(ResolutionOutcome::Suspended { .. })
+                Ok(ResolutionOutcome::NotYetServing { .. })
             ));
         }
     }

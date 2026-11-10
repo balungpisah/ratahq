@@ -136,12 +136,13 @@ impl ReadCore {
                 "application-context-mismatch",
                 "registry ownership differs from workload authority",
             ),
-            ResolutionOutcome::Suspended { .. } | ResolutionOutcome::Tombstoned { .. } => {
-                consumer_refusal(
-                    "application-not-active",
-                    "registered application is not serving",
-                )
-            }
+            ResolutionOutcome::NotYetServing { .. }
+            | ResolutionOutcome::Suspended { .. }
+            | ResolutionOutcome::Retiring { .. }
+            | ResolutionOutcome::Tombstoned { .. } => consumer_refusal(
+                "application-not-active",
+                "registered application is not serving",
+            ),
         }
     }
 }

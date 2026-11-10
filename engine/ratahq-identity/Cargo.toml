@@ -20,6 +20,7 @@ ed25519-dalek.workspace = true
 # RS256 ID-token signature verification (public keys only). Already in the lockfile through
 # rustls; outside the crypto-bigint exposure graph that `openidconnect` would widen.
 ring = "0.17"
+ratahq-canonical.workspace = true
 ratahq-engine.workspace = true
 ratahq-identifiers.workspace = true
 serde.workspace = true

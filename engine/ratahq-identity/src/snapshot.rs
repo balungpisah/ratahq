@@ -9,7 +9,6 @@
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::error::IdentityError;
 
@@ -33,11 +32,11 @@ impl SnapshotSigner {
 
     /// The public half, as lowercase hex for verification configuration.
     pub fn verification_key_hex(&self) -> String {
-        encode_hex(self.key.verifying_key().as_bytes())
+        ratahq_canonical::encode_hex(self.key.verifying_key().as_bytes())
     }
 
     pub(crate) fn sign_snapshot(&self, snapshot: &[u8]) -> String {
-        encode_hex(&self.key.sign(&signing_message(snapshot)).to_bytes())
+        ratahq_canonical::encode_hex(&self.key.sign(&signing_message(snapshot)).to_bytes())
     }
 }
 
@@ -59,11 +58,12 @@ pub struct SnapshotVerifyingKey {
 impl SnapshotVerifyingKey {
     /// Parse a configured key: 64 lowercase hex characters of a valid ed25519 point.
     pub fn from_configured_hex(hex: &str) -> Result<Self, IdentityError> {
-        let bytes = decode_hex::<VERIFICATION_KEY_BYTES>(hex).ok_or_else(|| {
-            IdentityError::SnapshotAuthorityRefused {
-                detail: "verification key is not 64 lowercase hex characters".to_owned(),
-            }
-        })?;
+        let bytes =
+            ratahq_canonical::decode_hex_fixed::<VERIFICATION_KEY_BYTES>(hex).map_err(|_| {
+                IdentityError::SnapshotAuthorityRefused {
+                    detail: "verification key is not 64 lowercase hex characters".to_owned(),
+                }
+            })?;
         let key = VerifyingKey::from_bytes(&bytes).map_err(|_| {
             IdentityError::SnapshotAuthorityRefused {
                 detail: "verification key is not a canonical ed25519 key".to_owned(),
@@ -77,11 +77,10 @@ impl SnapshotVerifyingKey {
         snapshot: &[u8],
         signature_hex: &str,
     ) -> Result<(), IdentityError> {
-        let signature_bytes = decode_hex::<SIGNATURE_BYTES>(signature_hex).ok_or_else(|| {
-            IdentityError::SnapshotSignatureInvalid {
+        let signature_bytes = ratahq_canonical::decode_hex_fixed::<SIGNATURE_BYTES>(signature_hex)
+            .map_err(|_| IdentityError::SnapshotSignatureInvalid {
                 detail: "signature is not 128 lowercase hex characters".to_owned(),
-            }
-        })?;
+            })?;
         let signature = Signature::from_bytes(&signature_bytes);
         self.key
             .verify_strict(&signing_message(snapshot), &signature)
@@ -114,44 +113,13 @@ impl std::fmt::Debug for SealedRegisterSnapshot {
 }
 
 fn signing_message(snapshot: &[u8]) -> Vec<u8> {
-    let digest = format!("sha256:{:x}", Sha256::digest(snapshot));
-    canonical_message(
+    ratahq_canonical::signing_message(
         REGISTER_SNAPSHOT_SIGNING_DOMAIN,
-        [digest.as_str(), encode_hex(snapshot).as_str()],
+        [
+            ratahq_canonical::sha256_digest(snapshot),
+            ratahq_canonical::encode_hex(snapshot),
+        ],
     )
-}
-
-fn canonical_message<'a>(domain: &'a str, fields: impl IntoIterator<Item = &'a str>) -> Vec<u8> {
-    let mut message = Vec::new();
-    for field in std::iter::once(domain).chain(fields) {
-        message.extend_from_slice(&(field.len() as u64).to_be_bytes());
-        message.extend_from_slice(field.as_bytes());
-    }
-    message
-}
-
-fn decode_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
-    let bytes = value.as_bytes();
-    if bytes.len() != N * 2 {
-        return None;
-    }
-    let mut out = [0_u8; N];
-    for (index, pair) in bytes.chunks_exact(2).enumerate() {
-        out[index] = (hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?;
-    }
-    Some(out)
-}
-
-fn encode_hex(bytes: &[u8]) -> String {
-    hex::encode(bytes)
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -166,6 +134,25 @@ mod tests {
 
     fn verifying() -> SnapshotVerifyingKey {
         SnapshotVerifyingKey::from_configured_hex(&signer().verification_key_hex()).unwrap()
+    }
+
+    /// Golden bytes captured from the pre-`ratahq-canonical` implementation: adopting the shared
+    /// encoder must not change one signed byte, or every sealed register at rest stops verifying.
+    #[test]
+    fn the_signing_message_and_signature_bytes_are_pinned() {
+        let snapshot = br#"{"register":"pin"}"#;
+        assert_eq!(
+            hex::encode(signing_message(snapshot)),
+            "00000000000000247261746168713a6964656e746974793a72656769737465722d736e617073686f743a763100000000000000477368613235363a346233333435633232373734643334323565366262623230626537663662373264363834386336623939346665303734616564396331663730313435396438630000000000000024376232323732363536373639373337343635373232323361323237303639366532323764"
+        );
+        assert_eq!(
+            signer().sign_snapshot(snapshot),
+            "3109453cd381000585d0d19cd3d08915fbffbf5f6bd431f994f37fafe688f7edb6bbbcd6020eab8a68fd03782ab4c098e0a0a9427138c097ab67de16266cba0e"
+        );
+        assert_eq!(
+            signer().verification_key_hex(),
+            "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12"
+        );
     }
 
     #[test]

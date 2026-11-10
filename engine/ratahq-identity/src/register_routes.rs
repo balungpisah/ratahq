@@ -160,3 +160,155 @@ impl IdentityRegister {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use pretty_assertions::assert_eq;
+
+    use crate::register::test_support::*;
+
+    #[test]
+    fn a_tenant_administrator_registers_routes_only_for_its_own_applications() {
+        let mut register = register();
+        let before = register.events().len();
+        with_route(&mut register, APP_A);
+        let event = register.events().back().unwrap();
+        assert_eq!(register.events().len(), before + 1);
+        assert_eq!(event.actor.role, IdentityActorRole::TenantAdministrator);
+        assert!(matches!(
+            &event.kind,
+            IdentityEventKind::ProviderRouteRegistered { route, key_set_version: 1, key_ids, .. }
+                if route == "primary" && key_ids == &["ed-1".to_owned(), "rsa-1".to_owned()]
+        ));
+        // Another tenant cannot register, and an unknown application refuses identically.
+        for (tenant, app) in [("tenant-two", APP_B), (TENANT, "app-unknown")] {
+            assert!(matches!(
+                register
+                    .register_provider_route(
+                        &registry(),
+                        &TenantId::new(tenant).unwrap(),
+                        tokens::route_config(app, "primary"),
+                    )
+                    .unwrap_err(),
+                IdentityError::ProviderRouteForeignTenant { .. }
+            ));
+        }
+        assert!(matches!(
+            register
+                .rotate_provider_route_keys(
+                    &registry(),
+                    &TenantId::new("tenant-two").unwrap(),
+                    &application(APP_A),
+                    &ProviderRouteId::new("primary").unwrap(),
+                    vec![tokens::ed_pinned("ed-2", 9)],
+                )
+                .unwrap_err(),
+            IdentityError::ProviderRouteForeignTenant { .. }
+        ));
+        // Only the tenant administrator role registers trust material.
+        for cap in [provisioner(), adjudicator(), policy(), controller()] {
+            assert!(matches!(
+                register
+                    .register_provider_route(
+                        &cap,
+                        &tenant_one(),
+                        tokens::route_config(APP_B, "primary"),
+                    )
+                    .unwrap_err(),
+                IdentityError::AuthorityInsufficient { .. }
+            ));
+        }
+        // A route id is never re-registered.
+        assert!(matches!(
+            register
+                .register_provider_route(
+                    &registry(),
+                    &tenant_one(),
+                    tokens::route_config(APP_A, "primary"),
+                )
+                .unwrap_err(),
+            IdentityError::ProviderRouteConflict { .. }
+        ));
+        assert_eq!(register.events().len(), before + 1);
+    }
+
+    #[test]
+    fn provider_routes_survive_sealed_restore_and_a_foreign_tenant_route_is_refused() {
+        let mut register = register();
+        with_route(&mut register, APP_A);
+        let restored = restore_sealed_roundtrip(&register);
+        assert_whole_state_eq(&register, &restored);
+        let patched = std::panic::catch_unwind(|| {
+            restore_patched(&register, |snapshot| {
+                snapshot["provider_routes"]["app-one|primary"]["tenant"] =
+                    serde_json::json!("tenant-two");
+            })
+        });
+        assert!(
+            patched.is_err(),
+            "a route under a foreign tenant must not restore"
+        );
+        let mut snapshot = serde_json::to_value(&*register).unwrap();
+        snapshot["provider_routes"]["app-one|primary"]["keys"] = serde_json::json!([]);
+        assert!(IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap()).is_err());
+    }
+
+    #[test]
+    fn a_login_verified_before_rotation_or_withdrawal_no_longer_authenticates() {
+        let mut register = register();
+        with_route(&mut register, APP_A);
+        let route = ProviderRouteId::new("primary").unwrap();
+        let verify = |register: &IdentityRegister| {
+            register
+                .verify_provider_login(
+                    &application(APP_A),
+                    &route,
+                    &tokens::valid_ed_token("sub-alice"),
+                    &login_expectation(),
+                )
+                .unwrap()
+        };
+        let before_rotation = verify(&register);
+        register
+            .rotate_provider_route_keys(
+                &registry(),
+                &tenant_one(),
+                &application(APP_A),
+                &route,
+                vec![tokens::ed_pinned("ed-1", 7), tokens::ed_pinned("ed-2", 9)],
+            )
+            .unwrap();
+        assert_eq!(
+            register
+                .authenticate_provider_login(before_rotation, tokens::NOW)
+                .unwrap_err(),
+            IdentityError::ProviderLoginRefused {
+                reason: "route-changed"
+            }
+        );
+        let after_rotation = verify(&register);
+        register
+            .withdraw_provider_route(&registry(), &tenant_one(), &application(APP_A), &route)
+            .unwrap();
+        assert!(
+            register
+                .authenticate_provider_login(after_rotation, tokens::NOW)
+                .is_err()
+        );
+        assert_eq!(
+            register
+                .verify_provider_login(
+                    &application(APP_A),
+                    &route,
+                    &tokens::valid_ed_token("sub-alice"),
+                    &login_expectation(),
+                )
+                .unwrap_err(),
+            IdentityError::ProviderLoginRefused {
+                reason: "route-withdrawn"
+            }
+        );
+    }
+}

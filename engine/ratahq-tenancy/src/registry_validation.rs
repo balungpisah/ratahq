@@ -1,7 +1,4 @@
 //! Replay, succession and reactivation guards for the application registry.
-//!
-//! These free functions were extracted from `registry.rs` without behaviour change.
-//! They see the registry's private items through the parent module.
 
 use super::*;
 
@@ -77,11 +74,7 @@ pub(super) fn check_reactivation_epoch_chronology(
 ) -> Result<(), TenancyError> {
     let application = history.application();
     for transition in history.transitions() {
-        let reactivating = transition.from == ApplicationLifecycleState::Suspended
-            && matches!(
-                transition.to,
-                ApplicationLifecycleState::Active | ApplicationLifecycleState::Restricted
-            );
+        let reactivating = is_reactivation(transition.from, transition.to);
         match (reactivating, transition.credential_epoch) {
             (false, CredentialEpochSignal::NoNewEpoch) => {}
             (false, CredentialEpochSignal::NewEpochMinted(epoch)) => {
@@ -154,10 +147,5 @@ pub(super) fn check_reactivation_epoch_chronology(
 
 /// A length-prefixed digest over the fields that make one attempt the same attempt.
 pub(super) fn digest_of<'a>(fields: impl IntoIterator<Item = &'a str>) -> String {
-    let mut hasher = Sha256::new();
-    for field in fields {
-        hasher.update((field.len() as u64).to_be_bytes());
-        hasher.update(field.as_bytes());
-    }
-    format!("sha256:{:x}", hasher.finalize())
+    ratahq_canonical::sha256_digest(&ratahq_canonical::length_prefixed(fields))
 }

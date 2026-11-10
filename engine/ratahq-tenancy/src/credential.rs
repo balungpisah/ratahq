@@ -73,8 +73,9 @@ use crate::domain::{
 };
 use crate::error::TenancyError;
 
-/// The most applications the ledger will hold credential epochs for.
-pub const MAX_LEDGER_APPLICATIONS: usize = 4_096;
+/// The most applications the ledger will hold credential epochs for: one entry per application
+/// identifier the registry ever holds, since a tombstoned identifier keeps its epochs.
+pub const MAX_LEDGER_APPLICATIONS: usize = crate::registry::MAX_APPLICATION_IDENTIFIERS;
 
 /// The most credential epochs one application may accumulate, revoked ones included.
 ///
@@ -138,9 +139,9 @@ impl RotationWindow {
 
 /// One credential epoch of one application.
 ///
-/// Carries a reference to custody, never a secret. Deliberately not `Deserialize`: an epoch
-/// record decides whether a credential is accepted, and a structure that confers acceptance is
-/// not something a caller gets to hand the ledger ready-made.
+/// Carries a reference to custody, never a secret. An epoch record decides whether a credential
+/// is accepted, so it deserializes only through the checked [`CredentialEpochRecordWire`]
+/// conversion, never field by field.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(try_from = "CredentialEpochRecordWire")]
 pub struct CredentialEpochRecord {

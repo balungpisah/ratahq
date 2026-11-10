@@ -49,37 +49,42 @@ impl IdentityRegister {
             membership.membership_epoch,
         );
         self.require_sequence_headroom(1)?;
-        self.transact(|working| {
-            working.invitations.retain(|_, invitation| {
-                invitation.expires_at > now && &invitation.membership != membership_id
-            });
-            if working.invitations.len() >= MAX_OUTSTANDING_INVITATIONS {
-                return Err(refused("too many outstanding invitations"));
-            }
-            working.invitations.insert(
-                secret.verifier(),
-                InvitationRecord {
-                    membership: membership_id.clone(),
-                    application: application.clone(),
-                    issued_at: now,
-                    expires_at,
-                },
-            );
-            working.append(
-                cap,
-                IdentityEventKind::InvitationIssued { expires_at },
-                EventRefs {
-                    application: Some(application),
-                    tenant: Some(tenant),
-                    membership: Some(membership_id.clone()),
-                    membership_epoch: Some(membership_epoch),
-                    ..EventRefs::default()
-                },
-                "invitation-issued",
-                DependencyFence::NONE,
-            )?;
-            Ok(expires_at)
-        })
+        let kept = |invitation: &InvitationRecord| {
+            invitation.expires_at > now && &invitation.membership != membership_id
+        };
+        if self
+            .invitations
+            .values()
+            .filter(|invitation| kept(invitation))
+            .count()
+            >= MAX_OUTSTANDING_INVITATIONS
+        {
+            return Err(refused("too many outstanding invitations"));
+        }
+        self.invitations.retain(|_, invitation| kept(invitation));
+        self.invitations.insert(
+            secret.verifier(),
+            InvitationRecord {
+                membership: membership_id.clone(),
+                application: application.clone(),
+                issued_at: now,
+                expires_at,
+            },
+        );
+        self.append(
+            cap,
+            IdentityEventKind::InvitationIssued { expires_at },
+            EventRefs {
+                application: Some(application),
+                tenant: Some(tenant),
+                membership: Some(membership_id.clone()),
+                membership_epoch: Some(membership_epoch),
+                ..EventRefs::default()
+            },
+            "invitation-issued",
+            DependencyFence::NONE,
+        )?;
+        Ok(expires_at)
     }
 
     /// Redeem an invitation with a fresh verified login: the login's principal is linked into
@@ -142,10 +147,13 @@ impl IdentityRegister {
             verified.application,
             verified.authenticated_at,
         );
-        self.transact(|working| {
-            working.invitations.remove(&verifier);
-            working.require_sequence_headroom(1)?;
-            working.append(
+        // The redemption event and the binding it creates; every link refusal is proved
+        // before the invitation is consumed.
+        self.require_sequence_headroom(2)?;
+        self.link_target(&cap, &subject, &invitation.application, &principal)?;
+        self.preflighted(|register| {
+            register.invitations.remove(&verifier);
+            register.append(
                 &cap.role,
                 IdentityEventKind::InvitationRedeemed,
                 EventRefs {
@@ -159,7 +167,7 @@ impl IdentityRegister {
                 DependencyFence::NONE,
             )?;
             let binding =
-                working.link_principal(&cap, &subject, &invitation.application, &principal)?;
+                register.link_principal(&cap, &subject, &invitation.application, &principal)?;
             Ok(InvitationRedemption {
                 membership: invitation.membership,
                 application: invitation.application,
@@ -173,5 +181,189 @@ impl IdentityRegister {
         self.invitations
             .values()
             .any(|invitation| &invitation.membership == membership && invitation.expires_at > now)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use pretty_assertions::assert_eq;
+
+    use crate::register::test_support::*;
+
+    #[test]
+    fn an_invitation_links_a_fresh_login_into_exactly_its_membership_once() {
+        let mut register = register();
+        let membership = provisioned_bob(&mut register);
+        let invitation = secret(1);
+        let expires = register
+            .issue_invitation(&provisioner(), &membership, &invitation, tokens::NOW)
+            .unwrap();
+        assert_eq!(
+            expires,
+            tokens::NOW + crate::invitation::INVITATION_TTL_SECONDS
+        );
+        // Before redemption bob's IdP login resolves no session.
+        assert!(
+            register
+                .login_session_capability(fresh_login(&register, APP_A, "sub-bob"), tokens::NOW)
+                .is_err()
+        );
+        let redeemed = register
+            .redeem_with(&invitation.expose_once(), APP_A, "sub-bob", tokens::NOW)
+            .unwrap();
+        assert_eq!(redeemed.membership, membership);
+        let binding = register.binding(&redeemed.binding).unwrap();
+        assert_eq!(binding.membership_id, membership);
+        assert_eq!(binding.proof_class, ProofClass::InvitationRedemption);
+        // Now the same IdP subject logs in as bob.
+        let cap = register
+            .login_session_capability(fresh_login(&register, APP_A, "sub-bob"), tokens::NOW)
+            .unwrap();
+        assert_eq!(cap.subject(), &subject("bob"));
+        // Single use: a second redemption refuses without effect.
+        let before = register.register.clone();
+        assert_eq!(
+            register
+                .redeem_with(&invitation.expose_once(), APP_A, "sub-other", tokens::NOW)
+                .unwrap_err(),
+            IdentityError::InvitationRefused {
+                reason: "the invitation is not redeemable"
+            }
+        );
+        assert_whole_state_eq(&before, &register);
+        // The journal never carries the secret or its verifier.
+        let journal = serde_json::to_string(register.events()).unwrap();
+        assert!(!journal.contains(&invitation.expose_once()[5..]));
+        assert!(!journal.contains(&invitation.verifier()));
+    }
+
+    #[test]
+    fn an_invitation_refuses_when_expired_replaced_foreign_or_stale_without_effect() {
+        let mut register = register();
+        let membership = provisioned_bob(&mut register);
+        with_route(&mut register, APP_B);
+        let unusable = IdentityError::InvitationRefused {
+            reason: "the invitation is not redeemable",
+        };
+        // Expired.
+        let old = secret(2);
+        register
+            .issue_invitation(
+                &provisioner(),
+                &membership,
+                &old,
+                tokens::NOW - crate::invitation::INVITATION_TTL_SECONDS,
+            )
+            .unwrap();
+        let before = register.register.clone();
+        assert_eq!(
+            register
+                .redeem_with(&old.expose_once(), APP_A, "sub-bob", tokens::NOW)
+                .unwrap_err(),
+            unusable
+        );
+        assert_whole_state_eq(&before, &register);
+        // Replaced: a newer issue invalidates the older one.
+        let first = secret(3);
+        let second = secret(4);
+        register
+            .issue_invitation(&provisioner(), &membership, &first, tokens::NOW)
+            .unwrap();
+        register
+            .issue_invitation(&provisioner(), &membership, &second, tokens::NOW)
+            .unwrap();
+        assert_eq!(
+            register
+                .redeem_with(&first.expose_once(), APP_A, "sub-bob", tokens::NOW)
+                .unwrap_err(),
+            unusable
+        );
+        // Foreign: a login for another application cannot redeem this membership's invitation.
+        assert_eq!(
+            register
+                .redeem_with(&second.expose_once(), APP_B, "sub-bob", tokens::NOW)
+                .unwrap_err(),
+            unusable
+        );
+        // Stale login.
+        assert!(matches!(
+            register
+                .redeem_with(
+                    &second.expose_once(),
+                    APP_A,
+                    "sub-bob",
+                    tokens::NOW + crate::provider_verify::MAX_LOGIN_AGE_SECONDS + 1
+                )
+                .unwrap_err(),
+            IdentityError::ProviderLoginRefused { .. }
+        ));
+        // Garbage never parses.
+        assert_eq!(
+            register
+                .redeem_with("inv1_nope", APP_A, "sub-bob", tokens::NOW)
+                .unwrap_err(),
+            unusable
+        );
+        // The surviving invitation still works after all of that.
+        register
+            .redeem_with(&second.expose_once(), APP_A, "sub-bob", tokens::NOW)
+            .unwrap();
+        // Only provisioning issues invitations.
+        for cap in [adjudicator(), registry(), controller()] {
+            assert!(matches!(
+                register
+                    .issue_invitation(&cap, &membership, &secret(5), tokens::NOW)
+                    .unwrap_err(),
+                IdentityError::AuthorityInsufficient { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn an_invitation_cannot_bind_a_principal_already_bound_elsewhere() {
+        let mut register = register();
+        login_settled_alice(&mut register);
+        let bob = settled_person(&mut register, "bob", APP_A, "user-bob");
+        let invitation = secret(6);
+        register
+            .issue_invitation(&provisioner(), &bob, &invitation, tokens::NOW)
+            .unwrap();
+        let before = register.register.clone();
+        // Alice's IdP subject is already bound to alice: redeeming bob's invitation with it
+        // refuses and reveals nothing about alice.
+        let refused = register
+            .redeem_with(&invitation.expose_once(), APP_A, "sub-alice", tokens::NOW)
+            .unwrap_err();
+        assert!(
+            matches!(refused, IdentityError::BindingKeyReserved { .. }),
+            "{refused:?}"
+        );
+        assert!(!refused.to_string().contains("alice"));
+        assert_whole_state_eq(&before, &register);
+    }
+
+    #[test]
+    fn invitations_survive_sealed_restore_and_a_dangling_one_is_refused() {
+        let mut register = register();
+        let membership = provisioned_bob(&mut register);
+        register
+            .issue_invitation(&provisioner(), &membership, &secret(7), tokens::NOW)
+            .unwrap();
+        let restored = restore_sealed_roundtrip(&register);
+        assert_whole_state_eq(&register, &restored);
+        assert!(restored.has_outstanding_invitation(&membership, tokens::NOW));
+        let mut snapshot = serde_json::to_value(&*register).unwrap();
+        let invitations = snapshot["invitations"].as_object_mut().unwrap();
+        let (verifier, record) = invitations
+            .iter()
+            .next()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .unwrap();
+        let mut dangling = record.clone();
+        dangling["membership"] = serde_json::json!("membership-nowhere");
+        invitations.insert(verifier, dangling);
+        assert!(IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap()).is_err());
     }
 }

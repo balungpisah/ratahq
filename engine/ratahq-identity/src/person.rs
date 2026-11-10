@@ -25,7 +25,7 @@
 use ratahq_engine::SubjectId;
 use serde::{Deserialize, Serialize};
 
-use crate::domain::{ParticipationEpochId, ResolutionCaseId};
+use crate::domain::{ActorRef, ParticipationEpochId, ResolutionCaseId};
 
 /// The permanent root's disposition. Exit or erasure never turns a canonical root into a
 /// whole-person tombstone; there is no such variant.
@@ -192,6 +192,11 @@ pub struct PersonRecord {
     pub(crate) person_epoch: u64,
     /// Protected lineage: the erroneous-merge repair, if any, that restored this record.
     pub(crate) restored_by_split: Option<ResolutionCaseId>,
+    /// The actor that recorded this person's most recent compromise. A recovery that answers
+    /// it may not be completed by that actor (no investigate-and-approve), so the fact lives
+    /// in state rather than in the bounded event journal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) compromise_recorded_by: Option<ActorRef>,
 }
 
 /// Crate-private deserialization mirror of [`ParticipationEpochRecord`] for store rehydration.
@@ -218,6 +223,8 @@ pub(crate) struct StoredPersonRecord {
     participation: StoredParticipationEpochRecord,
     person_epoch: u64,
     restored_by_split: Option<ResolutionCaseId>,
+    #[serde(default)]
+    compromise_recorded_by: Option<ActorRef>,
 }
 
 impl StoredPersonRecord {
@@ -234,6 +241,7 @@ impl StoredPersonRecord {
             },
             person_epoch: self.person_epoch,
             restored_by_split: self.restored_by_split,
+            compromise_recorded_by: self.compromise_recorded_by,
         }
     }
 }
@@ -262,6 +270,18 @@ impl PersonRecord {
 
     pub fn person_epoch(&self) -> u64 {
         self.person_epoch
+    }
+
+    /// Whether the record may hold, gain or act through a relation at all: a superseded,
+    /// refused or retired root never does. Control, uncertainty and membership state are
+    /// separate questions each command asks on its own.
+    pub fn admits_relation(&self) -> bool {
+        !matches!(
+            self.disposition,
+            PersonDisposition::Superseded { .. }
+                | PersonDisposition::Refused
+                | PersonDisposition::Retired
+        )
     }
 
     /// The explicit uncertainty state, if the person is in one. `None` means the record is a
@@ -301,6 +321,7 @@ mod tests {
             },
             person_epoch: 3,
             restored_by_split: None,
+            compromise_recorded_by: None,
         }
     }
 

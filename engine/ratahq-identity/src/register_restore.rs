@@ -1,0 +1,1120 @@
+//! Rehydration of a register from its serialized form: the crate-private snapshot shape and
+//! the structural checks every restored snapshot must pass before a register exists.
+
+use super::*;
+
+/// The serialized form of an [`IdentityRegister`]. Deserializing goes through
+/// [`IdentityRegister::restore_sealed`], which maps the signed snapshot into the live aggregate and rechecks
+/// its structural invariants, so a structurally invalid register cannot be parsed into
+/// existence. Its `persons` carry [`StoredPersonRecord`] and its `bindings`
+/// [`StoredBindingRecord`], the only rehydration paths for the gated [`PersonRecord`] and
+/// [`BindingKey`].
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegisterSnapshot {
+    operator: OperatorPrincipal,
+    #[serde(deserialize_with = "crate::domain::deserialize_handle_derivation_key")]
+    handle_key: HandleDerivationKey,
+    applications: BTreeMap<ApplicationId, TenantId>,
+    provider_adapters: BTreeMap<String, StoredProviderAdapter>,
+    /// Absent in snapshots written before provider routes existed.
+    #[serde(default)]
+    provider_routes: BTreeMap<String, StoredProviderRoute>,
+    /// Absent in snapshots written before invitations existed.
+    #[serde(default)]
+    invitations: BTreeMap<String, InvitationRecord>,
+    /// Absent in snapshots written before recovery codes existed.
+    #[serde(default)]
+    recovery_codes: BTreeMap<MembershipId, crate::recovery::RecoveryCodeSet>,
+    #[serde(default)]
+    recovery_attempts: BTreeMap<SubjectId, crate::recovery::RecoveryAttempt>,
+    persons: BTreeMap<SubjectId, StoredPersonRecord>,
+    memberships: BTreeMap<MembershipId, MembershipRecord>,
+    pair_reservations: BTreeMap<String, MembershipId>,
+    bindings: BTreeMap<BindingId, StoredBindingRecord>,
+    key_reservations: BTreeMap<String, BindingId>,
+    issued_handles: BTreeSet<MembershipHandle>,
+    merges: BTreeMap<ResolutionCaseId, MergeRecord>,
+    splits: BTreeSet<ResolutionCaseId>,
+    next_membership_ordinal: u64,
+    next_binding_ordinal: u64,
+    next_sequence: u64,
+    events: Vec<IdentityEvent>,
+}
+
+/// A borrowed view over a decoded register snapshot, carrying the structural invariant checks
+/// that must pass before an `IdentityRegister` may be constructed.
+struct RestoredRegisterView<'a> {
+    applications: &'a BTreeMap<ApplicationId, TenantId>,
+    provider_adapters: &'a BTreeMap<String, ProviderAdapter>,
+    provider_routes: &'a BTreeMap<String, ProviderRoute>,
+    invitations: &'a BTreeMap<String, InvitationRecord>,
+    recovery_codes: &'a BTreeMap<MembershipId, crate::recovery::RecoveryCodeSet>,
+    recovery_attempts: &'a BTreeMap<SubjectId, crate::recovery::RecoveryAttempt>,
+    persons: &'a BTreeMap<SubjectId, PersonRecord>,
+    memberships: &'a BTreeMap<MembershipId, MembershipRecord>,
+    pair_reservations: &'a BTreeMap<String, MembershipId>,
+    bindings: &'a BTreeMap<BindingId, BindingRecord>,
+    key_reservations: &'a BTreeMap<String, BindingId>,
+    issued_handles: &'a BTreeSet<MembershipHandle>,
+    merges: &'a BTreeMap<ResolutionCaseId, MergeRecord>,
+    splits: &'a BTreeSet<ResolutionCaseId>,
+    next_membership_ordinal: u64,
+    next_binding_ordinal: u64,
+    next_sequence: u64,
+    events: &'a [IdentityEvent],
+    handle_key: &'a HandleDerivationKey,
+}
+
+impl RestoredRegisterView<'_> {
+    /// Recheck every structural invariant a live register maintains. Called by
+    /// [`IdentityRegister::restore`] so that no rehydrated snapshot can smuggle in state the
+    /// command methods would never produce.
+    fn validate_invariants(&self) -> Result<(), IdentityError> {
+        self.check_keyed_map_identities()?;
+        self.check_ordinal_counters()?;
+        self.check_retained_journal()?;
+        self.check_counter_ceilings()?;
+        self.check_merge_repairs()?;
+        self.check_binding_fences()?;
+        self.check_provider_adapters()?;
+        self.check_provider_routes()?;
+        self.check_invitations()?;
+        self.check_recovery()?;
+        self.check_pair_reservations()?;
+        self.check_key_reservations()?;
+        self.check_membership_handles()?;
+        Ok(())
+    }
+
+    fn refuse_restore<T>(detail: String) -> Result<T, IdentityError> {
+        Err(IdentityError::RestoreInvariantViolated { detail })
+    }
+
+    /// The retained journal is what `append` leaves: at most the retention bound, in strictly
+    /// increasing sequence order (each sequence below `next_sequence` is checked with the
+    /// counters).
+    fn check_retained_journal(&self) -> Result<(), IdentityError> {
+        if self.events.len() > MAX_RETAINED_IDENTITY_EVENTS {
+            return Self::refuse_restore(format!(
+                "the journal retains {} events, beyond the bound of {MAX_RETAINED_IDENTITY_EVENTS}",
+                self.events.len()
+            ));
+        }
+        for pair in self.events.windows(2) {
+            if pair[1].sequence <= pair[0].sequence {
+                return Self::refuse_restore(format!(
+                    "journal sequence {} is followed by {}",
+                    pair[0].sequence, pair[1].sequence
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// `splits` is exactly the set of cases named as a merge's repair, and no two merges name
+    /// the same repair: a split records both halves in one command.
+    fn check_merge_repairs(&self) -> Result<(), IdentityError> {
+        let mut repairs = BTreeSet::new();
+        for merge in self.merges.values() {
+            if let Some(repair) = &merge.split_repaired_by
+                && !repairs.insert(repair)
+            {
+                return Self::refuse_restore(format!(
+                    "split case {repair} is recorded as the repair of more than one merge"
+                ));
+            }
+        }
+        if repairs.len() != self.splits.len()
+            || !repairs.iter().all(|repair| self.splits.contains(*repair))
+        {
+            return Self::refuse_restore(
+                "the split set and the merges' recorded repairs disagree".to_owned(),
+            );
+        }
+        Ok(())
+    }
+
+    /// A recorded fence cause belongs only to a binding that fence revoked (and that may since
+    /// have been tombstoned, the one edge out of `revoked`).
+    fn check_binding_fences(&self) -> Result<(), IdentityError> {
+        for binding in self.bindings.values() {
+            if binding.fenced_by.is_some()
+                && !matches!(
+                    binding.state,
+                    BindingState::Revoked | BindingState::Tombstoned
+                )
+            {
+                return Self::refuse_restore(format!(
+                    "binding {} records a fence cause but is {}",
+                    binding.binding_id,
+                    binding.state.as_token()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Every invitation names an existing membership of its own application, is filed under a
+    /// verifier-shaped key, and has a bounded lifetime.
+    fn check_invitations(&self) -> Result<(), IdentityError> {
+        if self.invitations.len() > crate::invitation::MAX_OUTSTANDING_INVITATIONS {
+            return Self::refuse_restore("too many outstanding invitations".to_owned());
+        }
+        for (verifier, invitation) in self.invitations {
+            let shaped = verifier.len() == 64
+                && verifier
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+            let membership_matches = self
+                .memberships
+                .get(&invitation.membership)
+                .is_some_and(|membership| membership.application == invitation.application);
+            if !shaped
+                || !membership_matches
+                || invitation.expires_at < invitation.issued_at
+                || invitation.expires_at - invitation.issued_at
+                    > crate::invitation::INVITATION_TTL_SECONDS
+            {
+                return Self::refuse_restore("an invitation fails revalidation".to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    /// Every recovery-code set is filed under its own existing membership with exactly the
+    /// enrolled count of lookup- and verifier-shaped entries, and no lookup is shared between
+    /// sets; every attempt names an existing person whose control is recovery-held (or, once
+    /// contested, anything) and an existing membership of that person, with a quarantine no
+    /// shorter than the governed one.
+    fn check_recovery(&self) -> Result<(), IdentityError> {
+        let refuse = || Self::refuse_restore("recovery state fails revalidation".to_owned());
+        let hex64 = |value: &str| {
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        };
+        let mut lookups = BTreeSet::new();
+        for (membership, set) in self.recovery_codes {
+            if &set.membership != membership
+                || !self.memberships.contains_key(membership)
+                || set.verifiers.len() != crate::recovery::RECOVERY_CODES_PER_SET
+                || set.verifiers.iter().any(|(lookup, verifier)| {
+                    lookup.len() != 22 || !hex64(verifier) || !lookups.insert(lookup.clone())
+                })
+            {
+                return refuse();
+            }
+        }
+        for (subject, attempt) in self.recovery_attempts {
+            let person_ok = self.persons.get(subject).is_some_and(|person| {
+                attempt.contested_at.is_some() || person.control == ControlState::RecoveryHeld
+            });
+            let membership_ok = self
+                .memberships
+                .get(&attempt.membership)
+                .is_some_and(|membership| &membership.subject == subject);
+            if !person_ok
+                || !membership_ok
+                || attempt.quarantine_until
+                    < attempt
+                        .begun_at
+                        .saturating_add(crate::recovery::RECOVERY_QUARANTINE_SECONDS)
+            {
+                return refuse();
+            }
+        }
+        Ok(())
+    }
+
+    /// Every route is filed under its own `application|route` key and belongs to a
+    /// registered application whose owning tenant is the route's tenant.
+    fn check_provider_routes(&self) -> Result<(), IdentityError> {
+        for (key, route) in self.provider_routes {
+            if key != &ProviderRoute::registry_key(route.application(), route.route()) {
+                return Self::refuse_restore(format!(
+                    "provider route {key} is filed under a key it does not carry"
+                ));
+            }
+            if self.applications.get(route.application()) != Some(route.tenant()) {
+                return Self::refuse_restore(format!(
+                    "provider route {key} names an application not owned by its tenant"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    // EVERY keyed map must be filed under the identity the record carries.
+    //
+    // The command methods only ever insert `map[record.id] = record`. A snapshot filing
+    // `alice`'s person record under the key `mallory` would make every later lookup answer
+    // with a record naming a different subject, membership, binding, or case than the one
+    // asked for, so every keyed map is checked here, not only the ones whose keys are derived
+    // strings (`pair_reservations`, `key_reservations`, `provider_adapters`, checked below).
+    fn check_keyed_map_identities(&self) -> Result<(), IdentityError> {
+        for (subject, person) in self.persons {
+            if &person.subject != subject {
+                return Self::refuse_restore(format!(
+                    "person filed under {subject} carries subject {}",
+                    person.subject
+                ));
+            }
+        }
+        for (membership_id, membership) in self.memberships {
+            if &membership.membership_id != membership_id {
+                return Self::refuse_restore(format!(
+                    "membership filed under {membership_id} carries membership {}",
+                    membership.membership_id
+                ));
+            }
+        }
+        for (binding_id, binding) in self.bindings {
+            if &binding.binding_id != binding_id {
+                return Self::refuse_restore(format!(
+                    "binding filed under {binding_id} carries binding {}",
+                    binding.binding_id
+                ));
+            }
+        }
+        for (case, merge) in self.merges {
+            if &merge.case != case {
+                return Self::refuse_restore(format!(
+                    "merge record filed under {case} carries case {}",
+                    merge.case
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    // Ordinal counters must sit strictly ahead of every value they have handed out, and
+    // below their ceiling, so the next allocation can neither reuse an identifier nor
+    // overflow. `u64::MAX` is refused outright: a counter parked there would panic or wrap
+    // on the next `checked_add`-guarded allocation's predecessor state.
+    fn check_ordinal_counters(&self) -> Result<(), IdentityError> {
+        for (name, counter) in [
+            ("membership", self.next_membership_ordinal),
+            ("binding", self.next_binding_ordinal),
+            ("sequence", self.next_sequence),
+        ] {
+            if counter == u64::MAX {
+                return Self::refuse_restore(format!(
+                    "the {name} ordinal counter is parked at its ceiling"
+                ));
+            }
+        }
+        for membership in self.memberships.values() {
+            let ordinal = membership
+                .membership_id
+                .as_str()
+                .strip_prefix("mem-")
+                .and_then(|digits| digits.parse::<u64>().ok());
+            if let Some(ordinal) = ordinal
+                && ordinal >= self.next_membership_ordinal
+            {
+                return Self::refuse_restore(format!(
+                    "membership {} has ordinal {ordinal} at or beyond next_membership_ordinal {}",
+                    membership.membership_id, self.next_membership_ordinal
+                ));
+            }
+        }
+        for binding in self.bindings.values() {
+            let ordinal = binding
+                .binding_id
+                .as_str()
+                .strip_prefix("bnd-")
+                .and_then(|digits| digits.parse::<u64>().ok());
+            if let Some(ordinal) = ordinal
+                && ordinal >= self.next_binding_ordinal
+            {
+                return Self::refuse_restore(format!(
+                    "binding {} has ordinal {ordinal} at or beyond next_binding_ordinal {}",
+                    binding.binding_id, self.next_binding_ordinal
+                ));
+            }
+        }
+        for event in self.events {
+            if event.sequence >= self.next_sequence {
+                return Self::refuse_restore(format!(
+                    "event sequence {} is at or beyond next_sequence {}",
+                    event.sequence, self.next_sequence
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    // EVERY monotonic counter, not only the three allocators. A person epoch, participation
+    // ordinal, membership epoch, binding epoch, binding revision, or rejoin ordinal parked at
+    // `u64::MAX` would make the next advance of that counter overflow.
+    fn check_counter_ceilings(&self) -> Result<(), IdentityError> {
+        for person in self.persons.values() {
+            for (name, counter) in [
+                ("person_epoch", person.person_epoch),
+                ("participation ordinal", person.participation.ordinal),
+            ] {
+                if counter == u64::MAX {
+                    return Self::refuse_restore(format!(
+                        "person {}'s {name} is parked at its ceiling",
+                        person.subject
+                    ));
+                }
+            }
+        }
+        for membership in self.memberships.values() {
+            for (name, counter) in [
+                ("membership_epoch", membership.membership_epoch),
+                ("binding_epoch", membership.binding_epoch),
+                ("rejoin_ordinal", membership.rejoin_ordinal),
+            ] {
+                if counter == u64::MAX {
+                    return Self::refuse_restore(format!(
+                        "membership {}'s {name} is parked at its ceiling",
+                        membership.membership_id
+                    ));
+                }
+            }
+        }
+        for binding in self.bindings.values() {
+            for (name, counter) in [
+                ("binding_revision", binding.binding_revision),
+                ("binding_epoch", binding.binding_epoch),
+            ] {
+                if counter == u64::MAX {
+                    return Self::refuse_restore(format!(
+                        "binding {}'s {name} is parked at its ceiling",
+                        binding.binding_id
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Every registered adapter must be filed under its own identity, so a snapshot cannot
+    // present an adapter under a key that names a different provider and have a login for
+    // that provider mint keys in this one's namespace.
+    fn check_provider_adapters(&self) -> Result<(), IdentityError> {
+        for (key, adapter) in self.provider_adapters {
+            if &adapter.own_registry_key() != key {
+                return Self::refuse_restore(format!(
+                    "provider adapter filed under {key} identifies itself as {}",
+                    adapter.own_registry_key()
+                ));
+            }
+            // Re-run the registration validator: a snapshot cannot install a declaration the
+            // authorized registration command would have refused.
+            if ProviderAdapter::from_config(ProviderAdapterConfig {
+                provider_kind: adapter.provider_kind().clone(),
+                canonical_issuer: adapter.canonical_issuer().clone(),
+                namespace_scope_kind: adapter.namespace_scope_kind(),
+                namespace_version: adapter.namespace_version().clone(),
+                sector: adapter.sector().cloned(),
+            })
+            .is_err()
+            {
+                return Self::refuse_restore(format!(
+                    "provider adapter {key} would be refused by its own registration validator"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    // Every pair reservation must point at an existing, pair-reserving membership whose own
+    // (subject, application) hashes back to the reservation key, and no two reservations may
+    // name the same membership. This rejects a snapshot that installs a duplicate or
+    // mislabelled reservation the command methods could never create.
+    fn check_pair_reservations(&self) -> Result<(), IdentityError> {
+        let mut reserved_memberships: BTreeSet<&MembershipId> = BTreeSet::new();
+        for (key, membership_id) in self.pair_reservations {
+            let membership = self.memberships.get(membership_id).ok_or_else(|| {
+                IdentityError::RestoreInvariantViolated {
+                    detail: format!(
+                        "pair reservation {key} names unknown membership {membership_id}"
+                    ),
+                }
+            })?;
+            if !membership.state.is_pair_reserving() {
+                return Self::refuse_restore(format!(
+                    "pair reservation {key} names {membership_id}, which is {} and holds no reservation",
+                    membership.state.as_token()
+                ));
+            }
+            if &pair_key(&membership.subject, &membership.application) != key {
+                return Self::refuse_restore(format!(
+                    "pair reservation {key} does not match membership {membership_id}'s own pair"
+                ));
+            }
+            if !reserved_memberships.insert(membership_id) {
+                return Self::refuse_restore(format!(
+                    "membership {membership_id} holds more than one pair reservation"
+                ));
+            }
+        }
+        // Conversely, every pair-reserving membership must actually hold its reservation.
+        for membership in self.memberships.values() {
+            if membership.state.is_pair_reserving()
+                && self
+                    .pair_reservations
+                    .get(&pair_key(&membership.subject, &membership.application))
+                    != Some(&membership.membership_id)
+            {
+                return Self::refuse_restore(format!(
+                    "pair-reserving membership {} holds no matching pair reservation",
+                    membership.membership_id
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    // Every key reservation must point at an existing binding that still holds a reservation
+    // and whose canonical key hashes back to the reservation key; and every reservation-
+    // holding binding must be the one recorded for its key.
+    fn check_key_reservations(&self) -> Result<(), IdentityError> {
+        let mut reserved_bindings: BTreeSet<&BindingId> = BTreeSet::new();
+        for (key, binding_id) in self.key_reservations {
+            let binding = self.bindings.get(binding_id).ok_or_else(|| {
+                IdentityError::RestoreInvariantViolated {
+                    detail: format!("key reservation {key} names unknown binding {binding_id}"),
+                }
+            })?;
+            if !binding.state.holds_reservation() {
+                return Self::refuse_restore(format!(
+                    "key reservation {key} names {binding_id}, which is {} and holds no reservation",
+                    binding.state.as_token()
+                ));
+            }
+            if &binding.key.canonical() != key {
+                return Self::refuse_restore(format!(
+                    "key reservation {key} does not match binding {binding_id}'s canonical key"
+                ));
+            }
+            if !reserved_bindings.insert(binding_id) {
+                return Self::refuse_restore(format!(
+                    "binding {binding_id} holds more than one key reservation"
+                ));
+            }
+        }
+        for binding in self.bindings.values() {
+            if binding.state.holds_reservation() {
+                if !self.memberships.contains_key(&binding.membership_id) {
+                    return Self::refuse_restore(format!(
+                        "binding {} names unknown membership {}",
+                        binding.binding_id, binding.membership_id
+                    ));
+                }
+                if self.key_reservations.get(&binding.key.canonical()) != Some(&binding.binding_id)
+                {
+                    return Self::refuse_restore(format!(
+                        "reservation-holding binding {} is not the recorded holder of its key",
+                        binding.binding_id
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Every membership names a known person, its handle is exactly the one the register's
+    // own deriver would produce from its key, that handle is globally unique, and the
+    // issued-handle set is exactly the set of membership handles.
+    //
+    // Re-DERIVING is the load-bearing part: membership presence in `issued_handles` alone
+    // would accept any hand-crafted 32-hex string the snapshot also listed, and a handle is a
+    // never-reassigned per-application address.
+    fn check_membership_handles(&self) -> Result<(), IdentityError> {
+        let mut seen_handles: BTreeSet<&MembershipHandle> = BTreeSet::new();
+        for membership in self.memberships.values() {
+            if !self.persons.contains_key(&membership.subject) {
+                return Self::refuse_restore(format!(
+                    "membership {} names unknown subject {}",
+                    membership.membership_id, membership.subject
+                ));
+            }
+            if let Err(error) = revalidate_membership_tenant(self.applications, membership) {
+                return Self::refuse_restore(format!(
+                    "membership {} tenant does not match the registered application: {error}",
+                    membership.membership_id
+                ));
+            }
+            let expected = MembershipHandle::derive(
+                self.handle_key,
+                &membership.application,
+                &membership.membership_id,
+                membership.rejoin_ordinal,
+            );
+            if membership.handle != expected {
+                return Self::refuse_restore(format!(
+                    "membership {}'s handle is not the one derived from its own key",
+                    membership.membership_id
+                ));
+            }
+            if !seen_handles.insert(&membership.handle) {
+                return Self::refuse_restore(format!(
+                    "membership {} shares its handle with another membership",
+                    membership.membership_id
+                ));
+            }
+            if !self.issued_handles.contains(&membership.handle) {
+                return Self::refuse_restore(format!(
+                    "membership {}'s handle is not in the issued-handle set",
+                    membership.membership_id
+                ));
+            }
+        }
+        if self.issued_handles.len() != seen_handles.len() {
+            return Self::refuse_restore(format!(
+                "the issued-handle set holds {} handles but {} memberships exist; a handle was \
+                 issued to no membership or withdrawn from one",
+                self.issued_handles.len(),
+                seen_handles.len()
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl IdentityRegister {
+    /// Rehydrate a register from unsealed bytes. Crate-private: tests and [`Self::restore_sealed`].
+    pub(crate) fn restore(serialized: &[u8]) -> Result<Self, IdentityError> {
+        let snapshot: RegisterSnapshot = serde_json::from_slice(serialized).map_err(|error| {
+            IdentityError::RecordSerialization {
+                reason: error.to_string(),
+            }
+        })?;
+        let provider_adapters = snapshot
+            .provider_adapters
+            .into_iter()
+            .map(|(key, adapter)| (key, adapter.into_adapter()))
+            .collect();
+        let provider_routes = snapshot
+            .provider_routes
+            .into_iter()
+            .map(|(key, route)| route.into_route().map(|route| (key, route)))
+            .collect::<Result<BTreeMap<_, _>, _>>()
+            .map_err(|error| IdentityError::RestoreInvariantViolated {
+                detail: format!("provider route failed revalidation: {error}"),
+            })?;
+        let persons = snapshot
+            .persons
+            .into_iter()
+            .map(|(subject, record)| (subject, record.into_record()))
+            .collect();
+        let bindings = snapshot
+            .bindings
+            .into_iter()
+            .map(|(id, record)| (id, record.into_record()))
+            .collect();
+        // A borrowed view runs every structural check before `Self` exists: bytes that violate
+        // an invariant can never produce even a transiently invalid register.
+        let view = RestoredRegisterView {
+            applications: &snapshot.applications,
+            provider_adapters: &provider_adapters,
+            provider_routes: &provider_routes,
+            invitations: &snapshot.invitations,
+            recovery_codes: &snapshot.recovery_codes,
+            recovery_attempts: &snapshot.recovery_attempts,
+            persons: &persons,
+            memberships: &snapshot.memberships,
+            pair_reservations: &snapshot.pair_reservations,
+            bindings: &bindings,
+            key_reservations: &snapshot.key_reservations,
+            issued_handles: &snapshot.issued_handles,
+            merges: &snapshot.merges,
+            splits: &snapshot.splits,
+            next_membership_ordinal: snapshot.next_membership_ordinal,
+            next_binding_ordinal: snapshot.next_binding_ordinal,
+            next_sequence: snapshot.next_sequence,
+            events: &snapshot.events,
+            handle_key: &snapshot.handle_key,
+        };
+        view.validate_invariants()?;
+        let indexes = RegisterIndexes::rebuild(
+            snapshot.memberships.values(),
+            bindings.values(),
+            snapshot.recovery_codes.values(),
+        );
+        Ok(Self {
+            operator: snapshot.operator,
+            handle_key: snapshot.handle_key,
+            applications: snapshot.applications,
+            provider_adapters,
+            provider_routes,
+            invitations: snapshot.invitations,
+            recovery_codes: snapshot.recovery_codes,
+            recovery_attempts: snapshot.recovery_attempts,
+            persons,
+            memberships: snapshot.memberships,
+            pair_reservations: snapshot.pair_reservations,
+            bindings,
+            key_reservations: snapshot.key_reservations,
+            issued_handles: snapshot.issued_handles,
+            merges: snapshot.merges,
+            splits: snapshot.splits,
+            next_membership_ordinal: snapshot.next_membership_ordinal,
+            next_binding_ordinal: snapshot.next_binding_ordinal,
+            next_sequence: snapshot.next_sequence,
+            events: VecDeque::from(snapshot.events),
+            indexes,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use pretty_assertions::assert_eq;
+
+    use crate::register::test_support::*;
+
+    // Finding 7: `restore` must reject a snapshot that violates an invariant a live register
+    // maintains, and it must refuse a counter parked at its ceiling.
+    #[test]
+    fn restore_refuses_snapshots_that_violate_invariants() {
+        let (mut register, _a, _b, _c) = merge_fixture();
+        merge(&mut register, BTreeSet::new());
+        let snapshot = serde_json::to_value(&*register).unwrap();
+
+        // A counter behind the state it must sit ahead of.
+        let mut behind = snapshot.clone();
+        behind["next_membership_ordinal"] = serde_json::json!(1);
+        assert!(matches!(
+            IdentityRegister::restore(&serde_json::to_vec(&behind).unwrap()).unwrap_err(),
+            IdentityError::RestoreInvariantViolated { .. }
+        ));
+
+        // A counter parked at its ceiling.
+        let mut parked = snapshot.clone();
+        parked["next_binding_ordinal"] = serde_json::json!(u64::MAX);
+        assert!(matches!(
+            IdentityRegister::restore(&serde_json::to_vec(&parked).unwrap()).unwrap_err(),
+            IdentityError::RestoreInvariantViolated { .. }
+        ));
+
+        // A dangling pair reservation.
+        let mut dangling = snapshot;
+        let reservations = dangling["pair_reservations"].as_object_mut().unwrap();
+        let some_key = reservations.keys().next().unwrap().clone();
+        reservations[&some_key] = serde_json::json!("mem-000000009999");
+        assert!(matches!(
+            IdentityRegister::restore(&serde_json::to_vec(&dangling).unwrap()).unwrap_err(),
+            IdentityError::RestoreInvariantViolated { .. }
+        ));
+    }
+
+    /// MAJOR 4. `restore` did not re-derive handles or enforce their uniqueness, so a snapshot
+    /// could hand two memberships the same hand-crafted handle — and a handle is supposed to be
+    /// a never-reassigned per-application address.
+    #[test]
+    fn restore_re_derives_every_handle_and_refuses_a_shared_one() {
+        let mut register = register();
+        settled_person(&mut register, "alice", APP_A, "user-1");
+        settled_person(&mut register, "bob", APP_A, "user-2");
+        let snapshot = serde_json::to_value(&*register).unwrap();
+
+        // Two memberships, one handle. Serde parses this happily; only re-derivation catches it.
+        let mut shared = snapshot.clone();
+        {
+            let memberships = shared["memberships"].as_object_mut().unwrap();
+            let ids: Vec<String> = memberships.keys().cloned().collect();
+            assert_eq!(ids.len(), 2);
+            let first = memberships[&ids[0]]["handle"].clone();
+            memberships[&ids[1]]["handle"] = first;
+        }
+        assert!(matches!(
+            IdentityRegister::restore(&serde_json::to_vec(&shared).unwrap()).unwrap_err(),
+            IdentityError::RestoreInvariantViolated { .. }
+        ));
+
+        // A handle derived under a DIFFERENT derivation key is refused too: the register must
+        // be able to reproduce every handle it claims to have issued.
+        let mut foreign = snapshot.clone();
+        {
+            let memberships = foreign["memberships"].as_object_mut().unwrap();
+            let id = memberships.keys().next().unwrap().clone();
+            let real = memberships[&id]["handle"].as_str().unwrap().to_owned();
+            let forged = MembershipHandle::derive(
+                &HandleDerivationKey::new("some-other-operators-key").unwrap(),
+                &application(APP_A),
+                &MembershipId::new(&id).unwrap(),
+                0,
+            );
+            memberships[&id]["handle"] = serde_json::json!(forged.as_str());
+            for entry in foreign["issued_handles"].as_array_mut().unwrap().iter_mut() {
+                if entry.as_str() == Some(real.as_str()) {
+                    *entry = serde_json::json!(forged.as_str());
+                }
+            }
+        }
+        assert!(matches!(
+            IdentityRegister::restore(&serde_json::to_vec(&foreign).unwrap()).unwrap_err(),
+            IdentityError::RestoreInvariantViolated { .. }
+        ));
+
+        // And the issued-handle set must be exactly the set of membership handles: an extra
+        // entry means a handle was issued to no relation and could be handed out again.
+        let mut padded = snapshot;
+        padded["issued_handles"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!("0123456789abcdef0123456789abcdef"));
+        assert!(matches!(
+            IdentityRegister::restore(&serde_json::to_vec(&padded).unwrap()).unwrap_err(),
+            IdentityError::RestoreInvariantViolated { .. }
+        ));
+    }
+
+    /// B4, the half of it that is a real validator gap rather than the trust boundary:
+    /// `validate_invariants` iterated every keyed map by `values()` and never compared a map KEY
+    /// to the identity the record under it carries. The command methods only ever write
+    /// `map[record.id] = record`, so a snapshot that files a record under a foreign key installs
+    /// state no command could produce, and every later lookup — `persons.get(&subject)`,
+    /// `memberships.get(id)`, `bindings.get(id)`, `merges.get(&case)` — answers with a record
+    /// naming something other than what was asked for.
+    ///
+    /// Every case below is deliberately chosen so no OTHER invariant catches it: the person
+    /// mismatch keeps both subjects present, and the membership and binding mismatches use a
+    /// departed relation that holds no reservation. Deleting the key/record identity checks
+    /// makes all four of these restores succeed.
+    #[test]
+    fn restore_refuses_every_map_key_that_disagrees_with_its_record() {
+        // A person record filed under one subject while carrying another.
+        let mut register = register();
+        let _ = settled_person(&mut register, "alice", APP_A, "user-1");
+        let _ = settled_person(&mut register, "alias", APP_B, "user-2b");
+        let mut persons = serde_json::to_value(&*register).unwrap();
+        persons["persons"]["alias"]["subject"] = serde_json::json!("alice");
+        assert!(matches!(
+            IdentityRegister::restore(&serde_json::to_vec(&persons).unwrap()).unwrap_err(),
+            IdentityError::RestoreInvariantViolated { .. }
+        ));
+
+        let (departed, membership, binding) = departed_fixture();
+        let snapshot = serde_json::to_value(&*departed).unwrap();
+
+        // A membership record filed under a key that is not its own membership identifier.
+        let mut memberships = snapshot.clone();
+        let record = memberships["memberships"]
+            .as_object_mut()
+            .unwrap()
+            .remove(membership.as_str())
+            .unwrap();
+        memberships["memberships"]["mem-000000000999"] = record;
+        assert!(matches!(
+            IdentityRegister::restore(&serde_json::to_vec(&memberships).unwrap()).unwrap_err(),
+            IdentityError::RestoreInvariantViolated { .. }
+        ));
+
+        // A binding record filed under a key that is not its own binding identifier.
+        let mut bindings = snapshot;
+        let record = bindings["bindings"]
+            .as_object_mut()
+            .unwrap()
+            .remove(binding.as_str())
+            .unwrap();
+        bindings["bindings"]["bnd-000000000999"] = record;
+        assert!(matches!(
+            IdentityRegister::restore(&serde_json::to_vec(&bindings).unwrap()).unwrap_err(),
+            IdentityError::RestoreInvariantViolated { .. }
+        ));
+
+        // A merge record filed under a case identifier other than the one it names.
+        let (mut merged, _a, _b, _c) = merge_fixture();
+        merge(&mut merged, BTreeSet::new());
+        let mut merges = serde_json::to_value(&*merged).unwrap();
+        merges["merges"]["case-merge"]["case"] = serde_json::json!("case-other");
+        assert!(matches!(
+            IdentityRegister::restore(&serde_json::to_vec(&merges).unwrap()).unwrap_err(),
+            IdentityError::RestoreInvariantViolated { .. }
+        ));
+    }
+
+    #[test]
+    fn sealed_restore_round_trips_a_signed_register_snapshot() {
+        let (mut register, _a, _b, _c) = merge_fixture();
+        merge(&mut register, BTreeSet::new());
+        let restored = restore_sealed_roundtrip(&register);
+        assert_eq!(register.register, restored);
+    }
+
+    #[test]
+    fn sealed_restore_refuses_a_structurally_coherent_snapshot_with_a_bad_signature() {
+        let mut register = register();
+        settled_person(&mut register, "alice", APP_A, "user-1");
+        let (signer, verifying) = test_snapshot_authority();
+        let mut sealed = register.seal(&signer).unwrap();
+        sealed.signature_hex = "0".repeat(128);
+        assert!(matches!(
+            IdentityRegister::restore_sealed(&sealed, &verifying).unwrap_err(),
+            IdentityError::SnapshotSignatureInvalid { .. }
+        ));
+    }
+
+    #[test]
+    fn sealed_restore_refuses_a_structurally_coherent_snapshot_with_a_missing_signature() {
+        let mut register = register();
+        settled_person(&mut register, "alice", APP_A, "user-1");
+        let (signer, verifying) = test_snapshot_authority();
+        let mut sealed = register.seal(&signer).unwrap();
+        sealed.signature_hex.clear();
+        assert!(matches!(
+            IdentityRegister::restore_sealed(&sealed, &verifying).unwrap_err(),
+            IdentityError::SnapshotSignatureInvalid { .. }
+        ));
+    }
+
+    #[test]
+    fn sealed_restore_refuses_a_valid_signature_from_the_wrong_key() {
+        let mut register = register();
+        settled_person(&mut register, "alice", APP_A, "user-1");
+        let (signer, _verifying) = test_snapshot_authority();
+        let sealed = register.seal(&signer).unwrap();
+        let wrong = SnapshotVerifyingKey::from_configured_hex(&{
+            let other = SnapshotSigner::from_custody_secret([0x33_u8; 32]);
+            other.verification_key_hex()
+        })
+        .unwrap();
+        assert!(matches!(
+            IdentityRegister::restore_sealed(&sealed, &wrong).unwrap_err(),
+            IdentityError::SnapshotSignatureInvalid { .. }
+        ));
+    }
+
+    #[test]
+    fn remediation_idten_05_restore_refuses_membership_tenant_mismatch() {
+        let mut register = register();
+        let membership = settled_person(&mut register, "alice", APP_A, "user-1");
+        let (signer, verifying) = test_snapshot_authority();
+        let mut snapshot = serde_json::to_value(&*register).unwrap();
+        snapshot["memberships"][membership.as_str()]["tenant"] = serde_json::json!("tenant-two");
+        let bytes = serde_json::to_vec(&snapshot).unwrap();
+        let sealed = SealedRegisterSnapshot {
+            snapshot: bytes.clone(),
+            signature_hex: signer.sign_snapshot(&bytes),
+        };
+        let error = IdentityRegister::restore_sealed(&sealed, &verifying).unwrap_err();
+        assert!(
+            matches!(error, IdentityError::RestoreInvariantViolated { .. }),
+            "{error:?}"
+        );
+        assert!(
+            error.to_string().contains("tenant"),
+            "tenant mismatch must be named: {error}"
+        );
+        let ordinary = restore_sealed_roundtrip(&register);
+        assert_whole_state_eq(&register.register, &ordinary);
+    }
+
+    #[test]
+    fn a_restored_register_answers_every_indexed_lookup_like_the_live_one() {
+        let mut register = register();
+        let mut shown_codes = Vec::new();
+        for index in 0..24 {
+            let who = format!("person-{index:02}");
+            let (home, other) = if index % 2 == 0 {
+                (APP_A, APP_B)
+            } else {
+                (APP_B, APP_A)
+            };
+            let membership = settled_person(&mut register, &who, home, &format!("user-{index}"));
+            if index % 3 == 0 {
+                register
+                    .join_existing(&who, other, &format!("user-{index}-other"))
+                    .unwrap();
+            }
+            if index % 4 == 0 {
+                register
+                    .leave_as(&subject(&who), &application(home))
+                    .unwrap();
+                register.close_departure_as(&membership).unwrap();
+                register
+                    .join_existing(&who, home, &format!("user-{index}"))
+                    .unwrap();
+            }
+            if index % 5 == 0 {
+                let principal = oauth_login(&register, home, &format!("provider-{index}"));
+                register
+                    .link_as(&subject(&who), &application(home), &principal)
+                    .unwrap();
+            }
+            if index % 6 == 0 {
+                let cap = register.cap_for(
+                    &subject(&who),
+                    Some(&application(home)),
+                    SubjectSessionClass::Ordinary,
+                );
+                let material = codes(index as u8);
+                register
+                    .enroll_recovery_codes(&cap, &material, RECOVERY_BEGUN_AT)
+                    .unwrap();
+                shown_codes.push((material.expose_once(), cap.membership().unwrap().clone()));
+            }
+        }
+        let restored = restore_sealed_roundtrip(&register);
+        assert_eq!(restored.indexes(), register.indexes());
+        for membership in register.memberships.values() {
+            let found = restored
+                .membership_by_handle(&membership.application, &membership.handle)
+                .unwrap();
+            assert_eq!(found, membership);
+            let other = if membership.application.as_str() == APP_A {
+                APP_B
+            } else {
+                APP_A
+            };
+            assert!(
+                restored
+                    .membership_by_handle(&application(other), &membership.handle)
+                    .is_none()
+            );
+        }
+        for subject_id in register.persons.keys() {
+            let live: Vec<_> = register.memberships_of(subject_id).collect();
+            let back: Vec<_> = restored.memberships_of(subject_id).collect();
+            assert_eq!(live, back);
+            for membership in live {
+                assert_eq!(
+                    register.live_bindings_of(&membership.membership_id),
+                    restored.live_bindings_of(&membership.membership_id)
+                );
+            }
+        }
+        assert!(!shown_codes.is_empty());
+        for (shown, membership) in &shown_codes {
+            for code in shown {
+                assert_eq!(restored.recovery_code_membership(code), Some(membership));
+                assert_eq!(register.recovery_code_membership(code), Some(membership));
+            }
+        }
+    }
+
+    #[test]
+    fn restore_refuses_a_journal_no_sequence_of_commands_leaves() {
+        let mut register = register();
+        settled_person(&mut register, "alice", APP_A, "user-1");
+        assert!(register.events().len() > 3);
+        // Out of order.
+        refused_with(
+            restore_signed_forgery(&register, |snapshot| {
+                let events = snapshot["events"].as_array_mut().unwrap();
+                events.swap(1, 2);
+            }),
+            "journal sequence",
+        );
+        // A repeated sequence.
+        refused_with(
+            restore_signed_forgery(&register, |snapshot| {
+                let events = snapshot["events"].as_array_mut().unwrap();
+                let repeated = events[1]["sequence"].clone();
+                events[2]["sequence"] = repeated;
+            }),
+            "journal sequence",
+        );
+        // More than the retention bound.
+        refused_with(
+            restore_signed_forgery(&register, |snapshot| {
+                let template = snapshot["events"][0].clone();
+                let events: Vec<serde_json::Value> = (1..=MAX_RETAINED_IDENTITY_EVENTS as u64 + 1)
+                    .map(|sequence| {
+                        let mut event = template.clone();
+                        event["sequence"] = serde_json::json!(sequence);
+                        event
+                    })
+                    .collect();
+                snapshot["events"] = serde_json::Value::Array(events);
+                snapshot["next_sequence"] =
+                    serde_json::json!(MAX_RETAINED_IDENTITY_EVENTS as u64 + 2);
+            }),
+            "beyond the bound",
+        );
+        // The untouched snapshot still restores.
+        restore_signed_forgery(&register, |_| {}).unwrap();
+    }
+
+    #[test]
+    fn restore_refuses_split_records_that_disagree_with_the_merges() {
+        let (mut register, _alice_a, alice_b, alias_b) = merge_fixture();
+        merge(&mut register, BTreeSet::new());
+        register
+            .split_merge(
+                &adjudicator(),
+                SplitAuthorization {
+                    case: case("case-split"),
+                    merge_case: case("case-merge"),
+                    assignments: BTreeMap::from([
+                        (
+                            alias_b,
+                            SplitAssignment::AssignTo {
+                                subject: subject("alias"),
+                            },
+                        ),
+                        (
+                            alice_b,
+                            SplitAssignment::RemainsWith {
+                                subject: subject("alice"),
+                            },
+                        ),
+                    ]),
+                },
+            )
+            .unwrap();
+        restore_signed_forgery(&register, |_| {}).unwrap();
+        // The merge forgets its repair: a second split could then run.
+        refused_with(
+            restore_signed_forgery(&register, |snapshot| {
+                snapshot["merges"]["case-merge"]["split_repaired_by"] = serde_json::Value::Null;
+            }),
+            "split set",
+        );
+        // The split set forgets the case.
+        refused_with(
+            restore_signed_forgery(&register, |snapshot| {
+                snapshot["splits"] = serde_json::json!([]);
+            }),
+            "split set",
+        );
+        // A split case no merge names.
+        refused_with(
+            restore_signed_forgery(&register, |snapshot| {
+                snapshot["splits"] = serde_json::json!(["case-split", "case-stray"]);
+            }),
+            "split set",
+        );
+        // Two merges naming one repair.
+        refused_with(
+            restore_signed_forgery(&register, |snapshot| {
+                let mut copy = snapshot["merges"]["case-merge"].clone();
+                copy["case"] = serde_json::json!("case-merge-copy");
+                snapshot["merges"]["case-merge-copy"] = copy;
+            }),
+            "more than one merge",
+        );
+    }
+
+    #[test]
+    fn restore_refuses_a_fence_cause_on_a_binding_the_fence_did_not_revoke() {
+        let mut register = register();
+        let membership = settled_person(&mut register, "alice", APP_A, "user-1");
+        let binding = register.live_bindings_of(&membership)[0].clone();
+        refused_with(
+            restore_signed_forgery(&register, |snapshot| {
+                snapshot["bindings"][binding.as_str()]["fenced_by"] =
+                    serde_json::json!("departure");
+            }),
+            "fence cause",
+        );
+        register
+            .leave_as(&subject("alice"), &application(APP_A))
+            .unwrap();
+        assert_eq!(
+            register.binding(&binding).unwrap().fenced_by,
+            Some(BindingFence::Departure)
+        );
+        restore_signed_forgery(&register, |_| {}).unwrap();
+    }
+}

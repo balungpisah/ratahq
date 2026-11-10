@@ -6,7 +6,8 @@
 //! registry-resolved tenant
 //! and the exact current participation epoch, applies an explicit state-machine edge, and
 //! appends one [`crate::event::IdentityEvent`]. Nothing here patches state directly: there is
-//! no setter, no restore path, and no administrative override.
+//! no setter and no administrative override, and the only rehydration is the revalidating
+//! [`IdentityRegister::restore_sealed`].
 //!
 //! # Cardinality, enforced by construction
 //!
@@ -29,7 +30,7 @@
 //! [`IdentityRegister::transition_membership`] with [`MembershipTransition::Reactivate`],
 //! which exists only for `suspended` and requires the adjudicator role.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use ratahq_engine::{OperatorPrincipal, SubjectId};
 use serde::{Deserialize, Serialize};
@@ -46,8 +47,8 @@ use crate::{
     event::{DependencyFence, IdentityActorRole, IdentityEvent, IdentityEventKind},
     invitation::InvitationRecord,
     membership::{
-        ApplicationMembershipView, BindingCause, BindingRecord, BindingState, BindingTransition,
-        CreationRoute, MembershipRecord, MembershipState, MembershipTransition,
+        ApplicationMembershipView, BindingCause, BindingFence, BindingRecord, BindingState,
+        BindingTransition, CreationRoute, MembershipRecord, MembershipState, MembershipTransition,
         StoredBindingRecord, next_binding_state, next_membership_state,
     },
     person::{
@@ -60,29 +61,42 @@ use crate::{
     subject::{SubjectCapability, SubjectRelation, SubjectSessionAnchor, SubjectSessionClass},
 };
 
-// Compromise and recovery lifecycle; the methods live here logically as
-// `IdentityRegister` inherent methods, defined in the sibling module.
+// Each sibling holds one family of `IdentityRegister` inherent methods and sees this module's
+// private items through `super::*`.
+#[path = "register_indexes.rs"]
+mod indexes;
+use indexes::RegisterIndexes;
 #[path = "register_merge.rs"]
 mod merge;
-pub use merge::DualControlApproval;
+pub use merge::{
+    DualControlApproval, MergeAuthorization, MergeBindingOutcome, MergeMembershipOutcome,
+    MergeRecord, MergedBinding, MergedMembership, SplitAssignment, SplitAuthorization,
+};
 #[path = "register_invitations.rs"]
 mod invitations;
 #[path = "register_recovery.rs"]
 mod recovery;
+#[path = "register_restore.rs"]
+mod restore;
 #[path = "register_routes.rs"]
 mod routes;
 #[path = "register_subject.rs"]
 mod subject_commands;
+#[cfg(test)]
+#[path = "register_test_support.rs"]
+mod test_support;
 use subject_commands::login_actor_ref;
+
+/// How many of the newest identity events the register keeps, sealed with it, for a store
+/// adapter to journal. Older events are dropped, so no command or read may decide anything
+/// from this journal: every fact a decision needs is state.
+pub const MAX_RETAINED_IDENTITY_EVENTS: usize = 16_384;
 
 /// Every monotonic counter in this aggregate is bounded below `u64::MAX`. Restore refuses a
 /// counter parked at the ceiling, so producers refuse the advance that would publish
 /// unrestorable `MAX`. Every advance is `checked_add`-guarded and pre-validated before any
 /// mutation, so no command can panic, wrap to a reused value, leave a partial mutation behind
 /// on overflow, or seal a snapshot that cannot restart.
-/// Maximum in-memory identity events retained inside the sealed register snapshot.
-pub const MAX_RETAINED_IDENTITY_EVENTS: usize = 16_384;
-
 fn checked_advance(value: u64, counter: &'static str) -> Result<u64, IdentityError> {
     let next = value
         .checked_add(1)
@@ -94,7 +108,6 @@ fn checked_advance(value: u64, counter: &'static str) -> Result<u64, IdentityErr
 }
 
 /// The recorded create-or-bind branch. Exactly one is chosen and journalled per ceremony.
-pub const BRANCH_BIND_EXISTING_PERSON: &str = "bind-existing-person";
 pub const BRANCH_CREATE_PROVISIONAL_PERSON: &str = "create-provisional-person";
 pub const BRANCH_QUARANTINE_POSSIBLE_DUPLICATE: &str = "quarantine-possible-duplicate";
 pub const BRANCH_REJECT_OR_DEFER: &str = "reject-or-defer";
@@ -111,9 +124,12 @@ pub enum DuplicateRiskDecision {
 /// The one create-or-bind ceremony both OAuth and direct signup enter.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, tag = "branch", rename_all = "kebab-case")]
+///
+/// An existing person joins a further application through [`IdentityRegister::join_application`]
+/// and adds a principal to its own membership through [`IdentityRegister::link_binding`]; no
+/// ceremony binds a principal into an existing person, because a login through one
+/// application's route would then carry identity authority into another tenant's application.
 pub enum CeremonyBranch {
-    /// A currently authenticated controller proves control of an existing canonical subject.
-    BindExistingPerson { subject: SubjectId },
     /// The participant represents that they have no RataHQ person and policy permits
     /// creation. The person, its first participation epoch, and the first membership are
     /// created provisionally and atomically.
@@ -183,105 +199,6 @@ pub enum ResolutionOutcome {
     NamespaceUnsupported,
 }
 
-/// What a merge did to one membership. Nothing is bulk copied; each outcome names the exact
-/// individually authorized transition that was applied.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields, tag = "outcome", rename_all = "kebab-case")]
-pub enum MergeMembershipOutcome {
-    /// The continuing person's own membership stayed current with advanced epochs.
-    RemainedCurrent,
-    /// The continuing person already held this pair; the duplicate's membership was
-    /// superseded and no authority was copied into the existing one.
-    SupersededIntoExisting { continuing_membership: MembershipId },
-    /// The continuing person held no membership here; the duplicate's was superseded and a
-    /// fresh provisional successor with a new ID and handle was created.
-    SupersededWithSuccessor { successor_membership: MembershipId },
-}
-
-/// The per-membership merge audit row. `origin_subject` is the load-bearing field: it is the
-/// human this relation belonged to *before* the merge, and an erroneous-merge split may
-/// assign the relation to that human and to no other.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct MergedMembership {
-    pub origin_subject: SubjectId,
-    pub origin_membership: MembershipId,
-    pub origin_state: MembershipState,
-    pub application: ApplicationId,
-    pub outcome: MergeMembershipOutcome,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields, tag = "outcome", rename_all = "kebab-case")]
-pub enum MergeBindingOutcome {
-    /// Uniqueness or control was unresolved, so the binding kept its reservation and resolved
-    /// no login.
-    Quarantined,
-    /// Individually authorized and conflict-checked: the source was terminalized as
-    /// transferred and a fresh binding was created under the continuing relation.
-    Rebound { new_binding: BindingId },
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct MergedBinding {
-    pub origin_subject: SubjectId,
-    pub origin_membership: MembershipId,
-    pub origin_binding: BindingId,
-    pub outcome: MergeBindingOutcome,
-}
-
-/// The complete before/after dependency manifest of one merge. It is retained so a later
-/// erroneous-merge split can reattribute every relation to the human it came from without
-/// guessing, and so no relation can be assigned to a different human.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct MergeRecord {
-    pub case: ResolutionCaseId,
-    pub continuing: SubjectId,
-    pub duplicate: SubjectId,
-    pub memberships: Vec<MergedMembership>,
-    pub bindings: Vec<MergedBinding>,
-    /// Protected lineage between the erroneous merge and its repair.
-    pub split_repaired_by: Option<ResolutionCaseId>,
-}
-
-/// The adjudicator's merge authorization.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct MergeAuthorization {
-    pub case: ResolutionCaseId,
-    pub continuing: SubjectId,
-    pub duplicate: SubjectId,
-    /// The bindings the adjudicator individually authorized to be rebound under fresh proof.
-    /// Everything not named here is quarantined: silence never rebinds.
-    pub rebind: BTreeSet<BindingId>,
-}
-
-/// How one pre-merge relation is reattributed by a split.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields, tag = "assignment", rename_all = "kebab-case")]
-pub enum SplitAssignment {
-    /// Proven to remain with the human that currently holds it. Legal only where that human
-    /// is also the relation's recorded origin.
-    RemainsWith { subject: SubjectId },
-    /// Proven to belong to a different human than the post-merge holder. The named subject
-    /// must be the relation's recorded origin.
-    AssignTo { subject: SubjectId },
-    /// The proper claimant or source cannot yet be established. The relation is suspended and
-    /// its bindings quarantined until it can be.
-    Ambiguous,
-}
-
-/// The adjudicator's split authorization. Every membership the merge recorded must appear.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct SplitAuthorization {
-    pub case: ResolutionCaseId,
-    pub merge_case: ResolutionCaseId,
-    pub assignments: BTreeMap<MembershipId, SplitAssignment>,
-}
-
 /// The Identity owner's aggregate.
 ///
 /// Serializing the register serializes operator-internal state, including the
@@ -330,525 +247,9 @@ pub struct IdentityRegister {
     next_membership_ordinal: u64,
     next_binding_ordinal: u64,
     next_sequence: u64,
-    events: Vec<IdentityEvent>,
-}
-
-/// The serialized form of an [`IdentityRegister`]. Deserializing goes through
-/// [`IdentityRegister::restore_sealed`], which maps the signed snapshot into the live aggregate and rechecks
-/// its structural invariants, so a structurally invalid register cannot be parsed into
-/// existence. Its `persons` carry [`StoredPersonRecord`] and its `bindings`
-/// [`StoredBindingRecord`], the only rehydration paths for the gated [`PersonRecord`] and
-/// [`BindingKey`].
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RegisterSnapshot {
-    operator: OperatorPrincipal,
-    #[serde(deserialize_with = "crate::domain::deserialize_handle_derivation_key")]
-    handle_key: HandleDerivationKey,
-    applications: BTreeMap<ApplicationId, TenantId>,
-    provider_adapters: BTreeMap<String, StoredProviderAdapter>,
-    /// Absent in snapshots written before provider routes existed.
-    #[serde(default)]
-    provider_routes: BTreeMap<String, StoredProviderRoute>,
-    /// Absent in snapshots written before invitations existed.
-    #[serde(default)]
-    invitations: BTreeMap<String, InvitationRecord>,
-    /// Absent in snapshots written before recovery codes existed.
-    #[serde(default)]
-    recovery_codes: BTreeMap<MembershipId, crate::recovery::RecoveryCodeSet>,
-    #[serde(default)]
-    recovery_attempts: BTreeMap<SubjectId, crate::recovery::RecoveryAttempt>,
-    persons: BTreeMap<SubjectId, StoredPersonRecord>,
-    memberships: BTreeMap<MembershipId, MembershipRecord>,
-    pair_reservations: BTreeMap<String, MembershipId>,
-    bindings: BTreeMap<BindingId, StoredBindingRecord>,
-    key_reservations: BTreeMap<String, BindingId>,
-    issued_handles: BTreeSet<MembershipHandle>,
-    merges: BTreeMap<ResolutionCaseId, MergeRecord>,
-    splits: BTreeSet<ResolutionCaseId>,
-    next_membership_ordinal: u64,
-    next_binding_ordinal: u64,
-    next_sequence: u64,
-    events: Vec<IdentityEvent>,
-}
-
-/// A borrowed view over a decoded register snapshot, carrying the structural invariant checks
-/// that must pass before an `IdentityRegister` may be constructed.
-struct RestoredRegisterView<'a> {
-    applications: &'a BTreeMap<ApplicationId, TenantId>,
-    provider_adapters: &'a BTreeMap<String, ProviderAdapter>,
-    provider_routes: &'a BTreeMap<String, ProviderRoute>,
-    invitations: &'a BTreeMap<String, InvitationRecord>,
-    recovery_codes: &'a BTreeMap<MembershipId, crate::recovery::RecoveryCodeSet>,
-    recovery_attempts: &'a BTreeMap<SubjectId, crate::recovery::RecoveryAttempt>,
-    persons: &'a BTreeMap<SubjectId, PersonRecord>,
-    memberships: &'a BTreeMap<MembershipId, MembershipRecord>,
-    pair_reservations: &'a BTreeMap<String, MembershipId>,
-    bindings: &'a BTreeMap<BindingId, BindingRecord>,
-    key_reservations: &'a BTreeMap<String, BindingId>,
-    issued_handles: &'a BTreeSet<MembershipHandle>,
-    merges: &'a BTreeMap<ResolutionCaseId, MergeRecord>,
-    next_membership_ordinal: u64,
-    next_binding_ordinal: u64,
-    next_sequence: u64,
-    events: &'a [IdentityEvent],
-    handle_key: &'a HandleDerivationKey,
-}
-
-impl RestoredRegisterView<'_> {
-    /// Recheck every structural invariant a live register maintains. Called by
-    /// [`IdentityRegister::restore`] so that no rehydrated snapshot can smuggle in state the
-    /// command methods would never produce.
-    fn validate_invariants(&self) -> Result<(), IdentityError> {
-        self.check_keyed_map_identities()?;
-        self.check_ordinal_counters()?;
-        self.check_counter_ceilings()?;
-        self.check_provider_adapters()?;
-        self.check_provider_routes()?;
-        self.check_invitations()?;
-        self.check_recovery()?;
-        self.check_pair_reservations()?;
-        self.check_key_reservations()?;
-        self.check_membership_handles()?;
-        Ok(())
-    }
-
-    fn refuse_restore<T>(detail: String) -> Result<T, IdentityError> {
-        Err(IdentityError::RestoreInvariantViolated { detail })
-    }
-
-    /// Every invitation names an existing membership of its own application, is filed under a
-    /// verifier-shaped key, and has a bounded lifetime.
-    fn check_invitations(&self) -> Result<(), IdentityError> {
-        if self.invitations.len() > crate::invitation::MAX_OUTSTANDING_INVITATIONS {
-            return Self::refuse_restore("too many outstanding invitations".to_owned());
-        }
-        for (verifier, invitation) in self.invitations {
-            let shaped = verifier.len() == 64
-                && verifier
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-            let membership_matches = self
-                .memberships
-                .get(&invitation.membership)
-                .is_some_and(|membership| membership.application == invitation.application);
-            if !shaped
-                || !membership_matches
-                || invitation.expires_at < invitation.issued_at
-                || invitation.expires_at - invitation.issued_at
-                    > crate::invitation::INVITATION_TTL_SECONDS
-            {
-                return Self::refuse_restore("an invitation fails revalidation".to_owned());
-            }
-        }
-        Ok(())
-    }
-
-    /// Every recovery-code set is filed under its own existing membership with exactly the
-    /// enrolled count of lookup- and verifier-shaped entries, and no lookup is shared between
-    /// sets; every attempt names an existing person whose control is recovery-held (or, once
-    /// contested, anything) and an existing membership of that person, with a quarantine no
-    /// shorter than the governed one.
-    fn check_recovery(&self) -> Result<(), IdentityError> {
-        let refuse = || Self::refuse_restore("recovery state fails revalidation".to_owned());
-        let hex64 = |value: &str| {
-            value.len() == 64
-                && value
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        };
-        let mut lookups = BTreeSet::new();
-        for (membership, set) in self.recovery_codes {
-            if &set.membership != membership
-                || !self.memberships.contains_key(membership)
-                || set.verifiers.len() != crate::recovery::RECOVERY_CODES_PER_SET
-                || set.verifiers.iter().any(|(lookup, verifier)| {
-                    lookup.len() != 22 || !hex64(verifier) || !lookups.insert(lookup.clone())
-                })
-            {
-                return refuse();
-            }
-        }
-        for (subject, attempt) in self.recovery_attempts {
-            let person_ok = self.persons.get(subject).is_some_and(|person| {
-                attempt.contested_at.is_some() || person.control == ControlState::RecoveryHeld
-            });
-            let membership_ok = self
-                .memberships
-                .get(&attempt.membership)
-                .is_some_and(|membership| &membership.subject == subject);
-            if !person_ok
-                || !membership_ok
-                || attempt.quarantine_until
-                    < attempt
-                        .begun_at
-                        .saturating_add(crate::recovery::RECOVERY_QUARANTINE_SECONDS)
-            {
-                return refuse();
-            }
-        }
-        Ok(())
-    }
-
-    /// Every route is filed under its own `application|route` key and belongs to a
-    /// registered application whose owning tenant is the route's tenant.
-    fn check_provider_routes(&self) -> Result<(), IdentityError> {
-        for (key, route) in self.provider_routes {
-            if key != &ProviderRoute::registry_key(route.application(), route.route()) {
-                return Self::refuse_restore(format!(
-                    "provider route {key} is filed under a key it does not carry"
-                ));
-            }
-            if self.applications.get(route.application()) != Some(route.tenant()) {
-                return Self::refuse_restore(format!(
-                    "provider route {key} names an application not owned by its tenant"
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    // EVERY keyed map must be filed under the identity the record carries.
-    //
-    // The command methods only ever insert `map[record.id] = record`, so key and record
-    // agree by construction. Nothing re-established that after deserialization: the
-    // validator iterated `values()` and never compared a key to its record's own
-    // identifier, so a snapshot could file `alice`'s person record under the key `mallory`
-    // and every subsequent lookup — `persons.get(&membership.subject)`,
-    // `memberships.get(id)`, `bindings.get(id)`, `merges.get(&case)` — would answer with a
-    // record that names a different subject, membership, binding, or case than the one
-    // asked for. That is a whole class of identity substitution reachable purely from
-    // bytes, so every keyed map is checked here, not only the ones whose keys happen to be
-    // derived strings (`pair_reservations`, `key_reservations`, `provider_adapters`,
-    // checked further down).
-    fn check_keyed_map_identities(&self) -> Result<(), IdentityError> {
-        for (subject, person) in self.persons {
-            if &person.subject != subject {
-                return Self::refuse_restore(format!(
-                    "person filed under {subject} carries subject {}",
-                    person.subject
-                ));
-            }
-        }
-        for (membership_id, membership) in self.memberships {
-            if &membership.membership_id != membership_id {
-                return Self::refuse_restore(format!(
-                    "membership filed under {membership_id} carries membership {}",
-                    membership.membership_id
-                ));
-            }
-        }
-        for (binding_id, binding) in self.bindings {
-            if &binding.binding_id != binding_id {
-                return Self::refuse_restore(format!(
-                    "binding filed under {binding_id} carries binding {}",
-                    binding.binding_id
-                ));
-            }
-        }
-        for (case, merge) in self.merges {
-            if &merge.case != case {
-                return Self::refuse_restore(format!(
-                    "merge record filed under {case} carries case {}",
-                    merge.case
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    // Ordinal counters must sit strictly ahead of every value they have handed out, and
-    // below their ceiling, so the next allocation can neither reuse an identifier nor
-    // overflow. `u64::MAX` is refused outright: a counter parked there would panic or wrap
-    // on the next `checked_add`-guarded allocation's predecessor state.
-    fn check_ordinal_counters(&self) -> Result<(), IdentityError> {
-        for (name, counter) in [
-            ("membership", self.next_membership_ordinal),
-            ("binding", self.next_binding_ordinal),
-            ("sequence", self.next_sequence),
-        ] {
-            if counter == u64::MAX {
-                return Self::refuse_restore(format!(
-                    "the {name} ordinal counter is parked at its ceiling"
-                ));
-            }
-        }
-        for membership in self.memberships.values() {
-            let ordinal = membership
-                .membership_id
-                .as_str()
-                .strip_prefix("mem-")
-                .and_then(|digits| digits.parse::<u64>().ok());
-            if let Some(ordinal) = ordinal
-                && ordinal >= self.next_membership_ordinal
-            {
-                return Self::refuse_restore(format!(
-                    "membership {} has ordinal {ordinal} at or beyond next_membership_ordinal {}",
-                    membership.membership_id, self.next_membership_ordinal
-                ));
-            }
-        }
-        for binding in self.bindings.values() {
-            let ordinal = binding
-                .binding_id
-                .as_str()
-                .strip_prefix("bnd-")
-                .and_then(|digits| digits.parse::<u64>().ok());
-            if let Some(ordinal) = ordinal
-                && ordinal >= self.next_binding_ordinal
-            {
-                return Self::refuse_restore(format!(
-                    "binding {} has ordinal {ordinal} at or beyond next_binding_ordinal {}",
-                    binding.binding_id, self.next_binding_ordinal
-                ));
-            }
-        }
-        for event in self.events {
-            if event.sequence >= self.next_sequence {
-                return Self::refuse_restore(format!(
-                    "event sequence {} is at or beyond next_sequence {}",
-                    event.sequence, self.next_sequence
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    // EVERY monotonic counter, not only the three allocators. A person epoch, participation
-    // ordinal, membership epoch, binding epoch, binding revision, or rejoin ordinal parked at
-    // `u64::MAX` would make the next advance of that counter overflow. Before this check a
-    // crafted snapshot could park a person epoch at the ceiling and then panic (debug) or
-    // wrap (release) inside `complete_recovery`, after that command had already mutated
-    // control state — a partial mutation reachable purely from bytes.
-    fn check_counter_ceilings(&self) -> Result<(), IdentityError> {
-        for person in self.persons.values() {
-            for (name, counter) in [
-                ("person_epoch", person.person_epoch),
-                ("participation ordinal", person.participation.ordinal),
-            ] {
-                if counter == u64::MAX {
-                    return Self::refuse_restore(format!(
-                        "person {}'s {name} is parked at its ceiling",
-                        person.subject
-                    ));
-                }
-            }
-        }
-        for membership in self.memberships.values() {
-            for (name, counter) in [
-                ("membership_epoch", membership.membership_epoch),
-                ("binding_epoch", membership.binding_epoch),
-                ("rejoin_ordinal", membership.rejoin_ordinal),
-            ] {
-                if counter == u64::MAX {
-                    return Self::refuse_restore(format!(
-                        "membership {}'s {name} is parked at its ceiling",
-                        membership.membership_id
-                    ));
-                }
-            }
-        }
-        for binding in self.bindings.values() {
-            for (name, counter) in [
-                ("binding_revision", binding.binding_revision),
-                ("binding_epoch", binding.binding_epoch),
-            ] {
-                if counter == u64::MAX {
-                    return Self::refuse_restore(format!(
-                        "binding {}'s {name} is parked at its ceiling",
-                        binding.binding_id
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    // Every registered adapter must be filed under its own identity, so a snapshot cannot
-    // present an adapter under a key that names a different provider and have a login for
-    // that provider mint keys in this one's namespace.
-    fn check_provider_adapters(&self) -> Result<(), IdentityError> {
-        for (key, adapter) in self.provider_adapters {
-            if &adapter.own_registry_key() != key {
-                return Self::refuse_restore(format!(
-                    "provider adapter filed under {key} identifies itself as {}",
-                    adapter.own_registry_key()
-                ));
-            }
-            // Re-run the registration validator: a snapshot cannot install a declaration the
-            // authorized registration command would have refused.
-            if ProviderAdapter::from_config(ProviderAdapterConfig {
-                provider_kind: adapter.provider_kind().clone(),
-                canonical_issuer: adapter.canonical_issuer().clone(),
-                namespace_scope_kind: adapter.namespace_scope_kind(),
-                namespace_version: adapter.namespace_version().clone(),
-                sector: adapter.sector().cloned(),
-            })
-            .is_err()
-            {
-                return Self::refuse_restore(format!(
-                    "provider adapter {key} would be refused by its own registration validator"
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    // Every pair reservation must point at an existing, pair-reserving membership whose own
-    // (subject, application) hashes back to the reservation key, and no two reservations may
-    // name the same membership. This rejects a snapshot that installs a duplicate or
-    // mislabelled reservation the command methods could never create.
-    fn check_pair_reservations(&self) -> Result<(), IdentityError> {
-        let mut reserved_memberships: BTreeSet<&MembershipId> = BTreeSet::new();
-        for (key, membership_id) in self.pair_reservations {
-            let membership = self.memberships.get(membership_id).ok_or_else(|| {
-                IdentityError::RestoreInvariantViolated {
-                    detail: format!(
-                        "pair reservation {key} names unknown membership {membership_id}"
-                    ),
-                }
-            })?;
-            if !membership.state.is_pair_reserving() {
-                return Self::refuse_restore(format!(
-                    "pair reservation {key} names {membership_id}, which is {} and holds no reservation",
-                    membership.state.as_token()
-                ));
-            }
-            if &pair_key(&membership.subject, &membership.application) != key {
-                return Self::refuse_restore(format!(
-                    "pair reservation {key} does not match membership {membership_id}'s own pair"
-                ));
-            }
-            if !reserved_memberships.insert(membership_id) {
-                return Self::refuse_restore(format!(
-                    "membership {membership_id} holds more than one pair reservation"
-                ));
-            }
-        }
-        // Conversely, every pair-reserving membership must actually hold its reservation.
-        for membership in self.memberships.values() {
-            if membership.state.is_pair_reserving()
-                && self
-                    .pair_reservations
-                    .get(&pair_key(&membership.subject, &membership.application))
-                    != Some(&membership.membership_id)
-            {
-                return Self::refuse_restore(format!(
-                    "pair-reserving membership {} holds no matching pair reservation",
-                    membership.membership_id
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    // Every key reservation must point at an existing binding that still holds a reservation
-    // and whose canonical key hashes back to the reservation key; and every reservation-
-    // holding binding must be the one recorded for its key.
-    fn check_key_reservations(&self) -> Result<(), IdentityError> {
-        let mut reserved_bindings: BTreeSet<&BindingId> = BTreeSet::new();
-        for (key, binding_id) in self.key_reservations {
-            let binding = self.bindings.get(binding_id).ok_or_else(|| {
-                IdentityError::RestoreInvariantViolated {
-                    detail: format!("key reservation {key} names unknown binding {binding_id}"),
-                }
-            })?;
-            if !binding.state.holds_reservation() {
-                return Self::refuse_restore(format!(
-                    "key reservation {key} names {binding_id}, which is {} and holds no reservation",
-                    binding.state.as_token()
-                ));
-            }
-            if &binding.key.canonical() != key {
-                return Self::refuse_restore(format!(
-                    "key reservation {key} does not match binding {binding_id}'s canonical key"
-                ));
-            }
-            if !reserved_bindings.insert(binding_id) {
-                return Self::refuse_restore(format!(
-                    "binding {binding_id} holds more than one key reservation"
-                ));
-            }
-        }
-        for binding in self.bindings.values() {
-            if binding.state.holds_reservation() {
-                if !self.memberships.contains_key(&binding.membership_id) {
-                    return Self::refuse_restore(format!(
-                        "binding {} names unknown membership {}",
-                        binding.binding_id, binding.membership_id
-                    ));
-                }
-                if self.key_reservations.get(&binding.key.canonical()) != Some(&binding.binding_id)
-                {
-                    return Self::refuse_restore(format!(
-                        "reservation-holding binding {} is not the recorded holder of its key",
-                        binding.binding_id
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    // Every membership names a known person, its handle is exactly the one the register's
-    // own deriver would produce from its key, that handle is globally unique, and the
-    // issued-handle set is exactly the set of membership handles.
-    //
-    // Re-DERIVING is the load-bearing part. Checking only that a handle appears in
-    // `issued_handles` accepted any hand-crafted 32-hex string as long as the snapshot also
-    // listed it, and two memberships could carry the same one; a handle is supposed to be a
-    // never-reassigned per-application address, so both were non-reassignment defects that
-    // a snapshot could install without the command methods ever agreeing to them.
-    fn check_membership_handles(&self) -> Result<(), IdentityError> {
-        let mut seen_handles: BTreeSet<&MembershipHandle> = BTreeSet::new();
-        for membership in self.memberships.values() {
-            if !self.persons.contains_key(&membership.subject) {
-                return Self::refuse_restore(format!(
-                    "membership {} names unknown subject {}",
-                    membership.membership_id, membership.subject
-                ));
-            }
-            if let Err(error) = revalidate_membership_tenant(self.applications, membership) {
-                return Self::refuse_restore(format!(
-                    "membership {} tenant does not match the registered application: {error}",
-                    membership.membership_id
-                ));
-            }
-            let expected = MembershipHandle::derive(
-                self.handle_key,
-                &membership.application,
-                &membership.membership_id,
-                membership.rejoin_ordinal,
-            );
-            if membership.handle != expected {
-                return Self::refuse_restore(format!(
-                    "membership {}'s handle is not the one derived from its own key",
-                    membership.membership_id
-                ));
-            }
-            if !seen_handles.insert(&membership.handle) {
-                return Self::refuse_restore(format!(
-                    "membership {} shares its handle with another membership",
-                    membership.membership_id
-                ));
-            }
-            if !self.issued_handles.contains(&membership.handle) {
-                return Self::refuse_restore(format!(
-                    "membership {}'s handle is not in the issued-handle set",
-                    membership.membership_id
-                ));
-            }
-        }
-        if self.issued_handles.len() != seen_handles.len() {
-            return Self::refuse_restore(format!(
-                "the issued-handle set holds {} handles but {} memberships exist; a handle was \
-                 issued to no membership or withdrawn from one",
-                self.issued_handles.len(),
-                seen_handles.len()
-            ));
-        }
-        Ok(())
-    }
+    events: VecDeque<IdentityEvent>,
+    #[serde(skip)]
+    indexes: RegisterIndexes,
 }
 
 fn revalidate_membership_tenant(
@@ -871,10 +272,10 @@ fn revalidate_membership_tenant(
     Ok(())
 }
 impl IdentityRegister {
-    /// Apply an already-preflighted command to an isolated working copy and install it only
-    /// after the complete command succeeds. Commands that do not require aggregate-level
-    /// atomicity continue to mutate `self` directly; this helper centralizes only the existing
-    /// clone/mutate/install transaction pattern.
+    /// Apply a command to a working copy of the whole register and install it only after the
+    /// command succeeds. Used only by merge and split, whose chains of individually authorized
+    /// transitions are not preflighted as a whole; the owning service holds its own first-touch
+    /// backup as well, so these two commands pay a second copy.
     fn transact<T>(
         &mut self,
         command: impl FnOnce(&mut Self) -> Result<T, IdentityError>,
@@ -883,6 +284,26 @@ impl IdentityRegister {
         let result = command(&mut working)?;
         *self = working;
         Ok(result)
+    }
+
+    /// Run a multi-record command whose every refusal is proved before its first write, so a
+    /// refused command leaves the register unchanged without a working copy. Under this
+    /// crate's tests a refusal that wrote anything panics, so the whole suite checks the proof.
+    fn preflighted<T>(
+        &mut self,
+        command: impl FnOnce(&mut Self) -> Result<T, IdentityError>,
+    ) -> Result<T, IdentityError> {
+        #[cfg(test)]
+        let before = self.clone();
+        let result = command(self);
+        #[cfg(test)]
+        if let Err(error) = &result {
+            assert!(
+                *self == before,
+                "a refused command ({error:?}) wrote state before refusing"
+            );
+        }
+        result
     }
 
     pub fn new(
@@ -909,7 +330,8 @@ impl IdentityRegister {
             next_membership_ordinal: 1,
             next_binding_ordinal: 1,
             next_sequence: 1,
-            events: Vec::new(),
+            events: VecDeque::new(),
+            indexes: RegisterIndexes::default(),
         };
         (register, ConstitutionalBootstrap::new())
     }
@@ -953,90 +375,13 @@ impl IdentityRegister {
         Self::restore(&sealed.snapshot)
     }
 
-    /// Rehydrate a register from unsealed bytes. Crate-private: tests and [`Self::restore_sealed`].
-    pub(crate) fn restore(serialized: &[u8]) -> Result<Self, IdentityError> {
-        let snapshot: RegisterSnapshot = serde_json::from_slice(serialized).map_err(|error| {
-            IdentityError::RecordSerialization {
-                reason: error.to_string(),
-            }
-        })?;
-        let provider_adapters = snapshot
-            .provider_adapters
-            .into_iter()
-            .map(|(key, adapter)| (key, adapter.into_adapter()))
-            .collect();
-        let provider_routes = snapshot
-            .provider_routes
-            .into_iter()
-            .map(|(key, route)| route.into_route().map(|route| (key, route)))
-            .collect::<Result<BTreeMap<_, _>, _>>()
-            .map_err(|error| IdentityError::RestoreInvariantViolated {
-                detail: format!("provider route failed revalidation: {error}"),
-            })?;
-        let persons = snapshot
-            .persons
-            .into_iter()
-            .map(|(subject, record)| (subject, record.into_record()))
-            .collect();
-        let bindings = snapshot
-            .bindings
-            .into_iter()
-            .map(|(id, record)| (id, record.into_record()))
-            .collect();
-        // A borrowed view runs every structural check before `Self` exists: bytes that violate
-        // an invariant can never produce even a transiently invalid register.
-        let view = RestoredRegisterView {
-            applications: &snapshot.applications,
-            provider_adapters: &provider_adapters,
-            provider_routes: &provider_routes,
-            invitations: &snapshot.invitations,
-            recovery_codes: &snapshot.recovery_codes,
-            recovery_attempts: &snapshot.recovery_attempts,
-            persons: &persons,
-            memberships: &snapshot.memberships,
-            pair_reservations: &snapshot.pair_reservations,
-            bindings: &bindings,
-            key_reservations: &snapshot.key_reservations,
-            issued_handles: &snapshot.issued_handles,
-            merges: &snapshot.merges,
-            next_membership_ordinal: snapshot.next_membership_ordinal,
-            next_binding_ordinal: snapshot.next_binding_ordinal,
-            next_sequence: snapshot.next_sequence,
-            events: &snapshot.events,
-            handle_key: &snapshot.handle_key,
-        };
-        view.validate_invariants()?;
-        Ok(Self {
-            operator: snapshot.operator,
-            handle_key: snapshot.handle_key,
-            applications: snapshot.applications,
-            provider_adapters,
-            provider_routes,
-            invitations: snapshot.invitations,
-            recovery_codes: snapshot.recovery_codes,
-            recovery_attempts: snapshot.recovery_attempts,
-            persons,
-            memberships: snapshot.memberships,
-            pair_reservations: snapshot.pair_reservations,
-            bindings,
-            key_reservations: snapshot.key_reservations,
-            issued_handles: snapshot.issued_handles,
-            merges: snapshot.merges,
-            splits: snapshot.splits,
-            next_membership_ordinal: snapshot.next_membership_ordinal,
-            next_binding_ordinal: snapshot.next_binding_ordinal,
-            next_sequence: snapshot.next_sequence,
-            events: snapshot.events,
-        })
-    }
-
     pub fn operator(&self) -> &OperatorPrincipal {
         &self.operator
     }
 
-    /// The deterministic, gapless event log. A store adapter journals this; nothing else in
-    /// the crate reads it.
-    pub fn events(&self) -> &[IdentityEvent] {
+    /// The bounded recent journal: the newest [`MAX_RETAINED_IDENTITY_EVENTS`] events, gapless
+    /// and in sequence order, for a store adapter to journal. No decision reads it.
+    pub fn events(&self) -> &VecDeque<IdentityEvent> {
         &self.events
     }
 
@@ -1313,7 +658,7 @@ impl IdentityRegister {
     /// Crate-private: a login-derived [`AuthenticatedPrincipal`] is `Clone`, so it never
     /// leaves the register. Every public entry that needs one —
     /// [`Self::create_or_bind_from_login`], [`Self::link_binding_from_login`],
-    /// [`Self::subject_capability`] — takes the non-`Clone` [`VerifiedProviderLogin`] and the
+    /// [`Self::login_session_capability`] — takes the non-`Clone` [`VerifiedProviderLogin`] and the
     /// current time instead, so a login is single-use and cannot outlive its route or age.
     pub(crate) fn authenticate_provider_login(
         &self,
@@ -1435,17 +780,17 @@ impl IdentityRegister {
     ///
     /// Handles are unguessable and scoped: one application's handle never resolves inside
     /// another, and a terminal membership's handle resolves to that terminal record — the
-    /// caller decides which states admit effects. Scanning memberships is deliberate: the
-    /// handle space is exactly the issued set, so a false positive means two memberships
-    /// share a handle, which restore-time validation refuses.
+    /// caller decides which states admit effects. A handle names one membership in the whole
+    /// register (restore refuses a shared one).
     pub fn membership_by_handle(
         &self,
         application: &ApplicationId,
         handle: &MembershipHandle,
     ) -> Option<&MembershipRecord> {
-        self.memberships.values().find(|membership| {
-            &membership.handle == handle && &membership.application == application
-        })
+        self.indexes
+            .membership_with_handle(handle)
+            .and_then(|membership| self.memberships.get(membership))
+            .filter(|membership| &membership.application == application)
     }
 
     // -----------------------------------------------------------------------------------
@@ -1453,17 +798,16 @@ impl IdentityRegister {
     // -----------------------------------------------------------------------------------
 
     /// The one create-or-bind ceremony. OAuth and direct signup both enter here and exactly
-    /// one branch is recorded. The whole ceremony runs on a working clone published only on
-    /// complete success, and key availability plus every ordinal, epoch, revision, and event
-    /// budget is proved before the first mutation.
+    /// one branch is recorded. Key availability plus every ordinal, epoch, revision, and event
+    /// budget is proved before the first mutation, so a refusal leaves nothing behind.
     pub fn create_or_bind(
         &mut self,
         cap: &RoleCapability,
         request: CreateOrBindRequest,
     ) -> Result<CeremonyRecord, IdentityError> {
         // Operator provisioning: create a provisional person with its first membership from an
-        // application-local account, or record a refusal. It can never bind an existing
-        // person, quarantine a duplicate, or present a provider login.
+        // application-local account, or record a refusal. It can never quarantine a duplicate
+        // or present a provider login.
         require_capability(
             cap,
             &[IdentityActorRole::IdentityProvisioner],
@@ -1485,13 +829,8 @@ impl IdentityRegister {
 
     /// The create-or-bind ceremony entered by the holder of a verified provider login with no
     /// existing person: create a provisional person, quarantine a suspected duplicate, or
-    /// record a refusal.
-    ///
-    /// `BindExistingPerson` has no public path in P1. Binding a principal into an existing
-    /// person would let a capability minted through one application's route (whose IdP that
-    /// tenant controls) attach principals in another application — cross-tenant identity
-    /// authority. Adding a principal to the holder's own membership is
-    /// [`Self::link_binding`]; joining a further application waits for the P3 link design.
+    /// record a refusal. Adding a principal to the holder's own membership is
+    /// [`Self::link_binding_from_login`].
     ///
     /// Consumes the verified login and rechecks it at `now` (route, key-set version, tenant,
     /// age). The ceremony's application is the login's own.
@@ -1510,12 +849,6 @@ impl IdentityRegister {
             route,
             branch,
         };
-        if matches!(request.branch, CeremonyBranch::BindExistingPerson { .. }) {
-            return Err(IdentityError::SubjectMismatch {
-                action: "create-or-bind",
-                reason: "binding an existing person requires that person's capability",
-            });
-        }
         let cap = RoleCapability::subject_controller(login_actor_ref(
             request.authenticated.key(),
             &request.application,
@@ -1532,7 +865,7 @@ impl IdentityRegister {
             .authenticated
             .require_application(&request.application)?;
         let _tenant = self.owning_tenant(&request.application)?;
-        self.transact(|working| working.apply_create_or_bind(cap, request))
+        self.preflighted(|register| register.apply_create_or_bind(cap, request))
     }
 
     fn apply_create_or_bind(
@@ -1568,9 +901,6 @@ impl IdentityRegister {
                     reason_class: Some(reason_class),
                 })
             }
-            CeremonyBranch::BindExistingPerson { subject } => {
-                self.bind_existing_person(cap, &request, &tenant, subject)
-            }
             CeremonyBranch::CreateProvisionalPerson {
                 subject,
                 participation_epoch,
@@ -1598,156 +928,6 @@ impl IdentityRegister {
                 BRANCH_QUARANTINE_POSSIBLE_DUPLICATE,
             ),
         }
-    }
-
-    fn bind_existing_person(
-        &mut self,
-        cap: &RoleCapability,
-        request: &CreateOrBindRequest,
-        tenant: &TenantId,
-        subject: SubjectId,
-    ) -> Result<CeremonyRecord, IdentityError> {
-        let person = self
-            .persons
-            .get(&subject)
-            .ok_or_else(|| IdentityError::UnknownSubject {
-                subject: subject.to_string(),
-            })?
-            .clone();
-        if !person.control.is_current() {
-            return Err(IdentityError::ControlNotCurrent {
-                subject: subject.to_string(),
-                control: person.control.as_token(),
-                action: "bind an application membership",
-            });
-        }
-        if matches!(
-            person.disposition,
-            PersonDisposition::Superseded { .. }
-                | PersonDisposition::Refused
-                | PersonDisposition::Retired
-        ) {
-            return Err(IdentityError::ControlNotCurrent {
-                subject: subject.to_string(),
-                control: person.disposition.as_token(),
-                action: "bind an application membership",
-            });
-        }
-
-        // The whole ceremony's journal budget, proved before its first mutation: at most one
-        // membership creation, one binding, and the ceremony record itself. Over-approximating
-        // is deliberate — it can only refuse marginally earlier at the ceiling, never leave a
-        // half-written ceremony behind.
-        self.require_sequence_headroom(3)?;
-
-        // Create is disjoint: an existing pair-reserving membership is reported, and the
-        // presented key is linked if it is free and the membership still admits attachment.
-        // Departure has committed at `leaving`, so attach refuses there.
-        if let Some(existing) = self
-            .pair_reservations
-            .get(&pair_key(&subject, &request.application))
-            .cloned()
-        {
-            let binding = if self
-                .key_reservations
-                .contains_key(&request.authenticated.key().canonical())
-            {
-                let holder = self
-                    .key_reservations
-                    .get(&request.authenticated.key().canonical())
-                    .and_then(|id| self.bindings.get(id))
-                    .map(|binding| binding.membership_id.clone());
-                if holder.as_ref() != Some(&existing) {
-                    return Err(IdentityError::BindingKeyReserved {
-                        key: request.authenticated.key().canonical(),
-                    });
-                }
-                None
-            } else {
-                Some(self.attach_binding(
-                    cap,
-                    &existing,
-                    request.authenticated.key().clone(),
-                    request.authenticated.proof_class(),
-                    BindingCause::Link,
-                    BindingState::Active,
-                )?)
-            };
-            let outcome = self.outcome_for(&existing);
-            self.append(
-                cap,
-                IdentityEventKind::CeremonyBranchRecorded {
-                    branch: BRANCH_BIND_EXISTING_PERSON.to_owned(),
-                },
-                EventRefs {
-                    subject: Some(subject.clone()),
-                    application: Some(request.application.clone()),
-                    tenant: Some(tenant.clone()),
-                    membership: Some(existing.clone()),
-                    binding: binding.clone(),
-                    proof_class: Some(request.authenticated.proof_class()),
-                    ..EventRefs::default()
-                },
-                "pair-reservation-already-held",
-                DependencyFence::NONE,
-            )?;
-            return Ok(CeremonyRecord {
-                branch: BRANCH_BIND_EXISTING_PERSON.to_owned(),
-                outcome,
-                subject: Some(subject),
-                membership: Some(existing),
-                binding,
-                recorded_uncertainty: person.uncertainty(),
-                reason_class: Some("pair-reservation-already-held".to_owned()),
-            });
-        }
-
-        let presented = request.authenticated.key().canonical();
-        if self.key_reservations.contains_key(&presented) {
-            return Err(IdentityError::BindingKeyReserved { key: presented });
-        }
-        let binding_state = if person.uncertainty().is_some() {
-            BindingState::Quarantined
-        } else {
-            BindingState::Active
-        };
-        let membership =
-            self.join_application(cap, &subject, &request.application, request.route)?;
-        let binding = self.attach_binding(
-            cap,
-            &membership,
-            request.authenticated.key().clone(),
-            request.authenticated.proof_class(),
-            binding_cause(request.route),
-            binding_state,
-        )?;
-        let outcome = self.outcome_for(&membership);
-        self.append(
-            cap,
-            IdentityEventKind::CeremonyBranchRecorded {
-                branch: BRANCH_BIND_EXISTING_PERSON.to_owned(),
-            },
-            EventRefs {
-                subject: Some(subject.clone()),
-                application: Some(request.application.clone()),
-                tenant: Some(tenant.clone()),
-                membership: Some(membership.clone()),
-                binding: Some(binding.clone()),
-                proof_class: Some(request.authenticated.proof_class()),
-                ..EventRefs::default()
-            },
-            "controller-proved-existing-person",
-            DependencyFence::NONE,
-        )?;
-        Ok(CeremonyRecord {
-            branch: BRANCH_BIND_EXISTING_PERSON.to_owned(),
-            outcome,
-            subject: Some(subject),
-            membership: Some(membership),
-            binding: Some(binding),
-            recorded_uncertainty: person.uncertainty(),
-            reason_class: None,
-        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1797,12 +977,15 @@ impl IdentityRegister {
             },
             person_epoch: 1,
             restored_by_split: None,
+            compromise_recorded_by: None,
         };
         let uncertainty = person.uncertainty();
         // Person creation, the optional resolution case, the membership, the binding, and the
-        // ceremony record — the whole budget proved before the person is installed, so a
-        // sequence-ceiling refusal cannot leave a person record behind with no journal.
+        // ceremony record — the whole budget, and both identifier allocations, proved before
+        // the person is installed, so no refusal can leave a person record behind.
         self.require_sequence_headroom(if risk.is_some() { 5 } else { 4 })?;
+        checked_advance(self.next_membership_ordinal, "membership")?;
+        checked_advance(self.next_binding_ordinal, "binding")?;
         self.persons.insert(subject.clone(), person);
         self.append(
             cap,
@@ -1924,12 +1107,7 @@ impl IdentityRegister {
                 action: "join an application",
             });
         }
-        if matches!(
-            person.disposition,
-            PersonDisposition::Superseded { .. }
-                | PersonDisposition::Refused
-                | PersonDisposition::Retired
-        ) {
+        if !person.admits_relation() {
             return Err(IdentityError::ControlNotCurrent {
                 subject: subject.to_string(),
                 control: person.disposition.as_token(),
@@ -2177,8 +1355,8 @@ impl IdentityRegister {
             transition,
             MembershipTransition::Leave | MembershipTransition::CloseTermination
         ) {
-            return self.transact(|working| {
-                working.apply_leave_or_close(cap, membership_id, transition, reason_class)
+            return self.preflighted(|register| {
+                register.apply_leave_or_close(cap, membership_id, transition, reason_class)
             });
         }
         self.apply_single_membership_transition(cap, membership_id, transition, reason_class)
@@ -2308,6 +1486,9 @@ impl IdentityRegister {
         Ok(())
     }
 
+    /// Leave (`-> leaving`, then revoke every live binding) or close (revoke every live
+    /// binding, then `-> terminated`). Every refusal is proved first: the role, the edge, the
+    /// membership epoch, each binding's revision and epoch, and the journal budget.
     fn apply_leave_or_close(
         &mut self,
         cap: &RoleCapability,
@@ -2315,6 +1496,12 @@ impl IdentityRegister {
         transition: MembershipTransition,
         reason_class: &str,
     ) -> Result<MembershipState, IdentityError> {
+        require_capability(
+            cap,
+            required_membership_roles(transition),
+            transition.as_token(),
+        )?;
+        let leaving = transition == MembershipTransition::Leave;
         let membership = self
             .memberships
             .get(membership_id)
@@ -2329,49 +1516,38 @@ impl IdentityRegister {
                 transition: transition.as_token(),
             },
         )?;
+        self.revalidate_tenant(&membership)?;
         let live = self.live_bindings_of(membership_id);
         checked_advance(membership.membership_epoch, "membership-epoch")?;
         self.preflight_revoke_bindings(membership_id)?;
         self.require_sequence_headroom(1 + live.len() as u64)?;
-        match transition {
-            MembershipTransition::CloseTermination => {
-                for binding_id in &live {
-                    self.transition_binding(
-                        cap,
-                        binding_id,
-                        BindingTransition::Revoke,
-                        "departure-fence",
-                    )?;
-                }
-                self.apply_single_membership_transition(
-                    cap,
-                    membership_id,
-                    transition,
-                    reason_class,
-                )
-            }
-            MembershipTransition::Leave => {
-                let after = self.apply_single_membership_transition(
-                    cap,
-                    membership_id,
-                    transition,
-                    reason_class,
-                )?;
-                for binding_id in &live {
-                    self.transition_binding(
-                        cap,
-                        binding_id,
-                        BindingTransition::Revoke,
-                        "departure-fence",
-                    )?;
-                }
-                Ok(after)
-            }
-            _ => Err(IdentityError::InvalidMembershipTransition {
-                membership: membership_id.to_string(),
-                from: membership.state.as_token(),
-                transition: transition.as_token(),
-            }),
+        let after = if leaving {
+            Some(self.apply_single_membership_transition(
+                cap,
+                membership_id,
+                transition,
+                reason_class,
+            )?)
+        } else {
+            None
+        };
+        for binding_id in &live {
+            self.apply_binding_transition(
+                cap,
+                binding_id,
+                BindingTransition::Revoke,
+                BindingFence::Departure.reason_class(),
+                Some(BindingFence::Departure),
+            )?;
+        }
+        match after {
+            Some(after) => Ok(after),
+            None => self.apply_single_membership_transition(
+                cap,
+                membership_id,
+                transition,
+                reason_class,
+            ),
         }
     }
 
@@ -2488,6 +1664,27 @@ impl IdentityRegister {
         application: &ApplicationId,
         authenticated: &AuthenticatedPrincipal,
     ) -> Result<BindingId, IdentityError> {
+        let membership_id = self.link_target(cap, subject, application, authenticated)?;
+        self.attach_binding(
+            &cap.role,
+            &membership_id,
+            authenticated.key().clone(),
+            authenticated.proof_class(),
+            BindingCause::Link,
+            BindingState::Active,
+        )
+    }
+
+    /// Every refusal a link can make, without writing: the subject, relation, step-up and
+    /// role checks, current control, and the attach preflight. Returns the membership the
+    /// principal would be linked into.
+    fn link_target(
+        &self,
+        cap: &SubjectCapability,
+        subject: &SubjectId,
+        application: &ApplicationId,
+        authenticated: &AuthenticatedPrincipal,
+    ) -> Result<MembershipId, IdentityError> {
         self.require_subject(cap, "link", subject)?;
         let reserved = self
             .pair_reservations
@@ -2514,21 +1711,8 @@ impl IdentityRegister {
                 action: "link a binding",
             });
         }
-        let membership_id = self
-            .pair_reservations
-            .get(&pair_key(subject, application))
-            .cloned()
-            .ok_or_else(|| IdentityError::UnknownMembership {
-                membership: pair_key(subject, application),
-            })?;
-        self.attach_binding(
-            cap,
-            &membership_id,
-            authenticated.key().clone(),
-            authenticated.proof_class(),
-            BindingCause::Link,
-            BindingState::Active,
-        )
+        self.preflight_attach(&reserved, &authenticated.key().canonical())?;
+        Ok(reserved)
     }
 
     /// Unlink one principal: the binding is revoked, its reservation released, and every
@@ -2565,20 +1749,26 @@ impl IdentityRegister {
     /// The binding table alone is not the whole legality question. A binding is subordinate to
     /// exactly one membership and can never be more alive than that relation, so a transition
     /// whose result would resolve a login is additionally refused unless the parent membership
-    /// still holds its pair reservation and is not on its way out.
-    ///
-    /// This closes a concrete orphaning path the adversarial review found: `Restore` moved a
-    /// quarantined binding back to `active` with no reference to the membership at all, so a
-    /// binding under a membership the merge had already superseded could be restored to
-    /// `active`. Split then failed to release it — its repair looked only for `quarantined` —
-    /// and the key stayed reserved under a dead relation, making the legitimate relink fail
-    /// with `BindingKeyReserved`.
+    /// still holds its pair reservation and is not on its way out. Otherwise a binding under a
+    /// membership a merge superseded could be restored to `active`, and its key would stay
+    /// reserved under a dead relation.
     pub fn transition_binding(
         &mut self,
         cap: &RoleCapability,
         binding_id: &BindingId,
         transition: BindingTransition,
         reason_class: &str,
+    ) -> Result<(), IdentityError> {
+        self.apply_binding_transition(cap, binding_id, transition, reason_class, None)
+    }
+
+    fn apply_binding_transition(
+        &mut self,
+        cap: &RoleCapability,
+        binding_id: &BindingId,
+        transition: BindingTransition,
+        reason_class: &str,
+        fence: Option<BindingFence>,
     ) -> Result<(), IdentityError> {
         require_capability(
             cap,
@@ -2634,6 +1824,9 @@ impl IdentityRegister {
                 })?;
         binding_mut.state = after;
         binding_mut.binding_revision = next_revision;
+        if fence.is_some() {
+            binding_mut.fenced_by = fence;
+        }
         let membership_mut = self
             .memberships
             .get_mut(&binding.membership_id)
@@ -2735,13 +1928,22 @@ impl IdentityRegister {
     }
 
     fn live_bindings_of(&self, membership: &MembershipId) -> Vec<BindingId> {
-        self.bindings
-            .values()
+        self.indexes
+            .bindings_of(membership)
             .filter(|binding| {
-                &binding.membership_id == membership && binding.state.holds_reservation()
+                self.bindings
+                    .get(*binding)
+                    .is_some_and(|binding| binding.state.holds_reservation())
             })
-            .map(|binding| binding.binding_id.clone())
+            .cloned()
             .collect()
+    }
+
+    /// Every membership the person ever held, in membership-id order.
+    fn memberships_of(&self, subject: &SubjectId) -> impl Iterator<Item = &MembershipRecord> {
+        self.indexes
+            .memberships_of(subject)
+            .filter_map(|membership| self.memberships.get(membership))
     }
 
     fn outcome_for(&self, membership_id: &MembershipId) -> ResolutionOutcome {
@@ -2795,60 +1997,44 @@ impl IdentityRegister {
                 state,
             });
         }
-        // The rejoin ordinal is a monotonic per-(subject, application) counter like any other,
-        // and it was the one advance in the crate that was still unchecked. `restore` admits a
-        // membership parked at `u64::MAX - 1`, so one legitimate rejoin took the successor to
-        // `u64::MAX` and the rejoin after that overflowed — a panic in debug, a wrap to a
-        // reused handle-derivation input in release. It is now checked, and the allocation
-        // additionally stops one short of the ceiling so the register it produces is still
-        // restorable: producers refuse the advance that would park a counter at `u64::MAX`.
-        // Both checks run before any mutation, so a ceiling refusal leaves nothing behind.
-        let rejoin_ordinal = match self
-            .memberships
-            .values()
-            .filter(|membership| {
-                &membership.subject == subject && &membership.application == application
-            })
+        // The rejoin ordinal is a monotonic per-(subject, application) counter: checked, so a
+        // restored membership parked one short of the ceiling cannot make the next rejoin
+        // overflow into a reused handle-derivation input. Every check here runs before any
+        // mutation, so a refusal leaves nothing behind.
+        let prior: Vec<&MembershipRecord> = self
+            .memberships_of(subject)
+            .filter(|membership| &membership.application == application)
+            .collect();
+        let rejoin_ordinal = match prior
+            .iter()
             .map(|membership| membership.rejoin_ordinal)
             .max()
         {
             None => 0,
-            Some(highest) => {
-                let next = checked_advance(highest, "rejoin-ordinal")?;
-                if next == u64::MAX {
-                    return Err(IdentityError::OrdinalCeilingReached {
-                        counter: "rejoin-ordinal",
-                    });
-                }
-                next
-            }
+            Some(highest) => checked_advance(highest, "rejoin-ordinal")?,
         };
-        let predecessor = self
-            .memberships
-            .values()
-            .filter(|membership| {
-                &membership.subject == subject
-                    && &membership.application == application
-                    && membership.state.is_terminal()
-            })
+        let predecessor = prior
+            .iter()
+            .filter(|membership| membership.state.is_terminal())
             .max_by_key(|membership| membership.rejoin_ordinal)
             .map(|membership| membership.membership_id.clone());
         let ordinal = self.next_membership_ordinal;
         let next_ordinal = checked_advance(ordinal, "membership")?;
         self.require_sequence_headroom(1)?;
         let membership_id = MembershipId::new(format!("mem-{ordinal:012}"))?;
-        self.next_membership_ordinal = next_ordinal;
         let handle = MembershipHandle::derive(
             &self.handle_key,
             application,
             &membership_id,
             rejoin_ordinal,
         );
-        if !self.issued_handles.insert(handle.clone()) {
+        if self.issued_handles.contains(&handle) {
             return Err(IdentityError::IdentifierReassignment {
                 value: handle.to_string(),
             });
         }
+        self.next_membership_ordinal = next_ordinal;
+        self.issued_handles.insert(handle.clone());
         let record = MembershipRecord {
             membership_id: membership_id.clone(),
             subject: subject.clone(),
@@ -2867,6 +2053,7 @@ impl IdentityRegister {
             successor: None,
             rejoin_ordinal,
         };
+        self.indexes.record_membership(&record);
         self.memberships.insert(membership_id.clone(), record);
         self.pair_reservations
             .insert(reservation, membership_id.clone());
@@ -2900,9 +2087,10 @@ impl IdentityRegister {
         state: BindingState,
     ) -> Result<BindingId, IdentityError> {
         let canonical = key.canonical();
-        if self.key_reservations.contains_key(&canonical) {
-            return Err(IdentityError::BindingKeyReserved { key: canonical });
-        }
+        let next_binding_epoch = self.preflight_attach(membership_id, &canonical)?;
+        let ordinal = self.next_binding_ordinal;
+        let next_ordinal = checked_advance(ordinal, "binding")?;
+        let binding_id = BindingId::new(format!("bnd-{ordinal:012}"))?;
         let membership = self
             .memberships
             .get(membership_id)
@@ -2910,19 +2098,6 @@ impl IdentityRegister {
             .ok_or_else(|| IdentityError::UnknownMembership {
                 membership: membership_id.to_string(),
             })?;
-        if !membership.state.admits_attach_or_restore_binding() {
-            return Err(IdentityError::InvalidMembershipTransition {
-                membership: membership_id.to_string(),
-                from: membership.state.as_token(),
-                transition: "attach-binding",
-            });
-        }
-        // Both counters this command advances are validated before either is written.
-        let next_binding_epoch = checked_advance(membership.binding_epoch, "binding-epoch")?;
-        let ordinal = self.next_binding_ordinal;
-        let next_ordinal = checked_advance(ordinal, "binding")?;
-        self.require_sequence_headroom(1)?;
-        let binding_id = BindingId::new(format!("bnd-{ordinal:012}"))?;
         self.next_binding_ordinal = next_ordinal;
         let membership_mut = self.memberships.get_mut(membership_id).ok_or_else(|| {
             IdentityError::UnknownMembership {
@@ -2931,21 +2106,21 @@ impl IdentityRegister {
         })?;
         membership_mut.binding_epoch = next_binding_epoch;
         let binding_epoch = membership_mut.binding_epoch;
-        self.bindings.insert(
-            binding_id.clone(),
-            BindingRecord {
-                binding_id: binding_id.clone(),
-                membership_id: membership_id.clone(),
-                key,
-                state,
-                cause,
-                proof_class,
-                binding_revision: 1,
-                binding_epoch,
-                predecessor: None,
-                successor: None,
-            },
-        );
+        let record = BindingRecord {
+            binding_id: binding_id.clone(),
+            membership_id: membership_id.clone(),
+            key,
+            state,
+            cause,
+            proof_class,
+            binding_revision: 1,
+            binding_epoch,
+            predecessor: None,
+            successor: None,
+            fenced_by: None,
+        };
+        self.indexes.record_binding(&record);
+        self.bindings.insert(binding_id.clone(), record);
         self.key_reservations.insert(canonical, binding_id.clone());
         self.append(
             cap,
@@ -2968,6 +2143,37 @@ impl IdentityRegister {
         Ok(binding_id)
     }
 
+    /// Every refusal [`Self::attach_binding`] can make, without writing: the key is free, the
+    /// membership admits a new binding, and both counters and the journal can advance.
+    /// Returns the membership's next binding epoch.
+    fn preflight_attach(
+        &self,
+        membership_id: &MembershipId,
+        canonical_key: &str,
+    ) -> Result<u64, IdentityError> {
+        if self.key_reservations.contains_key(canonical_key) {
+            return Err(IdentityError::BindingKeyReserved {
+                key: canonical_key.to_owned(),
+            });
+        }
+        let membership = self.memberships.get(membership_id).ok_or_else(|| {
+            IdentityError::UnknownMembership {
+                membership: membership_id.to_string(),
+            }
+        })?;
+        if !membership.state.admits_attach_or_restore_binding() {
+            return Err(IdentityError::InvalidMembershipTransition {
+                membership: membership_id.to_string(),
+                from: membership.state.as_token(),
+                transition: "attach-binding",
+            });
+        }
+        let next_binding_epoch = checked_advance(membership.binding_epoch, "binding-epoch")?;
+        checked_advance(self.next_binding_ordinal, "binding")?;
+        self.require_sequence_headroom(1)?;
+        Ok(next_binding_epoch)
+    }
+
     fn fence_subject(
         &mut self,
         cap: &RoleCapability,
@@ -2976,12 +2182,9 @@ impl IdentityRegister {
         quarantine_bindings: bool,
     ) -> Result<(), IdentityError> {
         let affected: Vec<MembershipId> = self
-            .memberships
-            .values()
+            .memberships_of(subject)
             .filter(|membership| {
-                &membership.subject == subject
-                    && next_membership_state(membership.state, MembershipTransition::Suspend)
-                        .is_some()
+                next_membership_state(membership.state, MembershipTransition::Suspend).is_some()
             })
             .map(|membership| membership.membership_id.clone())
             .collect();
@@ -3001,11 +2204,8 @@ impl IdentityRegister {
             // that was already suspended (so not re-suspended above) keeps no login-resolving
             // binding after a compromise either.
             let remaining: Vec<MembershipId> = self
-                .memberships
-                .values()
-                .filter(|membership| {
-                    &membership.subject == subject && !affected.contains(&membership.membership_id)
-                })
+                .memberships_of(subject)
+                .filter(|membership| !affected.contains(&membership.membership_id))
                 .map(|membership| membership.membership_id.clone())
                 .collect();
             for membership_id in &remaining {
@@ -3040,13 +2240,10 @@ impl IdentityRegister {
 
     /// Prove the journal can absorb `events` more appends BEFORE the command mutates anything.
     ///
-    /// The event-sequence ceiling is the one refusal every command shares, and it used to be
-    /// discovered inside [`Self::append`] — that is, after the command had already written its
-    /// state change. `register_application` installed the `ApplicationId -> TenantId` fact,
-    /// then failed the sequence advance, then returned `Err` with the application installed and
-    /// nothing journalled; a retry answered `Ok` (the idempotent same-tenant branch) having
-    /// never journalled the registration at all. Every mutating command now proves its journal
-    /// budget here first, so a ceiling refusal mutates nothing and leaves nothing installed.
+    /// The event-sequence ceiling is the one refusal every command shares. Discovered inside
+    /// [`Self::append`] it would land after the command's state change, and a retry of an
+    /// idempotent command would then answer `Ok` for a fact that was never journalled. Every
+    /// mutating command proves its journal budget here first.
     fn require_sequence_headroom(&self, events: u64) -> Result<(), IdentityError> {
         let next =
             self.next_sequence
@@ -3066,20 +2263,19 @@ impl IdentityRegister {
     /// derived from current state rather than guessed, so a composite command can prove its
     /// whole journal budget before its first write.
     fn fence_event_budget(&self, subject: &SubjectId, quarantine_bindings: bool) -> u64 {
-        self.memberships
-            .values()
-            .filter(|membership| &membership.subject == subject)
+        self.memberships_of(subject)
             .map(|membership| {
                 let suspends = u64::from(
                     next_membership_state(membership.state, MembershipTransition::Suspend)
                         .is_some(),
                 );
                 let bindings = if quarantine_bindings {
-                    self.bindings
-                        .values()
+                    self.indexes
+                        .bindings_of(&membership.membership_id)
                         .filter(|binding| {
-                            binding.membership_id == membership.membership_id
-                                && binding.state == BindingState::Active
+                            self.bindings
+                                .get(*binding)
+                                .is_some_and(|binding| binding.state == BindingState::Active)
                         })
                         .count() as u64
                 } else {
@@ -3120,11 +2316,7 @@ impl IdentityRegister {
         checked_advance(person.person_epoch, "person-epoch")?;
         // Every membership of the person: suspendable ones advance their epoch, and every one
         // with a live binding (an already-suspended one included) advances binding counters.
-        for membership in self
-            .memberships
-            .values()
-            .filter(|membership| &membership.subject == subject)
-        {
+        for membership in self.memberships_of(subject) {
             if next_membership_state(membership.state, MembershipTransition::Suspend).is_some() {
                 checked_advance(membership.membership_epoch, "membership-epoch")?;
             }
@@ -3148,12 +2340,10 @@ impl IdentityRegister {
     ///
     /// It is fallible for one reason only: the monotonic sequence counter is checked rather
     /// than incremented blindly, so the log can never wrap to a reused sequence and make the
-    /// journal ambiguous. Every command that appends already returns a typed refusal, every
-    /// command pre-validates its journal budget through [`Self::require_sequence_headroom`]
-    /// before its first mutation. Multi-record commands (create-or-bind, leave,
-    /// close-departure, compromise, merge, split, recovery completion) additionally run on a
-    /// working clone, so a ceiling refusal here is a refusal of the whole command rather than a
-    /// partial write.
+    /// journal ambiguous. Every command pre-validates its journal budget through
+    /// [`Self::require_sequence_headroom`] before its first mutation, so this refusal is never
+    /// reached after a write. The oldest event is dropped once the journal holds
+    /// [`MAX_RETAINED_IDENTITY_EVENTS`].
     fn append(
         &mut self,
         cap: &RoleCapability,
@@ -3164,7 +2354,7 @@ impl IdentityRegister {
     ) -> Result<(), IdentityError> {
         let sequence = self.next_sequence;
         self.next_sequence = checked_advance(sequence, "sequence")?;
-        self.events.push(IdentityEvent {
+        self.events.push_back(IdentityEvent {
             sequence,
             actor: cap.actor(),
             kind,
@@ -3181,9 +2371,10 @@ impl IdentityRegister {
             dependency_fence,
         });
         if self.events.len() > MAX_RETAINED_IDENTITY_EVENTS {
-            let overflow = self.events.len() - MAX_RETAINED_IDENTITY_EVENTS;
-            self.events.drain(0..overflow);
+            self.events.pop_front();
         }
+        #[cfg(test)]
+        self.assert_indexes_match_a_rebuild();
         Ok(())
     }
 }
@@ -3273,459 +2464,13 @@ fn fence_for(transition: MembershipTransition) -> DependencyFence {
     }
 }
 
-/// A relation the merge superseded has no current holder, so it cannot "remain" with anyone.
-/// The adjudicator must assign it to its origin human or mark it ambiguous.
-fn remains_with_superseded(
-    merge_case: &ResolutionCaseId,
-    membership: &MembershipId,
-) -> IdentityError {
-    IdentityError::MergeCaseRefused {
-        case: merge_case.to_string(),
-        detail: format!(
-            "membership {membership} was superseded by the merge and has no current holder; \
-             assign it to its origin human or mark it ambiguous"
-        ),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
 
     use pretty_assertions::assert_eq;
 
-    use super::*;
-    use crate::domain::ProviderSubject;
-    use crate::domain::{
-        AccountNamespace, ActorRef, ApplicationUserId, NamespaceScopeKind, ProviderAdapterConfig,
-    };
-    use crate::event::IdentityActor;
-    use crate::subject::SubjectSessionClass;
-
-    const TENANT: &str = "tenant-one";
-    const APP_A: &str = "app-one";
-    const APP_B: &str = "app-two";
-
-    fn subject(value: &str) -> SubjectId {
-        SubjectId::new(value).unwrap()
-    }
-
-    fn application(value: &str) -> ApplicationId {
-        ApplicationId::new(value).unwrap()
-    }
-
-    fn epoch(value: &str) -> ParticipationEpochId {
-        ParticipationEpochId::new(value).unwrap()
-    }
-
-    fn case(value: &str) -> ResolutionCaseId {
-        ResolutionCaseId::new(value).unwrap()
-    }
-
-    const TEST_ACTOR_REF: &str = "actor-1";
-
-    fn test_bootstrap() -> &'static ConstitutionalBootstrap {
-        static BOOT: std::sync::OnceLock<ConstitutionalBootstrap> = std::sync::OnceLock::new();
-        BOOT.get_or_init(ConstitutionalBootstrap::new)
-    }
-
-    /// Unchecked role mint for role-gate tests. The bootstrap itself refuses
-    /// `SubjectController`; see `bootstrap_cannot_mint_the_subject_controller_role`.
-    fn mint(role: IdentityActorRole) -> RoleCapability {
-        RoleCapability::for_test(role, ActorRef::new(TEST_ACTOR_REF).unwrap())
-    }
-
-    /// A forged subject-controller role capability. Only role-table gates still accept a
-    /// role capability; every subject command takes a `SubjectCapability` instead.
-    fn controller() -> RoleCapability {
-        mint(IdentityActorRole::SubjectController)
-    }
-
-    fn provisioner() -> RoleCapability {
-        mint(IdentityActorRole::IdentityProvisioner)
-    }
-
-    /// The person-mediated commands, each run with a subject capability minted for exactly
-    /// the subject/relation the call names (test support: no login), so every test that used
-    /// to present one universal subject-controller role now presents that person's own
-    /// capability.
-    trait SubjectActs {
-        fn cap_for(
-            &self,
-            subject: &SubjectId,
-            application: Option<&ApplicationId>,
-            class: SubjectSessionClass,
-        ) -> SubjectCapability;
-        fn leave_as(
-            &mut self,
-            subject: &SubjectId,
-            application: &ApplicationId,
-        ) -> Result<MembershipId, IdentityError>;
-        fn close_departure_as(&mut self, membership: &MembershipId) -> Result<(), IdentityError>;
-        fn link_as(
-            &mut self,
-            subject: &SubjectId,
-            application: &ApplicationId,
-            authenticated: &AuthenticatedPrincipal,
-        ) -> Result<BindingId, IdentityError>;
-        fn unlink_as(&mut self, binding: &BindingId) -> Result<(), IdentityError>;
-        fn begin_recovery_as(&mut self, subject: &SubjectId) -> Result<(), IdentityError>;
-    }
-
-    impl SubjectActs for IdentityRegister {
-        fn cap_for(
-            &self,
-            subject: &SubjectId,
-            application: Option<&ApplicationId>,
-            class: SubjectSessionClass,
-        ) -> SubjectCapability {
-            self.test_subject_capability(subject, application, class)
-                .or_else(|_| self.test_subject_capability(subject, None, class))
-                .unwrap_or_else(|_| {
-                    // An unknown person: a capability naming it can only be refused.
-                    SubjectCapability {
-                        role: RoleCapability::subject_controller(
-                            ActorRef::new("subject-test-unknown").unwrap(),
-                        ),
-                        subject: subject.clone(),
-                        person_epoch: 0,
-                        relation: None,
-                        class,
-                        authenticated_at: 0,
-                        step_up: crate::subject::StepUpProof::TestSupport,
-                        origin: crate::subject::SubjectOrigin::TestSupport,
-                    }
-                })
-        }
-
-        fn leave_as(
-            &mut self,
-            subject: &SubjectId,
-            application: &ApplicationId,
-        ) -> Result<MembershipId, IdentityError> {
-            let cap = self.cap_for(subject, Some(application), SubjectSessionClass::Ordinary);
-            self.leave_application(&cap, subject, application)
-        }
-
-        fn close_departure_as(&mut self, membership: &MembershipId) -> Result<(), IdentityError> {
-            let cap = match self.membership(membership) {
-                Some(record) => {
-                    let (subject, application) =
-                        (record.subject.clone(), record.application.clone());
-                    let mut cap =
-                        self.cap_for(&subject, Some(&application), SubjectSessionClass::Departure);
-                    // A terminal relation has left the pair reservation; name it directly.
-                    if cap.relation.is_none() {
-                        cap.relation = Some(SubjectRelation {
-                            application,
-                            membership: membership.clone(),
-                            binding: None,
-                            membership_epoch: record.membership_epoch,
-                        });
-                    }
-                    cap
-                }
-                None => self.cap_for(
-                    &SubjectId::new("unknown-subject").unwrap(),
-                    None,
-                    SubjectSessionClass::Departure,
-                ),
-            };
-            self.close_departure(&cap, membership)
-        }
-
-        fn link_as(
-            &mut self,
-            subject: &SubjectId,
-            application: &ApplicationId,
-            authenticated: &AuthenticatedPrincipal,
-        ) -> Result<BindingId, IdentityError> {
-            let cap = self.cap_for(subject, Some(application), SubjectSessionClass::Ordinary);
-            self.link_binding(&cap, subject, application, authenticated)
-        }
-
-        fn unlink_as(&mut self, binding: &BindingId) -> Result<(), IdentityError> {
-            let owner = self.binding(binding).and_then(|record| {
-                self.membership(&record.membership_id)
-                    .map(|membership| (membership.subject.clone(), membership.application.clone()))
-            });
-            let cap = match owner {
-                Some((subject, application)) => {
-                    self.cap_for(&subject, Some(&application), SubjectSessionClass::Ordinary)
-                }
-                None => self.cap_for(
-                    &SubjectId::new("unknown-subject").unwrap(),
-                    None,
-                    SubjectSessionClass::Ordinary,
-                ),
-            };
-            self.unlink_binding(&cap, binding)
-        }
-
-        fn begin_recovery_as(&mut self, subject: &SubjectId) -> Result<(), IdentityError> {
-            let cap = self.cap_for(subject, None, SubjectSessionClass::RightsRecovery);
-            self.begin_recovery(&cap, subject, RECOVERY_BEGUN_AT)
-        }
-    }
-
-    /// When test recoveries begin, and the first instant their quarantine allows completion.
-    const RECOVERY_BEGUN_AT: u64 = 1_000;
-    const AFTER_QUARANTINE: u64 = RECOVERY_BEGUN_AT + crate::recovery::RECOVERY_QUARANTINE_SECONDS;
-
-    /// An adjudicator other than the one that records compromises in these tests (P4: the
-    /// compromise recorder may not complete the recovery that answers it).
-    fn other_adjudicator() -> RoleCapability {
-        RoleCapability::for_test(
-            IdentityActorRole::IdentityAdjudicator,
-            ActorRef::new("adjudicator-second").unwrap(),
-        )
-    }
-
-    fn adjudicator() -> RoleCapability {
-        mint(IdentityActorRole::IdentityAdjudicator)
-    }
-
-    fn policy() -> RoleCapability {
-        mint(IdentityActorRole::ConstitutionalPolicyAuthority)
-    }
-
-    fn registry() -> RoleCapability {
-        mint(IdentityActorRole::TenantAdministrator)
-    }
-
-    fn authorized_for(transition: MembershipTransition) -> RoleCapability {
-        mint(required_membership_roles(transition)[0])
-    }
-
-    struct RegisterHarness {
-        register: IdentityRegister,
-        _bootstrap: ConstitutionalBootstrap,
-    }
-
-    impl RegisterHarness {
-        fn new() -> Self {
-            let (mut register, bootstrap) = IdentityRegister::new(
-                OperatorPrincipal::new("operator-principal").unwrap(),
-                HandleDerivationKey::new("operator-handle-key").unwrap(),
-            );
-            for app in [APP_A, APP_B] {
-                register
-                    .register_application(
-                        &registry(),
-                        application(app),
-                        TenantId::new(TENANT).unwrap(),
-                    )
-                    .unwrap();
-            }
-            register
-                .register_provider_adapter(
-                    &registry(),
-                    ProviderAdapterConfig {
-                        provider_kind: provider_kind(),
-                        canonical_issuer: provider_issuer(),
-                        namespace_scope_kind: NamespaceScopeKind::Application,
-                        namespace_version: NamespaceVersion::new("v1").unwrap(),
-                        sector: None,
-                    },
-                )
-                .unwrap();
-            Self {
-                register,
-                _bootstrap: bootstrap,
-            }
-        }
-
-        /// Route each ceremony through the authority production uses for it: the subject's
-        /// capability's role for the internal bind-existing mechanics, the verified login for a
-        /// provider principal, and operator provisioning for an application-local account.
-        fn create_or_bind(
-            &mut self,
-            request: CreateOrBindRequest,
-        ) -> Result<CeremonyRecord, IdentityError> {
-            // `BindExistingPerson` has no public path in P1 (cross-application binding waits
-            // for the P3 link design). These tests exercise the ceremony mechanics directly,
-            // under a subject-controller role naming that person, exactly as the universal
-            // forged role did before P1.
-            if let CeremonyBranch::BindExistingPerson { subject } = &request.branch {
-                let cap = self
-                    .register
-                    .cap_for(subject, None, SubjectSessionClass::Ordinary);
-                return self.register.run_create_or_bind(&cap.role, request);
-            }
-            if request.authenticated.proof_class() == ProofClass::ProviderAssertion {
-                return self.register.run_create_or_bind(
-                    &RoleCapability::subject_controller(
-                        login_actor_ref(request.authenticated.key(), &request.application).unwrap(),
-                    ),
-                    request,
-                );
-            }
-            self.register.create_or_bind(&provisioner(), request)
-        }
-    }
-
-    impl std::ops::Deref for RegisterHarness {
-        type Target = IdentityRegister;
-        fn deref(&self) -> &Self::Target {
-            &self.register
-        }
-    }
-
-    impl std::ops::DerefMut for RegisterHarness {
-        fn deref_mut(&mut self) -> &mut Self::Target {
-            &mut self.register
-        }
-    }
-
-    fn test_snapshot_authority() -> (SnapshotSigner, SnapshotVerifyingKey) {
-        let secret = [0x22_u8; 32];
-        let signer = SnapshotSigner::from_custody_secret(secret);
-        let verifying =
-            SnapshotVerifyingKey::from_configured_hex(&signer.verification_key_hex()).unwrap();
-        (signer, verifying)
-    }
-
-    fn restore_sealed_roundtrip(register: &IdentityRegister) -> IdentityRegister {
-        let (signer, verifying) = test_snapshot_authority();
-        let sealed = register.seal(&signer).unwrap();
-        IdentityRegister::restore_sealed(&sealed, &verifying).unwrap()
-    }
-
-    fn restore_patched(
-        register: &IdentityRegister,
-        patch: impl FnOnce(&mut serde_json::Value),
-    ) -> IdentityRegister {
-        let mut snapshot = serde_json::to_value(register).unwrap();
-        patch(&mut snapshot);
-        IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap()).unwrap()
-    }
-
-    fn assert_whole_state_eq(left: &IdentityRegister, right: &IdentityRegister) {
-        assert_eq!(left, right);
-    }
-
-    fn provider_kind() -> ProviderKind {
-        ProviderKind::new("oidc").unwrap()
-    }
-
-    fn provider_issuer() -> ProviderIssuer {
-        ProviderIssuer::new("issuer.example").unwrap()
-    }
-
-    fn account_ref(app: &str, user: &str) -> ApplicationAccountRef {
-        ApplicationAccountRef::new(
-            application(app),
-            AccountNamespace::new("local").unwrap(),
-            ApplicationUserId::new(user).unwrap(),
-            NamespaceVersion::new("v1").unwrap(),
-        )
-    }
-
-    /// An application-local account key: the direct-signup route. A key on its own confers
-    /// nothing; only the register's login mint turns one into an `AuthenticatedPrincipal`.
-    fn account_key(app: &str, user: &str) -> BindingKey {
-        BindingKey::ApplicationAccount(account_ref(app, user))
-    }
-
-    /// The application-local login, minted by the register against its registry-consumed
-    /// `ApplicationId -> TenantId` fact.
-    fn account_login(
-        register: &IdentityRegister,
-        app: &str,
-        user: &str,
-        proof: ProofClass,
-    ) -> AuthenticatedPrincipal {
-        register
-            .authenticate_account_login(
-                &provisioner(),
-                account_ref(app, user),
-                &application(app),
-                proof,
-            )
-            .unwrap()
-    }
-
-    /// The OAuth login, minted by the register through the adapter an operator REGISTERED. The
-    /// test can no more choose the namespace tag, sector, issuer, or version than a caller can:
-    /// it names a provider and a subject, and the registered declaration decides the rest.
-    fn oauth_login(
-        register: &IdentityRegister,
-        app: &str,
-        provider_subject: &str,
-    ) -> AuthenticatedPrincipal {
-        register
-            .test_provider_assertion(
-                &provider_kind(),
-                &provider_issuer(),
-                &application(app),
-                ProviderSubject::new(provider_subject).unwrap(),
-            )
-            .unwrap()
-    }
-
-    /// The key that login reserves, for the resolution-side assertions.
-    fn oauth_key(register: &IdentityRegister, app: &str, provider_subject: &str) -> BindingKey {
-        oauth_login(register, app, provider_subject).key().clone()
-    }
-
-    fn register() -> RegisterHarness {
-        RegisterHarness::new()
-    }
-
-    /// Direct signup: create a provisional person plus its first provisional membership.
-    fn direct_signup(
-        harness: &mut RegisterHarness,
-        who: &str,
-        app: &str,
-        user: &str,
-    ) -> CeremonyRecord {
-        let authenticated = account_login(harness, app, user, ProofClass::ApplicationCredential);
-        harness
-            .create_or_bind(CreateOrBindRequest {
-                authenticated,
-                application: application(app),
-                route: CreationRoute::DirectSignup,
-                branch: CeremonyBranch::CreateProvisionalPerson {
-                    subject: subject(who),
-                    participation_epoch: epoch(&format!("epoch-{who}")),
-                },
-            })
-            .unwrap()
-    }
-
-    /// Carry a freshly created provisional person all the way to an active membership.
-    fn activate_person(harness: &mut RegisterHarness, who: &str, membership: &MembershipId) {
-        harness
-            .activate_participation_epoch(&policy(), &subject(who))
-            .unwrap();
-        harness
-            .canonicalize_person(&adjudicator(), &subject(who), "duplicate-review-complete")
-            .unwrap();
-        harness
-            .transition_membership(
-                &controller(),
-                membership,
-                MembershipTransition::Activate,
-                "epoch-activated",
-            )
-            .unwrap();
-    }
-
-    fn settled_person(
-        harness: &mut RegisterHarness,
-        who: &str,
-        app: &str,
-        user: &str,
-    ) -> MembershipId {
-        let record = direct_signup(harness, who, app, user);
-        let membership = record.membership.clone().unwrap();
-        activate_person(harness, who, &membership);
-        membership
-    }
-
-    // -------------------------------------------------------------------------------
-    // Create-or-bind: both routes
-    // -------------------------------------------------------------------------------
+    use crate::register::test_support::*;
 
     #[test]
     fn direct_signup_creates_one_provisional_person_and_one_provisional_membership() {
@@ -3823,24 +2568,15 @@ mod tests {
     fn binding_an_existing_person_in_a_second_application_creates_a_second_membership() {
         let mut register = register();
         let first = settled_person(&mut register, "alice", APP_A, "user-1");
-        let record = register
-            .create_or_bind(CreateOrBindRequest {
-                authenticated: account_login(
-                    &register,
-                    APP_B,
-                    "user-99",
-                    ProofClass::ApplicationCredential,
-                ),
-                application: application(APP_B),
-                route: CreationRoute::DirectSignup,
-                branch: CeremonyBranch::BindExistingPerson {
-                    subject: subject("alice"),
-                },
-            })
-            .unwrap();
-        assert_eq!(record.branch, BRANCH_BIND_EXISTING_PERSON);
-        let second = record.membership.clone().unwrap();
+        let (second, binding) = register.join_existing("alice", APP_B, "user-99").unwrap();
         assert_ne!(first, second);
+        let binding = register.binding(&binding).unwrap();
+        assert_eq!(binding.membership_id, second);
+        assert_eq!(binding.state, BindingState::Active);
+        assert!(matches!(
+            register.resolve(&account_key(APP_B, "user-99"), &application(APP_B)),
+            Ok(ResolutionOutcome::ResolvedMembership { .. })
+        ));
         // A settled canonical person under an active epoch joins as active immediately.
         assert_eq!(
             register.membership(&second).unwrap().state,
@@ -3854,10 +2590,6 @@ mod tests {
             .unwrap();
         assert_ne!(view_a.handle, view_b.handle);
     }
-
-    // -------------------------------------------------------------------------------
-    // Cardinality invariants
-    // -------------------------------------------------------------------------------
 
     #[test]
     fn one_pair_holds_at_most_one_pair_reserving_membership() {
@@ -3935,36 +2667,54 @@ mod tests {
                 "incident",
             )
             .unwrap();
-        let record = register
-            .create_or_bind(CreateOrBindRequest {
-                authenticated: account_login(
-                    &register,
-                    APP_A,
-                    "user-2",
-                    ProofClass::ApplicationCredential,
-                ),
-                application: application(APP_A),
-                route: CreationRoute::DirectSignup,
-                branch: CeremonyBranch::BindExistingPerson {
-                    subject: subject("alice"),
-                },
-            })
-            .unwrap();
-        // The suspended relation is reported, the new key is linked, nothing reactivates.
-        assert_eq!(record.membership, Some(membership.clone()));
-        assert!(matches!(
-            record.outcome,
-            ResolutionOutcome::Suspended { .. }
-        ));
+        let before = register.register.clone();
+        // Joining the held pair again reports the existing relation's state and creates nothing.
         assert_eq!(
-            record.reason_class.as_deref(),
-            Some("pair-reservation-already-held")
+            register
+                .join_application(
+                    &provisioner(),
+                    &subject("alice"),
+                    &application(APP_A),
+                    CreationRoute::DirectSignup,
+                )
+                .unwrap_err(),
+            IdentityError::PairReservationHeld {
+                subject: "alice".into(),
+                application: APP_A.into(),
+                state: "suspended",
+            }
         );
+        // A create for the same human is refused outright: create never revives a relation.
+        assert_eq!(
+            register
+                .create_or_bind(CreateOrBindRequest {
+                    authenticated: account_login(
+                        &register,
+                        APP_A,
+                        "user-2",
+                        ProofClass::ApplicationCredential,
+                    ),
+                    application: application(APP_A),
+                    route: CreationRoute::DirectSignup,
+                    branch: CeremonyBranch::CreateProvisionalPerson {
+                        subject: subject("alice"),
+                        participation_epoch: epoch("epoch-alice-2"),
+                    },
+                })
+                .unwrap_err(),
+            IdentityError::SubjectAlreadyExists {
+                subject: "alice".into(),
+            }
+        );
+        assert_whole_state_eq(&before, &register);
         assert_eq!(
             register.membership(&membership).unwrap().state,
             MembershipState::Suspended
         );
-        assert!(record.binding.is_some());
+        assert!(matches!(
+            register.membership_view(&subject("alice"), &application(APP_A)),
+            Some(view) if view.state == MembershipState::Suspended
+        ));
     }
 
     #[test]
@@ -4085,10 +2835,6 @@ mod tests {
             }
         );
     }
-
-    // -------------------------------------------------------------------------------
-    // Uncertainty states: entry and exit
-    // -------------------------------------------------------------------------------
 
     #[test]
     fn provisional_entry_and_exit_are_explicit_and_never_silent() {
@@ -4300,21 +3046,7 @@ mod tests {
     fn leave_fences_every_binding_and_closes_as_terminated() {
         let mut register = register();
         let membership = settled_person(&mut register, "alice", APP_A, "user-1");
-        register
-            .create_or_bind(CreateOrBindRequest {
-                authenticated: account_login(
-                    &register,
-                    APP_B,
-                    "user-9",
-                    ProofClass::ApplicationCredential,
-                ),
-                application: application(APP_B),
-                route: CreationRoute::DirectSignup,
-                branch: CeremonyBranch::BindExistingPerson {
-                    subject: subject("alice"),
-                },
-            })
-            .unwrap();
+        register.join_existing("alice", APP_B, "user-9").unwrap();
         register
             .leave_as(&subject("alice"), &application(APP_A))
             .unwrap();
@@ -4370,23 +3102,8 @@ mod tests {
             .leave_as(&subject("alice"), &application(APP_A))
             .unwrap();
         register.close_departure_as(&first).unwrap();
-        // The same human proves the same legitimate account key again.
-        let record = register
-            .create_or_bind(CreateOrBindRequest {
-                authenticated: account_login(
-                    &register,
-                    APP_A,
-                    "user-1",
-                    ProofClass::ApplicationCredential,
-                ),
-                application: application(APP_A),
-                route: CreationRoute::DirectSignup,
-                branch: CeremonyBranch::BindExistingPerson {
-                    subject: subject("alice"),
-                },
-            })
-            .unwrap();
-        let successor = record.membership.clone().unwrap();
+        // The same human rejoins and proves the same legitimate account key again.
+        let (successor, binding) = register.join_existing("alice", APP_A, "user-1").unwrap();
         assert_ne!(successor, first);
         let successor_record = register.membership(&successor).unwrap();
         assert_ne!(successor_record.handle, first_handle);
@@ -4398,745 +3115,10 @@ mod tests {
             MembershipState::Terminated
         );
         // The fresh binding is a new record subordinate to the successor.
-        let binding = register.binding(&record.binding.clone().unwrap()).unwrap();
+        let binding = register.binding(&binding).unwrap();
         assert_eq!(binding.binding_revision, 1);
         assert_eq!(binding.membership_id, successor);
     }
-
-    // -------------------------------------------------------------------------------
-    // Compromise and recovery
-    // -------------------------------------------------------------------------------
-
-    #[test]
-    fn a_dual_control_approval_is_journalled_and_refuses_self_approval() {
-        let mut register = register();
-        let proposer = ActorRef::new("proposer-1").unwrap();
-        let approval = crate::DualControlApproval {
-            proposal: "proposal-1",
-            action: "merge",
-            case: &case("case-dual-1"),
-            proposer: &proposer,
-            proposer_reason_class: "same-human-evidence",
-        };
-        let before = register.events().len();
-        // The proposer itself cannot approve, and a non-adjudicator role is refused.
-        let own = test_bootstrap()
-            .grant(IdentityActorRole::IdentityAdjudicator, proposer.clone())
-            .unwrap();
-        assert!(matches!(
-            register
-                .record_dual_control_approval(&own, approval, "concurs")
-                .unwrap_err(),
-            IdentityError::AuthorityInsufficient { .. }
-        ));
-        assert!(matches!(
-            register
-                .record_dual_control_approval(&policy(), approval, "concurs")
-                .unwrap_err(),
-            IdentityError::AuthorityInsufficient { .. }
-        ));
-        assert_eq!(register.events().len(), before);
-        register
-            .record_dual_control_approval(&adjudicator(), approval, "second-review-concurs")
-            .unwrap();
-        let event = register.events().last().unwrap();
-        assert_eq!(
-            event.kind,
-            IdentityEventKind::DualControlApproved {
-                proposal: "proposal-1".to_owned(),
-                action: "merge".to_owned(),
-                case: case("case-dual-1"),
-                proposer,
-                proposer_reason_class: "same-human-evidence".to_owned(),
-            }
-        );
-        assert_eq!(event.actor.actor_ref.as_str(), TEST_ACTOR_REF);
-        assert_eq!(event.reason_class, "second-review-concurs");
-        let encoded = serde_json::to_value(event).unwrap();
-        assert_eq!(encoded["kind"]["kind"], "dual-control-approved");
-    }
-
-    #[test]
-    fn a_second_compromise_of_a_compromised_person_is_refused_without_effect() {
-        let mut register = register();
-        settled_person(&mut register, "alice", APP_A, "user-1");
-        register
-            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
-            .unwrap();
-        let before = (*register).clone();
-        assert!(matches!(
-            register
-                .record_compromise(&adjudicator(), &subject("alice"), "credential-leak")
-                .unwrap_err(),
-            IdentityError::ControlNotCurrent {
-                control: "compromised",
-                ..
-            }
-        ));
-        // Nothing changed: no event, no epoch advance.
-        assert_whole_state_eq(&register, &before);
-        // The refusal does not mask the role gate.
-        assert!(matches!(
-            register
-                .record_compromise(&controller(), &subject("alice"), "credential-leak")
-                .unwrap_err(),
-            IdentityError::AuthorityInsufficient { .. }
-        ));
-    }
-
-    #[test]
-    fn compromise_suspends_every_membership_and_quarantines_every_binding() {
-        let mut register = register();
-        let membership = settled_person(&mut register, "alice", APP_A, "user-1");
-        let oauth = oauth_login(&register, APP_A, "provider-sub-1");
-        let binding = register
-            .link_as(&subject("alice"), &application(APP_A), &oauth)
-            .unwrap();
-        register
-            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
-            .unwrap();
-        assert_eq!(
-            register.person(&subject("alice")).unwrap().control,
-            ControlState::Compromised
-        );
-        assert_eq!(
-            register.membership(&membership).unwrap().state,
-            MembershipState::Suspended
-        );
-        assert_eq!(
-            register.binding(&binding).unwrap().state,
-            BindingState::Quarantined
-        );
-        // A quarantined binding keeps its reservation and resolves no ordinary login.
-        let view = register
-            .membership_view(&subject("alice"), &application(APP_A))
-            .unwrap();
-        assert_eq!(
-            register.resolve(
-                &oauth_key(&register, APP_A, "provider-sub-1"),
-                &application(APP_A)
-            ),
-            Ok(ResolutionOutcome::Suspended { view })
-        );
-        // Every compromise transition declares a dependency fence.
-        assert!(
-            register
-                .events()
-                .iter()
-                .filter(|event| event.reason_class == "account-takeover")
-                .all(
-                    |event| event.dependency_fence == DependencyFence::EXHAUSTIVE
-                        || event.dependency_fence == DependencyFence::BINDING_ONLY
-                )
-        );
-    }
-
-    #[test]
-    fn recovery_restores_control_without_reactivating_or_creating_anything() {
-        let mut register = register();
-        let membership = settled_person(&mut register, "alice", APP_A, "user-1");
-        register
-            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
-            .unwrap();
-        register.begin_recovery_as(&subject("alice")).unwrap();
-        assert_eq!(
-            register.person(&subject("alice")).unwrap().control,
-            ControlState::RecoveryHeld
-        );
-        let epoch_before = register.membership(&membership).unwrap().binding_epoch;
-        register
-            .complete_recovery(&other_adjudicator(), &subject("alice"), AFTER_QUARANTINE)
-            .unwrap();
-        assert_eq!(
-            register.person(&subject("alice")).unwrap().control,
-            ControlState::Controlled
-        );
-        assert!(register.membership(&membership).unwrap().binding_epoch > epoch_before);
-        // Recovery reactivates nothing by itself: the relation stays suspended, and only the
-        // person-level control fact was restored.
-        assert_eq!(
-            register.membership(&membership).unwrap().state,
-            MembershipState::Suspended
-        );
-        assert!(
-            !register
-                .membership(&membership)
-                .unwrap()
-                .state
-                .authorizes_effects()
-        );
-        // Reactivation is separately authorized, and only the adjudicator holds it.
-        assert!(matches!(
-            register
-                .transition_membership(
-                    &controller(),
-                    &membership,
-                    MembershipTransition::Reactivate,
-                    "post-recovery",
-                )
-                .unwrap_err(),
-            IdentityError::AuthorityInsufficient { .. }
-        ));
-        register
-            .transition_membership(
-                &adjudicator(),
-                &membership,
-                MembershipTransition::Reactivate,
-                "post-recovery",
-            )
-            .unwrap();
-        assert_eq!(
-            register.membership(&membership).unwrap().state,
-            MembershipState::Active
-        );
-        let alice = register.person(&subject("alice")).unwrap();
-        assert!(alice.control.is_current());
-        assert_eq!(alice.uncertainty(), None);
-    }
-
-    #[test]
-    fn recovery_cannot_be_completed_without_having_been_begun() {
-        let mut register = register();
-        settled_person(&mut register, "alice", APP_A, "user-1");
-        assert!(matches!(
-            register
-                .complete_recovery(&other_adjudicator(), &subject("alice"), AFTER_QUARANTINE)
-                .unwrap_err(),
-            IdentityError::ControlNotCurrent { .. }
-        ));
-    }
-
-    // -------------------------------------------------------------------------------
-    // Merge and erroneous-merge split
-    // -------------------------------------------------------------------------------
-
-    /// Two canonical records for one human: `alice` in both applications, `alias` in APP_B
-    /// only, with `alias` under an open suspected-duplicate case.
-    fn merge_fixture() -> (RegisterHarness, MembershipId, MembershipId, MembershipId) {
-        let mut register = register();
-        let alice_a = settled_person(&mut register, "alice", APP_A, "user-1");
-        let alice_b = register
-            .create_or_bind(CreateOrBindRequest {
-                authenticated: account_login(
-                    &register,
-                    APP_B,
-                    "user-1b",
-                    ProofClass::ApplicationCredential,
-                ),
-                application: application(APP_B),
-                route: CreationRoute::DirectSignup,
-                branch: CeremonyBranch::BindExistingPerson {
-                    subject: subject("alice"),
-                },
-            })
-            .unwrap()
-            .membership
-            .unwrap();
-        let alias_b = settled_person(&mut register, "alias", APP_B, "user-2b");
-        register
-            .open_resolution_case(
-                &adjudicator(),
-                &subject("alias"),
-                case("case-merge"),
-                DuplicateRiskDecision::SuspectedDuplicate,
-                "identity-resolution-case-opened",
-            )
-            .unwrap();
-        (register, alice_a, alice_b, alias_b)
-    }
-
-    fn merge(harness: &mut RegisterHarness, rebind: BTreeSet<BindingId>) -> MergeRecord {
-        harness
-            .merge_persons(
-                &adjudicator(),
-                MergeAuthorization {
-                    case: case("case-merge"),
-                    continuing: subject("alice"),
-                    duplicate: subject("alias"),
-                    rebind,
-                },
-            )
-            .unwrap()
-    }
-
-    #[test]
-    fn merge_and_split_refuse_a_compromised_or_recovery_held_person() {
-        let authorization = || MergeAuthorization {
-            case: case("case-merge"),
-            continuing: subject("alice"),
-            duplicate: subject("alias"),
-            rebind: BTreeSet::new(),
-        };
-        // Either person compromised or recovery-held freezes the merge, with no effect.
-        for (who, frozen) in [
-            ("alice", "compromised"),
-            ("alias", "compromised"),
-            ("alice", "recovery-held"),
-            ("alias", "recovery-held"),
-        ] {
-            let (mut register, ..) = merge_fixture();
-            if frozen == "compromised" {
-                register
-                    .record_compromise(&adjudicator(), &subject(who), "account-takeover")
-                    .unwrap();
-            } else {
-                register.begin_recovery_as(&subject(who)).unwrap();
-            }
-            let before = (*register).clone();
-            assert!(
-                matches!(
-                    register.merge_persons(&adjudicator(), authorization()).unwrap_err(),
-                    IdentityError::ControlNotCurrent { control, .. } if control == frozen
-                ),
-                "{who} {frozen}"
-            );
-            assert_whole_state_eq(&register, &before);
-        }
-
-        // A split of an applied merge is frozen the same way.
-        let (mut register, _alice_a, alice_b, alias_b) = merge_fixture();
-        merge(&mut register, BTreeSet::new());
-        register.begin_recovery_as(&subject("alice")).unwrap();
-        let before = (*register).clone();
-        let split = SplitAuthorization {
-            case: case("case-split"),
-            merge_case: case("case-merge"),
-            assignments: BTreeMap::from([
-                (
-                    alias_b,
-                    SplitAssignment::AssignTo {
-                        subject: subject("alias"),
-                    },
-                ),
-                (
-                    alice_b,
-                    SplitAssignment::RemainsWith {
-                        subject: subject("alice"),
-                    },
-                ),
-            ]),
-        };
-        assert!(matches!(
-            register.split_merge(&adjudicator(), split).unwrap_err(),
-            IdentityError::ControlNotCurrent {
-                control: "recovery-held",
-                ..
-            }
-        ));
-        assert_whole_state_eq(&register, &before);
-    }
-
-    #[test]
-    fn merge_supersedes_the_duplicate_relation_without_copying_authority() {
-        let (mut register, _alice_a, alice_b, alias_b) = merge_fixture();
-        let epochs_before = register.membership(&alice_b).unwrap().membership_epoch;
-        let record = merge(&mut register, BTreeSet::new());
-        // The duplicate's relation is superseded; the continuing relation stays current with
-        // advanced epochs and receives nothing.
-        assert_eq!(
-            register.membership(&alias_b).unwrap().state,
-            MembershipState::Superseded
-        );
-        assert_eq!(
-            register.membership(&alice_b).unwrap().state,
-            MembershipState::Active
-        );
-        assert!(register.membership(&alice_b).unwrap().membership_epoch > epochs_before);
-        // The duplicate record is a non-reusable alias of the continuing record.
-        assert_eq!(
-            register.person(&subject("alias")).unwrap().disposition,
-            PersonDisposition::Superseded {
-                continuing: subject("alice")
-            }
-        );
-        let alice = register.person(&subject("alice")).unwrap();
-        assert_eq!(alice.disposition, PersonDisposition::Canonical);
-        assert!(alice.control.is_current());
-        // Unauthorized bindings are quarantined, never silently moved.
-        assert!(
-            record
-                .bindings
-                .iter()
-                .all(|binding| binding.outcome == MergeBindingOutcome::Quarantined)
-        );
-        assert_eq!(
-            register.resolve(&account_key(APP_B, "user-2b"), &application(APP_B)),
-            Ok(ResolutionOutcome::Superseded)
-        );
-        // The audit trail records the human each relation came from.
-        let merged = record
-            .memberships
-            .iter()
-            .find(|entry| entry.origin_membership == alias_b)
-            .unwrap();
-        assert_eq!(merged.origin_subject, subject("alias"));
-        assert_eq!(
-            merged.outcome,
-            MergeMembershipOutcome::SupersededIntoExisting {
-                continuing_membership: alice_b
-            }
-        );
-    }
-
-    #[test]
-    fn merge_creates_a_provisional_successor_where_the_continuing_person_had_no_relation() {
-        let mut register = register();
-        let alice_a = settled_person(&mut register, "alice", APP_A, "user-1");
-        let alias_b = settled_person(&mut register, "alias", APP_B, "user-2b");
-        register
-            .open_resolution_case(
-                &adjudicator(),
-                &subject("alias"),
-                case("case-merge"),
-                DuplicateRiskDecision::SuspectedDuplicate,
-                "identity-resolution-case-opened",
-            )
-            .unwrap();
-        let source_binding = register
-            .events()
-            .iter()
-            .filter_map(|event| event.binding.clone())
-            .find(|id| {
-                register
-                    .binding(id)
-                    .is_some_and(|record| record.membership_id == alias_b)
-            })
-            .unwrap();
-        let record = merge(&mut register, BTreeSet::from([source_binding.clone()]));
-        let successor = record
-            .memberships
-            .iter()
-            .find_map(|entry| match &entry.outcome {
-                MergeMembershipOutcome::SupersededWithSuccessor {
-                    successor_membership,
-                } => Some(successor_membership.clone()),
-                _ => None,
-            })
-            .unwrap();
-        let successor_record = register.membership(&successor).unwrap();
-        // A successor inherits no access: it is provisional, with a fresh ID and handle.
-        assert_eq!(successor_record.state, MembershipState::Provisional);
-        assert_eq!(successor_record.subject, subject("alice"));
-        assert_eq!(successor_record.predecessor, Some(alias_b.clone()));
-        assert_ne!(
-            successor_record.handle,
-            register.membership(&alias_b).unwrap().handle
-        );
-        assert_ne!(
-            successor_record.handle,
-            register.membership(&alice_a).unwrap().handle
-        );
-        // The explicitly authorized binding was terminalized and re-created, never moved.
-        assert_eq!(
-            register.binding(&source_binding).unwrap().state,
-            BindingState::Transferred
-        );
-        let rebound = record
-            .bindings
-            .iter()
-            .find_map(|entry| match &entry.outcome {
-                MergeBindingOutcome::Rebound { new_binding } => Some(new_binding.clone()),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(
-            register.binding(&rebound).unwrap().predecessor,
-            Some(source_binding)
-        );
-        assert_eq!(register.binding(&rebound).unwrap().membership_id, successor);
-    }
-
-    #[test]
-    fn merge_refuses_without_the_duplicates_open_resolution_case_or_the_adjudicator_role() {
-        let mut register = register();
-        settled_person(&mut register, "alice", APP_A, "user-1");
-        settled_person(&mut register, "alias", APP_B, "user-2b");
-        let authorization = MergeAuthorization {
-            case: case("case-merge"),
-            continuing: subject("alice"),
-            duplicate: subject("alias"),
-            rebind: BTreeSet::new(),
-        };
-        assert!(matches!(
-            register
-                .merge_persons(&adjudicator(), authorization.clone())
-                .unwrap_err(),
-            IdentityError::MergeCaseRefused { .. }
-        ));
-        // Support-only approval is impossible: the role is checked too.
-        assert!(matches!(
-            register
-                .merge_persons(&mint(IdentityActorRole::SupportPersonnel), authorization)
-                .unwrap_err(),
-            IdentityError::AuthorityInsufficient { .. }
-        ));
-    }
-
-    #[test]
-    fn an_erroneous_merge_splits_back_to_the_humans_it_joined() {
-        let (mut register, _alice_a, alice_b, alias_b) = merge_fixture();
-        let merge_record = merge(&mut register, BTreeSet::new());
-        // The merge quarantined the duplicate's binding under its now-superseded relation. It
-        // still holds the key reservation, so the split must release it.
-        let quarantined_binding = merge_record
-            .bindings
-            .iter()
-            .find(|entry| entry.origin_membership == alias_b)
-            .map(|entry| entry.origin_binding.clone())
-            .unwrap();
-        assert_eq!(
-            register.binding(&quarantined_binding).unwrap().state,
-            BindingState::Quarantined
-        );
-        let assignments = BTreeMap::from([
-            (
-                alias_b.clone(),
-                SplitAssignment::AssignTo {
-                    subject: subject("alias"),
-                },
-            ),
-            (
-                alice_b.clone(),
-                SplitAssignment::RemainsWith {
-                    subject: subject("alice"),
-                },
-            ),
-        ]);
-        let epochs_before = register.membership(&alice_b).unwrap().membership_epoch;
-        register
-            .split_merge(
-                &adjudicator(),
-                SplitAuthorization {
-                    case: case("case-split"),
-                    merge_case: case("case-merge"),
-                    assignments,
-                },
-            )
-            .unwrap();
-        // The wrongly merged human is restored as a canonical record with fresh lineage.
-        let alias = register.person(&subject("alias")).unwrap();
-        assert_eq!(alias.disposition, PersonDisposition::Canonical);
-        assert_eq!(alias.restored_by_split, Some(case("case-split")));
-        // Nothing favourable came back with it: control must be re-established.
-        assert_eq!(alias.control, ControlState::Uncontrolled);
-        // The relation is restored as a fresh provisional membership, never revived.
-        let restored = register
-            .pair_reserving_membership(&subject("alias"), &application(APP_B))
-            .unwrap();
-        assert_eq!(restored.state, MembershipState::Provisional);
-        assert_ne!(restored.membership_id, alias_b);
-        assert_ne!(
-            restored.handle,
-            register.membership(&alias_b).unwrap().handle
-        );
-        assert_eq!(restored.predecessor, Some(alias_b.clone()));
-        // The quarantined binding under the superseded relation was released, not orphaned: it
-        // is revoked and its key reservation is free again. Before the repair it stayed
-        // quarantined and its reservation orphaned, so a later legitimate relink of the same key
-        // failed with BindingKeyReserved. `resolve` now reports the key as unbound.
-        assert_eq!(
-            register.binding(&quarantined_binding).unwrap().state,
-            BindingState::Revoked
-        );
-        assert_eq!(
-            register.resolve(&account_key(APP_B, "user-2b"), &application(APP_B)),
-            Ok(ResolutionOutcome::Unbound)
-        );
-        // The continuing person's own relation stays current, with advanced epochs.
-        assert_eq!(
-            register.membership(&alice_b).unwrap().state,
-            MembershipState::Active
-        );
-        assert!(register.membership(&alice_b).unwrap().membership_epoch > epochs_before);
-        // The merge keeps a protected lineage to its repair.
-        assert_eq!(
-            register
-                .merge_record(&case("case-merge"))
-                .unwrap()
-                .split_repaired_by,
-            Some(case("case-split"))
-        );
-        assert_eq!(merge_record.split_repaired_by, None);
-        // The same merge cannot be repaired twice.
-        assert!(matches!(
-            register
-                .split_merge(
-                    &adjudicator(),
-                    SplitAuthorization {
-                        case: case("case-split-2"),
-                        merge_case: case("case-merge"),
-                        assignments: BTreeMap::new(),
-                    },
-                )
-                .unwrap_err(),
-            IdentityError::MergeCaseRefused { .. }
-        ));
-    }
-
-    #[test]
-    fn a_split_refuses_to_launder_a_relation_onto_another_human() {
-        let (mut register, _alice_a, alice_b, alias_b) = merge_fixture();
-        merge(&mut register, BTreeSet::new());
-        let assignments = BTreeMap::from([
-            (
-                alias_b.clone(),
-                // The relation came from `alias`. Assigning it to `alice` would launder its
-                // whole claim history onto a different human.
-                SplitAssignment::AssignTo {
-                    subject: subject("alice"),
-                },
-            ),
-            (
-                alice_b,
-                SplitAssignment::RemainsWith {
-                    subject: subject("alice"),
-                },
-            ),
-        ]);
-        let error = register
-            .split_merge(
-                &adjudicator(),
-                SplitAuthorization {
-                    case: case("case-split"),
-                    merge_case: case("case-merge"),
-                    assignments,
-                },
-            )
-            .unwrap_err();
-        assert_eq!(
-            error,
-            IdentityError::ClaimLaunderingRefused {
-                membership: alias_b.to_string(),
-                origin_subject: "alias".into(),
-                attempted_subject: "alice".into(),
-            }
-        );
-        // The refusal is atomic: nothing was half-applied.
-        assert_eq!(
-            register.person(&subject("alias")).unwrap().disposition,
-            PersonDisposition::Superseded {
-                continuing: subject("alice")
-            }
-        );
-        assert_eq!(
-            register
-                .merge_record(&case("case-merge"))
-                .unwrap()
-                .split_repaired_by,
-            None
-        );
-    }
-
-    #[test]
-    fn a_split_refuses_an_incomplete_or_foreign_assignment() {
-        let (mut register, _alice_a, alice_b, alias_b) = merge_fixture();
-        merge(&mut register, BTreeSet::new());
-        // Silence is not an assignment.
-        assert!(matches!(
-            register
-                .split_merge(
-                    &adjudicator(),
-                    SplitAuthorization {
-                        case: case("case-split"),
-                        merge_case: case("case-merge"),
-                        assignments: BTreeMap::from([(
-                            alias_b.clone(),
-                            SplitAssignment::Ambiguous
-                        )]),
-                    },
-                )
-                .unwrap_err(),
-            IdentityError::SplitAssignmentIncomplete { .. }
-        ));
-        // A membership the merge never moved cannot be assigned by the repair.
-        let foreign = register
-            .pair_reserving_membership(&subject("alice"), &application(APP_A))
-            .unwrap()
-            .membership_id
-            .clone();
-        assert!(matches!(
-            register
-                .split_merge(
-                    &adjudicator(),
-                    SplitAuthorization {
-                        case: case("case-split"),
-                        merge_case: case("case-merge"),
-                        assignments: BTreeMap::from([
-                            (alias_b, SplitAssignment::Ambiguous),
-                            (
-                                alice_b,
-                                SplitAssignment::RemainsWith {
-                                    subject: subject("alice")
-                                }
-                            ),
-                            (foreign, SplitAssignment::Ambiguous),
-                        ]),
-                    },
-                )
-                .unwrap_err(),
-            IdentityError::SplitAssignmentForeign { .. }
-        ));
-        // A merge that was never applied cannot be split.
-        assert!(matches!(
-            register
-                .split_merge(
-                    &adjudicator(),
-                    SplitAuthorization {
-                        case: case("case-split"),
-                        merge_case: case("case-never"),
-                        assignments: BTreeMap::new(),
-                    },
-                )
-                .unwrap_err(),
-            IdentityError::MergeCaseRefused { .. }
-        ));
-    }
-
-    #[test]
-    fn an_ambiguous_split_assignment_suspends_the_relation_until_the_claimant_is_known() {
-        let mut register = register();
-        settled_person(&mut register, "alice", APP_A, "user-1");
-        let alias_b = settled_person(&mut register, "alias", APP_B, "user-2b");
-        register
-            .open_resolution_case(
-                &adjudicator(),
-                &subject("alias"),
-                case("case-merge"),
-                DuplicateRiskDecision::SuspectedDuplicate,
-                "identity-resolution-case-opened",
-            )
-            .unwrap();
-        let record = merge(&mut register, BTreeSet::new());
-        let successor = record
-            .memberships
-            .iter()
-            .find_map(|entry| match &entry.outcome {
-                MergeMembershipOutcome::SupersededWithSuccessor {
-                    successor_membership,
-                } => Some(successor_membership.clone()),
-                _ => None,
-            })
-            .unwrap();
-        register
-            .split_merge(
-                &adjudicator(),
-                SplitAuthorization {
-                    case: case("case-split"),
-                    merge_case: case("case-merge"),
-                    assignments: BTreeMap::from([(alias_b, SplitAssignment::Ambiguous)]),
-                },
-            )
-            .unwrap();
-        // Until the proper claimant is established the relation is fenced, not guessed.
-        assert_eq!(
-            register.membership(&successor).unwrap().state,
-            MembershipState::Suspended
-        );
-    }
-
-    // -------------------------------------------------------------------------------
-    // Invalid transitions and authority
-    // -------------------------------------------------------------------------------
 
     #[test]
     fn invalid_membership_transitions_refuse_with_a_typed_error() {
@@ -5311,8 +3293,9 @@ mod tests {
                             authenticated,
                             application: application(APP_B),
                             route: CreationRoute::DirectSignup,
-                            branch: CeremonyBranch::BindExistingPerson {
-                                subject: subject("alice"),
+                            branch: CeremonyBranch::CreateProvisionalPerson {
+                                subject: subject("mallory"),
+                                participation_epoch: epoch("epoch-mallory"),
                             },
                         },
                     )
@@ -5342,8 +3325,9 @@ mod tests {
                     ),
                     application: application(APP_A),
                     route: CreationRoute::DirectSignup,
-                    branch: CeremonyBranch::BindExistingPerson {
-                        subject: subject("alice"),
+                    branch: CeremonyBranch::CreateProvisionalPerson {
+                        subject: subject("mallory"),
+                        participation_epoch: epoch("epoch-mallory"),
                     },
                 })
                 .unwrap_err(),
@@ -5354,29 +3338,11 @@ mod tests {
         );
     }
 
-    // -------------------------------------------------------------------------------
-    // Non-correlation, determinism, serde
-    // -------------------------------------------------------------------------------
-
     #[test]
     fn two_applications_cannot_correlate_one_human_from_what_they_receive() {
         let mut register = register();
         settled_person(&mut register, "alice", APP_A, "user-1");
-        register
-            .create_or_bind(CreateOrBindRequest {
-                authenticated: account_login(
-                    &register,
-                    APP_B,
-                    "user-9",
-                    ProofClass::ApplicationCredential,
-                ),
-                application: application(APP_B),
-                route: CreationRoute::DirectSignup,
-                branch: CeremonyBranch::BindExistingPerson {
-                    subject: subject("alice"),
-                },
-            })
-            .unwrap();
+        register.join_existing("alice", APP_B, "user-9").unwrap();
         let view_a = register
             .membership_view(&subject("alice"), &application(APP_A))
             .unwrap();
@@ -5432,6 +3398,10 @@ mod tests {
         ));
     }
 
+    /// Below the retention bound the journal holds every event from sequence 1, gapless and
+    /// in order, and two identical command histories produce byte-identical registers. The
+    /// trimmed journal above the bound is covered by
+    /// `the_retained_journal_keeps_exactly_the_newest_events_in_order`.
     #[test]
     fn the_event_log_is_gapless_monotonic_and_deterministic() {
         let build = || {
@@ -5644,7 +3614,7 @@ mod tests {
             .register_provider_adapter(&policy(), config.clone())
             .unwrap();
         assert_eq!(register.events().len(), before + 1);
-        let event = register.events().last().unwrap().clone();
+        let event = register.events().back().unwrap().clone();
         assert_eq!(
             event.kind,
             IdentityEventKind::ProviderAdapterRegistered {
@@ -5700,7 +3670,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(register.events().len(), before + 1);
-        let event = register.events().last().unwrap().clone();
+        let event = register.events().back().unwrap().clone();
         assert_eq!(
             event.kind,
             IdentityEventKind::ProviderNamespaceVersionAdvanced {
@@ -5944,174 +3914,6 @@ mod tests {
         );
     }
 
-    /// A merge that refuses PARTWAY THROUGH must leave the register byte-identical.
-    ///
-    /// The old version of this test only walked the success path, so the review called it
-    /// vacuous: deleting the working-clone rollback would not have failed it. This one drives a
-    /// merge that supersedes its first source relation, advances the continuing relation's
-    /// epochs, and only then hits the "continuing pair reservation is leaving" refusal on the
-    /// second relation — exactly the shape that used to leave a relation superseded with its
-    /// pair reservation dropped and no `MergeRecord` to repair from.
-    #[test]
-    fn a_merge_that_refuses_partway_through_rolls_back_completely() {
-        let mut register = register();
-        // The continuing human holds a relation in both applications.
-        let alice_a = settled_person(&mut register, "alice", APP_A, "user-1a");
-        let alice_b = register
-            .create_or_bind(CreateOrBindRequest {
-                authenticated: account_login(
-                    &register,
-                    APP_B,
-                    "user-1b",
-                    ProofClass::ApplicationCredential,
-                ),
-                application: application(APP_B),
-                route: CreationRoute::DirectSignup,
-                branch: CeremonyBranch::BindExistingPerson {
-                    subject: subject("alice"),
-                },
-            })
-            .unwrap()
-            .membership
-            .unwrap();
-        // The duplicate holds one in each too. APP_A is created first, so the merge processes
-        // it first and the refusal lands on the SECOND relation, after real mutation.
-        let alias_a = settled_person(&mut register, "alias", APP_A, "user-2a");
-        let alias_b = register
-            .create_or_bind(CreateOrBindRequest {
-                authenticated: account_login(
-                    &register,
-                    APP_B,
-                    "user-2b",
-                    ProofClass::ApplicationCredential,
-                ),
-                application: application(APP_B),
-                route: CreationRoute::DirectSignup,
-                branch: CeremonyBranch::BindExistingPerson {
-                    subject: subject("alias"),
-                },
-            })
-            .unwrap()
-            .membership
-            .unwrap();
-        assert!(alias_a < alias_b, "APP_A relation must be processed first");
-        // The continuing human's APP_B relation commits to departure. The merge cannot fold a
-        // leaving relation, but it only discovers that on the second iteration.
-        register
-            .transition_membership(
-                &controller(),
-                &alice_b,
-                MembershipTransition::Leave,
-                "authorized-departure",
-            )
-            .unwrap();
-        register
-            .open_resolution_case(
-                &adjudicator(),
-                &subject("alias"),
-                case("case-merge"),
-                DuplicateRiskDecision::SuspectedDuplicate,
-                "identity-resolution-case-opened",
-            )
-            .unwrap();
-
-        let before = serde_json::to_vec(&*register).unwrap();
-        let error = register
-            .merge_persons(
-                &adjudicator(),
-                MergeAuthorization {
-                    case: case("case-merge"),
-                    continuing: subject("alice"),
-                    duplicate: subject("alias"),
-                    rebind: BTreeSet::new(),
-                },
-            )
-            .unwrap_err();
-        assert!(matches!(error, IdentityError::MergeCaseRefused { .. }));
-
-        // Nothing moved: not the state it had already superseded, not the epochs it had already
-        // advanced, not the pair reservation it had already dropped, and not the event log.
-        assert_eq!(serde_json::to_vec(&*register).unwrap(), before);
-        assert_eq!(
-            register.membership(&alias_a).unwrap().state,
-            MembershipState::Active
-        );
-        assert!(
-            register
-                .pair_reserving_membership(&subject("alias"), &application(APP_A))
-                .is_some()
-        );
-        assert_eq!(register.membership(&alice_a).unwrap().membership_epoch, 2);
-        assert!(register.merge_record(&case("case-merge")).is_none());
-
-        // And the same merge succeeds once the obstruction is gone, proving the refusal was the
-        // guard and not a broken fixture.
-        register.close_departure_as(&alice_b).unwrap();
-        assert!(
-            register
-                .merge_persons(
-                    &adjudicator(),
-                    MergeAuthorization {
-                        case: case("case-merge"),
-                        continuing: subject("alice"),
-                        duplicate: subject("alias"),
-                        rebind: BTreeSet::new(),
-                    },
-                )
-                .is_ok()
-        );
-    }
-
-    // Finding 3: an already-quarantined source binding must not abort a merge midway. Before
-    // the repair the merge superseded the source membership and dropped its pair reservation,
-    // then failed the illegal Quarantined -> Quarantine edge with no MergeRecord and no
-    // rollback.
-    #[test]
-    fn merge_succeeds_atomically_with_an_already_quarantined_source_binding() {
-        let (mut register, _alice_a, _alice_b, alias_b) = merge_fixture();
-        let source_binding = register
-            .events()
-            .iter()
-            .filter_map(|event| event.binding.clone())
-            .find(|id| {
-                register
-                    .binding(id)
-                    .is_some_and(|record| record.membership_id == alias_b)
-            })
-            .unwrap();
-        // Quarantine the duplicate's binding before the merge ever runs.
-        register
-            .transition_binding(
-                &adjudicator(),
-                &source_binding,
-                BindingTransition::Quarantine,
-                "pre-merge-quarantine",
-            )
-            .unwrap();
-        assert_eq!(
-            register.binding(&source_binding).unwrap().state,
-            BindingState::Quarantined
-        );
-        let record = merge(&mut register, BTreeSet::new());
-        // The merge now completes: the source relation is superseded and the already-quarantined
-        // binding is left quarantined, keeping its reservation.
-        assert_eq!(
-            register.membership(&alias_b).unwrap().state,
-            MembershipState::Superseded
-        );
-        assert_eq!(
-            register.binding(&source_binding).unwrap().state,
-            BindingState::Quarantined
-        );
-        assert!(
-            record
-                .bindings
-                .iter()
-                .any(|entry| entry.origin_binding == source_binding
-                    && entry.outcome == MergeBindingOutcome::Quarantined)
-        );
-    }
-
     // Finding 5: `ReactivateRestricted` must run the same fresh-control/lifecycle predicate as
     // the other reactivating edges. Before the repair it skipped the predicate, so a suspended
     // relation could be narrowed to restricted while control was not current.
@@ -6157,74 +3959,6 @@ mod tests {
         );
     }
 
-    // Finding 6: recovery completion must journal one membership event per relation whose
-    // binding epoch it advances, so the event log can reconstruct those epochs.
-    #[test]
-    fn recovery_completion_journals_a_binding_epoch_fence_per_membership() {
-        let mut register = register();
-        let membership = settled_person(&mut register, "alice", APP_A, "user-1");
-        register
-            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
-            .unwrap();
-        register.begin_recovery_as(&subject("alice")).unwrap();
-        register
-            .complete_recovery(&other_adjudicator(), &subject("alice"), AFTER_QUARANTINE)
-            .unwrap();
-        let fences: Vec<_> = register
-            .events()
-            .iter()
-            .filter(|event| {
-                matches!(
-                    event.kind,
-                    IdentityEventKind::MembershipBindingEpochFenced { .. }
-                )
-            })
-            .collect();
-        // Exactly one relation was fenced, and its event carries the advanced binding epoch.
-        assert_eq!(fences.len(), 1);
-        let fence = fences[0];
-        assert_eq!(fence.membership.as_ref(), Some(&membership));
-        assert_eq!(
-            fence.binding_epoch,
-            Some(register.membership(&membership).unwrap().binding_epoch)
-        );
-    }
-
-    // Finding 7: `restore` must reject a snapshot that violates an invariant a live register
-    // maintains, and it must refuse a counter parked at its ceiling.
-    #[test]
-    fn restore_refuses_snapshots_that_violate_invariants() {
-        let (mut register, _a, _b, _c) = merge_fixture();
-        merge(&mut register, BTreeSet::new());
-        let snapshot = serde_json::to_value(&*register).unwrap();
-
-        // A counter behind the state it must sit ahead of.
-        let mut behind = snapshot.clone();
-        behind["next_membership_ordinal"] = serde_json::json!(1);
-        assert!(matches!(
-            IdentityRegister::restore(&serde_json::to_vec(&behind).unwrap()).unwrap_err(),
-            IdentityError::RestoreInvariantViolated { .. }
-        ));
-
-        // A counter parked at its ceiling.
-        let mut parked = snapshot.clone();
-        parked["next_binding_ordinal"] = serde_json::json!(u64::MAX);
-        assert!(matches!(
-            IdentityRegister::restore(&serde_json::to_vec(&parked).unwrap()).unwrap_err(),
-            IdentityError::RestoreInvariantViolated { .. }
-        ));
-
-        // A dangling pair reservation.
-        let mut dangling = snapshot;
-        let reservations = dangling["pair_reservations"].as_object_mut().unwrap();
-        let some_key = reservations.keys().next().unwrap().clone();
-        reservations[&some_key] = serde_json::json!("mem-000000009999");
-        assert!(matches!(
-            IdentityRegister::restore(&serde_json::to_vec(&dangling).unwrap()).unwrap_err(),
-            IdentityError::RestoreInvariantViolated { .. }
-        ));
-    }
-
     // Finding 7: ordinal allocation must refuse at the ceiling rather than wrapping or panicking.
     #[test]
     fn binding_ordinal_allocation_refuses_at_the_ceiling() {
@@ -6258,227 +3992,6 @@ mod tests {
                 .unwrap_err(),
             IdentityError::OrdinalCeilingReached { counter: "binding" }
         );
-    }
-
-    /// MAJOR 3. Split still orphaned a reservation. `transition_binding(Restore)` validated the
-    /// binding table and nothing else, so a binding whose membership the merge had already
-    /// superseded could be restored to `active`; split's repair then looked only for
-    /// `quarantined` and left the key reserved under a dead relation, so the legitimate relink
-    /// failed with `BindingKeyReserved`.
-    ///
-    /// Both halves are fixed: the restore is refused outright, and split releases whatever
-    /// still holds a reservation. Removing either guard makes this test fail.
-    #[test]
-    fn a_split_never_orphans_a_reservation_under_a_dead_relation() {
-        let (mut register, _alice_a, _alice_b, alias_b) = merge_fixture();
-        let source_binding = register
-            .events()
-            .iter()
-            .filter_map(|event| event.binding.clone())
-            .find(|id| {
-                register
-                    .binding(id)
-                    .is_some_and(|record| record.membership_id == alias_b)
-            })
-            .unwrap();
-        let reserved_key = register.binding(&source_binding).unwrap().key.clone();
-        merge(&mut register, BTreeSet::new());
-        // After the merge the relation is superseded and its binding is quarantined but still
-        // holds the reservation, which is the point of quarantine.
-        assert_eq!(
-            register.membership(&alias_b).unwrap().state,
-            MembershipState::Superseded
-        );
-        assert_eq!(
-            register.binding(&source_binding).unwrap().state,
-            BindingState::Quarantined
-        );
-
-        // Half one: the binding cannot be walked back to `active` under a superseded relation.
-        // A binding is subordinate to its membership and can never be more alive than it.
-        assert_eq!(
-            register
-                .transition_binding(
-                    &adjudicator(),
-                    &source_binding,
-                    BindingTransition::Restore,
-                    "review-cleared",
-                )
-                .unwrap_err(),
-            IdentityError::BindingMembershipStateIllegal {
-                binding: source_binding.to_string(),
-                membership: alias_b.to_string(),
-                membership_state: "superseded",
-                transition: "restore",
-            }
-        );
-
-        // Half two: the split releases it, so the restored human can prove the key again.
-        let alice_origin = register
-            .merge_record(&case("case-merge"))
-            .unwrap()
-            .memberships
-            .iter()
-            .find(|merged| merged.origin_subject == subject("alice"))
-            .unwrap()
-            .origin_membership
-            .clone();
-        register
-            .split_merge(
-                &adjudicator(),
-                SplitAuthorization {
-                    case: case("case-split"),
-                    merge_case: case("case-merge"),
-                    assignments: BTreeMap::from([
-                        (
-                            alias_b.clone(),
-                            SplitAssignment::AssignTo {
-                                subject: subject("alias"),
-                            },
-                        ),
-                        (
-                            alice_origin,
-                            SplitAssignment::RemainsWith {
-                                subject: subject("alice"),
-                            },
-                        ),
-                    ]),
-                },
-            )
-            .unwrap();
-        assert!(
-            register
-                .binding(&source_binding)
-                .unwrap()
-                .state
-                .is_terminal(),
-            "the reattributed binding must not keep holding the reservation"
-        );
-        // The reservation is genuinely free: the key resolves as unbound and a fresh binding
-        // for it succeeds rather than refusing with BindingKeyReserved.
-        assert_eq!(
-            register.resolve(&reserved_key, &application(APP_B)),
-            Ok(ResolutionOutcome::Unbound)
-        );
-    }
-
-    /// MAJOR 4. `restore` did not re-derive handles or enforce their uniqueness, so a snapshot
-    /// could hand two memberships the same hand-crafted handle — and a handle is supposed to be
-    /// a never-reassigned per-application address.
-    #[test]
-    fn restore_re_derives_every_handle_and_refuses_a_shared_one() {
-        let mut register = register();
-        settled_person(&mut register, "alice", APP_A, "user-1");
-        settled_person(&mut register, "bob", APP_A, "user-2");
-        let snapshot = serde_json::to_value(&*register).unwrap();
-
-        // Two memberships, one handle. Serde parses this happily; only re-derivation catches it.
-        let mut shared = snapshot.clone();
-        {
-            let memberships = shared["memberships"].as_object_mut().unwrap();
-            let ids: Vec<String> = memberships.keys().cloned().collect();
-            assert_eq!(ids.len(), 2);
-            let first = memberships[&ids[0]]["handle"].clone();
-            memberships[&ids[1]]["handle"] = first;
-        }
-        assert!(matches!(
-            IdentityRegister::restore(&serde_json::to_vec(&shared).unwrap()).unwrap_err(),
-            IdentityError::RestoreInvariantViolated { .. }
-        ));
-
-        // A handle derived under a DIFFERENT derivation key is refused too: the register must
-        // be able to reproduce every handle it claims to have issued.
-        let mut foreign = snapshot.clone();
-        {
-            let memberships = foreign["memberships"].as_object_mut().unwrap();
-            let id = memberships.keys().next().unwrap().clone();
-            let real = memberships[&id]["handle"].as_str().unwrap().to_owned();
-            let forged = MembershipHandle::derive(
-                &HandleDerivationKey::new("some-other-operators-key").unwrap(),
-                &application(APP_A),
-                &MembershipId::new(&id).unwrap(),
-                0,
-            );
-            memberships[&id]["handle"] = serde_json::json!(forged.as_str());
-            for entry in foreign["issued_handles"].as_array_mut().unwrap().iter_mut() {
-                if entry.as_str() == Some(real.as_str()) {
-                    *entry = serde_json::json!(forged.as_str());
-                }
-            }
-        }
-        assert!(matches!(
-            IdentityRegister::restore(&serde_json::to_vec(&foreign).unwrap()).unwrap_err(),
-            IdentityError::RestoreInvariantViolated { .. }
-        ));
-
-        // And the issued-handle set must be exactly the set of membership handles: an extra
-        // entry means a handle was issued to no relation and could be handed out again.
-        let mut padded = snapshot;
-        padded["issued_handles"]
-            .as_array_mut()
-            .unwrap()
-            .push(serde_json::json!("0123456789abcdef0123456789abcdef"));
-        assert!(matches!(
-            IdentityRegister::restore(&serde_json::to_vec(&padded).unwrap()).unwrap_err(),
-            IdentityError::RestoreInvariantViolated { .. }
-        ));
-    }
-
-    /// MAJOR 5. `restore` admitted ceiling epochs, and `complete_recovery` then appended the
-    /// person event and flipped control to `controlled` before running `binding_epoch += 1`,
-    /// which panicked in debug and wrapped in release — a partial mutation reachable from bytes.
-    ///
-    /// Every counter is now validated at restore, and recovery pre-validates every advance it
-    /// will make before the first write and commits on a working clone.
-    #[test]
-    fn recovery_refuses_all_or_nothing_at_a_ceiling_binding_epoch() {
-        let mut register = register();
-        let membership = settled_person(&mut register, "alice", APP_A, "user-1");
-        register.begin_recovery_as(&subject("alice")).unwrap();
-
-        // A ceiling binding epoch is refused at restore outright.
-        let mut snapshot = serde_json::to_value(&*register).unwrap();
-        snapshot["memberships"][membership.as_str()]["binding_epoch"] = serde_json::json!(u64::MAX);
-        assert!(matches!(
-            IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap()).unwrap_err(),
-            IdentityError::RestoreInvariantViolated { .. }
-        ));
-
-        // One below the reserved ceiling is legitimate state, and recovery's FIRST completion
-        // consumes it to `MAX - 1`. The second relation-fencing advance would publish
-        // unrestorable `MAX`, so the whole command refuses.
-        snapshot["memberships"][membership.as_str()]["binding_epoch"] =
-            serde_json::json!(u64::MAX - 2);
-        register.register =
-            IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
-        register
-            .complete_recovery(&other_adjudicator(), &subject("alice"), AFTER_QUARANTINE)
-            .unwrap();
-        assert_eq!(
-            register.membership(&membership).unwrap().binding_epoch,
-            u64::MAX - 1
-        );
-
-        let before = serde_json::to_vec(&*register).unwrap();
-        register.begin_recovery_as(&subject("alice")).unwrap();
-        let control_before = register.person(&subject("alice")).unwrap().control;
-        let staged = serde_json::to_vec(&*register).unwrap();
-        assert_ne!(staged, before);
-        assert_eq!(
-            register
-                .complete_recovery(&other_adjudicator(), &subject("alice"), AFTER_QUARANTINE)
-                .unwrap_err(),
-            IdentityError::OrdinalCeilingReached {
-                counter: "binding-epoch"
-            }
-        );
-        // ALL of nothing: control was not flipped, no event was journalled, and the aggregate is
-        // byte-identical to the moment before the refused command.
-        assert_eq!(
-            register.person(&subject("alice")).unwrap().control,
-            control_before
-        );
-        assert_eq!(serde_json::to_vec(&*register).unwrap(), staged);
     }
 
     /// MAJOR 5, the person-epoch half: a ceiling person epoch is refused at restore, and every
@@ -6546,88 +4059,6 @@ mod tests {
         ));
     }
 
-    /// A departed relation: the membership is `terminated` and its binding `revoked`, so
-    /// neither holds a reservation and neither is reachable through `pair_reservations` or
-    /// `key_reservations`. That is exactly the shape in which a key/record identity mismatch
-    /// escapes every OTHER structural check, which is why the map-key test uses it.
-    fn departed_fixture() -> (RegisterHarness, MembershipId, BindingId) {
-        let mut register = register();
-        let record = direct_signup(&mut register, "alice", APP_A, "user-1");
-        let membership = record.membership.clone().unwrap();
-        let binding = record.binding.clone().unwrap();
-        activate_person(&mut register, "alice", &membership);
-        register
-            .leave_as(&subject("alice"), &application(APP_A))
-            .unwrap();
-        register.close_departure_as(&membership).unwrap();
-        (register, membership, binding)
-    }
-
-    /// B4, the half of it that is a real validator gap rather than the trust boundary:
-    /// `validate_invariants` iterated every keyed map by `values()` and never compared a map KEY
-    /// to the identity the record under it carries. The command methods only ever write
-    /// `map[record.id] = record`, so a snapshot that files a record under a foreign key installs
-    /// state no command could produce, and every later lookup — `persons.get(&subject)`,
-    /// `memberships.get(id)`, `bindings.get(id)`, `merges.get(&case)` — answers with a record
-    /// naming something other than what was asked for.
-    ///
-    /// Every case below is deliberately chosen so no OTHER invariant catches it: the person
-    /// mismatch keeps both subjects present, and the membership and binding mismatches use a
-    /// departed relation that holds no reservation. Deleting the key/record identity checks
-    /// makes all four of these restores succeed.
-    #[test]
-    fn restore_refuses_every_map_key_that_disagrees_with_its_record() {
-        // A person record filed under one subject while carrying another.
-        let mut register = register();
-        let _ = settled_person(&mut register, "alice", APP_A, "user-1");
-        let _ = settled_person(&mut register, "alias", APP_B, "user-2b");
-        let mut persons = serde_json::to_value(&*register).unwrap();
-        persons["persons"]["alias"]["subject"] = serde_json::json!("alice");
-        assert!(matches!(
-            IdentityRegister::restore(&serde_json::to_vec(&persons).unwrap()).unwrap_err(),
-            IdentityError::RestoreInvariantViolated { .. }
-        ));
-
-        let (departed, membership, binding) = departed_fixture();
-        let snapshot = serde_json::to_value(&*departed).unwrap();
-
-        // A membership record filed under a key that is not its own membership identifier.
-        let mut memberships = snapshot.clone();
-        let record = memberships["memberships"]
-            .as_object_mut()
-            .unwrap()
-            .remove(membership.as_str())
-            .unwrap();
-        memberships["memberships"]["mem-000000000999"] = record;
-        assert!(matches!(
-            IdentityRegister::restore(&serde_json::to_vec(&memberships).unwrap()).unwrap_err(),
-            IdentityError::RestoreInvariantViolated { .. }
-        ));
-
-        // A binding record filed under a key that is not its own binding identifier.
-        let mut bindings = snapshot;
-        let record = bindings["bindings"]
-            .as_object_mut()
-            .unwrap()
-            .remove(binding.as_str())
-            .unwrap();
-        bindings["bindings"]["bnd-000000000999"] = record;
-        assert!(matches!(
-            IdentityRegister::restore(&serde_json::to_vec(&bindings).unwrap()).unwrap_err(),
-            IdentityError::RestoreInvariantViolated { .. }
-        ));
-
-        // A merge record filed under a case identifier other than the one it names.
-        let (mut merged, _a, _b, _c) = merge_fixture();
-        merge(&mut merged, BTreeSet::new());
-        let mut merges = serde_json::to_value(&*merged).unwrap();
-        merges["merges"]["case-merge"]["case"] = serde_json::json!("case-other");
-        assert!(matches!(
-            IdentityRegister::restore(&serde_json::to_vec(&merges).unwrap()).unwrap_err(),
-            IdentityError::RestoreInvariantViolated { .. }
-        ));
-    }
-
     /// M5.1: the rejoin ordinal was the one counter advance left unchecked. `restore` admits a
     /// membership parked at `u64::MAX - 1`, so a legitimate rejoin took the successor to
     /// `u64::MAX` and the rejoin after that overflowed — a panic in debug, a wrap to a reused
@@ -6666,22 +4097,14 @@ mod tests {
 
         // The rejoin would have to allocate `u64::MAX`, so it refuses — and mutates nothing.
         let before = serde_json::to_vec(&*register).unwrap();
-        let authenticated = account_login(
-            &register,
-            APP_A,
-            "user-1",
-            ProofClass::ApplicationCredential,
-        );
         assert_eq!(
             register
-                .create_or_bind(CreateOrBindRequest {
-                    authenticated,
-                    application: application(APP_A),
-                    route: CreationRoute::DirectSignup,
-                    branch: CeremonyBranch::BindExistingPerson {
-                        subject: subject("alice"),
-                    },
-                })
+                .join_application(
+                    &provisioner(),
+                    &subject("alice"),
+                    &application(APP_A),
+                    CreationRoute::DirectSignup,
+                )
                 .unwrap_err(),
             IdentityError::OrdinalCeilingReached {
                 counter: "rejoin-ordinal"
@@ -6794,57 +4217,6 @@ mod tests {
         assert_eq!(serde_json::to_vec(&*register).unwrap(), before);
     }
 
-    #[test]
-    fn sealed_restore_round_trips_a_signed_register_snapshot() {
-        let (mut register, _a, _b, _c) = merge_fixture();
-        merge(&mut register, BTreeSet::new());
-        let restored = restore_sealed_roundtrip(&register);
-        assert_eq!(register.register, restored);
-    }
-
-    #[test]
-    fn sealed_restore_refuses_a_structurally_coherent_snapshot_with_a_bad_signature() {
-        let mut register = register();
-        settled_person(&mut register, "alice", APP_A, "user-1");
-        let (signer, verifying) = test_snapshot_authority();
-        let mut sealed = register.seal(&signer).unwrap();
-        sealed.signature_hex = "0".repeat(128);
-        assert!(matches!(
-            IdentityRegister::restore_sealed(&sealed, &verifying).unwrap_err(),
-            IdentityError::SnapshotSignatureInvalid { .. }
-        ));
-    }
-
-    #[test]
-    fn sealed_restore_refuses_a_structurally_coherent_snapshot_with_a_missing_signature() {
-        let mut register = register();
-        settled_person(&mut register, "alice", APP_A, "user-1");
-        let (signer, verifying) = test_snapshot_authority();
-        let mut sealed = register.seal(&signer).unwrap();
-        sealed.signature_hex.clear();
-        assert!(matches!(
-            IdentityRegister::restore_sealed(&sealed, &verifying).unwrap_err(),
-            IdentityError::SnapshotSignatureInvalid { .. }
-        ));
-    }
-
-    #[test]
-    fn sealed_restore_refuses_a_valid_signature_from_the_wrong_key() {
-        let mut register = register();
-        settled_person(&mut register, "alice", APP_A, "user-1");
-        let (signer, _verifying) = test_snapshot_authority();
-        let sealed = register.seal(&signer).unwrap();
-        let wrong = SnapshotVerifyingKey::from_configured_hex(&{
-            let other = SnapshotSigner::from_custody_secret([0x33_u8; 32]);
-            other.verification_key_hex()
-        })
-        .unwrap();
-        assert!(matches!(
-            IdentityRegister::restore_sealed(&sealed, &wrong).unwrap_err(),
-            IdentityError::SnapshotSignatureInvalid { .. }
-        ));
-    }
-
     /// A hand-built [`IdentityActor`] with an admin role cannot reach privileged commands:
     /// they take [`RoleCapability`], which has no public constructor. Minting through bootstrap
     /// remains the residual floor — whoever receives [`ConstitutionalBootstrap`] from
@@ -6892,41 +4264,6 @@ mod tests {
         assert_eq!(
             admin_cap.actor().role,
             IdentityActorRole::TenantAdministrator
-        );
-    }
-
-    #[test]
-    fn remediation_idten_01_existing_person_conflicting_key_creates_no_membership_or_event() {
-        let mut register = register();
-        settled_person(&mut register, "alice", APP_A, "user-alice");
-        settled_person(&mut register, "bob", APP_B, "user-bob");
-        let before = register.register.clone();
-        let error = register
-            .create_or_bind(CreateOrBindRequest {
-                authenticated: account_login(
-                    &register,
-                    APP_B,
-                    "user-bob",
-                    ProofClass::ApplicationCredential,
-                ),
-                application: application(APP_B),
-                route: CreationRoute::DirectSignup,
-                branch: CeremonyBranch::BindExistingPerson {
-                    subject: subject("alice"),
-                },
-            })
-            .unwrap_err();
-        assert_eq!(
-            error,
-            IdentityError::BindingKeyReserved {
-                key: "account|app-two|local|user-bob|v1".into()
-            }
-        );
-        assert_whole_state_eq(&register.register, &before);
-        assert!(
-            register
-                .pair_reserving_membership(&subject("alice"), &application(APP_B))
-                .is_none()
         );
     }
 
@@ -6981,47 +4318,6 @@ mod tests {
     }
 
     #[test]
-    fn remediation_idten_01_compromise_epoch_exhaustion_is_atomic_across_memberships() {
-        let mut register = register();
-        settled_person(&mut register, "alice", APP_A, "user-1");
-        let second = register
-            .create_or_bind(CreateOrBindRequest {
-                authenticated: account_login(
-                    &register,
-                    APP_B,
-                    "user-1b",
-                    ProofClass::ApplicationCredential,
-                ),
-                application: application(APP_B),
-                route: CreationRoute::DirectSignup,
-                branch: CeremonyBranch::BindExistingPerson {
-                    subject: subject("alice"),
-                },
-            })
-            .unwrap()
-            .membership
-            .unwrap();
-        register.register = restore_patched(&register, |snapshot| {
-            snapshot["memberships"][second.as_str()]["membership_epoch"] =
-                serde_json::json!(u64::MAX - 1);
-        });
-        let before = register.register.clone();
-        assert_eq!(
-            register
-                .record_compromise(&adjudicator(), &subject("alice"), "theft")
-                .unwrap_err(),
-            IdentityError::OrdinalCeilingReached {
-                counter: "membership-epoch"
-            }
-        );
-        assert_whole_state_eq(&register.register, &before);
-        assert_eq!(
-            register.person(&subject("alice")).unwrap().control,
-            ControlState::Controlled
-        );
-    }
-
-    #[test]
     fn remediation_idten_02_departing_membership_refuses_link_and_create_or_bind() {
         let mut register = register();
         let membership = settled_person(&mut register, "alice", APP_A, "user-1");
@@ -7041,23 +4337,20 @@ mod tests {
             IdentityError::InvalidMembershipTransition { .. }
         ));
         assert_whole_state_eq(&register.register, &before);
+        // A leaving relation still holds its pair: no second relation opens beside it.
         assert!(matches!(
             register
-                .create_or_bind(CreateOrBindRequest {
-                    authenticated: account_login(
-                        &register,
-                        APP_A,
-                        "user-new",
-                        ProofClass::ApplicationCredential,
-                    ),
-                    application: application(APP_A),
-                    route: CreationRoute::DirectSignup,
-                    branch: CeremonyBranch::BindExistingPerson {
-                        subject: subject("alice"),
-                    },
-                })
+                .join_application(
+                    &provisioner(),
+                    &subject("alice"),
+                    &application(APP_A),
+                    CreationRoute::DirectSignup,
+                )
                 .unwrap_err(),
-            IdentityError::InvalidMembershipTransition { .. }
+            IdentityError::PairReservationHeld {
+                state: "leaving",
+                ..
+            }
         ));
         assert_whole_state_eq(&register.register, &before);
     }
@@ -7113,6 +4406,10 @@ mod tests {
             .unwrap()
             .clone();
         leftover["bindings"][&binding_id]["state"] = serde_json::json!("active");
+        leftover["bindings"][&binding_id]
+            .as_object_mut()
+            .unwrap()
+            .remove("fenced_by");
         leftover["key_reservations"][original_key.canonical()] = serde_json::json!(binding_id);
         register.register =
             IdentityRegister::restore(&serde_json::to_vec(&leftover).unwrap()).unwrap();
@@ -7141,28 +4438,10 @@ mod tests {
         register.close_departure_as(&first).unwrap();
         let restored = restore_sealed_roundtrip(&register);
         register.register = restored;
-        let record = register
-            .create_or_bind(CreateOrBindRequest {
-                authenticated: account_login(
-                    &register,
-                    APP_A,
-                    "user-1",
-                    ProofClass::ApplicationCredential,
-                ),
-                application: application(APP_A),
-                route: CreationRoute::DirectSignup,
-                branch: CeremonyBranch::BindExistingPerson {
-                    subject: subject("alice"),
-                },
-            })
-            .unwrap();
-        let successor = record.membership.clone().unwrap();
+        let (successor, binding) = register.join_existing("alice", APP_A, "user-1").unwrap();
         assert_ne!(successor, first);
         assert_eq!(
-            register
-                .binding(&record.binding.clone().unwrap())
-                .unwrap()
-                .key,
+            register.binding(&binding).unwrap().key,
             account_key(APP_A, "user-1")
         );
         let restarted = restore_sealed_roundtrip(&register);
@@ -7381,22 +4660,7 @@ mod tests {
             } else if counter == "membership" {
                 register.register =
                     restore_patched(&register, |snapshot| patch(snapshot, &membership));
-                let authenticated = account_login(
-                    &register,
-                    APP_B,
-                    "user-1b",
-                    ProofClass::ApplicationCredential,
-                );
-                register
-                    .create_or_bind(CreateOrBindRequest {
-                        authenticated,
-                        application: application(APP_B),
-                        route: CreationRoute::DirectSignup,
-                        branch: CeremonyBranch::BindExistingPerson {
-                            subject: subject("alice"),
-                        },
-                    })
-                    .unwrap();
+                register.join_existing("alice", APP_B, "user-1b").unwrap();
                 assert_eq!(register.register.next_membership_ordinal, u64::MAX - 1);
             } else if counter == "sequence" {
                 register.register =
@@ -7417,31 +4681,6 @@ mod tests {
     }
 
     #[test]
-    fn remediation_idten_05_restore_refuses_membership_tenant_mismatch() {
-        let mut register = register();
-        let membership = settled_person(&mut register, "alice", APP_A, "user-1");
-        let (signer, verifying) = test_snapshot_authority();
-        let mut snapshot = serde_json::to_value(&*register).unwrap();
-        snapshot["memberships"][membership.as_str()]["tenant"] = serde_json::json!("tenant-two");
-        let bytes = serde_json::to_vec(&snapshot).unwrap();
-        let sealed = SealedRegisterSnapshot {
-            snapshot: bytes.clone(),
-            signature_hex: signer.sign_snapshot(&bytes),
-        };
-        let error = IdentityRegister::restore_sealed(&sealed, &verifying).unwrap_err();
-        assert!(
-            matches!(error, IdentityError::RestoreInvariantViolated { .. }),
-            "{error:?}"
-        );
-        assert!(
-            error.to_string().contains("tenant"),
-            "tenant mismatch must be named: {error}"
-        );
-        let ordinary = restore_sealed_roundtrip(&register);
-        assert_whole_state_eq(&register.register, &ordinary);
-    }
-
-    #[test]
     fn remediation_sec_risk_02_register_debug_and_sealed_snapshot_omit_the_key() {
         let secret = "operator-handle-key";
         let mut register = register();
@@ -7457,580 +4696,6 @@ mod tests {
         assert!(!format!("{signer:?}").contains(secret));
     }
 
-    // -------------------------------------------------------------------------------
-    // End-person authentication P1: provider routes, verified logins, subject capability
-    // -------------------------------------------------------------------------------
-
-    use crate::provider_verify::test_tokens as tokens;
-
-    fn tenant_one() -> TenantId {
-        TenantId::new(TENANT).unwrap()
-    }
-
-    fn with_route(register: &mut RegisterHarness, app: &str) {
-        register
-            .register_provider_route(
-                &registry(),
-                &tenant_one(),
-                tokens::route_config(app, "primary"),
-            )
-            .unwrap();
-    }
-
-    fn login_expectation() -> LoginExpectation<'static> {
-        LoginExpectation {
-            nonce: tokens::NONCE,
-            now_unix_seconds: tokens::NOW,
-            max_age_seconds: None,
-        }
-    }
-
-    /// A real login: an Ed25519-signed ID token verified against the pinned route key.
-    fn verified_login(register: &IdentityRegister, app: &str, sub: &str) -> AuthenticatedPrincipal {
-        let verified = register
-            .verify_provider_login(
-                &application(app),
-                &ProviderRouteId::new("primary").unwrap(),
-                &tokens::valid_ed_token(sub),
-                &login_expectation(),
-            )
-            .unwrap();
-        register
-            .authenticate_provider_login(verified, tokens::NOW)
-            .unwrap()
-    }
-
-    /// A fresh verified login, not yet consumed.
-    fn fresh_login(register: &IdentityRegister, app: &str, sub: &str) -> VerifiedProviderLogin {
-        register
-            .verify_provider_login(
-                &application(app),
-                &ProviderRouteId::new("primary").unwrap(),
-                &tokens::valid_ed_token(sub),
-                &login_expectation(),
-            )
-            .unwrap()
-    }
-
-    /// Alice signs up through her own verified login and is settled to an active membership.
-    fn login_settled_alice(register: &mut RegisterHarness) -> MembershipId {
-        with_route(register, APP_A);
-        let login = fresh_login(register, APP_A, "sub-alice");
-        let record = register
-            .create_or_bind_from_login(
-                login,
-                tokens::NOW,
-                CreationRoute::Oauth,
-                CeremonyBranch::CreateProvisionalPerson {
-                    subject: subject("alice"),
-                    participation_epoch: epoch("epoch-alice"),
-                },
-            )
-            .unwrap();
-        let membership = record.membership.unwrap();
-        activate_person(register, "alice", &membership);
-        membership
-    }
-
-    fn alice_cap(register: &IdentityRegister) -> SubjectCapability {
-        register
-            .subject_capability(
-                fresh_login(register, APP_A, "sub-alice"),
-                SubjectSessionClass::Ordinary,
-                tokens::NOW,
-            )
-            .unwrap()
-    }
-
-    /// The step-up transaction started a minute before [`tokens::NOW`]; the test token's
-    /// `auth_time` is `NOW - 10`.
-    const STEP_UP_STARTED: u64 = tokens::NOW - 60;
-
-    /// Step a departure capability up again with alice's account (the leave consumed its own).
-    fn step_up_departure(
-        register: &IdentityRegister,
-        departure: SubjectCapability,
-    ) -> SubjectCapability {
-        register
-            .step_up(
-                departure,
-                fresh_login(register, APP_A, "sub-alice"),
-                crate::subject::StepUpAction::Leave,
-                STEP_UP_STARTED,
-                tokens::NOW,
-            )
-            .unwrap()
-    }
-
-    /// Alice's login capability, stepped up for `action` with a fresh login (P3).
-    fn alice_stepped_up(
-        register: &IdentityRegister,
-        action: crate::subject::StepUpAction,
-    ) -> SubjectCapability {
-        register
-            .step_up(
-                alice_cap(register),
-                fresh_login(register, APP_A, "sub-alice"),
-                action,
-                STEP_UP_STARTED,
-                tokens::NOW,
-            )
-            .unwrap()
-    }
-
-    #[test]
-    fn a_tenant_administrator_registers_routes_only_for_its_own_applications() {
-        let mut register = register();
-        let before = register.events().len();
-        with_route(&mut register, APP_A);
-        let event = register.events().last().unwrap();
-        assert_eq!(register.events().len(), before + 1);
-        assert_eq!(event.actor.role, IdentityActorRole::TenantAdministrator);
-        assert!(matches!(
-            &event.kind,
-            IdentityEventKind::ProviderRouteRegistered { route, key_set_version: 1, key_ids, .. }
-                if route == "primary" && key_ids == &["ed-1".to_owned(), "rsa-1".to_owned()]
-        ));
-        // Another tenant cannot register, and an unknown application refuses identically.
-        for (tenant, app) in [("tenant-two", APP_B), (TENANT, "app-unknown")] {
-            assert!(matches!(
-                register
-                    .register_provider_route(
-                        &registry(),
-                        &TenantId::new(tenant).unwrap(),
-                        tokens::route_config(app, "primary"),
-                    )
-                    .unwrap_err(),
-                IdentityError::ProviderRouteForeignTenant { .. }
-            ));
-        }
-        assert!(matches!(
-            register
-                .rotate_provider_route_keys(
-                    &registry(),
-                    &TenantId::new("tenant-two").unwrap(),
-                    &application(APP_A),
-                    &ProviderRouteId::new("primary").unwrap(),
-                    vec![tokens::ed_pinned("ed-2", 9)],
-                )
-                .unwrap_err(),
-            IdentityError::ProviderRouteForeignTenant { .. }
-        ));
-        // Only the tenant administrator role registers trust material.
-        for cap in [provisioner(), adjudicator(), policy(), controller()] {
-            assert!(matches!(
-                register
-                    .register_provider_route(
-                        &cap,
-                        &tenant_one(),
-                        tokens::route_config(APP_B, "primary"),
-                    )
-                    .unwrap_err(),
-                IdentityError::AuthorityInsufficient { .. }
-            ));
-        }
-        // A route id is never re-registered.
-        assert!(matches!(
-            register
-                .register_provider_route(
-                    &registry(),
-                    &tenant_one(),
-                    tokens::route_config(APP_A, "primary"),
-                )
-                .unwrap_err(),
-            IdentityError::ProviderRouteConflict { .. }
-        ));
-        assert_eq!(register.events().len(), before + 1);
-    }
-
-    #[test]
-    fn provider_routes_survive_sealed_restore_and_a_foreign_tenant_route_is_refused() {
-        let mut register = register();
-        with_route(&mut register, APP_A);
-        let restored = restore_sealed_roundtrip(&register);
-        assert_whole_state_eq(&register, &restored);
-        let patched = std::panic::catch_unwind(|| {
-            restore_patched(&register, |snapshot| {
-                snapshot["provider_routes"]["app-one|primary"]["tenant"] =
-                    serde_json::json!("tenant-two");
-            })
-        });
-        assert!(
-            patched.is_err(),
-            "a route under a foreign tenant must not restore"
-        );
-        let mut snapshot = serde_json::to_value(&*register).unwrap();
-        snapshot["provider_routes"]["app-one|primary"]["keys"] = serde_json::json!([]);
-        assert!(IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap()).is_err());
-    }
-
-    #[test]
-    fn a_verified_login_creates_and_resolves_only_its_own_subject() {
-        let mut register = register();
-        let membership = login_settled_alice(&mut register);
-        let cap = alice_cap(&register);
-        assert_eq!(cap.subject(), &subject("alice"));
-        assert_eq!(cap.membership(), Some(&membership));
-        assert_eq!(cap.authenticated_at(), tokens::NOW - 10);
-        // The ceremony was journalled as the subject's own login, never as an operator.
-        let created = register
-            .events()
-            .iter()
-            .find(|event| matches!(event.kind, IdentityEventKind::PersonCreated))
-            .unwrap();
-        assert_eq!(created.actor.role, IdentityActorRole::SubjectController);
-        assert!(
-            created
-                .actor
-                .actor_ref
-                .as_str()
-                .starts_with("subject-login-")
-                && !created.actor.actor_ref.as_str().contains("alice")
-        );
-        // A login of another provider subject resolves no session at all.
-        let stranger = fresh_login(&register, APP_A, "sub-stranger");
-        assert!(matches!(
-            register
-                .subject_capability(stranger, SubjectSessionClass::Ordinary, tokens::NOW)
-                .unwrap_err(),
-            IdentityError::SubjectCapabilityRefused { .. }
-        ));
-    }
-
-    #[test]
-    fn a_subject_capability_refuses_every_subject_command_on_another_person() {
-        let mut register = register();
-        login_settled_alice(&mut register);
-        let bob_membership = settled_person(&mut register, "bob", APP_A, "user-bob");
-        let bob_binding = register
-            .bindings
-            .values()
-            .find(|binding| binding.membership_id == bob_membership)
-            .unwrap()
-            .binding_id
-            .clone();
-        let cap = alice_cap(&register);
-        let before = register.register.clone();
-        let link_principal = account_login(
-            &register,
-            APP_A,
-            "user-x",
-            ProofClass::ApplicationCredential,
-        );
-        let refusals = [
-            register
-                .leave_application(&cap, &subject("bob"), &application(APP_A))
-                .map(|_| ()),
-            register.close_departure(&cap, &bob_membership),
-            register
-                .link_binding(&cap, &subject("bob"), &application(APP_A), &link_principal)
-                .map(|_| ()),
-            register.unlink_binding(&cap, &bob_binding),
-            register.begin_recovery(&cap, &subject("bob"), RECOVERY_BEGUN_AT),
-        ];
-        for refusal in refusals {
-            assert!(
-                matches!(refusal, Err(IdentityError::SubjectMismatch { .. })),
-                "{refusal:?}"
-            );
-        }
-        assert_whole_state_eq(&before, &register);
-    }
-
-    #[test]
-    fn a_subject_capability_is_refused_once_its_epochs_move() {
-        let mut register = register();
-        let membership = login_settled_alice(&mut register);
-        let stale = alice_cap(&register);
-        register
-            .transition_membership(
-                &policy(),
-                &membership,
-                MembershipTransition::Restrict,
-                "policy",
-            )
-            .unwrap();
-        assert!(matches!(
-            register
-                .leave_application(&stale, &subject("alice"), &application(APP_A))
-                .unwrap_err(),
-            IdentityError::SubjectMismatch {
-                reason: "the membership epoch moved since the capability was minted",
-                ..
-            }
-        ));
-        // A fresh login after the change still works: restricted admits an ordinary session.
-        let fresh = alice_stepped_up(&register, crate::subject::StepUpAction::Leave);
-        register
-            .leave_application(&fresh, &subject("alice"), &application(APP_A))
-            .unwrap();
-    }
-
-    #[test]
-    fn only_a_verified_login_mints_a_subject_capability_and_never_a_privileged_class() {
-        // The mint takes a consumed `VerifiedProviderLogin`, so an application-local account
-        // principal cannot even be presented: that refusal is enforced by the type.
-        let mut register = register();
-        let membership = login_settled_alice(&mut register);
-        for class in [
-            SubjectSessionClass::Departure,
-            SubjectSessionClass::RightsRecovery,
-        ] {
-            assert!(
-                register
-                    .subject_capability(
-                        fresh_login(&register, APP_A, "sub-alice"),
-                        class,
-                        tokens::NOW
-                    )
-                    .is_err()
-            );
-        }
-        // A compromised person's quarantined binding resolves no ordinary session.
-        register
-            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
-            .unwrap();
-        assert!(
-            register
-                .subject_capability(
-                    fresh_login(&register, APP_A, "sub-alice"),
-                    SubjectSessionClass::Ordinary,
-                    tokens::NOW
-                )
-                .is_err()
-        );
-        assert_eq!(
-            register.membership(&membership).unwrap().state,
-            MembershipState::Suspended
-        );
-    }
-
-    #[test]
-    fn a_verified_login_goes_stale_with_its_route_and_with_age() {
-        let mut register = register();
-        login_settled_alice(&mut register);
-        let route = ProviderRouteId::new("primary").unwrap();
-        let mint = |register: &IdentityRegister, login, now| {
-            register.subject_capability(login, SubjectSessionClass::Ordinary, now)
-        };
-        // Age: usable up to MAX_LOGIN_AGE_SECONDS after verification, never after, and never
-        // from a verification clock ahead of the mint clock.
-        let max = crate::provider_verify::MAX_LOGIN_AGE_SECONDS;
-        assert!(
-            mint(
-                &register,
-                fresh_login(&register, APP_A, "sub-alice"),
-                tokens::NOW + max
-            )
-            .is_ok()
-        );
-        for now in [
-            tokens::NOW + max + 1,
-            tokens::NOW - crate::provider_verify::CLOCK_SKEW_SECONDS - 1,
-        ] {
-            assert_eq!(
-                mint(&register, fresh_login(&register, APP_A, "sub-alice"), now).unwrap_err(),
-                IdentityError::ProviderLoginRefused {
-                    reason: "login-stale"
-                }
-            );
-            assert!(
-                register
-                    .authenticate_provider_login(fresh_login(&register, APP_A, "sub-alice"), now)
-                    .is_err()
-            );
-        }
-        // Rotation after verification invalidates the login at mint.
-        let before_rotation = fresh_login(&register, APP_A, "sub-alice");
-        register
-            .rotate_provider_route_keys(
-                &registry(),
-                &tenant_one(),
-                &application(APP_A),
-                &route,
-                vec![tokens::ed_pinned("ed-1", 7), tokens::ed_pinned("ed-2", 9)],
-            )
-            .unwrap();
-        assert_eq!(
-            mint(&register, before_rotation, tokens::NOW).unwrap_err(),
-            IdentityError::ProviderLoginRefused {
-                reason: "route-changed"
-            }
-        );
-        // Withdrawal after verification invalidates it too.
-        let before_withdrawal = fresh_login(&register, APP_A, "sub-alice");
-        register
-            .withdraw_provider_route(&registry(), &tenant_one(), &application(APP_A), &route)
-            .unwrap();
-        assert_eq!(
-            mint(&register, before_withdrawal, tokens::NOW).unwrap_err(),
-            IdentityError::ProviderLoginRefused {
-                reason: "route-changed"
-            }
-        );
-    }
-
-    #[test]
-    fn no_capability_binds_a_principal_into_another_applications_membership() {
-        // Review finding (MAJOR): a capability minted through application A's route must not
-        // bind or link a principal into the same person's application-B membership.
-        let mut register = register();
-        login_settled_alice(&mut register);
-        with_route(&mut register, APP_B);
-        let cap_via_a = alice_cap(&register);
-        // Alice also holds a provisioned application-B membership.
-        register
-            .join_application(
-                &provisioner(),
-                &subject("alice"),
-                &application(APP_B),
-                CreationRoute::DirectSignup,
-            )
-            .unwrap();
-        let before = register.register.clone();
-        // Linking into B with A's capability refuses: the relation is A's membership.
-        let foreign = fresh_login(&register, APP_B, "sub-mallory");
-        assert!(matches!(
-            register
-                .link_binding_from_login(&cap_via_a, &subject("alice"), foreign, tokens::NOW)
-                .unwrap_err(),
-            IdentityError::SubjectMismatch {
-                reason: "the capability names a different membership",
-                ..
-            }
-        ));
-        // No create-or-bind entry accepts BindExistingPerson: not a verified login ...
-        let foreign = fresh_login(&register, APP_B, "sub-mallory");
-        assert!(matches!(
-            register
-                .create_or_bind_from_login(
-                    foreign,
-                    tokens::NOW,
-                    CreationRoute::Oauth,
-                    CeremonyBranch::BindExistingPerson {
-                        subject: subject("alice"),
-                    },
-                )
-                .unwrap_err(),
-            IdentityError::SubjectMismatch { .. }
-        ));
-        // ... nor operator provisioning.
-        assert!(matches!(
-            register
-                .register
-                .create_or_bind(
-                    &provisioner(),
-                    CreateOrBindRequest {
-                        authenticated: account_login(
-                            &register,
-                            APP_B,
-                            "user-mallory",
-                            ProofClass::ApplicationCredential
-                        ),
-                        application: application(APP_B),
-                        route: CreationRoute::DirectSignup,
-                        branch: CeremonyBranch::BindExistingPerson {
-                            subject: subject("alice"),
-                        },
-                    },
-                )
-                .unwrap_err(),
-            IdentityError::AuthorityInsufficient { .. }
-        ));
-        assert_whole_state_eq(&before, &register);
-        // The foreign principal stays unbound: it resolves no session for alice.
-        assert!(
-            register
-                .subject_capability(
-                    fresh_login(&register, APP_B, "sub-mallory"),
-                    SubjectSessionClass::Ordinary,
-                    tokens::NOW
-                )
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn a_login_verified_before_rotation_or_withdrawal_no_longer_authenticates() {
-        let mut register = register();
-        with_route(&mut register, APP_A);
-        let route = ProviderRouteId::new("primary").unwrap();
-        let verify = |register: &IdentityRegister| {
-            register
-                .verify_provider_login(
-                    &application(APP_A),
-                    &route,
-                    &tokens::valid_ed_token("sub-alice"),
-                    &login_expectation(),
-                )
-                .unwrap()
-        };
-        let before_rotation = verify(&register);
-        register
-            .rotate_provider_route_keys(
-                &registry(),
-                &tenant_one(),
-                &application(APP_A),
-                &route,
-                vec![tokens::ed_pinned("ed-1", 7), tokens::ed_pinned("ed-2", 9)],
-            )
-            .unwrap();
-        assert_eq!(
-            register
-                .authenticate_provider_login(before_rotation, tokens::NOW)
-                .unwrap_err(),
-            IdentityError::ProviderLoginRefused {
-                reason: "route-changed"
-            }
-        );
-        let after_rotation = verify(&register);
-        register
-            .withdraw_provider_route(&registry(), &tenant_one(), &application(APP_A), &route)
-            .unwrap();
-        assert!(
-            register
-                .authenticate_provider_login(after_rotation, tokens::NOW)
-                .is_err()
-        );
-        assert_eq!(
-            register
-                .verify_provider_login(
-                    &application(APP_A),
-                    &route,
-                    &tokens::valid_ed_token("sub-alice"),
-                    &login_expectation(),
-                )
-                .unwrap_err(),
-            IdentityError::ProviderLoginRefused {
-                reason: "route-withdrawn"
-            }
-        );
-    }
-
-    #[test]
-    fn only_the_departing_subject_closes_its_departure() {
-        let mut register = register();
-        let membership = login_settled_alice(&mut register);
-        let cap = alice_stepped_up(&register, crate::subject::StepUpAction::Leave);
-        register
-            .leave_application(&cap, &subject("alice"), &application(APP_A))
-            .unwrap();
-        // The ordinary capability cannot close; it must first degrade to the departure class.
-        assert!(matches!(
-            register.close_departure(&cap, &membership).unwrap_err(),
-            IdentityError::SubjectMismatch { .. }
-        ));
-        let departure = register.departure_capability(cap).unwrap();
-        assert_eq!(departure.class(), SubjectSessionClass::Departure);
-        // The leave consumed its step-up; the departure steps up again to close.
-        let departure = step_up_departure(&register, departure);
-        register.close_departure(&departure, &membership).unwrap();
-        assert_eq!(
-            register.membership(&membership).unwrap().state,
-            MembershipState::Terminated
-        );
-    }
-
     #[test]
     fn provisioning_is_limited_to_creating_a_provisional_person_and_refusals() {
         let mut register = register();
@@ -8041,33 +4706,27 @@ mod tests {
             "user-2",
             ProofClass::ApplicationCredential,
         );
-        for branch in [
-            CeremonyBranch::BindExistingPerson {
-                subject: subject("alice"),
-            },
-            CeremonyBranch::QuarantinePossibleDuplicate {
-                subject: subject("carol"),
-                participation_epoch: epoch("epoch-carol"),
-                case: case("case-carol"),
-                decision: DuplicateRiskDecision::SuspectedDuplicate,
-            },
-        ] {
-            assert!(matches!(
-                register
-                    .register
-                    .create_or_bind(
-                        &provisioner(),
-                        CreateOrBindRequest {
-                            authenticated: account.clone(),
-                            application: application(APP_B),
-                            route: CreationRoute::DirectSignup,
-                            branch,
+        // Quarantining a possible duplicate is an adjudication, never provisioning.
+        assert!(matches!(
+            register
+                .register
+                .create_or_bind(
+                    &provisioner(),
+                    CreateOrBindRequest {
+                        authenticated: account,
+                        application: application(APP_B),
+                        route: CreationRoute::DirectSignup,
+                        branch: CeremonyBranch::QuarantinePossibleDuplicate {
+                            subject: subject("carol"),
+                            participation_epoch: epoch("epoch-carol"),
+                            case: case("case-carol"),
+                            decision: DuplicateRiskDecision::SuspectedDuplicate,
                         },
-                    )
-                    .unwrap_err(),
-                IdentityError::AuthorityInsufficient { .. }
-            ));
-        }
+                    },
+                )
+                .unwrap_err(),
+            IdentityError::AuthorityInsufficient { .. }
+        ));
         // Provisioning can never leave, close, link, unlink or begin recovery: those take a
         // subject capability, and the bootstrap cannot mint the role inside one.
         assert!(
@@ -8093,1417 +4752,23 @@ mod tests {
     }
 
     #[test]
-    fn login_entries_refuse_a_stale_withdrawn_or_rotated_login() {
-        // Review finding: a login-derived principal must not outlive its route or age at
-        // either create-or-bind or link. Both now consume a verified login and recheck it.
+    fn the_retained_journal_keeps_exactly_the_newest_events_in_order() {
         let mut register = register();
-        login_settled_alice(&mut register);
-        let route = ProviderRouteId::new("primary").unwrap();
-        let create = |register: &mut RegisterHarness, login, now| {
-            register.create_or_bind_from_login(
-                login,
-                now,
-                CreationRoute::Oauth,
-                CeremonyBranch::CreateProvisionalPerson {
-                    subject: subject("carol"),
-                    participation_epoch: epoch("epoch-carol"),
-                },
-            )
-        };
-        let link = |register: &mut RegisterHarness, login, now| {
-            let cap = alice_stepped_up(register, crate::subject::StepUpAction::Link);
-            register.link_binding_from_login(&cap, &subject("alice"), login, now)
-        };
-        let stale_now = tokens::NOW + crate::provider_verify::MAX_LOGIN_AGE_SECONDS + 1;
-        let stale = || IdentityError::ProviderLoginRefused {
-            reason: "login-stale",
-        };
-        let before = register.register.clone();
-        let login = fresh_login(&register, APP_A, "sub-carol");
-        assert_eq!(
-            create(&mut register, login, stale_now).unwrap_err(),
-            stale()
-        );
-        let login = fresh_login(&register, APP_A, "sub-second");
-        assert_eq!(link(&mut register, login, stale_now).unwrap_err(), stale());
-        assert_whole_state_eq(&before, &register);
-        // A login-derived principal cannot reach the account-principal link entry at all.
-        let principal = verified_login(&register, APP_A, "sub-second");
-        let cap = alice_cap(&register);
-        assert!(matches!(
-            register
-                .link_binding(&cap, &subject("alice"), &application(APP_A), &principal)
-                .unwrap_err(),
-            IdentityError::SubjectMismatch { .. }
-        ));
-        // Rotation after verification refuses both entries.
-        let create_login = fresh_login(&register, APP_A, "sub-carol");
-        let link_login = fresh_login(&register, APP_A, "sub-second");
-        register
-            .rotate_provider_route_keys(
-                &registry(),
-                &tenant_one(),
-                &application(APP_A),
-                &route,
-                vec![tokens::ed_pinned("ed-1", 7), tokens::ed_pinned("ed-2", 9)],
-            )
-            .unwrap();
-        let changed = || IdentityError::ProviderLoginRefused {
-            reason: "route-changed",
-        };
-        assert_eq!(
-            create(&mut register, create_login, tokens::NOW).unwrap_err(),
-            changed()
-        );
-        assert_eq!(
-            link(&mut register, link_login, tokens::NOW).unwrap_err(),
-            changed()
-        );
-        // A current login still links, then withdrawal refuses both entries.
-        let current = fresh_login(&register, APP_A, "sub-second");
-        link(&mut register, current, tokens::NOW).unwrap();
-        let create_login = fresh_login(&register, APP_A, "sub-carol");
-        let link_login = fresh_login(&register, APP_A, "sub-third");
-        register
-            .withdraw_provider_route(&registry(), &tenant_one(), &application(APP_A), &route)
-            .unwrap();
-        assert_eq!(
-            create(&mut register, create_login, tokens::NOW).unwrap_err(),
-            changed()
-        );
-        // A login capability can no longer be minted through the withdrawn route, so the
-        // link check presents a test-support capability for alice's own membership.
-        let cap = SubjectActs::cap_for(
-            &register.register,
-            &subject("alice"),
-            Some(&application(APP_A)),
-            SubjectSessionClass::Ordinary,
-        );
-        assert!(matches!(
-            register
-                .link_binding_from_login(&cap, &subject("alice"), link_login, tokens::NOW)
-                .unwrap_err(),
-            IdentityError::ProviderLoginRefused {
-                reason: "route-changed"
-            }
-        ));
-        assert!(register.person(&subject("carol")).is_none());
-    }
-
-    // -------------------------------------------------------------------------------
-    // End-person authentication P2: invitations and durable session anchors
-    // -------------------------------------------------------------------------------
-
-    impl RegisterHarness {
-        /// Verify a fresh login, then redeem with it (two steps: the borrow checker cannot
-        /// verify against the register while redeeming into it).
-        fn redeem_with(
-            &mut self,
-            invitation: &str,
-            app: &str,
-            sub: &str,
-            now: u64,
-        ) -> Result<crate::invitation::InvitationRedemption, IdentityError> {
-            let login = fresh_login(&self.register, app, sub);
-            self.register.redeem_invitation(invitation, login, now)
+        flood_journal(&mut register, MAX_RETAINED_IDENTITY_EVENTS + 7);
+        let events = register.events();
+        assert_eq!(events.len(), MAX_RETAINED_IDENTITY_EVENTS);
+        let newest = register.next_sequence - 1;
+        assert_eq!(events.back().unwrap().sequence, newest);
+        let oldest = newest + 1 - MAX_RETAINED_IDENTITY_EVENTS as u64;
+        for (offset, event) in events.iter().enumerate() {
+            assert_eq!(event.sequence, oldest + offset as u64);
         }
-    }
-
-    fn secret(byte: u8) -> crate::invitation::InvitationSecret {
-        crate::invitation::InvitationSecret::from_csprng_bytes([byte; 32])
-    }
-
-    /// Bob is provisioned (account login only) in APP_A, with a route for APP_A.
-    fn provisioned_bob(register: &mut RegisterHarness) -> MembershipId {
-        with_route(register, APP_A);
-        settled_person(register, "bob", APP_A, "user-bob")
-    }
-
-    #[test]
-    fn an_invitation_links_a_fresh_login_into_exactly_its_membership_once() {
-        let mut register = register();
-        let membership = provisioned_bob(&mut register);
-        let invitation = secret(1);
-        let expires = register
-            .issue_invitation(&provisioner(), &membership, &invitation, tokens::NOW)
-            .unwrap();
-        assert_eq!(
-            expires,
-            tokens::NOW + crate::invitation::INVITATION_TTL_SECONDS
-        );
-        // Before redemption bob's IdP login resolves no session.
-        assert!(
-            register
-                .subject_capability(
-                    fresh_login(&register, APP_A, "sub-bob"),
-                    SubjectSessionClass::Ordinary,
-                    tokens::NOW
-                )
-                .is_err()
-        );
-        let redeemed = register
-            .redeem_with(&invitation.expose_once(), APP_A, "sub-bob", tokens::NOW)
-            .unwrap();
-        assert_eq!(redeemed.membership, membership);
-        let binding = register.binding(&redeemed.binding).unwrap();
-        assert_eq!(binding.membership_id, membership);
-        assert_eq!(binding.proof_class, ProofClass::InvitationRedemption);
-        // Now the same IdP subject logs in as bob.
-        let cap = register
-            .subject_capability(
-                fresh_login(&register, APP_A, "sub-bob"),
-                SubjectSessionClass::Ordinary,
-                tokens::NOW,
-            )
-            .unwrap();
-        assert_eq!(cap.subject(), &subject("bob"));
-        // Single use: a second redemption refuses without effect.
-        let before = register.register.clone();
-        assert_eq!(
-            register
-                .redeem_with(&invitation.expose_once(), APP_A, "sub-other", tokens::NOW)
-                .unwrap_err(),
-            IdentityError::InvitationRefused {
-                reason: "the invitation is not redeemable"
-            }
-        );
-        assert_whole_state_eq(&before, &register);
-        // The journal never carries the secret or its verifier.
-        let journal = serde_json::to_string(register.events()).unwrap();
-        assert!(!journal.contains(&invitation.expose_once()[5..]));
-        assert!(!journal.contains(&invitation.verifier()));
-    }
-
-    #[test]
-    fn an_invitation_refuses_when_expired_replaced_foreign_or_stale_without_effect() {
-        let mut register = register();
-        let membership = provisioned_bob(&mut register);
-        with_route(&mut register, APP_B);
-        let unusable = IdentityError::InvitationRefused {
-            reason: "the invitation is not redeemable",
-        };
-        // Expired.
-        let old = secret(2);
-        register
-            .issue_invitation(
-                &provisioner(),
-                &membership,
-                &old,
-                tokens::NOW - crate::invitation::INVITATION_TTL_SECONDS,
-            )
-            .unwrap();
-        let before = register.register.clone();
-        assert_eq!(
-            register
-                .redeem_with(&old.expose_once(), APP_A, "sub-bob", tokens::NOW)
-                .unwrap_err(),
-            unusable
-        );
-        assert_whole_state_eq(&before, &register);
-        // Replaced: a newer issue invalidates the older one.
-        let first = secret(3);
-        let second = secret(4);
-        register
-            .issue_invitation(&provisioner(), &membership, &first, tokens::NOW)
-            .unwrap();
-        register
-            .issue_invitation(&provisioner(), &membership, &second, tokens::NOW)
-            .unwrap();
-        assert_eq!(
-            register
-                .redeem_with(&first.expose_once(), APP_A, "sub-bob", tokens::NOW)
-                .unwrap_err(),
-            unusable
-        );
-        // Foreign: a login for another application cannot redeem this membership's invitation.
-        assert_eq!(
-            register
-                .redeem_with(&second.expose_once(), APP_B, "sub-bob", tokens::NOW)
-                .unwrap_err(),
-            unusable
-        );
-        // Stale login.
-        assert!(matches!(
-            register
-                .redeem_with(
-                    &second.expose_once(),
-                    APP_A,
-                    "sub-bob",
-                    tokens::NOW + crate::provider_verify::MAX_LOGIN_AGE_SECONDS + 1
-                )
-                .unwrap_err(),
-            IdentityError::ProviderLoginRefused { .. }
-        ));
-        // Garbage never parses.
-        assert_eq!(
-            register
-                .redeem_with("inv1_nope", APP_A, "sub-bob", tokens::NOW)
-                .unwrap_err(),
-            unusable
-        );
-        // The surviving invitation still works after all of that.
-        register
-            .redeem_with(&second.expose_once(), APP_A, "sub-bob", tokens::NOW)
-            .unwrap();
-        // Only provisioning issues invitations.
-        for cap in [adjudicator(), registry(), controller()] {
-            assert!(matches!(
-                register
-                    .issue_invitation(&cap, &membership, &secret(5), tokens::NOW)
-                    .unwrap_err(),
-                IdentityError::AuthorityInsufficient { .. }
-            ));
-        }
-    }
-
-    #[test]
-    fn an_invitation_cannot_bind_a_principal_already_bound_elsewhere() {
-        let mut register = register();
-        login_settled_alice(&mut register);
-        let bob = settled_person(&mut register, "bob", APP_A, "user-bob");
-        let invitation = secret(6);
-        register
-            .issue_invitation(&provisioner(), &bob, &invitation, tokens::NOW)
-            .unwrap();
-        let before = register.register.clone();
-        // Alice's IdP subject is already bound to alice: redeeming bob's invitation with it
-        // refuses and reveals nothing about alice.
-        let refused = register
-            .redeem_with(&invitation.expose_once(), APP_A, "sub-alice", tokens::NOW)
-            .unwrap_err();
-        assert!(
-            matches!(refused, IdentityError::BindingKeyReserved { .. }),
-            "{refused:?}"
-        );
-        assert!(!refused.to_string().contains("alice"));
-        assert_whole_state_eq(&before, &register);
-    }
-
-    #[test]
-    fn invitations_survive_sealed_restore_and_a_dangling_one_is_refused() {
-        let mut register = register();
-        let membership = provisioned_bob(&mut register);
-        register
-            .issue_invitation(&provisioner(), &membership, &secret(7), tokens::NOW)
-            .unwrap();
+        // One more fact drops exactly the oldest one.
+        flood_journal(&mut register, 1);
+        assert_eq!(register.events().len(), MAX_RETAINED_IDENTITY_EVENTS);
+        assert_eq!(register.events().front().unwrap().sequence, oldest + 1);
+        // The trimmed journal is an ordinary sealed state.
         let restored = restore_sealed_roundtrip(&register);
         assert_whole_state_eq(&register, &restored);
-        assert!(restored.has_outstanding_invitation(&membership, tokens::NOW));
-        let mut snapshot = serde_json::to_value(&*register).unwrap();
-        let invitations = snapshot["invitations"].as_object_mut().unwrap();
-        let (verifier, record) = invitations
-            .iter()
-            .next()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .unwrap();
-        let mut dangling = record.clone();
-        dangling["membership"] = serde_json::json!("membership-nowhere");
-        invitations.insert(verifier, dangling);
-        assert!(IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap()).is_err());
-    }
-
-    #[test]
-    fn a_session_anchor_rederives_its_capability_until_anything_it_binds_moves() {
-        let mut register = register();
-        let membership = login_settled_alice(&mut register);
-        let anchor = register.session_anchor(&alice_cap(&register)).unwrap();
-        let round_trip: SubjectSessionAnchor =
-            serde_json::from_value(serde_json::to_value(&anchor).unwrap()).unwrap();
-        let cap = register.capability_from_anchor(&round_trip).unwrap();
-        assert_eq!(cap.subject(), &subject("alice"));
-        assert_eq!(cap.membership(), Some(&membership));
-        // Tampering with any field, or the tag, refuses.
-        let stale = IdentityError::SubjectCapabilityRefused {
-            reason: "session-stale",
-        };
-        let mut forged = anchor.clone();
-        forged.subject = subject("bob");
-        assert_eq!(register.capability_from_anchor(&forged).unwrap_err(), stale);
-        let mut forged = anchor.clone();
-        forged.person_epoch += 1;
-        assert_eq!(register.capability_from_anchor(&forged).unwrap_err(), stale);
-        let mut forged = anchor.clone();
-        forged.tag = "00".repeat(32);
-        assert_eq!(register.capability_from_anchor(&forged).unwrap_err(), stale);
-        // A membership epoch change revokes the session's authority.
-        register
-            .transition_membership(
-                &policy(),
-                &membership,
-                MembershipTransition::Restrict,
-                "policy",
-            )
-            .unwrap();
-        assert_eq!(register.capability_from_anchor(&anchor).unwrap_err(), stale);
-    }
-
-    #[test]
-    fn a_session_anchor_is_refused_after_compromise_or_unlink() {
-        let mut register = register();
-        login_settled_alice(&mut register);
-        let anchor = register.session_anchor(&alice_cap(&register)).unwrap();
-        let mut compromised = register.register.clone();
-        compromised
-            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
-            .unwrap();
-        assert!(compromised.capability_from_anchor(&anchor).is_err());
-        let binding = anchor.binding.clone().unwrap();
-        register.unlink_as(&binding).unwrap();
-        assert!(register.capability_from_anchor(&anchor).is_err());
-        // A test-support capability without a binding cannot anchor a session.
-        let unbound = register.cap_for(&subject("alice"), None, SubjectSessionClass::Ordinary);
-        assert!(register.session_anchor(&unbound).is_err());
-    }
-
-    // -------------------------------------------------------------------------------
-    // End-person authentication P3: step-up, departure, link/unlink, rights, self-view
-    // -------------------------------------------------------------------------------
-
-    use crate::subject::{StepUp, StepUpAction, StepUpProof};
-
-    /// A login of `sub` through APP_A's route whose claims `change` adjusts.
-    fn login_with(
-        register: &IdentityRegister,
-        sub: &str,
-        change: impl FnOnce(&mut serde_json::Value),
-    ) -> VerifiedProviderLogin {
-        let mut claims = tokens::claims(sub);
-        change(&mut claims);
-        register
-            .verify_provider_login(
-                &application(APP_A),
-                &ProviderRouteId::new("primary").unwrap(),
-                &tokens::ed_token(&tokens::ed_header(tokens::ED_KID), &claims, 7),
-                &login_expectation(),
-            )
-            .unwrap()
-    }
-
-    /// A second person who signs up through APP_A's (already registered) route.
-    fn login_settled(register: &mut RegisterHarness, who: &str, sub: &str) -> MembershipId {
-        let login = fresh_login(register, APP_A, sub);
-        let record = register
-            .create_or_bind_from_login(
-                login,
-                tokens::NOW,
-                CreationRoute::Oauth,
-                CeremonyBranch::CreateProvisionalPerson {
-                    subject: subject(who),
-                    participation_epoch: epoch(&format!("epoch-{who}")),
-                },
-            )
-            .unwrap();
-        let membership = record.membership.unwrap();
-        activate_person(register, who, &membership);
-        membership
-    }
-
-    fn step_up_required(action: &'static str) -> IdentityError {
-        IdentityError::SubjectStepUpRequired { action }
-    }
-
-    fn alice_binding(register: &IdentityRegister, membership: &MembershipId) -> BindingId {
-        register
-            .bindings
-            .values()
-            .find(|binding| {
-                &binding.membership_id == membership && binding.state == BindingState::Active
-            })
-            .unwrap()
-            .binding_id
-            .clone()
-    }
-
-    #[test]
-    fn every_subject_action_needs_a_fresh_step_up_for_exactly_that_action() {
-        let mut register = register();
-        let membership = login_settled_alice(&mut register);
-        let binding = alice_binding(&register, &membership);
-        let before = register.register.clone();
-        let plain = alice_cap(&register);
-        assert!(!plain.stepped_up_for(StepUpAction::Leave));
-        assert_eq!(
-            register
-                .leave_application(&plain, &subject("alice"), &application(APP_A))
-                .unwrap_err(),
-            step_up_required("leave")
-        );
-        let second = fresh_login(&register, APP_A, "sub-alice-second");
-        assert_eq!(
-            register
-                .link_binding_from_login(&plain, &subject("alice"), second, tokens::NOW)
-                .unwrap_err(),
-            step_up_required("link")
-        );
-        assert_eq!(
-            register.unlink_binding(&plain, &binding).unwrap_err(),
-            step_up_required("unlink")
-        );
-        // A step-up for one action never satisfies another.
-        let for_link = alice_stepped_up(&register, StepUpAction::Link);
-        assert_eq!(
-            register
-                .leave_application(&for_link, &subject("alice"), &application(APP_A))
-                .unwrap_err(),
-            step_up_required("leave")
-        );
-        assert_eq!(
-            register.unlink_binding(&for_link, &binding).unwrap_err(),
-            step_up_required("unlink")
-        );
-        let for_unlink = alice_stepped_up(&register, StepUpAction::Unlink);
-        let second = fresh_login(&register, APP_A, "sub-alice-second");
-        assert_eq!(
-            register
-                .link_binding_from_login(&for_unlink, &subject("alice"), second, tokens::NOW)
-                .unwrap_err(),
-            step_up_required("link")
-        );
-        assert_whole_state_eq(&before, &register);
-        // The leave step-up leaves and, carried into the departure class, closes.
-        let for_leave = alice_stepped_up(&register, StepUpAction::Leave);
-        register
-            .leave_application(&for_leave, &subject("alice"), &application(APP_A))
-            .unwrap();
-        // Single use: the leave consumed its step-up, so the departure must step up again.
-        let departure = register.departure_capability(for_leave).unwrap();
-        assert!(!departure.stepped_up_for(StepUpAction::Leave));
-        assert_eq!(
-            register
-                .close_departure(&departure, &membership)
-                .unwrap_err(),
-            step_up_required("leave")
-        );
-        let mut departure = step_up_departure(&register, departure);
-        let fresh = departure.step_up;
-        departure.step_up = StepUpProof::Fresh(StepUp {
-            action: StepUpAction::Link,
-            authenticated_at: tokens::NOW - 10,
-        });
-        assert_eq!(
-            register
-                .close_departure(&departure, &membership)
-                .unwrap_err(),
-            step_up_required("leave")
-        );
-        departure.step_up = fresh;
-        register.close_departure(&departure, &membership).unwrap();
-        assert_eq!(
-            register.membership(&membership).unwrap().state,
-            MembershipState::Terminated
-        );
-    }
-
-    #[test]
-    fn a_step_up_needs_a_present_fresh_auth_time_after_its_start_from_the_same_account() {
-        let mut register = register();
-        let membership = login_settled_alice(&mut register);
-        login_settled(&mut register, "bob", "sub-bob");
-        let step_up = |register: &IdentityRegister, login, started_at, now| {
-            register.step_up(
-                alice_cap(register),
-                login,
-                StepUpAction::Leave,
-                started_at,
-                now,
-            )
-        };
-        // No auth_time: an iat fallback never proves a step-up.
-        let login = login_with(&register, "sub-alice", |claims| {
-            claims.as_object_mut().unwrap().remove("auth_time");
-        });
-        assert_eq!(
-            step_up(&register, login, STEP_UP_STARTED, tokens::NOW).unwrap_err(),
-            step_up_required("leave")
-        );
-        // An authentication from before the step-up started (beyond skew): a silent SSO.
-        let login = login_with(&register, "sub-alice", |claims| {
-            claims["auth_time"] =
-                serde_json::json!(STEP_UP_STARTED - crate::provider_verify::CLOCK_SKEW_SECONDS - 1);
-        });
-        assert_eq!(
-            step_up(&register, login, STEP_UP_STARTED, tokens::NOW).unwrap_err(),
-            step_up_required("leave")
-        );
-        // Older than the step-up window at use.
-        let login = fresh_login(&register, APP_A, "sub-alice");
-        let late = tokens::NOW - 10 + crate::subject::STEP_UP_MAX_AGE_SECONDS + 1;
-        assert_eq!(
-            step_up(&register, login, STEP_UP_STARTED, late).unwrap_err(),
-            step_up_required("leave")
-        );
-        // Another person's fresh login, an unbound principal, and another application's
-        // route never step up alice's session.
-        let refused = IdentityError::SubjectCapabilityRefused {
-            reason: "step-up-refused",
-        };
-        for sub in ["sub-bob", "sub-nobody"] {
-            let login = fresh_login(&register, APP_A, sub);
-            assert_eq!(
-                step_up(&register, login, STEP_UP_STARTED, tokens::NOW).unwrap_err(),
-                refused
-            );
-        }
-        with_route(&mut register, APP_B);
-        let login = fresh_login(&register, APP_B, "sub-alice");
-        assert_eq!(
-            step_up(&register, login, STEP_UP_STARTED, tokens::NOW).unwrap_err(),
-            refused
-        );
-        // The rights class never steps up; a departure steps up only for its close.
-        register
-            .transition_membership(
-                &mint(required_membership_roles(MembershipTransition::Suspend)[0]),
-                &membership,
-                MembershipTransition::Suspend,
-                "policy",
-            )
-            .unwrap();
-        let rights = register
-            .login_session_capability(fresh_login(&register, APP_A, "sub-alice"), tokens::NOW)
-            .unwrap();
-        assert_eq!(rights.class(), SubjectSessionClass::RightsRecovery);
-        let login = fresh_login(&register, APP_A, "sub-alice");
-        assert_eq!(
-            register
-                .step_up(
-                    rights,
-                    login,
-                    StepUpAction::Leave,
-                    STEP_UP_STARTED,
-                    tokens::NOW
-                )
-                .unwrap_err(),
-            refused
-        );
-    }
-
-    #[test]
-    fn a_session_anchor_carries_a_step_up_only_into_a_fresh_use_for_its_action() {
-        let mut register = register();
-        login_settled_alice(&mut register);
-        let anchor = register
-            .session_anchor(&alice_stepped_up(&register, StepUpAction::Leave))
-            .unwrap();
-        assert_eq!(
-            anchor.step_up,
-            Some(StepUp {
-                action: StepUpAction::Leave,
-                authenticated_at: tokens::NOW - 10
-            })
-        );
-        // A plain refresh carries none; a use checked fresh for its action carries it.
-        let refreshed = register.capability_from_anchor(&anchor).unwrap();
-        assert!(!refreshed.stepped_up_for(StepUpAction::Leave));
-        let used = register
-            .stepped_up_capability_from_anchor(&anchor, StepUpAction::Leave, tokens::NOW)
-            .unwrap();
-        assert!(used.stepped_up_for(StepUpAction::Leave));
-        assert!(!used.stepped_up_for(StepUpAction::Link));
-        assert_eq!(
-            register
-                .stepped_up_capability_from_anchor(&anchor, StepUpAction::Link, tokens::NOW)
-                .unwrap_err(),
-            step_up_required("link")
-        );
-        let late = tokens::NOW - 10 + crate::subject::STEP_UP_MAX_AGE_SECONDS + 1;
-        assert_eq!(
-            register
-                .stepped_up_capability_from_anchor(&anchor, StepUpAction::Leave, late)
-                .unwrap_err(),
-            step_up_required("leave")
-        );
-        // The tag covers the step-up: moving it forward forges nothing.
-        let mut forged = anchor.clone();
-        forged.step_up = Some(StepUp {
-            action: StepUpAction::Leave,
-            authenticated_at: late,
-        });
-        assert_eq!(
-            register.capability_from_anchor(&forged).unwrap_err(),
-            IdentityError::SubjectCapabilityRefused {
-                reason: "session-stale"
-            }
-        );
-        let plain = register.session_anchor(&alice_cap(&register)).unwrap();
-        assert_eq!(plain.step_up, None);
-        assert_eq!(
-            register
-                .stepped_up_capability_from_anchor(&plain, StepUpAction::Leave, tokens::NOW)
-                .unwrap_err(),
-            step_up_required("leave")
-        );
-    }
-
-    #[test]
-    fn leave_turns_the_session_into_a_departure_that_only_closes() {
-        let mut register = register();
-        let membership = login_settled_alice(&mut register);
-        let ordinary_anchor = register.session_anchor(&alice_cap(&register)).unwrap();
-        let cap = alice_stepped_up(&register, StepUpAction::Leave);
-        register
-            .leave_application(&cap, &subject("alice"), &application(APP_A))
-            .unwrap();
-        // Leave fences every ordinary session of the membership.
-        assert!(register.capability_from_anchor(&ordinary_anchor).is_err());
-        let departure = register.departure_capability(cap).unwrap();
-        let anchor = register.session_anchor(&departure).unwrap();
-        assert_eq!(anchor.class, SubjectSessionClass::Departure);
-        let resumed = register.capability_from_anchor(&anchor).unwrap();
-        assert_eq!(resumed.class(), SubjectSessionClass::Departure);
-        // The departure class cannot leave, link or unlink, even stepped up.
-        let binding = anchor.binding.clone().unwrap();
-        let second = fresh_login(&register, APP_A, "sub-alice-second");
-        let wrong_class = |result: Result<(), IdentityError>| {
-            assert!(
-                matches!(result, Err(IdentityError::SubjectMismatch { .. })),
-                "{result:?}"
-            );
-        };
-        // The leave's step-up was consumed: the departure anchor carries none.
-        assert_eq!(anchor.step_up, None);
-        assert_eq!(
-            register
-                .stepped_up_capability_from_anchor(&anchor, StepUpAction::Leave, tokens::NOW)
-                .unwrap_err(),
-            step_up_required("leave")
-        );
-        let mut stepped = step_up_departure(&register, resumed);
-        wrong_class(
-            register
-                .leave_application(&stepped, &subject("alice"), &application(APP_A))
-                .map(|_| ()),
-        );
-        stepped.step_up = StepUpProof::Fresh(StepUp {
-            action: StepUpAction::Link,
-            authenticated_at: tokens::NOW - 10,
-        });
-        wrong_class(
-            register
-                .link_binding_from_login(&stepped, &subject("alice"), second, tokens::NOW)
-                .map(|_| ()),
-        );
-        wrong_class(register.unlink_binding(&stepped, &binding));
-        // A departure session re-proves the account that left for its close, even after the
-        // first step-up aged out.
-        let later = tokens::NOW + crate::subject::STEP_UP_MAX_AGE_SECONDS;
-        assert_eq!(
-            register
-                .stepped_up_capability_from_anchor(&anchor, StepUpAction::Leave, later)
-                .unwrap_err(),
-            step_up_required("leave")
-        );
-        let relogin = register
-            .step_up(
-                register.capability_from_anchor(&anchor).unwrap(),
-                fresh_login(&register, APP_A, "sub-alice"),
-                StepUpAction::Leave,
-                STEP_UP_STARTED,
-                tokens::NOW,
-            )
-            .unwrap();
-        let close_anchor = register.session_anchor(&relogin).unwrap();
-        let close = register
-            .stepped_up_capability_from_anchor(&close_anchor, StepUpAction::Leave, tokens::NOW)
-            .unwrap();
-        register.close_departure(&close, &membership).unwrap();
-        assert!(register.capability_from_anchor(&close_anchor).is_err());
-        assert_eq!(
-            register.membership(&membership).unwrap().state,
-            MembershipState::Terminated
-        );
-    }
-
-    #[test]
-    fn a_login_earns_a_read_only_rights_session_only_while_a_restriction_blocks_ordinary() {
-        let mut register = register();
-        let membership = login_settled_alice(&mut register);
-        let login = |register: &IdentityRegister| {
-            register
-                .login_session_capability(fresh_login(register, APP_A, "sub-alice"), tokens::NOW)
-        };
-        assert_eq!(
-            login(&register).unwrap().class(),
-            SubjectSessionClass::Ordinary
-        );
-        register
-            .transition_membership(
-                &mint(required_membership_roles(MembershipTransition::Suspend)[0]),
-                &membership,
-                MembershipTransition::Suspend,
-                "policy",
-            )
-            .unwrap();
-        let rights = login(&register).unwrap();
-        assert_eq!(rights.class(), SubjectSessionClass::RightsRecovery);
-        // The plain ordinary mint still refuses the suspended membership.
-        assert!(
-            register
-                .subject_capability(
-                    fresh_login(&register, APP_A, "sub-alice"),
-                    SubjectSessionClass::Ordinary,
-                    tokens::NOW
-                )
-                .is_err()
-        );
-        let anchor = register.session_anchor(&rights).unwrap();
-        let resumed = register.capability_from_anchor(&anchor).unwrap();
-        assert_eq!(resumed.class(), SubjectSessionClass::RightsRecovery);
-        assert_eq!(register.subject_memberships(&resumed).unwrap().len(), 1);
-        // It reads only: no leave, and a login-origin rights session never begins recovery.
-        let before = register.register.clone();
-        assert!(matches!(
-            register
-                .leave_application(&resumed, &subject("alice"), &application(APP_A))
-                .unwrap_err(),
-            IdentityError::SubjectMismatch { .. }
-        ));
-        assert_eq!(
-            register
-                .begin_recovery(&resumed, &subject("alice"), RECOVERY_BEGUN_AT)
-                .unwrap_err(),
-            IdentityError::SubjectMismatch {
-                action: "begin-recovery",
-                reason: "only a recovery-code origin may begin recovery",
-            }
-        );
-        assert_whole_state_eq(&before, &register);
-        // Recovery-held control (an attempt pending) also reads through the rights class.
-        let mut held = register.register.clone();
-        held.transition_membership(
-            &mint(required_membership_roles(MembershipTransition::Reactivate)[0]),
-            &membership,
-            MembershipTransition::Reactivate,
-            "policy",
-        )
-        .unwrap();
-        held.begin_recovery_as(&subject("alice")).unwrap();
-        assert_eq!(
-            held.login_session_capability(fresh_login(&held, APP_A, "sub-alice"), tokens::NOW)
-                .unwrap()
-                .class(),
-            SubjectSessionClass::RightsRecovery
-        );
-        // Compromised control earns no login session of any class, even through a binding of
-        // an already-suspended membership that the compromise fence did not quarantine.
-        let mut compromised = register.register.clone();
-        compromised
-            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
-            .unwrap();
-        assert!(
-            compromised
-                .login_session_capability(
-                    fresh_login(&compromised, APP_A, "sub-alice"),
-                    tokens::NOW
-                )
-                .is_err()
-        );
-        assert!(compromised.capability_from_anchor(&anchor).is_err());
-    }
-
-    #[test]
-    fn the_self_view_lists_only_the_holders_own_memberships_and_sign_in_bindings() {
-        let mut register = register();
-        let alice_a = login_settled_alice(&mut register);
-        let bob_a = login_settled(&mut register, "bob", "sub-bob");
-        let alice_b = register
-            .join_application(
-                &provisioner(),
-                &subject("alice"),
-                &application(APP_B),
-                CreationRoute::DirectSignup,
-            )
-            .unwrap();
-        settled_person(&mut register, "carol", APP_B, "user-carol");
-        let alice = alice_cap(&register);
-        let held: Vec<MembershipId> = register
-            .subject_memberships(&alice)
-            .unwrap()
-            .into_iter()
-            .map(|membership| membership.membership_id.clone())
-            .collect();
-        assert_eq!(held, vec![alice_a.clone(), alice_b]);
-        let bob = register
-            .subject_capability(
-                fresh_login(&register, APP_A, "sub-bob"),
-                SubjectSessionClass::Ordinary,
-                tokens::NOW,
-            )
-            .unwrap();
-        let held: Vec<MembershipId> = register
-            .subject_memberships(&bob)
-            .unwrap()
-            .into_iter()
-            .map(|membership| membership.membership_id.clone())
-            .collect();
-        assert_eq!(held, vec![bob_a.clone()]);
-        let bindings = register.subject_bindings(&alice).unwrap();
-        assert_eq!(bindings.len(), 1);
-        assert!(
-            bindings
-                .iter()
-                .all(|binding| binding.membership_id == alice_a
-                    && matches!(binding.key, BindingKey::ExternalPrincipal(_)))
-        );
-        // A capability from before a person-epoch change lists nothing.
-        register
-            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
-            .unwrap();
-        assert!(matches!(
-            register.subject_memberships(&alice).unwrap_err(),
-            IdentityError::SubjectMismatch { .. }
-        ));
-    }
-
-    #[test]
-    fn subject_actions_journal_a_session_digest_never_the_canonical_subject() {
-        let mut register = register();
-        let membership = login_settled_alice(&mut register);
-        let before = register.events().len();
-        let anchor = register
-            .session_anchor(&alice_stepped_up(&register, StepUpAction::Link))
-            .unwrap();
-        let link = register
-            .stepped_up_capability_from_anchor(&anchor, StepUpAction::Link, tokens::NOW)
-            .unwrap();
-        let second = fresh_login(&register, APP_A, "sub-alice-second");
-        let linked = register
-            .link_binding_from_login(&link, &subject("alice"), second, tokens::NOW)
-            .unwrap();
-        let unlink = alice_stepped_up(&register, StepUpAction::Unlink);
-        register.unlink_binding(&unlink, &linked).unwrap();
-        let leave = alice_stepped_up(&register, StepUpAction::Leave);
-        register
-            .leave_application(&leave, &subject("alice"), &application(APP_A))
-            .unwrap();
-        let departure = register.departure_capability(leave).unwrap();
-        let departure = step_up_departure(&register, departure);
-        register.close_departure(&departure, &membership).unwrap();
-        let actions: Vec<_> = register.events()[before..]
-            .iter()
-            .filter(|event| event.actor.role == IdentityActorRole::SubjectController)
-            .collect();
-        assert!(actions.len() >= 4, "{actions:?}");
-        for event in actions {
-            let actor = event.actor.actor_ref.as_str();
-            assert!(
-                actor.starts_with("subject-") && !actor.contains("alice"),
-                "{actor}"
-            );
-        }
-    }
-
-    /// Alice links a second provider account (`sub-alice-second`) with a link step-up.
-    fn alice_links_second(register: &mut RegisterHarness) -> BindingId {
-        let cap = alice_stepped_up(register, StepUpAction::Link);
-        let second = fresh_login(register, APP_A, "sub-alice-second");
-        register
-            .link_binding_from_login(&cap, &subject("alice"), second, tokens::NOW)
-            .unwrap()
-    }
-
-    #[test]
-    fn a_compromise_quarantines_every_live_binding_even_of_an_already_suspended_membership() {
-        let mut register = register();
-        let membership = login_settled_alice(&mut register);
-        // A binding linked before the compromise, then the membership is suspended first.
-        let second = alice_links_second(&mut register);
-        register
-            .transition_membership(
-                &mint(required_membership_roles(MembershipTransition::Suspend)[0]),
-                &membership,
-                MembershipTransition::Suspend,
-                "policy",
-            )
-            .unwrap();
-        assert_eq!(
-            register.binding(&second).unwrap().state,
-            BindingState::Active
-        );
-        register
-            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
-            .unwrap();
-        let live: Vec<_> = register
-            .bindings
-            .values()
-            .filter(|binding| {
-                binding.membership_id == membership && binding.state == BindingState::Active
-            })
-            .collect();
-        assert!(live.is_empty(), "{live:?}");
-        assert_eq!(
-            register.binding(&second).unwrap().state,
-            BindingState::Quarantined
-        );
-        for sub in ["sub-alice", "sub-alice-second"] {
-            assert!(
-                register
-                    .login_session_capability(fresh_login(&register, APP_A, sub), tokens::NOW)
-                    .is_err(),
-                "{sub}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_departure_steps_up_only_with_the_account_its_session_was_issued_for() {
-        let mut register = register();
-        login_settled_alice(&mut register);
-        alice_links_second(&mut register);
-        let leave = alice_stepped_up(&register, StepUpAction::Leave);
-        register
-            .leave_application(&leave, &subject("alice"), &application(APP_A))
-            .unwrap();
-        let departure = register.departure_capability(leave).unwrap();
-        let anchor = register.session_anchor(&departure).unwrap();
-        // The other account the membership also had is not the one this departure names.
-        let other = register
-            .step_up(
-                register.capability_from_anchor(&anchor).unwrap(),
-                fresh_login(&register, APP_A, "sub-alice-second"),
-                StepUpAction::Leave,
-                STEP_UP_STARTED,
-                tokens::NOW,
-            )
-            .unwrap_err();
-        assert_eq!(
-            other,
-            IdentityError::SubjectCapabilityRefused {
-                reason: "step-up-refused"
-            }
-        );
-        step_up_departure(&register, register.capability_from_anchor(&anchor).unwrap());
-    }
-
-    #[test]
-    fn a_sign_in_into_a_leaving_membership_earns_only_a_departure_session() {
-        let mut register = register();
-        let membership = login_settled_alice(&mut register);
-        // An account unlinked before the leave never resumes the departure.
-        let second = alice_links_second(&mut register);
-        let unlink = alice_stepped_up(&register, StepUpAction::Unlink);
-        register.unlink_binding(&unlink, &second).unwrap();
-        let leave = alice_stepped_up(&register, StepUpAction::Leave);
-        register
-            .leave_application(&leave, &subject("alice"), &application(APP_A))
-            .unwrap();
-        assert!(
-            register
-                .login_session_capability(
-                    fresh_login(&register, APP_A, "sub-alice-second"),
-                    tokens::NOW
-                )
-                .is_err()
-        );
-        // The account the leave fenced signs in to a departure session, which only closes.
-        let departure = register
-            .login_session_capability(fresh_login(&register, APP_A, "sub-alice"), tokens::NOW)
-            .unwrap();
-        assert_eq!(departure.class(), SubjectSessionClass::Departure);
-        let anchor = register.session_anchor(&departure).unwrap();
-        assert_eq!(anchor.step_up, None);
-        let resumed = register.capability_from_anchor(&anchor).unwrap();
-        assert!(matches!(
-            register
-                .leave_application(&resumed, &subject("alice"), &application(APP_A))
-                .unwrap_err(),
-            IdentityError::SubjectMismatch { .. }
-        ));
-        assert_eq!(
-            register.close_departure(&resumed, &membership).unwrap_err(),
-            step_up_required("leave")
-        );
-        // Not while control is compromised.
-        let mut compromised = register.register.clone();
-        compromised
-            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
-            .unwrap();
-        assert!(
-            compromised
-                .login_session_capability(
-                    fresh_login(&compromised, APP_A, "sub-alice"),
-                    tokens::NOW
-                )
-                .is_err()
-        );
-        let close = step_up_departure(&register, resumed);
-        register.close_departure(&close, &membership).unwrap();
-        // A terminated membership earns no session at all.
-        assert!(
-            register
-                .login_session_capability(fresh_login(&register, APP_A, "sub-alice"), tokens::NOW)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn resume_departure_turns_only_an_ordinary_anchor_of_a_now_leaving_membership() {
-        let mut register = register();
-        let membership = login_settled_alice(&mut register);
-        let ordinary = register.session_anchor(&alice_cap(&register)).unwrap();
-        let refuse = IdentityError::SubjectCapabilityRefused {
-            reason: "no departure to resume",
-        };
-        assert_eq!(register.resume_departure(&ordinary).unwrap_err(), refuse);
-        let leave = alice_stepped_up(&register, StepUpAction::Leave);
-        register
-            .leave_application(&leave, &subject("alice"), &application(APP_A))
-            .unwrap();
-        let mut forged = ordinary.clone();
-        forged.tag = "00".repeat(32);
-        assert_eq!(register.resume_departure(&forged).unwrap_err(), refuse);
-        let resumed = register.resume_departure(&ordinary).unwrap();
-        assert_eq!(resumed.class, SubjectSessionClass::Departure);
-        assert_eq!(resumed.step_up, None);
-        // A departure anchor is not resumable again as if it were ordinary.
-        assert_eq!(register.resume_departure(&resumed).unwrap_err(), refuse);
-        let close = step_up_departure(
-            &register,
-            register.capability_from_anchor(&resumed).unwrap(),
-        );
-        register.close_departure(&close, &membership).unwrap();
-        assert_eq!(register.resume_departure(&ordinary).unwrap_err(), refuse);
-    }
-
-    // -------------------------------------------------------------------------------
-    // End-person authentication P4: recovery codes, attempts, quarantine, contest
-    // -------------------------------------------------------------------------------
-
-    fn codes(seed: u8) -> crate::recovery::RecoveryCodeMaterial {
-        crate::recovery::RecoveryCodeMaterial::from_csprng_bytes(
-            (0..crate::recovery::RECOVERY_CODES_PER_SET)
-                .map(|index| {
-                    let mut code = [seed; 32];
-                    code[0] = index as u8;
-                    // Secret bytes in a pattern no lookup encoding contains.
-                    for (offset, byte) in code[16..].iter_mut().enumerate() {
-                        *byte = 0xC3 ^ seed ^ (offset as u8 * 17) ^ (index as u8 * 5);
-                    }
-                    code
-                })
-                .collect(),
-        )
-        .unwrap()
-    }
-
-    /// Alice enrols a code set with a `recovery-codes` step-up; returns the shown codes.
-    fn alice_enrols(register: &mut RegisterHarness, seed: u8) -> Vec<String> {
-        let cap = alice_stepped_up(register, StepUpAction::RecoveryCodes);
-        let material = codes(seed);
-        register
-            .enroll_recovery_codes(&cap, &material, RECOVERY_BEGUN_AT - 100)
-            .unwrap();
-        material.expose_once()
-    }
-
-    fn recovery_refused() -> IdentityError {
-        IdentityError::RecoveryRefused {
-            reason: "the recovery code is not usable",
-        }
-    }
-
-    #[test]
-    fn recovery_codes_need_a_step_up_and_only_keyed_verifiers_are_kept() {
-        let mut register = register();
-        let membership = login_settled_alice(&mut register);
-        let plain = alice_cap(&register);
-        assert_eq!(
-            register
-                .enroll_recovery_codes(&plain, &codes(1), RECOVERY_BEGUN_AT)
-                .unwrap_err(),
-            step_up_required("recovery-codes")
-        );
-        let shown = alice_enrols(&mut register, 1);
-        assert_eq!(shown.len(), crate::recovery::RECOVERY_CODES_PER_SET);
-        // At rest: lookups and keyed verifiers, never a secret or a shown code.
-        let snapshot = serde_json::to_string(&register.register).unwrap();
-        for code in &shown {
-            let secret = &code[27..];
-            assert!(
-                !snapshot.contains(code.as_str()) && !snapshot.contains(secret),
-                "{code}"
-            );
-        }
-        assert_eq!(register.recovery_codes[&membership].generation, 1);
-        // Re-enrolling replaces the set: the old codes stop working.
-        let replaced = alice_enrols(&mut register, 2);
-        assert_eq!(register.recovery_codes[&membership].generation, 2);
-        let mut probe = register.register.clone();
-        assert_eq!(
-            probe
-                .begin_recovery_with_code(&shown[0], RECOVERY_BEGUN_AT)
-                .unwrap_err(),
-            recovery_refused()
-        );
-        probe
-            .begin_recovery_with_code(&replaced[0], RECOVERY_BEGUN_AT)
-            .unwrap();
-        // The set survives a restore; a set for a missing membership does not.
-        let restored =
-            IdentityRegister::restore(&serde_json::to_vec(&register.register).unwrap()).unwrap();
-        assert_eq!(restored.recovery_codes, register.recovery_codes);
-        let mut forged = serde_json::to_value(&register.register).unwrap();
-        let sets = forged["recovery_codes"].as_object_mut().unwrap();
-        let set = sets.values().next().unwrap().clone();
-        sets.insert("membership-missing".to_owned(), set);
-        assert!(IdentityRegister::restore(&serde_json::to_vec(&forged).unwrap()).is_err());
-    }
-
-    #[test]
-    fn a_recovery_code_begins_recovery_once_and_every_refusal_looks_the_same() {
-        let mut register = register();
-        let membership = login_settled_alice(&mut register);
-        let shown = alice_enrols(&mut register, 1);
-        let before = register.register.clone();
-        // Malformed, unknown lookup, and right lookup with a wrong secret: one refusal.
-        let lookup_part = &shown[0][4..26];
-        let wrong_secret = format!("rc1_{lookup_part}_{}", "A".repeat(22));
-        let unknown = format!("rc1_{}_{}", "B".repeat(22), "A".repeat(22));
-        for bad in ["rc1_x", unknown.as_str(), wrong_secret.as_str()] {
-            assert_eq!(
-                register
-                    .begin_recovery_with_code(bad, RECOVERY_BEGUN_AT)
-                    .unwrap_err(),
-                recovery_refused(),
-                "{bad}"
-            );
-        }
-        assert_whole_state_eq(&before, &register);
-        let cap = register
-            .begin_recovery_with_code(&shown[3], RECOVERY_BEGUN_AT)
-            .unwrap();
-        assert_eq!(cap.class(), SubjectSessionClass::RightsRecovery);
-        assert_eq!(cap.membership(), Some(&membership));
-        let alice = register.person(&subject("alice")).unwrap();
-        assert_eq!(alice.control, ControlState::RecoveryHeld);
-        assert_eq!(
-            register.recovery_attempts[&subject("alice")].quarantine_until,
-            AFTER_QUARANTINE
-        );
-        // The whole set is consumed: no other code of it works, nor the used one.
-        assert!(register.recovery_codes.is_empty());
-        for code in [&shown[3], &shown[4]] {
-            assert_eq!(
-                register
-                    .begin_recovery_with_code(code, RECOVERY_BEGUN_AT + 1)
-                    .unwrap_err(),
-                recovery_refused()
-            );
-        }
-        // The session it anchors is the code-origin rights class, with no binding.
-        let anchor = register.session_anchor(&cap).unwrap();
-        assert!(anchor.recovery_code && anchor.binding.is_none());
-        let resumed = register.capability_from_anchor(&anchor).unwrap();
-        assert_eq!(resumed.class(), SubjectSessionClass::RightsRecovery);
-        // It reads only: no step-up, no leave, and it cannot contest its own recovery.
-        assert!(
-            register
-                .step_up(
-                    register.capability_from_anchor(&anchor).unwrap(),
-                    fresh_login(&register, APP_A, "sub-alice"),
-                    StepUpAction::Leave,
-                    STEP_UP_STARTED,
-                    tokens::NOW,
-                )
-                .is_err()
-        );
-        assert!(matches!(
-            register
-                .contest_recovery(&resumed, RECOVERY_BEGUN_AT + 10)
-                .unwrap_err(),
-            IdentityError::RecoveryRefused { .. }
-        ));
-        // A forged code-origin anchor (tag) mints nothing.
-        let mut forged = anchor.clone();
-        forged.membership_epoch += 1;
-        assert!(register.capability_from_anchor(&forged).is_err());
-    }
-
-    #[test]
-    fn a_still_working_provider_sign_in_contests_a_pending_recovery_during_its_quarantine() {
-        let mut register = register();
-        login_settled_alice(&mut register);
-        let shown = alice_enrols(&mut register, 1);
-        let code_cap = register
-            .begin_recovery_with_code(&shown[0], RECOVERY_BEGUN_AT)
-            .unwrap();
-        let code_anchor = register.session_anchor(&code_cap).unwrap();
-        // The real person's provider account still works: a rights-class sign-in.
-        let login = register
-            .login_session_capability(fresh_login(&register, APP_A, "sub-alice"), tokens::NOW)
-            .unwrap();
-        assert_eq!(login.class(), SubjectSessionClass::RightsRecovery);
-        assert_eq!(
-            register.recovery_status(&login).unwrap().quarantine_until,
-            AFTER_QUARANTINE
-        );
-        // Not after the quarantine ended.
-        let mut late = register.register.clone();
-        assert!(late.contest_recovery(&login, AFTER_QUARANTINE).is_err());
-        register
-            .contest_recovery(&login, RECOVERY_BEGUN_AT + 60)
-            .unwrap();
-        let alice = register.person(&subject("alice")).unwrap();
-        assert_eq!(alice.control, ControlState::Controlled);
-        assert!(
-            register.recovery_attempts[&subject("alice")]
-                .contested_at
-                .is_some()
-        );
-        // The code session is gone, a contested recovery never completes, even later.
-        assert!(register.capability_from_anchor(&code_anchor).is_err());
-        let mut probe = register.register.clone();
-        probe
-            .transition_membership(
-                &policy(),
-                &register.recovery_attempts[&subject("alice")]
-                    .membership
-                    .clone(),
-                MembershipTransition::Restrict,
-                "policy",
-            )
-            .unwrap();
-        assert_eq!(
-            register
-                .complete_recovery(&other_adjudicator(), &subject("alice"), AFTER_QUARANTINE)
-                .unwrap_err(),
-            IdentityError::RecoveryContested
-        );
-        // A second contest finds nothing.
-        let again = register
-            .login_session_capability(fresh_login(&register, APP_A, "sub-alice"), tokens::NOW)
-            .unwrap();
-        assert!(
-            register
-                .contest_recovery(&again, RECOVERY_BEGUN_AT + 61)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn completion_waits_for_the_quarantine_and_never_by_the_compromise_recorder() {
-        let mut register = register();
-        let membership = login_settled_alice(&mut register);
-        let shown = alice_enrols(&mut register, 1);
-        register
-            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
-            .unwrap();
-        // A compromised person reaches recovery through a code, with no provider account.
-        assert!(
-            register
-                .login_session_capability(fresh_login(&register, APP_A, "sub-alice"), tokens::NOW)
-                .is_err()
-        );
-        register
-            .begin_recovery_with_code(&shown[0], RECOVERY_BEGUN_AT)
-            .unwrap();
-        let early = AFTER_QUARANTINE - 1;
-        assert_eq!(
-            register
-                .complete_recovery(&other_adjudicator(), &subject("alice"), early)
-                .unwrap_err(),
-            IdentityError::RecoveryQuarantineActive
-        );
-        assert_eq!(
-            register
-                .complete_recovery(&adjudicator(), &subject("alice"), AFTER_QUARANTINE)
-                .unwrap_err(),
-            IdentityError::RecoveryAdjudicatorConflict
-        );
-        register
-            .complete_recovery(&other_adjudicator(), &subject("alice"), AFTER_QUARANTINE)
-            .unwrap();
-        let alice = register.person(&subject("alice")).unwrap();
-        assert_eq!(alice.control, ControlState::Controlled);
-        assert!(!register.recovery_attempts.contains_key(&subject("alice")));
-        // Completion revives nothing: the membership is still suspended, the old binding
-        // still quarantined; the person signs in again only through a new binding after an
-        // adjudicator reactivates the membership.
-        assert_eq!(
-            register.membership(&membership).unwrap().state,
-            MembershipState::Suspended
-        );
-        register
-            .issue_invitation(&provisioner(), &membership, &secret(9), tokens::NOW)
-            .unwrap();
-        register
-            .redeem_with(
-                &secret(9).expose_once(),
-                APP_A,
-                "sub-alice-new",
-                tokens::NOW,
-            )
-            .unwrap();
-        assert!(
-            register
-                .login_session_capability(fresh_login(&register, APP_A, "sub-alice"), tokens::NOW)
-                .is_err()
-        );
-        register
-            .transition_membership(
-                &mint(required_membership_roles(MembershipTransition::Reactivate)[0]),
-                &membership,
-                MembershipTransition::Reactivate,
-                "post-recovery",
-            )
-            .unwrap();
-        let normal = register
-            .login_session_capability(fresh_login(&register, APP_A, "sub-alice-new"), tokens::NOW)
-            .unwrap();
-        assert_eq!(normal.class(), SubjectSessionClass::Ordinary);
-    }
-
-    #[test]
-    fn recovery_never_revives_a_terminal_membership() {
-        let mut register = register();
-        login_settled_alice(&mut register);
-        let shown = alice_enrols(&mut register, 1);
-        let leave = alice_stepped_up(&register, StepUpAction::Leave);
-        register
-            .leave_application(&leave, &subject("alice"), &application(APP_A))
-            .unwrap();
-        // Leaving and terminated memberships' codes begin nothing.
-        assert_eq!(
-            register
-                .begin_recovery_with_code(&shown[0], RECOVERY_BEGUN_AT)
-                .unwrap_err(),
-            recovery_refused()
-        );
-        let departure = step_up_departure(&register, register.departure_capability(leave).unwrap());
-        let membership = departure.membership().unwrap().clone();
-        register.close_departure(&departure, &membership).unwrap();
-        assert_eq!(
-            register
-                .begin_recovery_with_code(&shown[1], RECOVERY_BEGUN_AT)
-                .unwrap_err(),
-            recovery_refused()
-        );
-        assert_eq!(
-            register.membership(&membership).unwrap().state,
-            MembershipState::Terminated
-        );
-    }
-
-    #[test]
-    fn a_recovery_attempt_survives_restore_and_a_forged_one_is_refused() {
-        let mut register = register();
-        login_settled_alice(&mut register);
-        let shown = alice_enrols(&mut register, 1);
-        register
-            .begin_recovery_with_code(&shown[0], RECOVERY_BEGUN_AT)
-            .unwrap();
-        let restored =
-            IdentityRegister::restore(&serde_json::to_vec(&register.register).unwrap()).unwrap();
-        assert_eq!(restored.recovery_attempts, register.recovery_attempts);
-        // A shortened quarantine, or an attempt for a person who is not recovery-held,
-        // fails revalidation.
-        let mut forged = serde_json::to_value(&register.register).unwrap();
-        forged["recovery_attempts"]["alice"]["quarantine_until"] =
-            serde_json::json!(RECOVERY_BEGUN_AT + 1);
-        assert!(IdentityRegister::restore(&serde_json::to_vec(&forged).unwrap()).is_err());
-        let mut forged = serde_json::to_value(&register.register).unwrap();
-        let attempt = forged["recovery_attempts"]["alice"].clone();
-        forged["recovery_attempts"]["bob"] = attempt;
-        assert!(IdentityRegister::restore(&serde_json::to_vec(&forged).unwrap()).is_err());
     }
 }
