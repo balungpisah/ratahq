@@ -275,7 +275,8 @@ mod tests {
         for kind in BUSINESS_EVENT_KINDS {
             assert!(valid_business_event_kind(kind), "{kind}");
         }
-        assert_eq!(BUSINESS_EVENT_KINDS.len(), 28);
+        assert_eq!(BUSINESS_EVENT_KINDS.len(), 29);
+        assert!(valid_business_event_kind("membership-enrolled"));
         assert!(!valid_business_event_kind("Claim-Submitted"));
         assert!(!valid_business_event_kind("CLAIM-SUBMITTED"));
         assert!(!valid_business_event_kind("claim-reinstated"));

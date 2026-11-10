@@ -507,15 +507,14 @@ impl RataHqService {
         let provisioner = self
             .bootstrap
             .grant(IdentityActorRole::IdentityProvisioner, operator.clone())?;
-        let policy = self.bootstrap.grant(
-            IdentityActorRole::ConstitutionalPolicyAuthority,
-            operator.clone(),
-        )?;
-        let adjudicator = self
-            .bootstrap
-            .grant(IdentityActorRole::IdentityAdjudicator, operator)?;
+        let enrolment = self.bootstrap.grant_enrolment(
+            tenant.clone(),
+            application.clone(),
+            operator,
+            ratahq_identity::EnrolmentOrigin::Operator,
+        );
         let identity = self.touch_identity();
-        identity.register_application(&administrator, application.clone(), tenant)?;
+        identity.register_application(&administrator, application.clone(), tenant.clone())?;
         if let Some(existing) = identity.pair_reserving_membership(&subject, &application) {
             return Ok(ProvisionedMembership {
                 membership: existing.membership_id.to_string(),
@@ -530,44 +529,17 @@ impl RataHqService {
                 ratahq_identity::CreationRoute::DirectSignup,
             )?
         } else {
-            let account = ratahq_identity::domain::ApplicationAccountRef::new(
-                application.clone(),
-                ratahq_identity::domain::AccountNamespace::new("local")
-                    .map_err(ServiceError::Identity)?,
-                ratahq_identity::domain::ApplicationUserId::new(provisioning.account_user.clone())
-                    .map_err(ServiceError::Identity)?,
-                ratahq_identity::domain::NamespaceVersion::new("v1")
-                    .map_err(ServiceError::Identity)?,
-            );
-            let authenticated = identity.authenticate_account_login(
-                &provisioner,
-                account,
-                &application,
-                ratahq_identity::ProofClass::ApplicationCredential,
+            let account =
+                ratahq_identity::domain::ApplicationUserId::new(provisioning.account_user.clone())?;
+            let epoch = ratahq_identity::domain::ParticipationEpochId::new(
+                provisioning.participation_epoch.clone(),
             )?;
-            let record = identity.create_or_bind(
-                &provisioner,
-                ratahq_identity::CreateOrBindRequest {
-                    authenticated,
-                    application: application.clone(),
-                    route: ratahq_identity::CreationRoute::DirectSignup,
-                    branch: ratahq_identity::CeremonyBranch::CreateProvisionalPerson {
-                        subject: subject.clone(),
-                        participation_epoch: ratahq_identity::domain::ParticipationEpochId::new(
-                            provisioning.participation_epoch.clone(),
-                        )
-                        .map_err(ServiceError::Identity)?,
-                    },
-                },
-            )?;
-            identity.activate_participation_epoch(&policy, &subject)?;
-            identity.canonicalize_person(&adjudicator, &subject, "duplicate-review-complete")?;
-            record
+            identity
+                .enrol_application_account(&enrolment, account, subject.clone(), epoch)?
                 .membership
-                .clone()
                 .ok_or_else(|| ServiceError::ConsumerRefused {
                     code: "identity-provisioning-refused",
-                    detail: "create-or-bind returned no membership for a created person".to_owned(),
+                    detail: "enrolment returned no membership for a created person".to_owned(),
                 })?
         };
         // A join under a fully canonical person already opens Active; only a provisional
@@ -596,6 +568,30 @@ impl RataHqService {
             membership: membership_id.to_string(),
             handle: membership.handle.as_str().to_owned(),
         })
+    }
+
+    pub(crate) fn enrol_declared_account(
+        &mut self,
+        workload: &crate::client_auth::AuthorizedWorkload,
+        account: ratahq_identity::domain::ApplicationUserId,
+        subject: SubjectId,
+        epoch: ratahq_identity::domain::ParticipationEpochId,
+    ) -> Result<ratahq_identity::CeremonyRecord, ServiceError> {
+        let application = ratahq_identity::domain::ApplicationId::new(&workload.application_id)?;
+        let tenant = ratahq_identity::domain::TenantId::new(&workload.tenant_id)?;
+        let actor = ratahq_identity::domain::ActorRef::new(&workload.client_id)?;
+        let administrator = self
+            .bootstrap
+            .grant(IdentityActorRole::TenantAdministrator, actor.clone())?;
+        let enrolment = self.bootstrap.grant_enrolment(
+            tenant.clone(),
+            application.clone(),
+            actor,
+            ratahq_identity::EnrolmentOrigin::Workload,
+        );
+        let identity = self.touch_identity();
+        identity.register_application(&administrator, application, tenant)?;
+        Ok(identity.enrol_application_account(&enrolment, account, subject, epoch)?)
     }
 
     /// Apply one typed membership lifecycle transition through the operator channel, for
@@ -1073,7 +1069,7 @@ impl RataHqService {
         command: impl FnOnce(&mut Self) -> Result<Outcome, ServiceError>,
     ) -> Result<(Outcome, StagedCandidate, Option<PendingOperation>), ServiceError> {
         // Refuse incompatible checkpoints before running the command.
-        checkpoint.check_capacity(crate::snapshot_capacity::MAX_AUTHORITY_BYTES)?;
+        checkpoint.check_stored_capacity()?;
         self.dirty = ComponentTracker::default();
         self.pending_operation = None;
         self.staging_backup = Some(Box::new(StagingBackup {
@@ -1437,7 +1433,7 @@ struct VerifiedComposite {
 
 impl VerifiedComposite {
     fn decode(custody: &ServiceCustody, sealed: &SealedServiceState) -> Result<Self, ServiceError> {
-        sealed.check_capacity(crate::snapshot_capacity::MAX_AUTHORITY_BYTES)?;
+        sealed.check_stored_capacity()?;
         // The binding is the only check that can tell a spliced composite from a state that
         // was actually sealed as one. It is recomputed over the sealed state's OWN revision,
         // which the signature therefore covers: rewriting the revision to match the store
@@ -1574,6 +1570,18 @@ struct SealedServiceStateWire<B: AsRef<[u8]> + From<Vec<u8>> = Vec<u8>, S = Stri
 }
 
 impl SealedServiceState {
+    /// Stored-state faults cannot become retryable workload capacity refusals.
+    fn check_stored_capacity(&self) -> Result<(), ServiceError> {
+        self.check_capacity(crate::snapshot_capacity::MAX_AUTHORITY_BYTES)
+            .map_err(|error| match error {
+                ServiceError::ConsumerRefused {
+                    code: "registration-capacity-exhausted",
+                    detail,
+                } => ServiceError::PersistenceFailed { detail },
+                other => other,
+            })
+    }
+
     /// Canonical payload budgets over raw component lengths; no component is parsed.
     /// Identity, registry and client authority share `limit`. The owner-grant component is
     /// independently bounded by [`crate::snapshot_capacity::OWNER_GRANT_PARTITION_BYTES`], and
@@ -1643,9 +1651,12 @@ impl SealedServiceState {
     /// happens in [`RataHqService::restore_sealed_with_chain_head`] or `install_sealed_candidate`.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ServiceError> {
         if bytes.len() > ratahq_store::MAX_SERVICE_SNAPSHOT_BYTES {
-            return Err(crate::snapshot_capacity::refused(
-                ratahq_store::MAX_SERVICE_SNAPSHOT_BYTES,
-            ));
+            return Err(ServiceError::PersistenceFailed {
+                detail: format!(
+                    "stored authority snapshot exceeds the decode budget ({} bytes)",
+                    ratahq_store::MAX_SERVICE_SNAPSHOT_BYTES
+                ),
+            });
         }
         #[derive(Deserialize)]
         struct FormatVersion {
@@ -1683,7 +1694,7 @@ impl SealedServiceState {
             binding_signature_hex: wire.binding_signature_hex,
             revision: ratahq_store::SnapshotRevision(wire.revision),
         };
-        sealed.check_capacity(crate::snapshot_capacity::MAX_AUTHORITY_BYTES)?;
+        sealed.check_stored_capacity()?;
         Ok(sealed)
     }
 }
@@ -1968,6 +1979,24 @@ mod tests {
     }
 
     #[test]
+    fn oversized_stored_component_is_not_retryable_workload_capacity() {
+        use base64::Engine as _;
+        let sealed = started().seal(EARLIER).unwrap();
+        let mut wire: serde_json::Value =
+            serde_json::from_slice(&sealed.to_bytes().unwrap()).unwrap();
+        wire["owner_grants"] =
+            serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(
+                vec![0_u8; crate::snapshot_capacity::OWNER_GRANT_PARTITION_BYTES + 1],
+            ));
+        let bytes = serde_json::to_vec(&wire).unwrap();
+        assert!(bytes.len() <= ratahq_store::MAX_SERVICE_SNAPSHOT_BYTES);
+        assert!(matches!(
+            SealedServiceState::from_bytes(&bytes),
+            Err(ServiceError::PersistenceFailed { .. })
+        ));
+    }
+
+    #[test]
     fn owner_grants_component_over_cap_refuses_below_ordinary_limit() {
         let mut sealed = started().seal(EARLIER).unwrap();
         sealed.owner_grants = vec![b' '; crate::snapshot_capacity::OWNER_GRANT_PARTITION_BYTES + 1];
@@ -1982,7 +2011,7 @@ mod tests {
         assert!(
             matches!(
                 error,
-                ServiceError::PersistenceFailed { ref detail }
+                ServiceError::ConsumerRefused { code: "registration-capacity-exhausted", ref detail }
                     if detail.contains(&format!(
                         "({} bytes)",
                         crate::snapshot_capacity::OWNER_GRANT_PARTITION_BYTES

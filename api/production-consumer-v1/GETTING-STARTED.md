@@ -15,19 +15,20 @@ you, over a secure channel:
 - the **token audience** (for example `https://ratahq.internal/api/v1/token`),
 - an **owner presentation grant id** — required on typed-claim submissions,
 - the **expected participation epoch** — required on lifecycle events.
-- the **active membership handle** for each subject in your application and tenant.
 
 The seed is the only secret. It never appears in a request — you sign with it.
 Store it like a private key: filesystem permission `0600`, owned by the workload
 identity, never logged, never committed. The Rust reference client refuses to
 load a credential file that grants any group or other permission.
 
-Identity provisioning is a separate trusted operator action (`ratahq-api seed --file <seed.json>`),
-not an HTTP workload capability. Claim and projection subjects are application-scoped handles:
-exactly 32 lowercase hexadecimal characters. Canonical person IDs and URI-shaped subject strings
-are not accepted. Workload authentication neither provisions people nor establishes human consent.
-Obtain the owner's purpose-, recipient-, and period-bound authorization before submitting or
-presenting their records. The handles in OpenAPI examples are illustrative, not provisioned identities.
+The operator may provision members with `ratahq-api seed --file <seed.json>`. A workload can also
+enrol its own application users through `POST /api/v1/memberships` after exchanging its assertion
+for a token; that narrow route never links an account to an existing person or establishes human
+consent. Claim and projection subjects are application-scoped membership handles: exactly 32
+lowercase hexadecimal characters. Canonical person IDs and URI-shaped subject strings are not
+accepted. Obtain the owner's purpose-, recipient-, and period-bound authorization before
+submitting or presenting their records. Handles in OpenAPI examples are illustrative, not
+provisioned identities.
 
 ## Step 1 — sign a client assertion
 
@@ -96,7 +97,59 @@ from `problem-types.json`; authentication failures deliberately collapse to
 different credential shapes to probe the reason — check the credential, the
 audience, and your clock instead.
 
-## Step 3 — call the API
+## Step 3 — add your users
+
+Your first authenticated call can enrol the users of your application. `account_ref` is your
+stable, application-local identifier for one account: 1–128 ASCII letters, digits, `.`, `_`, or
+`-`, starting and ending with a letter or digit. Do not send an email address, phone number,
+display name, or access token. The service creates an application-scoped member and returns the
+membership handle; save that exact handle for later calls. The same account always returns the
+same handle. `created` is `false` when that account already has a non-terminal membership, even
+when you use a new idempotency key.
+
+The response's `state` is always `unclaimed` in this step. That means RataHQ knows the member only
+through this application; its signals count there at once, with a provisional budget. A login
+through your own provider, including an invitation redemption, does not claim the member or allow
+cross-application use. No claim ceremony is available yet. The separate `lifecycle` field in a
+membership read is one of `provisional`, `active`, `restricted`, `suspended`, `leaving`,
+`terminated`, `superseded`, or `tombstoned`.
+
+```sh
+# Use a fresh 22–128 character URL-safe CSPRNG key (at least 128 bits).
+curl -sS -X POST "$ORIGIN/api/v1/memberships" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -H "Idempotency-Key: $MEMBERSHIP_IDEMPOTENCY_KEY" \
+  -d '{"account_ref":"member-042"}'
+# The key belongs in the header only. Save result.membership_handle verbatim.
+
+curl -sS "$ORIGIN/api/v1/memberships/<membership-handle>" \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+The Rust client wraps the same routes and generates an idempotency key when you omit one:
+
+```sh
+ratahq-consumer enrol-member \
+  --base-url "$ORIGIN" --credential consumer.json --account-ref member-042
+ratahq-consumer get-membership \
+  --base-url "$ORIGIN" --credential consumer.json --membership-handle "$MEMBERSHIP_HANDLE"
+```
+
+In the Rust library, use `ConsumerClient::enrol_member(account_ref, idempotency_key)` and
+`ConsumerClient::get_membership(handle)`. The Elixir SDK exposes
+`Session.enrol_member(session, account_ref, idempotency_key: ...)` and
+`Session.membership(session, handle)` (`get_membership/2` is also available).
+
+Both routes require the workload's `trust-submit` scope. The POST requires exactly one
+`Idempotency-Key`; the GET does not. Unknown, foreign, and platform handles all return the same
+`422 membership-not-admitted` response. Capacity exhaustion returns the typed retry-later problem
+`503 registration-capacity-exhausted` with `Retry-After`; back off and retry. This sealed snapshot
+capacity limit also applies to general authority mutations. Declared account keys remain reserved
+after departure or ambiguous split; if no current membership resolves, the platform cannot enrol
+the account again in this step.
+
+## Step 4 — call the API
 
 All calls carry `Authorization: Bearer rt1_…`. Consequential calls also carry
 `Idempotency-Key` (22–128 URL-safe chars, ≥128 bits from your CSPRNG — a

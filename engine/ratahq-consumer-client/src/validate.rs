@@ -26,6 +26,26 @@ pub fn validate_consumer_identifier(value: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// Stable application-local account reference accepted by workload member enrolment.
+pub fn validate_membership_account_ref(value: &str) -> Result<(), Error> {
+    if !ratahq_contract::valid_consumer_identifier(value) {
+        return Err(Error::InvalidMembershipAccountRef);
+    }
+    Ok(())
+}
+
+/// Canonical application-scoped membership handle used by membership reads.
+pub fn validate_membership_handle(value: &str) -> Result<(), Error> {
+    if value.len() != 32
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(Error::InvalidMembershipHandle);
+    }
+    Ok(())
+}
+
 /// Shape-check a caller-supplied assertion before it travels: bounded, no control characters,
 /// three dot-separated parts. The service remains the cryptographic authority; this only keeps
 /// malformed input off the wire.

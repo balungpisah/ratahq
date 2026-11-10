@@ -965,6 +965,18 @@ impl<S: Store> ReadAuthority<S> {
             .registration_request_views(presented_token, status, now)
     }
 
+    /// Read one membership in the authenticated workload's own application.  Unknown,
+    /// foreign and platform handles intentionally collapse to `membership-not-admitted`.
+    pub fn membership(
+        &self,
+        presented_token: &str,
+        handle: &str,
+        now: u64,
+    ) -> Result<crate::consumer::MembershipView, ServiceError> {
+        self.ensure_not_poisoned()?;
+        self.core.membership_view(presented_token, handle, now)
+    }
+
     /// One dual-control proposal, for identity adjudicators only.
     pub fn identity_proposal(
         &self,
@@ -3118,6 +3130,25 @@ impl<S: Store> PersistedService<S> {
             .core
             .prepare_onboarding(presented_token, command, now)?;
         self.run_consumer_operation(prepared, now, RataHqService::onboard_workload)
+            .await
+    }
+
+    /// Enrol one application-local account through the workload bearer.  The identity
+    /// command is staged and committed with the ordinary authority snapshot, and exact
+    /// idempotency replays are returned from the operation receipt without another write.
+    pub async fn enrol_member(
+        &mut self,
+        presented_token: &str,
+        command: crate::consumer::EnrolMemberCommand,
+        now: u64,
+    ) -> Result<crate::consumer::OperationView<crate::consumer::EnrolledMemberResult>, ServiceError>
+    {
+        self.ensure_command_ready()?;
+        let prepared = self
+            .service
+            .core
+            .prepare_enrol_member(presented_token, command, now)?;
+        self.run_consumer_operation(prepared, now, RataHqService::enrol_member)
             .await
     }
 

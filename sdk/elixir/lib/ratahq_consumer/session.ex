@@ -279,6 +279,12 @@ defmodule RatahqConsumer.Session do
 
   defp valid_consumer_identifier?(_value), do: false
 
+  defp valid_membership_handle?(value) when is_binary(value) do
+    Regex.match?(~r/\A[0-9a-f]{32}\z/, value)
+  end
+
+  defp valid_membership_handle?(_value), do: false
+
   @doc """
   Public request escape hatch. Adds no authentication and performs no
   workload token exchange: the request carries only `headers` and `body`.
@@ -410,6 +416,48 @@ defmodule RatahqConsumer.Session do
   end
 
   defp valid_status_text?(_value, _max_bytes), do: false
+
+  @doc "Enrols one stable application-local account reference as an unclaimed member."
+  @spec enrol_member(GenServer.server(), String.t(), keyword()) ::
+          {:ok, map()} | {:error, Error.t()}
+  def enrol_member(session, account_ref, opts \\ [])
+
+  def enrol_member(session, account_ref, opts)
+      when is_binary(account_ref) and is_list(opts) do
+    if valid_consumer_identifier?(account_ref) do
+      request(
+        session,
+        :post,
+        "/api/v1/memberships",
+        [{"idempotency-key", Keyword.get(opts, :idempotency_key, idempotency_key())}],
+        %{"account_ref" => account_ref}
+      )
+    else
+      {:error, Error.local(:invalid_membership_account_ref)}
+    end
+  end
+
+  def enrol_member(_session, _account_ref, _opts),
+    do: {:error, Error.local(:invalid_membership_account_ref)}
+
+  @doc "Reads one membership in the workload's own application."
+  @spec membership(GenServer.server(), String.t()) :: {:ok, map()} | {:error, Error.t()}
+  def membership(session, handle), do: get_membership(session, handle)
+
+  @doc "Reads a live trust opinion; the body carries presentation bindings. No idempotency key is sent."
+  @spec get_trust_opinion(GenServer.server(), map()) :: {:ok, map()} | {:error, Error.t()}
+  def get_trust_opinion(session, body) when is_map(body),
+    do: request(session, :post, "/api/v1/passport/trust-opinion", [], body)
+
+  @doc "Reads one membership in the workload's own application."
+  @spec get_membership(GenServer.server(), String.t()) :: {:ok, map()} | {:error, Error.t()}
+  def get_membership(session, handle) do
+    if valid_membership_handle?(handle) do
+      request(session, :get, "/api/v1/memberships/" <> encode_segment(handle))
+    else
+      {:error, Error.local(:invalid_membership_handle)}
+    end
+  end
 
   @doc """
   Submits a typed claim. The contract requires all three headers: an

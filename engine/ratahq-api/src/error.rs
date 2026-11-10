@@ -89,7 +89,14 @@ impl ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, code) = self.status_and_code();
-        let retry_after = matches!(self, Self::DependencyRetryable);
+        let retry_after = matches!(
+            self,
+            Self::DependencyRetryable
+                | Self::TypedRefusal {
+                    code: "registration-capacity-exhausted",
+                    ..
+                }
+        );
         let title = status.canonical_reason().unwrap_or("Request refused");
         // The supported consumer middleware replaces this with the configured public issuer.
         // Keeping the adapter hostname-free prevents an invented deployment identifier escaping.

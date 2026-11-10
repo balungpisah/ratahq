@@ -38,6 +38,12 @@ performance for a large trust ledger of people.
   the operator accepts bounded, exactly attributable anchor/insider influence in exchange for a live
   contextual orientation. The knowledge card that records it lands with wave 6 (R15).
 
+- **Members (owner, same day).** "in Ratahq one person human person is one user. their account on
+  other platform should be connected if user wants to be recognized as one person in ratahq." Asked
+  whether a platform may add a user and send signals about that user before the person signs in, the
+  owner chose option A: yes; the member is "unclaimed" until the person signs in, its signals count
+  only inside that platform with the smaller budget, and moving trust to another platform always
+  needs the person's claim and grant. Design: `2026-11-10-platform-trust-api.md` section 5a.
 - **Order of work (owner, same day):** first make the main engine foundation work and prove it; do
   hardening after that; use published research on attack patterns then ("w dont start from scratch").
   Lead reading: defences that are part of the shape of the math stay in the foundation (seed-rooted
@@ -230,9 +236,11 @@ before the pass closes.
 | 1A-ii | trust math: certified quantile, chain, signals, graph, opinions, explanations, CLI | done `5fb841b`, `2756523`, `bb8c5f3` (independent math review: three attack bounds corrected) |
 | 2A | identity + tenancy (R6, R7) | done `7c87ba7`, `eb3b565` (independent review: legacy-state backfill added) |
 | 2B | store + PostgreSQL internals and conformance (R9 non-surface part) | done `f0a5b88` |
-| 5 | platform evidence intake (R14) | done `46d3333`, clients `6cdbe8a`; security-review fixes running (5c) |
-| 6 | live trust opinions (R15) with end-to-end proof | done `6ba8f3c`; independent review running |
-| 7 | **scale** (R8, design `2026-11-10-authority-rows-design.md`): phase 0 `c9c5711`, phase 1 `deff440` done; 2a identity and 2b tenancy on copy-on-write collections running; 2c client authority and owner grants, 3 integrity + shadow, 4 dual write, 5 flip, 6 deletion, 7 capacity measurement pending | in progress |
+| 5 | platform evidence intake (R14) | done `46d3333`, clients `6cdbe8a`; security-review fixes `876ac2b` |
+| 6 | live trust opinions (R15) with end-to-end proof | done `6ba8f3c`; review fixes `6741f80`; zero configuration `35d83dc`, `372e3d7` |
+| 6f | member enrolment by the platform (design `2026-11-10-platform-trust-api.md` section 5a) | not built: design only, in `2026-11-10-continuation-plan.md` step A |
+| 6g | the person's claim by independent sign-in, account connection (section 5b) | not designed in detail; continuation plan step E |
+| 7 | **scale** (R8, design `2026-11-10-authority-rows-design.md`): phase 0 `c9c5711`, phase 1 `deff440`, 2a `a6a15d6`, 2b `68ce622`, 2c `ed40501`, 3 integrity + in-process shadow `2957b28` done (independent code review: no blocker or major; six minor items go into phase 4); 4 dual write paused on branch `r8-4` (one commit `dc136fd` plus uncommitted work in `.claude/worktrees/r8-4`), resumes after 6f; 5 flip, 6 deletion, 7 capacity measurement pending | in progress |
 | 3 | hardening: evidence ledger incremental authenticated view, paged store reads (R4, R5) | pending |
 | 4 | derivations and reliability arithmetic on the engine's certified quantile (R3) | pending |
 | 8 | service command skeleton (R10) + API (R11) | pending |
@@ -292,4 +300,64 @@ hardening (3, 4, 7, 8, 9).
   scripts still require the string `propagation-not-authorized` in operations documents that are now
   false (`check-contract.sh:10`, `check-readiness.sh:29`, `audit-contract.sh:43,65,218`) — wave 9;
   the remote Verification workflow has not started since before the first push.
+- **After the second push (2026-11-10).** `372e3d7` (wave 6e: per-tenant evidence custody derived
+  from `evidence_master`; a member without a roster entry is `provisional`; journey gate six tests,
+  `PRODUCTION_CONSUMER_PROCESS_JOURNEY_OK`), `99710b0` (AGENTS.md, derivation smoke), `2957b28` (R8
+  phase 3: integrity module and in-process row shadow; service 448 lib + 134 integration, API 146
+  lib + 90 others on the merged tree). Independent review of the integrity code at `2957b28`: all
+  five pinned vectors and the RFC 4231 values recomputed from the specification and equal; no
+  blocker or major finding; six minor items (F7 vector and label lists, F2 base-presence cross-check,
+  shadow failures must not refuse start while it is not the authority, `verify_load` must consume
+  owned pages, a guard against durable rows under the process-local key, eight load checks without
+  a test of their own) are part of the phase 4 brief.
+- **Members (found 2026-11-10).** A member could be created only by the operator's offline tool;
+  `create_or_bind_from_login` had no production caller. Owner decision A recorded above; wave 6f
+  builds `POST /api/v1/memberships`, `GET /api/v1/memberships/{handle}`, claim by sign-in and
+  first-login creation. Account connection across platforms is step 2.
+- **Third full gate and push; session 1 closed (2026-11-10).** On `a73d349`: `workspace-gate.sh` →
+  `PRODUCTION_CONSUMER_WORKSPACE_OK`, 56 targets, 1,958 passed, 0 failed, 0 ignored. Pushed. Wave 6f
+  produced no code (design only); R8 phase 4 is saved untested on local branch `r8-4`
+  (`dc136fd`, `1e819dd`). The remaining work, in order, is in `2026-11-10-continuation-plan.md`.
 
+- **Step A review decisions (2026-11-11, integration still pending).** Historical application
+  declarations must survive unlink, merge and split without mapping an account to an unrelated
+  person; the operator is not an exception. Cross-application source refusals use the same detail
+  for absent, unconsented and application-declared members. New idempotency keys for an existing
+  account retain durable receipts: otherwise a retry after departure could create a new person
+  instead of replaying `created: false`. `membership-enrolled` records the completed command;
+  history state distinguishes `created-unclaimed` and `existing-unclaimed`, while the membership
+  response remains `unclaimed`. Exact replay emits no new event. Tests exercise replay after
+  restart and departure, source refusal before and after platform-provider invitation redemption,
+  an admitted operator-source control, and equal absent-source refusal text. This entry records
+  design and focused evidence only; it is not the step A merge or full-gate admission.
+
+- **Step A independent reviews (2026-11-11, integration branch).** Identity `659c154` has no
+  blocker or major after advisor reproductions drove fixes for unlink, merge, split and later
+  rejoin provenance. Worker reported 190 tests, clippy, fmt and trail green; advisor independently
+  ran 24 enrolment/merge tests, all passed. Service/API `07620ce` has no blocker or major after
+  independent worker review. Accepted limits: unresolved identity attribution fails closed;
+  declared account keys cannot automatically enrol a new person after departure; one combined
+  HTTP saturation test is absent, with separate typed-response and rollback/no-poison tests.
+  The real-binary/PostgreSQL zero-configuration proof passed through route enrolment with
+  `PRODUCTION_CONSUMER_NAMED_TEST_OK: process_proves_zero_configuration_trust_from_platform_and_member_signals`
+  and `PRODUCTION_CONSUMER_PROCESS_JOURNEY_OK`. Full merged-tree admission remains pending.
+
+- **Step A composed checks (2026-11-11).** Client `2a7e2e5` received independent worker review
+  with no blocker or major. Stored-state repair `3460418` received advisor and independent
+  review with no blocker or major: oversized stored bytes and decoded components retain
+  `PersistenceFailed`; write admission retains retryable `registration-capacity-exhausted`.
+  The original oversized-input assertion is restored. On the combined integration tree,
+  all four scoped gates (contract, public-contract, surface, contract-audit) passed, as did
+  the development edge contract and Markdown link checks. Identity lifecycle returned
+  `IDENTITY_LIFECYCLE_OK`; shell tests passed. The full workspace/PostgreSQL gate is pending;
+  this entry does not claim main admission.
+
+- **Step A composed admission (2026-11-11).** On `11633cc`, the full workspace gate
+  returned `PRODUCTION_CONSUMER_WORKSPACE_OK`: 56 targets, 1,979 passed, zero failed,
+  zero ignored, followed by successful workspace clippy. The six named real-binary
+  PostgreSQL journey tests returned `PRODUCTION_CONSUMER_PROCESS_JOURNEY_OK` on the
+  composed tree before the shell-only exhaustive error mapping fix in `11633cc`;
+  the full gate includes that fix. The scoped contract gates and identity lifecycle
+  evidence above remain applicable. The independent contract/client review of
+  `1915f98..11633cc` found no blocker or major issue. Step A is ready for main merge;
+  the remaining continuation steps B–G are not admitted by this result.

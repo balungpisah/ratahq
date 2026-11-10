@@ -227,6 +227,89 @@ inferred. This is revisited before evidence from other platforms enters a graph.
 
 `disputed_excluded` counts disputed records about the answer's subject only.
 
+## 5a. Member enrolment by the platform (owner decision, 2026-11-10)
+
+Found late: a member could be created only by the operator's offline tool. The identity ceremony
+for a first verified login (`create_or_bind_from_login`) exists but nothing in the service calls
+it; a sign-in works only for a membership the operator provisioned and invited. A platform could
+not add its own users, so "zero configuration" covered trust settings and not members.
+
+The owner's model: one human is one RataHQ person; a person's accounts on different platforms are
+connected only if the person wants to be recognised as one person. Owner decision (option A): a
+platform MAY add a user and send signals about that user before the person signs in to RataHQ.
+
+**Step 1 (this wave).**
+- `POST /api/v1/memberships` — workload bearer token, `Idempotency-Key`; body: the platform's own
+  stable id for the user (`account_ref`). RataHQ creates a provisional person with an opaque subject
+  id, its membership in the calling application, and a binding to the application account, and
+  returns the membership handle. The same `account_ref` always returns the same handle. An
+  application can enrol only into itself, never binds into an existing person, never reactivates.
+- The member starts **unclaimed**: known to RataHQ only through this platform. Its signals count at
+  once inside that platform (provisional budget). Nothing about an unclaimed member leaves the
+  platform: no cross-platform source grant can name it.
+- A member stays unclaimed until the person claims it (section 5b). No path in this wave produces
+  **claimed**. A sign-in through the platform's own login provider — including the existing
+  invitation path, which a platform can run for its own members — gives the person a session inside
+  that platform and nothing else: it never makes the member claimed and never opens cross-platform
+  use. An enrolled member is refused as a cross-application source whatever login bindings it holds.
+- `GET /api/v1/memberships/{handle}` — the member's state (`unclaimed` | `claimed`, lifecycle) for
+  the owning application only.
+- The operator tool keeps working; it and the route use one service function.
+- Until authority rows are the persisted authority (R8 phase 5), enrolment is bounded by the sealed
+  composite's budget (a few thousand members); the route refuses with the existing capacity problem
+  beyond it. After the flip there is no population ceiling.
+
+## 5b. Claim by the person, and account connection (owner direction, 2026-11-10; NOT designed in detail, NOT built)
+
+**Withdrawn.** The first draft of 5a let the platform's own login provider prove a claim (a verified
+login whose subject equals the enrolled `account_ref`). A dishonest platform can fabricate that
+login, and a claim must later carry the person's consent across platforms. That draft is withdrawn;
+`create_or_bind_from_login` stays without a production caller.
+
+**Direction (owner: "what if we use oauth connection? similar social media account, google and so
+on").** The person signs in to RataHQ itself through an independent OpenID Connect provider (Google
+and similar); RataHQ is the relying party, the platform is not in the path. A claim needs two proofs
+in one ceremony:
+
+1. the platform starts a link for one of its enrolled members ("this session is my user X") and
+   hands the person a single-use, short-lived link;
+2. the person, signed in to RataHQ through the independent provider, accepts it.
+
+Neither side can claim alone. Account connection is the same ceremony twice: one RataHQ person who
+accepts a link from platform A and a link from platform B has two memberships, one budget, and the
+person's own grants decide what one platform may read about the other. A platform never learns of a
+connection unless the person presents it. No separate merge request exists.
+
+**Facts of the code that the design must start from** (read 2026-11-10):
+- A provider route belongs to exactly one application (`ProviderRoute { application, tenant, … }`,
+  `engine/ratahq-identity/src/provider_route.rs`); a verified login is "for" that application. A
+  RataHQ-level sign-in that belongs to no platform does not exist.
+- `redeem_invitation` (`register_invitations.rs`) already links a verified login into exactly one
+  invited membership and consumes the invitation; it refuses a login for another application and a
+  principal that is already bound elsewhere. It is the closest existing ceremony to step 2.
+- `create_or_bind` never binds into an existing person; `join_application` adds an existing person
+  to a further application and refuses while the pair holds a membership. An enrolled, unclaimed
+  membership belongs to a placeholder person; attaching it to an existing person is therefore a
+  move or a merge, and the merge and repair commands are adjudicator-only today.
+- A workload with the submission scope can already issue an invitation for any of its own
+  memberships (`issue_workload_invitation`) and have it redeemed through its own login provider. A
+  verified-login binding made through an application's route is therefore the platform's word, not
+  the person's: the claim of this section must rest on a binding from the RataHQ-level provider.
+- Proof classes: `ProviderAssertion`, `ApplicationCredential`, `RecoveryChallenge`,
+  `InvitationRedemption` (`domain.rs`). Provider subjects are stored hashed.
+
+**Open design questions (answer them in the design, then independent review before code):**
+- Where the RataHQ-level provider configuration lives (operator custody; one-time operator set-up of
+  an OAuth client at each provider) and how its routes differ from application routes.
+- The move of an enrolled membership from its placeholder person to the signed-in person: which
+  identity command, which fences, what happens to evidence already recorded under the handle (the
+  handle must not change), what the adjudicator's duplicate review sees.
+- What a claimed person may do that an unclaimed member cannot (self-view, dispute, leave, grants as
+  a cross-platform source), and what the platform is told (`claimed` only, never the other
+  memberships).
+- Limits to state honestly: one provider account is not one human; uniqueness stays the job of the
+  counting rules (provisional budget, earned referral) and later stronger proofs (hardening).
+
 ## 6. Not in the foundation (hardening list)
 
 - Incremental authenticated tenant view and paged store reads (wave 3); graph build time and memory
