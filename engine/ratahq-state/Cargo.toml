@@ -1,0 +1,15 @@
+[package]
+name = "ratahq-state"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "Copy-on-write maps and sets with touched-key tracking, the storage the authority aggregates are built on"
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

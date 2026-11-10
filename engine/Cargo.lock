@@ -1842,6 +1842,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.20",
  "tokio",
  "url",
@@ -1910,6 +1911,7 @@ dependencies = [
  "hex",
  "parking_lot",
  "pretty_assertions",
+ "ratahq-canonical",
  "ratahq-contract",
  "ratahq-engine",
  "ratahq-identity",
@@ -1950,6 +1952,14 @@ dependencies = [
  "tokio",
  "tower",
  "url",
+]
+
+[[package]]
+name = "ratahq-state"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
