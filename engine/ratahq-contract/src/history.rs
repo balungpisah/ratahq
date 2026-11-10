@@ -138,6 +138,7 @@ business_event_kinds! {
     IdentityProviderRouteWithdrawn => "identity-provider-route-withdrawn",
     IdentityInvitationRedeemed => "identity-invitation-redeemed",
     IdentityInvitationIssued => "identity-invitation-issued",
+    MembershipEnrolled => "membership-enrolled",
     SubjectLeft => "subject-left",
     SubjectBindingLinked => "subject-binding-linked",
     SubjectBindingUnlinked => "subject-binding-unlinked",
