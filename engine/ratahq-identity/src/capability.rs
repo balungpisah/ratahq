@@ -20,6 +20,21 @@ use crate::{
 pub struct ConstitutionalBootstrap(());
 
 impl ConstitutionalBootstrap {
+    /// Mint authority to enrol fresh accounts only within one tenant and application.
+    pub fn grant_enrolment(
+        &self,
+        tenant: crate::domain::TenantId,
+        application: crate::domain::ApplicationId,
+        actor_ref: ActorRef,
+        origin: EnrolmentOrigin,
+    ) -> EnrolmentCapability {
+        EnrolmentCapability {
+            tenant,
+            application,
+            actor_ref,
+            origin,
+        }
+    }
     pub(crate) fn new() -> Self {
         Self(())
     }
@@ -41,6 +56,36 @@ impl ConstitutionalBootstrap {
             });
         }
         Ok(RoleCapability { role, actor_ref })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Distinguishes operator provisioning from an unverified application declaration.
+pub enum EnrolmentOrigin {
+    Operator,
+    Workload,
+}
+
+#[derive(Debug)]
+/// Sealed enrolment authority minted only by the constitutional bootstrap holder.
+pub struct EnrolmentCapability {
+    pub(crate) tenant: crate::domain::TenantId,
+    pub(crate) application: crate::domain::ApplicationId,
+    pub(crate) actor_ref: ActorRef,
+    pub(crate) origin: EnrolmentOrigin,
+}
+
+impl EnrolmentCapability {
+    pub(crate) fn ceremony_roles(&self) -> (RoleCapability, RoleCapability, RoleCapability) {
+        let role = |role| RoleCapability {
+            role,
+            actor_ref: self.actor_ref.clone(),
+        };
+        (
+            role(IdentityActorRole::IdentityProvisioner),
+            role(IdentityActorRole::ConstitutionalPolicyAuthority),
+            role(IdentityActorRole::IdentityAdjudicator),
+        )
     }
 }
 

@@ -37,6 +37,9 @@
 
 use std::collections::BTreeSet;
 
+#[path = "register_enrolment.rs"]
+mod enrolment;
+
 use ratahq_engine::{OperatorPrincipal, SubjectId};
 use ratahq_state::{CowMap, CowSet, Depth};
 use serde::{Deserialize, Serialize};
