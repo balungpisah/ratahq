@@ -357,8 +357,8 @@ async fn authority_pages_are_ordered_bounded_and_report_one_revision() {
 }
 
 #[tokio::test]
-async fn authority_tokens_insert_expire_and_page() {
-    conformance::check_authority_tokens_insert_expire_and_page(&InMemoryStore::new())
+async fn authority_tokens_insert_delete_and_page() {
+    conformance::check_authority_tokens_insert_delete_and_page(&InMemoryStore::new())
         .await
         .unwrap();
 }

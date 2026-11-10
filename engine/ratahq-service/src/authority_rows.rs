@@ -382,7 +382,7 @@ mod oracle {
                 expected,
                 entities: &writes,
                 token_inserts: token_rows,
-                expire_tokens_through_unix_seconds: None,
+                token_deletes: &[],
                 operation: None,
             };
             let checked = if self.generation > 0 {

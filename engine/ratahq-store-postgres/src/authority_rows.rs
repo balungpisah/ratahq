@@ -9,9 +9,9 @@ use ratahq_engine::OperatorPrincipal;
 use ratahq_store::{
     AUTHORITY_ROW_MAC_BYTES, AuthorityCommit, AuthorityEntityPage, AuthoritySnapshot,
     AuthoritySnapshotLimits, AuthoritySnapshotRead, AuthorityTokenPage, EntityKey, EntityRow,
-    EntityWrite, MAX_AUTHORITY_PAGE_ROWS, MAX_TOKEN_PURGE_PER_COMMIT, StoreError, TokenRow,
-    authority_write_miss, check_authority_page_limit, check_entity_key, check_entity_row,
-    check_token_row, check_token_verifier,
+    EntityWrite, MAX_AUTHORITY_PAGE_ROWS, StoreError, TokenRow, authority_write_miss,
+    check_authority_page_limit, check_entity_key, check_entity_row, check_token_row,
+    check_token_verifier,
 };
 use sqlx::PgConnection;
 use sqlx::Row;
@@ -73,7 +73,7 @@ pub(crate) struct AuthorityWrites {
     replaces: EntityColumns,
     inserts: EntityColumns,
     tokens: TokenColumns,
-    expire_through: Option<i64>,
+    token_deletes: Vec<String>,
 }
 
 impl AuthorityWrites {
@@ -119,14 +119,11 @@ impl AuthorityWrites {
             replaces,
             inserts,
             tokens,
-            expire_through: commit
-                .expire_tokens_through_unix_seconds
-                .map(|through| unix_seconds_for_row(through, "authority token expiry cutoff"))
-                .transpose()?,
+            token_deletes: commit.token_deletes.to_vec(),
         })
     }
 
-    /// Deletes, replaces and inserts, then the bounded token expiry and token inserts. Each
+    /// Deletes, replaces and inserts, then token deletes and token inserts. Each
     /// statement's affected-row count must equal its batch, or the whole attempt is refused.
     /// Inserts use `ON CONFLICT DO NOTHING` so an existing key is a counted miss, not a unique
     /// violation the retry loop would replay.
@@ -199,22 +196,20 @@ impl AuthorityWrites {
             .await?;
             exact("insert", self.inserts.len(), inserted.rows_affected())?;
         }
-        if let Some(through) = self.expire_through {
-            let purge_limit =
-                i64::try_from(MAX_TOKEN_PURGE_PER_COMMIT).map_err(|_| StoreError::Backend {
-                    reason: "token purge bound is not PostgreSQL-representable".to_owned(),
-                })?;
-            sqlx::query(
-                "DELETE FROM authority_tokens WHERE operator_principal = $1 AND verifier IN ( \
-                     SELECT verifier FROM authority_tokens \
-                     WHERE operator_principal = $1 AND expires_at_unix_seconds <= $2 \
-                     ORDER BY expires_at_unix_seconds, verifier LIMIT $3)",
+        if !self.token_deletes.is_empty() {
+            let deleted = sqlx::query(
+                "DELETE FROM authority_tokens \
+                 WHERE operator_principal = $1 AND verifier = ANY($2::text[])",
             )
             .bind(operator)
-            .bind(through)
-            .bind(purge_limit)
+            .bind(&self.token_deletes)
             .execute(&mut *connection)
             .await?;
+            exact(
+                "token delete",
+                self.token_deletes.len(),
+                deleted.rows_affected(),
+            )?;
         }
         if !self.tokens.verifiers.is_empty() {
             let inserted = sqlx::query(

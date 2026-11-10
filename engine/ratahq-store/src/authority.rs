@@ -14,14 +14,13 @@ use crate::{
     check_operation, check_registration_archive, check_sealed_service_snapshot, refused,
 };
 
-/// Entity writes plus token inserts one commit may carry. Bounds transaction and statement size.
+/// Entity writes, token inserts and token deletes one commit may carry. Bounds transaction and
+/// statement size.
 pub const MAX_ENTITY_WRITES_PER_COMMIT: usize = 16_384;
 /// Entity and token value bytes one commit may carry.
 pub const MAX_AUTHORITY_COMMIT_VALUE_BYTES: usize = 16 * 1024 * 1024;
 /// Largest page either authority read returns; larger requests refuse.
 pub const MAX_AUTHORITY_PAGE_ROWS: usize = 10_000;
-/// Expired token rows one commit deletes, oldest expiry first, then verifier.
-pub const MAX_TOKEN_PURGE_PER_COMMIT: usize = 1_000;
 /// Migration `0009` column bounds; every adapter refuses exactly what the columns refuse.
 pub const MAX_AUTHORITY_COLLECTION_BYTES: usize = 128;
 pub const MAX_ENTITY_KEY_BYTES: usize = 1024;
@@ -122,9 +121,9 @@ pub struct AuthorityCommit<'a> {
     pub expected: Option<SnapshotRevision>,
     pub entities: &'a [EntityWrite<'a>],
     pub token_inserts: &'a [TokenRow],
-    /// Delete tokens whose expiry is at or before this time, at most
-    /// [`MAX_TOKEN_PURGE_PER_COMMIT`]; the purge sees only rows stored before this commit.
-    pub expire_tokens_through_unix_seconds: Option<u64>,
+    /// Verifiers of stored token rows to delete. Each must delete exactly one row, so the
+    /// durable token set follows the writer's own pruning exactly; deletes run before inserts.
+    pub token_deletes: &'a [String],
     pub operation: Option<OperationCommit<'a>>,
 }
 
@@ -258,10 +257,10 @@ pub fn check_token_row(row: &TokenRow) -> Result<(), StoreError> {
 /// malformed commits refuse here, before replay, fence or any write.
 pub fn check_authority_commit(commit: &AuthorityCommit<'_>) -> Result<(), StoreError> {
     check_sealed_service_snapshot(commit.head)?;
-    let writes = commit.entities.len() + commit.token_inserts.len();
+    let writes = commit.entities.len() + commit.token_inserts.len() + commit.token_deletes.len();
     if writes > MAX_ENTITY_WRITES_PER_COMMIT {
         return refused(format!(
-            "an authority commit carries at most {MAX_ENTITY_WRITES_PER_COMMIT} entity writes and token inserts"
+            "an authority commit carries at most {MAX_ENTITY_WRITES_PER_COMMIT} entity writes, token inserts and token deletes"
         ));
     }
     let mut value_bytes = 0_usize;
@@ -286,16 +285,18 @@ pub fn check_authority_commit(commit: &AuthorityCommit<'_>) -> Result<(), StoreE
             return refused("an authority commit inserts each token verifier at most once");
         }
     }
+    for verifier in commit.token_deletes {
+        check_token_verifier(verifier)?;
+        if !verifiers.insert(verifier.as_str()) {
+            return refused(
+                "an authority commit inserts or deletes each token verifier at most once",
+            );
+        }
+    }
     if value_bytes > MAX_AUTHORITY_COMMIT_VALUE_BYTES {
         return refused(format!(
             "an authority commit carries at most {MAX_AUTHORITY_COMMIT_VALUE_BYTES} value bytes"
         ));
-    }
-    if commit
-        .expire_tokens_through_unix_seconds
-        .is_some_and(|through| through > i64::MAX as u64)
-    {
-        return refused("authority token expiry cutoff is not PostgreSQL-representable");
     }
     if let Some(operation) = &commit.operation {
         check_operation(operation.operation)?;
@@ -362,7 +363,7 @@ pub fn check_authority_page_limit(limit: usize) -> Result<(), StoreError> {
 }
 
 /// The refusal both adapters return when an exact write kind misses: `kind` is `insert`,
-/// `replace`, `delete` or `token insert`.
+/// `replace`, `delete`, `token insert` or `token delete`.
 pub fn authority_write_miss(kind: &str, expected: usize, affected: u64) -> StoreError {
     StoreError::RecordRefused {
         reason: format!("authority {kind} affected {affected} of {expected} rows"),

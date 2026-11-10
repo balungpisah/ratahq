@@ -465,10 +465,9 @@ pub trait ServiceStateStore: Send + Sync {
     /// assigns 1, `Some(r)` assigns `r + 1`, a mismatch is `RevisionConflict`); the ledger
     /// count, operation-id and record-scope rules of the operation; every written row and
     /// inserted token carries the new revision; entity writes are exact (`Insert` creates,
-    /// `Replace` and `Delete` find exactly one row); token inserts create; then history and
-    /// archive. Any refusal writes nothing anywhere. Tokens expire through the cutoff before
-    /// inserts, at most [`MAX_TOKEN_PURGE_PER_COMMIT`](crate::MAX_TOKEN_PURGE_PER_COMMIT),
-    /// oldest first. Operation, archive and
+    /// `Replace` and `Delete` find exactly one row); token deletes each remove exactly one
+    /// stored row, then token inserts create; then history and archive. Any refusal writes
+    /// nothing anywhere. Operation, archive and
     /// challenge retention run as in
     /// [`Self::put_service_snapshot_and_operation_with_history`] when an operation is present.
     /// The store-global journal is not appended to.
