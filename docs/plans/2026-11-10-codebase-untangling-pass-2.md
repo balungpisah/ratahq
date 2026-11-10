@@ -236,9 +236,10 @@ before the pass closes.
 | 1A-ii | trust math: certified quantile, chain, signals, graph, opinions, explanations, CLI | done `5fb841b`, `2756523`, `bb8c5f3` (independent math review: three attack bounds corrected) |
 | 2A | identity + tenancy (R6, R7) | done `7c87ba7`, `eb3b565` (independent review: legacy-state backfill added) |
 | 2B | store + PostgreSQL internals and conformance (R9 non-surface part) | done `f0a5b88` |
-| 5 | platform evidence intake (R14) | done `46d3333`, clients `6cdbe8a`; security-review fixes running (5c) |
-| 6 | live trust opinions (R15) with end-to-end proof | done `6ba8f3c`; independent review running |
-| 7 | **scale** (R8, design `2026-11-10-authority-rows-design.md`): phase 0 `c9c5711`, phase 1 `deff440` done; 2a identity and 2b tenancy on copy-on-write collections running; 2c client authority and owner grants, 3 integrity + shadow, 4 dual write, 5 flip, 6 deletion, 7 capacity measurement pending | in progress |
+| 5 | platform evidence intake (R14) | done `46d3333`, clients `6cdbe8a`; security-review fixes `876ac2b` |
+| 6 | live trust opinions (R15) with end-to-end proof | done `6ba8f3c`; review fixes `6741f80`; zero configuration `35d83dc`, `372e3d7` |
+| 6f | member enrolment by the platform, claim by sign-in (design `2026-11-10-platform-trust-api.md` section 5a) | running on branch `w6f` |
+| 7 | **scale** (R8, design `2026-11-10-authority-rows-design.md`): phase 0 `c9c5711`, phase 1 `deff440`, 2a `a6a15d6`, 2b `68ce622`, 2c `ed40501`, 3 integrity + in-process shadow `2957b28` done (independent code review: no blocker or major; six minor items go into phase 4); 4 dual write paused on branch `r8-4` (one commit `dc136fd` plus uncommitted work in `.claude/worktrees/r8-4`), resumes after 6f; 5 flip, 6 deletion, 7 capacity measurement pending | in progress |
 | 3 | hardening: evidence ledger incremental authenticated view, paged store reads (R4, R5) | pending |
 | 4 | derivations and reliability arithmetic on the engine's certified quantile (R3) | pending |
 | 8 | service command skeleton (R10) + API (R11) | pending |
@@ -298,4 +299,17 @@ hardening (3, 4, 7, 8, 9).
   scripts still require the string `propagation-not-authorized` in operations documents that are now
   false (`check-contract.sh:10`, `check-readiness.sh:29`, `audit-contract.sh:43,65,218`) — wave 9;
   the remote Verification workflow has not started since before the first push.
-
+- **After the second push (2026-11-10).** `372e3d7` (wave 6e: per-tenant evidence custody derived
+  from `evidence_master`; a member without a roster entry is `provisional`; journey gate six tests,
+  `PRODUCTION_CONSUMER_PROCESS_JOURNEY_OK`), `99710b0` (AGENTS.md, derivation smoke), `2957b28` (R8
+  phase 3: integrity module and in-process row shadow; service 448 lib + 134 integration, API 146
+  lib + 90 others on the merged tree). Independent review of the integrity code at `2957b28`: all
+  five pinned vectors and the RFC 4231 values recomputed from the specification and equal; no
+  blocker or major finding; six minor items (F7 vector and label lists, F2 base-presence cross-check,
+  shadow failures must not refuse start while it is not the authority, `verify_load` must consume
+  owned pages, a guard against durable rows under the process-local key, eight load checks without
+  a test of their own) are part of the phase 4 brief.
+- **Members (found 2026-11-10).** A member could be created only by the operator's offline tool;
+  `create_or_bind_from_login` had no production caller. Owner decision A recorded above; wave 6f
+  builds `POST /api/v1/memberships`, `GET /api/v1/memberships/{handle}`, claim by sign-in and
+  first-login creation. Account connection across platforms is step 2.
