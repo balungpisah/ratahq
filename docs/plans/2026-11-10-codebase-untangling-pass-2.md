@@ -38,6 +38,12 @@ performance for a large trust ledger of people.
   the operator accepts bounded, exactly attributable anchor/insider influence in exchange for a live
   contextual orientation. The knowledge card that records it lands with wave 6 (R15).
 
+- **Members (owner, same day).** "in Ratahq one person human person is one user. their account on
+  other platform should be connected if user wants to be recognized as one person in ratahq." Asked
+  whether a platform may add a user and send signals about that user before the person signs in, the
+  owner chose option A: yes; the member is "unclaimed" until the person signs in, its signals count
+  only inside that platform with the smaller budget, and moving trust to another platform always
+  needs the person's claim and grant. Design: `2026-11-10-platform-trust-api.md` section 5a.
 - **Order of work (owner, same day):** first make the main engine foundation work and prove it; do
   hardening after that; use published research on attack patterns then ("w dont start from scratch").
   Lead reading: defences that are part of the shape of the math stay in the foundation (seed-rooted

@@ -227,6 +227,46 @@ inferred. This is revisited before evidence from other platforms enters a graph.
 
 `disputed_excluded` counts disputed records about the answer's subject only.
 
+## 5a. Member enrolment by the platform (owner decision, 2026-11-10)
+
+Found late: a member could be created only by the operator's offline tool. The identity ceremony
+for a first verified login (`create_or_bind_from_login`) exists but nothing in the service calls
+it; a sign-in works only for a membership the operator provisioned and invited. A platform could
+not add its own users, so "zero configuration" covered trust settings and not members.
+
+The owner's model: one human is one RataHQ person; a person's accounts on different platforms are
+connected only if the person wants to be recognised as one person. Owner decision (option A): a
+platform MAY add a user and send signals about that user before the person signs in to RataHQ.
+
+**Step 1 (this wave).**
+- `POST /api/v1/memberships` — workload bearer token, `Idempotency-Key`; body: the platform's own
+  stable id for the user (`account_ref`). RataHQ creates a provisional person with an opaque subject
+  id, its membership in the calling application, and a binding to the application account, and
+  returns the membership handle. The same `account_ref` always returns the same handle. An
+  application can enrol only into itself, never binds into an existing person, never reactivates.
+- The member starts **unclaimed**: known to RataHQ only through this platform. Its signals count at
+  once inside that platform (provisional budget). Nothing about an unclaimed member leaves the
+  platform: no cross-platform source grant can name it.
+- **Claim by sign-in.** The platform registers its login provider (existing provider-route
+  management). When a person completes a verified login through that route: if a membership of that
+  application exists whose `account_ref` equals the login's subject, the login claims it (a
+  verified-login binding is attached; the member becomes **claimed**); if none exists, the first
+  login creates the person and membership (the existing, so far unwired, ceremony). A claimed
+  person can see their record, dispute, leave, give grants. Invitations keep working as the route for
+  platforms without a login provider.
+- `GET /api/v1/memberships/{handle}` — the member's state (`unclaimed` | `claimed`, lifecycle) for
+  the owning application only.
+- The operator tool keeps working; it and the route use one service function.
+- Until authority rows are the persisted authority (R8 phase 5), enrolment is bounded by the sealed
+  composite's budget (a few thousand members); the route refuses with the existing capacity problem
+  beyond it. After the flip there is no population ceiling.
+
+**Step 2 (next).** Connecting accounts across platforms, on the person's request: a person who has
+claimed memberships on two platforms proves control of both in one session and asks RataHQ to treat
+them as one person; the two provisional persons become one, with both memberships, one budget, and
+the person's own grants deciding what one platform may read about the other. A platform never
+learns of the connection unless the person presents it.
+
 ## 6. Not in the foundation (hardening list)
 
 - Incremental authenticated tenant view and paged store reads (wave 3); graph build time and memory
