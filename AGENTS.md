@@ -75,13 +75,17 @@ knowing which ones you need. This is that map.
 6. **Reading a trust opinion** — `POST /api/v1/passport/trust-opinion`
    (`subject`, `context_id`, `view: community | personal`, `viewer` for
    personal, the passport grant coordinates, `explain`); authorized like the
-   projection. No client function exists yet: call the route. At HEAD a
-   *release* — a governor-signed `ratahq-trust-release/1` (parameters, anchors,
-   optional verifiers, window) that the operator installs in the server configuration and that is
-   admitted at restart — is required per (application, context); without one
-   the answer is `200` with the abstention `release-unavailable`. Pending, not
-   in the code: built-in defaults with the platform as default anchor and
-   verifier (`docs/plans/2026-11-10-platform-trust-api.md` §4). Read
+   projection. No client function exists yet: call the route. It works with
+   no configuration: RataHQ's built-in counting rules (`ratahq-trust-defaults/1`)
+   serve any context that appears in the application's evidence; the
+   application's own **platform handle** (`GET /api/v1/evidence/platform-handle`)
+   is the default anchor and verifier, and the platform speaks as itself by
+   naming that handle as the actor of evidence it submits. A community view
+   that the platform has not yet seeded answers `no-platform-attestation`; the
+   personal view works from the first signal. Members without a roster entry
+   count as provisional. A governor-signed *release* (`ratahq-trust-release/1`)
+   is an optional override per (application, context); a configured release
+   that cannot serve answers `release-unavailable`. Read
    `abstentions` before any number: an abstention withholds values, it is not
    a low value. Meaning: `knowledge/trust/evidence-flow-trust.md`.
 7. The browser shells are the interactive reference: `/workbench` (demo loop —
@@ -127,10 +131,11 @@ knowing which ones you need. This is that map.
 - **`ratahq-cli` ≠ `ratahq-consumer`.** The first is the engine's offline
   operator tool (manifests/rosters/scores/`trust`); the second is the consumer client
   binary. Do not conflate them in docs or code.
-- **Never fabricate a trust release, anchors, verifiers or parameters.** They
-  are governance: a release is signed by the tenant's continuity governor and
-  installed by the operator. Never invent anchor handles or present a pending
-  default (`ratahq-trust-defaults/1`, platform handle) as existing.
+- **Never fabricate a trust release, anchors, verifiers or parameters.** The
+  defaults are RataHQ's (`ratahq-trust-defaults/1`); an override is governance,
+  signed by the tenant's continuity governor. Never invent anchor handles, and
+  never compute a platform handle by hand when the route or the client helper
+  can return it.
 - **An abstention is not a low value.** Never render a withheld value as 0 or
   as distrust; absent fields stay absent.
 - **A trust opinion is not a universal score.** It is one member, one context,

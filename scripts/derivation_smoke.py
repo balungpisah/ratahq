@@ -671,6 +671,9 @@ def main() -> int:
         runtime = json.loads(runtime_path.read_text())
         custody = json.loads(custody_path.read_text())
         evidence_bundle = custody.pop("evidence")
+        # `init` also writes an evidence master; with it a tenant derives its keys, so the
+        # "unconfigured" first phase needs both removed.
+        evidence_master = custody.pop("evidence_master", None)
         source_apps = [f"application-source-{index}" for index in range(1, args.foreign_sources + 1)]
         credentials = {APPLICATION: runtime_dir / "demo-credential.json"}
         manager_path = runtime_dir / "manager-credential.json"
@@ -708,6 +711,8 @@ def main() -> int:
 
         # Seed needs custody; only the first serving phase omits it and the catalog.
         custody["evidence"] = evidence_bundle
+        if evidence_master is not None:
+            custody["evidence_master"] = evidence_master
         save_config()
         env = {**os.environ, "RATAHQ_CONFIG_PATH": str(runtime_path), "RATAHQ_DATABASE_URL": database_url}
         migrated = run_api(binary, {**os.environ, "RATAHQ_DATABASE_URL": migration_url}, ["migrate-only"])
@@ -871,6 +876,8 @@ def main() -> int:
             })
 
         custody["evidence"] = evidence_bundle
+        if evidence_master is not None:
+            custody["evidence_master"] = evidence_master
         runtime["contextual_evidence"] = catalog(int(time.time()))
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
         seeds = {subject: secrets.token_hex(32) for subject in
