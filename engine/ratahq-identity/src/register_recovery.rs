@@ -3,7 +3,7 @@
 use sha2::{Digest, Sha256};
 
 use super::*;
-use crate::domain::ActorRef;
+use crate::{domain::ActorRef, person::CompromiseRecorder};
 
 impl IdentityRegister {
     /// Record a compromise of person control: control moves to `compromised`, every
@@ -17,26 +17,33 @@ impl IdentityRegister {
         subject: &SubjectId,
         reason_class: &str,
     ) -> Result<(), IdentityError> {
-        require_capability(
-            cap,
-            &[
-                IdentityActorRole::IdentityAdjudicator,
-                IdentityActorRole::ConstitutionalPolicyAuthority,
-            ],
-            "record-compromise",
-        )?;
-        // A compromise is a real narrowing: recording it again for a person whose control is
-        // already compromised would only re-fence what is fenced and advance its epochs.
-        if let Some(person) = self.persons.get(subject)
-            && person.control == ControlState::Compromised
-        {
-            return Err(IdentityError::ControlNotCurrent {
-                subject: subject.to_string(),
-                control: person.control.as_token(),
-                action: "be recorded compromised again",
-            });
-        }
-        self.preflighted(|register| register.apply_record_compromise(cap, subject, reason_class))
+        self.preflighted(|register| {
+            require_capability(
+                cap,
+                &[
+                    IdentityActorRole::IdentityAdjudicator,
+                    IdentityActorRole::ConstitutionalPolicyAuthority,
+                ],
+                "record-compromise",
+            )?;
+            // A compromise is a real narrowing: recording it again for a person whose control is
+            // already compromised would only re-fence what is fenced and advance its epochs. The
+            // one exception is a compromise whose recorder is unknown: recording it again is how
+            // an adjudicator gives the recovery that answers it a recorder to exclude.
+            if let Some(person) = register.persons.get(subject)
+                && matches!(
+                    person.compromise_recorder(),
+                    Some(CompromiseRecorder::Known(_))
+                )
+            {
+                return Err(IdentityError::ControlNotCurrent {
+                    subject: subject.to_string(),
+                    control: person.control.as_token(),
+                    action: "be recorded compromised again",
+                });
+            }
+            register.apply_record_compromise(cap, subject, reason_class)
+        })
     }
 
     fn apply_record_compromise(
@@ -83,37 +90,37 @@ impl IdentityRegister {
         subject: &SubjectId,
         now: u64,
     ) -> Result<(), IdentityError> {
-        self.require_subject(cap, "begin-recovery", subject)?;
-        if cap.class != SubjectSessionClass::RightsRecovery {
-            return Err(IdentityError::SubjectMismatch {
-                action: "begin-recovery",
-                reason: "a rights-recovery session class is required",
-            });
-        }
-        // A rights-recovery session minted from a provider login (plan §5) only reads; the
-        // recovery-code origin (plan P4) alone may begin recovery.
-        if cap.origin == crate::subject::SubjectOrigin::ProviderLogin {
-            return Err(IdentityError::SubjectMismatch {
-                action: "begin-recovery",
-                reason: "only a recovery-code origin may begin recovery",
-            });
-        }
-        require_capability(
-            &cap.role,
-            &[IdentityActorRole::SubjectController],
-            "begin-recovery",
-        )?;
-        let membership = match cap.relation.as_ref() {
-            Some(relation) => relation.membership.clone(),
-            None => self
-                .memberships_of(subject)
-                .find(|membership| !membership.state.is_terminal())
-                .map(|membership| membership.membership_id.clone())
-                .ok_or(IdentityError::RecoveryRefused {
-                    reason: "no membership to recover through",
-                })?,
-        };
         self.preflighted(|register| {
+            register.require_subject(cap, "begin-recovery", subject)?;
+            if cap.class != SubjectSessionClass::RightsRecovery {
+                return Err(IdentityError::SubjectMismatch {
+                    action: "begin-recovery",
+                    reason: "a rights-recovery session class is required",
+                });
+            }
+            // A rights-recovery session minted from a provider login (plan §5) only reads; the
+            // recovery-code origin (plan P4) alone may begin recovery.
+            if cap.origin == crate::subject::SubjectOrigin::ProviderLogin {
+                return Err(IdentityError::SubjectMismatch {
+                    action: "begin-recovery",
+                    reason: "only a recovery-code origin may begin recovery",
+                });
+            }
+            require_capability(
+                &cap.role,
+                &[IdentityActorRole::SubjectController],
+                "begin-recovery",
+            )?;
+            let membership = match cap.relation.as_ref() {
+                Some(relation) => relation.membership.clone(),
+                None => register
+                    .memberships_of(subject)
+                    .find(|membership| !membership.state.is_terminal())
+                    .map(|membership| membership.membership_id.clone())
+                    .ok_or(IdentityError::RecoveryRefused {
+                        reason: "no membership to recover through",
+                    })?,
+            };
             register
                 .apply_begin_recovery(&cap.role, subject, &membership, now)
                 .map(|_| ())
@@ -121,7 +128,8 @@ impl IdentityRegister {
     }
 
     /// The control change, the attempt record and the revocation of every recovery-code set
-    /// of the person, journaled. Every refusal precedes the first write.
+    /// of the person, journaled. Every refusal precedes the first write. Returns the advanced
+    /// person epoch.
     fn apply_begin_recovery(
         &mut self,
         cap: &RoleCapability,
@@ -145,10 +153,17 @@ impl IdentityRegister {
                 reason: "the person cannot begin recovery",
             });
         }
-        // Whoever recorded the compromise this recovery answers may not also complete it.
-        let conflicted_adjudicators: Vec<ActorRef> = match prior_control {
-            ControlState::Compromised => person.compromise_recorded_by.iter().cloned().collect(),
-            _ => Vec::new(),
+        // Whoever recorded the compromise this recovery answers may not also complete it. An
+        // unknown recorder could be any adjudicator, so the recovery does not begin (and
+        // consumes no code) until the compromise is recorded again.
+        let conflicted_adjudicators: Vec<ActorRef> = match person.compromise_recorder() {
+            Some(CompromiseRecorder::Known(recorder)) => vec![recorder.clone()],
+            Some(CompromiseRecorder::Unknown) => {
+                return Err(IdentityError::RecoveryRefused {
+                    reason: "the compromise must be recorded again before recovery begins",
+                });
+            }
+            None => Vec::new(),
         };
         let quarantine_until = now
             .checked_add(crate::recovery::RECOVERY_QUARANTINE_SECONDS)
@@ -218,7 +233,7 @@ impl IdentityRegister {
             "recovery-started",
             DependencyFence::NONE,
         )?;
-        Ok(quarantine_until)
+        Ok(person_epoch)
     }
 
     /// Enrol (or replace) the recovery codes of the capability's own membership: an ordinary
@@ -231,80 +246,82 @@ impl IdentityRegister {
         material: &crate::recovery::RecoveryCodeMaterial,
         now: u64,
     ) -> Result<u64, IdentityError> {
-        self.require_subject(cap, "enroll-recovery-codes", &cap.subject)?;
-        let membership_id = cap
-            .relation
-            .as_ref()
-            .map(|relation| relation.membership.clone())
-            .ok_or(IdentityError::SubjectMismatch {
-                action: "enroll-recovery-codes",
-                reason: "the capability names no membership",
-            })?;
-        self.require_relation(
-            cap,
-            "enroll-recovery-codes",
-            &membership_id,
-            SubjectSessionClass::Ordinary,
-        )?;
-        self.require_step_up(cap, crate::subject::StepUpAction::RecoveryCodes)?;
-        let membership = self.memberships.get(&membership_id).ok_or_else(|| {
-            IdentityError::UnknownMembership {
-                membership: membership_id.to_string(),
-            }
-        })?;
-        let person =
-            self.persons
-                .get(&cap.subject)
-                .ok_or_else(|| IdentityError::UnknownSubject {
-                    subject: cap.subject.to_string(),
+        self.preflighted(|register| {
+            register.require_subject(cap, "enroll-recovery-codes", &cap.subject)?;
+            let membership_id = cap
+                .relation
+                .as_ref()
+                .map(|relation| relation.membership.clone())
+                .ok_or(IdentityError::SubjectMismatch {
+                    action: "enroll-recovery-codes",
+                    reason: "the capability names no membership",
                 })?;
-        if membership.state.is_terminal()
-            || membership.state == MembershipState::Leaving
-            || !person.control.is_current()
-        {
-            return Err(IdentityError::RecoveryRefused {
-                reason: "recovery codes cannot be enrolled now",
-            });
-        }
-        let verifiers = material.verifiers(&self.handle_key);
-        let taken = verifiers.keys().any(|lookup| {
-            self.indexes
-                .recovery_membership(lookup)
-                .is_some_and(|holder| holder != &membership_id)
-        });
-        if taken {
-            return Err(IdentityError::RecoveryRefused {
-                reason: "a recovery-code lookup collides",
-            });
-        }
-        let generation = self
-            .recovery_codes
-            .get(&membership_id)
-            .map_or(Ok(1), |set| {
-                checked_advance(set.generation, "recovery-code-generation")
+            register.require_relation(
+                cap,
+                "enroll-recovery-codes",
+                &membership_id,
+                SubjectSessionClass::Ordinary,
+            )?;
+            register.require_step_up(cap, crate::subject::StepUpAction::RecoveryCodes)?;
+            let membership = register.memberships.get(&membership_id).ok_or_else(|| {
+                IdentityError::UnknownMembership {
+                    membership: membership_id.to_string(),
+                }
             })?;
-        self.require_sequence_headroom(1)?;
-        let (application, tenant) = (membership.application.clone(), membership.tenant.clone());
-        self.install_recovery_codes(crate::recovery::RecoveryCodeSet {
-            membership: membership_id.clone(),
-            generation,
-            issued_at: now,
-            verifiers,
-        });
-        self.append(
-            &cap.role,
-            IdentityEventKind::RecoveryCodesEnrolled { generation },
-            EventRefs {
-                subject: Some(cap.subject.clone()),
-                application: Some(application),
-                tenant: Some(tenant),
-                membership: Some(membership_id),
-                ..EventRefs::default()
-            },
-            "recovery-codes-enrolled",
-            DependencyFence::NONE,
-        )?;
-        Ok(generation)
+            let person = register.persons.get(&cap.subject).ok_or_else(|| {
+                IdentityError::UnknownSubject {
+                    subject: cap.subject.to_string(),
+                }
+            })?;
+            if membership.state.is_terminal()
+                || membership.state == MembershipState::Leaving
+                || !person.control.is_current()
+            {
+                return Err(IdentityError::RecoveryRefused {
+                    reason: "recovery codes cannot be enrolled now",
+                });
+            }
+            let verifiers = material.verifiers(&register.handle_key);
+            let taken = verifiers.keys().any(|lookup| {
+                register
+                    .indexes
+                    .recovery_membership(lookup)
+                    .is_some_and(|holder| holder != &membership_id)
+            });
+            if taken {
+                return Err(IdentityError::RecoveryRefused {
+                    reason: "a recovery-code lookup collides",
+                });
+            }
+            let generation = register
+                .recovery_codes
+                .get(&membership_id)
+                .map_or(Ok(1), |set| {
+                    checked_advance(set.generation, "recovery-code-generation")
+                })?;
+            register.require_sequence_headroom(1)?;
+            let (application, tenant) = (membership.application.clone(), membership.tenant.clone());
+            register.install_recovery_codes(crate::recovery::RecoveryCodeSet {
+                membership: membership_id.clone(),
+                generation,
+                issued_at: now,
+                verifiers,
+            });
+            register.append(
+                &cap.role,
+                IdentityEventKind::RecoveryCodesEnrolled { generation },
+                EventRefs {
+                    subject: Some(cap.subject.clone()),
+                    application: Some(application),
+                    tenant: Some(tenant),
+                    membership: Some(membership_id),
+                    ..EventRefs::default()
+                },
+                "recovery-codes-enrolled",
+                DependencyFence::NONE,
+            )?;
+            Ok(generation)
+        })
     }
 
     /// Begin recovery with a presented recovery code; no provider account is needed. The
@@ -320,53 +337,55 @@ impl IdentityRegister {
         presented: &str,
         now: u64,
     ) -> Result<SubjectCapability, IdentityError> {
-        let refused = || IdentityError::RecoveryRefused {
-            reason: "the recovery code is not usable",
-        };
-        let (lookup, secret) = crate::recovery::parse_presented(presented).ok_or_else(refused)?;
-        let verifier = crate::recovery::keyed_verifier(&self.handle_key, &lookup, &secret);
-        let membership_id = self
-            .indexes
-            .recovery_membership(&lookup)
-            .and_then(|membership| self.recovery_codes.get(membership))
-            .filter(|set| {
-                set.verifiers.get(&lookup).is_some_and(|stored| {
-                    bool::from(subtle::ConstantTimeEq::ct_eq(
-                        stored.as_bytes(),
-                        verifier.as_bytes(),
-                    ))
-                })
-            })
-            .map(|set| set.membership.clone())
-            .ok_or_else(refused)?;
-        let membership = self.memberships.get(&membership_id).ok_or_else(refused)?;
-        if membership.state.is_terminal() || membership.state == MembershipState::Leaving {
-            return Err(refused());
-        }
-        let subject = membership.subject.clone();
-        let digest = Sha256::digest(format!("recovery|{lookup}").as_bytes());
-        let role = RoleCapability::subject_controller(ActorRef::new(format!(
-            "subject-recovery-{}",
-            &hex::encode(digest)[..32]
-        ))?);
         self.preflighted(|register| {
-            register
-                .apply_begin_recovery(&role, &subject, &membership_id, now)
-                .map_err(|_| refused())?;
+            let refused = || IdentityError::RecoveryRefused {
+                reason: "the recovery code is not usable",
+            };
+            let (lookup, secret) =
+                crate::recovery::parse_presented(presented).ok_or_else(refused)?;
+            let verifier = crate::recovery::keyed_verifier(&register.handle_key, &lookup, &secret);
+            let membership_id = register
+                .indexes
+                .recovery_membership(&lookup)
+                .and_then(|membership| register.recovery_codes.get(membership))
+                .filter(|set| {
+                    set.verifiers.get(&lookup).is_some_and(|stored| {
+                        bool::from(subtle::ConstantTimeEq::ct_eq(
+                            stored.as_bytes(),
+                            verifier.as_bytes(),
+                        ))
+                    })
+                })
+                .map(|set| set.membership.clone())
+                .ok_or_else(refused)?;
             let membership = register
                 .memberships
                 .get(&membership_id)
                 .ok_or_else(refused)?;
-            let person = register.persons.get(&subject).ok_or_else(refused)?;
+            if membership.state.is_terminal() || membership.state == MembershipState::Leaving {
+                return Err(refused());
+            }
+            let subject = membership.subject.clone();
+            // Beginning recovery changes neither of these.
+            let (application, membership_epoch) =
+                (membership.application.clone(), membership.membership_epoch);
+            let digest = Sha256::digest(format!("recovery|{lookup}").as_bytes());
+            let role = RoleCapability::subject_controller(ActorRef::new(format!(
+                "subject-recovery-{}",
+                &hex::encode(digest)[..32]
+            ))?);
+            let person_epoch = register
+                .apply_begin_recovery(&role, &subject, &membership_id, now)
+                .map_err(|_| refused())?;
             Ok(SubjectCapability {
                 role,
                 subject: subject.clone(),
-                person_epoch: person.person_epoch,
+                person_epoch,
                 relation: Some(SubjectRelation {
-                    application: membership.application.clone(),
+                    application,
                     membership: membership_id,
                     binding: None,
-                    membership_epoch: membership.membership_epoch,
+                    membership_epoch,
                 }),
                 class: SubjectSessionClass::RightsRecovery,
                 authenticated_at: now,
@@ -386,21 +405,22 @@ impl IdentityRegister {
         cap: &SubjectCapability,
         now: u64,
     ) -> Result<(), IdentityError> {
-        let refused = || IdentityError::RecoveryRefused {
-            reason: "no recovery can be contested",
-        };
-        self.require_subject(cap, "contest-recovery", &cap.subject)?;
-        if cap.origin != crate::subject::SubjectOrigin::ProviderLogin || cap.binding().is_none() {
-            return Err(refused());
-        }
-        let attempt = self
-            .recovery_attempts
-            .get(&cap.subject)
-            .cloned()
-            .filter(|attempt| attempt.contested_at.is_none() && now < attempt.quarantine_until)
-            .ok_or_else(refused)?;
-        let subject = cap.subject.clone();
         self.preflighted(|register| {
+            let refused = || IdentityError::RecoveryRefused {
+                reason: "no recovery can be contested",
+            };
+            register.require_subject(cap, "contest-recovery", &cap.subject)?;
+            if cap.origin != crate::subject::SubjectOrigin::ProviderLogin || cap.binding().is_none()
+            {
+                return Err(refused());
+            }
+            let attempt = register
+                .recovery_attempts
+                .get(&cap.subject)
+                .cloned()
+                .filter(|attempt| attempt.contested_at.is_none() && now < attempt.quarantine_until)
+                .ok_or_else(refused)?;
+            let subject = cap.subject.clone();
             register.require_sequence_headroom(2)?;
             let person = register.person_mut(&subject)?;
             if person.control != ControlState::RecoveryHeld {
@@ -500,49 +520,50 @@ impl IdentityRegister {
         subject: &SubjectId,
         now: u64,
     ) -> Result<(), IdentityError> {
-        require_capability(
-            cap,
-            &[IdentityActorRole::IdentityAdjudicator],
-            "complete-recovery",
-        )?;
-        // A contested attempt never completes, whatever control it restored.
-        if self
-            .recovery_attempts
-            .get(subject)
-            .is_some_and(|attempt| attempt.contested_at.is_some())
-        {
-            return Err(IdentityError::RecoveryContested);
-        }
-        // A person not recovery-held has nothing to complete (checked as before P4).
-        if let Some(person) = self.persons.get(subject)
-            && person.control != ControlState::RecoveryHeld
-        {
-            return Err(IdentityError::ControlNotCurrent {
-                subject: subject.to_string(),
-                control: person.control.as_token(),
-                action: "complete recovery",
-            });
-        }
-        let attempt =
-            self.recovery_attempts
-                .get(subject)
-                .ok_or(IdentityError::RecoveryRefused {
-                    reason: "no recovery attempt is pending",
-                })?;
-        if attempt.contested_at.is_some() {
-            return Err(IdentityError::RecoveryContested);
-        }
-        if now < attempt.quarantine_until {
-            return Err(IdentityError::RecoveryQuarantineActive);
-        }
-        if attempt
-            .conflicted_adjudicators
-            .iter()
-            .any(|conflicted| conflicted == &cap.actor().actor_ref)
-        {
-            return Err(IdentityError::RecoveryAdjudicatorConflict);
-        }
         self.preflighted(|register| {
+            require_capability(
+                cap,
+                &[IdentityActorRole::IdentityAdjudicator],
+                "complete-recovery",
+            )?;
+            // A contested attempt never completes, whatever control it restored.
+            if register
+                .recovery_attempts
+                .get(subject)
+                .is_some_and(|attempt| attempt.contested_at.is_some())
+            {
+                return Err(IdentityError::RecoveryContested);
+            }
+            // A person not recovery-held has nothing to complete (checked as before P4).
+            if let Some(person) = register.persons.get(subject)
+                && person.control != ControlState::RecoveryHeld
+            {
+                return Err(IdentityError::ControlNotCurrent {
+                    subject: subject.to_string(),
+                    control: person.control.as_token(),
+                    action: "complete recovery",
+                });
+            }
+            let attempt =
+                register
+                    .recovery_attempts
+                    .get(subject)
+                    .ok_or(IdentityError::RecoveryRefused {
+                        reason: "no recovery attempt is pending",
+                    })?;
+            if attempt.contested_at.is_some() {
+                return Err(IdentityError::RecoveryContested);
+            }
+            if now < attempt.quarantine_until {
+                return Err(IdentityError::RecoveryQuarantineActive);
+            }
+            if attempt
+                .conflicted_adjudicators
+                .iter()
+                .any(|conflicted| conflicted == &cap.actor().actor_ref)
+            {
+                return Err(IdentityError::RecoveryAdjudicatorConflict);
+            }
             register.apply_complete_recovery(cap, subject)?;
             register.recovery_attempts.remove(subject);
             Ok(())

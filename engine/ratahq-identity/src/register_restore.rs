@@ -599,12 +599,12 @@ impl IdentityRegister {
             .map_err(|error| IdentityError::RestoreInvariantViolated {
                 detail: format!("provider route failed revalidation: {error}"),
             })?;
-        let persons = snapshot
+        let mut persons: BTreeMap<SubjectId, PersonRecord> = snapshot
             .persons
             .into_iter()
             .map(|(subject, record)| (subject, record.into_record()))
             .collect();
-        let bindings = snapshot
+        let mut bindings: BTreeMap<BindingId, BindingRecord> = snapshot
             .bindings
             .into_iter()
             .map(|(id, record)| (id, record.into_record()))
@@ -633,6 +633,8 @@ impl IdentityRegister {
             handle_key: &snapshot.handle_key,
         };
         view.validate_invariants()?;
+        backfill_compromise_recorders(&mut persons, &snapshot.events);
+        backfill_departure_fences(&mut bindings, &snapshot.memberships, &snapshot.events);
         let indexes = RegisterIndexes::rebuild(
             snapshot.memberships.values(),
             bindings.values(),
@@ -661,6 +663,73 @@ impl IdentityRegister {
             events: VecDeque::from(snapshot.events),
             indexes,
         })
+    }
+}
+
+// A snapshot written before the compromise recorder and the fence cause were kept in state
+// carries neither. The decisions that need them used to read the retained journal; restore
+// recovers each fact from that journal once, where it is still retained, so the restored
+// register decides as the register that wrote the snapshot did. A fact no retained event
+// proves stays absent: see `PersonRecord::compromise_recorder` for the refusal that follows.
+
+/// The newest retained `-> compromised` control change of each compromised person without a
+/// recorder. Only the roles `record_compromise` admits count: a contested recovery journals a
+/// control change back to `compromised` under the subject's own session, and that subject is
+/// not the recorder.
+fn backfill_compromise_recorders(
+    persons: &mut BTreeMap<SubjectId, PersonRecord>,
+    events: &[IdentityEvent],
+) {
+    for person in persons.values_mut() {
+        if person.control != ControlState::Compromised || person.compromise_recorded_by.is_some() {
+            continue;
+        }
+        person.compromise_recorded_by = events
+            .iter()
+            .rev()
+            .find(|event| {
+                event.subject.as_ref() == Some(&person.subject)
+                    && matches!(
+                        &event.kind,
+                        IdentityEventKind::PersonControlChanged { after, .. }
+                            if after == ControlState::Compromised.as_token()
+                    )
+                    && matches!(
+                        event.actor.role,
+                        IdentityActorRole::IdentityAdjudicator
+                            | IdentityActorRole::ConstitutionalPolicyAuthority
+                    )
+            })
+            .map(|event| event.actor.actor_ref.clone());
+    }
+}
+
+/// The departure fence of each revoked binding of a `leaving` membership that a retained
+/// `departure-fence` event names — the only bindings a departure sign-in ever looks at.
+fn backfill_departure_fences(
+    bindings: &mut BTreeMap<BindingId, BindingRecord>,
+    memberships: &BTreeMap<MembershipId, MembershipRecord>,
+    events: &[IdentityEvent],
+) {
+    for binding in bindings.values_mut() {
+        let leaving = memberships
+            .get(&binding.membership_id)
+            .is_some_and(|membership| membership.state == MembershipState::Leaving);
+        if binding.fenced_by.is_some()
+            || !leaving
+            || !matches!(
+                binding.state,
+                BindingState::Revoked | BindingState::Tombstoned
+            )
+        {
+            continue;
+        }
+        if events.iter().any(|event| {
+            event.binding.as_ref() == Some(&binding.binding_id)
+                && event.reason_class == BindingFence::Departure.reason_class()
+        }) {
+            binding.fenced_by = Some(BindingFence::Departure);
+        }
     }
 }
 
@@ -1116,5 +1185,222 @@ mod tests {
             Some(BindingFence::Departure)
         );
         restore_signed_forgery(&register, |_| {}).unwrap();
+    }
+
+    /// A snapshot as written before the compromise recorder and the fence cause were kept in
+    /// state: neither field exists anywhere.
+    fn strip_legacy_facts(snapshot: &mut serde_json::Value) {
+        for person in snapshot["persons"].as_object_mut().unwrap().values_mut() {
+            person
+                .as_object_mut()
+                .unwrap()
+                .remove("compromise_recorded_by");
+        }
+        for binding in snapshot["bindings"].as_object_mut().unwrap().values_mut() {
+            binding.as_object_mut().unwrap().remove("fenced_by");
+        }
+    }
+
+    fn compromise_sequence(register: &IdentityRegister) -> u64 {
+        register
+            .events()
+            .iter()
+            .rev()
+            .find(|event| {
+                matches!(
+                    &event.kind,
+                    IdentityEventKind::PersonControlChanged { after, .. } if after == "compromised"
+                )
+            })
+            .unwrap()
+            .sequence
+    }
+
+    #[test]
+    fn a_legacy_compromise_restores_with_its_recorder_conflicted() {
+        let mut register = register();
+        login_settled_alice(&mut register);
+        let shown = alice_enrols(&mut register, 1);
+        register
+            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
+            .unwrap();
+        let mut restored = restore_signed_forgery(&register, strip_legacy_facts).unwrap();
+        assert_whole_state_eq(&register, &restored);
+        restored
+            .begin_recovery_with_code(&shown[0], RECOVERY_BEGUN_AT)
+            .unwrap();
+        assert_eq!(
+            restored
+                .complete_recovery(&adjudicator(), &subject("alice"), AFTER_QUARANTINE)
+                .unwrap_err(),
+            IdentityError::RecoveryAdjudicatorConflict
+        );
+        restored
+            .complete_recovery(&other_adjudicator(), &subject("alice"), AFTER_QUARANTINE)
+            .unwrap();
+    }
+
+    /// A contest journals a change back to `compromised` under the subject's own session,
+    /// after the compromise it answers. The recorder is still the adjudicator.
+    #[test]
+    fn a_legacy_compromise_recorder_is_not_the_subject_that_contested_its_recovery() {
+        let mut register = register();
+        let membership = login_settled_alice(&mut register);
+        let binding = alice_binding(&register, &membership);
+        let shown = alice_enrols(&mut register, 1);
+        register
+            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
+            .unwrap();
+        register
+            .begin_recovery_with_code(&shown[0], RECOVERY_BEGUN_AT)
+            .unwrap();
+        register
+            .transition_binding(
+                &adjudicator(),
+                &binding,
+                BindingTransition::Restore,
+                "provider-account-verified",
+            )
+            .unwrap();
+        let login = register
+            .login_session_capability(fresh_login(&register, APP_A, "sub-alice"), tokens::NOW)
+            .unwrap();
+        register
+            .contest_recovery(&login, RECOVERY_BEGUN_AT + 60)
+            .unwrap();
+        let contest = register.events().iter().rev().find(|event| {
+            matches!(
+                &event.kind,
+                IdentityEventKind::PersonControlChanged { after, .. } if after == "compromised"
+            )
+        });
+        assert_eq!(
+            contest.unwrap().actor.role,
+            IdentityActorRole::SubjectController
+        );
+        let restored = restore_signed_forgery(&register, strip_legacy_facts).unwrap();
+        assert_whole_state_eq(&register, &restored);
+        assert_eq!(
+            restored
+                .person(&subject("alice"))
+                .unwrap()
+                .compromise_recorded_by,
+            Some(adjudicator().actor().actor_ref)
+        );
+    }
+
+    #[test]
+    fn a_legacy_compromise_whose_event_was_trimmed_refuses_recovery_until_recorded_again() {
+        let mut register = register();
+        login_settled_alice(&mut register);
+        let shown = alice_enrols(&mut register, 1);
+        register
+            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
+            .unwrap();
+        let recorded_at = compromise_sequence(&register);
+        let mut restored = restore_signed_forgery(&register, |snapshot| {
+            strip_legacy_facts(snapshot);
+            snapshot["events"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|event| event["sequence"].as_u64().unwrap() > recorded_at);
+        })
+        .unwrap();
+        assert_eq!(
+            restored
+                .person(&subject("alice"))
+                .unwrap()
+                .compromise_recorder(),
+            Some(crate::person::CompromiseRecorder::Unknown)
+        );
+        assert_eq!(restore_sealed_roundtrip(&restored), restored);
+        // No recovery begins, so no adjudicator can complete one, and no code is consumed.
+        let before = restored.clone();
+        assert_eq!(
+            restored
+                .begin_recovery_with_code(&shown[0], RECOVERY_BEGUN_AT)
+                .unwrap_err(),
+            recovery_refused()
+        );
+        assert!(matches!(
+            restored.begin_recovery_as(&subject("alice")).unwrap_err(),
+            IdentityError::RecoveryRefused { .. }
+        ));
+        assert_whole_state_eq(&before, &restored);
+        for adjudicator in [adjudicator(), other_adjudicator()] {
+            assert!(matches!(
+                restored
+                    .complete_recovery(&adjudicator, &subject("alice"), AFTER_QUARANTINE)
+                    .unwrap_err(),
+                IdentityError::ControlNotCurrent { .. }
+            ));
+        }
+        // Recording the compromise again names a recorder, who is then the one excluded.
+        restored
+            .record_compromise(&other_adjudicator(), &subject("alice"), "re-recorded")
+            .unwrap();
+        restored
+            .begin_recovery_with_code(&shown[0], RECOVERY_BEGUN_AT)
+            .unwrap();
+        assert_eq!(
+            restored
+                .complete_recovery(&other_adjudicator(), &subject("alice"), AFTER_QUARANTINE)
+                .unwrap_err(),
+            IdentityError::RecoveryAdjudicatorConflict
+        );
+        restored
+            .complete_recovery(&adjudicator(), &subject("alice"), AFTER_QUARANTINE)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_legacy_departure_restores_its_fence_and_the_departure_sign_in_works() {
+        let mut register = register();
+        let membership = login_settled_alice(&mut register);
+        let second = alice_links_second(&mut register);
+        let unlink = alice_stepped_up(&register, StepUpAction::Unlink);
+        register.unlink_binding(&unlink, &second).unwrap();
+        let leave = alice_stepped_up(&register, StepUpAction::Leave);
+        register
+            .leave_application(&leave, &subject("alice"), &application(APP_A))
+            .unwrap();
+        let restored = restore_signed_forgery(&register, strip_legacy_facts).unwrap();
+        assert_whole_state_eq(&register, &restored);
+        let departure = restored
+            .login_session_capability(fresh_login(&restored, APP_A, "sub-alice"), tokens::NOW)
+            .unwrap();
+        assert_eq!(departure.class(), SubjectSessionClass::Departure);
+        assert_eq!(departure.membership(), Some(&membership));
+        // The account unlinked before the leave was not fenced by it and earns nothing.
+        assert!(
+            restored
+                .login_session_capability(
+                    fresh_login(&restored, APP_A, "sub-alice-second"),
+                    tokens::NOW
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn restoring_a_current_snapshot_reseals_to_the_same_bytes() {
+        let (signer, verifying) = test_snapshot_authority();
+        let mut register = register();
+        login_settled_alice(&mut register);
+        settled_person(&mut register, "bob", APP_A, "user-bob");
+        settled_person(&mut register, "carol", APP_B, "user-carol");
+        let quiet = register.seal(&signer).unwrap();
+        register
+            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
+            .unwrap();
+        register
+            .leave_as(&subject("bob"), &application(APP_A))
+            .unwrap();
+        let eventful = register.seal(&signer).unwrap();
+        for sealed in [quiet, eventful] {
+            let restored = IdentityRegister::restore_sealed(&sealed, &verifying).unwrap();
+            assert_eq!(restored.seal(&signer).unwrap().snapshot, sealed.snapshot);
+        }
+        assert_whole_state_eq(&register, &restore_sealed_roundtrip(&register));
     }
 }

@@ -258,12 +258,12 @@ impl RegisterHarness {
         request: CreateOrBindRequest,
     ) -> Result<CeremonyRecord, IdentityError> {
         if request.authenticated.proof_class() == ProofClass::ProviderAssertion {
-            return self.register.run_create_or_bind(
-                &RoleCapability::subject_controller(
-                    login_actor_ref(request.authenticated.key(), &request.application).unwrap(),
-                ),
-                request,
+            let cap = RoleCapability::subject_controller(
+                login_actor_ref(request.authenticated.key(), &request.application).unwrap(),
             );
+            return self
+                .register
+                .preflighted(|register| register.run_create_or_bind(&cap, request));
         }
         self.register.create_or_bind(&provisioner(), request)
     }

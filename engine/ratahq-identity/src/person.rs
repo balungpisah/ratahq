@@ -194,9 +194,20 @@ pub struct PersonRecord {
     pub(crate) restored_by_split: Option<ResolutionCaseId>,
     /// The actor that recorded this person's most recent compromise. A recovery that answers
     /// it may not be completed by that actor (no investigate-and-approve), so the fact lives
-    /// in state rather than in the bounded event journal.
+    /// in state rather than in the bounded event journal. Absent on a compromised person only
+    /// when a snapshot from before the recorder was kept is restored and its journal no longer
+    /// holds the compromise: see [`PersonRecord::compromise_recorder`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) compromise_recorded_by: Option<ActorRef>,
+}
+
+/// Who recorded a compromised person's current compromise.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CompromiseRecorder<'a> {
+    Known(&'a ActorRef),
+    /// Nothing in state or in the retained journal names the recorder, so no adjudicator can
+    /// be shown not to be it: recovery cannot begin until the compromise is recorded again.
+    Unknown,
 }
 
 /// Crate-private deserialization mirror of [`ParticipationEpochRecord`] for store rehydration.
@@ -270,6 +281,15 @@ impl PersonRecord {
 
     pub fn person_epoch(&self) -> u64 {
         self.person_epoch
+    }
+
+    /// `None` unless control is compromised.
+    pub(crate) fn compromise_recorder(&self) -> Option<CompromiseRecorder<'_>> {
+        (self.control == ControlState::Compromised).then(|| {
+            self.compromise_recorded_by
+                .as_ref()
+                .map_or(CompromiseRecorder::Unknown, CompromiseRecorder::Known)
+        })
     }
 
     /// Whether the record may hold, gain or act through a relation at all: a superseded,

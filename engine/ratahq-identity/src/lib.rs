@@ -72,7 +72,10 @@
 //!   working copy committed only on full success. Every successful seal restores.
 //! - **No decision reads the event journal.** It is a bounded recent window
 //!   ([`register::MAX_RETAINED_IDENTITY_EVENTS`]) for a store adapter; every fact a command
-//!   needs (who recorded a compromise, which bindings a departure fenced) is state.
+//!   needs (who recorded a compromise, which bindings a departure fenced) is state. Restore
+//!   reads it once, for a snapshot written before those facts were state: each is taken
+//!   from the retained journal where it is still there, and a compromise whose recorder is
+//!   gone admits no recovery until it is recorded again.
 //!
 //! # What restore does and does not recheck
 //!

@@ -27,64 +27,68 @@ impl IdentityRegister {
         secret: &InvitationSecret,
         now: u64,
     ) -> Result<u64, IdentityError> {
-        require_capability(
-            cap,
-            &[IdentityActorRole::IdentityProvisioner],
-            "issue-invitation",
-        )?;
-        let membership = self.memberships.get(membership_id).ok_or_else(|| {
-            IdentityError::UnknownMembership {
-                membership: membership_id.to_string(),
+        self.preflighted(|register| {
+            require_capability(
+                cap,
+                &[IdentityActorRole::IdentityProvisioner],
+                "issue-invitation",
+            )?;
+            let membership = register.memberships.get(membership_id).ok_or_else(|| {
+                IdentityError::UnknownMembership {
+                    membership: membership_id.to_string(),
+                }
+            })?;
+            if !membership.state.admits_attach_or_restore_binding() {
+                return Err(refused("the membership cannot take a new binding"));
             }
-        })?;
-        if !membership.state.admits_attach_or_restore_binding() {
-            return Err(refused("the membership cannot take a new binding"));
-        }
-        let expires_at = now
-            .checked_add(INVITATION_TTL_SECONDS)
-            .ok_or(refused("the invitation expiry overflows"))?;
-        let (application, tenant, membership_epoch) = (
-            membership.application.clone(),
-            membership.tenant.clone(),
-            membership.membership_epoch,
-        );
-        self.require_sequence_headroom(1)?;
-        let kept = |invitation: &InvitationRecord| {
-            invitation.expires_at > now && &invitation.membership != membership_id
-        };
-        if self
-            .invitations
-            .values()
-            .filter(|invitation| kept(invitation))
-            .count()
-            >= MAX_OUTSTANDING_INVITATIONS
-        {
-            return Err(refused("too many outstanding invitations"));
-        }
-        self.invitations.retain(|_, invitation| kept(invitation));
-        self.invitations.insert(
-            secret.verifier(),
-            InvitationRecord {
-                membership: membership_id.clone(),
-                application: application.clone(),
-                issued_at: now,
-                expires_at,
-            },
-        );
-        self.append(
-            cap,
-            IdentityEventKind::InvitationIssued { expires_at },
-            EventRefs {
-                application: Some(application),
-                tenant: Some(tenant),
-                membership: Some(membership_id.clone()),
-                membership_epoch: Some(membership_epoch),
-                ..EventRefs::default()
-            },
-            "invitation-issued",
-            DependencyFence::NONE,
-        )?;
-        Ok(expires_at)
+            let expires_at = now
+                .checked_add(INVITATION_TTL_SECONDS)
+                .ok_or(refused("the invitation expiry overflows"))?;
+            let (application, tenant, membership_epoch) = (
+                membership.application.clone(),
+                membership.tenant.clone(),
+                membership.membership_epoch,
+            );
+            register.require_sequence_headroom(1)?;
+            let kept = |invitation: &InvitationRecord| {
+                invitation.expires_at > now && &invitation.membership != membership_id
+            };
+            if register
+                .invitations
+                .values()
+                .filter(|invitation| kept(invitation))
+                .count()
+                >= MAX_OUTSTANDING_INVITATIONS
+            {
+                return Err(refused("too many outstanding invitations"));
+            }
+            register
+                .invitations
+                .retain(|_, invitation| kept(invitation));
+            register.invitations.insert(
+                secret.verifier(),
+                InvitationRecord {
+                    membership: membership_id.clone(),
+                    application: application.clone(),
+                    issued_at: now,
+                    expires_at,
+                },
+            );
+            register.append(
+                cap,
+                IdentityEventKind::InvitationIssued { expires_at },
+                EventRefs {
+                    application: Some(application),
+                    tenant: Some(tenant),
+                    membership: Some(membership_id.clone()),
+                    membership_epoch: Some(membership_epoch),
+                    ..EventRefs::default()
+                },
+                "invitation-issued",
+                DependencyFence::NONE,
+            )?;
+            Ok(expires_at)
+        })
     }
 
     /// Redeem an invitation with a fresh verified login: the login's principal is linked into
@@ -101,57 +105,57 @@ impl IdentityRegister {
         verified: VerifiedProviderLogin,
         now: u64,
     ) -> Result<InvitationRedemption, IdentityError> {
-        let unusable = || refused("the invitation is not redeemable");
-        let verifier = presented_verifier(presented).ok_or_else(unusable)?;
-        let invitation = self
-            .invitations
-            .get(&verifier)
-            .filter(|invitation| invitation.expires_at > now)
-            .cloned()
-            .ok_or_else(unusable)?;
-        self.require_current_login(&verified, now)?;
-        if verified.application != invitation.application {
-            return Err(unusable());
-        }
-        let membership = self
-            .memberships
-            .get(&invitation.membership)
-            .ok_or_else(unusable)?;
-        let subject = membership.subject.clone();
-        let person_epoch = self
-            .persons
-            .get(&subject)
-            .map(PersonRecord::person_epoch)
-            .ok_or_else(unusable)?;
-        let digest = Sha256::digest(verifier.as_bytes());
-        let cap = SubjectCapability {
-            role: RoleCapability::subject_controller(ActorRef::new(format!(
-                "subject-invitation-{}",
-                &hex::encode(digest)[..32]
-            ))?),
-            subject: subject.clone(),
-            person_epoch,
-            relation: Some(SubjectRelation {
-                application: membership.application.clone(),
-                membership: membership.membership_id.clone(),
-                binding: None,
-                membership_epoch: membership.membership_epoch,
-            }),
-            class: SubjectSessionClass::Ordinary,
-            authenticated_at: verified.authenticated_at,
-            step_up: crate::subject::StepUpProof::InvitationRedemption,
-            origin: crate::subject::SubjectOrigin::ProviderLogin,
-        };
-        let principal = AuthenticatedPrincipal::from_invitation_redemption(
-            verified.principal,
-            verified.application,
-            verified.authenticated_at,
-        );
-        // The redemption event and the binding it creates; every link refusal is proved
-        // before the invitation is consumed.
-        self.require_sequence_headroom(2)?;
-        self.link_target(&cap, &subject, &invitation.application, &principal)?;
         self.preflighted(|register| {
+            let unusable = || refused("the invitation is not redeemable");
+            let verifier = presented_verifier(presented).ok_or_else(unusable)?;
+            let invitation = register
+                .invitations
+                .get(&verifier)
+                .filter(|invitation| invitation.expires_at > now)
+                .cloned()
+                .ok_or_else(unusable)?;
+            register.require_current_login(&verified, now)?;
+            if verified.application != invitation.application {
+                return Err(unusable());
+            }
+            let membership = register
+                .memberships
+                .get(&invitation.membership)
+                .ok_or_else(unusable)?;
+            let subject = membership.subject.clone();
+            let person_epoch = register
+                .persons
+                .get(&subject)
+                .map(PersonRecord::person_epoch)
+                .ok_or_else(unusable)?;
+            let digest = Sha256::digest(verifier.as_bytes());
+            let cap = SubjectCapability {
+                role: RoleCapability::subject_controller(ActorRef::new(format!(
+                    "subject-invitation-{}",
+                    &hex::encode(digest)[..32]
+                ))?),
+                subject: subject.clone(),
+                person_epoch,
+                relation: Some(SubjectRelation {
+                    application: membership.application.clone(),
+                    membership: membership.membership_id.clone(),
+                    binding: None,
+                    membership_epoch: membership.membership_epoch,
+                }),
+                class: SubjectSessionClass::Ordinary,
+                authenticated_at: verified.authenticated_at,
+                step_up: crate::subject::StepUpProof::InvitationRedemption,
+                origin: crate::subject::SubjectOrigin::ProviderLogin,
+            };
+            let principal = AuthenticatedPrincipal::from_invitation_redemption(
+                verified.principal,
+                verified.application,
+                verified.authenticated_at,
+            );
+            // The redemption event and the binding it creates; every link refusal is proved
+            // before the invitation is consumed.
+            register.require_sequence_headroom(2)?;
+            register.link_target(&cap, &subject, &invitation.application, &principal)?;
             register.invitations.remove(&verifier);
             register.append(
                 &cap.role,

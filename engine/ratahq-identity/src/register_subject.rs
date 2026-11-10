@@ -1086,14 +1086,13 @@ mod tests {
 
     #[test]
     fn no_capability_binds_a_principal_into_another_applications_membership() {
-        // Review finding (MAJOR): a capability minted through application A's route must not
-        // bind or link a principal into the same person's application-B membership.
+        // A session minted through application A's verified login, stepped up for the very
+        // action, must not act on the same person's application-B membership: every subject
+        // command that names a relation refuses B's as another membership.
         let mut register = register();
         login_settled_alice(&mut register);
         with_route(&mut register, APP_B);
-        let cap_via_a = alice_cap(&register);
-        // Alice also holds a provisioned application-B membership.
-        register
+        let membership_b = register
             .join_application(
                 &provisioner(),
                 &subject("alice"),
@@ -1101,21 +1100,63 @@ mod tests {
                 CreationRoute::DirectSignup,
             )
             .unwrap();
+        register
+            .issue_invitation(&provisioner(), &membership_b, &secret(4), tokens::NOW)
+            .unwrap();
+        let binding_b = register
+            .redeem_with(&secret(4).expose_once(), APP_B, "sub-alice-b", tokens::NOW)
+            .unwrap()
+            .binding;
         let before = register.register.clone();
-        // Linking into B with A's capability refuses: the relation is A's membership.
+        let another_membership = |error: IdentityError| {
+            assert!(
+                matches!(
+                    error,
+                    IdentityError::SubjectMismatch {
+                        reason: "the capability names a different membership",
+                        ..
+                    }
+                ),
+                "{error:?}"
+            );
+        };
+        let link_via_a = alice_stepped_up(&register, StepUpAction::Link);
         let foreign = fresh_login(&register, APP_B, "sub-mallory");
-        assert!(matches!(
+        another_membership(
             register
-                .link_binding_from_login(&cap_via_a, &subject("alice"), foreign, tokens::NOW)
+                .link_binding_from_login(&link_via_a, &subject("alice"), foreign, tokens::NOW)
                 .unwrap_err(),
-            IdentityError::SubjectMismatch {
-                reason: "the capability names a different membership",
-                ..
-            }
-        ));
-        // No create-or-bind entry attaches a principal to an existing person: the ceremony
-        // has no such branch, and naming alice as the new person refuses — through a
-        // verified login ...
+        );
+        let account_b = account_login(
+            &register,
+            APP_B,
+            "user-mallory",
+            ProofClass::ApplicationCredential,
+        );
+        another_membership(
+            register
+                .link_binding(
+                    &link_via_a,
+                    &subject("alice"),
+                    &application(APP_B),
+                    &account_b,
+                )
+                .unwrap_err(),
+        );
+        let unlink_via_a = alice_stepped_up(&register, StepUpAction::Unlink);
+        another_membership(
+            register
+                .unlink_binding(&unlink_via_a, &binding_b)
+                .unwrap_err(),
+        );
+        let leave_via_a = alice_stepped_up(&register, StepUpAction::Leave);
+        another_membership(
+            register
+                .leave_application(&leave_via_a, &subject("alice"), &application(APP_B))
+                .unwrap_err(),
+        );
+        // Nor does any create-or-bind entry attach a principal to an existing person: the
+        // ceremony has no such branch, through a verified login or operator provisioning.
         let foreign = fresh_login(&register, APP_B, "sub-mallory");
         assert!(matches!(
             register
@@ -1131,19 +1172,13 @@ mod tests {
                 .unwrap_err(),
             IdentityError::SubjectAlreadyExists { .. }
         ));
-        // ... and through operator provisioning.
         assert!(matches!(
             register
                 .register
                 .create_or_bind(
                     &provisioner(),
                     CreateOrBindRequest {
-                        authenticated: account_login(
-                            &register,
-                            APP_B,
-                            "user-mallory",
-                            ProofClass::ApplicationCredential
-                        ),
+                        authenticated: account_b,
                         application: application(APP_B),
                         route: CreationRoute::DirectSignup,
                         branch: CeremonyBranch::CreateProvisionalPerson {
@@ -1156,11 +1191,22 @@ mod tests {
             IdentityError::SubjectAlreadyExists { .. }
         ));
         assert_whole_state_eq(&before, &register);
-        // The foreign principal stays unbound: it resolves no session for alice.
         assert!(
             register
                 .login_session_capability(fresh_login(&register, APP_B, "sub-mallory"), tokens::NOW)
                 .is_err()
+        );
+        // The same capabilities act on A's membership: what refused above was the relation.
+        let own = fresh_login(&register, APP_A, "sub-alice-extra");
+        register
+            .link_binding_from_login(&link_via_a, &subject("alice"), own, tokens::NOW)
+            .unwrap();
+        register
+            .leave_application(&leave_via_a, &subject("alice"), &application(APP_A))
+            .unwrap();
+        assert_eq!(
+            register.membership(&membership_b).unwrap().state,
+            MembershipState::Active
         );
     }
 

@@ -23,10 +23,15 @@
 //!
 //! # Create is disjoint from reactivate
 //!
-//! [`IdentityRegister::create_or_bind`] never revives a relation. When a pair-reserving
-//! membership already exists it returns that membership's safe status — linking the presented
-//! key if the key is free and the membership still admits attachment (departure has not
-//! committed) — and stops. Reactivation is
+//! The create-or-bind ceremony ([`IdentityRegister::create_or_bind`] for operator
+//! provisioning, [`IdentityRegister::create_or_bind_from_login`] for a verified login) only
+//! creates: a provisional person with its first membership and binding, a quarantined
+//! possible duplicate, or a recorded refusal. It refuses a subject that already has a person
+//! and a key that is already reserved, and it never binds into an existing person. An
+//! existing person enters a further application through [`IdentityRegister::join_application`],
+//! which refuses with [`IdentityError::PairReservationHeld`], naming the held relation's state,
+//! while the pair holds a membership; it adds a principal to its own membership through
+//! [`IdentityRegister::link_binding`]. Reactivation is
 //! [`IdentityRegister::transition_membership`] with [`MembershipTransition::Reactivate`],
 //! which exists only for `suspended` and requires the adjudicator role.
 
@@ -286,24 +291,37 @@ impl IdentityRegister {
         Ok(result)
     }
 
-    /// Run a multi-record command whose every refusal is proved before its first write, so a
-    /// refused command leaves the register unchanged without a working copy. Under this
-    /// crate's tests a refusal that wrote anything panics, so the whole suite checks the proof.
+    /// Run a command whose every refusal is proved before its first write, so a refused
+    /// command leaves the register unchanged without a working copy. Every public mutating
+    /// command runs through here, and under this crate's tests a refusal that wrote anything
+    /// panics, so the whole suite checks the proof.
     fn preflighted<T>(
         &mut self,
         command: impl FnOnce(&mut Self) -> Result<T, IdentityError>,
     ) -> Result<T, IdentityError> {
         #[cfg(test)]
-        let before = self.clone();
+        let before = self.without_journal();
         let result = command(self);
         #[cfg(test)]
         if let Err(error) = &result {
             assert!(
-                *self == before,
+                self.without_journal() == before,
                 "a refused command ({error:?}) wrote state before refusing"
             );
         }
         result
+    }
+
+    /// A copy of everything but the retained events. Only `append` touches the journal and it
+    /// always advances `next_sequence`, which the copy keeps, so comparing two copies still
+    /// sees every journalled write without copying up to the retention bound of events for
+    /// every command.
+    #[cfg(test)]
+    fn without_journal(&mut self) -> Self {
+        let events = std::mem::take(&mut self.events);
+        let copy = self.clone();
+        self.events = events;
+        copy
     }
 
     pub fn new(
@@ -428,38 +446,41 @@ impl IdentityRegister {
         application: ApplicationId,
         tenant: TenantId,
     ) -> Result<(), IdentityError> {
-        require_capability(
-            cap,
-            &[IdentityActorRole::TenantAdministrator],
-            "register-application",
-        )?;
-        if let Some(existing) = self.applications.get(&application) {
-            if existing != &tenant {
-                return Err(IdentityError::ApplicationTenantImmutable {
-                    application: application.to_string(),
-                    owning_tenant: existing.to_string(),
-                    attempted_tenant: tenant.to_string(),
-                });
+        self.preflighted(|register| {
+            require_capability(
+                cap,
+                &[IdentityActorRole::TenantAdministrator],
+                "register-application",
+            )?;
+            if let Some(existing) = register.applications.get(&application) {
+                if existing != &tenant {
+                    return Err(IdentityError::ApplicationTenantImmutable {
+                        application: application.to_string(),
+                        owning_tenant: existing.to_string(),
+                        attempted_tenant: tenant.to_string(),
+                    });
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-        // Journal budget proved BEFORE the registry fact is installed: a sequence-ceiling
-        // refusal must not leave an application registered that was never journalled.
-        self.require_sequence_headroom(1)?;
-        self.applications
-            .insert(application.clone(), tenant.clone());
-        self.append(
-            cap,
-            IdentityEventKind::ApplicationRegistered,
-            EventRefs {
-                application: Some(application),
-                tenant: Some(tenant),
-                ..EventRefs::default()
-            },
-            "registry-fact-consumed",
-            DependencyFence::NONE,
-        )?;
-        Ok(())
+            // Journal budget proved BEFORE the registry fact is installed: a sequence-ceiling
+            // refusal must not leave an application registered that was never journalled.
+            register.require_sequence_headroom(1)?;
+            register
+                .applications
+                .insert(application.clone(), tenant.clone());
+            register.append(
+                cap,
+                IdentityEventKind::ApplicationRegistered,
+                EventRefs {
+                    application: Some(application),
+                    tenant: Some(tenant),
+                    ..EventRefs::default()
+                },
+                "registry-fact-consumed",
+                DependencyFence::NONE,
+            )?;
+            Ok(())
+        })
     }
 
     /// The registry-consumed owning tenant of an application, if registered.
@@ -493,41 +514,43 @@ impl IdentityRegister {
         cap: &RoleCapability,
         config: ProviderAdapterConfig,
     ) -> Result<(), IdentityError> {
-        require_capability(
-            cap,
-            &[
-                IdentityActorRole::TenantAdministrator,
-                IdentityActorRole::ConstitutionalPolicyAuthority,
-            ],
-            "register-provider-adapter",
-        )?;
-        let adapter = ProviderAdapter::from_config(config)?;
-        let key = adapter.own_registry_key();
-        if self.provider_adapters.contains_key(&key) {
-            return Err(IdentityError::ProviderAdapterAlreadyRegistered {
-                provider_kind: adapter.provider_kind().to_string(),
-                canonical_issuer: adapter.canonical_issuer().to_string(),
-            });
-        }
-        // Journal budget proved BEFORE the declaration is installed: a sequence-ceiling
-        // refusal must not leave an adapter registered that was never journalled.
-        self.require_sequence_headroom(1)?;
-        let kind = IdentityEventKind::ProviderAdapterRegistered {
-            provider_kind: adapter.provider_kind().clone(),
-            canonical_issuer: adapter.canonical_issuer().clone(),
-            namespace_scope_kind: adapter.namespace_scope_kind(),
-            namespace_version: adapter.namespace_version().clone(),
-            sector: adapter.sector().cloned(),
-        };
-        self.provider_adapters.insert(key, adapter);
-        self.append(
-            cap,
-            kind,
-            EventRefs::default(),
-            "provider-adapter-registered",
-            DependencyFence::NONE,
-        )?;
-        Ok(())
+        self.preflighted(|register| {
+            require_capability(
+                cap,
+                &[
+                    IdentityActorRole::TenantAdministrator,
+                    IdentityActorRole::ConstitutionalPolicyAuthority,
+                ],
+                "register-provider-adapter",
+            )?;
+            let adapter = ProviderAdapter::from_config(config)?;
+            let key = adapter.own_registry_key();
+            if register.provider_adapters.contains_key(&key) {
+                return Err(IdentityError::ProviderAdapterAlreadyRegistered {
+                    provider_kind: adapter.provider_kind().to_string(),
+                    canonical_issuer: adapter.canonical_issuer().to_string(),
+                });
+            }
+            // Journal budget proved BEFORE the declaration is installed: a sequence-ceiling
+            // refusal must not leave an adapter registered that was never journalled.
+            register.require_sequence_headroom(1)?;
+            let kind = IdentityEventKind::ProviderAdapterRegistered {
+                provider_kind: adapter.provider_kind().clone(),
+                canonical_issuer: adapter.canonical_issuer().clone(),
+                namespace_scope_kind: adapter.namespace_scope_kind(),
+                namespace_version: adapter.namespace_version().clone(),
+                sector: adapter.sector().cloned(),
+            };
+            register.provider_adapters.insert(key, adapter);
+            register.append(
+                cap,
+                kind,
+                EventRefs::default(),
+                "provider-adapter-registered",
+                DependencyFence::NONE,
+            )?;
+            Ok(())
+        })
     }
 
     /// Advance a registered adapter's canonicalization version, as provider-subject recycling
@@ -540,40 +563,42 @@ impl IdentityRegister {
         canonical_issuer: &ProviderIssuer,
         namespace_version: NamespaceVersion,
     ) -> Result<(), IdentityError> {
-        require_capability(
-            cap,
-            &[
-                IdentityActorRole::TenantAdministrator,
-                IdentityActorRole::ConstitutionalPolicyAuthority,
-            ],
-            "advance-provider-namespace-version",
-        )?;
-        let key = ProviderAdapter::registry_key(provider_kind, canonical_issuer);
-        let adapter = self.provider_adapters.get(&key).ok_or_else(|| {
-            IdentityError::ProviderAdapterNotRegistered {
-                provider_kind: provider_kind.to_string(),
-                canonical_issuer: canonical_issuer.to_string(),
-            }
-        })?;
-        // Journal budget proved BEFORE the version advances: a sequence-ceiling refusal must
-        // not leave a re-versioned adapter that was never journalled.
-        self.require_sequence_headroom(1)?;
-        let before = adapter.namespace_version().clone();
-        let advanced = adapter.with_namespace_version(namespace_version.clone());
-        self.provider_adapters.insert(key, advanced);
-        self.append(
-            cap,
-            IdentityEventKind::ProviderNamespaceVersionAdvanced {
-                provider_kind: provider_kind.clone(),
-                canonical_issuer: canonical_issuer.clone(),
-                before,
-                after: namespace_version,
-            },
-            EventRefs::default(),
-            "provider-namespace-version-advanced",
-            DependencyFence::NONE,
-        )?;
-        Ok(())
+        self.preflighted(|register| {
+            require_capability(
+                cap,
+                &[
+                    IdentityActorRole::TenantAdministrator,
+                    IdentityActorRole::ConstitutionalPolicyAuthority,
+                ],
+                "advance-provider-namespace-version",
+            )?;
+            let key = ProviderAdapter::registry_key(provider_kind, canonical_issuer);
+            let adapter = register.provider_adapters.get(&key).ok_or_else(|| {
+                IdentityError::ProviderAdapterNotRegistered {
+                    provider_kind: provider_kind.to_string(),
+                    canonical_issuer: canonical_issuer.to_string(),
+                }
+            })?;
+            // Journal budget proved BEFORE the version advances: a sequence-ceiling refusal must
+            // not leave a re-versioned adapter that was never journalled.
+            register.require_sequence_headroom(1)?;
+            let before = adapter.namespace_version().clone();
+            let advanced = adapter.with_namespace_version(namespace_version.clone());
+            register.provider_adapters.insert(key, advanced);
+            register.append(
+                cap,
+                IdentityEventKind::ProviderNamespaceVersionAdvanced {
+                    provider_kind: provider_kind.clone(),
+                    canonical_issuer: canonical_issuer.clone(),
+                    before,
+                    after: namespace_version,
+                },
+                EventRefs::default(),
+                "provider-namespace-version-advanced",
+                DependencyFence::NONE,
+            )?;
+            Ok(())
+        })
     }
 
     /// The registered adapter for one provider, if any. Read-only: a caller can look at the
@@ -805,26 +830,29 @@ impl IdentityRegister {
         cap: &RoleCapability,
         request: CreateOrBindRequest,
     ) -> Result<CeremonyRecord, IdentityError> {
-        // Operator provisioning: create a provisional person with its first membership from an
-        // application-local account, or record a refusal. It can never quarantine a duplicate
-        // or present a provider login.
-        require_capability(
-            cap,
-            &[IdentityActorRole::IdentityProvisioner],
-            "create-or-bind",
-        )?;
-        if !matches!(
-            request.branch,
-            CeremonyBranch::CreateProvisionalPerson { .. } | CeremonyBranch::RejectOrDefer { .. }
-        ) || request.authenticated.proof_class() == ProofClass::ProviderAssertion
-        {
-            return Err(IdentityError::AuthorityInsufficient {
-                action: "create-or-bind",
-                required: IdentityActorRole::SubjectController.as_token(),
-                presented: IdentityActorRole::IdentityProvisioner.as_token(),
-            });
-        }
-        self.run_create_or_bind(cap, request)
+        self.preflighted(|register| {
+            // Operator provisioning: create a provisional person with its first membership from an
+            // application-local account, or record a refusal. It can never quarantine a duplicate
+            // or present a provider login.
+            require_capability(
+                cap,
+                &[IdentityActorRole::IdentityProvisioner],
+                "create-or-bind",
+            )?;
+            if !matches!(
+                request.branch,
+                CeremonyBranch::CreateProvisionalPerson { .. }
+                    | CeremonyBranch::RejectOrDefer { .. }
+            ) || request.authenticated.proof_class() == ProofClass::ProviderAssertion
+            {
+                return Err(IdentityError::AuthorityInsufficient {
+                    action: "create-or-bind",
+                    required: IdentityActorRole::SubjectController.as_token(),
+                    presented: IdentityActorRole::IdentityProvisioner.as_token(),
+                });
+            }
+            register.run_create_or_bind(cap, request)
+        })
     }
 
     /// The create-or-bind ceremony entered by the holder of a verified provider login with no
@@ -841,19 +869,21 @@ impl IdentityRegister {
         route: CreationRoute,
         branch: CeremonyBranch,
     ) -> Result<CeremonyRecord, IdentityError> {
-        let application = verified.application.clone();
-        let authenticated = self.authenticate_provider_login(verified, now)?;
-        let request = CreateOrBindRequest {
-            authenticated,
-            application,
-            route,
-            branch,
-        };
-        let cap = RoleCapability::subject_controller(login_actor_ref(
-            request.authenticated.key(),
-            &request.application,
-        )?);
-        self.run_create_or_bind(&cap, request)
+        self.preflighted(|register| {
+            let application = verified.application.clone();
+            let authenticated = register.authenticate_provider_login(verified, now)?;
+            let request = CreateOrBindRequest {
+                authenticated,
+                application,
+                route,
+                branch,
+            };
+            let cap = RoleCapability::subject_controller(login_actor_ref(
+                request.authenticated.key(),
+                &request.application,
+            )?);
+            register.run_create_or_bind(&cap, request)
+        })
     }
 
     fn run_create_or_bind(
@@ -865,7 +895,7 @@ impl IdentityRegister {
             .authenticated
             .require_application(&request.application)?;
         let _tenant = self.owning_tenant(&request.application)?;
-        self.preflighted(|register| register.apply_create_or_bind(cap, request))
+        self.apply_create_or_bind(cap, request)
     }
 
     fn apply_create_or_bind(
@@ -981,10 +1011,12 @@ impl IdentityRegister {
         };
         let uncertainty = person.uncertainty();
         // Person creation, the optional resolution case, the membership, the binding, and the
-        // ceremony record — the whole budget, and both identifier allocations, proved before
-        // the person is installed, so no refusal can leave a person record behind.
+        // ceremony record — the whole budget, both identifier allocations and the new handle,
+        // proved before the person is installed, so no refusal can leave a person record
+        // behind. A subject with no person holds no membership, so the plan made now is the
+        // one `open_membership` makes after the insert.
         self.require_sequence_headroom(if risk.is_some() { 5 } else { 4 })?;
-        checked_advance(self.next_membership_ordinal, "membership")?;
+        self.plan_membership(&subject, &request.application)?;
         checked_advance(self.next_binding_ordinal, "binding")?;
         self.persons.insert(subject.clone(), person);
         self.append(
@@ -1084,53 +1116,53 @@ impl IdentityRegister {
         application: &ApplicationId,
         route: CreationRoute,
     ) -> Result<MembershipId, IdentityError> {
-        require_capability(
-            cap,
-            &[
-                IdentityActorRole::IdentityProvisioner,
-                IdentityActorRole::SubjectController,
-            ],
-            "join-application",
-        )?;
-        let tenant = self.owning_tenant(application)?;
-        let person =
-            self.persons
-                .get(subject)
-                .cloned()
-                .ok_or_else(|| IdentityError::UnknownSubject {
+        self.preflighted(|register| {
+            require_capability(
+                cap,
+                &[
+                    IdentityActorRole::IdentityProvisioner,
+                    IdentityActorRole::SubjectController,
+                ],
+                "join-application",
+            )?;
+            let tenant = register.owning_tenant(application)?;
+            let person = register.persons.get(subject).cloned().ok_or_else(|| {
+                IdentityError::UnknownSubject {
                     subject: subject.to_string(),
-                })?;
-        if !person.control.is_current() {
-            return Err(IdentityError::ControlNotCurrent {
-                subject: subject.to_string(),
-                control: person.control.as_token(),
-                action: "join an application",
-            });
-        }
-        if !person.admits_relation() {
-            return Err(IdentityError::ControlNotCurrent {
-                subject: subject.to_string(),
-                control: person.disposition.as_token(),
-                action: "join an application",
-            });
-        }
-        let state = if person.uncertainty().is_none()
-            && matches!(person.disposition, PersonDisposition::Canonical)
-            && person.participation.status == ParticipationEpochStatus::Active
-        {
-            MembershipState::Active
-        } else {
-            MembershipState::Provisional
-        };
-        self.open_membership(
-            cap,
-            subject,
-            application,
-            &tenant,
-            &person.participation.epoch,
-            state,
-            route,
-        )
+                }
+            })?;
+            if !person.control.is_current() {
+                return Err(IdentityError::ControlNotCurrent {
+                    subject: subject.to_string(),
+                    control: person.control.as_token(),
+                    action: "join an application",
+                });
+            }
+            if !person.admits_relation() {
+                return Err(IdentityError::ControlNotCurrent {
+                    subject: subject.to_string(),
+                    control: person.disposition.as_token(),
+                    action: "join an application",
+                });
+            }
+            let state = if person.uncertainty().is_none()
+                && matches!(person.disposition, PersonDisposition::Canonical)
+                && person.participation.status == ParticipationEpochStatus::Active
+            {
+                MembershipState::Active
+            } else {
+                MembershipState::Provisional
+            };
+            register.open_membership(
+                cap,
+                subject,
+                application,
+                &tenant,
+                &person.participation.epoch,
+                state,
+                route,
+            )
+        })
     }
 
     // -----------------------------------------------------------------------------------
@@ -1147,38 +1179,40 @@ impl IdentityRegister {
         cap: &RoleCapability,
         subject: &SubjectId,
     ) -> Result<(), IdentityError> {
-        require_capability(
-            cap,
-            &[IdentityActorRole::ConstitutionalPolicyAuthority],
-            "activate-participation-epoch",
-        )?;
-        self.require_sequence_headroom(1)?;
-        let person = self.person_mut(subject)?;
-        let before = person.participation.status;
-        if before != ParticipationEpochStatus::Proposed {
-            return Err(IdentityError::ParticipationEpochNotActive {
-                epoch: person.participation.epoch.to_string(),
-                status: before.as_token(),
-            });
-        }
-        let person_epoch = checked_advance(person.person_epoch, "person-epoch")?;
-        person.participation.status = ParticipationEpochStatus::Active;
-        person.person_epoch = person_epoch;
-        self.append(
-            cap,
-            IdentityEventKind::ParticipationEpochStatusChanged {
-                before: before.as_token().to_owned(),
-                after: "active".to_owned(),
-            },
-            EventRefs {
-                subject: Some(subject.clone()),
-                person_epoch: Some(person_epoch),
-                ..EventRefs::default()
-            },
-            "epoch-decision-manifest-complete",
-            DependencyFence::NONE,
-        )?;
-        Ok(())
+        self.preflighted(|register| {
+            require_capability(
+                cap,
+                &[IdentityActorRole::ConstitutionalPolicyAuthority],
+                "activate-participation-epoch",
+            )?;
+            register.require_sequence_headroom(1)?;
+            let person = register.person_mut(subject)?;
+            let before = person.participation.status;
+            if before != ParticipationEpochStatus::Proposed {
+                return Err(IdentityError::ParticipationEpochNotActive {
+                    epoch: person.participation.epoch.to_string(),
+                    status: before.as_token(),
+                });
+            }
+            let person_epoch = checked_advance(person.person_epoch, "person-epoch")?;
+            person.participation.status = ParticipationEpochStatus::Active;
+            person.person_epoch = person_epoch;
+            register.append(
+                cap,
+                IdentityEventKind::ParticipationEpochStatusChanged {
+                    before: before.as_token().to_owned(),
+                    after: "active".to_owned(),
+                },
+                EventRefs {
+                    subject: Some(subject.clone()),
+                    person_epoch: Some(person_epoch),
+                    ..EventRefs::default()
+                },
+                "epoch-decision-manifest-complete",
+                DependencyFence::NONE,
+            )?;
+            Ok(())
+        })
     }
 
     /// Adjudicate a provisional root as this human's canonical record, after the declared
@@ -1192,48 +1226,50 @@ impl IdentityRegister {
         subject: &SubjectId,
         reason_class: &str,
     ) -> Result<(), IdentityError> {
-        require_capability(
-            cap,
-            &[IdentityActorRole::IdentityAdjudicator],
-            "canonicalize-person",
-        )?;
-        self.require_sequence_headroom(1)?;
-        let person = self.person_mut(subject)?;
-        if !matches!(person.disposition, PersonDisposition::Provisional) {
-            return Err(IdentityError::ControlNotCurrent {
-                subject: subject.to_string(),
-                control: person.disposition.as_token(),
-                action: "become canonical",
-            });
-        }
-        if !matches!(person.resolution, ResolutionState::Settled) {
-            return Err(IdentityError::ResolutionCaseOpen {
-                case: person
-                    .resolution
-                    .case()
-                    .map(ToString::to_string)
-                    .unwrap_or_default(),
-                subject: subject.to_string(),
-            });
-        }
-        let person_epoch = checked_advance(person.person_epoch, "person-epoch")?;
-        person.disposition = PersonDisposition::Canonical;
-        person.person_epoch = person_epoch;
-        self.append(
-            cap,
-            IdentityEventKind::PersonDispositionChanged {
-                before: "provisional".to_owned(),
-                after: "canonical".to_owned(),
-            },
-            EventRefs {
-                subject: Some(subject.clone()),
-                person_epoch: Some(person_epoch),
-                ..EventRefs::default()
-            },
-            reason_class,
-            DependencyFence::NONE,
-        )?;
-        Ok(())
+        self.preflighted(|register| {
+            require_capability(
+                cap,
+                &[IdentityActorRole::IdentityAdjudicator],
+                "canonicalize-person",
+            )?;
+            register.require_sequence_headroom(1)?;
+            let person = register.person_mut(subject)?;
+            if !matches!(person.disposition, PersonDisposition::Provisional) {
+                return Err(IdentityError::ControlNotCurrent {
+                    subject: subject.to_string(),
+                    control: person.disposition.as_token(),
+                    action: "become canonical",
+                });
+            }
+            if !matches!(person.resolution, ResolutionState::Settled) {
+                return Err(IdentityError::ResolutionCaseOpen {
+                    case: person
+                        .resolution
+                        .case()
+                        .map(ToString::to_string)
+                        .unwrap_or_default(),
+                    subject: subject.to_string(),
+                });
+            }
+            let person_epoch = checked_advance(person.person_epoch, "person-epoch")?;
+            person.disposition = PersonDisposition::Canonical;
+            person.person_epoch = person_epoch;
+            register.append(
+                cap,
+                IdentityEventKind::PersonDispositionChanged {
+                    before: "provisional".to_owned(),
+                    after: "canonical".to_owned(),
+                },
+                EventRefs {
+                    subject: Some(subject.clone()),
+                    person_epoch: Some(person_epoch),
+                    ..EventRefs::default()
+                },
+                reason_class,
+                DependencyFence::NONE,
+            )?;
+            Ok(())
+        })
     }
 
     /// Open a suspected-duplicate or contested case against a person. The membership is not
@@ -1250,43 +1286,47 @@ impl IdentityRegister {
         decision: DuplicateRiskDecision,
         reason_class: &str,
     ) -> Result<(), IdentityError> {
-        require_capability(
-            cap,
-            &[IdentityActorRole::IdentityAdjudicator],
-            "open-resolution-case",
-        )?;
-        self.require_sequence_headroom(1)?;
-        let person = self.person_mut(subject)?;
-        if let Some(open) = person.resolution.case() {
-            return Err(IdentityError::ResolutionCaseOpen {
-                case: open.to_string(),
-                subject: subject.to_string(),
-            });
-        }
-        let person_epoch = checked_advance(person.person_epoch, "person-epoch")?;
-        person.resolution = match decision {
-            DuplicateRiskDecision::SuspectedDuplicate => {
-                ResolutionState::SuspectedDuplicate { case: case.clone() }
+        self.preflighted(|register| {
+            require_capability(
+                cap,
+                &[IdentityActorRole::IdentityAdjudicator],
+                "open-resolution-case",
+            )?;
+            register.require_sequence_headroom(1)?;
+            let person = register.person_mut(subject)?;
+            if let Some(open) = person.resolution.case() {
+                return Err(IdentityError::ResolutionCaseOpen {
+                    case: open.to_string(),
+                    subject: subject.to_string(),
+                });
             }
-            DuplicateRiskDecision::Contested => ResolutionState::Contested { case: case.clone() },
-        };
-        person.person_epoch = person_epoch;
-        let state = person.resolution.as_token();
-        self.append(
-            cap,
-            IdentityEventKind::ResolutionCaseOpened {
-                case,
-                state: state.to_owned(),
-            },
-            EventRefs {
-                subject: Some(subject.clone()),
-                person_epoch: Some(person_epoch),
-                ..EventRefs::default()
-            },
-            reason_class,
-            DependencyFence::EXHAUSTIVE,
-        )?;
-        Ok(())
+            let person_epoch = checked_advance(person.person_epoch, "person-epoch")?;
+            person.resolution = match decision {
+                DuplicateRiskDecision::SuspectedDuplicate => {
+                    ResolutionState::SuspectedDuplicate { case: case.clone() }
+                }
+                DuplicateRiskDecision::Contested => {
+                    ResolutionState::Contested { case: case.clone() }
+                }
+            };
+            person.person_epoch = person_epoch;
+            let state = person.resolution.as_token();
+            register.append(
+                cap,
+                IdentityEventKind::ResolutionCaseOpened {
+                    case,
+                    state: state.to_owned(),
+                },
+                EventRefs {
+                    subject: Some(subject.clone()),
+                    person_epoch: Some(person_epoch),
+                    ..EventRefs::default()
+                },
+                reason_class,
+                DependencyFence::EXHAUSTIVE,
+            )?;
+            Ok(())
+        })
     }
 
     /// Close the person's open case. The person returns to `settled`.
@@ -1300,38 +1340,40 @@ impl IdentityRegister {
         case: &ResolutionCaseId,
         reason_class: &str,
     ) -> Result<(), IdentityError> {
-        require_capability(
-            cap,
-            &[IdentityActorRole::IdentityAdjudicator],
-            "close-resolution-case",
-        )?;
-        self.require_sequence_headroom(1)?;
-        let person = self.person_mut(subject)?;
-        if person.resolution.case() != Some(case) {
-            return Err(IdentityError::ResolutionCaseAbsent {
-                case: case.to_string(),
-                subject: subject.to_string(),
-            });
-        }
-        let person_epoch = checked_advance(person.person_epoch, "person-epoch")?;
-        let state = person.resolution.as_token();
-        person.resolution = ResolutionState::Settled;
-        person.person_epoch = person_epoch;
-        self.append(
-            cap,
-            IdentityEventKind::ResolutionCaseClosed {
-                case: case.clone(),
-                state: state.to_owned(),
-            },
-            EventRefs {
-                subject: Some(subject.clone()),
-                person_epoch: Some(person_epoch),
-                ..EventRefs::default()
-            },
-            reason_class,
-            DependencyFence::EXHAUSTIVE,
-        )?;
-        Ok(())
+        self.preflighted(|register| {
+            require_capability(
+                cap,
+                &[IdentityActorRole::IdentityAdjudicator],
+                "close-resolution-case",
+            )?;
+            register.require_sequence_headroom(1)?;
+            let person = register.person_mut(subject)?;
+            if person.resolution.case() != Some(case) {
+                return Err(IdentityError::ResolutionCaseAbsent {
+                    case: case.to_string(),
+                    subject: subject.to_string(),
+                });
+            }
+            let person_epoch = checked_advance(person.person_epoch, "person-epoch")?;
+            let state = person.resolution.as_token();
+            person.resolution = ResolutionState::Settled;
+            person.person_epoch = person_epoch;
+            register.append(
+                cap,
+                IdentityEventKind::ResolutionCaseClosed {
+                    case: case.clone(),
+                    state: state.to_owned(),
+                },
+                EventRefs {
+                    subject: Some(subject.clone()),
+                    person_epoch: Some(person_epoch),
+                    ..EventRefs::default()
+                },
+                reason_class,
+                DependencyFence::EXHAUSTIVE,
+            )?;
+            Ok(())
+        })
     }
 
     // -----------------------------------------------------------------------------------
@@ -1351,15 +1393,20 @@ impl IdentityRegister {
         transition: MembershipTransition,
         reason_class: &str,
     ) -> Result<MembershipState, IdentityError> {
-        if matches!(
-            transition,
-            MembershipTransition::Leave | MembershipTransition::CloseTermination
-        ) {
-            return self.preflighted(|register| {
-                register.apply_leave_or_close(cap, membership_id, transition, reason_class)
-            });
-        }
-        self.apply_single_membership_transition(cap, membership_id, transition, reason_class)
+        self.preflighted(|register| {
+            if matches!(
+                transition,
+                MembershipTransition::Leave | MembershipTransition::CloseTermination
+            ) {
+                return register.apply_leave_or_close(cap, membership_id, transition, reason_class);
+            }
+            register.apply_single_membership_transition(
+                cap,
+                membership_id,
+                transition,
+                reason_class,
+            )
+        })
     }
 
     fn apply_single_membership_transition(
@@ -1488,7 +1535,8 @@ impl IdentityRegister {
 
     /// Leave (`-> leaving`, then revoke every live binding) or close (revoke every live
     /// binding, then `-> terminated`). Every refusal is proved first: the role, the edge, the
-    /// membership epoch, each binding's revision and epoch, and the journal budget.
+    /// tenant, the person, the membership epoch, each binding's revision and epoch, and the
+    /// journal budget.
     fn apply_leave_or_close(
         &mut self,
         cap: &RoleCapability,
@@ -1517,6 +1565,11 @@ impl IdentityRegister {
             },
         )?;
         self.revalidate_tenant(&membership)?;
+        if !self.persons.contains_key(&membership.subject) {
+            return Err(IdentityError::UnknownSubject {
+                subject: membership.subject.to_string(),
+            });
+        }
         let live = self.live_bindings_of(membership_id);
         checked_advance(membership.membership_epoch, "membership-epoch")?;
         self.preflight_revoke_bindings(membership_id)?;
@@ -1563,23 +1616,30 @@ impl IdentityRegister {
         subject: &SubjectId,
         application: &ApplicationId,
     ) -> Result<MembershipId, IdentityError> {
-        self.require_subject(cap, "leave", subject)?;
-        let membership_id = self
-            .pair_reservations
-            .get(&pair_key(subject, application))
-            .cloned()
-            .ok_or_else(|| IdentityError::UnknownMembership {
-                membership: pair_key(subject, application),
-            })?;
-        self.require_relation(cap, "leave", &membership_id, SubjectSessionClass::Ordinary)?;
-        self.require_step_up(cap, crate::subject::StepUpAction::Leave)?;
-        self.transition_membership(
-            &cap.role,
-            &membership_id,
-            MembershipTransition::Leave,
-            "authorized-departure",
-        )?;
-        Ok(membership_id)
+        self.preflighted(|register| {
+            register.require_subject(cap, "leave", subject)?;
+            let membership_id = register
+                .pair_reservations
+                .get(&pair_key(subject, application))
+                .cloned()
+                .ok_or_else(|| IdentityError::UnknownMembership {
+                    membership: pair_key(subject, application),
+                })?;
+            register.require_relation(
+                cap,
+                "leave",
+                &membership_id,
+                SubjectSessionClass::Ordinary,
+            )?;
+            register.require_step_up(cap, crate::subject::StepUpAction::Leave)?;
+            register.transition_membership(
+                &cap.role,
+                &membership_id,
+                MembershipTransition::Leave,
+                "authorized-departure",
+            )?;
+            Ok(membership_id)
+        })
     }
 
     /// Close a fenced departure as `terminated`. Remaining live bindings are revoked
@@ -1592,29 +1652,31 @@ impl IdentityRegister {
         cap: &SubjectCapability,
         membership_id: &MembershipId,
     ) -> Result<(), IdentityError> {
-        let subject = self
-            .memberships
-            .get(membership_id)
-            .map(|membership| membership.subject.clone())
-            .ok_or_else(|| IdentityError::UnknownMembership {
-                membership: membership_id.to_string(),
-            })?;
-        self.require_subject(cap, "close-departure", &subject)?;
-        self.require_relation(
-            cap,
-            "close-departure",
-            membership_id,
-            SubjectSessionClass::Departure,
-        )?;
-        // Close is the second half of leave: the same `Leave` step-up covers it.
-        self.require_step_up(cap, crate::subject::StepUpAction::Leave)?;
-        self.transition_membership(
-            &cap.role,
-            membership_id,
-            MembershipTransition::CloseTermination,
-            "departure-closed",
-        )?;
-        Ok(())
+        self.preflighted(|register| {
+            let subject = register
+                .memberships
+                .get(membership_id)
+                .map(|membership| membership.subject.clone())
+                .ok_or_else(|| IdentityError::UnknownMembership {
+                    membership: membership_id.to_string(),
+                })?;
+            register.require_subject(cap, "close-departure", &subject)?;
+            register.require_relation(
+                cap,
+                "close-departure",
+                membership_id,
+                SubjectSessionClass::Departure,
+            )?;
+            // Close is the second half of leave: the same `Leave` step-up covers it.
+            register.require_step_up(cap, crate::subject::StepUpAction::Leave)?;
+            register.transition_membership(
+                &cap.role,
+                membership_id,
+                MembershipTransition::CloseTermination,
+                "departure-closed",
+            )?;
+            Ok(())
+        })
     }
 
     // -----------------------------------------------------------------------------------
@@ -1631,9 +1693,11 @@ impl IdentityRegister {
         verified: VerifiedProviderLogin,
         now: u64,
     ) -> Result<BindingId, IdentityError> {
-        let application = verified.application.clone();
-        let authenticated = self.authenticate_provider_login(verified, now)?;
-        self.link_principal(cap, subject, &application, &authenticated)
+        self.preflighted(|register| {
+            let application = verified.application.clone();
+            let authenticated = register.authenticate_provider_login(verified, now)?;
+            register.link_principal(cap, subject, &application, &authenticated)
+        })
     }
 
     /// Add a binding to an existing pair-reserving membership under fresh exact proof.
@@ -1648,13 +1712,15 @@ impl IdentityRegister {
         application: &ApplicationId,
         authenticated: &AuthenticatedPrincipal,
     ) -> Result<BindingId, IdentityError> {
-        if authenticated.authenticated_at().is_some() {
-            return Err(IdentityError::SubjectMismatch {
-                action: "link",
-                reason: "a provider login links only as a consumed verified login",
-            });
-        }
-        self.link_principal(cap, subject, application, authenticated)
+        self.preflighted(|register| {
+            if authenticated.authenticated_at().is_some() {
+                return Err(IdentityError::SubjectMismatch {
+                    action: "link",
+                    reason: "a provider login links only as a consumed verified login",
+                });
+            }
+            register.link_principal(cap, subject, application, authenticated)
+        })
     }
 
     fn link_principal(
@@ -1723,25 +1789,37 @@ impl IdentityRegister {
         cap: &SubjectCapability,
         binding_id: &BindingId,
     ) -> Result<(), IdentityError> {
-        let membership_id = self
-            .bindings
-            .get(binding_id)
-            .map(|binding| binding.membership_id.clone())
-            .ok_or_else(|| IdentityError::UnknownBinding {
-                binding: binding_id.to_string(),
-            })?;
-        let subject = self
-            .memberships
-            .get(&membership_id)
-            .map(|membership| membership.subject.clone())
-            .ok_or_else(|| IdentityError::UnknownMembership {
-                membership: membership_id.to_string(),
-            })?;
-        self.require_subject(cap, "unlink", &subject)?;
-        self.require_relation(cap, "unlink", &membership_id, SubjectSessionClass::Ordinary)?;
-        self.require_step_up(cap, crate::subject::StepUpAction::Unlink)?;
-        require_capability(&cap.role, &[IdentityActorRole::SubjectController], "unlink")?;
-        self.transition_binding(&cap.role, binding_id, BindingTransition::Revoke, "unlinked")
+        self.preflighted(|register| {
+            let membership_id = register
+                .bindings
+                .get(binding_id)
+                .map(|binding| binding.membership_id.clone())
+                .ok_or_else(|| IdentityError::UnknownBinding {
+                    binding: binding_id.to_string(),
+                })?;
+            let subject = register
+                .memberships
+                .get(&membership_id)
+                .map(|membership| membership.subject.clone())
+                .ok_or_else(|| IdentityError::UnknownMembership {
+                    membership: membership_id.to_string(),
+                })?;
+            register.require_subject(cap, "unlink", &subject)?;
+            register.require_relation(
+                cap,
+                "unlink",
+                &membership_id,
+                SubjectSessionClass::Ordinary,
+            )?;
+            register.require_step_up(cap, crate::subject::StepUpAction::Unlink)?;
+            require_capability(&cap.role, &[IdentityActorRole::SubjectController], "unlink")?;
+            register.transition_binding(
+                &cap.role,
+                binding_id,
+                BindingTransition::Revoke,
+                "unlinked",
+            )
+        })
     }
 
     /// Apply one named binding transition. Terminal binding state is never undone.
@@ -1759,7 +1837,9 @@ impl IdentityRegister {
         transition: BindingTransition,
         reason_class: &str,
     ) -> Result<(), IdentityError> {
-        self.apply_binding_transition(cap, binding_id, transition, reason_class, None)
+        self.preflighted(|register| {
+            register.apply_binding_transition(cap, binding_id, transition, reason_class, None)
+        })
     }
 
     fn apply_binding_transition(
@@ -1984,6 +2064,66 @@ impl IdentityRegister {
         state: MembershipState,
         route: CreationRoute,
     ) -> Result<MembershipId, IdentityError> {
+        let MembershipPlan {
+            reservation,
+            membership_id,
+            next_ordinal,
+            handle,
+            rejoin_ordinal,
+            predecessor,
+        } = self.plan_membership(subject, application)?;
+        self.next_membership_ordinal = next_ordinal;
+        self.issued_handles.insert(handle.clone());
+        let record = MembershipRecord {
+            membership_id: membership_id.clone(),
+            subject: subject.clone(),
+            participation_epoch: participation_epoch.clone(),
+            application: application.clone(),
+            tenant: tenant.clone(),
+            handle,
+            state,
+            membership_epoch: 1,
+            binding_epoch: 1,
+            creation_route: route,
+            controller_confirmed: true,
+            application_asserted_roles: BTreeSet::new(),
+            presentation_aliases: BTreeSet::new(),
+            predecessor,
+            successor: None,
+            rejoin_ordinal,
+        };
+        self.indexes.record_membership(&record);
+        self.memberships.insert(membership_id.clone(), record);
+        self.pair_reservations
+            .insert(reservation, membership_id.clone());
+        self.append(
+            cap,
+            IdentityEventKind::MembershipCreated {
+                state: state.as_token().to_owned(),
+            },
+            EventRefs {
+                subject: Some(subject.clone()),
+                application: Some(application.clone()),
+                tenant: Some(tenant.clone()),
+                membership: Some(membership_id.clone()),
+                membership_epoch: Some(1),
+                binding_epoch: Some(1),
+                ..EventRefs::default()
+            },
+            route.as_token(),
+            DependencyFence::NONE,
+        )?;
+        Ok(membership_id)
+    }
+
+    /// Every refusal [`Self::open_membership`] can make, without writing, and the identifiers
+    /// it would allocate. The handle is a pure function of the derivation key and the next
+    /// identifiers, so its collision check needs no write either.
+    fn plan_membership(
+        &self,
+        subject: &SubjectId,
+        application: &ApplicationId,
+    ) -> Result<MembershipPlan, IdentityError> {
         let reservation = pair_key(subject, application);
         if let Some(existing) = self.pair_reservations.get(&reservation) {
             let state = self
@@ -2033,48 +2173,14 @@ impl IdentityRegister {
                 value: handle.to_string(),
             });
         }
-        self.next_membership_ordinal = next_ordinal;
-        self.issued_handles.insert(handle.clone());
-        let record = MembershipRecord {
-            membership_id: membership_id.clone(),
-            subject: subject.clone(),
-            participation_epoch: participation_epoch.clone(),
-            application: application.clone(),
-            tenant: tenant.clone(),
+        Ok(MembershipPlan {
+            reservation,
+            membership_id,
+            next_ordinal,
             handle,
-            state,
-            membership_epoch: 1,
-            binding_epoch: 1,
-            creation_route: route,
-            controller_confirmed: true,
-            application_asserted_roles: BTreeSet::new(),
-            presentation_aliases: BTreeSet::new(),
-            predecessor,
-            successor: None,
             rejoin_ordinal,
-        };
-        self.indexes.record_membership(&record);
-        self.memberships.insert(membership_id.clone(), record);
-        self.pair_reservations
-            .insert(reservation, membership_id.clone());
-        self.append(
-            cap,
-            IdentityEventKind::MembershipCreated {
-                state: state.as_token().to_owned(),
-            },
-            EventRefs {
-                subject: Some(subject.clone()),
-                application: Some(application.clone()),
-                tenant: Some(tenant.clone()),
-                membership: Some(membership_id.clone()),
-                membership_epoch: Some(1),
-                binding_epoch: Some(1),
-                ..EventRefs::default()
-            },
-            route.as_token(),
-            DependencyFence::NONE,
-        )?;
-        Ok(membership_id)
+            predecessor,
+        })
     }
 
     fn attach_binding(
@@ -2379,6 +2485,15 @@ impl IdentityRegister {
     }
 }
 
+struct MembershipPlan {
+    reservation: String,
+    membership_id: MembershipId,
+    next_ordinal: u64,
+    handle: MembershipHandle,
+    rejoin_ordinal: u64,
+    predecessor: Option<MembershipId>,
+}
+
 #[derive(Default)]
 struct EventRefs {
     subject: Option<SubjectId>,
@@ -2655,6 +2770,82 @@ mod tests {
         }
     }
 
+    /// The new membership's handle is checked against every issued handle before the person is
+    /// installed: a collision refuses the whole ceremony with nothing written (the test
+    /// wrapper around every command panics otherwise). No reachable state collides, so the
+    /// issued-handle set is seeded directly.
+    #[test]
+    fn a_handle_collision_refuses_the_create_before_the_person_is_written() {
+        let mut register = register();
+        let next =
+            MembershipId::new(format!("mem-{:012}", register.next_membership_ordinal)).unwrap();
+        let handle = MembershipHandle::derive(&register.handle_key, &application(APP_A), &next, 0);
+        register.issued_handles.insert(handle.clone());
+        let before = register.register.clone();
+        let error = register
+            .create_or_bind(CreateOrBindRequest {
+                authenticated: account_login(
+                    &register,
+                    APP_A,
+                    "user-1",
+                    ProofClass::ApplicationCredential,
+                ),
+                application: application(APP_A),
+                route: CreationRoute::DirectSignup,
+                branch: CeremonyBranch::CreateProvisionalPerson {
+                    subject: subject("alice"),
+                    participation_epoch: epoch("epoch-alice"),
+                },
+            })
+            .unwrap_err();
+        assert_eq!(
+            error,
+            IdentityError::IdentifierReassignment {
+                value: handle.to_string(),
+            }
+        );
+        assert_whole_state_eq(&before, &register);
+        assert!(register.person(&subject("alice")).is_none());
+    }
+
+    /// Closing a departure checks the membership's person before the first binding is
+    /// revoked. A membership without its person is unreachable (restore refuses one), so the
+    /// person is removed directly and a live binding is left under the leaving membership.
+    #[test]
+    fn closing_a_departure_refuses_an_unknown_person_before_revoking_a_binding() {
+        let mut register = register();
+        let membership = settled_person(&mut register, "alice", APP_A, "user-1");
+        let binding = register.live_bindings_of(&membership)[0].clone();
+        register.memberships.get_mut(&membership).unwrap().state = MembershipState::Leaving;
+        register.persons.remove(&subject("alice"));
+        let before = register.register.clone();
+        assert_eq!(
+            register
+                .transition_membership(
+                    &controller(),
+                    &membership,
+                    MembershipTransition::CloseTermination,
+                    "departure-closed",
+                )
+                .unwrap_err(),
+            IdentityError::UnknownSubject {
+                subject: "alice".into(),
+            }
+        );
+        assert_whole_state_eq(&before, &register);
+        assert_eq!(
+            register.binding(&binding).unwrap().state,
+            BindingState::Active
+        );
+    }
+
+    /// A second create for a pair that already holds a membership reports that membership's
+    /// state in its refusal and neither creates nor reactivates anything. The production
+    /// entry of an existing person into an application, `join_application`, refuses with
+    /// `PairReservationHeld` naming the held relation's state; the create-or-bind ceremony
+    /// has no branch for an existing person and refuses with `SubjectAlreadyExists`. The
+    /// suspended membership leaves `suspended` only through the adjudicator's `Reactivate`,
+    /// which the provisioning authority behind both creates does not hold.
     #[test]
     fn create_returns_the_existing_membership_status_and_never_reactivates() {
         let mut register = register();
@@ -2668,7 +2859,6 @@ mod tests {
             )
             .unwrap();
         let before = register.register.clone();
-        // Joining the held pair again reports the existing relation's state and creates nothing.
         assert_eq!(
             register
                 .join_application(
@@ -2684,7 +2874,6 @@ mod tests {
                 state: "suspended",
             }
         );
-        // A create for the same human is refused outright: create never revives a relation.
         assert_eq!(
             register
                 .create_or_bind(CreateOrBindRequest {
@@ -2715,6 +2904,29 @@ mod tests {
             register.membership_view(&subject("alice"), &application(APP_A)),
             Some(view) if view.state == MembershipState::Suspended
         ));
+        assert!(matches!(
+            register
+                .transition_membership(
+                    &provisioner(),
+                    &membership,
+                    MembershipTransition::Reactivate,
+                    "rejoin",
+                )
+                .unwrap_err(),
+            IdentityError::AuthorityInsufficient { .. }
+        ));
+        assert_whole_state_eq(&before, &register);
+        assert_eq!(
+            register
+                .transition_membership(
+                    &adjudicator(),
+                    &membership,
+                    MembershipTransition::Reactivate,
+                    "incident-resolved",
+                )
+                .unwrap(),
+            MembershipState::Active
+        );
     }
 
     #[test]

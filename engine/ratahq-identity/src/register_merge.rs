@@ -130,39 +130,41 @@ impl IdentityRegister {
         approval: DualControlApproval<'_>,
         approver_reason_class: &str,
     ) -> Result<(), IdentityError> {
-        let DualControlApproval {
-            proposal,
-            action,
-            case,
-            proposer,
-            proposer_reason_class,
-        } = approval;
-        require_capability(
-            cap,
-            &[IdentityActorRole::IdentityAdjudicator],
-            "approve-dual-control-proposal",
-        )?;
-        if &cap.actor().actor_ref == proposer {
-            return Err(IdentityError::AuthorityInsufficient {
-                action: "approve-own-dual-control-proposal",
-                required: "a second, distinct identity-adjudicator",
-                presented: "the proposing identity-adjudicator",
-            });
-        }
-        self.require_sequence_headroom(1)?;
-        self.append(
-            cap,
-            IdentityEventKind::DualControlApproved {
-                proposal: proposal.to_owned(),
-                action: action.to_owned(),
-                case: case.clone(),
-                proposer: proposer.clone(),
-                proposer_reason_class: proposer_reason_class.to_owned(),
-            },
-            EventRefs::default(),
-            approver_reason_class,
-            DependencyFence::NONE,
-        )
+        self.preflighted(|register| {
+            let DualControlApproval {
+                proposal,
+                action,
+                case,
+                proposer,
+                proposer_reason_class,
+            } = approval;
+            require_capability(
+                cap,
+                &[IdentityActorRole::IdentityAdjudicator],
+                "approve-dual-control-proposal",
+            )?;
+            if &cap.actor().actor_ref == proposer {
+                return Err(IdentityError::AuthorityInsufficient {
+                    action: "approve-own-dual-control-proposal",
+                    required: "a second, distinct identity-adjudicator",
+                    presented: "the proposing identity-adjudicator",
+                });
+            }
+            register.require_sequence_headroom(1)?;
+            register.append(
+                cap,
+                IdentityEventKind::DualControlApproved {
+                    proposal: proposal.to_owned(),
+                    action: action.to_owned(),
+                    case: case.clone(),
+                    proposer: proposer.clone(),
+                    proposer_reason_class: proposer_reason_class.to_owned(),
+                },
+                EventRefs::default(),
+                approver_reason_class,
+                DependencyFence::NONE,
+            )
+        })
     }
 
     /// Merge two canonical records adjudicated to be one actual human.
@@ -176,12 +178,14 @@ impl IdentityRegister {
         cap: &RoleCapability,
         authorization: MergeAuthorization,
     ) -> Result<MergeRecord, IdentityError> {
-        // All-or-nothing. The merge threads many individually authorized transitions together;
-        // any one of them may legitimately refuse (an illegal binding transition, a rebind key
-        // conflict). Applying to a working clone and committing only on full success guarantees
-        // that a refusal partway through mutates nothing, rather than leaving a membership
-        // superseded and its pair reservation dropped with no MergeRecord to repair from.
-        self.transact(|working| working.apply_merge(cap, authorization))
+        self.preflighted(|register| {
+            // All-or-nothing. The merge threads many individually authorized transitions together;
+            // any one of them may legitimately refuse (an illegal binding transition, a rebind key
+            // conflict). Applying to a working clone and committing only on full success guarantees
+            // that a refusal partway through mutates nothing, rather than leaving a membership
+            // superseded and its pair reservation dropped with no MergeRecord to repair from.
+            register.transact(|working| working.apply_merge(cap, authorization))
+        })
     }
 
     fn apply_merge(
@@ -446,9 +450,11 @@ impl IdentityRegister {
         cap: &RoleCapability,
         authorization: SplitAuthorization,
     ) -> Result<(), IdentityError> {
-        // All-or-nothing, like the merge it repairs: apply on a working clone and commit only
-        // on full success, so a refusal during the mutation phase mutates nothing.
-        self.transact(|working| working.apply_split(cap, authorization))
+        self.preflighted(|register| {
+            // All-or-nothing, like the merge it repairs: apply on a working clone and commit only
+            // on full success, so a refusal during the mutation phase mutates nothing.
+            register.transact(|working| working.apply_split(cap, authorization))
+        })
     }
 
     fn apply_split(
