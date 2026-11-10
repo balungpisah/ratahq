@@ -44,8 +44,12 @@ knowing which ones you need. This is that map.
    `Owner-Presentation-Grant-Id`, `Expected-Participation-Epoch` headers.
    Provisioning hands back `bootstrap-summary.json` (grant, epoch,
    `demo_context_ref`, `demo_recipient`, `demo_purpose`, period) — the
-   membership handle itself comes from the provisioning operation, not that
-   file (`demo_subject` is a display alias).
+   membership handle itself comes from the provisioning operation or the platform's
+   `POST /api/v1/memberships` response, not that file (`demo_subject` is a display alias).
+   After onboarding, add an account with `{"account_ref":"your-local-user"}` and an
+   `Idempotency-Key` header. The issued membership is `unclaimed`; a sign-in through
+   the platform's own provider, including an invitation, does not claim it or open
+   cross-platform use. `GET /api/v1/memberships/{handle}` reads its state and lifecycle.
 3. `openapi.json` + `schemas/` for shapes; `fixtures/` for request/response
    examples that pass/fail each rule; `problem-types.json` for every `code`
    you can receive (`typed-claim-invalid`, `operation-not-found`,
@@ -117,8 +121,9 @@ knowing which ones you need. This is that map.
 
 ## Hard rules an AI must not violate
 
-- **Never mutate or guess provisioning state.** Membership handles, grants,
-  epochs, context refs come from operator provisioning — never fabricate a
+- **Never mutate or guess provisioning state.** Membership handles come from enrolment
+  or operator provisioning; grants, epochs and context refs come from their authority
+  operations — never fabricate a
   32-hex handle, never rename `demo_*` aliases into real ones.
 - **`/api/v1` is the only versioned path.** `/v1` was a corrected pre-release
   path and is not an alias; don't generate or assume it.

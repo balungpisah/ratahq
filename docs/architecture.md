@@ -65,6 +65,18 @@ boundaries:
 - **Operator**: the console runs in a second shell process sharing the API's
   network namespace; the public shell keeps no operator role (enforced by
   `scripts/development/check-compose-config.sh`).
+- **Member enrolment**: a platform's `trust-submit` workload creates an application-local
+  account with `POST /api/v1/memberships` and reads its issued handle through
+  `GET /api/v1/memberships/{handle}`. The service derives the tenant and application
+  from the bearer, generates the person and participation epoch, and commits the identity
+  ceremony with its idempotency receipt and `membership-enrolled` history event.
+  Repeating an account with a new key returns its existing non-terminal membership;
+  replaying a key returns the original bytes. The identity command is shared with
+  operator provisioning, but workload enrolment records `application-declaration`.
+  Such a member is usable inside its own application and remains `unclaimed`, including
+  after a sign-in or invitation redemption through that platform's provider.
+  Declaration history refuses cross-application source selection; unlinking a binding
+  does not remove this boundary. An independent RataHQ claim ceremony remains pending.
 - **Persistence**: `Store` composes `ServiceStateStore`, `ContributionLedgerStore`,
   and `EvidenceV2Store`; engine artifacts and the global journal are the separate
   `EngineArtifactStore` capability, bounded explicitly where needed. Both adapters
@@ -218,14 +230,20 @@ boundaries:
   reauthorization with fresh time; a release, anchor, verifier or decay bucket that changed
   meanwhile answers `release-unavailable`
   ([`persistence/trust.rs`](../engine/ratahq-service/src/persistence/trust.rs)). At HEAD
-  it requires a governed release `ratahq-trust-release/1` per (application, context):
-  parameters, anchors, optional verifiers and a window, signed by the tenant's continuity
-  governor (`ratahq-api trust-release sign`), installed in the runtime catalog's
-  `contextual_evidence.trust_releases`, admitted at start; a bad release refuses start, and
-  with none the answer is the abstention `release-unavailable`.
+  it uses the built-in `ratahq-trust-defaults/1` when no release is configured. The
+  application's own platform handle, obtained from `GET /api/v1/evidence/platform-handle`,
+  is the default anchor and verifier. A community view without a platform attestation
+  abstains with `no-platform-attestation`; a personal view needs no anchor. Members
+  absent from the continuity roster count as provisional.
+  A governed release `ratahq-trust-release/1` is an optional override per
+  (application, context): parameters, anchors, optional verifiers and a window, signed
+  by the tenant's continuity governor (`ratahq-api trust-release sign`), installed in
+  `contextual_evidence.trust_releases` and admitted at start. A bad release refuses
+  start; a configured release that cannot serve answers `release-unavailable`, without
+  falling back to defaults.
   [`trust_evidence.rs`](../engine/ratahq-service/src/trust_evidence.rs) maps the cut's
   own-application Active records in the context, from currently admitted sources only, to
-  engine inputs, with control from the continuity roster; only the release's verifiers
+  engine inputs, with control from the continuity roster; only the selected verifiers
   (outside the author's and subject's control groups) make resolutions count. One
   `AreaGraph<Interval64>` per (tenant, application, context, release digest, decay
   bucket, tenant journal head, non-admitted sources) is built in its own task on the trust
@@ -234,9 +252,7 @@ boundaries:
   `trust_area_cache_entries` areas (default 8, at most 256); a newer bucket or head evicts
   older entries of its scope. The community view's chain run is kept beside its graph and
   up to 1,024 finished community opinions are memoized per entry; a personal view runs the
-  sparse chain from the viewer per request. Pending, not in the code: built-in defaults
-  `ratahq-trust-defaults/1` with the application's platform handle as default anchor and
-  verifier, and the release as an optional override
+  sparse chain from the viewer per request. The default and release selection is specified in
   ([platform trust API](plans/2026-11-10-platform-trust-api.md) §4, §4a).
 
 ## Design vocabulary
