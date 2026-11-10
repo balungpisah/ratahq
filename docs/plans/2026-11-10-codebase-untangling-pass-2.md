@@ -279,4 +279,17 @@ hardening (3, 4, 7, 8, 9).
   owned view state, bucket-end evaluation), `68ce622` (tenancy on copy-on-write collections),
   `a6a15d6` (identity on copy-on-write collections; 1,000,000 persons = 4,016,388 rows, 3.6 GB,
   change capture 6–13 µs and clone 0.08 µs independent of population).
+- **Second full gate and push (2026-11-10).** On `ed40501` (plus a docs-only commit):
+  `workspace-gate.sh` → `PRODUCTION_CONSUMER_WORKSPACE_OK`, 56 targets, 1,922 passed, 0 failed, 0
+  ignored; `VERIFICATION_LAYERED_OK`; `IDENTITY_LIFECYCLE_OK`. Pushed to `origin/main`. Contents since
+  the first push: `6741f80` (governed verification and the other trust-route review fixes), `e2db5cc`
+  (knowledge cards, decision record, architecture), `35d83dc` (zero configuration: built-in
+  parameters `ratahq-trust-defaults/1`, platform handle as default anchor and verifier, second
+  end-to-end proof), `ed40501` (R8 phase 2c: client authority and owner grants on copy-on-write
+  collections; per-client token bounds; sealed client-authority version 13).
+- Open, recorded for the owner: EVIDENCE-UNBOUNDED-LIST is still open while the evidence routes are
+  live (decision record `docs/records/2026-11-10-evidence-intake-and-live-trust.md`); three gate
+  scripts still require the string `propagation-not-authorized` in operations documents that are now
+  false (`check-contract.sh:10`, `check-readiness.sh:29`, `audit-contract.sh:43,65,218`) — wave 9;
+  the remote Verification workflow has not started since before the first push.
 
