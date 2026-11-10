@@ -351,3 +351,13 @@ hardening (3, 4, 7, 8, 9).
   the development edge contract and Markdown link checks. Identity lifecycle returned
   `IDENTITY_LIFECYCLE_OK`; shell tests passed. The full workspace/PostgreSQL gate is pending;
   this entry does not claim main admission.
+
+- **Step A composed admission (2026-11-11).** On `11633cc`, the full workspace gate
+  returned `PRODUCTION_CONSUMER_WORKSPACE_OK`: 56 targets, 1,979 passed, zero failed,
+  zero ignored, followed by successful workspace clippy. The six named real-binary
+  PostgreSQL journey tests returned `PRODUCTION_CONSUMER_PROCESS_JOURNEY_OK` on the
+  composed tree before the shell-only exhaustive error mapping fix in `11633cc`;
+  the full gate includes that fix. The scoped contract gates and identity lifecycle
+  evidence above remain applicable. The independent contract/client review of
+  `1915f98..11633cc` found no blocker or major issue. Step A is ready for main merge;
+  the remaining continuation steps B–G are not admitted by this result.
