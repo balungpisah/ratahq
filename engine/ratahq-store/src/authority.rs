@@ -1,0 +1,370 @@
+//! Authority rows: keyed entity rows and token rows committed with the head row.
+//!
+//! Design: `docs/plans/2026-11-10-authority-rows-design.md` section 3. The head is the
+//! operator's `service_snapshots` row; entity and token rows are partitioned by operator and
+//! written only by [`ServiceStateStore::commit_authority`](crate::ServiceStateStore::commit_authority),
+//! which never appends to the store-global journal (lead decision 6). Row values and MACs are
+//! opaque here: the service computes and verifies them.
+
+use std::collections::BTreeSet;
+
+use crate::{
+    BusinessHistoryWrite, ContributionRecordWrite, OperationRecord, SealedServiceSnapshot,
+    SnapshotRevision, StoreError, check_business_history_event, check_contribution_batch,
+    check_operation, check_registration_archive, check_sealed_service_snapshot, refused,
+};
+
+/// Entity writes plus token inserts one commit may carry. Bounds transaction and statement size.
+pub const MAX_ENTITY_WRITES_PER_COMMIT: usize = 16_384;
+/// Entity and token value bytes one commit may carry.
+pub const MAX_AUTHORITY_COMMIT_VALUE_BYTES: usize = 16 * 1024 * 1024;
+/// Largest page either authority read returns; larger requests refuse.
+pub const MAX_AUTHORITY_PAGE_ROWS: usize = 10_000;
+/// Expired token rows one commit deletes, oldest expiry first, then verifier.
+pub const MAX_TOKEN_PURGE_PER_COMMIT: usize = 1_000;
+/// Migration `0009` column bounds; every adapter refuses exactly what the columns refuse.
+pub const MAX_AUTHORITY_COLLECTION_BYTES: usize = 128;
+pub const MAX_ENTITY_KEY_BYTES: usize = 1024;
+pub const MAX_ENTITY_VALUE_BYTES: usize = 1024 * 1024;
+pub const MAX_TOKEN_VALUE_BYTES: usize = 8 * 1024;
+pub const MAX_AUTHORITY_IDENTIFIER_BYTES: usize = 512;
+/// `schema_version` is a positive PostgreSQL `SMALLINT`.
+pub const MAX_ENTITY_SCHEMA_VERSION: u16 = i16::MAX as u16;
+pub const AUTHORITY_ROW_MAC_BYTES: usize = 32;
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct EntityKey {
+    pub collection: String,
+    pub entity_key: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EntityRow {
+    pub collection: String,
+    pub entity_key: String,
+    pub tenant_id: Option<String>,
+    pub schema_version: u16,
+    /// The revision of the commit that wrote this row version.
+    pub written_revision: SnapshotRevision,
+    pub value_bytes: Vec<u8>,
+    pub row_mac: [u8; AUTHORITY_ROW_MAC_BYTES],
+}
+
+impl EntityRow {
+    pub fn key(&self) -> EntityKey {
+        EntityKey {
+            collection: self.collection.clone(),
+            entity_key: self.entity_key.clone(),
+        }
+    }
+}
+
+/// One exact entity change. `Insert` must create its row; `Replace` and `Delete` must find
+/// exactly one row whose stored `row_mac` equals `expected_row_mac` (design section 12,
+/// adopted recommendation 3). Any miss refuses the whole commit.
+#[derive(Clone, Copy, Debug)]
+pub enum EntityWrite<'a> {
+    Insert(&'a EntityRow),
+    Replace {
+        row: &'a EntityRow,
+        expected_row_mac: [u8; AUTHORITY_ROW_MAC_BYTES],
+    },
+    Delete {
+        key: &'a EntityKey,
+        expected_row_mac: [u8; AUTHORITY_ROW_MAC_BYTES],
+    },
+}
+
+impl EntityWrite<'_> {
+    pub fn collection(&self) -> &str {
+        match self {
+            Self::Insert(row) | Self::Replace { row, .. } => &row.collection,
+            Self::Delete { key, .. } => &key.collection,
+        }
+    }
+
+    pub fn entity_key(&self) -> &str {
+        match self {
+            Self::Insert(row) | Self::Replace { row, .. } => &row.entity_key,
+            Self::Delete { key, .. } => &key.entity_key,
+        }
+    }
+}
+
+/// An immutable token row, outside the authority digest (design section 6).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TokenRow {
+    /// 64 lowercase hex characters.
+    pub verifier: String,
+    pub client_id: String,
+    pub expires_at_unix_seconds: u64,
+    /// The revision of the commit that inserted this row.
+    pub issued_revision: SnapshotRevision,
+    pub value_bytes: Vec<u8>,
+    pub row_mac: [u8; AUTHORITY_ROW_MAC_BYTES],
+}
+
+/// The operation receipt and everything that rides with it, exactly as
+/// [`ServiceStateStore::put_service_snapshot_and_operation_with_history`](crate::ServiceStateStore::put_service_snapshot_and_operation_with_history)
+/// takes them.
+#[derive(Clone, Copy, Debug)]
+pub struct OperationCommit<'a> {
+    pub operation: &'a OperationRecord,
+    pub prune_before_unix_seconds: u64,
+    pub records: &'a [ContributionRecordWrite],
+    pub expected_record_count: u64,
+    pub history: &'a BusinessHistoryWrite,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AuthorityCommit<'a> {
+    pub head: &'a SealedServiceSnapshot,
+    pub expected: Option<SnapshotRevision>,
+    pub entities: &'a [EntityWrite<'a>],
+    pub token_inserts: &'a [TokenRow],
+    /// Delete tokens whose expiry is at or before this time, at most
+    /// [`MAX_TOKEN_PURGE_PER_COMMIT`]; the purge sees only rows stored before this commit.
+    pub expire_tokens_through_unix_seconds: Option<u64>,
+    pub operation: Option<OperationCommit<'a>>,
+}
+
+/// Rows in `(collection, entity_key)` byte order. `revision` is the head row's revision read
+/// with the rows, `None` when the operator has no head.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AuthorityEntityPage {
+    pub rows: Vec<EntityRow>,
+    pub revision: Option<SnapshotRevision>,
+}
+
+/// Rows in verifier byte order, with the head revision read with them.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AuthorityTokenPage {
+    pub rows: Vec<TokenRow>,
+    pub revision: Option<SnapshotRevision>,
+}
+
+/// The operator's head, every entity row and every token row, read in one consistent
+/// snapshot (design section 12, adopted recommendation 1). Entity rows are in
+/// `(collection, entity_key)` byte order, tokens in verifier order.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AuthoritySnapshot {
+    pub head: Option<crate::StoredServiceSnapshot>,
+    pub entities: Vec<EntityRow>,
+    pub tokens: Vec<TokenRow>,
+}
+
+/// Row ceilings for [`ServiceStateStore::authority_snapshot`](crate::ServiceStateStore::authority_snapshot).
+/// The loader passes the head's entity count, so a store stuffed with extra rows is refused
+/// without being read into memory (design section 12, adopted recommendation 2).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AuthoritySnapshotLimits {
+    pub max_entity_rows: u64,
+    pub max_token_rows: u64,
+}
+
+/// A complete snapshot, or the first ceiling the stored rows exceed. An exceeded read returns
+/// no rows.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AuthoritySnapshotRead {
+    Complete(AuthoritySnapshot),
+    EntityRowsExceedLimit,
+    TokenRowsExceedLimit,
+}
+
+fn check_text(value: &str, maximum: usize, label: &str) -> Result<(), StoreError> {
+    if value.is_empty() || value.len() > maximum || value.contains('\0') {
+        return refused(format!(
+            "{label} must be nonempty, NUL-free and at most {maximum} bytes"
+        ));
+    }
+    Ok(())
+}
+
+pub fn check_entity_key(key: &EntityKey) -> Result<(), StoreError> {
+    check_entity_coordinates(&key.collection, &key.entity_key)
+}
+
+fn check_entity_coordinates(collection: &str, entity_key: &str) -> Result<(), StoreError> {
+    check_text(
+        collection,
+        MAX_AUTHORITY_COLLECTION_BYTES,
+        "authority entity collection",
+    )?;
+    check_text(entity_key, MAX_ENTITY_KEY_BYTES, "authority entity key")
+}
+
+fn check_positive_revision(revision: SnapshotRevision, label: &str) -> Result<(), StoreError> {
+    if revision.0 == 0 || revision.0 > i64::MAX as u64 {
+        return refused(format!(
+            "{label} must be positive and PostgreSQL-representable"
+        ));
+    }
+    Ok(())
+}
+
+/// The shape gate every adapter applies to an entity row it writes or reads.
+pub fn check_entity_row(row: &EntityRow) -> Result<(), StoreError> {
+    check_entity_coordinates(&row.collection, &row.entity_key)?;
+    if let Some(tenant_id) = &row.tenant_id {
+        check_text(
+            tenant_id,
+            MAX_AUTHORITY_IDENTIFIER_BYTES,
+            "authority entity tenant id",
+        )?;
+    }
+    if row.schema_version == 0 || row.schema_version > MAX_ENTITY_SCHEMA_VERSION {
+        return refused(format!(
+            "authority entity schema version must be 1..={MAX_ENTITY_SCHEMA_VERSION}"
+        ));
+    }
+    check_positive_revision(row.written_revision, "authority entity written revision")?;
+    if row.value_bytes.is_empty() || row.value_bytes.len() > MAX_ENTITY_VALUE_BYTES {
+        return refused(format!(
+            "authority entity value must be 1..={MAX_ENTITY_VALUE_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
+
+pub fn check_token_verifier(verifier: &str) -> Result<(), StoreError> {
+    if !crate::is_lowercase_hex(verifier, 64) {
+        return refused("authority token verifier must be 64 lowercase hex characters");
+    }
+    Ok(())
+}
+
+/// The shape gate every adapter applies to a token row it writes or reads.
+pub fn check_token_row(row: &TokenRow) -> Result<(), StoreError> {
+    check_token_verifier(&row.verifier)?;
+    check_text(
+        &row.client_id,
+        MAX_AUTHORITY_IDENTIFIER_BYTES,
+        "authority token client id",
+    )?;
+    if row.expires_at_unix_seconds > i64::MAX as u64 {
+        return refused("authority token expiry is not PostgreSQL-representable");
+    }
+    check_positive_revision(row.issued_revision, "authority token issued revision")?;
+    if row.value_bytes.is_empty() || row.value_bytes.len() > MAX_TOKEN_VALUE_BYTES {
+        return refused(format!(
+            "authority token value must be 1..={MAX_TOKEN_VALUE_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
+
+/// The input gate both adapters apply before judging a commit: shapes, per-commit bounds,
+/// one write per key, one insert per verifier, and the operation's own gates. Over-bound or
+/// malformed commits refuse here, before replay, fence or any write.
+pub fn check_authority_commit(commit: &AuthorityCommit<'_>) -> Result<(), StoreError> {
+    check_sealed_service_snapshot(commit.head)?;
+    let writes = commit.entities.len() + commit.token_inserts.len();
+    if writes > MAX_ENTITY_WRITES_PER_COMMIT {
+        return refused(format!(
+            "an authority commit carries at most {MAX_ENTITY_WRITES_PER_COMMIT} entity writes and token inserts"
+        ));
+    }
+    let mut value_bytes = 0_usize;
+    let mut keys = BTreeSet::new();
+    for write in commit.entities {
+        match write {
+            EntityWrite::Insert(row) | EntityWrite::Replace { row, .. } => {
+                check_entity_row(row)?;
+                value_bytes += row.value_bytes.len();
+            }
+            EntityWrite::Delete { key, .. } => check_entity_key(key)?,
+        }
+        if !keys.insert((write.collection(), write.entity_key())) {
+            return refused("an authority commit writes each entity key at most once");
+        }
+    }
+    let mut verifiers = BTreeSet::new();
+    for token in commit.token_inserts {
+        check_token_row(token)?;
+        value_bytes += token.value_bytes.len();
+        if !verifiers.insert(token.verifier.as_str()) {
+            return refused("an authority commit inserts each token verifier at most once");
+        }
+    }
+    if value_bytes > MAX_AUTHORITY_COMMIT_VALUE_BYTES {
+        return refused(format!(
+            "an authority commit carries at most {MAX_AUTHORITY_COMMIT_VALUE_BYTES} value bytes"
+        ));
+    }
+    if commit
+        .expire_tokens_through_unix_seconds
+        .is_some_and(|through| through > i64::MAX as u64)
+    {
+        return refused("authority token expiry cutoff is not PostgreSQL-representable");
+    }
+    if let Some(operation) = &commit.operation {
+        check_operation(operation.operation)?;
+        check_contribution_batch(operation.records)?;
+        for event in &operation.history.events {
+            check_business_history_event(event)?;
+        }
+        if let Some(archive) = &operation.history.registration_archive {
+            check_registration_archive(archive)?;
+        }
+    }
+    Ok(())
+}
+
+/// The revision a commit fenced at `expected` assigns: 1 for a first head, `r + 1` otherwise.
+pub fn next_authority_revision(
+    expected: Option<SnapshotRevision>,
+) -> Result<SnapshotRevision, StoreError> {
+    match expected {
+        None => Ok(SnapshotRevision(1)),
+        Some(revision) => revision
+            .0
+            .checked_add(1)
+            .map(SnapshotRevision)
+            .ok_or_else(|| StoreError::Backend {
+                reason: "service snapshot revision numbering is exhausted".to_owned(),
+            }),
+    }
+}
+
+/// Judged after the fence: every written entity row and inserted token carries the new revision.
+pub fn check_authority_revisions(
+    commit: &AuthorityCommit<'_>,
+    next: SnapshotRevision,
+) -> Result<(), StoreError> {
+    for write in commit.entities {
+        if let EntityWrite::Insert(row) | EntityWrite::Replace { row, .. } = write
+            && row.written_revision != next
+        {
+            return refused(format!(
+                "authority entity {}/{} is written at revision {}, not the commit's {next}",
+                row.collection, row.entity_key, row.written_revision
+            ));
+        }
+    }
+    for token in commit.token_inserts {
+        if token.issued_revision != next {
+            return refused(format!(
+                "authority token is issued at revision {}, not the commit's {next}",
+                token.issued_revision
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn check_authority_page_limit(limit: usize) -> Result<(), StoreError> {
+    if limit == 0 || limit > MAX_AUTHORITY_PAGE_ROWS {
+        return refused(format!(
+            "an authority page holds 1..={MAX_AUTHORITY_PAGE_ROWS} rows"
+        ));
+    }
+    Ok(())
+}
+
+/// The refusal both adapters return when an exact write kind misses: `kind` is `insert`,
+/// `replace`, `delete` or `token insert`.
+pub fn authority_write_miss(kind: &str, expected: usize, affected: u64) -> StoreError {
+    StoreError::RecordRefused {
+        reason: format!("authority {kind} affected {affected} of {expected} rows"),
+    }
+}

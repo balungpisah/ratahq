@@ -116,11 +116,13 @@
 //! Each domain trait of the composed [`Store`](ratahq_store::Store) contract is implemented in
 //! its own module: `registry` (engine artifacts and the global journal), `service_operations`
 //! (service state, operations and the atomic commit, delegating history, registration and
-//! session SQL to `business_history`, `registration` and `subject_sessions`), `contribution`
+//! session SQL to `business_history`, `registration`, `subject_sessions` and the authority
+//! entity/token rows to `authority_rows`), `contribution`
 //! and `evidence`. `journal` owns journal appends and reads, `connection` owns pools,
 //! migrations and readiness, `transaction` owns complete-attempt retry and every
 //! driver-error classification, and `rows` holds shared decoding and integrity helpers.
 
+mod authority_rows;
 mod business_history;
 mod connection;
 mod contribution;

@@ -1,6 +1,7 @@
 //! Service snapshot publication, operation receipts, and atomic commit stages.
 
 use crate::PostgresStore;
+use crate::authority_rows::AuthorityWrites;
 use crate::business_history::append_business_history_rows;
 use crate::contribution::{contribution_kind_name, contribution_projection_state_name};
 use crate::journal::append_journal;
@@ -13,15 +14,17 @@ use crate::rows::{
 use crate::transaction::AttemptError;
 use ratahq_engine::OperatorPrincipal;
 use ratahq_store::{
-    AtomicServiceOperationOutcome, BusinessHistoryEvent, BusinessHistoryPage, BusinessHistoryQuery,
-    BusinessHistoryWrite, ContributionRecordWrite, HistoryScope, MAX_AUXILIARY_PURGE_PER_COMMIT,
-    MAX_OPERATION_PURGE_PER_COMMIT, OperationKey, OperationRecord, RegistrationArchiveRecord,
-    SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore, SnapshotRevision,
-    StatusChallengeRecord, StoreError, StoreEvent, StoredServiceSnapshot, SubjectSessionRecord,
-    bytes_sha256, check_business_history_event, check_contribution_batch, check_operation,
-    check_operation_key, check_registration_archive, check_sealed_service_snapshot,
-    check_store_key, contribution_chain_genesis_sha256, contribution_chain_step_sha256,
-    contribution_record_sha256, contribution_scope_moved,
+    AtomicServiceOperationOutcome, AuthorityCommit, AuthorityEntityPage, AuthoritySnapshotLimits,
+    AuthoritySnapshotRead, AuthorityTokenPage, BusinessHistoryEvent, BusinessHistoryPage,
+    BusinessHistoryQuery, BusinessHistoryWrite, ContributionRecordWrite, EntityKey, HistoryScope,
+    MAX_AUXILIARY_PURGE_PER_COMMIT, MAX_OPERATION_PURGE_PER_COMMIT, OperationKey, OperationRecord,
+    RegistrationArchiveRecord, SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore,
+    SnapshotRevision, StatusChallengeRecord, StoreError, StoreEvent, StoredServiceSnapshot,
+    SubjectSessionRecord, bytes_sha256, check_authority_commit, check_authority_revisions,
+    check_business_history_event, check_contribution_batch, check_operation, check_operation_key,
+    check_registration_archive, check_sealed_service_snapshot, check_store_key,
+    contribution_chain_genesis_sha256, contribution_chain_step_sha256, contribution_record_sha256,
+    contribution_scope_moved, next_authority_revision,
 };
 use sqlx::PgConnection;
 use sqlx::Row;
@@ -93,7 +96,7 @@ async fn read_operation_disposition(
     operator: &str,
     operation: &OperationRecord,
     cutoff: i64,
-    expected: SnapshotRevision,
+    expected: Option<SnapshotRevision>,
     expected_record_count: u64,
     records: &[(ContributionRecordWrite, String)],
 ) -> Result<OperationDisposition, AttemptError> {
@@ -182,9 +185,9 @@ async fn read_operation_disposition(
             },
         ));
     }
-    if current != Some(expected) {
+    if current != expected {
         return Err(AttemptError::Refused(StoreError::RevisionConflict {
-            expected: Some(expected.0),
+            expected: expected.map(|revision| revision.0),
             found: current.map(|revision| revision.0),
         }));
     }
@@ -256,14 +259,16 @@ struct CommitRetention<'a> {
 /// inside the latency path. Later commits drain the remainder. The purge also
 /// includes an expired binding for this operation id even outside the amortized purge window.
 /// Each auxiliary table retains its own original bound/order. These deletes and the replacement
-/// touch different tables; the snapshot row exists and is locked (the disposition fence found
-/// it), so the replacement is an in-place UPDATE of exactly that row.
+/// touch different tables. When the fence found the snapshot row it is locked, and the
+/// replacement is an in-place UPDATE of exactly that row; only an operator's first head
+/// inserts, as in [`write_snapshot_row`].
 async fn replace_service_snapshot(
     connection: &mut PgConnection,
     operator: &str,
     snapshot_bytes: &[u8],
     snapshot_digest: &str,
     next: SnapshotRevision,
+    exists: bool,
     retention: CommitRetention<'_>,
 ) -> Result<(), AttemptError> {
     let CommitRetention {
@@ -279,7 +284,14 @@ async fn replace_service_snapshot(
         i64::try_from(MAX_OPERATION_PURGE_PER_COMMIT).map_err(|_| StoreError::Backend {
             reason: "operation purge bound is not PostgreSQL-representable".to_owned(),
         })?;
-    let replaced = sqlx::query(
+    let head_write = if exists {
+        "UPDATE service_snapshots SET snapshot_bytes = $4, snapshot_sha256 = $5, revision = $6 \
+         WHERE operator_principal = $1"
+    } else {
+        "INSERT INTO service_snapshots \
+         (operator_principal, snapshot_bytes, snapshot_sha256, revision) VALUES ($1, $4, $5, $6)"
+    };
+    let replaced = sqlx::query(sqlx::AssertSqlSafe(format!(
         "WITH purged AS ( \
              DELETE FROM operations WHERE ctid IN ( \
              (SELECT ctid FROM operations \
@@ -297,9 +309,8 @@ async fn replace_service_snapshot(
              SELECT ctid FROM status_challenges WHERE operator_principal = $1 \
              AND expires_at_unix_seconds < $7 \
              ORDER BY expires_at_unix_seconds, challenge_id LIMIT $8)) \
-         UPDATE service_snapshots SET snapshot_bytes = $4, snapshot_sha256 = $5, revision = $6 \
-         WHERE operator_principal = $1",
-    )
+         {head_write}"
+    )))
     .bind(operator)
     .bind(cutoff)
     .bind(purge_limit)
@@ -320,6 +331,31 @@ async fn replace_service_snapshot(
         }));
     }
     Ok(())
+}
+
+/// The head-row compare-and-set read: lock the operator's row, require its revision to equal
+/// `expected`, and return whether it exists. Under SERIALIZABLE an absent row has no lock;
+/// concurrent first inserts collide or SSI aborts, and the retry observes the winner's revision
+/// and refuses rather than clobbering it.
+async fn fence_head(
+    connection: &mut PgConnection,
+    operator: &str,
+    expected: Option<SnapshotRevision>,
+) -> Result<bool, AttemptError> {
+    let current: Option<i64> = sqlx::query_scalar(
+        "SELECT revision FROM service_snapshots WHERE operator_principal = $1 FOR UPDATE",
+    )
+    .bind(operator)
+    .fetch_optional(&mut *connection)
+    .await?;
+    let current = current.map(revision_from_row).transpose()?;
+    if current != expected {
+        return Err(AttemptError::Refused(StoreError::RevisionConflict {
+            expected: expected.map(|revision| revision.0),
+            found: current.map(|revision| revision.0),
+        }));
+    }
+    Ok(current.is_some())
 }
 
 /// The one way a service snapshot row is replaced: the existing row, locked by the fence read,
@@ -522,6 +558,228 @@ async fn append_commit_history(
     append_business_history_rows(connection, operator, events, revision_for_row(next)?).await
 }
 
+/// An authority commit's operation, owned so every retried attempt binds the same values.
+struct OwnedOperation {
+    operation: OperationRecord,
+    result_digest: String,
+    created_at: i64,
+    cutoff: i64,
+    records: Vec<(ContributionRecordWrite, String)>,
+    expected_record_count: u64,
+    history_events: Vec<BusinessHistoryEvent>,
+    history_retention_before: Option<i64>,
+    registration_archive: Option<RegistrationArchiveRecord>,
+}
+
+impl PostgresStore {
+    /// [`ServiceStateStore::commit_authority`] as one serializable attempt: disposition or
+    /// head fence, the revision rule, the head write (with retention when an operation rides),
+    /// the authority rows, then the operation, ledger, history and projection. Unlike the
+    /// legacy commit nothing is journalled.
+    async fn commit_authority_impl(
+        &self,
+        operator: &OperatorPrincipal,
+        commit: AuthorityCommit<'_>,
+    ) -> Result<AtomicServiceOperationOutcome, StoreError> {
+        check_authority_commit(&commit)?;
+        let planned = next_authority_revision(commit.expected);
+        let revision_refusal = planned
+            .clone()
+            .and_then(|next| check_authority_revisions(&commit, next))
+            .err();
+        let writes = Arc::new(AuthorityWrites::from_commit(&commit)?);
+        let operation = commit
+            .operation
+            .map(|parts| -> Result<OwnedOperation, StoreError> {
+                Ok(OwnedOperation {
+                    operation: parts.operation.clone(),
+                    result_digest: bytes_sha256(&parts.operation.result_bytes),
+                    created_at: i64::try_from(parts.operation.created_at_unix_seconds).map_err(
+                        |_| StoreError::RecordRefused {
+                            reason: "operation creation time is not PostgreSQL-representable"
+                                .to_owned(),
+                        },
+                    )?,
+                    cutoff: i64::try_from(parts.prune_before_unix_seconds).map_err(|_| {
+                        StoreError::RecordRefused {
+                            reason: "operation retention cutoff is not PostgreSQL-representable"
+                                .to_owned(),
+                        }
+                    })?,
+                    records: parts
+                        .records
+                        .iter()
+                        .map(|record| {
+                            (
+                                record.clone(),
+                                contribution_record_sha256(&record.record_bytes),
+                            )
+                        })
+                        .collect(),
+                    expected_record_count: parts.expected_record_count,
+                    history_events: parts.history.events.clone(),
+                    history_retention_before: if parts.history.events.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            i64::try_from(parts.history.retention_before_unix_seconds).map_err(
+                                |_| StoreError::RecordRefused {
+                                    reason: "business history retention cutoff is not PostgreSQL-representable"
+                                        .to_owned(),
+                                },
+                            )?,
+                        )
+                    },
+                    registration_archive: parts.history.registration_archive.clone(),
+                })
+            })
+            .transpose()?
+            .map(Arc::new);
+        let expected = commit.expected;
+        let operator = operator.to_string();
+        let head_bytes: Arc<[u8]> = commit.head.snapshot_bytes.as_slice().into();
+        let head_digest = bytes_sha256(&head_bytes);
+        let recorded_at = now_unix_seconds()?;
+        self.in_serializable_transaction(move |connection| {
+            let operator = operator.clone();
+            let head_bytes = Arc::clone(&head_bytes);
+            let head_digest = head_digest.clone();
+            let writes = Arc::clone(&writes);
+            let operation = operation.clone();
+            let planned = planned.clone();
+            let revision_refusal = revision_refusal.clone();
+            Box::pin(async move {
+                let (exists, chain_head) = match operation.as_deref() {
+                    Some(owned) => match read_operation_disposition(
+                        &mut *connection,
+                        &operator,
+                        &owned.operation,
+                        owned.cutoff,
+                        expected,
+                        owned.expected_record_count,
+                        &owned.records,
+                    )
+                    .await?
+                    {
+                        OperationDisposition::Replay(outcome) => return Ok(outcome),
+                        OperationDisposition::Fresh { chain_head } => {
+                            (expected.is_some(), Some(chain_head))
+                        }
+                    },
+                    None => (
+                        fence_head(&mut *connection, &operator, expected).await?,
+                        None,
+                    ),
+                };
+                let next = planned?;
+                if let Some(refusal) = revision_refusal {
+                    return Err(AttemptError::Refused(refusal));
+                }
+                match operation.as_deref() {
+                    Some(owned) => {
+                        replace_service_snapshot(
+                            &mut *connection,
+                            &operator,
+                            &head_bytes,
+                            &head_digest,
+                            next,
+                            exists,
+                            CommitRetention {
+                                cutoff: owned.cutoff,
+                                recorded_at,
+                                operation_id: &owned.operation.operation_id,
+                            },
+                        )
+                        .await?
+                    }
+                    None => {
+                        write_snapshot_row(
+                            &mut *connection,
+                            &operator,
+                            &head_bytes,
+                            &head_digest,
+                            next,
+                            exists,
+                        )
+                        .await?
+                    }
+                }
+                writes.apply(&mut *connection, &operator).await?;
+                if let (Some(owned), Some(chain_head)) = (operation.as_deref(), chain_head) {
+                    let batch = chain_ledger_batch(
+                        &owned.records,
+                        owned.expected_record_count,
+                        chain_head,
+                    )?;
+                    insert_operation_and_ledger(
+                        &mut *connection,
+                        &operator,
+                        &owned.operation,
+                        owned.created_at,
+                        &owned.result_digest,
+                        &owned.records,
+                        &batch,
+                    )
+                    .await?;
+                    append_commit_history(
+                        &mut *connection,
+                        &operator,
+                        owned.registration_archive.as_ref(),
+                        &owned.history_events,
+                        next,
+                    )
+                    .await?;
+                    journal_snapshot_replacement(
+                        &mut *connection,
+                        &operator,
+                        None,
+                        recorded_at,
+                        &owned.records,
+                        &batch.sequences,
+                        owned.history_retention_before,
+                    )
+                    .await?;
+                }
+                Ok(AtomicServiceOperationOutcome::Committed { revision: next })
+            })
+        })
+        .await
+    }
+}
+
+/// The head row, verified against its digest witness. One MVCC statement that never transfers
+/// an oversized historical or corrupt row.
+pub(crate) async fn read_service_snapshot<'e, E: sqlx::PgExecutor<'e>>(
+    executor: E,
+    operator: &str,
+) -> Result<Option<StoredServiceSnapshot>, StoreError> {
+    let row = sqlx::query(
+        "SELECT CASE WHEN octet_length(snapshot_bytes) <= $2 THEN snapshot_bytes END AS snapshot_bytes, \
+         snapshot_sha256, revision FROM service_snapshots WHERE operator_principal = $1",
+    )
+    .bind(operator)
+    .bind(ratahq_store::MAX_SERVICE_SNAPSHOT_BYTES as i64)
+    .fetch_optional(executor)
+    .await
+    .map_err(read_failed)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let bytes: Option<Vec<u8>> = row.try_get("snapshot_bytes").map_err(read_failed)?;
+    let bytes = bytes.ok_or_else(|| StoreError::RecordRefused {
+        reason: "service snapshot exceeds the runtime capacity budget".to_owned(),
+    })?;
+    let digest: String = row.try_get("snapshot_sha256").map_err(read_failed)?;
+    let revision: i64 = row.try_get("revision").map_err(read_failed)?;
+    verify_bytes_digest(&bytes, &digest, "service snapshot")?;
+    Ok(Some(StoredServiceSnapshot {
+        snapshot: SealedServiceSnapshot {
+            snapshot_bytes: bytes,
+        },
+        revision: revision_from_row(revision)?,
+    }))
+}
+
 impl ServiceStateStore for PostgresStore {
     async fn put_service_snapshot(
         &self,
@@ -538,44 +796,10 @@ impl ServiceStateStore for PostgresStore {
         self.in_serializable_transaction(move |connection| {
             let (operator, bytes, digest) = (operator.clone(), bytes.clone(), digest.clone());
             Box::pin(async move {
-                // Compare and replace inside one SERIALIZABLE transaction. An absent row
-                // has no lock; concurrent inserts collide or SSI aborts, then retry observes
-                // the winning revision and returns a conflict rather than clobbering it.
-                let current: Option<i64> = sqlx::query_scalar(
-                    "SELECT revision FROM service_snapshots \
-                     WHERE operator_principal = $1 FOR UPDATE",
-                )
-                .bind(&operator)
-                .fetch_optional(&mut *connection)
-                .await?;
-                let current = current.map(revision_from_row).transpose()?;
-                if current != expected {
-                    return Err(AttemptError::Refused(StoreError::RevisionConflict {
-                        expected: expected.map(|revision| revision.0),
-                        found: current.map(|revision| revision.0),
-                    }));
-                }
-                let next = SnapshotRevision(match current {
-                    Some(revision) => {
-                        revision
-                            .0
-                            .checked_add(1)
-                            .ok_or_else(|| StoreError::Backend {
-                                reason: "service snapshot revision numbering is exhausted"
-                                    .to_owned(),
-                            })?
-                    }
-                    None => 1,
-                });
-                write_snapshot_row(
-                    &mut *connection,
-                    &operator,
-                    &bytes,
-                    &digest,
-                    next,
-                    current.is_some(),
-                )
-                .await?;
+                let exists = fence_head(&mut *connection, &operator, expected).await?;
+                let next = next_authority_revision(expected)?;
+                write_snapshot_row(&mut *connection, &operator, &bytes, &digest, next, exists)
+                    .await?;
                 append_journal(
                     connection,
                     recorded_at,
@@ -597,32 +821,7 @@ impl ServiceStateStore for PostgresStore {
     ) -> Result<Option<StoredServiceSnapshot>, StoreError> {
         // Writer pool: this is the single writer's start-up read and its exact readback after
         // an unacknowledged write, which must not queue behind concurrent Passport reads.
-        let row = sqlx::query(
-            "SELECT CASE WHEN octet_length(snapshot_bytes) <= $2 THEN snapshot_bytes END AS snapshot_bytes, \
-             snapshot_sha256, revision FROM service_snapshots WHERE operator_principal = $1",
-        )
-        .bind(operator.as_str())
-        .bind(ratahq_store::MAX_SERVICE_SNAPSHOT_BYTES as i64)
-        .fetch_optional(&self.writer)
-        .await
-        .map_err(read_failed)?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        // One MVCC statement: never transfer an oversized historical/corrupt row.
-        let bytes: Option<Vec<u8>> = row.try_get("snapshot_bytes").map_err(read_failed)?;
-        let bytes = bytes.ok_or_else(|| StoreError::RecordRefused {
-            reason: "service snapshot exceeds the runtime capacity budget".to_owned(),
-        })?;
-        let digest: String = row.try_get("snapshot_sha256").map_err(read_failed)?;
-        let revision: i64 = row.try_get("revision").map_err(read_failed)?;
-        verify_bytes_digest(&bytes, &digest, "service snapshot")?;
-        Ok(Some(StoredServiceSnapshot {
-            snapshot: SealedServiceSnapshot {
-                snapshot_bytes: bytes,
-            },
-            revision: revision_from_row(revision)?,
-        }))
+        read_service_snapshot(&self.writer, operator.as_str()).await
     }
 
     async fn put_service_snapshot_and_operation(
@@ -701,7 +900,7 @@ impl ServiceStateStore for PostgresStore {
                     &operator,
                     &operation,
                     cutoff,
-                    expected,
+                    Some(expected),
                     expected_record_count,
                     &records,
                 )
@@ -723,6 +922,7 @@ impl ServiceStateStore for PostgresStore {
                     &bytes,
                     &snapshot_digest,
                     next,
+                    true,
                     CommitRetention {
                         cutoff,
                         recorded_at,
@@ -765,7 +965,7 @@ impl ServiceStateStore for PostgresStore {
                 journal_snapshot_replacement(
                     &mut *connection,
                     &operator,
-                    snapshot_digest,
+                    Some(snapshot_digest),
                     recorded_at,
                     &records,
                     &batch.sequences,
@@ -782,6 +982,42 @@ impl ServiceStateStore for PostgresStore {
             })
         })
         .await
+    }
+
+    async fn commit_authority(
+        &self,
+        operator: &OperatorPrincipal,
+        commit: AuthorityCommit<'_>,
+    ) -> Result<AtomicServiceOperationOutcome, StoreError> {
+        self.commit_authority_impl(operator, commit).await
+    }
+
+    async fn authority_entities_page(
+        &self,
+        operator: &OperatorPrincipal,
+        after: Option<&EntityKey>,
+        limit: usize,
+    ) -> Result<AuthorityEntityPage, StoreError> {
+        self.authority_entities_page_impl(operator, after, limit)
+            .await
+    }
+
+    async fn authority_tokens_page(
+        &self,
+        operator: &OperatorPrincipal,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<AuthorityTokenPage, StoreError> {
+        self.authority_tokens_page_impl(operator, after, limit)
+            .await
+    }
+
+    async fn authority_snapshot(
+        &self,
+        operator: &OperatorPrincipal,
+        limits: AuthoritySnapshotLimits,
+    ) -> Result<AuthoritySnapshotRead, StoreError> {
+        self.authority_snapshot_impl(operator, limits).await
     }
 
     async fn list_operations_for_history_backfill(

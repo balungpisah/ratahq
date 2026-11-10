@@ -21,7 +21,9 @@
     {"name": "registration_archives", "privileges": ["SELECT", "INSERT", "UPDATE", "DELETE"]},
     {"name": "status_challenges", "privileges": ["SELECT", "INSERT", "DELETE"]},
     {"name": "subject_sessions", "privileges": ["SELECT", "INSERT", "UPDATE", "DELETE"]},
-    {"name": "business_history_high_water", "privileges": ["SELECT", "INSERT", "UPDATE"]}
+    {"name": "business_history_high_water", "privileges": ["SELECT", "INSERT", "UPDATE"]},
+    {"name": "authority_entities", "privileges": ["SELECT", "INSERT", "UPDATE", "DELETE"]},
+    {"name": "authority_tokens", "privileges": ["SELECT", "INSERT", "DELETE"]}
   ],
   "functions": [
     {"name": "contribution_partition_id", "signature": "TEXT, TEXT, TEXT, TEXT, TEXT", "privilege": "EXECUTE"},

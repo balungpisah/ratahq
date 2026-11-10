@@ -37,6 +37,7 @@
 //!   preserves identity, delivery binding, the lifecycle revision, and the original content
 //!   digest — a tombstone is a disposition record, not a deletion of history.
 
+mod authority;
 pub mod capacity;
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
@@ -53,6 +54,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+pub use authority::*;
 pub use capacity::{
     CAPACITY_MEASUREMENT_RESIDUAL, CapacityModel, POSTGRES_BYTEA_MAX_BYTES, ProducerBounds,
     check_encoded_len_against_budget, complete_composite_encoded_len,

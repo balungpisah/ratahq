@@ -22,10 +22,10 @@ use ratahq_engine::{
 };
 
 use crate::{
-    BusinessHistoryEvent, EvidenceDeliveryKey, EvidencePayload, JournalRecord, OperationKey,
-    OperationRecord, RegistrationArchiveRecord, StatusChallengeRecord, StoreError, StoreEvent,
-    StoredContinuityRoster, StoredContributionRecord, StoredEvidenceRecord,
-    StoredEvidenceTransition, StoredServiceSnapshot, SubjectSessionRecord, bytes_sha256,
+    BusinessHistoryEvent, EntityRow, EvidenceDeliveryKey, EvidencePayload, JournalRecord,
+    OperationKey, OperationRecord, RegistrationArchiveRecord, StatusChallengeRecord, StoreError,
+    StoreEvent, StoredContinuityRoster, StoredContributionRecord, StoredEvidenceRecord,
+    StoredEvidenceTransition, StoredServiceSnapshot, SubjectSessionRecord, TokenRow, bytes_sha256,
 };
 
 #[derive(Clone)]
@@ -49,6 +49,12 @@ impl MemoryOperation {
 struct State {
     rosters: BTreeMap<String, FirstPartyControlRoster>,
     service_snapshots: BTreeMap<String, StoredServiceSnapshot>,
+    /// `(operator, collection, entity_key)`.
+    authority_entities: BTreeMap<(String, String, String), EntityRow>,
+    /// `(operator, verifier)`.
+    authority_tokens: BTreeMap<(String, String), TokenRow>,
+    /// `(operator, expires_at, verifier)`: the oldest-first token purge order.
+    authority_token_expiry: BTreeSet<(String, u64, String)>,
     operations: BTreeMap<(String, OperationKey), MemoryOperation>,
     operation_ids: BTreeMap<(String, String), OperationKey>,
     /// `(operator, created_at, key)` of every stored operation: the oldest-first purge order.

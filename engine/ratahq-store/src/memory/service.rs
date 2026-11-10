@@ -2,21 +2,27 @@ use ratahq_engine::OperatorPrincipal;
 
 use super::{InMemoryStore, MemoryOperation, State, append};
 use crate::{
-    AtomicServiceOperationOutcome, BusinessHistoryEvent, BusinessHistoryPage, BusinessHistoryQuery,
-    BusinessHistoryWrite, ContributionRecordKind, ContributionRecordWrite,
-    MAX_AUXILIARY_PURGE_PER_COMMIT, MAX_BUSINESS_HISTORY_SCAN_WINDOW,
-    MAX_OPERATION_HISTORY_BACKFILL_PAGE, MAX_OPERATION_PURGE_PER_COMMIT, MAX_STORE_KEY_BYTES,
-    OperationKey, OperationRecord, RegistrationArchiveRecord, SealedServiceSnapshot,
-    ServiceOperationWrite, ServiceStateStore, SnapshotRevision, StatusChallengeRecord, StoreError,
-    StoreEvent, StoredContributionRecord, StoredServiceSnapshot, SubjectSessionRecord,
-    bytes_sha256, check_business_history_event, check_business_history_query,
-    check_contribution_batch, check_history_scope, check_operation, check_operation_key,
-    check_registration_archive, check_sealed_service_snapshot, check_status_challenge,
-    check_store_key, check_subject_session, check_subject_session_revocation_reason,
+    AtomicServiceOperationOutcome, AuthorityCommit, AuthorityEntityPage, AuthoritySnapshot,
+    AuthoritySnapshotLimits, AuthoritySnapshotRead, AuthorityTokenPage, BusinessHistoryEvent,
+    BusinessHistoryPage, BusinessHistoryQuery, BusinessHistoryWrite, ContributionRecordKind,
+    ContributionRecordWrite, EntityKey, EntityWrite, MAX_AUXILIARY_PURGE_PER_COMMIT,
+    MAX_BUSINESS_HISTORY_SCAN_WINDOW, MAX_OPERATION_HISTORY_BACKFILL_PAGE,
+    MAX_OPERATION_PURGE_PER_COMMIT, MAX_STORE_KEY_BYTES, MAX_TOKEN_PURGE_PER_COMMIT,
+    OperationCommit, OperationKey, OperationRecord, RegistrationArchiveRecord,
+    SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore, SnapshotRevision,
+    StatusChallengeRecord, StoreError, StoreEvent, StoredContributionRecord, StoredServiceSnapshot,
+    SubjectSessionRecord, TokenRow, authority_write_miss, bytes_sha256, check_authority_commit,
+    check_authority_page_limit, check_authority_revisions, check_business_history_event,
+    check_business_history_query, check_contribution_batch, check_entity_key, check_history_scope,
+    check_operation, check_operation_key, check_registration_archive,
+    check_sealed_service_snapshot, check_status_challenge, check_store_key, check_subject_session,
+    check_subject_session_revocation_reason, check_token_verifier,
     contribution_chain_genesis_sha256, contribution_chain_step_sha256, contribution_kind_tag,
     contribution_record_sha256, contribution_scope_moved, history_row_in_scope,
+    next_authority_revision,
 };
 use std::collections::BTreeMap;
+use std::ops::Bound;
 
 impl ServiceStateStore for InMemoryStore {
     async fn put_service_snapshot(
@@ -100,6 +106,109 @@ impl ServiceStateStore for InMemoryStore {
         history: &BusinessHistoryWrite,
     ) -> Result<AtomicServiceOperationOutcome, StoreError> {
         commit_service_operation_with_history(self, operator, write, history)
+    }
+
+    async fn commit_authority(
+        &self,
+        operator: &OperatorPrincipal,
+        commit: AuthorityCommit<'_>,
+    ) -> Result<AtomicServiceOperationOutcome, StoreError> {
+        commit_authority(self, operator, commit)
+    }
+
+    async fn authority_entities_page(
+        &self,
+        operator: &OperatorPrincipal,
+        after: Option<&EntityKey>,
+        limit: usize,
+    ) -> Result<AuthorityEntityPage, StoreError> {
+        check_authority_page_limit(limit)?;
+        if let Some(after) = after {
+            check_entity_key(after)?;
+        }
+        let operator = operator.to_string();
+        let start = match after {
+            Some(after) => Bound::Excluded((
+                operator.clone(),
+                after.collection.clone(),
+                after.entity_key.clone(),
+            )),
+            None => Bound::Included((operator.clone(), String::new(), String::new())),
+        };
+        self.with_state(|state| AuthorityEntityPage {
+            rows: state
+                .authority_entities
+                .range((start, Bound::Unbounded))
+                .take_while(|((owner, _, _), _)| *owner == operator)
+                .take(limit)
+                .map(|(_, row)| row.clone())
+                .collect(),
+            revision: state
+                .service_snapshots
+                .get(&operator)
+                .map(|stored| stored.revision),
+        })
+    }
+
+    async fn authority_snapshot(
+        &self,
+        operator: &OperatorPrincipal,
+        limits: AuthoritySnapshotLimits,
+    ) -> Result<AuthoritySnapshotRead, StoreError> {
+        let operator = operator.to_string();
+        self.with_state(|state| {
+            let entities = state
+                .authority_entities
+                .range((operator.clone(), String::new(), String::new())..)
+                .take_while(|((owner, _, _), _)| *owner == operator)
+                .map(|(_, row)| row);
+            let Some(entities) = bounded(entities, limits.max_entity_rows) else {
+                return AuthoritySnapshotRead::EntityRowsExceedLimit;
+            };
+            let tokens = state
+                .authority_tokens
+                .range((operator.clone(), String::new())..)
+                .take_while(|((owner, _), _)| *owner == operator)
+                .map(|(_, row)| row);
+            let Some(tokens) = bounded(tokens, limits.max_token_rows) else {
+                return AuthoritySnapshotRead::TokenRowsExceedLimit;
+            };
+            AuthoritySnapshotRead::Complete(AuthoritySnapshot {
+                head: state.service_snapshots.get(&operator).cloned(),
+                entities,
+                tokens,
+            })
+        })
+    }
+
+    async fn authority_tokens_page(
+        &self,
+        operator: &OperatorPrincipal,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<AuthorityTokenPage, StoreError> {
+        check_authority_page_limit(limit)?;
+        if let Some(after) = after {
+            check_token_verifier(after)?;
+        }
+        let operator = operator.to_string();
+        let start = match after {
+            Some(after) => Bound::Excluded((operator.clone(), after.to_owned())),
+            None => Bound::Included((operator.clone(), String::new())),
+        };
+        self.with_state(|state| AuthorityTokenPage {
+            rows: state
+                .authority_tokens
+                .range((start, Bound::Unbounded))
+                .take_while(|((owner, _), _)| *owner == operator)
+                .take(limit)
+                .map(|(_, row)| row.clone())
+                .collect(),
+            revision: state
+                .service_snapshots
+                .get(&operator)
+                .map(|stored| stored.revision),
+        })
     }
 
     async fn append_business_history(
@@ -621,6 +730,13 @@ pub(super) fn commit_service_operation_with_history(
     if let Some(archive) = &history.registration_archive {
         check_registration_archive(archive)?;
     }
+    let parts = OperationCommit {
+        operation,
+        prune_before_unix_seconds,
+        records,
+        expected_record_count,
+        history,
+    };
     let operator = operator.to_string();
     let recorded_at = store.now_unix_seconds()?;
     store.with_state(|base| {
@@ -628,115 +744,10 @@ pub(super) fn commit_service_operation_with_history(
             return Ok(outcome);
         }
         let mut state = base.clone();
-        // An expired row is past the replay horizon even while the amortized purge has not
-        // reached it: it neither replays nor conflicts, and the key binds fresh.
-        remove_operation(&mut state, &operator, &operation.key);
-        let current = state
-            .service_snapshots
-            .get(&operator)
-            .map(|stored| stored.revision);
-        if current != Some(expected) {
-            return Err(StoreError::RevisionConflict {
-                expected: Some(expected.0),
-                found: current.map(|revision| revision.0),
-            });
-        }
-        let last = state
-            .contribution_records
-            .get(&operator)
-            .and_then(|rows| rows.last());
-        let actual = last.map_or(0, |row| row.sequence);
-        if actual != expected_record_count {
-            return Err(StoreError::RevisionConflict {
-                expected: Some(expected_record_count),
-                found: Some(actual),
-            });
-        }
-        let head = match last {
-            Some(row) if contribution_record_sha256(&row.record_bytes) != row.record_sha256 => {
-                return Err(StoreError::Backend {
-                    reason: format!(
-                        "stored contribution record {} digest mismatch",
-                        row.sequence
-                    ),
-                });
-            }
-            Some(row) => row.chain_sha256.clone(),
-            None => contribution_chain_genesis_sha256(),
-        };
-        if let Some(bound) = state
-            .operation_ids
-            .get(&(operator.clone(), operation.operation_id.clone()))
-            .cloned()
-        {
-            let retained = state
-                .operations
-                .get(&(operator.clone(), bound.clone()))
-                .is_some_and(|stored| {
-                    stored.record.created_at_unix_seconds >= prune_before_unix_seconds
-                });
-            if retained {
-                return Err(StoreError::RecordRefused {
-                    reason: "operation id is already bound to a different operation key".to_owned(),
-                });
-            }
-            // The only binding is expired: release the identifier on this commit rather than
-            // whenever the amortized purge reaches the row.
-            remove_operation(&mut state, &operator, &bound);
-        }
-        let rows = state
-            .contribution_records
-            .get(&operator)
-            .map_or(&[][..], Vec::as_slice);
-        for record in records {
-            if let Some(index) = state.contribution_latest.get(&(
-                operator.clone(),
-                contribution_kind_tag(record.kind),
-                record.record_key.clone(),
-            )) && rows
-                .get(*index)
-                .is_none_or(|row| row.scope_key != record.scope_key)
-            {
-                return Err(StoreError::RecordRefused {
-                    reason: contribution_scope_moved(&record.record_key),
-                });
-            }
-        }
-        let additions = chain_additions(records, actual, head)?;
-        let next =
-            SnapshotRevision(
-                expected
-                    .0
-                    .checked_add(1)
-                    .ok_or_else(|| StoreError::Backend {
-                        reason: "service snapshot revision numbering is exhausted".to_owned(),
-                    })?,
-            );
-        // Retention runs after every fence, so a refused commit erases nothing.
-        purge_expired_operations(&mut state, &operator, prune_before_unix_seconds);
-        purge_expired_archives(&mut state, &operator, recorded_at);
-        purge_expired_challenges(&mut state, &operator, recorded_at);
-        insert_operation(&mut state, &operator, operation.clone());
-        state.service_snapshots.insert(
-            operator.clone(),
-            StoredServiceSnapshot {
-                snapshot: snapshot.clone(),
-                revision: next,
-            },
-        );
-        append_contribution_rows(&mut state, &operator, additions);
-        if let Some(archive) = &history.registration_archive {
-            persist_registration_archive(&mut state, &operator, archive)?;
-        }
-        if !history.events.is_empty() {
-            append_business_history_rows(
-                &mut state,
-                &operator,
-                &history.events,
-                history.retention_before_unix_seconds,
-                next.0,
-            )?;
-        }
+        let next = fence(&state, &operator, Some(expected))?;
+        let additions = prepare_operation(&mut state, &operator, &parts)?;
+        apply_operation(&mut state, &operator, &parts, additions, next, recorded_at)?;
+        write_head(&mut state, &operator, snapshot, next);
         append(
             &mut state,
             recorded_at,
@@ -748,6 +759,336 @@ pub(super) fn commit_service_operation_with_history(
         *base = state;
         Ok(AtomicServiceOperationOutcome::Committed { revision: next })
     })?
+}
+
+/// [`ServiceStateStore::commit_authority`] on a candidate clone, in the same judgement order
+/// as the PostgreSQL adapter. Nothing is journalled.
+pub(super) fn commit_authority(
+    store: &InMemoryStore,
+    operator: &OperatorPrincipal,
+    commit: AuthorityCommit<'_>,
+) -> Result<AtomicServiceOperationOutcome, StoreError> {
+    check_authority_commit(&commit)?;
+    let operator = operator.to_string();
+    let recorded_at = store.now_unix_seconds()?;
+    store.with_state(|base| {
+        if let Some(parts) = &commit.operation
+            && let Some(outcome) = replay(
+                base,
+                &operator,
+                parts.operation,
+                parts.prune_before_unix_seconds,
+            )?
+        {
+            return Ok(outcome);
+        }
+        let mut state = base.clone();
+        let next = fence(&state, &operator, commit.expected)?;
+        let additions = commit
+            .operation
+            .as_ref()
+            .map(|parts| prepare_operation(&mut state, &operator, parts))
+            .transpose()?;
+        check_authority_revisions(&commit, next)?;
+        apply_entity_writes(&mut state, &operator, commit.entities)?;
+        apply_token_writes(
+            &mut state,
+            &operator,
+            commit.token_inserts,
+            commit.expire_tokens_through_unix_seconds,
+        )?;
+        if let (Some(parts), Some(additions)) = (&commit.operation, additions) {
+            apply_operation(&mut state, &operator, parts, additions, next, recorded_at)?;
+        }
+        write_head(&mut state, &operator, commit.head, next);
+        *base = state;
+        Ok(AtomicServiceOperationOutcome::Committed { revision: next })
+    })?
+}
+
+/// Every item, or `None` as soon as there are more than `limit`.
+fn bounded<'a, T: Clone + 'a>(items: impl Iterator<Item = &'a T>, limit: u64) -> Option<Vec<T>> {
+    let mut kept = Vec::new();
+    for item in items {
+        if kept.len() as u64 >= limit {
+            return None;
+        }
+        kept.push(item.clone());
+    }
+    Some(kept)
+}
+
+/// The head-row revision fence: the stored revision must equal `expected`, and the commit
+/// assigns its successor.
+fn fence(
+    state: &State,
+    operator: &str,
+    expected: Option<SnapshotRevision>,
+) -> Result<SnapshotRevision, StoreError> {
+    let current = state
+        .service_snapshots
+        .get(operator)
+        .map(|stored| stored.revision);
+    if current != expected {
+        return Err(StoreError::RevisionConflict {
+            expected: expected.map(|revision| revision.0),
+            found: current.map(|revision| revision.0),
+        });
+    }
+    next_authority_revision(expected)
+}
+
+fn write_head(
+    state: &mut State,
+    operator: &str,
+    snapshot: &SealedServiceSnapshot,
+    next: SnapshotRevision,
+) {
+    state.service_snapshots.insert(
+        operator.to_owned(),
+        StoredServiceSnapshot {
+            snapshot: snapshot.clone(),
+            revision: next,
+        },
+    );
+}
+
+/// The operation's own fences after the revision fence: the ledger count, the stored head's
+/// digest witness, the operation-id binding and the record-key scope rule. Returns the chained
+/// ledger rows the commit appends.
+fn prepare_operation(
+    state: &mut State,
+    operator: &str,
+    parts: &OperationCommit<'_>,
+) -> Result<Vec<StoredContributionRecord>, StoreError> {
+    let OperationCommit {
+        operation,
+        prune_before_unix_seconds,
+        records,
+        expected_record_count,
+        ..
+    } = *parts;
+    // An expired row is past the replay horizon even while the amortized purge has not
+    // reached it: it neither replays nor conflicts, and the key binds fresh.
+    remove_operation(state, operator, &operation.key);
+    let last = state
+        .contribution_records
+        .get(operator)
+        .and_then(|rows| rows.last());
+    let actual = last.map_or(0, |row| row.sequence);
+    if actual != expected_record_count {
+        return Err(StoreError::RevisionConflict {
+            expected: Some(expected_record_count),
+            found: Some(actual),
+        });
+    }
+    let head = match last {
+        Some(row) if contribution_record_sha256(&row.record_bytes) != row.record_sha256 => {
+            return Err(StoreError::Backend {
+                reason: format!(
+                    "stored contribution record {} digest mismatch",
+                    row.sequence
+                ),
+            });
+        }
+        Some(row) => row.chain_sha256.clone(),
+        None => contribution_chain_genesis_sha256(),
+    };
+    if let Some(bound) = state
+        .operation_ids
+        .get(&(operator.to_owned(), operation.operation_id.clone()))
+        .cloned()
+    {
+        let retained = state
+            .operations
+            .get(&(operator.to_owned(), bound.clone()))
+            .is_some_and(|stored| {
+                stored.record.created_at_unix_seconds >= prune_before_unix_seconds
+            });
+        if retained {
+            return Err(StoreError::RecordRefused {
+                reason: "operation id is already bound to a different operation key".to_owned(),
+            });
+        }
+        // The only binding is expired: release the identifier on this commit rather than
+        // whenever the amortized purge reaches the row.
+        remove_operation(state, operator, &bound);
+    }
+    let rows = state
+        .contribution_records
+        .get(operator)
+        .map_or(&[][..], Vec::as_slice);
+    for record in records {
+        if let Some(index) = state.contribution_latest.get(&(
+            operator.to_owned(),
+            contribution_kind_tag(record.kind),
+            record.record_key.clone(),
+        )) && rows
+            .get(*index)
+            .is_none_or(|row| row.scope_key != record.scope_key)
+        {
+            return Err(StoreError::RecordRefused {
+                reason: contribution_scope_moved(&record.record_key),
+            });
+        }
+    }
+    chain_additions(records, actual, head)
+}
+
+/// Retention, the receipt, the ledger rows, the archive and history of a judged operation.
+fn apply_operation(
+    state: &mut State,
+    operator: &str,
+    parts: &OperationCommit<'_>,
+    additions: Vec<StoredContributionRecord>,
+    next: SnapshotRevision,
+    recorded_at: u64,
+) -> Result<(), StoreError> {
+    let history = parts.history;
+    // Retention runs after every fence, so a refused commit erases nothing.
+    purge_expired_operations(state, operator, parts.prune_before_unix_seconds);
+    purge_expired_archives(state, operator, recorded_at);
+    purge_expired_challenges(state, operator, recorded_at);
+    insert_operation(state, operator, parts.operation.clone());
+    append_contribution_rows(state, operator, additions);
+    if let Some(archive) = &history.registration_archive {
+        persist_registration_archive(state, operator, archive)?;
+    }
+    if !history.events.is_empty() {
+        append_business_history_rows(
+            state,
+            operator,
+            &history.events,
+            history.retention_before_unix_seconds,
+            next.0,
+        )?;
+    }
+    Ok(())
+}
+
+/// Exact entity writes, judged per kind in the PostgreSQL adapter's statement order: deletes,
+/// replaces, then inserts. A replace or delete whose expected MAC differs from the stored row's
+/// misses. Batch keys are distinct ([`check_authority_commit`]).
+fn apply_entity_writes(
+    state: &mut State,
+    operator: &str,
+    writes: &[EntityWrite<'_>],
+) -> Result<(), StoreError> {
+    let key = |collection: &str, entity_key: &str| {
+        (
+            operator.to_owned(),
+            collection.to_owned(),
+            entity_key.to_owned(),
+        )
+    };
+    let (mut deletes, mut deleted) = (0, 0_u64);
+    for write in writes {
+        if let EntityWrite::Delete {
+            key: target,
+            expected_row_mac,
+        } = write
+        {
+            deletes += 1;
+            let slot = key(&target.collection, &target.entity_key);
+            if state
+                .authority_entities
+                .get(&slot)
+                .is_some_and(|stored| stored.row_mac == *expected_row_mac)
+            {
+                state.authority_entities.remove(&slot);
+                deleted += 1;
+            }
+        }
+    }
+    if deleted != deletes as u64 {
+        return Err(authority_write_miss("delete", deletes, deleted));
+    }
+    let (mut replaces, mut replaced) = (0, 0_u64);
+    for write in writes {
+        if let EntityWrite::Replace {
+            row,
+            expected_row_mac,
+        } = write
+        {
+            replaces += 1;
+            if let Some(stored) = state
+                .authority_entities
+                .get_mut(&key(&row.collection, &row.entity_key))
+                .filter(|stored| stored.row_mac == *expected_row_mac)
+            {
+                *stored = (*row).clone();
+                replaced += 1;
+            }
+        }
+    }
+    if replaced != replaces as u64 {
+        return Err(authority_write_miss("replace", replaces, replaced));
+    }
+    let (mut inserts, mut inserted) = (0, 0_u64);
+    for write in writes {
+        if let EntityWrite::Insert(row) = write {
+            inserts += 1;
+            let slot = key(&row.collection, &row.entity_key);
+            if let std::collections::btree_map::Entry::Vacant(vacant) =
+                state.authority_entities.entry(slot)
+            {
+                vacant.insert((*row).clone());
+                inserted += 1;
+            }
+        }
+    }
+    if inserted != inserts as u64 {
+        return Err(authority_write_miss("insert", inserts, inserted));
+    }
+    Ok(())
+}
+
+/// The bounded oldest-first expiry delete over rows stored before this commit, then inserts
+/// that must each create their row.
+fn apply_token_writes(
+    state: &mut State,
+    operator: &str,
+    inserts: &[TokenRow],
+    expire_through_unix_seconds: Option<u64>,
+) -> Result<(), StoreError> {
+    if let Some(through) = expire_through_unix_seconds {
+        let expired = state
+            .authority_token_expiry
+            .range((operator.to_owned(), 0, String::new())..)
+            .take_while(|(owner, expires_at, _)| owner == operator && *expires_at <= through)
+            .take(MAX_TOKEN_PURGE_PER_COMMIT)
+            .cloned()
+            .collect::<Vec<_>>();
+        for entry in expired {
+            state
+                .authority_tokens
+                .remove(&(operator.to_owned(), entry.2.clone()));
+            state.authority_token_expiry.remove(&entry);
+        }
+    }
+    let mut inserted = 0_u64;
+    for token in inserts {
+        let slot = (operator.to_owned(), token.verifier.clone());
+        if let std::collections::btree_map::Entry::Vacant(vacant) =
+            state.authority_tokens.entry(slot)
+        {
+            vacant.insert(token.clone());
+            state.authority_token_expiry.insert((
+                operator.to_owned(),
+                token.expires_at_unix_seconds,
+                token.verifier.clone(),
+            ));
+            inserted += 1;
+        }
+    }
+    if inserted != inserts.len() as u64 {
+        return Err(authority_write_miss(
+            "token insert",
+            inserts.len(),
+            inserted,
+        ));
+    }
+    Ok(())
 }
 
 /// The disposition read: an exact retained operation under this key replays with the

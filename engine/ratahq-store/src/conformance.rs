@@ -23,6 +23,7 @@ macro_rules! ensure_eq {
     }};
 }
 
+mod authority;
 mod auxiliary;
 mod engine;
 mod evidence;
@@ -31,6 +32,7 @@ mod operations;
 mod service_state;
 pub mod support;
 
+pub use authority::*;
 pub use auxiliary::*;
 pub use engine::*;
 pub use evidence::*;

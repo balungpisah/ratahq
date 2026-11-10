@@ -6,9 +6,10 @@ use ratahq_engine::OperatorPrincipal;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    BusinessEventKind, MAX_OPERATION_RESULT_BYTES, MAX_SERVICE_SNAPSHOT_BYTES, MAX_STORE_KEY_BYTES,
-    SnapshotRevision, StoreError, canonical_bytes, capacity, check_key, check_opaque_bytes,
-    check_sha256, refused,
+    AuthorityCommit, AuthorityEntityPage, AuthoritySnapshotLimits, AuthoritySnapshotRead,
+    AuthorityTokenPage, BusinessEventKind, EntityKey, MAX_OPERATION_RESULT_BYTES,
+    MAX_SERVICE_SNAPSHOT_BYTES, MAX_STORE_KEY_BYTES, SnapshotRevision, StoreError, canonical_bytes,
+    capacity, check_key, check_opaque_bytes, check_sha256, refused,
 };
 use crate::contribution::ContributionRecordWrite;
 
@@ -453,6 +454,87 @@ pub trait ServiceStateStore: Send + Sync {
                 .put_service_snapshot_and_operation(operator, write)
                 .await?;
             Ok(outcome)
+        }
+    }
+
+    /// Commit the head row, exact entity writes, token rows and an optional operation as one
+    /// durable effect (design section 3, "Contract rules").
+    ///
+    /// Judgement order: [`check_authority_commit`](crate::check_authority_commit) input gates; an exact retained operation
+    /// replays as `Existing` and writes nothing at all; the head-row revision fence (`None`
+    /// assigns 1, `Some(r)` assigns `r + 1`, a mismatch is `RevisionConflict`); the ledger
+    /// count, operation-id and record-scope rules of the operation; every written row and
+    /// inserted token carries the new revision; entity writes are exact (`Insert` creates,
+    /// `Replace` and `Delete` find exactly one row); token inserts create; then history and
+    /// archive. Any refusal writes nothing anywhere. Tokens expire through the cutoff before
+    /// inserts, at most [`MAX_TOKEN_PURGE_PER_COMMIT`](crate::MAX_TOKEN_PURGE_PER_COMMIT),
+    /// oldest first. Operation, archive and
+    /// challenge retention run as in
+    /// [`Self::put_service_snapshot_and_operation_with_history`] when an operation is present.
+    /// The store-global journal is not appended to.
+    fn commit_authority(
+        &self,
+        operator: &OperatorPrincipal,
+        commit: AuthorityCommit<'_>,
+    ) -> impl Future<Output = Result<AtomicServiceOperationOutcome, StoreError>> + Send {
+        // R8 phase 6 removes this default
+        async move {
+            let _ = (self, operator, commit);
+            Err(StoreError::Backend {
+                reason: "authority rows are not supported by this store implementation".to_owned(),
+            })
+        }
+    }
+
+    /// One page of the operator's entity rows after `after`, in `(collection, entity_key)`
+    /// byte order, with the head revision read in the same snapshot. `limit` is
+    /// 1..=[`MAX_AUTHORITY_PAGE_ROWS`](crate::MAX_AUTHORITY_PAGE_ROWS).
+    fn authority_entities_page(
+        &self,
+        operator: &OperatorPrincipal,
+        after: Option<&EntityKey>,
+        limit: usize,
+    ) -> impl Future<Output = Result<AuthorityEntityPage, StoreError>> + Send {
+        // R8 phase 6 removes this default
+        async move {
+            let _ = (self, operator, after, limit);
+            Err(StoreError::Backend {
+                reason: "authority rows are not supported by this store implementation".to_owned(),
+            })
+        }
+    }
+
+    /// One page of the operator's token rows after `after`, in verifier byte order, with the
+    /// head revision read in the same snapshot.
+    fn authority_tokens_page(
+        &self,
+        operator: &OperatorPrincipal,
+        after: Option<&str>,
+        limit: usize,
+    ) -> impl Future<Output = Result<AuthorityTokenPage, StoreError>> + Send {
+        // R8 phase 6 removes this default
+        async move {
+            let _ = (self, operator, after, limit);
+            Err(StoreError::Backend {
+                reason: "authority rows are not supported by this store implementation".to_owned(),
+            })
+        }
+    }
+
+    /// The head, every entity row and every token row from one consistent snapshot
+    /// (PostgreSQL: one `REPEATABLE READ READ ONLY` transaction). Reading stops as soon as a
+    /// kind holds more rows than its limit and reports that instead of returning rows.
+    fn authority_snapshot(
+        &self,
+        operator: &OperatorPrincipal,
+        limits: AuthoritySnapshotLimits,
+    ) -> impl Future<Output = Result<AuthoritySnapshotRead, StoreError>> + Send {
+        // R8 phase 6 removes this default
+        async move {
+            let _ = (self, operator, limits);
+            Err(StoreError::Backend {
+                reason: "authority rows are not supported by this store implementation".to_owned(),
+            })
         }
     }
 

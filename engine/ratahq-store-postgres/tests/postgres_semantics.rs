@@ -494,6 +494,101 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
             .unwrap()
             .is_some()
     );
+    // Every authority-row statement under exactly the granted privileges.
+    let authority_operator = OperatorPrincipal::new("operator-readiness-authority").unwrap();
+    let (first_row, second_row) = (
+        ratahq_store::conformance::entity("identity/person", "a", 1, b"a1"),
+        ratahq_store::conformance::entity("identity/person", "b", 1, b"b1"),
+    );
+    let readiness_tokens = [ratahq_store::conformance::token(1, "client.one", 10, 1)];
+    assert_eq!(
+        store
+            .commit_authority(
+                &authority_operator,
+                ratahq_store::AuthorityCommit {
+                    head: &service_snapshot(b"readiness-head-1"),
+                    expected: None,
+                    entities: &[
+                        ratahq_store::EntityWrite::Insert(&first_row),
+                        ratahq_store::EntityWrite::Insert(&second_row),
+                    ],
+                    token_inserts: &readiness_tokens,
+                    expire_tokens_through_unix_seconds: None,
+                    operation: None,
+                },
+            )
+            .await
+            .unwrap(),
+        AtomicServiceOperationOutcome::Committed {
+            revision: SnapshotRevision(1)
+        }
+    );
+    let replaced_row = ratahq_store::conformance::entity("identity/person", "a", 2, b"a2");
+    let readiness_operation = OperationRecord {
+        key: OperationKey {
+            idempotency_key: "readiness-authority".to_owned(),
+            ..operation().key
+        },
+        operation_id: "operation-readiness-authority".to_owned(),
+        ..operation()
+    };
+    let readiness_history = BusinessHistoryWrite {
+        events: Vec::new(),
+        retention_before_unix_seconds: 0,
+        registration_archive: None,
+    };
+    store
+        .commit_authority(
+            &authority_operator,
+            ratahq_store::AuthorityCommit {
+                head: &service_snapshot(b"readiness-head-2"),
+                expected: Some(SnapshotRevision(1)),
+                entities: &[
+                    ratahq_store::EntityWrite::Replace {
+                        row: &replaced_row,
+                        expected_row_mac: first_row.row_mac,
+                    },
+                    ratahq_store::EntityWrite::Delete {
+                        key: &second_row.key(),
+                        expected_row_mac: second_row.row_mac,
+                    },
+                ],
+                token_inserts: &[ratahq_store::conformance::token(2, "client.one", 20, 2)],
+                expire_tokens_through_unix_seconds: Some(15),
+                operation: Some(ratahq_store::OperationCommit {
+                    operation: &readiness_operation,
+                    prune_before_unix_seconds: 0,
+                    records: &[],
+                    expected_record_count: 0,
+                    history: &readiness_history,
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    let ratahq_store::AuthoritySnapshotRead::Complete(loaded) = store
+        .authority_snapshot(
+            &authority_operator,
+            ratahq_store::AuthoritySnapshotLimits {
+                max_entity_rows: 1,
+                max_token_rows: 1,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("the readiness authority snapshot must be complete");
+    };
+    assert_eq!(loaded.entities, vec![replaced_row]);
+    assert_eq!(loaded.tokens.len(), 1);
+    assert_eq!(
+        store
+            .authority_entities_page(&authority_operator, None, 10)
+            .await
+            .unwrap()
+            .revision,
+        Some(SnapshotRevision(2))
+    );
     store.close().await;
 
     for (table, privilege) in [
@@ -557,6 +652,13 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
         ("subject_sessions", "INSERT"),
         ("subject_sessions", "UPDATE"),
         ("subject_sessions", "DELETE"),
+        ("authority_entities", "SELECT"),
+        ("authority_entities", "INSERT"),
+        ("authority_entities", "UPDATE"),
+        ("authority_entities", "DELETE"),
+        ("authority_tokens", "SELECT"),
+        ("authority_tokens", "INSERT"),
+        ("authority_tokens", "DELETE"),
     ] {
         sqlx::query(AssertSqlSafe(format!(
             "REVOKE {privilege} ON \"{schema}\".{table} FROM \"{role}\""
@@ -604,6 +706,8 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
         ("evidence_transitions", "DELETE"),
         ("evidence_deliveries", "UPDATE"),
         ("evidence_deliveries", "DELETE"),
+        // Token rows are immutable after insert (design section 6).
+        ("authority_tokens", "UPDATE"),
     ]
     .into_iter()
     .chain(
@@ -629,6 +733,8 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
             "registration_archives",
             "status_challenges",
             "subject_sessions",
+            "authority_entities",
+            "authority_tokens",
         ]
         .into_iter()
         .flat_map(|table| {
@@ -6261,5 +6367,482 @@ async fn subject_session_purge_is_capped_oldest_first() {
     ratahq_store::conformance::check_subject_session_purge_is_capped_oldest_first(&harness.store)
         .await
         .unwrap();
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn authority_entity_writes_are_exact_or_refuse_whole() {
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_authority_entity_writes_are_exact_or_refuse_whole(
+        &harness.store,
+    )
+    .await
+    .unwrap();
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn authority_conflict_writes_no_rows_tokens_or_operation() {
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_authority_conflict_writes_no_rows_tokens_or_operation(
+        &harness.store,
+    )
+    .await
+    .unwrap();
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn authority_replay_writes_no_entity_rows() {
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_authority_replay_writes_no_entity_rows(&harness.store)
+        .await
+        .unwrap();
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn authority_pages_are_ordered_bounded_and_report_one_revision() {
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_authority_pages_are_ordered_bounded_and_report_one_revision(
+        &harness.store,
+    )
+    .await
+    .unwrap();
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn authority_tokens_insert_expire_and_page() {
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_authority_tokens_insert_expire_and_page(&harness.store)
+        .await
+        .unwrap();
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn authority_rows_are_operator_partitioned() {
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_authority_rows_are_operator_partitioned(&harness.store)
+        .await
+        .unwrap();
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn authority_commit_bounds_are_refused() {
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_authority_commit_bounds_are_refused(&harness.store)
+        .await
+        .unwrap();
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn authority_snapshot_reads_one_revision_and_stops_early() {
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_authority_snapshot_reads_one_revision_and_stops_early(
+        &harness.store,
+    )
+    .await
+    .unwrap();
+    harness.teardown().await;
+}
+
+fn authority_commit<'a>(
+    head: &'a SealedServiceSnapshot,
+    expected: Option<u64>,
+    entities: &'a [ratahq_store::EntityWrite<'a>],
+    token_inserts: &'a [ratahq_store::TokenRow],
+) -> ratahq_store::AuthorityCommit<'a> {
+    ratahq_store::AuthorityCommit {
+        head,
+        expected: expected.map(SnapshotRevision),
+        entities,
+        token_inserts,
+        expire_tokens_through_unix_seconds: None,
+        operation: None,
+    }
+}
+
+fn harness_options(schema: &str) -> PgConnectOptions {
+    PgConnectOptions::from_str(&env::var("RATAHQ_TEST_DATABASE_URL").unwrap())
+        .unwrap()
+        .options([("search_path", schema)])
+}
+
+/// Two writers fenced at the same revision each replace one shared key and insert a distinct
+/// key and token. Exactly one commits per round; the shared key holds the winner's value, the
+/// loser's key and token are absent, and the head is the winner's. A new pool reads the same
+/// head and rows.
+#[tokio::test]
+async fn authority_commits_leave_one_winner_and_survive_a_new_pool() {
+    use ratahq_store::conformance::{entity, token};
+    use ratahq_store::{AuthoritySnapshotLimits, AuthoritySnapshotRead, EntityWrite};
+    const ROUNDS: u64 = 8;
+    let harness = required_harness().await;
+    let operator = OperatorPrincipal::new("operator-authority-race").unwrap();
+    let seed = entity("identity/person", "shared", 1, b"shared-seed");
+    harness
+        .store
+        .commit_authority(
+            &operator,
+            authority_commit(
+                &service_snapshot(b"authority-seed"),
+                None,
+                &[EntityWrite::Insert(&seed)],
+                &[],
+            ),
+        )
+        .await
+        .unwrap();
+    let mut shared = seed;
+    for round in 1..=ROUNDS {
+        let start = tokio::time::Instant::now() + std::time::Duration::from_millis(50);
+        let mut tasks = Vec::new();
+        for writer in 0..2u64 {
+            let store = harness.store.clone();
+            let operator = operator.clone();
+            let previous_mac = shared.row_mac;
+            tasks.push(tokio::spawn(async move {
+                let value = format!("round-{round}-writer-{writer}");
+                let replaced = entity("identity/person", "shared", round + 1, value.as_bytes());
+                let distinct = entity("identity/person", &value, round + 1, value.as_bytes());
+                let issued = [token(round * 10 + writer, "client.race", 100, round + 1)];
+                let head = service_snapshot(format!("head-{value}").as_bytes());
+                tokio::time::sleep_until(start).await;
+                let outcome = store
+                    .commit_authority(
+                        &operator,
+                        authority_commit(
+                            &head,
+                            Some(round),
+                            &[
+                                EntityWrite::Replace {
+                                    row: &replaced,
+                                    expected_row_mac: previous_mac,
+                                },
+                                EntityWrite::Insert(&distinct),
+                            ],
+                            &issued,
+                        ),
+                    )
+                    .await;
+                (outcome, replaced, distinct, issued[0].clone(), head)
+            }));
+        }
+        let mut winner = None;
+        let mut loser = None;
+        for task in tasks {
+            let (outcome, replaced, distinct, issued, head) = task.await.unwrap();
+            match outcome {
+                Ok(AtomicServiceOperationOutcome::Committed { revision }) => {
+                    assert_eq!(revision, SnapshotRevision(round + 1));
+                    assert!(winner.replace((replaced, distinct, issued, head)).is_none());
+                }
+                Err(StoreError::RevisionConflict { expected, found }) => {
+                    assert_eq!((expected, found), (Some(round), Some(round + 1)));
+                    assert!(loser.replace((distinct, issued)).is_none());
+                }
+                other => panic!("round {round}: unexpected outcome {other:?}"),
+            }
+        }
+        let (replaced, distinct, issued, head) = winner.unwrap();
+        let (lost_key, lost_token) = loser.unwrap();
+        let ratahq_store::AuthoritySnapshotRead::Complete(loaded) = harness
+            .store
+            .authority_snapshot(
+                &operator,
+                AuthoritySnapshotLimits {
+                    max_entity_rows: u64::MAX,
+                    max_token_rows: u64::MAX,
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("unbounded snapshot");
+        };
+        let stored = loaded.head.clone().unwrap();
+        assert_eq!(
+            stored.snapshot, head,
+            "round {round}: the head is the winner's"
+        );
+        assert_eq!(stored.revision, SnapshotRevision(round + 1));
+        assert!(
+            loaded.entities.contains(&replaced),
+            "round {round}: winner's value"
+        );
+        assert!(loaded.entities.contains(&distinct));
+        assert!(
+            !loaded.entities.contains(&lost_key),
+            "round {round}: loser's key absent"
+        );
+        assert!(loaded.tokens.contains(&issued));
+        assert!(
+            !loaded.tokens.contains(&lost_token),
+            "round {round}: loser's token absent"
+        );
+        assert_eq!(loaded.entities.len() as u64, round + 1);
+        shared = replaced;
+    }
+    let limits = AuthoritySnapshotLimits {
+        max_entity_rows: ROUNDS + 1,
+        max_token_rows: ROUNDS,
+    };
+    let before = harness
+        .store
+        .authority_snapshot(&operator, limits)
+        .await
+        .unwrap();
+    assert!(matches!(before, AuthoritySnapshotRead::Complete(_)));
+    let reopened = PostgresStore::connect_runtime_with_options(harness_options(&harness.schema))
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened
+            .authority_snapshot(&operator, limits)
+            .await
+            .unwrap(),
+        before,
+        "a new pool reads the identical head and rows"
+    );
+    reopened.close().await;
+    harness.teardown().await;
+}
+
+/// The one-snapshot read keeps the revision its first statement saw: a commit that replaces
+/// the head and the token rows while the read is parked after its head read changes nothing it
+/// returns, while an ordinary page read already sees the new revision.
+#[tokio::test]
+async fn authority_snapshot_holds_one_revision_while_a_commit_lands_mid_read() {
+    use ratahq_store::conformance::{entity, token};
+    use ratahq_store::{
+        AuthorityCommit, AuthoritySnapshot, AuthoritySnapshotLimits, AuthoritySnapshotRead,
+        EntityWrite,
+    };
+    let harness = required_harness().await;
+    let operator = OperatorPrincipal::new("operator-authority-snapshot-race").unwrap();
+    let rows = [
+        entity("identity/person", "a", 1, b"a1"),
+        entity("identity/person", "b", 1, b"b1"),
+    ];
+    let tokens = [token(1, "client.one", 100, 1)];
+    let writes = rows.iter().map(EntityWrite::Insert).collect::<Vec<_>>();
+    harness
+        .store
+        .commit_authority(
+            &operator,
+            authority_commit(
+                &service_snapshot(b"snapshot-head-1"),
+                None,
+                &writes,
+                &tokens,
+            ),
+        )
+        .await
+        .unwrap();
+    let expected = AuthoritySnapshot {
+        head: harness.store.get_service_snapshot(&operator).await.unwrap(),
+        entities: rows.to_vec(),
+        tokens: tokens.to_vec(),
+    };
+
+    // Park the read between its head statement and its first entity page. The concurrent
+    // commit writes no entity row, so it does not wait on this lock.
+    let mut lock = harness.admin.begin().await.unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "LOCK TABLE \"{}\".authority_entities IN ACCESS EXCLUSIVE MODE",
+        harness.schema
+    )))
+    .execute(&mut *lock)
+    .await
+    .unwrap();
+    let reader = {
+        let store = harness.store.clone();
+        let operator = operator.clone();
+        tokio::spawn(async move {
+            store
+                .authority_snapshot(
+                    &operator,
+                    AuthoritySnapshotLimits {
+                        max_entity_rows: 10,
+                        max_token_rows: 10,
+                    },
+                )
+                .await
+        })
+    };
+    let parked = format!(
+        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted \
+         AND relation = '\"{}\".authority_entities'::regclass)",
+        harness.schema
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1_500);
+    loop {
+        let waiting: bool = sqlx::query_scalar(AssertSqlSafe(parked.clone()))
+            .fetch_one(&harness.admin)
+            .await
+            .unwrap();
+        if waiting {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the snapshot read never reached its entity page"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let replacement_token = [token(2, "client.one", 200, 2)];
+    harness
+        .store
+        .commit_authority(
+            &operator,
+            AuthorityCommit {
+                expire_tokens_through_unix_seconds: Some(150),
+                ..authority_commit(
+                    &service_snapshot(b"snapshot-head-2"),
+                    Some(1),
+                    &[],
+                    &replacement_token,
+                )
+            },
+        )
+        .await
+        .unwrap();
+    let page = harness
+        .store
+        .authority_tokens_page(&operator, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(page.revision, Some(SnapshotRevision(2)));
+    assert_eq!(page.rows, replacement_token.to_vec());
+    lock.rollback().await.unwrap();
+    assert_eq!(
+        reader.await.unwrap().unwrap(),
+        AuthoritySnapshotRead::Complete(expected),
+        "the snapshot read returns revision 1's head, rows and tokens"
+    );
+    harness.teardown().await;
+}
+
+/// Migration 0009 refuses negative counters and expiries itself; a row written around those
+/// checks (here: with the checks dropped) fails every read closed instead of decoding.
+#[tokio::test]
+async fn authority_rows_refuse_negative_columns_in_sql_and_fail_closed_on_read() {
+    use ratahq_store::conformance::{entity, token};
+    use ratahq_store::{AuthoritySnapshotLimits, EntityWrite};
+    let harness = required_harness().await;
+    let operator = OperatorPrincipal::new("operator-authority-negative").unwrap();
+    let row = entity("identity/person", "a", 1, b"a1");
+    let tokens = [token(1, "client.one", 100, 1)];
+    harness
+        .store
+        .commit_authority(
+            &operator,
+            authority_commit(
+                &service_snapshot(b"negative-head"),
+                None,
+                &[EntityWrite::Insert(&row)],
+                &tokens,
+            ),
+        )
+        .await
+        .unwrap();
+    let schema = &harness.schema;
+    let cases = [
+        ("authority_entities", "schema_version", "-1"),
+        ("authority_entities", "written_revision", "-1"),
+        ("authority_tokens", "issued_revision", "-1"),
+        ("authority_tokens", "expires_at_unix_seconds", "-1"),
+        ("authority_entities", "written_revision", "0"),
+        ("authority_entities", "schema_version", "0"),
+        ("authority_tokens", "issued_revision", "0"),
+    ];
+    for (table, column, value) in cases {
+        let error = sqlx::query(AssertSqlSafe(format!(
+            "UPDATE \"{schema}\".{table} SET {column} = {value}"
+        )))
+        .execute(&harness.admin)
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some("23514"),
+            "{table}.{column} = {value} must violate its CHECK"
+        );
+    }
+    for (table, column) in [
+        ("authority_entities", "schema_version"),
+        ("authority_entities", "written_revision"),
+        ("authority_tokens", "issued_revision"),
+        ("authority_tokens", "expires_at_unix_seconds"),
+    ] {
+        sqlx::query(AssertSqlSafe(format!(
+            "ALTER TABLE \"{schema}\".{table} DROP CONSTRAINT {table}_{column}_check"
+        )))
+        .execute(&harness.admin)
+        .await
+        .unwrap();
+    }
+    for (table, column, value) in cases {
+        let restore = sqlx::query_scalar::<_, String>(AssertSqlSafe(format!(
+            "SELECT {column}::text FROM \"{schema}\".{table}"
+        )))
+        .fetch_one(&harness.admin)
+        .await
+        .unwrap();
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE \"{schema}\".{table} SET {column} = {value}"
+        )))
+        .execute(&harness.admin)
+        .await
+        .unwrap();
+        let page = if table == "authority_entities" {
+            harness
+                .store
+                .authority_entities_page(&operator, None, 10)
+                .await
+                .map(|_| ())
+        } else {
+            harness
+                .store
+                .authority_tokens_page(&operator, None, 10)
+                .await
+                .map(|_| ())
+        };
+        assert!(
+            matches!(page, Err(StoreError::Backend { .. })),
+            "{table}.{column} = {value}: page read {page:?}"
+        );
+        let snapshot = harness
+            .store
+            .authority_snapshot(
+                &operator,
+                AuthoritySnapshotLimits {
+                    max_entity_rows: 10,
+                    max_token_rows: 10,
+                },
+            )
+            .await;
+        assert!(
+            matches!(snapshot, Err(StoreError::Backend { .. })),
+            "{table}.{column} = {value}: snapshot read {snapshot:?}"
+        );
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE \"{schema}\".{table} SET {column} = {restore}"
+        )))
+        .execute(&harness.admin)
+        .await
+        .unwrap();
+    }
+    assert!(
+        harness
+            .store
+            .authority_entities_page(&operator, None, 10)
+            .await
+            .is_ok()
+    );
     harness.teardown().await;
 }

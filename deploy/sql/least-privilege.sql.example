@@ -36,6 +36,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE :"ratahq_schema".registration_arch
 GRANT SELECT, INSERT, DELETE ON TABLE :"ratahq_schema".status_challenges TO :"ratahq_runtime_role";
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE :"ratahq_schema".subject_sessions TO :"ratahq_runtime_role";
 GRANT SELECT, INSERT, UPDATE ON TABLE :"ratahq_schema".business_history_high_water TO :"ratahq_runtime_role";
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE :"ratahq_schema".authority_entities TO :"ratahq_runtime_role";
+GRANT SELECT, INSERT, DELETE ON TABLE :"ratahq_schema".authority_tokens TO :"ratahq_runtime_role";
 GRANT EXECUTE ON FUNCTION
   :"ratahq_schema".contribution_partition_id(TEXT, TEXT, TEXT, TEXT, TEXT),
   :"ratahq_schema".contribution_projection_apply(TEXT, BIGINT, BIGINT)

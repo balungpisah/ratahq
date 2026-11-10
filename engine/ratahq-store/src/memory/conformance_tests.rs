@@ -325,3 +325,61 @@ async fn journal_head_reports_the_last_sequence_without_gap_verification() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn authority_entity_writes_are_exact_or_refuse_whole() {
+    conformance::check_authority_entity_writes_are_exact_or_refuse_whole(&InMemoryStore::new())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn authority_conflict_writes_no_rows_tokens_or_operation() {
+    conformance::check_authority_conflict_writes_no_rows_tokens_or_operation(&InMemoryStore::new())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn authority_replay_writes_no_entity_rows() {
+    conformance::check_authority_replay_writes_no_entity_rows(&InMemoryStore::new())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn authority_pages_are_ordered_bounded_and_report_one_revision() {
+    conformance::check_authority_pages_are_ordered_bounded_and_report_one_revision(
+        &InMemoryStore::new(),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn authority_tokens_insert_expire_and_page() {
+    conformance::check_authority_tokens_insert_expire_and_page(&InMemoryStore::new())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn authority_rows_are_operator_partitioned() {
+    conformance::check_authority_rows_are_operator_partitioned(&InMemoryStore::new())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn authority_commit_bounds_are_refused() {
+    conformance::check_authority_commit_bounds_are_refused(&InMemoryStore::new())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn authority_snapshot_reads_one_revision_and_stops_early() {
+    conformance::check_authority_snapshot_reads_one_revision_and_stops_early(&InMemoryStore::new())
+        .await
+        .unwrap();
+}

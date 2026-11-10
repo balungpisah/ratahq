@@ -11,24 +11,29 @@ use ratahq_store::{
 };
 use sqlx::PgConnection;
 
-/// Journal the snapshot replacement. When the ledger batch carries projection fields, the
-/// journal append rides with the projection update: a data-modifying WITH query always runs to
-/// completion, and it reads and extends the gapless sequence exactly as the ordinary journal
-/// append does. `contribution_projection_apply` touches neither the journal nor any row read
-/// here.
+/// Journal the snapshot replacement when `snapshot_digest` is given (the legacy commit; an
+/// authority commit passes `None` and appends nothing). When the ledger batch carries
+/// projection fields, the journal append rides with the projection update: a data-modifying
+/// WITH query always runs to completion, and it reads and extends the gapless sequence exactly
+/// as the ordinary journal append does. `contribution_projection_apply` touches neither the
+/// journal nor any row read here.
 pub(crate) async fn journal_snapshot_replacement(
     connection: &mut PgConnection,
     operator: &str,
-    snapshot_digest: String,
+    snapshot_digest: Option<String>,
     recorded_at: i64,
     records: &[(ContributionRecordWrite, String)],
     sequences: &[i64],
     history_retention_before: Option<i64>,
 ) -> Result<(), AttemptError> {
-    let event = StoreEvent::ServiceSnapshotReplaced {
-        operator_principal: operator.to_owned(),
-        service_snapshot_sha256: snapshot_digest,
-    };
+    let event = snapshot_digest
+        .map(|service_snapshot_sha256| {
+            to_json(&StoreEvent::ServiceSnapshotReplaced {
+                operator_principal: operator.to_owned(),
+                service_snapshot_sha256,
+            })
+        })
+        .transpose()?;
     match (sequences.first(), sequences.last()) {
         (Some(first), Some(last))
             if records
@@ -40,7 +45,7 @@ pub(crate) async fn journal_snapshot_replacement(
                 first: *first,
                 last: *last,
                 recorded_at,
-                event: to_json(&event)?,
+                event,
                 history_retention_before,
                 purge_limit: i64::try_from(MAX_AUXILIARY_PURGE_PER_COMMIT).map_err(|_| {
                     StoreError::Backend {
@@ -55,6 +60,7 @@ pub(crate) async fn journal_snapshot_replacement(
             update.general(connection).await?;
             Ok(())
         }
+        _ if event.is_none() && history_retention_before.is_none() => Ok(()),
         _ => {
             sqlx::query(
                 r#"WITH purged_history AS (
@@ -63,11 +69,12 @@ pub(crate) async fn journal_snapshot_replacement(
                         AND recorded_at_unix_seconds < $4
                         ORDER BY recorded_at_unix_seconds, event_position LIMIT $5))
                 INSERT INTO journal ("sequence", recorded_at_unix_seconds, event)
-                SELECT COALESCE(MAX("sequence"), 0) + 1, $2, $3 FROM journal"#,
+                SELECT COALESCE(MAX("sequence"), 0) + 1, $2, $3 FROM journal
+                HAVING $3::jsonb IS NOT NULL"#,
             )
             .bind(operator)
             .bind(recorded_at)
-            .bind(to_json(&event)?)
+            .bind(event)
             .bind(history_retention_before)
             .bind(i64::try_from(MAX_AUXILIARY_PURGE_PER_COMMIT).map_err(|_| {
                 StoreError::Backend {
@@ -86,7 +93,7 @@ struct ProjectionUpdate<'a> {
     first: i64,
     last: i64,
     recorded_at: i64,
-    event: serde_json::Value,
+    event: Option<serde_json::Value>,
     history_retention_before: Option<i64>,
     purge_limit: i64,
 }
@@ -112,7 +119,8 @@ impl ProjectionUpdate<'_> {
                     ORDER BY recorded_at_unix_seconds, event_position LIMIT $7)),
             appended AS (
                 INSERT INTO journal ("sequence", recorded_at_unix_seconds, event)
-                SELECT COALESCE(MAX("sequence"), 0) + 1, $4, $5 FROM journal)
+                SELECT COALESCE(MAX("sequence"), 0) + 1, $4, $5 FROM journal
+                HAVING $5::jsonb IS NOT NULL)
             SELECT contribution_projection_apply($1, $2, $3)"#,
         )
         .bind(self.operator)
