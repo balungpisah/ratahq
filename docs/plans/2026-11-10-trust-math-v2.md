@@ -47,8 +47,10 @@ For one area `c` and one evaluation time `now`:
   contact). `dependency` names the upstream fact (the activity, or the relayed statement).
 - **Judgement endorsements**: `(source, referee, area, dependency, observed_at)` — "I rely on this member's
   judgement". They feed referral only.
-- **Judgement records**: `(assessor, corroborated | contradicted, dependency)` — an earlier assessment
-  by this member that a real outcome later confirmed or refuted.
+- **Judgement records**: `(assessor, area, corroborated | contradicted, dependency)` — an earlier
+  assessment by this member in this area that a real outcome later confirmed or refuted. The caller is
+  responsible for where they come from (the service derives them only from terminal resolutions). A
+  dependency recorded both ways for one assessor counts for neither and is counted as excluded.
 - **Seeds**: community view: governed anchors `(member, group, raw_weight > 0)`; personal view: the
   viewer alone (one group, weight 1).
 - **Parameter set** (governed, signed by the platform's governor in the service layer):
@@ -61,6 +63,10 @@ For one area `c` and one evaluation time `now`:
   publication floor `M_min ≥ 0`, band thresholds `0 < M_weak ≤ M_moderate ≤ M_strong`, lower tail
   `τ` ∈ {1/20, 1/10}, decimal places `d` (2..=9), quantile iteration ceiling, resource ceilings
   (members, atoms, edges, seed groups). Admission refuses a set that violates any bound.
+  Bounds that keep production arithmetic inside its range: `W`, `Wq` ≥ 2^-16; `K` ≤ 2^20; class and
+  endorsement decay exponents are capped (an age beyond the cap counts as the cap); the quantile
+  iteration and series-term ceilings have fixed upper limits. A set that passes admission never makes
+  the production number system refuse.
 
 ## 4. Construction (per area)
 
@@ -71,27 +77,33 @@ All sums are in canonical order (lexicographic by the byte encoding of the keys 
    an unmapped area (`m = 0`), a source with unknown control, or `budget_key(source) =
    budget_key(target)` (self-evidence) are excluded and counted by reason.
 2. **Copies collapse.** For one `(source, target, polarity, dependency)` keep the maximum weight.
-3. **One fact counts once.** For one `(dependency, target, polarity)` across sources with retained
-   weights `w_j`: `cap = max_j w_j`, each source gets `c_j = cap · w_j / Σ_j w_j`. Ten members
-   repeating one story deliver, together, the weight of one story.
-4. **Pair evidence.** `r_st = Σ c_j` over favourable dependencies, `n_st` over unfavourable. Members of
-   one `budget_key` are one source for capping: for budget key `b` and target `t`, if
-   `S = Σ_{s∈b}(r_st+n_st) > K`, every `r_st, n_st` for `s∈b` is multiplied by `K/S` — written without
-   a branch as multiplication by `min(1, K/S)`.
+3. **Pair cap.** Members of one `budget_key` are one source for capping. For budget key `b` and
+   target `t` let `S_bt` be the sum of the retained weights (both polarities) of `b`'s members about
+   `t`. Every such weight is multiplied by `κ_bt = min(1, K/S_bt)`. Write `ŵ` for a capped weight.
+4. **One fact counts once — decided at the last step, by trust.** A dependency reported by several
+   sources is NOT split between them here. (The first draft split it `cap·w_j/Σw` across all sources;
+   an independent review showed that members with zero weight could then copy an honest report and
+   shrink it to nothing.) The rule is applied in §6, where each source's weight is known: a fact
+   counts once, at the weight of its most trusted reporter.
 5. **Judge reliability.** For member `u` with `c_u` corroborated and `x_u` contradicted distinct
    dependencies: `q_u = (Wq·q0 + c_u) / (Wq + c_u + x_u)`.
-6. **Referral weight.** Reliance on someone's judgement is earned, so it is built only from
-   first-hand evidence: `r¹_su` and `n¹_su` are steps 2–4 run again on the atoms of the classes
-   `outcome-verified`, `activity-attested` and `vouch` alone (a separate run, so that hearsay sharing
-   a dependency cannot shift a first-hand share or the pair cap). `hearsay` and `interaction` never create or strengthen a referral
-   edge (they are cheap to farm); they count only as weak functional evidence in §6. `e_su` = sum of
-   collapsed endorsement weights `w_e·decay` from `s` to `u`.
+6. **Referral weight.** Reliance on someone's judgement is earned, so it is built only from the
+   source's OWN first-hand evidence: `r¹_su`, `n¹_su` = the sums of `s`'s capped weights about `u` in
+   the classes `outcome-verified`, `activity-attested` and `vouch`, by polarity. What other members
+   say about the same dependency does not enter `s`'s row. `hearsay` and `interaction` never create or
+   strengthen a referral edge (they are cheap to farm). `e_su` = sum of `s`'s collapsed endorsement
+   weights `w_e·decay` for `u`.
    `b_su = (r¹_su + e_su) / (r¹_su + e_su + n¹_su + W)` and `ω_su = b_su · q_u`. `s`'s own unfavourable
    evidence about `u` lowers `s`'s reliance on `u`; it never travels further. A member with no proven
    judgement has `q_u = q0`; `q_u` rises only with judgements that real outcomes confirmed.
-7. **Row budget.** For budget key `b` with class budget `B_b`: `H_b = Σ_{s∈b} Σ_u ω_su`,
-   `P_su = ω_su · min(1, B_b/H_b)` (0 when `H_b = 0`). Every row is substochastic and all rows of one
-   budget key together sum to at most `B_b ≤ 1`. Nothing is renormalised upward.
+7. **Row budget, monotone.** The scale of a row depends only on favourable first-hand evidence:
+   `b̂_su = (r¹_su + e_su) / (r¹_su + e_su + W)` (no unfavourable term, no `q`), and for budget key `b`
+   with class budget `B_b`: `Ĥ_b = Σ_{s∈b} Σ_u b̂_su`, `P_su = ω_su · min(1, B_b/Ĥ_b)` (0 when
+   `Ĥ_b = 0`). Because `ω_su ≤ b̂_su`, all rows of one budget key together sum to at most
+   `min(Ĥ_b, B_b) ≤ B_b ≤ 1`. Because the scale ignores unfavourable evidence and judge reliability,
+   lowering one entry never raises another: a report about one member cannot increase anyone's
+   weight. (The first draft scaled by the row's actual sum, which redistributed weight to the other
+   entries whenever one entry fell.) Nothing is renormalised upward.
 
 ## 5. The chain (referee weights)
 
@@ -124,19 +136,29 @@ the size of the anchor group and made almost every community opinion abstain.)
 
 ## 6. The last step (evidence, both polarities)
 
-For target `t`: `R_t = Σ_u g_u · r_ut`, `N_t = Σ_u g_u · n_ut` over sources `u` with pair evidence
-about `t` (in the personal view the viewer's own evidence has `g = 1`).
+For target `t`, each dependency `d` and each polarity is one fact. Among the sources `j` that
+reported it (capped weights `ŵ_jd`), it counts once, at the weight of its most trusted reporter:
+
+`R_t = Σ_{d favourable} max_j (g_j · ŵ_jd)`,   `N_t = Σ_{d unfavourable} max_j (g_j · ŵ_jd)`
+
+(in the personal view the viewer's own evidence has `g = 1`). Copies of a fact by members with less
+weight — including any number of members with weight zero — change nothing. The explanation credits a
+fact to the reporter that attains the maximum (ties: canonical member id).
 
 Posterior: `α = W·β0 + R_t`, `β = W·(1−β0) + N_t`.
 `E = α/(α+β)`; `M = R_t + N_t`; `U = W/(W+M)`; `L` = the `τ`-quantile of Beta(α, β) (§8).
 Band from `M`: none `< M_weak ≤` weak `< M_moderate ≤` moderate `< M_strong ≤` strong.
 
 Abstentions (typed; any that applies is reported; an abstention is never rendered as a low value):
-`insufficient-evidence` (`M < M_min`), `no-reachable-referee` (every contributing `g_u = 0`),
+`no-evidence` (no member reported anything about `t` in this area), `insufficient-evidence`
+(`M < M_min`), `no-reachable-referee` (evidence exists but every reporter has `g_u = 0`),
 `target-unknown`, `resource-budget-exceeded`, `arithmetic-unavailable` (the quantile bracket is wider
 than one grid step; `E`, `R`, `N` are still published and `L` is withheld).
 
 Disputed evidence is excluded by the caller before it becomes an atom and is shown separately.
+
+An abstention that withholds the values also withholds the explanation's numbers (referee weights
+and amounts), so the withheld values cannot be reconstructed.
 
 **Explanation for one target**: the contributing referees ordered by `g_u·(r_ut+n_ut)` (bounded
 count), each with `g_u`, its evidence by class, and its strongest path from a seed (backward dynamic
@@ -195,7 +217,8 @@ monotonicity in `x`.
 
 Members A (viewer), R, T; all independent, `B = 1`. `ρ = 1/2`, `δ = 1`, `D = 2`, `W = 2`, `β0 = 1/2`,
 `q0 = 1/2`, `Wq = 2`, `C = 1`, `K` large, no decay, `q = 1`.
-Evidence after §4.1–4.4: `r_AR = 2`, `n_AR = 0`; `r_RT = 3`, `n_RT = 1`. Judgement records for R: 3
+Capped first-hand weights, each a distinct dependency: A about R two favourable of weight 1
+(`r¹_AR = 2`, `n¹_AR = 0`); R about T three favourable and one unfavourable of weight 1. Judgement records for R: 3
 corroborated, 1 contradicted.
 
 `q_R = (1+3)/(2+4) = 2/3`. `b_AR = 2/(2+0+2) = 1/2`. `ω_AR = 1/3 = P_AR`.
@@ -209,12 +232,20 @@ corroborated, 1 contradicted.
 Let the *honest region* be the members reachable from the seeds without passing a member the attacker
 controls, and an *attack edge* a referral edge from an honest member to an attacker-controlled member.
 
-1. **Sybil count does not matter.** Fake members with no attack edge have `π = 0`, `g = 0`: their
-   evidence counts zero, whatever their number and however they vouch for each other. With attack
-   edges of total weight `ε = Σ P_su·x_s` into the attacker's region, the total referee weight of the
-   whole region satisfies `Σ_{u∈region} π_u ≤ (1−ρ)δ·ε / (1 − (1−ρ)δ)`, for 1, 10, 100 or 1,000 fake
-   members alike. Test: fix the attack edges, vary the number of fakes, assert the bound and assert the
-   evidence delivered to a chosen target does not grow.
+1. **Fake accounts cannot create weight, and cannot erase an honest report.** Fake members with no
+   attack edge have `π = 0`, `g = 0`: their evidence counts zero, whatever their number and however
+   they vouch for each other; and when they copy an honest member's report (same dependency) the
+   honest report still counts in full (§6: the most trusted reporter decides). With attack edges of
+   total weight `ε = Σ P_su·x_s` into the attacker's region, the total referee mass of the whole
+   region satisfies `Σ_{u∈region} π_u ≤ c·ε / (1 − c)` with `c = (1−ρ)δ`, for 1, 10, 100 or 1,000 fake
+   members alike. The evidence the region can deliver about one target does grow while the attacker
+   spends unused row budget on more accounts, but it is bounded by a constant that does not depend on
+   the number of accounts: with one attacker account `X` whose largest anchor-relative weight is
+   `h_X` (§5; `g_X = min(1, h_X)`), every account behind `X` gets its weight through `X`'s row, whose
+   sum is at most `B`, so `delivered ≤ K · h_X / (1 − c·B)`. Tests: (a) zero attack edges, vary the fakes, the target's
+   opinion is identical; (b) fakes copy an honest unfavourable report under its dependency, `N_T` is
+   unchanged; (c) fixed attack edge, 1 / 10 / 100 / 1,000 fakes, assert both bounds with parameters
+   where they are not vacuous.
 2. **One person, one budget.** Splitting one controller into `k` accounts under one `budget_key`
    delivers at most the pair cap `K` to a target and at most `B` outgoing referral in total. Test with
    `k` = 1, 10, 100.
@@ -222,20 +253,29 @@ controls, and an *attack edge* a referral edge from an honest member to an attac
    mass recirculate, but only the mass that honest members send in: with inbound weight `ε` as in (1),
    the ring's total referee weight stays `≤ (1−ρ)δ·ε / (1 − (1−ρ)δ)` however much the ring praises
    itself, and it is 0 when `ε = 0`. Test: add internal praise without bound, assert the inequality.
-4. **Copies and hearsay do not multiply.** `n` relays of one dependency deliver at most the weight of
-   one. Test.
+4. **Copies and hearsay do not multiply or divide.** `n` relays of one dependency deliver exactly
+   what its most trusted reporter delivers alone. Test with relays of higher, equal, lower and zero
+   weight.
 5. **A captured anchor below quorum gives nothing.** With quorum `q`, members reached only by `q − 1`
    anchor groups have `g = 0`. Test.
-6. **Unfavourable evidence is bounded and travels only through the reporter's own row.** A report
-   about `T` adds at most `g_reporter·K` to `N_T`. It also lowers the reporter's own reliance on `T`
-   (§4.6), so where the reporter was a path to `T`, `T`'s weight as a referee falls and opinions that
-   `T` speaks to can move by that much. It never creates unfavourable evidence about anyone but `T`.
-   For a reporter with no referral edge to `T` and a dependency nobody shares, no other member's
-   opinion moves at all. Test both cases.
+6. **An unfavourable report raises nobody.** A report about `T` by `R` adds at most `g_R·K` to `N_T`.
+   It lowers `P_RT` and no other entry of any row moves (§4.7), so no member's referee weight
+   increases; where `R` was a path to `T`, `T`'s own weight as a referee falls and what `T` speaks to
+   can only lose weight. It never creates unfavourable evidence about anyone but `T`. Tests: with a
+   binding row budget and a small `K`, assert `ΔN_T ≤ g_R·K`, assert every other entry of `R`'s row is
+   unchanged, and assert no other member's `g` increased.
 7. **New judges start small.** A member with no judgement record relays at most `q0` of the reliance
    placed in them; contradicted judgements lower it. Test monotonicity of `g` downstream in `q_u`.
 
 ## 11. Known limits (stated, not hidden)
+
+- An anchor's own testimony counts in full (`g = 1`) whatever the quorum; the quorum protects only
+  members reached through anchors. Unequal seed weights inside a group let a heavy anchor's vouch
+  count for more than a light one's. Anchors are governance.
+- Stability of `h` under revocation of an unrelated anchor holds while no clip is shared with the
+  revoked group.
+- An attacker whom honest members genuinely trust can deliver up to about `1/(1 − (1−ρ)δB)` times
+  what its one account could, by spending its own referral budget on further accounts (bound 1).
 
 - A patient attacker who earns real first-hand trust from honest members, then misuses it, is not
   stopped by structure; time decay and outcome-verified unfavourable evidence limit the damage.
