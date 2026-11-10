@@ -211,6 +211,7 @@ fn generate() -> Result<(AreaEvidence, ViewSeeds, Vec<SubjectId>), Box<dyn Error
         };
         judgements.push(JudgementRecord {
             assessor: ids[generator.below(MEMBERS)].clone(),
+            area: area.clone(),
             outcome,
             dependency: Dependency::new(format!("case-{source}"))?,
         });
@@ -311,7 +312,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let stage = Instant::now();
     let mut published = 0;
-    let mut abstained = [0_usize; 5];
+    let mut abstained = [0_usize; 6];
     for target in &queries {
         let opinion = view.opinion(target)?;
         if opinion.values.is_some() {
@@ -330,6 +331,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "  published {published}; abstentions {:?} for {:?}",
         abstained,
         [
+            Abstention::NoEvidence,
             Abstention::InsufficientEvidence,
             Abstention::NoReachableReferee,
             Abstention::TargetUnknown,

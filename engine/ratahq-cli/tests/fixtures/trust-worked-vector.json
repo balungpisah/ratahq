@@ -52,10 +52,10 @@
       { "source": "R", "target": "T", "area": "area-c", "polarity": "unfavourable", "class": "vouch", "dependency": "r-t-4", "observed_at": 0 }
     ],
     "judgements": [
-      { "assessor": "R", "outcome": "corroborated", "dependency": "case-1" },
-      { "assessor": "R", "outcome": "corroborated", "dependency": "case-2" },
-      { "assessor": "R", "outcome": "corroborated", "dependency": "case-3" },
-      { "assessor": "R", "outcome": "contradicted", "dependency": "case-4" }
+      { "assessor": "R", "area": "area-c", "outcome": "corroborated", "dependency": "case-1" },
+      { "assessor": "R", "area": "area-c", "outcome": "corroborated", "dependency": "case-2" },
+      { "assessor": "R", "area": "area-c", "outcome": "corroborated", "dependency": "case-3" },
+      { "assessor": "R", "area": "area-c", "outcome": "contradicted", "dependency": "case-4" }
     ]
   },
   "view": { "kind": "personal", "viewer": "A" },

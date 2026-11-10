@@ -113,13 +113,16 @@ fn the_strongest_path_is_the_heaviest_walk_not_the_shortest() {
         let view = graph.view(&personal("V")).unwrap();
         view.strongest_path(index(&graph, "U")).unwrap().unwrap()
     };
-    // P_VU = (1/3)(1/2) = 1/6 and P_VW = P_WU = (40/42)(1/2) = 10/21. Direct walk:
-    // ρ·(1−ρ)δ·P_VU = 1/24; via W: ρ·((1−ρ)δ)²·(10/21)² = 25/882 < 1/24.
+    // V's row: b̂_VU = 1/3 and b̂_VW = 40/42, so Ĥ_V = 9/7 > B = 1 and V's row scales by 7/9
+    // (reports do not change b̂). P_VU = (1/3)(1/2)(7/9) = 7/54, P_VW = (10/21)(7/9) = 10/27,
+    // P_WU = (40/42)(1/2) = 10/21. Direct walk: ρ·(1−ρ)δ·P_VU = 7/216; via W:
+    // ρ·((1−ρ)δ)²·(10/27)(10/21) = 25/1134 < 7/216.
     let direct = path(0);
     assert_eq!(direct.members, vec![id("V"), id("U")]);
-    assert_eq!(direct.mass.to_string(), "0.0416");
-    // Ten first-hand reports: P_VU = (1/13)(1/2), direct 1/104 < 25/882, so the two-hop walk wins.
+    assert_eq!(direct.mass.to_string(), "0.0324");
+    // Ten first-hand reports: P_VU = (1/13)(1/2)(7/9), direct 7/936 < 25/1134, so the two-hop
+    // walk wins.
     let detour = path(10);
     assert_eq!(detour.members, vec![id("V"), id("W"), id("U")]);
-    assert_eq!(detour.mass.to_string(), "0.0283");
+    assert_eq!(detour.mass.to_string(), "0.0220");
 }

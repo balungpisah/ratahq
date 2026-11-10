@@ -69,6 +69,57 @@ fn unfavourable_evidence_moves_only_its_targets_opinion() {
     }
 }
 
+/// ★ Review reproduction (§4.7): with a binding row budget, R's report about T moves no
+/// opinion but T's. In the first draft lowering `P_RT` raised R's other entries, so Z, whom
+/// only Y (reached through R) speaks about, gained favourable evidence (0.0208 → 0.0265 in
+/// the review's world).
+#[test]
+fn a_report_under_a_binding_budget_moves_no_other_members_opinion() {
+    let mut set = parameter_set();
+    set.depth = 3;
+    set.pair_cap = r(1, 1);
+    set.budgets.independent = r(1, 4);
+    let parameters = set.validate().unwrap();
+    let mut world = evidence(
+        members(&["V", "R", "T", "Y", "W", "Z"]),
+        vec![
+            vouch("V", "R", "v-r"),
+            vouch("R", "T", "r-t"),
+            vouch("R", "Y", "r-y"),
+            vouch("R", "W", "r-w"),
+            vouch("Y", "Z", "y-z"),
+        ],
+    );
+    world.endorsements = vec![endorsement("V", "Y", "v-y")];
+    let opinions = |world: &AreaEvidence| {
+        let graph: AreaGraph<Rational> = build(world, &parameters);
+        let view = graph.view(&personal("V")).unwrap();
+        graph
+            .members()
+            .iter()
+            .enumerate()
+            .map(|(position, member)| {
+                (
+                    member.id.to_string(),
+                    view.opinion_values(position).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = opinions(&world);
+    world.atoms.push(report("R", "T", "r-t-bad"));
+    let after = opinions(&world);
+    for ((name, old), (_, new)) in before.iter().zip(&after) {
+        if name == "T" {
+            assert!(new.unfavourable > old.unfavourable);
+        } else {
+            assert_eq!(new, old, "{name}'s opinion moved");
+        }
+    }
+    let z = &before.iter().find(|(name, _)| name == "Z").unwrap().1;
+    assert!(z.favourable > Rational::zero(), "Z is spoken about");
+}
+
 #[test]
 fn published_decimals_round_toward_less_trust_and_bands_follow_the_thresholds() {
     let thresholds = parameters().set().bands.clone();
@@ -119,9 +170,9 @@ fn request(evidence: AreaEvidence, view: ViewSeeds, targets: &[&str]) -> AreaReq
 #[test]
 fn every_abstention_is_reachable_and_withholds_values() {
     let mut world = last_step_world();
-    world.members.extend(members(&["Isolated", "Z"]));
+    world.members.extend(members(&["Isolated", "Z", "Silent"]));
     world.atoms.push(vouch("Isolated", "Z", "isolated-z"));
-    let base = request(world, personal("V"), &["T", "Z", "Nobody"]);
+    let base = request(world, personal("V"), &["T", "Z", "Nobody", "Silent"]);
     let assessed = assess::<Interval64>(&base, Arithmetic::Interval64, None).unwrap();
     let reasons: Vec<Vec<Abstention>> = assessed
         .opinions
@@ -134,11 +185,13 @@ fn every_abstention_is_reachable_and_withholds_values() {
             vec![],
             vec![Abstention::NoReachableReferee],
             vec![Abstention::TargetUnknown],
+            vec![Abstention::NoEvidence],
         ]
     );
     assert!(assessed.opinions[0].values.is_some());
     assert!(assessed.opinions[1].values.is_none());
     assert!(assessed.opinions[2].values.is_none());
+    assert!(assessed.opinions[3].values.is_none());
 
     let mut floor = base.clone();
     floor.parameters.publication_floor = r(1, 1);
@@ -153,6 +206,10 @@ fn every_abstention_is_reachable_and_withholds_values() {
             Abstention::InsufficientEvidence,
             Abstention::NoReachableReferee
         ]
+    );
+    assert_eq!(
+        assessed.opinions[3].abstentions,
+        vec![Abstention::NoEvidence, Abstention::InsufficientEvidence]
     );
     assert!(assessed.opinions[0].values.is_none());
 
@@ -184,6 +241,48 @@ fn every_abstention_is_reachable_and_withholds_values() {
     let rendered = serde_json::to_value(&assessed.opinions[1]).unwrap();
     assert!(rendered["values"].is_null());
     assert_eq!(rendered["abstentions"][0], "no-reachable-referee");
+    let rendered = serde_json::to_value(&assessed.opinions[3]).unwrap();
+    assert_eq!(rendered["abstentions"][0], "no-evidence");
+}
+
+/// §6: an abstention that withholds the values also withholds the explanation's numbers. T
+/// has two weighted referees, but under a publication floor its explanation names only the
+/// abstention, so neither `g` nor any amount can be used to rebuild R or N.
+#[test]
+fn an_explanation_withholds_every_number_its_opinion_withholds() {
+    let mut withheld = request(last_step_world(), personal("V"), &["T", "X"]);
+    withheld.parameters.publication_floor = r(100, 1);
+    for (arithmetic, assessed) in [
+        (
+            "interval64",
+            assess::<Interval64>(&withheld, Arithmetic::Interval64, Some(10)).unwrap(),
+        ),
+        (
+            "exact",
+            assess::<Rational>(&withheld, Arithmetic::Exact, Some(10)).unwrap(),
+        ),
+    ] {
+        let explanations = assessed.explanations.unwrap();
+        for (opinion, explanation) in assessed.opinions.iter().zip(&explanations) {
+            assert!(opinion.values.is_none());
+            let explanation = explanation.as_ref().unwrap();
+            assert_eq!(explanation.withheld_because, opinion.abstentions);
+            assert!(explanation.referees.is_empty(), "{arithmetic}");
+            assert_eq!(explanation.omitted, 0);
+            let rendered = serde_json::to_string(explanation).unwrap();
+            assert!(
+                !rendered.chars().any(|c| c.is_ascii_digit() && c != '0'),
+                "{arithmetic}: {rendered}"
+            );
+        }
+    }
+    // Published, the same targets are explained with their referees and no withholding field.
+    let published = request(last_step_world(), personal("V"), &["T", "X"]);
+    let assessed = assess::<Interval64>(&published, Arithmetic::Interval64, Some(10)).unwrap();
+    let explanation = assessed.explanations.unwrap()[1].clone().unwrap();
+    assert_eq!(explanation.referees.len(), 2, "R1 and T speak about X");
+    let rendered = serde_json::to_value(&explanation).unwrap();
+    assert!(rendered.get("withheld_because").is_none());
 }
 
 #[test]

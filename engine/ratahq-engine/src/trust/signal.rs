@@ -18,14 +18,15 @@ canonical_identifier!(
     "area_id"
 );
 canonical_identifier!(
-    /// Members sharing a budget key are one source for the pair cap (§4.4) and share one row
+    /// Members sharing a budget key are one source for the pair cap (§4.3) and share one row
     /// budget (§4.7): one person with many accounts has one budget.
     BudgetKey,
     "budget_key"
 );
 canonical_identifier!(
     /// The upstream fact an atom rests on: the activity, or the relayed statement (§3). Copies
-    /// of one fact count once (§4.2, §4.3).
+    /// of one fact by one source collapse (§4.2); across sources the fact counts once, at its
+    /// most trusted reporter (§6).
     Dependency,
     "dependency"
 );
@@ -132,12 +133,16 @@ pub enum JudgementOutcome {
     Contradicted,
 }
 
-/// An earlier assessment by `assessor`, under `dependency`, that a real outcome later
-/// confirmed or refuted (§3, §4.5).
+/// An earlier assessment by `assessor` in `area`, under `dependency`, that a real outcome later
+/// confirmed or refuted (§3, §4.5). The caller derives these only from terminal resolutions.
+///
+/// A record counts only for its own area: judgement is not mapped across areas in this version,
+/// whatever the area mapping factors say.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct JudgementRecord {
     pub assessor: SubjectId,
+    pub area: AreaId,
     pub outcome: JudgementOutcome,
     pub dependency: Dependency,
 }

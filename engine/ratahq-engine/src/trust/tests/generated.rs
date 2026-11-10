@@ -72,12 +72,18 @@ fn generated_member(generator: &mut Generator, name: &str) -> Member {
     }
 }
 
+/// Members that only ever copy other members' reports: nobody vouches for or endorses them, so
+/// in most views they have `g = 0`.
+const COPIERS: [&str; 3] = ["z0", "z1", "z2"];
+
 fn generated_area(generator: &mut Generator) -> AreaEvidence {
     let names = &NAMES[..3 + generator.below(NAMES.len() - 2)];
-    let members = names
+    let copiers = &COPIERS[..generator.below(COPIERS.len() + 1)];
+    let mut members: Vec<Member> = names
         .iter()
         .map(|name| generated_member(generator, name))
         .collect();
+    members.extend(copiers.iter().map(|name| independent(name)));
     let pick_pair = |generator: &mut Generator| {
         let source = generator.pick(names);
         let target = generator.pick(names);
@@ -108,6 +114,30 @@ fn generated_area(generator: &mut Generator) -> AreaEvidence {
             )
         });
     }
+    // Copy bursts: several sources, members and copiers alike, report one fact about one
+    // target under one dependency, at different classes and ages.
+    let reporters: Vec<&str> = names.iter().chain(copiers).copied().collect();
+    for _ in 0..generator.below(4) {
+        let target = generator.pick(names);
+        let fact = generator.pick(&["d0", "d1", "d2", "d3", "d4"]);
+        let polarity = if generator.below(2) == 0 {
+            Polarity::Unfavourable
+        } else {
+            Polarity::Favourable
+        };
+        for _ in 0..2 + generator.below(4) {
+            atoms.push(EvidenceAtom {
+                observed_at: generator.below(1_001) as u64,
+                ..atom(
+                    generator.pick(&reporters),
+                    target,
+                    polarity,
+                    generator.pick(&EvidenceClass::ALL),
+                    fact,
+                )
+            });
+        }
+    }
     let mut endorsements = Vec::new();
     for _ in 0..generator.below(5) {
         let (source, referee) = pick_pair(generator);
@@ -116,22 +146,20 @@ fn generated_area(generator: &mut Generator) -> AreaEvidence {
             ..endorsement(source, referee, generator.pick(&["e0", "e1"]))
         });
     }
+    // Contradictory pairs and other-area records are excluded, not refused.
     let mut judgements: Vec<JudgementRecord> = Vec::new();
     for _ in 0..generator.below(8) {
         let assessor = generator.pick(names);
         let fact = generator.pick(&["j0", "j1", "j2", "j3"]);
-        // One outcome per (assessor, fact): a contradiction would be refused.
-        let outcome = if (assessor.len()
-            + fact.len()
-            + assessor.as_bytes()[1] as usize
-            + fact.as_bytes()[1] as usize)
-            .is_multiple_of(3)
-        {
+        let outcome = if generator.below(3) == 0 {
             JudgementOutcome::Contradicted
         } else {
             JudgementOutcome::Corroborated
         };
-        judgements.push(judgement(assessor, outcome, fact));
+        judgements.push(JudgementRecord {
+            area: area(generator.pick(&[AREA, AREA, AREA, "area-b"])),
+            ..judgement(assessor, outcome, fact)
+        });
     }
     AreaEvidence {
         members,
@@ -237,6 +265,8 @@ fn assert_conservative(exact: &Decimal, interval: &Decimal, down: bool, what: &s
 fn interval_results_enclose_exact_results_on_generated_areas() {
     let mut published = 0;
     let mut weighted = 0;
+    let mut shared = 0;
+    let mut shared_with_zero_weight = 0;
     for seed in 0..120 {
         let request = generated_request(seed);
         let parameters = request.parameters.clone().validate().unwrap();
@@ -299,6 +329,20 @@ fn interval_results_enclose_exact_results_on_generated_areas() {
                     contains(enclosure, value, "g", seed);
                 }
                 other => panic!("seed {seed}: g zero-ness differs at {member}: {other:?}"),
+            }
+            for fact in exact.evidence_about(member).chunk_by(|left, right| {
+                (left.dependency, left.polarity) == (right.dependency, right.polarity)
+            }) {
+                let weighted = fact
+                    .iter()
+                    .filter(|report| exact_view.referee_weight(report.source).is_some())
+                    .count();
+                if fact.len() >= 2 && weighted >= 1 {
+                    shared += 1;
+                    if weighted < fact.len() {
+                        shared_with_zero_weight += 1;
+                    }
+                }
             }
             let exact_values = exact_view.opinion_values(member).unwrap();
             let values = view.opinion_values(member).unwrap();
@@ -378,6 +422,12 @@ fn interval_results_enclose_exact_results_on_generated_areas() {
     // The generator must exercise the last step, not only abstentions.
     assert!(published >= 100, "only {published} published opinions");
     assert!(weighted >= 200, "only {weighted} weighted referees");
+    // ... and facts reported by several sources, some of them with weight zero.
+    assert!(shared >= 100, "only {shared} shared facts");
+    assert!(
+        shared_with_zero_weight >= 50,
+        "only {shared_with_zero_weight} shared facts with a zero-weight reporter"
+    );
 }
 
 fn shuffled(request: &AreaRequest, seed: u64) -> AreaRequest {

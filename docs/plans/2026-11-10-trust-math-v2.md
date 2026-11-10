@@ -63,7 +63,7 @@ For one area `c` and one evaluation time `now`:
   publication floor `M_min ≥ 0`, band thresholds `0 < M_weak ≤ M_moderate ≤ M_strong`, lower tail
   `τ` ∈ {1/20, 1/10}, decimal places `d` (2..=9), quantile iteration ceiling, resource ceilings
   (members, atoms, edges, seed groups). Admission refuses a set that violates any bound.
-  Bounds that keep production arithmetic inside its range: `W`, `Wq` ≥ 2^-16; `K` ≤ 2^20; class and
+  Bounds that keep production arithmetic inside its range: `ρ`, `W`, `Wq` ≥ 2^-16; `K` ≤ 2^20; class and
   endorsement decay exponents are capped (an age beyond the cap counts as the cap); the quantile
   iteration and series-term ceilings have fixed upper limits. A set that passes admission never makes
   the production number system refuse.
@@ -88,8 +88,10 @@ All sums are in canonical order (lexicographic by the byte encoding of the keys 
 5. **Judge reliability.** For member `u` with `c_u` corroborated and `x_u` contradicted distinct
    dependencies: `q_u = (Wq·q0 + c_u) / (Wq + c_u + x_u)`.
 6. **Referral weight.** Reliance on someone's judgement is earned, so it is built only from the
-   source's OWN first-hand evidence: `r¹_su`, `n¹_su` = the sums of `s`'s capped weights about `u` in
-   the classes `outcome-verified`, `activity-attested` and `vouch`, by polarity. What other members
+   source's OWN first-hand evidence: `r¹_su`, `n¹_su` = the sums of `s`'s weights about `u` in the
+   classes `outcome-verified`, `activity-attested` and `vouch`, by polarity, each polarity capped on
+   its own at `K` per budget key (a shared two-polarity cap would let an unfavourable report shrink
+   `r¹`, lower `b̂` and so raise the other entries of a binding row — the effect §4.7 forbids). What other members
    say about the same dependency does not enter `s`'s row. `hearsay` and `interaction` never create or
    strengthen a referral edge (they are cheap to farm). `e_su` = sum of `s`'s collapsed endorsement
    weights `w_e·decay` for `u`.

@@ -19,6 +19,22 @@ use crate::{
 /// Fewest and most published decimal places (§3).
 pub const DECIMAL_PLACES: std::ops::RangeInclusive<u8> = 2..=9;
 
+/// `ρ`, `W` and `Wq` are at least `2^-PRIOR_WEIGHT_FLOOR_BITS` (§3). Every divisor of §4.6, §4.7 and
+/// §6 contains `W`, so the floor keeps it provably positive in
+/// [`crate::trust::number::Interval64`].
+pub const PRIOR_WEIGHT_FLOOR_BITS: u32 = 16;
+
+/// Largest admitted pair cap `K` (§3). Evidence sums stay far below the `Interval64` range.
+pub const MAX_PAIR_CAP: u64 = 1 << 20;
+
+/// Largest decay exponent `floor(age / bucket_seconds)` (§3). An older record counts as this
+/// many buckets old, in both number systems, so exact arithmetic never raises a retention to an
+/// unbounded power. Pick `retention` and `bucket_seconds` so that `retention^cap` is negligible.
+pub const DECAY_EXPONENT_CAP: u64 = 1 << 16;
+
+/// Largest admitted `quantile_series_terms` (§3, §8): the Beta module's own default ceiling.
+pub const MAX_QUANTILE_SERIES_TERMS: u32 = crate::beta::DEFAULT_MAX_SERIES_TERMS;
+
 /// One value per evidence class, keyed by the class's wire name.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
@@ -105,13 +121,13 @@ pub struct TrustParameterSet {
     pub decay: Rational,
     /// `D`, `1..=6`.
     pub depth: u32,
-    /// `W > 0`.
+    /// `W ≥ 2^-16`.
     pub prior_weight: Rational,
     /// `β0`, `0 < β0 < 1`.
     pub base_rate: Rational,
     /// `q0`, `0 < q0 < 1`.
     pub judge_prior: Rational,
-    /// `Wq > 0`.
+    /// `Wq ≥ 2^-16`.
     pub judge_prior_weight: Rational,
     /// `w[class] ∈ [0, 1]`, non-increasing from `outcome-verified` to `interaction`.
     pub class_weights: ClassTable<Rational>,
@@ -124,7 +140,7 @@ pub struct TrustParameterSet {
     /// `m[c'→c]` for `c' ≠ c`; the identity `m[c→c] = 1` is implicit and not configurable, and an
     /// unlisted pair is 0 (unmapped).
     pub area_mapping: Vec<AreaMapping>,
-    /// `K > 0`.
+    /// `0 < K ≤ 2^20`.
     pub pair_cap: Rational,
     /// `B[class] ∈ (0, 1]`.
     pub budgets: ClassBudgets,
@@ -139,7 +155,8 @@ pub struct TrustParameterSet {
     pub lower_tail: Rational,
     /// `d ∈ 2..=9`.
     pub decimal_places: u8,
-    /// Terms of each Beta series per quantile evaluation point (§8); `> 0`.
+    /// Terms of each Beta series per quantile evaluation point (§8);
+    /// `1..=`[`MAX_QUANTILE_SERIES_TERMS`].
     pub quantile_series_terms: u32,
     pub ceilings: ResourceCeilings,
 }
@@ -185,6 +202,14 @@ fn positive(name: &str, value: &Rational) -> Result<(), TrustError> {
     Ok(())
 }
 
+fn prior_weight_floor(name: &str, value: &Rational) -> Result<(), TrustError> {
+    let floor = Rational::new(1, 1_i64 << PRIOR_WEIGHT_FLOOR_BITS);
+    if value < &floor {
+        return Err(refuse(format!("{name} {value} is below {floor}")));
+    }
+    Ok(())
+}
+
 fn valid_decay(name: &str, decay: &TimeDecay) -> Result<(), TrustError> {
     match decay {
         TimeDecay::Disabled => Ok(()),
@@ -205,10 +230,11 @@ impl TrustParameterSet {
     /// Checks every bound of §3 and returns the form the algorithm accepts.
     pub fn validate(self) -> Result<TrustParameters, TrustError> {
         validate_parameters(&self.chain_parameters()).map_err(|error| refuse(error.to_string()))?;
-        positive("prior_weight", &self.prior_weight)?;
+        prior_weight_floor("restart", &self.restart)?;
+        prior_weight_floor("prior_weight", &self.prior_weight)?;
         in_open_unit("base_rate", &self.base_rate)?;
         in_open_unit("judge_prior", &self.judge_prior)?;
-        positive("judge_prior_weight", &self.judge_prior_weight)?;
+        prior_weight_floor("judge_prior_weight", &self.judge_prior_weight)?;
         let mut stronger: Option<(EvidenceClass, &Rational)> = None;
         for class in EvidenceClass::ALL {
             let weight = self.class_weights.get(class);
@@ -248,6 +274,12 @@ impl TrustParameterSet {
             )));
         }
         positive("pair_cap", &self.pair_cap)?;
+        if self.pair_cap > Rational::from_integer(MAX_PAIR_CAP) {
+            return Err(refuse(format!(
+                "pair_cap {} exceeds {MAX_PAIR_CAP}",
+                self.pair_cap
+            )));
+        }
         for (name, budget) in [
             ("independent", &self.budgets.independent),
             ("common-control", &self.budgets.common_control),
@@ -284,8 +316,11 @@ impl TrustParameterSet {
                 self.decimal_places
             )));
         }
-        if self.quantile_series_terms == 0 {
-            return Err(refuse("quantile_series_terms must be positive"));
+        if !(1..=MAX_QUANTILE_SERIES_TERMS).contains(&self.quantile_series_terms) {
+            return Err(refuse(format!(
+                "quantile_series_terms {} is outside 1..={MAX_QUANTILE_SERIES_TERMS}",
+                self.quantile_series_terms
+            )));
         }
         let ResourceCeilings {
             members,

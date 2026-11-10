@@ -106,6 +106,18 @@ fn every_bound_of_the_parameter_set_is_enforced() {
     refused(|set| set.decimal_places = 1, "decimal_places");
     refused(|set| set.decimal_places = 10, "decimal_places");
     refused(|set| set.quantile_series_terms = 0, "quantile_series_terms");
+    // The production-range bounds of §3.
+    refused(|set| set.restart = r(1, 65_537), "restart");
+    refused(|set| set.prior_weight = r(1, 65_537), "prior_weight");
+    refused(
+        |set| set.judge_prior_weight = r(1, 65_537),
+        "judge_prior_weight",
+    );
+    refused(|set| set.pair_cap = r(1_048_577, 1), "pair_cap");
+    refused(
+        |set| set.quantile_series_terms = MAX_QUANTILE_SERIES_TERMS + 1,
+        "quantile_series_terms",
+    );
     refused(|set| set.ceilings.members = 0, "ceiling members");
     refused(|set| set.ceilings.atoms = 0, "ceiling atoms");
     refused(|set| set.ceilings.edges = 0, "ceiling edges");
@@ -124,6 +136,10 @@ fn every_bound_of_the_parameter_set_is_enforced() {
     set.class_weights.interaction = r(0, 1);
     set.endorsement_weight = r(0, 1);
     set.area_mapping = vec![mapping("a", "b", r(0, 1)), mapping("b", "a", r(1, 1))];
+    set.prior_weight = r(1, 65_536);
+    set.judge_prior_weight = r(1, 65_536);
+    set.pair_cap = r(1_048_576, 1);
+    set.quantile_series_terms = MAX_QUANTILE_SERIES_TERMS;
     assert!(set.validate().is_ok());
 }
 
@@ -214,6 +230,7 @@ fn closed_vocabularies_use_their_exact_wire_names() {
     assert_eq!(ordered, EvidenceClass::ALL, "strongest first");
     assert_eq!(
         names(vec![
+            serde_json::to_value(Abstention::NoEvidence).unwrap(),
             serde_json::to_value(Abstention::InsufficientEvidence).unwrap(),
             serde_json::to_value(Abstention::NoReachableReferee).unwrap(),
             serde_json::to_value(Abstention::TargetUnknown).unwrap(),
@@ -221,6 +238,7 @@ fn closed_vocabularies_use_their_exact_wire_names() {
             serde_json::to_value(Abstention::ArithmeticUnavailable).unwrap(),
         ]),
         [
+            "no-evidence",
             "insufficient-evidence",
             "no-reachable-referee",
             "target-unknown",
@@ -242,6 +260,8 @@ fn closed_vocabularies_use_their_exact_wire_names() {
             serde_json::to_value(Band::Strong).unwrap(),
             serde_json::to_value(EvidenceExclusion::SelfEvidence).unwrap(),
             serde_json::to_value(EvidenceExclusion::UnknownControlSource).unwrap(),
+            serde_json::to_value(EvidenceExclusion::OtherArea).unwrap(),
+            serde_json::to_value(EvidenceExclusion::ContradictoryJudgement).unwrap(),
         ]),
         [
             "independent",
@@ -255,7 +275,9 @@ fn closed_vocabularies_use_their_exact_wire_names() {
             "none",
             "strong",
             "self-evidence",
-            "unknown-control-source"
+            "unknown-control-source",
+            "other-area",
+            "contradictory-judgement"
         ]
     );
     assert!(serde_json::from_str::<EvidenceClass>("\"reinstate\"").is_err());

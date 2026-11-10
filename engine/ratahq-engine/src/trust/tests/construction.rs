@@ -6,10 +6,11 @@ use crate::{
     rational::Rational,
     trust::{
         graph::{AreaGraph, EvidenceExclusion},
-        parameters::{AreaMapping, ClassTable, TimeDecay, TrustParameters},
+        number::Interval64,
+        parameters::{AreaMapping, ClassTable, DECAY_EXPONENT_CAP, TimeDecay, TrustParameters},
         signal::{
             AreaEvidence, EvidenceAtom, EvidenceClass, JudgementEndorsement, JudgementOutcome,
-            MemberControl, Polarity,
+            JudgementRecord, MemberControl, Polarity,
         },
     },
 };
@@ -63,60 +64,51 @@ fn copies_of_one_fact_by_one_source_collapse_to_the_strongest_copy() {
     assert_eq!(pair(&graph, "A", "T"), (r(1, 1), r(1, 2)));
 }
 
-/// ★ §4.3: ten members relaying one story deliver, together, the weight of one story.
+/// ★ §4.4, §6: ten members relaying one story deliver, together, the weight of one story. No
+/// report is shared out at construction (each source keeps its own weight); the last step
+/// counts the story once, at its most trusted reporter.
 #[test]
 fn one_fact_counts_once_across_ten_relaying_sources() {
     let parameters = graded();
     let relays: Vec<String> = (0..10).map(|position| format!("S{position}")).collect();
     let mut names: Vec<&str> = relays.iter().map(String::as_str).collect();
     names.push("T");
-    let atoms = relays
+    // Every relay is an anchor of one group, so every relay has g = 1.
+    let anchors: Vec<(&str, &str, i64)> = relays
         .iter()
-        .map(|source| {
-            atom(
-                source,
-                "T",
-                Polarity::Favourable,
-                EvidenceClass::Hearsay,
-                "story",
-            )
-        })
+        .map(|name| (name.as_str(), "relays", 1))
         .collect();
+    let seeds = community(&anchors);
+    let hearsay = |source: &str| {
+        atom(
+            source,
+            "T",
+            Polarity::Favourable,
+            EvidenceClass::Hearsay,
+            "story",
+        )
+    };
+    let atoms = relays.iter().map(|source| hearsay(source)).collect();
     let graph = exact(&evidence(members(&names), atoms), &parameters);
-    let delivered = Rational::sum(
-        &relays
-            .iter()
-            .map(|source| pair(&graph, source, "T").0)
-            .collect::<Vec<_>>(),
-    );
-    assert_eq!(delivered, r(1, 4), "ten relays of one hearsay story");
     for source in &relays {
-        assert_eq!(pair(&graph, source, "T").0, r(1, 40));
+        assert_eq!(
+            pair(&graph, source, "T").0,
+            r(1, 4),
+            "{source} keeps its weight"
+        );
     }
+    let t = values(&graph, &seeds, "T");
+    assert_eq!(t.favourable, r(1, 4), "ten relays of one hearsay story");
+    assert_eq!(t.contributing_referees, 10);
+    assert_eq!(t.distinct_dependencies, 1);
 
-    // Unequal copies share the strongest copy's weight in proportion to their own.
-    let mut atoms: Vec<EvidenceAtom> = relays[1..]
-        .iter()
-        .map(|source| {
-            atom(
-                source,
-                "T",
-                Polarity::Favourable,
-                EvidenceClass::Hearsay,
-                "story",
-            )
-        })
-        .collect();
+    // Unequal copies: the story counts at its strongest report, a first-hand vouch of 1/2.
+    let mut atoms: Vec<EvidenceAtom> = relays[1..].iter().map(|source| hearsay(source)).collect();
     atoms.push(vouch("S0", "T", "story"));
     let graph = exact(&evidence(members(&names), atoms), &parameters);
-    let shares: Vec<Rational> = relays
-        .iter()
-        .map(|source| pair(&graph, source, "T").0)
-        .collect();
-    assert_eq!(Rational::sum(&shares), r(1, 2), "the strongest single copy");
-    // Total retained weight 1/2 + 9/4 = 11/4; S0 holds (1/2)·(1/2)/(11/4) = 1/11.
-    assert_eq!(shares[0], r(1, 11));
-    assert_eq!(shares[1], r(1, 22));
+    assert_eq!(pair(&graph, "S0", "T").0, r(1, 2));
+    assert_eq!(pair(&graph, "S1", "T").0, r(1, 4));
+    assert_eq!(values(&graph, &seeds, "T").favourable, r(1, 2));
 }
 
 #[test]
@@ -195,14 +187,53 @@ fn judge_reliability_follows_the_formula_and_moves_only_with_outcomes() {
             .get(&EvidenceExclusion::UnknownMember),
         Some(&1)
     );
-    // One dependency both corroborated and contradicted is refused, not resolved.
+    // One dependency both corroborated and contradicted counts for neither outcome and is
+    // counted as excluded; it does not fail the area (a single pair must not be a lever to
+    // deny every opinion in it).
     world
         .judgements
         .push(judgement("J", JudgementOutcome::Contradicted, "case"));
-    assert!(matches!(
-        AreaGraph::<Rational>::build(&world, &area(AREA), 1_000, &parameters),
-        Err(TrustError::TrustInput { .. })
-    ));
+    world
+        .judgements
+        .push(judgement("J", JudgementOutcome::Corroborated, "other-case"));
+    let graph = exact(&world, &parameters);
+    // Only `other-case` counts: q = (1 + 1)/(2 + 1).
+    assert_eq!(graph.judge_reliability(0), Some(&r(2, 3)));
+    assert_eq!(
+        graph
+            .exclusions()
+            .judgements
+            .get(&EvidenceExclusion::ContradictoryJudgement),
+        Some(&3)
+    );
+
+    // A record counts only for its own area: no mapping factor carries judgement across.
+    let mut set = parameter_set();
+    set.area_mapping = vec![AreaMapping {
+        from: area("area-b"),
+        to: area(AREA),
+        factor: r(1, 1),
+    }];
+    let mapped = set.validate().unwrap();
+    let mut world = evidence(members(&["J"]), Vec::new());
+    world.judgements = vec![
+        JudgementRecord {
+            area: area("area-b"),
+            ..judgement("J", JudgementOutcome::Corroborated, "elsewhere")
+        },
+        judgement("J", JudgementOutcome::Contradicted, "here"),
+    ];
+    let graph = exact(&world, &mapped);
+    assert_eq!(graph.judge_reliability(0), Some(&r(1, 3)));
+    assert_eq!(
+        graph
+            .exclusions()
+            .judgements
+            .get(&EvidenceExclusion::OtherArea),
+        Some(&1)
+    );
+    let graph = AreaGraph::<Rational>::build(&world, &area("area-b"), 1_000, &mapped).unwrap();
+    assert_eq!(graph.judge_reliability(0), Some(&r(2, 3)));
 }
 
 fn referral_world() -> AreaEvidence {
@@ -285,6 +316,29 @@ fn unfavourable_first_hand_evidence_lowers_only_the_reporters_own_edge() {
     assert_eq!(referral(&exact(&world, &parameters), "V", "U"), r(0, 1));
 }
 
+/// ★ Review reproduction (§4.6): a referral row is built from the source's own first-hand
+/// evidence only. H vouches for X and reports X under `h-x-bad`: `b_HX = 1/(1+1+2)`,
+/// `P_HX = 1/8`, whatever number of other members repeat the report under the same
+/// dependency (the first draft's split gave 11/68 for 10 copies and 101/608 for 100).
+#[test]
+fn copies_by_other_members_do_not_change_a_referral_row() {
+    let parameters = parameters();
+    for copies in [0_usize, 1, 10, 100] {
+        let names: Vec<String> = (0..copies).map(|position| format!("F{position}")).collect();
+        let mut population = members(&["H", "X"]);
+        population.extend(names.iter().map(|name| independent(name)));
+        let mut atoms = vec![vouch("H", "X", "h-x"), report("H", "X", "h-x-bad")];
+        atoms.extend(names.iter().map(|name| report(name, "X", "h-x-bad")));
+        let graph = exact(&evidence(population, atoms), &parameters);
+        assert_eq!(referral(&graph, "H", "X"), r(1, 8), "{copies} copies");
+        assert_eq!(
+            pair(&graph, "H", "X"),
+            (r(1, 1), r(1, 1)),
+            "{copies} copies"
+        );
+    }
+}
+
 #[test]
 fn rows_of_one_budget_key_together_stay_within_its_budget() {
     let mut set = parameter_set();
@@ -319,8 +373,10 @@ fn rows_of_one_budget_key_together_stay_within_its_budget() {
                 .map(|name| graph.row_sum(index(&graph, name)).unwrap())
                 .collect::<Vec<_>>(),
         );
-        // H > B here, so the key's rows sum to exactly B: scaled down, never up.
-        assert_eq!(total, r(1, 3), "{accounts} accounts");
+        // b̂ = b = 4/(4+2) = 2/3 per entry, so Ĥ ≥ 4 > B and the key's rows sum to
+        // B·Σω/Σb̂ = B·q0 = 1/6: scaled down, never up, and at most B.
+        assert_eq!(total, r(1, 6), "{accounts} accounts");
+        assert!(total <= r(1, 3));
         for source in &controlled {
             for referee in &referees {
                 let weight = referral(&graph, source, referee);
@@ -428,6 +484,47 @@ fn time_decay_counts_whole_buckets_per_class() {
     let graph = exact(&world, &parameters);
     // e = (1/3)^2 = 1/9; b = (1/9)/(1/9 + 2) = 1/19; ω = b·q0 = 1/38.
     assert_eq!(referral(&graph, "A", "U"), r(1, 38));
+}
+
+/// §3: an age beyond the decay exponent cap counts as the cap, in both number systems.
+#[test]
+fn decay_exponents_beyond_the_cap_count_as_the_cap() {
+    let mut set = parameter_set();
+    set.time_decay.vouch = TimeDecay::Retention {
+        retention: r(1, 2),
+        bucket_seconds: 1,
+    };
+    let parameters = set.validate().unwrap();
+    let now = 10_u64.pow(12);
+    let world = |age: u64| {
+        evidence(
+            members(&["A", "T"]),
+            vec![EvidenceAtom {
+                observed_at: now - age,
+                ..vouch("A", "T", "fact")
+            }],
+        )
+    };
+    let exact = |age: u64| {
+        let graph = AreaGraph::<Rational>::build(&world(age), &area(AREA), now, &parameters);
+        let graph = graph.unwrap();
+        pair(&graph, "A", "T").0
+    };
+    let interval = |age: u64| {
+        let graph = AreaGraph::<Interval64>::build(&world(age), &area(AREA), now, &parameters);
+        let graph = graph.unwrap();
+        graph.pair_evidence(0, 1).unwrap().0
+    };
+    let at_cap = exact(DECAY_EXPONENT_CAP);
+    assert_eq!(
+        at_cap,
+        Rational::dyadic(num_bigint::BigUint::from(1_u8), DECAY_EXPONENT_CAP)
+    );
+    assert_eq!(exact(DECAY_EXPONENT_CAP + 1), at_cap);
+    assert_eq!(exact(now), at_cap);
+    assert!(exact(DECAY_EXPONENT_CAP - 1) > at_cap);
+    assert!(interval(DECAY_EXPONENT_CAP).contains(&at_cap));
+    assert_eq!(interval(now), interval(DECAY_EXPONENT_CAP));
 }
 
 #[test]

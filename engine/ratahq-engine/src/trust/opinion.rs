@@ -1,9 +1,12 @@
 //! The last step: one target's evidence under one view (`docs/plans/2026-11-10-trust-math-v2.md`
 //! §6, §7).
 //!
-//! `R_t = Σ_u g_u·r_ut` and `N_t = Σ_u g_u·n_ut` over sources with pair evidence about `t`;
-//! posterior Beta(α, β) with `α = W·β0 + R_t`, `β = W·(1−β0) + N_t`; `E = α/(α+β)`, `M = R_t + N_t`,
-//! `U = W/(W+M)` and `L` the `τ`-quantile of the posterior, certified by [`crate::beta`].
+//! Each `(dependency, polarity)` about `t` is one fact and counts once, at its most trusted
+//! reporter: `R_t = Σ_{d favourable} max_j g_j·ŵ_jd`, `N_t = Σ_{d unfavourable} max_j g_j·ŵ_jd`,
+//! so copies by members of less weight, including any number with weight zero, change nothing.
+//! Posterior Beta(α, β) with `α = W·β0 + R_t`, `β = W·(1−β0) + N_t`; `E = α/(α+β)`,
+//! `M = R_t + N_t`, `U = W/(W+M)` and `L` the `τ`-quantile of the posterior, certified by
+//! [`crate::beta`]. The cost is one referee-weight lookup and one product per report about `t`.
 //!
 //! Published decimals use the grid `10^-d` and round in the direction that claims less trust:
 //! `R`, `M`, `E`, `L` down; `N`, `U` up. Bands and abstentions are decided from the published
@@ -23,9 +26,10 @@ use crate::{
     error::TrustError,
     rational::Rational,
     trust::{
-        graph::sum_by_polarity,
+        graph::EvidenceItem,
         number::{Rounding, Scalar},
-        parameters::{BandThresholds, TrustParameters},
+        parameters::{BandThresholds, TrustParameterSet, TrustParameters},
+        signal::Polarity,
         view::TrustView,
     },
 };
@@ -112,9 +116,11 @@ impl Band {
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Abstention {
+    /// No member reported anything about the target in this area (after §4.1 exclusions).
+    NoEvidence,
     /// Published `M < M_min`.
     InsufficientEvidence,
-    /// No source with evidence about the target has `g > 0`.
+    /// Evidence about the target exists, but every reporter has `g = 0`.
     NoReachableReferee,
     /// The target is not a member of the area.
     TargetUnknown,
@@ -141,10 +147,57 @@ pub struct OpinionValues<S> {
     pub expected: S,
     /// `U = W/(W+M)`.
     pub uncertainty: S,
+    /// Sources with evidence about the target, of any weight.
+    pub reporters: usize,
     /// Sources with evidence about the target and `g > 0`.
     pub contributing_referees: usize,
     /// Distinct dependencies across the contributing referees' evidence.
     pub distinct_dependencies: usize,
+}
+
+impl<S: Scalar> OpinionValues<S> {
+    /// The abstentions that withhold every value (§6), in report order. `arithmetic-unavailable`
+    /// is not among them: it is decided later and withholds `L` alone.
+    pub fn withholding_abstentions(&self, set: &TrustParameterSet) -> Vec<Abstention> {
+        let mut abstentions = Vec::new();
+        if self.reporters == 0 {
+            abstentions.push(Abstention::NoEvidence);
+        }
+        let evidence = Decimal::of(&self.evidence, set.decimal_places, Rounding::Down);
+        if evidence.value() < &set.publication_floor {
+            abstentions.push(Abstention::InsufficientEvidence);
+        }
+        if self.reporters > 0 && self.contributing_referees == 0 {
+            abstentions.push(Abstention::NoReachableReferee);
+        }
+        abstentions
+    }
+}
+
+/// `max_j g_j·ŵ_jd` over the reporters of one fact with `g > 0`, `None` when none has weight.
+pub(crate) fn strongest_report<S: Scalar>(
+    view: &TrustView<'_, S>,
+    fact: &[EvidenceItem<S>],
+) -> Result<Option<S>, TrustError> {
+    let mut strongest: Option<S> = None;
+    for report in fact {
+        let Some(weight) = view.referee_weight(report.source) else {
+            continue;
+        };
+        let value = weight.mul(&report.amount)?;
+        strongest = Some(match strongest {
+            Some(kept) => kept.maximum(&value),
+            None => value,
+        });
+    }
+    Ok(strongest)
+}
+
+/// The reports about one target grouped into facts `(dependency, polarity)`.
+pub(crate) fn facts<S>(reports: &[EvidenceItem<S>]) -> impl Iterator<Item = &[EvidenceItem<S>]> {
+    reports.chunk_by(|left, right| {
+        (left.dependency, left.polarity) == (right.dependency, right.polarity)
+    })
 }
 
 /// The published values of an opinion that does not abstain.
@@ -208,30 +261,34 @@ pub fn lower_bound_bracket<S: Scalar>(
 }
 
 impl<S: Scalar> TrustView<'_, S> {
-    /// The last step for the member at index `target` (§6): `O(in-degree)` sums plus one
-    /// referee-weight lookup per source.
+    /// The last step for the member at index `target` (§6): one referee-weight lookup and one
+    /// product per report about the target, linear in the evidence about it.
     pub fn opinion_values(&self, target: usize) -> Result<OpinionValues<S>, TrustError> {
         let graph = self.graph();
         let set = graph.parameters().set();
         let mut favourable = S::zero();
         let mut unfavourable = S::zero();
-        let mut contributing_referees = 0;
-        let mut dependencies = Vec::new();
-        for pair in graph
-            .evidence_about(target)
-            .chunk_by(|left, right| left.source == right.source)
-        {
-            let Some(weight) = self.referee_weight(pair[0].source) else {
+        let mut distinct_dependencies = 0;
+        let mut last_dependency = None;
+        for fact in facts(graph.evidence_about(target)) {
+            let Some(strongest) = strongest_report(self, fact)? else {
                 continue;
             };
-            contributing_referees += 1;
-            let (r, n) = sum_by_polarity(pair)?;
-            favourable = favourable.add(&weight.mul(&r)?)?;
-            unfavourable = unfavourable.add(&weight.mul(&n)?)?;
-            dependencies.extend(pair.iter().map(|item| item.dependency));
+            match fact[0].polarity {
+                Polarity::Favourable => favourable = favourable.add(&strongest)?,
+                Polarity::Unfavourable => unfavourable = unfavourable.add(&strongest)?,
+            }
+            // Facts are sorted by dependency, so its two polarities are adjacent.
+            if last_dependency != Some(fact[0].dependency) {
+                distinct_dependencies += 1;
+                last_dependency = Some(fact[0].dependency);
+            }
         }
-        dependencies.sort_unstable();
-        dependencies.dedup();
+        let reporters = graph.reporters_about(target);
+        let contributing_referees = reporters
+            .iter()
+            .filter(|source| self.referee_weight(**source).is_some())
+            .count();
 
         let prior_weight = S::from_rational(&set.prior_weight)?;
         let prior_favourable = S::from_rational(&(&set.prior_weight * &set.base_rate))?;
@@ -248,8 +305,9 @@ impl<S: Scalar> TrustView<'_, S> {
             evidence,
             alpha,
             beta,
+            reporters: reporters.len(),
             contributing_referees,
-            distinct_dependencies: dependencies.len(),
+            distinct_dependencies,
         })
     }
 
@@ -267,16 +325,9 @@ impl<S: Scalar> TrustView<'_, S> {
         let places = set.decimal_places;
         let values = self.opinion_values(index)?;
         let evidence = Decimal::of(&values.evidence, places, Rounding::Down);
-        let mut abstentions = Vec::new();
-        if evidence.value() < &set.publication_floor {
-            abstentions.push(Abstention::InsufficientEvidence);
-        }
-        if values.contributing_referees == 0 {
-            abstentions.push(Abstention::NoReachableReferee);
-        }
         let mut opinion = TrustOpinion {
             target: target.clone(),
-            abstentions,
+            abstentions: values.withholding_abstentions(set),
             contributing_referees: values.contributing_referees,
             distinct_dependencies: values.distinct_dependencies,
             values: None,

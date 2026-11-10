@@ -105,6 +105,7 @@ pub fn endorsement(source: &str, referee: &str, fact: &str) -> JudgementEndorsem
 pub fn judgement(assessor: &str, outcome: JudgementOutcome, fact: &str) -> JudgementRecord {
     JudgementRecord {
         assessor: id(assessor),
+        area: area(AREA),
         outcome,
         dependency: dependency(fact),
     }

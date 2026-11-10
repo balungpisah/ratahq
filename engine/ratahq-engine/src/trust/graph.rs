@@ -1,12 +1,23 @@
 //! Per-area construction (`docs/plans/2026-11-10-trust-math-v2.md` §4, steps 1–7).
 //!
 //! [`AreaGraph::build`] turns one area's evidence into the referral matrix `P` (a
-//! [`PreparedChain`]), the pair evidence indexed by target, and the judge reliabilities `q_u`.
+//! [`PreparedChain`]), each target's reports indexed by fact, and the judge reliabilities `q_u`.
 //! Everything is generic over [`Scalar`] and written in the spec's continuous form: every cap
 //! is a product with `min(1, ·)` ([`Scalar::ratio_capped_at_one`]), never a branch on a value,
 //! so [`crate::rational::Rational`] and [`crate::trust::number::Interval64`] take the same path.
 //! Inclusion decisions (exclusions, which pairs have a referral edge) are categorical: they
 //! read only the input records and the exact parameter set, never a computed value.
+//!
+//! A fact reported by several sources is not shared out between them here (§4.4): every report
+//! keeps its own capped weight, and the last step counts the fact once at its most trusted
+//! reporter (§6). So the reports about a target are kept per `(dependency, polarity)`.
+//!
+//! Referral (§4.6) is a separate run over first-hand atoms only, so a hearsay copy of a
+//! first-hand fact can neither lend it a larger collapsed weight nor change its cap. In that run
+//! each polarity has its own pair cap. Capping both polarities together, as §4.3 does for the
+//! last step, would let an unfavourable report lower the reporter's capped favourable weight,
+//! hence `b̂`, hence the row scale of §4.7, and so raise the reporter's other entries: exactly
+//! what §4.7 and attack bound 6 rule out.
 //!
 //! Ordering is canonical throughout: members by id, dependencies by name, and every grouping
 //! by sorted keys; no hash containers.
@@ -22,7 +33,7 @@ use crate::{
     trust::{
         chain::{PreparedChain, TransitionRow},
         number::Scalar,
-        parameters::{TimeDecay, TrustParameters},
+        parameters::{DECAY_EXPONENT_CAP, TimeDecay, TrustParameters},
         signal::{
             AreaEvidence, AreaId, Dependency, EvidenceClass, JudgementOutcome, Member,
             MemberControl, Polarity,
@@ -47,6 +58,11 @@ pub enum EvidenceExclusion {
     UnknownControlReferee,
     /// Source and target share a budget key.
     SelfEvidence,
+    /// A judgement record of another area: judgement is not mapped across areas (§3).
+    OtherArea,
+    /// A judgement record whose assessor has the same dependency recorded both corroborated
+    /// and contradicted: the dependency counts for neither outcome (§3).
+    ContradictoryJudgement,
 }
 
 /// Excluded records per kind and reason.
@@ -58,11 +74,20 @@ pub struct Exclusions {
 }
 
 fn count(counts: &mut BTreeMap<EvidenceExclusion, usize>, reason: EvidenceExclusion) {
-    *counts.entry(reason).or_insert(0) += 1;
+    count_many(counts, reason, 1);
 }
 
-/// One collapsed fact about a target after §4.2–4.4: what `source` contributes under
-/// `dependency`, already shared with the fact's other sources and scaled by the pair cap.
+fn count_many(
+    counts: &mut BTreeMap<EvidenceExclusion, usize>,
+    reason: EvidenceExclusion,
+    n: usize,
+) {
+    *counts.entry(reason).or_insert(0) += n;
+}
+
+/// One source's report of one fact about a target after §4.2–4.3: its copies collapsed and its
+/// weight scaled by its budget key's pair cap. Other sources' reports of the same fact are
+/// separate items (§4.4).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EvidenceItem<S> {
     pub source: usize,
@@ -72,7 +97,7 @@ pub struct EvidenceItem<S> {
     pub class: EvidenceClass,
     /// Index into [`AreaGraph::dependencies`].
     pub dependency: usize,
-    /// `c_j · min(1, K/S)`.
+    /// `ŵ = w · min(1, K/S_bt)`.
     pub amount: S,
 }
 
@@ -105,6 +130,8 @@ pub struct AreaGraph<S> {
     chain: PreparedChain<S>,
     evidence_start: Vec<usize>,
     evidence: Vec<EvidenceItem<S>>,
+    reporter_start: Vec<usize>,
+    reporters: Vec<usize>,
     dependencies: Vec<Dependency>,
     exclusions: Exclusions,
     incoming: OnceLock<Incoming>,
@@ -270,7 +297,7 @@ impl<'p, S: Scalar> AtomWeights<'p, S> {
     }
 
     /// The age discount of `class` (`None`: endorsements) for a record observed at
-    /// `observed_at ≤ now`.
+    /// `observed_at ≤ now`, with the exponent capped at [`DECAY_EXPONENT_CAP`] (§3).
     fn decay(&mut self, class: Option<EvidenceClass>, observed_at: u64) -> Result<S, TrustError> {
         let set = self.parameters.set();
         let rule = match class {
@@ -284,7 +311,7 @@ impl<'p, S: Scalar> AtomWeights<'p, S> {
         else {
             return Ok(S::one());
         };
-        let exponent = (self.now - observed_at) / bucket_seconds;
+        let exponent = ((self.now - observed_at) / bucket_seconds).min(DECAY_EXPONENT_CAP);
         if let Some(value) = self.decay.get(&(class, exponent)) {
             return Ok(value.clone());
         }
@@ -325,26 +352,31 @@ struct Admitted<S> {
     weight: S,
 }
 
-/// An item before its target is known to be grouped.
-struct Item<S> {
-    target: usize,
-    item: EvidenceItem<S>,
+/// Which retained weights about one target share one pair cap.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum CapScope {
+    /// All of a budget key's weights about the target, both polarities (§4.3).
+    Pair,
+    /// Each polarity separately (the referral run; see the module docs).
+    PairAndPolarity,
 }
 
-/// §4 steps 2–4 over admitted atoms: copies collapse to their maximum, one fact counts once
-/// across its sources, and the members of one budget key share the pair cap `K` per target.
-/// The result is sorted by `(target, budget key, source, polarity, class, dependency)`.
-fn pair_evidence<S: Scalar>(
+/// §4.2–4.3 over admitted atoms: copies of one `(source, target, polarity, dependency)`
+/// collapse to their maximum weight and strongest class, then each budget key's weights about a
+/// target are scaled by `min(1, K/S)`. No weight is shared with another source. The result is
+/// sorted by `(target, budget key, polarity if per polarity, source, dependency, polarity)`.
+fn capped_reports<S: Scalar>(
     mut admitted: Vec<Admitted<S>>,
     budget_key_of: &[usize],
     pair_cap: &S,
-) -> Result<Vec<Item<S>>, TrustError> {
+    scope: CapScope,
+) -> Result<Vec<Admitted<S>>, TrustError> {
     admitted.sort_unstable_by_key(|atom| {
         (
-            atom.dependency,
             atom.target,
-            atom.polarity,
             atom.source,
+            atom.dependency,
+            atom.polarity,
             atom.class,
         )
     });
@@ -352,8 +384,8 @@ fn pair_evidence<S: Scalar>(
     for atom in admitted {
         match collapsed.last_mut() {
             Some(last)
-                if (last.dependency, last.target, last.polarity, last.source)
-                    == (atom.dependency, atom.target, atom.polarity, atom.source) =>
+                if (last.target, last.source, last.dependency, last.polarity)
+                    == (atom.target, atom.source, atom.dependency, atom.polarity) =>
             {
                 // Sorted by class within the copy, so `last.class` is already the strongest.
                 last.weight = last.weight.maximum(&atom.weight);
@@ -362,60 +394,69 @@ fn pair_evidence<S: Scalar>(
         }
     }
 
-    let mut items: Vec<Item<S>> = Vec::with_capacity(collapsed.len());
-    for fact in collapsed.chunk_by(|left, right| {
-        (left.dependency, left.target, left.polarity)
-            == (right.dependency, right.target, right.polarity)
-    }) {
-        let mut total = S::zero();
-        let mut cap = S::zero();
-        for copy in fact {
-            total = total.add(&copy.weight)?;
-            cap = cap.maximum(&copy.weight);
-        }
-        for copy in fact {
-            items.push(Item {
-                target: copy.target,
-                item: EvidenceItem {
-                    source: copy.source,
-                    polarity: copy.polarity,
-                    class: copy.class,
-                    dependency: copy.dependency,
-                    amount: cap.mul(&copy.weight.ratio_capped_at_one(&total))?,
-                },
-            });
-        }
-    }
-
-    items.sort_unstable_by_key(|entry| {
-        let item = &entry.item;
+    let group_polarity = |atom: &Admitted<S>| match scope {
+        CapScope::Pair => None,
+        CapScope::PairAndPolarity => Some(atom.polarity),
+    };
+    collapsed.sort_unstable_by_key(|atom| {
         (
-            entry.target,
-            budget_key_of[item.source],
-            item.source,
-            item.polarity,
-            item.class,
-            item.dependency,
+            atom.target,
+            budget_key_of[atom.source],
+            group_polarity(atom),
+            atom.source,
+            atom.dependency,
+            atom.polarity,
         )
     });
     let mut start = 0;
-    while start < items.len() {
-        let group = (items[start].target, budget_key_of[items[start].item.source]);
+    while start < collapsed.len() {
+        let group = |atom: &Admitted<S>| {
+            (
+                atom.target,
+                budget_key_of[atom.source],
+                group_polarity(atom),
+            )
+        };
+        let key = group(&collapsed[start]);
         let mut end = start;
         let mut total = S::zero();
-        while end < items.len()
-            && (items[end].target, budget_key_of[items[end].item.source]) == group
-        {
-            total = total.add(&items[end].item.amount)?;
+        while end < collapsed.len() && group(&collapsed[end]) == key {
+            total = total.add(&collapsed[end].weight)?;
             end += 1;
         }
         let factor = pair_cap.ratio_capped_at_one(&total);
-        for entry in &mut items[start..end] {
-            entry.item.amount = entry.item.amount.mul(&factor)?;
+        for atom in &mut collapsed[start..end] {
+            atom.weight = atom.weight.mul(&factor)?;
         }
         start = end;
     }
-    Ok(items)
+    Ok(collapsed)
+}
+
+/// Compressed rows by target: `values[start[t]..start[t+1]]` belong to target `t`. `entries`
+/// must be sorted by target.
+fn by_target<T>(
+    members: usize,
+    entries: impl IntoIterator<Item = (usize, T)>,
+) -> (Vec<usize>, Vec<T>) {
+    let mut entries = entries.into_iter().peekable();
+    let mut start = Vec::with_capacity(members + 1);
+    let mut values = Vec::with_capacity(entries.size_hint().0);
+    for target in 0..members {
+        start.push(values.len());
+        while let Some((_, value)) = entries.next_if(|(holder, _)| *holder == target) {
+            values.push(value);
+        }
+    }
+    start.push(values.len());
+    (start, values)
+}
+
+fn slice_of<'a, T>(start: &[usize], values: &'a [T], target: usize) -> &'a [T] {
+    match (start.get(target), start.get(target + 1)) {
+        (Some(start), Some(end)) => &values[*start..*end],
+        _ => &[],
+    }
 }
 
 /// What one ordered pair `(s, u)` contributes to referral (§4.6).
@@ -434,8 +475,8 @@ impl<S: Scalar> AreaGraph<S> {
     ///
     /// Refuses: a resource ceiling exceeded (members; atoms, endorsements and judgement records
     /// together; referral edges); a member listed twice; one budget key holding two control
-    /// classes; one assessor's dependency both corroborated and contradicted. Records that §4.1
-    /// excludes are counted in [`AreaGraph::exclusions`], not refused.
+    /// classes. Records that §3 and §4.1 exclude are counted in [`AreaGraph::exclusions`], not
+    /// refused, so no single record can make the whole area fail.
     pub fn build(
         evidence: &AreaEvidence,
         area: &AreaId,
@@ -463,13 +504,26 @@ impl<S: Scalar> AreaGraph<S> {
             .filter(|atom| atom.class.is_first_hand())
             .cloned()
             .collect();
-        let functional = pair_evidence(admitted, &population.budget_key_of, &pair_cap)?;
-        let first_hand = pair_evidence(first_hand, &population.budget_key_of, &pair_cap)?;
+        let mut functional = capped_reports(
+            admitted,
+            &population.budget_key_of,
+            &pair_cap,
+            CapScope::Pair,
+        )?;
+        let mut first_hand = capped_reports(
+            first_hand,
+            &population.budget_key_of,
+            &pair_cap,
+            CapScope::PairAndPolarity,
+        )?;
 
         let judge_reliability =
-            judge_reliability(evidence, &population, parameters, &mut exclusions)?;
+            judge_reliability(evidence, &population, area, parameters, &mut exclusions)?;
         let endorsements =
             admit_endorsements(evidence, &population, &mut weights, &mut exclusions)?;
+        first_hand.sort_unstable_by_key(|atom| {
+            (atom.source, atom.target, atom.polarity, atom.dependency)
+        });
         let rows = referral_rows(
             &first_hand,
             endorsements,
@@ -477,6 +531,7 @@ impl<S: Scalar> AreaGraph<S> {
             &judge_reliability,
             parameters,
         )?;
+        drop(first_hand);
         let chain = PreparedChain::new(
             population.members.len(),
             &rows,
@@ -484,16 +539,32 @@ impl<S: Scalar> AreaGraph<S> {
             &parameters.chain_limits(),
         )?;
 
-        let mut evidence_start = Vec::with_capacity(population.members.len() + 1);
-        let mut items = Vec::with_capacity(functional.len());
-        let mut cursor = functional.into_iter().peekable();
-        for target in 0..population.members.len() {
-            evidence_start.push(items.len());
-            while let Some(entry) = cursor.next_if(|entry| entry.target == target) {
-                items.push(entry.item);
-            }
-        }
-        evidence_start.push(items.len());
+        let members = population.members.len();
+        // Sorted by (target, budget key, source, …), so one target's reporters are contiguous.
+        let mut reported: Vec<(usize, usize)> = functional
+            .iter()
+            .map(|atom| (atom.target, atom.source))
+            .collect();
+        reported.dedup();
+        let (reporter_start, reporters) = by_target(members, reported);
+        functional.sort_unstable_by_key(|atom| {
+            (atom.target, atom.dependency, atom.polarity, atom.source)
+        });
+        let (evidence_start, items) = by_target(
+            members,
+            functional.into_iter().map(|atom| {
+                (
+                    atom.target,
+                    EvidenceItem {
+                        source: atom.source,
+                        polarity: atom.polarity,
+                        class: atom.class,
+                        dependency: atom.dependency,
+                        amount: atom.weight,
+                    },
+                )
+            }),
+        );
 
         Ok(Self {
             area: area.clone(),
@@ -505,6 +576,8 @@ impl<S: Scalar> AreaGraph<S> {
             chain,
             evidence_start,
             evidence: items,
+            reporter_start,
+            reporters,
             dependencies,
             exclusions,
             incoming: OnceLock::new(),
@@ -566,19 +639,19 @@ impl<S: Scalar> AreaGraph<S> {
             .try_fold(S::zero(), |total, weight| total.add(weight))
     }
 
-    /// Every evidence item about `target`, sorted by `(budget key, source, polarity, class,
-    /// dependency)`: one source's items are contiguous.
+    /// Every report about `target`, sorted by `(dependency, polarity, source)`: the reports of
+    /// one fact (§6) are contiguous.
     pub fn evidence_about(&self, target: usize) -> &[EvidenceItem<S>] {
-        match (
-            self.evidence_start.get(target),
-            self.evidence_start.get(target + 1),
-        ) {
-            (Some(start), Some(end)) => &self.evidence[*start..*end],
-            _ => &[],
-        }
+        slice_of(&self.evidence_start, &self.evidence, target)
     }
 
-    /// `(r_st, n_st)` after §4.4.
+    /// The distinct sources with a report about `target`, of any weight, in budget-key then
+    /// member order.
+    pub fn reporters_about(&self, target: usize) -> &[usize] {
+        slice_of(&self.reporter_start, &self.reporters, target)
+    }
+
+    /// `(Σ ŵ favourable, Σ ŵ unfavourable)` of `source`'s own reports about `target` (§4.3).
     pub fn pair_evidence(&self, source: usize, target: usize) -> Result<(S, S), TrustError> {
         sum_by_polarity(
             self.evidence_about(target)
@@ -800,32 +873,39 @@ fn admit_endorsements<S: Scalar>(
 }
 
 /// `q_u = (Wq·q0 + c_u) / (Wq + c_u + x_u)` over distinct dependencies (§4.5), exactly, then
-/// converted once.
+/// converted once. Only records of `area` count; a dependency recorded both ways for one
+/// assessor counts for neither, and its records are counted as excluded (§3).
 fn judge_reliability<S: Scalar>(
     evidence: &AreaEvidence,
     population: &Population,
+    area: &AreaId,
     parameters: &TrustParameters,
     exclusions: &mut Exclusions,
 ) -> Result<Vec<S>, TrustError> {
     let mut records: Vec<(usize, &Dependency, JudgementOutcome)> = Vec::new();
     for record in &evidence.judgements {
-        match population.index(&record.assessor) {
-            Some(assessor) => records.push((assessor, &record.dependency, record.outcome)),
-            None => count(&mut exclusions.judgements, EvidenceExclusion::UnknownMember),
+        let Some(assessor) = population.index(&record.assessor) else {
+            count(&mut exclusions.judgements, EvidenceExclusion::UnknownMember);
+            continue;
+        };
+        if &record.area != area {
+            count(&mut exclusions.judgements, EvidenceExclusion::OtherArea);
+            continue;
         }
+        records.push((assessor, &record.dependency, record.outcome));
     }
     records.sort_unstable();
-    records.dedup();
     let mut tallies = vec![(0_u64, 0_u64); population.members.len()];
-    for pair in records.windows(2) {
-        if (pair[0].0, pair[0].1) == (pair[1].0, pair[1].1) {
-            return Err(refuse(format!(
-                "member {} has dependency {} both corroborated and contradicted",
-                population.members[pair[0].0].id, pair[0].1
-            )));
+    for dependency in records.chunk_by(|left, right| (left.0, left.1) == (right.0, right.1)) {
+        let (assessor, _, outcome) = dependency[0];
+        if dependency.iter().any(|record| record.2 != outcome) {
+            count_many(
+                &mut exclusions.judgements,
+                EvidenceExclusion::ContradictoryJudgement,
+                dependency.len(),
+            );
+            continue;
         }
-    }
-    for (assessor, _, outcome) in records {
         match outcome {
             JudgementOutcome::Corroborated => tallies[assessor].0 += 1,
             JudgementOutcome::Contradicted => tallies[assessor].1 += 1,
@@ -846,29 +926,38 @@ fn judge_reliability<S: Scalar>(
         .collect()
 }
 
-/// §4.6–4.7: `ω_su = b_su·q_u` with `b_su = (r¹+e)/(r¹+e+n¹+W)` from first-hand evidence and
-/// endorsements, then each budget key's rows scaled by `min(1, B/H)`.
+/// §4.6–4.7: `ω_su = b_su·q_u` with `b_su = (r¹+e)/(r¹+e+n¹+W)` from the source's own capped
+/// first-hand reports (sorted by `(source, referee)`) and endorsements, then each budget key's
+/// rows scaled by `min(1, B/Ĥ)` with `Ĥ = Σ b̂_su`, `b̂_su = (r¹+e)/(r¹+e+W)`. The scale reads no
+/// unfavourable evidence and no `q`, so lowering one entry never raises another.
 fn referral_rows<S: Scalar>(
-    first_hand: &[Item<S>],
+    first_hand: &[Admitted<S>],
     endorsements: Vec<(usize, usize, S)>,
     population: &Population,
     judge_reliability: &[S],
     parameters: &TrustParameters,
 ) -> Result<Vec<TransitionRow<usize, S>>, TrustError> {
     let mut support: Vec<ReferralSupport<S>> = Vec::new();
-    for pair in first_hand.chunk_by(|left, right| {
-        (left.target, left.item.source) == (right.target, right.item.source)
-    }) {
-        let (favourable, unfavourable) = sum_by_polarity(pair.iter().map(|entry| &entry.item))?;
+    for pair in first_hand
+        .chunk_by(|left, right| (left.source, left.target) == (right.source, right.target))
+    {
+        let mut favourable = S::zero();
+        let mut unfavourable = S::zero();
+        for report in pair {
+            match report.polarity {
+                Polarity::Favourable => favourable = favourable.add(&report.weight)?,
+                Polarity::Unfavourable => unfavourable = unfavourable.add(&report.weight)?,
+            }
+        }
         support.push(ReferralSupport {
-            source: pair[0].item.source,
+            source: pair[0].source,
             referee: pair[0].target,
             favourable,
             unfavourable,
             endorsed: S::zero(),
             supported: pair
                 .iter()
-                .any(|entry| entry.item.polarity == Polarity::Favourable),
+                .any(|report| report.polarity == Polarity::Favourable),
         });
     }
     for (source, referee, endorsed) in endorsements {
@@ -909,10 +998,12 @@ fn referral_rows<S: Scalar>(
             continue;
         }
         let support = entry.favourable.add(&entry.endorsed)?;
-        let belief = support.checked_div(&support.add(&entry.unfavourable)?.add(&prior_weight)?)?;
+        let favourable_mass = support.add(&prior_weight)?;
+        let belief = support.checked_div(&favourable_mass.add(&entry.unfavourable)?)?;
+        let favourable_belief = support.checked_div(&favourable_mass)?;
         let omega = belief.mul(&judge_reliability[entry.referee])?;
         let key = population.budget_key_of[entry.source];
-        key_total[key] = key_total[key].add(&omega)?;
+        key_total[key] = key_total[key].add(&favourable_belief)?;
         reliance.push((entry.source, entry.referee, omega));
     }
     let mut key_scale: Vec<Option<S>> = vec![None; keys];

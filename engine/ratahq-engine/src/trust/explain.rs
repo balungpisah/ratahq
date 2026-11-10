@@ -1,9 +1,19 @@
 //! Why one target's opinion is what it is (`docs/plans/2026-11-10-trust-math-v2.md` §6,
 //! "Explanation for one target").
 //!
-//! The contributing referees are ordered by `g_u·(r_ut + n_ut)` (published, rounded down) and
-//! then by canonical member id, and cut at a caller-given count. Each carries `g_u`, its
+//! Each fact `(dependency, polarity)` about the target is credited to the one reporter that
+//! attains `max_j g_j·ŵ_jd`; ties go to the canonical member id. For an enclosure the reporter
+//! with the largest lower endpoint is credited, ties again by canonical id, so the choice is
+//! deterministic in both number systems (and exact for [`crate::rational::Rational`]). A
+//! referee's `r_ut`, `n_ut` are the capped weights of the facts credited to it; a referee
+//! credited with no fact contributes nothing and is not listed.
+//!
+//! The referees are ordered by `g_u·(r_ut + n_ut)` (published, rounded down) and then by
+//! canonical member id, and cut at a caller-given count. Each carries `g_u`, its credited
 //! evidence about the target by class and polarity, and its strongest path from a seed.
+//!
+//! When an abstention withholds the opinion's values, the explanation carries those abstentions
+//! and no number at all, so the withheld values cannot be reconstructed from it.
 //!
 //! The strongest path is the walk whose contribution to `π_u` is largest. A walk
 //! `s = v_j → … → v_D = u` that leaves seed `s` at step `j` contributes
@@ -21,17 +31,19 @@ use serde::Serialize;
 use crate::{
     domain::SubjectId,
     error::TrustError,
+    rational::Rational,
     trust::{
         chain::sparse_get,
-        graph::sum_by_polarity,
+        graph::EvidenceItem,
         number::{Rounding, Scalar},
-        opinion::Decimal,
+        opinion::{Abstention, Decimal, facts},
         signal::{EvidenceClass, Polarity},
         view::TrustView,
     },
 };
 
-/// Evidence of one class and polarity from one referee about the target, after §4.4.
+/// The credited evidence of one class and polarity from one referee about the target: the sum
+/// of its capped weights `ŵ` (§4.3).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ClassEvidence {
     pub class: EvidenceClass,
@@ -63,13 +75,23 @@ pub struct RefereeExplanation {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Explanation {
     pub target: SubjectId,
+    /// The abstentions that withhold the opinion's values. When any applies, `referees` is
+    /// empty and `omitted` is 0: the explanation then carries no number.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub withheld_because: Vec<Abstention>,
     pub referees: Vec<RefereeExplanation>,
-    /// Contributing referees beyond the requested count.
+    /// Credited referees beyond the requested count.
     pub omitted: usize,
 }
 
 /// Best continuation from a member at one layer: its value and the next member on the walk.
 type Layer<S> = BTreeMap<usize, (S, Option<usize>)>;
+
+/// One fact credited to its most trusted reporter: the report and `g_j·ŵ_jd`.
+struct Credit<'a, S> {
+    report: &'a EvidenceItem<S>,
+    value: S,
+}
 
 impl<S: Scalar> TrustView<'_, S> {
     /// Explains the opinion about `target`, listing at most `max_referees` referees; `None`
@@ -83,23 +105,47 @@ impl<S: Scalar> TrustView<'_, S> {
         let Some(index) = graph.member_index(target) else {
             return Ok(None);
         };
-        let places = graph.parameters().set().decimal_places;
+        let set = graph.parameters().set();
+        let withheld_because = self.opinion_values(index)?.withholding_abstentions(set);
+        if !withheld_because.is_empty() {
+            return Ok(Some(Explanation {
+                target: target.clone(),
+                withheld_because,
+                referees: Vec::new(),
+                omitted: 0,
+            }));
+        }
+        let places = set.decimal_places;
+        let mut credits: Vec<Credit<'_, S>> = Vec::new();
+        for fact in facts(graph.evidence_about(index)) {
+            if let Some(credit) = self.most_trusted_reporter(fact)? {
+                credits.push(credit);
+            }
+        }
+        credits.sort_by_key(|credit| {
+            let report = credit.report;
+            (
+                report.source,
+                report.polarity,
+                report.class,
+                report.dependency,
+            )
+        });
+
         let mut ranked = Vec::new();
-        for pair in graph
-            .evidence_about(index)
-            .chunk_by(|left, right| left.source == right.source)
-        {
-            let source = pair[0].source;
+        for referee in credits.chunk_by(|left, right| left.report.source == right.report.source) {
+            let source = referee[0].report.source;
             let Some(weight) = self.referee_weight(source) else {
                 continue;
             };
-            let (r, n) = sum_by_polarity(pair)?;
-            let contribution = weight.mul(&r.add(&n)?)?;
+            let contribution = referee
+                .iter()
+                .try_fold(S::zero(), |total, credit| total.add(&credit.value))?;
             ranked.push((
                 Decimal::of(&contribution, places, Rounding::Down),
                 source,
                 weight,
-                pair,
+                referee,
             ));
         }
         ranked.sort_by(|left, right| {
@@ -107,19 +153,23 @@ impl<S: Scalar> TrustView<'_, S> {
         });
         let omitted = ranked.len().saturating_sub(max_referees);
         let mut referees = Vec::with_capacity(ranked.len().min(max_referees));
-        for (contribution, source, weight, pair) in ranked.into_iter().take(max_referees) {
+        for (contribution, source, weight, credited) in ranked.into_iter().take(max_referees) {
             let mut evidence = Vec::new();
-            for group in pair.chunk_by(|left, right| {
-                (left.polarity, left.class) == (right.polarity, right.class)
+            for group in credited.chunk_by(|left, right| {
+                (left.report.polarity, left.report.class)
+                    == (right.report.polarity, right.report.class)
             }) {
-                let (r, n) = sum_by_polarity(group)?;
-                let (amount, rounding) = match group[0].polarity {
-                    Polarity::Favourable => (r, Rounding::Down),
-                    Polarity::Unfavourable => (n, Rounding::Up),
+                let amount = group
+                    .iter()
+                    .try_fold(S::zero(), |total, credit| total.add(&credit.report.amount))?;
+                let polarity = group[0].report.polarity;
+                let rounding = match polarity {
+                    Polarity::Favourable => Rounding::Down,
+                    Polarity::Unfavourable => Rounding::Up,
                 };
                 evidence.push(ClassEvidence {
-                    class: group[0].class,
-                    polarity: group[0].polarity,
+                    class: group[0].report.class,
+                    polarity,
                     amount: Decimal::of(&amount, places, rounding),
                 });
             }
@@ -133,9 +183,31 @@ impl<S: Scalar> TrustView<'_, S> {
         }
         Ok(Some(Explanation {
             target: target.clone(),
+            withheld_because,
             referees,
             omitted,
         }))
+    }
+
+    /// The reporter of `fact` credited with it (module docs): the largest lower endpoint of
+    /// `g_j·ŵ_jd`, ties to the smallest member index. Reports are in member order, so a later
+    /// report replaces the kept one only when strictly larger.
+    fn most_trusted_reporter<'a>(
+        &self,
+        fact: &'a [EvidenceItem<S>],
+    ) -> Result<Option<Credit<'a, S>>, TrustError> {
+        let mut best: Option<(Rational, Credit<'a, S>)> = None;
+        for report in fact {
+            let Some(weight) = self.referee_weight(report.source) else {
+                continue;
+            };
+            let value = weight.mul(&report.amount)?;
+            let lower = value.lower_bound();
+            if best.as_ref().is_none_or(|(kept, _)| &lower > kept) {
+                best = Some((lower, Credit { report, value }));
+            }
+        }
+        Ok(best.map(|(_, credit)| credit))
     }
 
     /// The backward dynamic programme of the module docs, ending at `referee`.
