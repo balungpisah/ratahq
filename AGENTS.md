@@ -148,6 +148,17 @@ knowing which ones you need. This is that map.
 
 ## Verification loop
 
+- Local builds use [huacnlee/cargo](https://huacnlee.github.io/cargo/), installed as
+  `~/.cargo/bin/cargo`. Put `~/.cargo/bin` before Homebrew's rustup proxy on `PATH`;
+  `cargo --version` must name `huacnlee/cargo`. Agent shells can retain an older
+  `PATH`, so set that order explicitly when starting gates.
+- Let the fork share and collect build artifacts. Do not set `CARGO_TARGET_DIR`,
+  `build.target-dir`, or `build.build-dir`, and do not clean between worktrees.
+  During this continuation pass keep `CARGO_INCREMENTAL=0`; set
+  `CARGO_FORK_AUTO_UPDATE=0` during recorded gate runs so the tool version stays fixed.
+- `engine/Cargo.toml` disables stripping development build tools because Rust 1.97.1's
+  LLVM can emit a proc-macro library macOS 27 refuses to load. This preserves the
+  fork's shared cache and leaves release profiles unchanged.
 - `cargo test -p ratahq-shell` (engine) and `cd sdk/elixir && mix test`
   (Elixir SDK) are the two fast gates; `scripts/verify.sh` is the full one.
 - `include_str!` statics: shell edits require `cargo build -p ratahq-shell` +

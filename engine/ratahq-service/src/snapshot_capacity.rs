@@ -44,7 +44,8 @@ pub const MAX_OWNER_GRANT_TENANT_BYTES: usize = 512 * 1024;
 pub const MAX_OWNER_GRANT_APPLICATION_BYTES: usize = 256 * 1024;
 
 pub(crate) fn refused(limit: usize) -> ServiceError {
-    ServiceError::PersistenceFailed {
+    ServiceError::ConsumerRefused {
+        code: "registration-capacity-exhausted",
         detail: format!(
             "authority snapshot exceeds the runtime capacity budget ({limit} bytes); growth refused before publication"
         ),

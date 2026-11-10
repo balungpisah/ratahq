@@ -964,7 +964,7 @@ impl<S: Store> ReadAuthority<S> {
 
     /// Read one membership in the authenticated workload's own application.  Unknown,
     /// foreign and platform handles intentionally collapse to `membership-not-admitted`.
-    pub async fn membership(
+    pub fn membership(
         &self,
         presented_token: &str,
         handle: &str,

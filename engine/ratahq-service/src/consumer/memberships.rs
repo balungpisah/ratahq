@@ -7,10 +7,9 @@
 //! stages the operation receipt around that command.
 
 use getrandom::fill;
+use ratahq_engine::SubjectId;
 use ratahq_identity::{
-    ApplicationId, ApplicationUserId, EnrolmentOrigin, MembershipHandle,
-    SubjectId, TenantId,
-    domain::{ActorRef, ParticipationEpochId},
+    ApplicationId, ApplicationUserId, MembershipHandle, domain::ParticipationEpochId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -73,11 +72,11 @@ fn random_hex(bytes: &mut [u8]) -> Result<String, ServiceError> {
     Ok(hex::encode(bytes))
 }
 
-fn workload_membership(
-    identity: &ratahq_identity::IdentityRegister,
+fn workload_membership<'a>(
+    identity: &'a ratahq_identity::IdentityRegister,
     workload: &AuthorizedWorkload,
     handle: &str,
-) -> Result<&ratahq_identity::MembershipRecord, ServiceError> {
+) -> Result<&'a ratahq_identity::MembershipRecord, ServiceError> {
     if super::is_workload_platform_handle(workload, handle) {
         return consumer_refusal(
             "membership-not-admitted",
@@ -109,29 +108,18 @@ impl ReadCore {
         now: u64,
     ) -> Result<PreparedConsumerOperation<EnrolMemberCommand>, ServiceError> {
         check_command(&command.idempotency_key, &command)?;
-        let account = ApplicationUserId::new(command.account_ref.clone()).map_err(|error| {
+        ApplicationUserId::new(command.account_ref.clone()).map_err(|error| {
             ServiceError::ConsumerRefused {
                 code: "malformed-request",
                 detail: format!("account_ref is invalid: {error}"),
             }
         })?;
         let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
-        let application =
-            ApplicationId::new(workload.application_id.clone()).map_err(ServiceError::Identity)?;
-        if self
-            .identity
-            .account_membership(&application, &account)
-            .is_some()
-        {
-            // Existing accounts are handled by the command, but this read proves the
-            // account is valid before any staging and keeps foreign application state out
-            // of the operation fingerprint.
-        }
         let intent = ConsumerOperationIntent::new(
             workload,
             EnrolledMemberResult::OPERATION_KIND,
             &command.idempotency_key,
-            fingerprint(&command)?,
+            fingerprint(&command.account_ref)?,
         );
         Ok(PreparedConsumerOperation {
             command,
@@ -170,8 +158,6 @@ impl RataHqService {
         self.client_authority_mut().observe_service_time(now)?;
         let application = ApplicationId::new(intent.workload.application_id.clone())
             .map_err(ServiceError::Identity)?;
-        let tenant =
-            TenantId::new(intent.workload.tenant_id.clone()).map_err(ServiceError::Identity)?;
         let account = ApplicationUserId::new(command.account_ref.clone()).map_err(|error| {
             ServiceError::ConsumerRefused {
                 code: "malformed-request",
@@ -186,23 +172,17 @@ impl RataHqService {
             };
             return store_view(self, intent, command.created_at_unix_seconds, now, result);
         }
-        let actor =
-            ActorRef::new(intent.workload.client_id.clone()).map_err(ServiceError::Identity)?;
-        let capability =
-            self.bootstrap
-                .grant_enrolment(tenant, application, actor, EnrolmentOrigin::Workload);
         let mut subject_bytes = [0_u8; 16];
-        let subject = SubjectId::new(format!("enr-{}", random_hex(&mut subject_bytes)?))
-            .map_err(ServiceError::Identity)?;
+        let subject =
+            SubjectId::new(format!("enr-{}", random_hex(&mut subject_bytes)?)).map_err(|_| {
+                ServiceError::PersistenceFailed {
+                    detail: "the generated enrolment subject is invalid".to_owned(),
+                }
+            })?;
         let mut epoch_bytes = [0_u8; 16];
         let epoch = ParticipationEpochId::new(format!("epoch-{}", random_hex(&mut epoch_bytes)?))
             .map_err(ServiceError::Identity)?;
-        let record = self.touch_identity().enrol_application_account(
-            &capability,
-            account,
-            subject,
-            epoch,
-        )?;
+        let record = self.enrol_declared_account(&intent.workload, account, subject, epoch)?;
         let membership_id = record
             .membership
             .ok_or_else(|| ServiceError::PersistenceFailed {

@@ -507,7 +507,12 @@ impl RataHqService {
         let provisioner = self
             .bootstrap
             .grant(IdentityActorRole::IdentityProvisioner, operator.clone())?;
-        let operator_actor = operator.clone();
+        let enrolment = self.bootstrap.grant_enrolment(
+            tenant.clone(),
+            application.clone(),
+            operator,
+            ratahq_identity::EnrolmentOrigin::Operator,
+        );
         let identity = self.touch_identity();
         identity.register_application(&administrator, application.clone(), tenant.clone())?;
         if let Some(existing) = identity.pair_reserving_membership(&subject, &application) {
@@ -524,23 +529,13 @@ impl RataHqService {
                 ratahq_identity::CreationRoute::DirectSignup,
             )?
         } else {
-            // The shared enrolment command owns the create ceremony.  The operator origin
-            // preserves the historical `ApplicationCredential` proof class and all journal
-            // reasons; workload enrolment uses the declaration proof class through the same
-            // command and is therefore impossible to confuse with a verified login.
-            let capability = self.bootstrap.grant_enrolment(
-                tenant.clone(),
-                application.clone(),
-                operator_actor,
-                ratahq_identity::EnrolmentOrigin::Operator,
-            );
             let account =
                 ratahq_identity::domain::ApplicationUserId::new(provisioning.account_user.clone())?;
             let epoch = ratahq_identity::domain::ParticipationEpochId::new(
                 provisioning.participation_epoch.clone(),
             )?;
             identity
-                .enrol_application_account(&capability, account, subject.clone(), epoch)?
+                .enrol_application_account(&enrolment, account, subject.clone(), epoch)?
                 .membership
                 .ok_or_else(|| ServiceError::ConsumerRefused {
                     code: "identity-provisioning-refused",
@@ -573,6 +568,30 @@ impl RataHqService {
             membership: membership_id.to_string(),
             handle: membership.handle.as_str().to_owned(),
         })
+    }
+
+    pub(crate) fn enrol_declared_account(
+        &mut self,
+        workload: &crate::client_auth::AuthorizedWorkload,
+        account: ratahq_identity::domain::ApplicationUserId,
+        subject: SubjectId,
+        epoch: ratahq_identity::domain::ParticipationEpochId,
+    ) -> Result<ratahq_identity::CeremonyRecord, ServiceError> {
+        let application = ratahq_identity::domain::ApplicationId::new(&workload.application_id)?;
+        let tenant = ratahq_identity::domain::TenantId::new(&workload.tenant_id)?;
+        let actor = ratahq_identity::domain::ActorRef::new(&workload.client_id)?;
+        let administrator = self
+            .bootstrap
+            .grant(IdentityActorRole::TenantAdministrator, actor.clone())?;
+        let enrolment = self.bootstrap.grant_enrolment(
+            tenant.clone(),
+            application.clone(),
+            actor,
+            ratahq_identity::EnrolmentOrigin::Workload,
+        );
+        let identity = self.touch_identity();
+        identity.register_application(&administrator, application, tenant)?;
+        Ok(identity.enrol_application_account(&enrolment, account, subject, epoch)?)
     }
 
     /// Apply one typed membership lifecycle transition through the operator channel, for

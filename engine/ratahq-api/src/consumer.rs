@@ -2871,6 +2871,10 @@ fn operation_not_found() -> ApiError {
 
 fn map_token_error(error: ServiceError) -> ApiError {
     match error {
+        error @ ServiceError::ConsumerRefused {
+            code: "registration-capacity-exhausted",
+            ..
+        } => map_protected_error(error),
         ServiceError::ClientAuth(
             ClientAuthError::InvalidEntropy
             | ClientAuthError::EntropyCollision
@@ -3390,6 +3394,32 @@ mod tests {
             assert_eq!(
                 map_protected_error(error).status_and_code(),
                 (StatusCode::UNPROCESSABLE_ENTITY, "request-refused")
+            );
+        }
+    }
+
+    #[test]
+    fn sealed_capacity_refusal_is_typed_and_retryable_on_both_surfaces() {
+        for map in [map_token_error, map_protected_error] {
+            let error = map(ServiceError::ConsumerRefused {
+                code: "registration-capacity-exhausted",
+                detail: "capacity exhausted before commit".to_owned(),
+            });
+            assert_eq!(
+                error.status_and_code(),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "registration-capacity-exhausted"
+                )
+            );
+            let response = error.into_response();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(axum::http::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok()),
+                Some(crate::error::RETRY_AFTER_SECONDS)
             );
         }
     }

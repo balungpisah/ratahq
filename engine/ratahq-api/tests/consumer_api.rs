@@ -654,7 +654,7 @@ async fn membership_reads_refuse_foreign_unknown_and_platform_handles_identicall
         "00000000000000000000000000000000",
         platform,
     ] {
-        let (status, _, problem) = send(
+        let (status, _, mut problem) = send(
             &app,
             request(
                 "GET",
@@ -666,6 +666,8 @@ async fn membership_reads_refuse_foreign_unknown_and_platform_handles_identicall
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
         assert_eq!(problem["code"], "membership-not-admitted");
+        assert!(problem["request_id"].as_str().unwrap().starts_with("rqh-"));
+        problem.as_object_mut().unwrap().remove("request_id");
         if let Some(first) = &refused {
             assert_eq!(&problem, first);
         } else {
