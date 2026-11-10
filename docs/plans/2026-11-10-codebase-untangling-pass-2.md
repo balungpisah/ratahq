@@ -330,3 +330,14 @@ hardening (3, 4, 7, 8, 9).
   restart and departure, source refusal before and after platform-provider invitation redemption,
   an admitted operator-source control, and equal absent-source refusal text. This entry records
   design and focused evidence only; it is not the step A merge or full-gate admission.
+
+- **Step A independent reviews (2026-11-11, integration branch).** Identity `659c154` has no
+  blocker or major after advisor reproductions drove fixes for unlink, merge, split and later
+  rejoin provenance. Worker reported 190 tests, clippy, fmt and trail green; advisor independently
+  ran 24 enrolment/merge tests, all passed. Service/API `07620ce` has no blocker or major after
+  independent worker review. Accepted limits: unresolved identity attribution fails closed;
+  declared account keys cannot automatically enrol a new person after departure; one combined
+  HTTP saturation test is absent, with separate typed-response and rollback/no-poison tests.
+  The real-binary/PostgreSQL zero-configuration proof passed through route enrolment with
+  `PRODUCTION_CONSUMER_NAMED_TEST_OK: process_proves_zero_configuration_trust_from_platform_and_member_signals`
+  and `PRODUCTION_CONSUMER_PROCESS_JOURNEY_OK`. Full merged-tree admission remains pending.

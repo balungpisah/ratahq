@@ -77,6 +77,10 @@ boundaries:
   after a sign-in or invitation redemption through that platform's provider.
   Declaration history refuses cross-application source selection; unlinking a binding
   does not remove this boundary. An independent RataHQ claim ceremony remains pending.
+  A declared account key remains reserved after departure or an unresolved split: if
+  there is no current membership, the platform cannot automatically create a replacement
+  person under that key. An operator rejoin follows the original person's membership
+  lineage and retains the declaration. Unresolved merge/split provenance fails closed.
 - **Persistence**: `Store` composes `ServiceStateStore`, `ContributionLedgerStore`,
   and `EvidenceV2Store`; engine artifacts and the global journal are the separate
   `EngineArtifactStore` capability, bounded explicitly where needed. Both adapters
