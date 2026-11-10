@@ -474,6 +474,228 @@ async fn token(app: &Router, client: &str, key_id: &str, seed: u8) -> String {
     response["access_token"].as_str().unwrap().to_owned()
 }
 
+async fn onboard_workload(app: &Router) -> (String, String) {
+    let manager = token(app, MANAGEMENT_CLIENT, "management-http-key", 11).await;
+    let (status, _, body) = send(
+        app,
+        command_request(
+            "/api/v1/management/applications",
+            json!({
+                "idempotency_key": "membership-onboarding",
+                "created_at_unix_seconds": now(),
+                "application_id": "application-http-consumer",
+            }),
+            &manager,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let workload = token(app, "client-http-consumer", "consumer-http-key", 12).await;
+    (workload, manager)
+}
+
+#[tokio::test]
+async fn membership_enrolment_replays_exactly_and_is_idempotent_on_the_account() {
+    let app = app().await;
+    let (workload, _) = onboard_workload(&app).await;
+    let enrol = |key: &str, account: &str| {
+        command_request(
+            "/api/v1/memberships",
+            json!({"idempotency_key": key, "account_ref": account}),
+            &workload,
+        )
+    };
+    let (status, _, first) = send(&app, enrol("enrol-account-one", "account-one")).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let handle = first["result"]["membership_handle"].as_str().unwrap();
+    assert_eq!(
+        first,
+        json!({"result": {"membership_handle": handle, "state": "unclaimed", "created": true}})
+    );
+    let parsed: ratahq_identity::MembershipHandle = serde_json::from_value(json!(handle)).unwrap();
+    assert_eq!(parsed.as_str(), handle);
+
+    let (status, _, replay) = send(&app, enrol("enrol-account-one", "account-one")).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay, first);
+    let (status, _, existing) = send(&app, enrol("enrol-account-again", "account-one")).await;
+    assert_eq!(status, StatusCode::OK, "{existing}");
+    assert_eq!(
+        existing,
+        json!({"result": {"membership_handle": handle, "state": "unclaimed", "created": false}})
+    );
+    let (status, _, conflict) = send(&app, enrol("enrol-account-one", "another-account")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["code"], "idempotency-conflict");
+
+    let (status, _, membership) = send(
+        &app,
+        request(
+            "GET",
+            &format!("/api/v1/memberships/{handle}"),
+            Body::empty(),
+            Some(&workload),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{membership}");
+    assert_eq!(
+        membership,
+        json!({"result": {"membership_handle": handle, "state": "unclaimed", "lifecycle": "active"}})
+    );
+}
+
+#[tokio::test]
+async fn membership_enrolment_refuses_authority_fields_and_malformed_headers_and_accounts() {
+    let app = app().await;
+    let (workload, _) = onboard_workload(&app).await;
+    for field in [
+        "tenant",
+        "application",
+        "subject",
+        "state",
+        "idempotency_key",
+    ] {
+        let mut body = json!({"account_ref": "bounded-account"});
+        body[field] = json!("caller-cannot-select-this");
+        let mut command = request(
+            "POST",
+            "/api/v1/memberships",
+            body.to_string(),
+            Some(&workload),
+        );
+        command.headers_mut().insert(
+            "idempotency-key",
+            "membership_shape_key_001".parse().unwrap(),
+        );
+        let (status, _, problem) = send(&app, command).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {problem}");
+        assert_eq!(problem["code"], "malformed-request");
+    }
+    for account in [
+        "".to_owned(),
+        "a".repeat(129),
+        "bad/account".to_owned(),
+        "é".to_owned(),
+    ] {
+        let (status, _, problem) = send(
+            &app,
+            command_request(
+                "/api/v1/memberships",
+                json!({"idempotency_key": "enrol-bad-account", "account_ref": account}),
+                &workload,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{account}: {problem}");
+        assert_eq!(problem["code"], "malformed-request");
+    }
+    let body = json!({"account_ref": "header-account"}).to_string();
+    for keys in [
+        vec![],
+        vec!["short"],
+        vec!["membership_header_key01", "membership_header_key02"],
+    ] {
+        let mut command = request("POST", "/api/v1/memberships", body.clone(), Some(&workload));
+        for key in keys {
+            command
+                .headers_mut()
+                .append("idempotency-key", key.parse().unwrap());
+        }
+        let (status, _, problem) = send(&app, command).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+        assert_eq!(problem["code"], "malformed-request");
+    }
+    let (status, _, accepted) = send(
+        &app,
+        command_request(
+            "/api/v1/memberships",
+            json!({"idempotency_key": "enrol-exact-bound", "account_ref": "a".repeat(128)}),
+            &workload,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+}
+
+#[tokio::test]
+async fn membership_reads_refuse_foreign_unknown_and_platform_handles_identically() {
+    let mut service = initialized_service().await;
+    let foreign = service
+        .commit(|owner| {
+            owner.provision_identity_membership(IdentityMembershipProvisioning {
+                application: "foreign-http-application".to_owned(),
+                tenant: TENANT.to_owned(),
+                subject: "foreign-http-subject".to_owned(),
+                participation_epoch: "foreign-http-epoch".to_owned(),
+                account_user: "foreign-http-account".to_owned(),
+            })
+        })
+        .await
+        .unwrap()
+        .handle;
+    let app = consumer_router(ConsumerAppState::new(service, "https://api.ratahq.test").unwrap());
+    let (workload, manager) = onboard_workload(&app).await;
+    let (status, _, platform) = send(
+        &app,
+        request(
+            "GET",
+            "/api/v1/evidence/platform-handle",
+            Body::empty(),
+            Some(&workload),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{platform}");
+    let platform = platform["result"]["platform_handle"].as_str().unwrap();
+    let mut refused = None;
+    for handle in [
+        foreign.as_str(),
+        "00000000000000000000000000000000",
+        platform,
+    ] {
+        let (status, _, problem) = send(
+            &app,
+            request(
+                "GET",
+                &format!("/api/v1/memberships/{handle}"),
+                Body::empty(),
+                Some(&workload),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+        assert_eq!(problem["code"], "membership-not-admitted");
+        if let Some(first) = &refused {
+            assert_eq!(&problem, first);
+        } else {
+            refused = Some(problem);
+        }
+    }
+    for method in ["POST", "GET"] {
+        let path = if method == "POST" {
+            "/api/v1/memberships"
+        } else {
+            "/api/v1/memberships/00000000000000000000000000000000"
+        };
+        let mut command = request(
+            method,
+            path,
+            json!({"account_ref": "scope-account"}).to_string(),
+            Some(&manager),
+        );
+        if method == "POST" {
+            command.headers_mut().insert(
+                "idempotency-key",
+                "membership_scope_key_01".parse().unwrap(),
+            );
+        }
+        let (status, _, problem) = send(&app, command).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+        assert_eq!(problem["code"], "access_token_scope_insufficient");
+    }
+}
+
 #[tokio::test]
 async fn retired_pair_count_routes_are_not_supported() {
     let app = app().await;

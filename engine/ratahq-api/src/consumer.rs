@@ -868,6 +868,8 @@ fn build_consumer_router<S: Store + Clone + 'static>(
         // cookie, never a bearer token, and no management credential is involved.
         // First-binding invitations (owner decision 1): the application's own workload
         // credential only; the secret is shown once to that workload and never stored.
+        .route("/memberships", post(enrol_member::<S>))
+        .route("/memberships/{handle}", get(get_membership::<S>))
         .route(
             "/memberships/{handle}/invitations",
             post(issue_membership_invitation::<S>),
@@ -2352,6 +2354,52 @@ async fn get_provider_route<S: Store>(
     let (read, now) = state.read_for_authorized_now()?;
     read.provider_route_view(token.expose_to_service(), &application, &route, now)
         .map(Json)
+        .map_err(map_protected_error)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnrolMemberRequest {
+    account_ref: ratahq_identity::domain::ApplicationUserId,
+}
+
+async fn enrol_member<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    idempotency_key: IdempotencyKey,
+    StrictJson(request): StrictJson<EnrolMemberRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                service
+                    .enrol_member(
+                        token.expose_to_service(),
+                        ratahq_service::EnrolMemberCommand {
+                            idempotency_key: idempotency_key.into_inner(),
+                            account_ref: request.account_ref.to_string(),
+                            created_at_unix_seconds: now,
+                        },
+                        now,
+                    )
+                    .await
+                    .map(CanonicalOperationResponse::from)
+                    .map_err(map_protected_error)
+            })
+        })
+        .await
+}
+
+async fn get_membership<S: Store>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    ApiPath(handle): ApiPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (read, now) = state.read_for_authorized_now()?;
+    read.membership(token.expose_to_service(), &handle, now)
+        .map(|result| Json(serde_json::json!({ "result": result })))
         .map_err(map_protected_error)
 }
 
