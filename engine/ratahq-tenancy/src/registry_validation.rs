@@ -15,20 +15,24 @@ pub(super) fn require_registry_administrator(
     })
 }
 
+/// In ascending order, so the first is the tenant a refusal names.
 pub(super) fn singleton_tenants_awaiting(
-    tenants: &BTreeMap<TenantId, TenantRecord>,
-    singleton_owner: &BTreeMap<TenantId, ApplicationId>,
-    singleton_ever_owned: &BTreeMap<TenantId, ApplicationId>,
+    tenants: &CowMap<TenantId, TenantRecord>,
+    singleton_owner: &CowMap<TenantId, ApplicationId>,
+    singleton_ever_owned: &CowMap<TenantId, ApplicationId>,
 ) -> Vec<TenantId> {
-    tenants
-        .iter()
+    // Filter in any order, then sort only what the filter keeps.
+    let mut awaiting: Vec<TenantId> = tenants
+        .unordered_iter()
         .filter(|(id, record)| {
             record.kind() == TenantKind::SystemCreatedSingleton
                 && !singleton_owner.contains_key(*id)
                 && !singleton_ever_owned.contains_key(*id)
         })
         .map(|(id, _)| id.clone())
-        .collect()
+        .collect();
+    awaiting.sort_unstable();
+    awaiting
 }
 
 pub(super) fn check_successor_cross_record(

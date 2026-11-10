@@ -65,6 +65,7 @@
 
 use std::collections::BTreeMap;
 
+use ratahq_state::{CowMap, Depth};
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
@@ -365,15 +366,31 @@ pub struct CompromiseOutcome {
     pub environment: Environment,
 }
 
+/// One application's epochs, by number. Bounded per application, so a plain ordered map.
+pub(crate) type EpochHistory = BTreeMap<CredentialEpoch, CredentialEpochRecord>;
+
 /// Credential epochs, per application.
 ///
 /// `Deserialize` only through `CredentialLedgerWire`, which revalidates: rehydrating this
 /// structure decides which credentials the platform accepts, so bytes are checked, never trusted.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+///
+/// `bindings` is derived from the epochs (`Self::from_epochs`); it is serialized only because
+/// the legacy sealed snapshot carries it.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 #[serde(try_from = "CredentialLedgerWire")]
 pub struct CredentialLedger {
-    epochs: BTreeMap<ApplicationId, BTreeMap<CredentialEpoch, CredentialEpochRecord>>,
-    bindings: BTreeMap<CredentialReference, ReferenceBinding>,
+    epochs: CowMap<ApplicationId, EpochHistory>,
+    bindings: CowMap<CredentialReference, ReferenceBinding>,
+}
+
+impl Default for CredentialLedger {
+    fn default() -> Self {
+        Self {
+            epochs: CowMap::with_depth(Depth::Two),
+            bindings: CowMap::with_depth(Depth::Two),
+        }
+    }
 }
 
 /// The wire form of a [`CredentialLedger`].
@@ -397,18 +414,13 @@ impl CredentialLedger {
         Self::default()
     }
 
-    /// Re-establish a whole ledger from its wire form.
+    /// Re-establish a whole ledger from its legacy sealed wire form.
     ///
-    /// Re-checks, from the bytes alone, the properties `mint`, `revoke` and `record_compromise`
-    /// maintain between records rather than within one:
-    ///
-    /// - at most one [`CredentialEpochState::Active`] epoch per application;
-    /// - every epoch is filed under its own number and its own application, which is what makes
-    ///   epoch numbers strictly increasing — the keys of a `BTreeMap` are ordered and unique, so
-    ///   agreement between key and record is the whole of the property;
-    /// - every reference binding agrees with the epoch record that owns it, in both directions:
-    ///   no epoch names a reference bound elsewhere, and no binding is left owning nothing;
-    /// - the declared bounds hold.
+    /// The declared bounds are checked here and only here: they size the legacy sealed blob,
+    /// and the row path ([`Self::from_epochs`] alone) has none. Everything else is
+    /// [`Self::from_epochs`], followed by a check that the stored binding map is exactly the
+    /// one the epochs derive, in both directions: no epoch names a reference bound elsewhere,
+    /// and no binding is left owning nothing.
     fn restore(wire: CredentialLedgerWire) -> Result<Self, TenancyError> {
         let CredentialLedgerWire { epochs, bindings } = wire;
 
@@ -418,13 +430,7 @@ impl CredentialLedger {
                 epochs.len()
             )));
         }
-
         for (application, records) in &epochs {
-            if records.is_empty() {
-                return Err(revalidation(format!(
-                    "application {application} is in the ledger holding no credential epoch"
-                )));
-            }
             if records.len() > MAX_EPOCHS_PER_APPLICATION {
                 return Err(revalidation(format!(
                     "application {application} holds {} credential epochs, beyond the bound of \
@@ -432,24 +438,16 @@ impl CredentialLedger {
                     records.len()
                 )));
             }
+        }
 
-            let mut active = 0_usize;
+        let mut by_application = CowMap::with_depth(Depth::Two);
+        for (application, records) in epochs {
+            by_application.insert(application, records);
+        }
+        let ledger = Self::from_epochs(by_application)?;
+
+        for (application, records) in ledger.epochs.sorted_iter() {
             for (number, record) in records {
-                if &record.epoch != number {
-                    return Err(revalidation(format!(
-                        "credential epoch {} of {application} is filed under number {number}",
-                        record.epoch
-                    )));
-                }
-                if &record.application != application {
-                    return Err(revalidation(format!(
-                        "credential epoch {number} filed under {application} names application {}",
-                        record.application
-                    )));
-                }
-                if record.state == CredentialEpochState::Active {
-                    active += 1;
-                }
                 match bindings.get(&record.reference) {
                     None => {
                         return Err(revalidation(format!(
@@ -474,21 +472,9 @@ impl CredentialLedger {
                     }
                 }
             }
-            if active > 1 {
-                return Err(revalidation(format!(
-                    "application {application} has {active} active credential epochs; exactly one \
-                     epoch is active at a time"
-                )));
-            }
         }
-
         for (reference, binding) in &bindings {
-            let owned = epochs.get(&binding.application).is_some_and(|records| {
-                records.values().any(|record| {
-                    &record.reference == reference && record.environment == binding.environment
-                })
-            });
-            if !owned {
+            if ledger.bindings.get(reference) != Some(binding) {
                 return Err(revalidation(format!(
                     "reference {reference} is bound to {} in {} but no credential epoch of that \
                      application names it",
@@ -496,8 +482,106 @@ impl CredentialLedger {
                 )));
             }
         }
+        Ok(ledger)
+    }
 
-        Ok(Self { epochs, bindings })
+    /// Build a ledger from its epochs alone, deriving the reference bindings. The one
+    /// validation path for both the legacy sealed snapshot and the row loader.
+    ///
+    /// Re-checks the properties `mint`, `revoke` and `record_compromise` maintain between
+    /// records rather than within one:
+    ///
+    /// - every application listed holds at least one epoch;
+    /// - every epoch is filed under its own number and its own application, which is what makes
+    ///   epoch numbers strictly increasing — the keys of an ordered map are unique, so agreement
+    ///   between key and record is the whole of the property;
+    /// - at most one [`CredentialEpochState::Active`] epoch per application;
+    /// - no reference is named by two epochs, anywhere: a binding has exactly one owner.
+    pub(crate) fn from_epochs(
+        epochs: CowMap<ApplicationId, EpochHistory>,
+    ) -> Result<Self, TenancyError> {
+        let mut bindings: CowMap<CredentialReference, ReferenceBinding> =
+            CowMap::with_depth(Depth::Two);
+        for (application, records) in epochs.sorted_iter() {
+            if records.is_empty() {
+                return Err(revalidation(format!(
+                    "application {application} is in the ledger holding no credential epoch"
+                )));
+            }
+            let mut active = 0_usize;
+            for (number, record) in records {
+                if &record.epoch != number {
+                    return Err(revalidation(format!(
+                        "credential epoch {} of {application} is filed under number {number}",
+                        record.epoch
+                    )));
+                }
+                if &record.application != application {
+                    return Err(revalidation(format!(
+                        "credential epoch {number} filed under {application} names application {}",
+                        record.application
+                    )));
+                }
+                if record.state == CredentialEpochState::Active {
+                    active += 1;
+                }
+                let binding = ReferenceBinding {
+                    application: record.application.clone(),
+                    environment: record.environment,
+                };
+                if let Some(earlier) = bindings.insert(record.reference.clone(), binding) {
+                    return Err(revalidation(format!(
+                        "reference {} is named by credential epoch {number} of {application} and \
+                         by another epoch of {}; a reference has exactly one owner",
+                        record.reference, earlier.application
+                    )));
+                }
+            }
+            if active > 1 {
+                return Err(revalidation(format!(
+                    "application {application} has {active} active credential epochs; exactly one \
+                     epoch is active at a time"
+                )));
+            }
+        }
+        let mut ledger = Self { epochs, bindings };
+        ledger.forget_changes();
+        Ok(ledger)
+    }
+
+    pub(crate) fn epoch_histories(&self) -> &CowMap<ApplicationId, EpochHistory> {
+        &self.epochs
+    }
+
+    /// Drain the touched keys of both maps, returning the applications whose epochs were
+    /// touched. The bindings derive from the epochs, so their touches carry nothing further.
+    pub(crate) fn take_touched_applications(&mut self) -> Vec<ApplicationId> {
+        self.bindings.take_dirty();
+        self.epochs.take_dirty()
+    }
+
+    pub(crate) fn forget_changes(&mut self) {
+        self.take_touched_applications();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bindings(&self) -> &CowMap<CredentialReference, ReferenceBinding> {
+        &self.bindings
+    }
+
+    /// Lets a test file an epoch past every declared bound, to show the row path has none.
+    #[cfg(test)]
+    pub(crate) fn insert_beyond_the_bounds(&mut self, record: CredentialEpochRecord) {
+        self.bindings.insert(
+            record.reference.clone(),
+            ReferenceBinding {
+                application: record.application.clone(),
+                environment: record.environment,
+            },
+        );
+        self.epochs
+            .get_or_insert_with(record.application.clone(), BTreeMap::new)
+            .insert(record.epoch, record);
     }
 
     /// Every application the ledger holds epochs for, in canonical order.
@@ -506,7 +590,9 @@ impl CredentialLedger {
     /// never material. The registry needs it to notice a restored ledger holding epochs for an
     /// application the registry does not have.
     pub fn applications(&self) -> impl Iterator<Item = &ApplicationId> {
-        self.epochs.keys()
+        self.epochs
+            .sorted_iter()
+            .map(|(application, _)| application)
     }
 
     /// Mint a new active epoch.
@@ -599,7 +685,9 @@ impl CredentialLedger {
             (None, None) => None,
         };
 
-        let epochs = self.epochs.entry(application.clone()).or_default();
+        let epochs = self
+            .epochs
+            .get_or_insert_with(application.clone(), BTreeMap::new);
         if let Some(superseded) = superseded
             && let Some(record) = epochs.get_mut(&superseded)
         {
@@ -635,20 +723,22 @@ impl CredentialLedger {
         application: &ApplicationId,
         epoch: CredentialEpoch,
     ) -> Result<(), TenancyError> {
-        let record = self
-            .epochs
-            .get_mut(application)
-            .and_then(|epochs| epochs.get_mut(&epoch))
-            .ok_or_else(|| TenancyError::CredentialEpochNotFound {
-                application: application.clone(),
-                epoch,
-            })?;
-        if record.state == CredentialEpochState::Revoked {
+        let not_found = || TenancyError::CredentialEpochNotFound {
+            application: application.clone(),
+            epoch,
+        };
+        let current = self.epoch(application, epoch).ok_or_else(not_found)?;
+        if current.state == CredentialEpochState::Revoked {
             return Err(TenancyError::CredentialAlreadyRevoked {
                 application: application.clone(),
                 epoch,
             });
         }
+        let record = self
+            .epochs
+            .get_mut(application)
+            .and_then(|epochs| epochs.get_mut(&epoch))
+            .ok_or_else(not_found)?;
         record.state = CredentialEpochState::Revoked;
         Ok(())
     }
@@ -741,7 +831,7 @@ impl CredentialLedger {
         self.epochs
             .get(application)
             .into_iter()
-            .flat_map(BTreeMap::values)
+            .flat_map(EpochHistory::values)
     }
 
     /// How many applications the ledger holds epochs for.

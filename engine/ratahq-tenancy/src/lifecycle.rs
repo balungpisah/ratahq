@@ -53,11 +53,12 @@
 //!
 //! A [`LifecycleHistory`] is `Deserialize`, but never by derivation: it arrives as a
 //! [`LifecycleHistoryWire`] with `deny_unknown_fields` and is replayed transition by transition
-//! through [`LifecycleHistory::record`], the same function that admitted them the first time. A
-//! restored history therefore satisfies exactly what a built one does — permitted edges,
-//! continuation from the previous state, strictly increasing effective time, competence,
-//! approvals, and the bound — and the recorded `current` and `last_effective_at` must be the ones
-//! the replay arrives at rather than whatever the bytes claimed.
+//! through the gates of [`LifecycleHistory::record`], the same ones that admitted them the first
+//! time. A restored history therefore satisfies what a built one does — permitted edges,
+//! continuation from the previous state, strictly increasing effective time, competence and
+//! approvals — and the recorded `current` and `last_effective_at` must be the ones the replay
+//! arrives at rather than whatever the bytes claimed. The declared bound is checked on the legacy
+//! sealed snapshot only; authority rows carry one transition per row and have none.
 //!
 //! What that does NOT establish is the same thing the live path cannot establish: a named
 //! [`CredentialEpochSignal::NewEpochMinted`] in a snapshot is still only a claim. Replay proves
@@ -408,21 +409,31 @@ pub struct LifecycleHistoryWire {
 impl TryFrom<LifecycleHistoryWire> for LifecycleHistory {
     type Error = TenancyError;
 
+    /// The legacy sealed snapshot's path: the declared bound, then `LifecycleHistory::replay`.
     fn try_from(wire: LifecycleHistoryWire) -> Result<Self, Self::Error> {
-        Self::restore(wire)
+        if wire.transitions.len() > LifecycleHistory::MAX_TRANSITIONS {
+            return Err(revalidation(format!(
+                "the lifecycle history of {} holds {} transitions, beyond the bound of {}",
+                wire.application,
+                wire.transitions.len(),
+                LifecycleHistory::MAX_TRANSITIONS
+            )));
+        }
+        Self::replay(wire)
     }
 }
 
 impl LifecycleHistory {
-    /// Re-establish a history by replaying it.
+    /// Re-establish a history by replaying it. The one validation path for both the legacy
+    /// sealed snapshot and the row loader; the declared bound is the legacy path's alone.
     ///
-    /// The replay is the check. Every transition goes back through [`LifecycleHistory::record`]
-    /// from a fresh `proposed` history, so a restored chain continues from the previous state at
-    /// every step, has strictly increasing effective times, stays inside the bound, and names
-    /// this application throughout. Only then are the recorded `current` and `last_effective_at`
-    /// compared against what the replay actually arrived at: a snapshot does not get to declare
-    /// its own current state.
-    fn restore(wire: LifecycleHistoryWire) -> Result<Self, TenancyError> {
+    /// The replay is the check. Every transition goes back through the gates of
+    /// [`LifecycleHistory::record`] from a fresh `proposed` history, so a restored chain
+    /// continues from the previous state at every step, has strictly increasing effective
+    /// times, and names this application throughout. Only then are the recorded `current` and
+    /// `last_effective_at` compared against what the replay actually arrived at: a snapshot does
+    /// not get to declare its own current state.
+    pub(crate) fn replay(wire: LifecycleHistoryWire) -> Result<Self, TenancyError> {
         let LifecycleHistoryWire {
             application,
             current,
@@ -441,7 +452,7 @@ impl LifecycleHistory {
             let from = transition.from;
             let to = transition.to;
             let at = transition.effective_at;
-            history.record(transition).map_err(|error| {
+            history.admit(transition).map_err(|error| {
                 revalidation(format!(
                     "the lifecycle history of {application} cannot replay {from} -> {to} at {at}: \
                      {error}"
@@ -500,13 +511,21 @@ impl LifecycleHistory {
     /// then the only fallible step left, and a refusal cannot leave the other mutation behind.
     /// `record` still re-applies every one of these: this is a pre-check, not a substitute.
     pub fn check(&self, transition: &LifecycleTransition) -> Result<(), TenancyError> {
+        self.check_bound()?;
+        self.check_continuation(transition)
+    }
+
+    fn check_bound(&self) -> Result<(), TenancyError> {
         if self.transitions.len() >= Self::MAX_TRANSITIONS {
             return Err(TenancyError::RegistryCapacityExhausted {
                 what: "lifecycle transitions in one application history",
                 limit: Self::MAX_TRANSITIONS,
             });
         }
+        Ok(())
+    }
 
+    fn check_continuation(&self, transition: &LifecycleTransition) -> Result<(), TenancyError> {
         if transition.application != self.application {
             return Err(TenancyError::LifecycleTransitionApplicationMismatch {
                 history: self.application.clone(),
@@ -537,12 +556,26 @@ impl LifecycleHistory {
     }
 
     pub fn record(&mut self, transition: LifecycleTransition) -> Result<(), TenancyError> {
-        self.check(&transition)?;
+        self.check_bound()?;
+        self.admit(transition)
+    }
 
+    /// Every gate of [`Self::record`] except the declared bound.
+    fn admit(&mut self, transition: LifecycleTransition) -> Result<(), TenancyError> {
+        self.check_continuation(&transition)?;
         self.current = transition.to;
         self.last_effective_at = Some(transition.effective_at);
         self.transitions.push(transition);
         Ok(())
+    }
+
+    /// Lets a test build a history beyond the declared bound, to show the row path has none.
+    #[cfg(test)]
+    pub(crate) fn record_beyond_the_bound(
+        &mut self,
+        transition: LifecycleTransition,
+    ) -> Result<(), TenancyError> {
+        self.admit(transition)
     }
 }
 

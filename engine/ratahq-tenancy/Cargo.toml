@@ -10,6 +10,7 @@ hex.workspace = true
 ed25519-dalek.workspace = true
 ratahq-canonical.workspace = true
 ratahq-identifiers.workspace = true
+ratahq-state.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

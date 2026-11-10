@@ -45,6 +45,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ratahq_state::{CowMap, CowSet, Depth};
+
 use crate::{
     credential::{CredentialLedger, MintRequest, RotationWindow},
     domain::{
@@ -183,39 +185,76 @@ pub struct TransitionApplication {
 
 /// The control-plane registry.
 ///
-/// `Clone` exists for one purpose: a caller that must undo a partially applied command needs a
-/// pre-command copy to reinstall. It is a whole-registry copy, so it is not cheap, and it is not
-/// a licence to hold a second live registry — two registries against one durable row would
-/// defeat the revision fence.
-#[derive(Clone, Debug, Default, serde::Serialize)]
+/// `Clone` is cheap: every collection is copy-on-write, so a clone shares all of it and a later
+/// mutation copies only the path it touches. It exists so a caller can undo a partially applied
+/// command and compute the command's change set ([`Self::take_changes`]) against the
+/// pre-command copy. It is not a licence to hold a second live registry — two registries
+/// against one durable row would defeat the revision fence.
+///
+/// Every collection scales with tenants or applications (a standalone application brings its
+/// own singleton tenant), so all of them use [`Depth::Two`].
+#[derive(Clone, Debug, serde::Serialize)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct ApplicationRegistry {
-    tenants: BTreeMap<TenantId, TenantRecord>,
-    applications: BTreeMap<ApplicationId, ApplicationRecord>,
-    histories: BTreeMap<ApplicationId, LifecycleHistory>,
+    tenants: CowMap<TenantId, TenantRecord>,
+    applications: CowMap<ApplicationId, ApplicationRecord>,
+    histories: CowMap<ApplicationId, LifecycleHistory>,
     credentials: CredentialLedger,
     /// Identifiers permanently reserved. Never removed, never reassigned.
-    tombstones: BTreeSet<ApplicationId>,
+    tombstones: CowSet<ApplicationId>,
     /// Attempt coordinate to content digest, for idempotent replay.
-    attempts: BTreeMap<AttemptId, String>,
+    attempts: CowMap<AttemptId, String>,
     /// The tenant each tombstoned application belonged to. Tombstoning deletes the record, and
     /// the succession checks still need its owning tenant.
-    tombstoned_tenant: BTreeMap<ApplicationId, TenantId>,
+    tombstoned_tenant: CowMap<ApplicationId, TenantId>,
     /// Which application a system-created singleton tenant owns.
-    singleton_owner: BTreeMap<TenantId, ApplicationId>,
+    singleton_owner: CowMap<TenantId, ApplicationId>,
     /// Which application a system-created singleton tenant has EVER owned.
     ///
     /// Tombstoning clears [`Self::singleton_owner`] — it must, the record is gone — but this
     /// record survives it: the tenant's one application is spent forever, and registration
     /// refuses a second for the tenant's whole lifetime. Without it, tombstone-then-reregister
     /// would install two applications over one singleton tenant's lifetime.
-    singleton_ever_owned: BTreeMap<TenantId, ApplicationId>,
+    singleton_ever_owned: CowMap<TenantId, ApplicationId>,
     /// Whether this namespace still requires typed genesis or has completed it.
     genesis: GenesisRegistryState,
+}
+
+impl Default for ApplicationRegistry {
+    fn default() -> Self {
+        Self {
+            tenants: CowMap::with_depth(Depth::Two),
+            applications: CowMap::with_depth(Depth::Two),
+            histories: CowMap::with_depth(Depth::Two),
+            credentials: CredentialLedger::default(),
+            tombstones: CowSet::with_depth(Depth::Two),
+            attempts: CowMap::with_depth(Depth::Two),
+            tombstoned_tenant: CowMap::with_depth(Depth::Two),
+            singleton_owner: CowMap::with_depth(Depth::Two),
+            singleton_ever_owned: CowMap::with_depth(Depth::Two),
+            genesis: GenesisRegistryState::default(),
+        }
+    }
 }
 
 impl ApplicationRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Every public command runs through here. Each preflights all of its refusals before its
+    /// first mutation; under test this asserts it, and asserts that the targeted change set of
+    /// a successful command equals the full row diff of the states before and after it.
+    fn command<T>(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<T, TenancyError>,
+    ) -> Result<T, TenancyError> {
+        #[cfg(test)]
+        let before = self.clone();
+        let outcome = run(self);
+        #[cfg(test)]
+        self.assert_change_capture(&before, outcome.as_ref().err());
+        outcome
     }
 
     // -- reads ---------------------------------------------------------------------------
@@ -269,6 +308,13 @@ impl ApplicationRegistry {
     /// private local attempt-and-plan-bound capability before invoking this owner transition.
     /// Once any disposition or ordinary mutation exists, this seam never opens again.
     pub fn stage_genesis_registry(
+        &mut self,
+        request: GenesisRegistryRequest,
+    ) -> Result<GenesisOwnerReceipt, TenancyError> {
+        self.command(|registry| registry.apply_genesis(request))
+    }
+
+    fn apply_genesis(
         &mut self,
         request: GenesisRegistryRequest,
     ) -> Result<GenesisOwnerReceipt, TenancyError> {
@@ -392,20 +438,22 @@ impl ApplicationRegistry {
         record: TenantRecord,
         actor_role: RegistryRole,
     ) -> Result<(), TenancyError> {
-        require_registry_administrator(actor_role, "register-tenant")?;
-        if self.tenants.contains_key(record.tenant()) {
-            return Err(TenancyError::TenantAlreadyExists {
-                tenant: record.tenant().clone(),
-            });
-        }
-        if self.tenants.len() >= MAX_TENANTS {
-            return Err(TenancyError::RegistryCapacityExhausted {
-                what: "tenants",
-                limit: MAX_TENANTS,
-            });
-        }
-        self.tenants.insert(record.tenant().clone(), record);
-        Ok(())
+        self.command(|registry| {
+            require_registry_administrator(actor_role, "register-tenant")?;
+            if registry.tenants.contains_key(record.tenant()) {
+                return Err(TenancyError::TenantAlreadyExists {
+                    tenant: record.tenant().clone(),
+                });
+            }
+            if registry.tenants.len() >= MAX_TENANTS {
+                return Err(TenancyError::RegistryCapacityExhausted {
+                    what: "tenants",
+                    limit: MAX_TENANTS,
+                });
+            }
+            registry.tenants.insert(record.tenant().clone(), record);
+            Ok(())
+        })
     }
 
     // -- registration --------------------------------------------------------------------
@@ -421,7 +469,7 @@ impl ApplicationRegistry {
         &mut self,
         request: RegisterApplication,
     ) -> Result<ApplicationId, TenancyError> {
-        self.register_application_inner(request, false)
+        self.command(|registry| registry.register_application_inner(request, false))
     }
 
     /// `allow_predecessor` is true only for [`Self::register_successor`], which has already
@@ -580,6 +628,10 @@ impl ApplicationRegistry {
     /// registry mints the epoch itself and passes the signal only once the mint has succeeded,
     /// so the signal reports something that happened rather than something asserted.
     pub fn transition(&mut self, request: TransitionApplication) -> Result<(), TenancyError> {
+        self.command(|registry| registry.apply_transition(request))
+    }
+
+    fn apply_transition(&mut self, request: TransitionApplication) -> Result<(), TenancyError> {
         let TransitionApplication {
             application,
             to,
@@ -717,6 +769,14 @@ impl ApplicationRegistry {
     /// application and registers a new identifier, which inherits nothing: not credentials, not
     /// attempt coordinates. The predecessor link is provenance, and provenance grants nothing.
     pub fn register_successor(
+        &mut self,
+        predecessor: ApplicationId,
+        request: RegisterApplication,
+    ) -> Result<ApplicationId, TenancyError> {
+        self.command(|registry| registry.apply_successor(predecessor, request))
+    }
+
+    fn apply_successor(
         &mut self,
         predecessor: ApplicationId,
         request: RegisterApplication,
@@ -948,6 +1008,7 @@ impl ApplicationRegistry {
             genesis,
         } = document;
 
+        // The declared bounds size the legacy sealed blob; the row path has none.
         if tenants.len() > MAX_TENANTS
             || applications.len() + tombstones.len() > MAX_APPLICATION_IDENTIFIERS
             || attempts.len() > MAX_APPLICATION_IDENTIFIERS
@@ -958,20 +1019,25 @@ impl ApplicationRegistry {
             });
         }
 
-        // A borrowed view runs every structural check before `Self` exists: bytes that violate
-        // an invariant can never produce even a transiently invalid registry.
-        let view = RegistryView {
-            tenants: &tenants,
-            applications: &applications,
-            histories: &histories,
-            credentials: &credentials,
-            tombstones: &tombstones,
-            attempts: &attempts,
-            singleton_owner: &singleton_owner,
-            singleton_ever_owned: &singleton_ever_owned,
-            tombstoned_tenant: &tombstoned_tenant,
-            genesis: &genesis,
-        };
+        Self::validated(Self {
+            tenants: cow_map(tenants),
+            applications: cow_map(applications),
+            histories: cow_map(histories),
+            credentials,
+            tombstones: cow_set(tombstones),
+            attempts: cow_map(attempts),
+            singleton_owner: cow_map(singleton_owner),
+            singleton_ever_owned: cow_map(singleton_ever_owned),
+            tombstoned_tenant: cow_map(tombstoned_tenant),
+            genesis,
+        })
+    }
+
+    /// The cross-record checks shared by the sealed-snapshot restore and the row loader. The
+    /// candidate is dropped on refusal, so bytes or rows that violate an invariant never become
+    /// a registry anyone can hold. The candidate is returned as a base: no touched keys.
+    fn validated(mut candidate: Self) -> Result<Self, TenancyError> {
+        let view = candidate.view();
         view.check_genesis_disposition()?;
         view.check_application_records()?;
         view.check_tenant_records()?;
@@ -983,33 +1049,51 @@ impl ApplicationRegistry {
         view.check_live_credentials_and_provenance()?;
         view.check_no_awaiting_singleton()?;
         view.check_reactivation_chronology()?;
-        Ok(Self {
-            tenants,
-            applications,
-            histories,
-            credentials,
-            tombstones,
-            attempts,
-            singleton_owner,
-            singleton_ever_owned,
-            tombstoned_tenant,
-            genesis,
-        })
+        candidate.forget_changes();
+        Ok(candidate)
+    }
+
+    fn forget_changes(&mut self) {
+        self.tenants.take_dirty();
+        self.applications.take_dirty();
+        self.histories.take_dirty();
+        self.credentials.forget_changes();
+        self.tombstones.take_dirty();
+        self.attempts.take_dirty();
+        self.tombstoned_tenant.take_dirty();
+        self.singleton_owner.take_dirty();
+        self.singleton_ever_owned.take_dirty();
     }
 }
 
-/// A borrowed view over registry state — a decoded snapshot before an `ApplicationRegistry`
-/// may be constructed from it, or the live registry — carrying the cross-record checks.
+fn cow_map<K: Ord + std::hash::Hash + Clone, V: Clone>(from: BTreeMap<K, V>) -> CowMap<K, V> {
+    let mut map = CowMap::with_depth(Depth::Two);
+    for (key, value) in from {
+        map.insert(key, value);
+    }
+    map
+}
+
+fn cow_set<K: Ord + std::hash::Hash + Clone>(from: BTreeSet<K>) -> CowSet<K> {
+    let mut set = CowSet::with_depth(Depth::Two);
+    for key in from {
+        set.insert(key);
+    }
+    set
+}
+
+/// A borrowed view over registry state — a restore or load candidate that has not yet been
+/// returned, or the live registry — carrying the cross-record checks.
 struct RegistryView<'a> {
-    tenants: &'a BTreeMap<TenantId, TenantRecord>,
-    applications: &'a BTreeMap<ApplicationId, ApplicationRecord>,
-    histories: &'a BTreeMap<ApplicationId, LifecycleHistory>,
+    tenants: &'a CowMap<TenantId, TenantRecord>,
+    applications: &'a CowMap<ApplicationId, ApplicationRecord>,
+    histories: &'a CowMap<ApplicationId, LifecycleHistory>,
     credentials: &'a CredentialLedger,
-    tombstones: &'a BTreeSet<ApplicationId>,
-    attempts: &'a BTreeMap<AttemptId, String>,
-    singleton_owner: &'a BTreeMap<TenantId, ApplicationId>,
-    singleton_ever_owned: &'a BTreeMap<TenantId, ApplicationId>,
-    tombstoned_tenant: &'a BTreeMap<ApplicationId, TenantId>,
+    tombstones: &'a CowSet<ApplicationId>,
+    attempts: &'a CowMap<AttemptId, String>,
+    singleton_owner: &'a CowMap<TenantId, ApplicationId>,
+    singleton_ever_owned: &'a CowMap<TenantId, ApplicationId>,
+    tombstoned_tenant: &'a CowMap<ApplicationId, TenantId>,
     genesis: &'a GenesisRegistryState,
 }
 
@@ -1093,7 +1177,7 @@ impl RegistryView<'_> {
     }
 
     fn check_application_records(&self) -> Result<(), TenancyError> {
-        for (id, record) in self.applications {
+        for (id, record) in self.applications.sorted_iter() {
             // A map key that disagrees with the record it holds is the whole immutable-owner
             // invariant undone: two keys can then name one application under two tenants.
             if record.application() != id {
@@ -1153,7 +1237,7 @@ impl RegistryView<'_> {
     }
 
     fn check_tenant_records(&self) -> Result<(), TenancyError> {
-        for (tenant_id, record) in self.tenants {
+        for (tenant_id, record) in self.tenants.sorted_iter() {
             if record.tenant() != tenant_id {
                 return Err(TenancyError::RestoreRevalidationFailed {
                     detail: format!(
@@ -1200,7 +1284,7 @@ impl RegistryView<'_> {
     }
 
     fn check_lifecycle_histories(&self) -> Result<(), TenancyError> {
-        for (id, history) in self.histories {
+        for (id, history) in self.histories.sorted_iter() {
             if !self.applications.contains_key(id) && !self.tombstones.contains(id) {
                 return Err(TenancyError::RestoreRevalidationFailed {
                     detail: format!(
@@ -1233,7 +1317,7 @@ impl RegistryView<'_> {
     // Every tombstone must carry its history and its former tenant, or the succession
     // checks that read them silently stop applying after a restore.
     fn check_tombstones(&self) -> Result<(), TenancyError> {
-        for id in self.tombstones {
+        for id in self.tombstones.sorted_iter() {
             if !self.histories.contains_key(id) {
                 return Err(TenancyError::RestoreRevalidationFailed {
                     detail: format!("tombstoned application {id} has no lifecycle history"),
@@ -1277,20 +1361,30 @@ impl RegistryView<'_> {
                 }
             }
         }
+        // Tombstoning writes both together, and one authority row holds both.
+        for (id, _) in self.tombstoned_tenant.sorted_iter() {
+            if !self.tombstones.contains(id) {
+                return Err(TenancyError::RestoreRevalidationFailed {
+                    detail: format!("application {id} records a former tenant but no tombstone"),
+                });
+            }
+        }
         Ok(())
     }
 
     fn check_singleton_ownership(&self) -> Result<(), TenancyError> {
         // A singleton tenant owning two applications is unreachable through `register_application`,
         // so a snapshot containing one was either hand-built or produced by a different version.
+        // Order-insensitive: only how many applications a tenant owns, and the sole one when it
+        // owns exactly one, are read below.
         let mut owned: BTreeMap<TenantId, Vec<ApplicationId>> = BTreeMap::new();
-        for (id, record) in self.applications {
+        for (id, record) in self.applications.unordered_iter() {
             owned
                 .entry(record.owning_tenant().clone())
                 .or_default()
                 .push(id.clone());
         }
-        for (tenant_id, record) in self.tenants {
+        for (tenant_id, record) in self.tenants.sorted_iter() {
             if record.kind() != TenantKind::SystemCreatedSingleton {
                 continue;
             }
@@ -1317,7 +1411,7 @@ impl RegistryView<'_> {
             }
         }
 
-        for tenant_id in self.singleton_owner.keys() {
+        for (tenant_id, _) in self.singleton_owner.sorted_iter() {
             match self.tenants.get(tenant_id) {
                 Some(record) if record.kind() == TenantKind::SystemCreatedSingleton => {}
                 _ => {
@@ -1338,7 +1432,7 @@ impl RegistryView<'_> {
     // describes two applications over one lifetime — unreachable through registration,
     // because registration refuses a second application for a tenant that ever held one.
     fn check_singleton_lifetime(&self) -> Result<(), TenancyError> {
-        for (tenant_id, ever_held) in self.singleton_ever_owned {
+        for (tenant_id, ever_held) in self.singleton_ever_owned.sorted_iter() {
             match self.tenants.get(tenant_id) {
                 Some(record) if record.kind() == TenantKind::SystemCreatedSingleton => {}
                 _ => {
@@ -1378,7 +1472,7 @@ impl RegistryView<'_> {
             }
         }
 
-        for (tenant_id, application_id) in self.singleton_owner {
+        for (tenant_id, application_id) in self.singleton_owner.sorted_iter() {
             if self.singleton_ever_owned.get(tenant_id) != Some(application_id) {
                 return Err(TenancyError::RestoreRevalidationFailed {
                     detail: format!(
@@ -1394,7 +1488,7 @@ impl RegistryView<'_> {
     fn check_live_credentials_and_provenance(&self) -> Result<(), TenancyError> {
         // Every live application must have the credential the registry minted for it. An empty
         // ledger beside a live record is not reachable through registration.
-        for (id, record) in self.applications {
+        for (id, record) in self.applications.sorted_iter() {
             if self.credentials.epochs(id).next().is_none() {
                 return Err(TenancyError::RestoreRevalidationFailed {
                     detail: format!("application {id} holds no credential epoch"),
@@ -1469,7 +1563,7 @@ impl RegistryView<'_> {
     }
 
     fn check_reactivation_chronology(&self) -> Result<(), TenancyError> {
-        for history in self.histories.values() {
+        for (_, history) in self.histories.sorted_iter() {
             check_reactivation_epoch_chronology(history, self.credentials)?;
         }
         Ok(())
@@ -1523,6 +1617,14 @@ impl ApplicationRegistry {
 #[path = "registry_validation.rs"]
 mod validation;
 use validation::*;
+
+#[path = "registry_rows.rs"]
+mod rows;
+pub use rows::{
+    APPLICATION_ROWS, ATTEMPT_ROWS, CREDENTIAL_EPOCH_ROWS, LIFECYCLE_ROWS,
+    LIFECYCLE_TRANSITION_ROWS, META_ROWS, RegistryLoader, SINGLETON_ROWS, TENANT_ROWS,
+    TOMBSTONE_ROWS,
+};
 
 #[cfg(test)]
 mod tests;
