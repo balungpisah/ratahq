@@ -170,9 +170,14 @@ pub(crate) struct CustodyBundle {
     pub(crate) registry_snapshot: String,
     pub(crate) handle_derivation_key: String,
     /// Optional evidence custody: the ledger attestation secret and per-tenant continuity
-    /// governor seeds that seal derivation manifests. Absent disables the served boundary.
+    /// governor seeds that seal derivation manifests.
     #[serde(default)]
     pub(crate) evidence: Option<EvidenceCustodyBundle>,
+    /// Optional 64-hex evidence master secret: a tenant without an explicit entry in
+    /// `evidence` derives its attestation secret and governor seed from it. `init` writes it.
+    /// Absent together with `evidence`, the served evidence boundary is disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) evidence_master: Option<String>,
 }
 
 /// Evidence custody: one service-held attestation secret plus per-tenant signing seeds for
@@ -386,7 +391,12 @@ fn load(config_path: &Path, database_url: String) -> Result<LoadedRuntime, Runti
     let handle_key = HandleDerivationKey::new(custody.handle_derivation_key)
         .map_err(|_| RuntimeConfigError::new("custody handle derivation key is invalid"))?;
 
-    let evidence_custody = match custody.evidence.as_ref() {
+    let evidence_master = custody
+        .evidence_master
+        .as_deref()
+        .map(|hex| decode_secret(hex, "evidence master"))
+        .transpose()?;
+    let mut evidence_custody = match custody.evidence.as_ref() {
         Some(bundle) => {
             let attestation = bundle
                 .attestation_secret
@@ -413,10 +423,12 @@ fn load(config_path: &Path, database_url: String) -> Result<LoadedRuntime, Runti
             ratahq_service::EvidenceCustodyMaterial {
                 attestation_secret: attestation,
                 governor_signing_seeds: seeds,
+                master_secret: None,
             }
         }
         None => ratahq_service::EvidenceCustodyMaterial::default(),
     };
+    evidence_custody.master_secret = evidence_master;
 
     let management_bootstrap = InitialManagementAuthority::from(management);
     let expected_token_audience = format!(
@@ -678,6 +690,7 @@ fn secret_error(label: &'static str) -> RuntimeConfigError {
         "registry snapshot" => RuntimeConfigError::new("registry snapshot key is invalid"),
         "evidence attestation" => RuntimeConfigError::new("evidence attestation key is invalid"),
         "evidence governor seed" => RuntimeConfigError::new("evidence governor seed is invalid"),
+        "evidence master" => RuntimeConfigError::new("evidence master secret is invalid"),
         _ => RuntimeConfigError::new("custody secret is invalid"),
     }
 }
@@ -882,6 +895,86 @@ mod tests {
                 "postgres://unused.invalid/ratahq".to_owned()
             )
             .is_err()
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// Rewrite the custody bundle of an initialized directory and repin it.
+    fn patch_custody(directory: &Path, patch: impl FnOnce(&mut serde_json::Value)) {
+        let path = directory.join("custody.json");
+        let mut custody: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        patch(&mut custody);
+        let bytes = serde_json::to_vec(&custody).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let runtime_path = directory.join("runtime.json");
+        let mut runtime: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&runtime_path).unwrap()).unwrap();
+        runtime["custody_bundle"]["sha256"] = serde_json::json!(sha256_hex(&bytes));
+        std::fs::write(&runtime_path, serde_json::to_vec(&runtime).unwrap()).unwrap();
+    }
+
+    /// `init` writes the evidence master, so a tenant onboarded later has evidence custody
+    /// with no explicit entry; the loader passes it to the service, and refuses a malformed or
+    /// reused one.
+    #[test]
+    fn init_writes_an_evidence_master_that_the_loader_admits() {
+        let directory = temporary_directory("evidence-master");
+        initialize(&directory, false);
+        let loaded = load(
+            &directory.join("runtime.json"),
+            "postgres://unused.invalid/ratahq".to_owned(),
+        )
+        .unwrap();
+        let evidence = &loaded.service_config.custody.evidence;
+        let master = evidence
+            .master_secret
+            .expect("init writes the evidence master");
+        let onboarded = ratahq_tenancy::domain::TenantId::new("tenant-onboarded-later").unwrap();
+        assert!(evidence.governor_seed(&onboarded).is_some());
+        assert_ne!(Some(master), evidence.attestation_secret);
+        ratahq_service::custody::ServiceCustody::establish(loaded.service_config.custody).unwrap();
+
+        patch_custody(&directory, |custody| {
+            custody["evidence_master"] = serde_json::json!("not-hex");
+        });
+        let refused = load(
+            &directory.join("runtime.json"),
+            "postgres://unused.invalid/ratahq".to_owned(),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(refused.to_string(), "evidence master secret is invalid");
+
+        patch_custody(&directory, |custody| {
+            custody["evidence_master"] = custody["state_binding"].clone();
+        });
+        let reused = load(
+            &directory.join("runtime.json"),
+            "postgres://unused.invalid/ratahq".to_owned(),
+        )
+        .unwrap();
+        assert!(
+            ratahq_service::custody::ServiceCustody::establish(reused.service_config.custody)
+                .is_err()
+        );
+
+        patch_custody(&directory, |custody| {
+            custody.as_object_mut().unwrap().remove("evidence_master");
+        });
+        let without = load(
+            &directory.join("runtime.json"),
+            "postgres://unused.invalid/ratahq".to_owned(),
+        )
+        .unwrap();
+        assert_eq!(without.service_config.custody.evidence.master_secret, None);
+        assert!(
+            without
+                .service_config
+                .custody
+                .evidence
+                .governor_seed(&onboarded)
+                .is_none()
         );
         std::fs::remove_dir_all(directory).unwrap();
     }

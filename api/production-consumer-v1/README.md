@@ -380,8 +380,10 @@ member; appeal, revocation and erasure by another member) and state machine, ref
 stored, and a record the operator signed are refused alike with `404 evidence-record-not-found`;
 so are the assessment and outcome a resolution names. Contract and field-class
 refusals are `422 evidence-record-invalid`; ledger or store unavailability is `503
-evidence-unavailable`, and the identical request may be retried. A deployment without evidence
-attestation custody refuses with `contextual-evidence-unconfigured`.
+evidence-unavailable`, and the identical request may be retried. A deployment with neither
+evidence custody for the tenant nor the evidence master
+([evidence custody](#evidence-custody-is-derived)) refuses with
+`contextual-evidence-unconfigured`.
 
 ### The platform handle
 
@@ -431,9 +433,8 @@ arrives, opinions are served — no release, no declaration of the context, no r
 ### Zero configuration: the first path
 
 1. **Get onboarded** (`POST /api/v1/management/applications`) and get your members provisioned.
-   A member reports with weight only when the tenant's continuity roster holds an established
-   entry for it (one person or controller has one budget); members are provisioned with that
-   entry by the operator's provisioning (`ratahq-api seed`, `ratahq-api roster publish`).
+   That is all: no evidence custody entry for your tenant and no continuity roster are needed
+   (see [what you do not configure](#what-you-do-not-configure)).
 2. **(Optional) fetch your platform handle** — `GET /api/v1/evidence/platform-handle` — or compute
    it ([the platform handle](#the-platform-handle)).
 3. **Submit what you yourself know, as the platform** (`POST /api/v1/evidence/records`, actor =
@@ -455,6 +456,41 @@ arrives, opinions are served — no release, no declaration of the context, no r
 
 Both reads take the subject's owner-presentation grant (below). Any `context_id` that appears in
 your application's evidence is served.
+
+### What you do not configure
+
+#### Evidence custody is derived
+
+The ledger that holds your evidence is authenticated with a per-tenant attestation secret, and
+the cut a trust opinion is computed from is sealed by the tenant's continuity governor. A tenant
+that the service configuration does not list gets both from the service's evidence master
+secret (`evidence_master` in the custody bundle, written by `ratahq-api init`): one HKDF-SHA-256
+derivation per purpose with the tenant id in the label, deterministic across restarts and
+replicas, distinct per tenant and per purpose. An explicit entry for a tenant (an attestation
+secret or a governor seed in the custody bundle's `evidence` object) wins. A deployment whose
+custody bundle has neither an entry for the tenant nor the master answers the evidence and trust
+routes with `422 contextual-evidence-unconfigured`.
+
+Switching a tenant between derived and explicit keys, or changing the master, is a key change:
+the tenant's stored evidence no longer authenticates and its roster no longer verifies, so its
+evidence and trust routes refuse (`503 evidence-unavailable` on intake, `503 dependency-unavailable` on
+trust reads) until the earlier keys are configured again. Nothing is silently re-keyed or read
+under the wrong key.
+
+#### The continuity roster refines, it is not required
+
+One person or controller has one budget. Identity mints one membership per person per
+application, which is the base protection; the operator-published continuity roster
+(`ratahq-api seed`, `ratahq-api roster publish`) adds knowledge of common control on top:
+
+- a member **with no roster entry** — every member when no roster is published — is
+  **provisional**: its evidence counts, with its own budget and the smaller provisional budget
+  (1/4 under the defaults), until the roster says more;
+- an **established** entry makes the member independent, or common-control with the other
+  members of its control group (budget 1/2 under the defaults);
+- an entry that **declares** another disposition (`contested`, `insufficient`) makes its control
+  unknown: the member can be reported on but its own reports carry no weight, and as a personal
+  viewer it is answered `viewer-control-unknown`.
 
 **`no-platform-attestation`** means: the community view runs under the defaults and your platform
 handle has no outgoing referral edge in this context — you never attested, first-hand and
@@ -511,12 +547,13 @@ direct-evidence projection, and is never merged into one number with it.
 governed anchors otherwise; `personal` starts from one `viewer`, an Active membership of the
 calling application (otherwise `422 membership-not-admitted`), so only members the viewer has
 first-hand evidence about, and the members they in turn speak for, can carry weight. A viewer
-without an established entry in the tenant's continuity roster is answered `200` with the single
-abstention `viewer-control-unknown` and no numbers: whose budget the viewer's reports spend is
-unknown. A community request with a `viewer`, or a personal one without, is `400
-malformed-request`. A service without evidence custody for the tenant (the ledger attestation
-secret and the tenant's continuity-governor seed) refuses with `422
-contextual-evidence-unconfigured`.
+whose entry in the tenant's continuity roster declares a disposition other than established is
+answered `200` with the single abstention `viewer-control-unknown` and no numbers: whose budget
+the viewer's reports spend is unknown. A viewer the roster does not name is provisional and gets
+a normal personal view. A community request with a `viewer`, or a personal one without, is `400
+malformed-request`. A service with neither evidence custody for the tenant (the ledger
+attestation secret and the tenant's continuity-governor seed) nor the evidence master they are
+derived from refuses with `422 contextual-evidence-unconfigured`.
 
 ### Optional: your own anchors, verifiers and parameters
 
@@ -603,7 +640,7 @@ assessed member cannot refute a report about itself, and extra accounts cannot c
 
 Answers depend on your tenant's continuity roster: one person or controller has one budget, so
 a platform can infer facts of its own tenant's roster from them (for example that two members
-share a control group). The roster is signed by that tenant's own governor; nothing about another
+share a control group, or that a member has no entry and reports under the provisional budget). The roster is signed by that tenant's own governor; nothing about another
 tenant is ever inferable. This is revisited before evidence from other platforms enters a graph.
 
 The checker requires Python `jsonschema` 4.26 or newer. It checks every schema under Draft

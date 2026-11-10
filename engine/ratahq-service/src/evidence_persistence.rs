@@ -91,7 +91,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use ed25519_dalek::{Signature, VerifyingKey};
+use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -453,6 +453,11 @@ pub struct TransitionAdmission {
 /// the fail-closed direction. Refusals: an identity is established exactly once; one verifying
 /// key may not serve two distinct identities (shared keys make accountability ambiguous); and
 /// the all-zero key is refused like every other invalid curve point.
+///
+/// A tenant with no explicit governor, and every tenant when no explicit attestation secret is
+/// established, takes its key from the derivation master (`EvidenceCustodyMaterial`): the
+/// tenant's attestation secret and governor verifying key are derived on use, so tenants
+/// onboarded after start are covered without a restart.
 #[derive(Clone, Default)]
 pub struct EvidenceKeyRegistry {
     signers: BTreeMap<SignerIdentity, [u8; 32]>,
@@ -463,6 +468,9 @@ pub struct EvidenceKeyRegistry {
     /// known to every party that can check a signature, so a MAC keyed by it authenticates
     /// nothing against a storage rewriter who knows it too. Absent means attestation refuses.
     attestation_secret: Option<[u8; 32]>,
+    /// The evidence master secret that per-tenant keys are derived from where no explicit key
+    /// is established.
+    derivation_master: Option<[u8; 32]>,
 }
 
 impl std::fmt::Debug for EvidenceKeyRegistry {
@@ -474,6 +482,10 @@ impl std::fmt::Debug for EvidenceKeyRegistry {
             .field(
                 "attestation_secret",
                 &self.attestation_secret.map(|_| "<redacted>"),
+            )
+            .field(
+                "derivation_master",
+                &self.derivation_master.map(|_| "<redacted>"),
             )
             .finish_non_exhaustive()
     }
@@ -498,6 +510,58 @@ impl EvidenceKeyRegistry {
         }
         self.attestation_secret = Some(secret);
         Ok(())
+    }
+
+    /// Establish the evidence master secret that tenants without an explicit attestation
+    /// secret or governor take their keys from. Once only, with the attestation secret's
+    /// strength rule; its errors are the attestation secret's, because it is the attestation
+    /// root of every such tenant.
+    pub fn establish_derivation_master(
+        &mut self,
+        master: [u8; 32],
+    ) -> Result<(), EvidencePersistenceError> {
+        if self.derivation_master.is_some() {
+            return Err(EvidencePersistenceError::AttestationSecretAlreadyEstablished);
+        }
+        if master.iter().all(|byte| *byte == master[0]) {
+            return Err(EvidencePersistenceError::AttestationSecretWeak);
+        }
+        self.derivation_master = Some(master);
+        Ok(())
+    }
+
+    /// The attestation secret of `tenant_id`: the explicit one, else the tenant's derived one.
+    fn attestation_secret_for(
+        &self,
+        tenant_id: &TenantId,
+    ) -> Result<[u8; 32], EvidencePersistenceError> {
+        self.attestation_secret
+            .or_else(|| {
+                self.derivation_master.map(|master| {
+                    crate::custody::derive_tenant_evidence_key(
+                        &master,
+                        crate::custody::EvidenceKeyPurpose::Attestation,
+                        tenant_id,
+                    )
+                })
+            })
+            .ok_or(EvidencePersistenceError::AttestationSecretAbsent)
+    }
+
+    /// The governor verifying key of `tenant_id`: the explicit one, else the tenant's derived
+    /// one.
+    fn governor_key(&self, tenant_id: &TenantId) -> Option<[u8; 32]> {
+        self.governors.get(tenant_id.as_str()).copied().or_else(|| {
+            self.derivation_master.map(|master| {
+                SigningKey::from_bytes(&crate::custody::derive_tenant_evidence_key(
+                    &master,
+                    crate::custody::EvidenceKeyPurpose::GovernorSeed,
+                    tenant_id,
+                ))
+                .verifying_key()
+                .to_bytes()
+            })
+        })
     }
 
     /// Establish the verifying key for one evidence signer identity. Once only.
@@ -568,10 +632,9 @@ impl EvidenceKeyRegistry {
     ) -> Result<(), EvidencePersistenceError> {
         let signature_bytes = require_signature_binding(signature_hex, declared_signature_sha256)?;
         let key_bytes = self
-            .governors
-            .get(tenant_id.as_str())
+            .governor_key(tenant_id)
             .ok_or(EvidencePersistenceError::UnknownContinuityGovernor)?;
-        verify_strict(key_bytes, content_bytes, &signature_bytes)
+        verify_strict(&key_bytes, content_bytes, &signature_bytes)
     }
 
     /// Authenticate a governor seal that carries no separate declared digest — the state
@@ -587,10 +650,9 @@ impl EvidenceKeyRegistry {
         let signature_bytes = decode_signature_hex(signature_hex)
             .ok_or(EvidencePersistenceError::ManifestUnauthenticated)?;
         let key_bytes = self
-            .governors
-            .get(tenant_id.as_str())
+            .governor_key(tenant_id)
             .ok_or(EvidencePersistenceError::ManifestUnauthenticated)?;
-        verify_strict(key_bytes, content_bytes, &signature_bytes)
+        verify_strict(&key_bytes, content_bytes, &signature_bytes)
             .map_err(|_| EvidencePersistenceError::ManifestUnauthenticated)
     }
 }
@@ -632,10 +694,7 @@ impl EvidenceKeyRegistry {
             .signers
             .get(&(tenant_id.clone(), actor_handle.clone()))
             .ok_or(EvidencePersistenceError::UnknownSigner)?;
-        let secret = self
-            .attestation_secret
-            .as_ref()
-            .ok_or(EvidencePersistenceError::AttestationSecretAbsent)?;
+        let secret = self.attestation_secret_for(tenant_id)?;
         let mut bound = Vec::with_capacity(message.len() + 96);
         bound.extend_from_slice(b"ratahq-evidence-metadata-attestation/2\0");
         bound.extend_from_slice(tenant_id.as_str().as_bytes());
@@ -644,12 +703,13 @@ impl EvidenceKeyRegistry {
         bound.push(0);
         bound.extend_from_slice(verifying_key);
         bound.extend_from_slice(message);
-        Ok(sha256_hex(&hmac_sha256(secret, &bound)))
+        Ok(sha256_hex(&hmac_sha256(&secret, &bound)))
     }
 
-    /// Whether a metadata attestation secret is held; without one no mutation can be attested.
+    /// Whether a metadata attestation secret is held, explicit or derivable for every tenant;
+    /// without one no mutation can be attested.
     pub fn has_attestation_secret(&self) -> bool {
-        self.attestation_secret.is_some()
+        self.attestation_secret.is_some() || self.derivation_master.is_some()
     }
 
     /// The attestation for an entry admitted under a workload client's key. Its own domain
@@ -672,10 +732,7 @@ impl EvidenceKeyRegistry {
         else {
             return Err(EvidencePersistenceError::MetadataAttestationMismatch);
         };
-        let secret = self
-            .attestation_secret
-            .as_ref()
-            .ok_or(EvidencePersistenceError::AttestationSecretAbsent)?;
+        let secret = self.attestation_secret_for(tenant_id)?;
         let mut bound = Vec::with_capacity(message.len() + 256);
         bound.extend_from_slice(b"ratahq-evidence-metadata-attestation/workload-client/2\0");
         for part in [
@@ -691,7 +748,7 @@ impl EvidenceKeyRegistry {
         }
         bound.extend_from_slice(&key_epoch.to_be_bytes());
         bound.extend_from_slice(message);
-        Ok(sha256_hex(&hmac_sha256(secret, &bound)))
+        Ok(sha256_hex(&hmac_sha256(&secret, &bound)))
     }
 
     /// The MAC of one stored entry in the domain its recorded authority names.

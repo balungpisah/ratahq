@@ -31,7 +31,7 @@
     "viewer": {
       "type": "string",
       "pattern": "^[0-9a-f]{32}$",
-      "description": "Required for `personal`, refused for `community`: an Active membership of the calling application (never the platform handle). A viewer without an established continuity-roster entry is answered with the abstention `viewer-control-unknown`."
+      "description": "Required for `personal`, refused for `community`: an Active membership of the calling application (never the platform handle). A viewer whose continuity-roster entry declares a disposition other than established is answered with the abstention `viewer-control-unknown`; a viewer the roster does not name is provisional and is served."
     },
     "owner_presentation_grant_id": {
       "type": "string",

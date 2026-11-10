@@ -61,6 +61,7 @@ async fn evidence_fixture() -> EvidenceFixture {
     config.custody.evidence = ratahq_service::EvidenceCustodyMaterial {
         attestation_secret: Some(attestation_secret()),
         governor_signing_seeds: vec![],
+        master_secret: None,
     };
     let mut service = crate::test_support::initialized_service_with_config_at(
         NOW,

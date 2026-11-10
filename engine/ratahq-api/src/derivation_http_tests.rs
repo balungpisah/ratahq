@@ -386,6 +386,7 @@ fn service_config(trusted_signers: Vec<TrustedEvidenceSigner>) -> ratahq_service
             tenant_id: consumer_tenant(),
             seed: GOVERNOR_SEED,
         }],
+        master_secret: None,
     };
     config.contextual_evidence = catalog(trusted_signers, parameters());
     config

@@ -84,6 +84,7 @@ fn evidence_config(custody: bool) -> crate::ServiceConfig {
                 tenant_id: tenant(),
                 seed: [77; 32],
             }],
+            master_secret: None,
         };
         config.contextual_evidence = ContextualEvidenceCatalog {
             trusted_signers: vec![TrustedEvidenceSigner {

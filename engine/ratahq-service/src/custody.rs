@@ -71,16 +71,67 @@ impl std::fmt::Debug for GovernorSeedMaterial {
 ///
 /// The attestation secret authenticates stored evidence metadata; each governor seed
 /// derives the ed25519 key that seals that tenant's evidence state manifests and
-/// verifies its continuity artifacts. An empty value disables the boundary: routes
-/// that need it then refuse as unconfigured instead of minting authority.
+/// verifies its continuity artifacts. A tenant without an explicit entry takes both from
+/// `master_secret`: HKDF-SHA-256 with the salt `ratahq:evidence-custody-hkdf-salt:v1` and the
+/// `info` `ratahq:evidence-attestation-secret:v1` or `ratahq:evidence-continuity-governor-seed:v1`,
+/// a zero byte, and the tenant id. An explicit entry always wins. An empty value disables the
+/// boundary: routes that need it then refuse as unconfigured instead of minting authority.
+///
+/// Which key admitted a tenant's ledger entries is not recorded: changing it — an explicit
+/// entry added for a tenant that ran on derived keys, an explicit entry removed, or a new
+/// master — is a key change. The tenant's stored entries then fail their MAC and its roster
+/// its governor signature, and every evidence and trust read of that tenant refuses until the
+/// earlier keys are configured again; nothing is re-keyed or re-verified under the new keys.
 #[derive(Clone, Default)]
 pub struct EvidenceCustodyMaterial {
-    /// Service-held metadata attestation secret, 32 bytes, required to open an
-    /// authenticated ledger view. `None` leaves the boundary unconfigured.
+    /// Service-held metadata attestation secret, 32 bytes, used for every tenant when set.
     pub attestation_secret: Option<[u8; 32]>,
-    /// Per-tenant continuity-governor signing seeds. A tenant absent here has no
-    /// governor and its derivation routes refuse as unconfigured.
+    /// Per-tenant continuity-governor signing seeds.
     pub governor_signing_seeds: Vec<GovernorSeedMaterial>,
+    /// Master secret for the tenants without an explicit entry: never a key itself, only the
+    /// input of one domain-separated derivation per purpose and tenant. `None` means such a
+    /// tenant has no evidence custody and its routes refuse as unconfigured.
+    pub master_secret: Option<[u8; 32]>,
+}
+
+impl EvidenceCustodyMaterial {
+    /// The continuity-governor signing seed of `tenant_id`: its explicit entry, else the one
+    /// derived from the master secret, else none.
+    pub fn governor_seed(&self, tenant_id: &TenantId) -> Option<[u8; 32]> {
+        self.governor_signing_seeds
+            .iter()
+            .find(|material| material.tenant_id == *tenant_id)
+            .map(|material| material.seed)
+            .or_else(|| {
+                self.master_secret.map(|master| {
+                    derive_tenant_evidence_key(&master, EvidenceKeyPurpose::GovernorSeed, tenant_id)
+                })
+            })
+    }
+
+    /// The key registry an offline process opens ledgers with, built exactly like the served
+    /// one: the explicit attestation secret, the master for derived keys, and every explicit
+    /// governor. Trusted signers come from the catalog and are added by the caller.
+    pub fn key_registry(
+        &self,
+    ) -> Result<crate::EvidenceKeyRegistry, crate::EvidencePersistenceError> {
+        let mut keys = crate::EvidenceKeyRegistry::new();
+        if let Some(secret) = self.attestation_secret {
+            keys.establish_attestation_secret(secret)?;
+        }
+        if let Some(master) = self.master_secret {
+            keys.establish_derivation_master(master)?;
+        }
+        for governor in &self.governor_signing_seeds {
+            keys.establish_continuity_governor(
+                governor.tenant_id.clone(),
+                SigningKey::from_bytes(&governor.seed)
+                    .verifying_key()
+                    .to_bytes(),
+            )?;
+        }
+        Ok(keys)
+    }
 }
 
 impl std::fmt::Debug for EvidenceCustodyMaterial {
@@ -92,6 +143,7 @@ impl std::fmt::Debug for EvidenceCustodyMaterial {
                 &self.attestation_secret.map(|_| "<redacted>"),
             )
             .field("governor_signing_seeds", &self.governor_signing_seeds)
+            .field("master_secret", &self.master_secret.map(|_| "<redacted>"))
             .finish()
     }
 }
@@ -119,13 +171,16 @@ pub struct ServiceCustody {
     /// distinct `info`, versioned by [`SUBJECT_SESSION_KEY_VERSION`]; never serialized or
     /// returned.
     subject_session_key: [u8; 32],
-    /// The metadata attestation secret for the served derivation boundary's evidence
-    /// ledger. `None` when the boundary is not configured.
+    /// The explicit metadata attestation secret for the served derivation boundary's evidence
+    /// ledger. `None` when none is configured (tenants then derive theirs from the master).
     evidence_attestation: Option<[u8; 32]>,
     /// Per-tenant continuity-governor signing keys for the served derivation boundary,
     /// derived at startup from the operator's seeds. `Arc` so a detached ledger fetch can
     /// hold the key without extending a custody borrow past the service lock.
     evidence_governors: BTreeMap<TenantId, Arc<SigningKey>>,
+    /// Held, not expanded at startup: tenants are onboarded while the service runs, and each
+    /// derives its keys on first use.
+    evidence_master: Option<[u8; 32]>,
 }
 
 /// A capability for authenticating opaque consumer-history cursor material.
@@ -198,6 +253,9 @@ impl ServiceCustody {
         if let Some(attestation) = material.evidence.attestation_secret {
             secrets.push(("evidence-attestation", attestation));
         }
+        if let Some(master) = material.evidence.master_secret {
+            secrets.push(("evidence-master", master));
+        }
         secrets.extend(
             material
                 .evidence
@@ -261,6 +319,7 @@ impl ServiceCustody {
             subject_session_key,
             evidence_attestation: material.evidence.attestation_secret,
             evidence_governors,
+            evidence_master: material.evidence.master_secret,
         })
     }
 
@@ -340,13 +399,27 @@ impl ServiceCustody {
         self.evidence_attestation
     }
 
-    /// The continuity-governor signing key for `tenant_id`, if configured. The `Arc` lets a
-    /// detached ledger fetch hold the key after the service lock is released.
+    /// The continuity-governor signing key for `tenant_id`: its explicit seed, else the one
+    /// derived from the evidence master, else none. The `Arc` lets a detached ledger fetch
+    /// hold the key after the service lock is released.
     pub(crate) fn evidence_governor(&self, tenant_id: &TenantId) -> Option<Arc<SigningKey>> {
-        self.evidence_governors.get(tenant_id).cloned()
+        self.evidence_governors.get(tenant_id).cloned().or_else(|| {
+            self.evidence_master.map(|master| {
+                Arc::new(SigningKey::from_bytes(&derive_tenant_evidence_key(
+                    &master,
+                    EvidenceKeyPurpose::GovernorSeed,
+                    tenant_id,
+                )))
+            })
+        })
     }
 
-    /// Every configured evidence governor, for building the ledger key registry.
+    /// The evidence master secret, when configured, for the ledger key registry.
+    pub(crate) fn evidence_master(&self) -> Option<[u8; 32]> {
+        self.evidence_master
+    }
+
+    /// Every explicitly configured evidence governor, for building the ledger key registry.
     pub(crate) fn evidence_governors(&self) -> &BTreeMap<TenantId, Arc<SigningKey>> {
         &self.evidence_governors
     }
@@ -412,11 +485,50 @@ const SUBJECT_SESSION_HKDF_INFO: &[u8] = b"ratahq:subject-session-key:v1";
 /// stops verifying. [`SUBJECT_SESSION_KEY_VERSION`] is stored per session; a dual-key window
 /// is not implemented.
 fn derive_subject_session_key(history_cursor_secret: [u8; 32]) -> [u8; 32] {
-    let pseudorandom = hmac_sha256(SUBJECT_SESSION_HKDF_SALT, &history_cursor_secret);
-    hmac_sha256(
-        &pseudorandom,
-        &[SUBJECT_SESSION_HKDF_INFO, &[1_u8]].concat(),
+    hkdf_sha256(
+        SUBJECT_SESSION_HKDF_SALT,
+        &history_cursor_secret,
+        SUBJECT_SESSION_HKDF_INFO,
     )
+}
+
+/// RFC 5869 HKDF-SHA-256 with one output block (L = 32): `PRK = HMAC(salt, ikm)`, then
+/// `OKM = HMAC(PRK, info || 0x01)`.
+pub(crate) fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8]) -> [u8; 32] {
+    let pseudorandom = hmac_sha256(salt, ikm);
+    hmac_sha256(&pseudorandom, &[info, &[1_u8]].concat())
+}
+
+/// What one key derived from the evidence master is for. Each purpose has its own `info`
+/// label, so no derived key can serve another purpose or another tenant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum EvidenceKeyPurpose {
+    /// The secret that MACs one tenant's stored evidence entries.
+    Attestation,
+    /// The ed25519 seed of one tenant's continuity governor.
+    GovernorSeed,
+}
+
+const EVIDENCE_HKDF_SALT: &[u8] = b"ratahq:evidence-custody-hkdf-salt:v1";
+const EVIDENCE_ATTESTATION_INFO: &[u8] = b"ratahq:evidence-attestation-secret:v1";
+const EVIDENCE_GOVERNOR_SEED_INFO: &[u8] = b"ratahq:evidence-continuity-governor-seed:v1";
+
+/// One tenant's evidence key for `purpose`: HKDF-SHA-256 over the master secret with the salt
+/// `ratahq:evidence-custody-hkdf-salt:v1` and `info` = the purpose label, one zero byte, the
+/// tenant id's bytes. The labels contain no zero byte, so the first zero byte ends the label
+/// and distinct (purpose, tenant) pairs give distinct `info`. Deterministic: every replica and
+/// every restart with the same master derives the same keys.
+pub(crate) fn derive_tenant_evidence_key(
+    master: &[u8; 32],
+    purpose: EvidenceKeyPurpose,
+    tenant_id: &TenantId,
+) -> [u8; 32] {
+    let label = match purpose {
+        EvidenceKeyPurpose::Attestation => EVIDENCE_ATTESTATION_INFO,
+        EvidenceKeyPurpose::GovernorSeed => EVIDENCE_GOVERNOR_SEED_INFO,
+    };
+    let info = [label, &[0_u8], tenant_id.as_str().as_bytes()].concat();
+    hkdf_sha256(EVIDENCE_HKDF_SALT, master, &info)
 }
 
 fn derive_history_cursor_key(history_cursor_secret: [u8; 32]) -> [u8; 32] {
@@ -514,6 +626,175 @@ mod tests {
                 "{domain}: {error:?}"
             );
         }
+    }
+
+    /// RFC 5869 Appendix A.1 and A.3 (empty salt and info), first 32 bytes of the OKM.
+    #[test]
+    fn hkdf_sha256_matches_rfc5869_vectors() {
+        let salt: Vec<u8> = (0x00_u8..=0x0c).collect();
+        let info: Vec<u8> = (0xf0_u8..=0xf9).collect();
+        assert_eq!(
+            hex::encode(hkdf_sha256(&salt, &[0x0b_u8; 22], &info)),
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf"
+        );
+        assert_eq!(
+            hex::encode(hkdf_sha256(&[], &[0x0b_u8; 22], &[])),
+            "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d"
+        );
+    }
+
+    fn master() -> [u8; 32] {
+        core::array::from_fn(|index| (index as u8).wrapping_mul(13).wrapping_add(41))
+    }
+
+    fn tenant(id: &str) -> TenantId {
+        TenantId::new(id).unwrap()
+    }
+
+    /// Golden values computed outside Rust (Python `hmac`): a change of label, salt or layout
+    /// would change every derived key, and so lock every tenant out of its ledger.
+    #[test]
+    fn derived_evidence_keys_are_pinned_and_distinct_per_tenant_and_purpose() {
+        let derive =
+            |purpose, id| hex::encode(derive_tenant_evidence_key(&master(), purpose, &tenant(id)));
+        let keys = [
+            (
+                derive(EvidenceKeyPurpose::Attestation, "tenant-management"),
+                "c9ce841b7aab2381965b69f6491ca239559cfeee2b0b21ee962a829bde434ffc",
+            ),
+            (
+                derive(EvidenceKeyPurpose::Attestation, "tenant-other"),
+                "897e0cb53dcff6fcc906621cdb0a5d2abe6cdc0a9a172f06f9ebdf1d897cd9bf",
+            ),
+            (
+                derive(EvidenceKeyPurpose::GovernorSeed, "tenant-management"),
+                "70bf8cf295c770fdce970d066ef1dd1a04d68bccd16a2af3ef4c76007130c2eb",
+            ),
+            (
+                derive(EvidenceKeyPurpose::GovernorSeed, "tenant-other"),
+                "97e634299c3be79af28cce41799e0c04facd3d5671551b93937bdf32d17c0c44",
+            ),
+        ];
+        for (derived, golden) in &keys {
+            assert_eq!(derived, golden);
+        }
+        let distinct: std::collections::BTreeSet<&String> =
+            keys.iter().map(|(derived, _)| derived).collect();
+        assert_eq!(distinct.len(), keys.len());
+        assert_ne!(
+            derive_tenant_evidence_key(&master(), EvidenceKeyPurpose::Attestation, &tenant("t")),
+            derive_tenant_evidence_key(&[9; 32], EvidenceKeyPurpose::Attestation, &tenant("t")),
+            "another master derives other keys"
+        );
+    }
+
+    fn with_master(explicit: Option<[u8; 32]>) -> CustodyMaterial {
+        let mut material = material();
+        material.evidence.master_secret = Some(master());
+        if let Some(seed) = explicit {
+            material.evidence.governor_signing_seeds = vec![GovernorSeedMaterial {
+                tenant_id: tenant("tenant-explicit"),
+                seed,
+            }];
+        }
+        material
+    }
+
+    #[test]
+    fn a_tenant_without_an_explicit_seed_takes_the_derived_governor_and_an_explicit_one_wins() {
+        let explicit = [33_u8; 32];
+        let material = with_master(Some(explicit));
+        assert_eq!(
+            material.evidence.governor_seed(&tenant("tenant-explicit")),
+            Some(explicit)
+        );
+        assert_eq!(
+            material.evidence.governor_seed(&tenant("tenant-derived")),
+            Some(derive_tenant_evidence_key(
+                &master(),
+                EvidenceKeyPurpose::GovernorSeed,
+                &tenant("tenant-derived")
+            ))
+        );
+        let custody = ServiceCustody::establish(material).unwrap();
+        assert_eq!(
+            custody
+                .evidence_governor(&tenant("tenant-explicit"))
+                .unwrap()
+                .to_bytes(),
+            explicit
+        );
+        let derived = custody
+            .evidence_governor(&tenant("tenant-derived"))
+            .unwrap();
+        assert_eq!(
+            derived.to_bytes(),
+            derive_tenant_evidence_key(
+                &master(),
+                EvidenceKeyPurpose::GovernorSeed,
+                &tenant("tenant-derived")
+            )
+        );
+        let restarted = ServiceCustody::establish(with_master(Some(explicit))).unwrap();
+        assert_eq!(
+            restarted
+                .evidence_governor(&tenant("tenant-derived"))
+                .unwrap()
+                .verifying_key(),
+            derived.verifying_key(),
+            "the same master derives the same governor after a restart"
+        );
+
+        let without = ServiceCustody::establish(super::tests::material()).unwrap();
+        assert!(
+            without
+                .evidence_governor(&tenant("tenant-derived"))
+                .is_none()
+        );
+        assert!(
+            EvidenceCustodyMaterial::default()
+                .governor_seed(&tenant("tenant-derived"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_evidence_master_obeys_the_reuse_and_zero_rules() {
+        let mut reused = with_master(None);
+        reused.evidence.master_secret = Some(reused.state_binding);
+        let error = ServiceCustody::establish(reused).unwrap_err();
+        assert!(
+            matches!(error, ServiceError::CustodyRefused { ref detail } if detail.contains("evidence-master") && detail.contains("identical")),
+            "{error:?}"
+        );
+        let mut zero = with_master(None);
+        zero.evidence.master_secret = Some([0; 32]);
+        let error = ServiceCustody::establish(zero).unwrap_err();
+        assert!(
+            matches!(error, ServiceError::CustodyRefused { ref detail } if detail.contains("evidence-master") && detail.contains("all zero")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn the_key_registry_attests_with_the_explicit_secret_else_the_derived_one() {
+        let mut derived_only = EvidenceCustodyMaterial {
+            master_secret: Some(master()),
+            ..EvidenceCustodyMaterial::default()
+        };
+        assert!(
+            derived_only
+                .key_registry()
+                .unwrap()
+                .has_attestation_secret()
+        );
+        derived_only.master_secret = None;
+        assert!(
+            !derived_only
+                .key_registry()
+                .unwrap()
+                .has_attestation_secret()
+        );
     }
 
     #[test]

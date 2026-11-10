@@ -1045,13 +1045,15 @@ fn process_proves_live_trust_opinions_match_an_independent_engine_run() {
     fixture.stop();
 }
 
-/// Wave 6d proof (`docs/plans/2026-11-10-platform-trust-api.md` §4, zero configuration): the
-/// server configuration names NO trust release. A platform is onboarded, its members are
-/// provisioned, it learns its platform handle from the route and feeds member and platform
-/// signals; without any restart it reads a personal opinion at once, a community opinion that
-/// abstains `no-platform-attestation` until the platform speaks as itself, and then a community
-/// opinion whose every number, abstention and explanation entry equals an engine run on an input
-/// built by hand under the defaults `ratahq-trust-defaults/1`, seeded at the platform handle.
+/// Wave 6d/6e proof (`docs/plans/2026-11-10-platform-trust-api.md` §4, zero configuration):
+/// the server configuration names NO trust release, the custody bundle holds NO per-tenant
+/// evidence entry (only the evidence master `init` writes), and NO continuity roster is
+/// published. A platform is onboarded, its members are provisioned, it learns its platform
+/// handle from the route and feeds member and platform signals; without any restart it reads a
+/// personal opinion at once, a community opinion that abstains `no-platform-attestation` until
+/// the platform speaks as itself, and then a community opinion whose every number, abstention
+/// and explanation entry equals an engine run on an input built by hand under the defaults
+/// `ratahq-trust-defaults/1`, seeded at the platform handle, with every member `provisional`.
 #[test]
 fn process_proves_zero_configuration_trust_from_platform_and_member_signals() {
     use trust_scenario::*;
@@ -1059,14 +1061,22 @@ fn process_proves_zero_configuration_trust_from_platform_and_member_signals() {
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let mut fixture = Fixture::prepare("j8");
-    fixture.enable_evidence_custody(ATTESTATION_SECRET, GOVERNOR_SEED);
-    let handles = seed_members(&fixture);
+    fixture.enable_evidence_master(EVIDENCE_MASTER);
+    let handles = provision_members(&fixture);
     let config: Value = serde_json::from_slice(&std::fs::read(&fixture.config).unwrap()).unwrap();
     assert!(
         config
             .pointer("/contextual_evidence/trust_releases")
             .is_none_or(|releases| releases.as_array().is_some_and(Vec::is_empty)),
         "the server configuration names no trust release: {config}"
+    );
+    let custody: Value = serde_json::from_slice(
+        &std::fs::read(config["custody_bundle"]["path"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        custody.get("evidence").is_none() && custody.get("evidence_master").is_some(),
+        "the custody bundle holds no per-tenant evidence entry, only the master"
     );
     fixture.spawn();
     let server = fixture.child.as_ref().unwrap().id();
@@ -1242,6 +1252,10 @@ mod trust_scenario {
         125, 156, 187, 218, 249, 24, 55, 86, 117, 148, 179, 210,
     ];
     pub(crate) const GOVERNOR_SEED: [u8; 32] = [77; 32];
+    pub(crate) const EVIDENCE_MASTER: [u8; 32] = [
+        201, 14, 99, 180, 3, 66, 129, 192, 255, 62, 125, 188, 251, 58, 121, 184, 247, 54, 117, 180,
+        243, 50, 113, 176, 239, 46, 109, 172, 235, 42, 105, 168,
+    ];
     pub(crate) const TRUST_CONTEXT: &str = "context-process-trust";
     pub(crate) const GRANT: &str = "owner-grant-process-001";
     pub(crate) const RECIPIENT: &str = "recipient-process-trust";
@@ -1259,8 +1273,17 @@ mod trust_scenario {
     /// Provision the six members and publish an established continuity roster for them
     /// through the trusted `seed` channel; returns the derived handles by role.
     pub(crate) fn seed_members(fixture: &Fixture) -> BTreeMap<&'static str, String> {
+        seed(fixture, true)
+    }
+
+    /// Provision the six members through the trusted `seed` channel and publish NO roster.
+    pub(crate) fn provision_members(fixture: &Fixture) -> BTreeMap<&'static str, String> {
+        seed(fixture, false)
+    }
+
+    fn seed(fixture: &Fixture, with_roster: bool) -> BTreeMap<&'static str, String> {
         let application = &fixture.names.consumer_application;
-        let seed = json!({
+        let mut seed = json!({
             "memberships": MEMBERS.iter().map(|member| json!({
                 "application": application,
                 "tenant": fixture.names.tenant,
@@ -1268,7 +1291,9 @@ mod trust_scenario {
                 "participation_epoch": format!("epoch-trust-{member}"),
                 "account_user": format!("user-trust-{member}"),
             })).collect::<Vec<_>>(),
-            "continuity_roster": {
+        });
+        if with_roster {
+            seed["continuity_roster"] = json!({
                 "tenant_id": fixture.names.tenant,
                 "roster_version": 1,
                 "entries": MEMBERS.iter().map(|member| json!({
@@ -1277,9 +1302,14 @@ mod trust_scenario {
                     "control_group_id": format!("control-{member}"),
                     "disposition": "established",
                 })).collect::<Vec<_>>(),
-            },
-        });
+            });
+        }
         let receipt = fixture.operator(&["seed"], "trust-seed.json", &seed);
+        assert_eq!(
+            receipt["continuity_roster"].is_null(),
+            !with_roster,
+            "{receipt}"
+        );
         let mut handles = BTreeMap::new();
         for record in receipt["memberships"].as_array().unwrap() {
             let subject = record["subject"].as_str().unwrap();
@@ -2064,10 +2094,12 @@ mod trust_scenario {
         ]
     }
 
-    /// The zero-configuration engine input built by hand: members are the handles themselves,
-    /// the platform handle is a member with its own `p-` budget key, independent; the community
-    /// view is seeded at the platform handle alone (group `platform`, weight 1). Before the
-    /// platform speaks (`spoke` false) the referee's observation is unverified.
+    /// The zero-configuration engine input built by hand: members are the handles themselves;
+    /// no roster is published, so every member is `provisional` with its own `n-` budget key
+    /// (`ratahq-trust-provisional/1` over the handle); the platform handle is a member with its
+    /// own `p-` budget key, independent; the community view is seeded at the platform handle
+    /// alone (group `platform`, weight 1). Before the platform speaks (`spoke` false) the
+    /// referee's observation is unverified.
     pub(crate) fn zero_config_independent(
         fixture: &Fixture,
         handles: &BTreeMap<&'static str, String>,
@@ -2083,8 +2115,8 @@ mod trust_scenario {
             .map(|member| {
                 json!({
                     "id": handles[member],
-                    "budget_key": mapped("b", "ratahq-trust-budget/1", &[&format!("control-{member}")]),
-                    "budget_class": "independent",
+                    "budget_key": mapped("n", "ratahq-trust-provisional/1", &[&handles[member]]),
+                    "budget_class": "provisional",
                 })
             })
             .collect();

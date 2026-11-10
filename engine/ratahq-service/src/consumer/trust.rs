@@ -11,7 +11,8 @@
 //!
 //! With no release configured for the (application, context) the read is served under the
 //! built-in defaults (`docs/plans/2026-11-10-platform-trust-api.md` §4); nothing else has to be
-//! configured beyond the tenant's evidence custody. Finalize re-runs the whole authorization
+//! configured: the tenant's evidence custody is derived from the evidence master when it has no
+//! explicit entry, and no continuity roster is required. Finalize re-runs the whole authorization
 //! with fresh time: a drift of the grant or the selection is refused; a configured release that
 //! stopped serving (window, anchor or verifier admission, or a new decay bucket) is reported so
 //! the read answers `release-unavailable`. Under the defaults nothing can stop serving: an
@@ -167,8 +168,8 @@ impl ReadCore {
     }
 
     /// The governance of this read, and whether it serves at `now`. The service must hold the
-    /// tenant's evidence custody (the ledger and a governor seed to seal its cut); otherwise
-    /// the read is refused as unconfigured. A configured release serves inside its window with
+    /// tenant's evidence custody (the ledger and a governor seed to seal its cut), explicit or
+    /// derived from the evidence master; otherwise the read is refused as unconfigured. A configured release serves inside its window with
     /// every anchor and verifier an admitted member of the application (their established
     /// continuity is checked against the cut's roster at fetch); the defaults always serve.
     fn trust_serving(
