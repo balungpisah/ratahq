@@ -44,6 +44,11 @@ pub struct CustodyMaterial {
     /// `EvidenceCustodyMaterial::default()` means the derivation routes are not
     /// configured and must refuse rather than fake an authority.
     pub evidence: EvidenceCustodyMaterial,
+    /// The authority-row integrity secret (design `docs/plans/2026-11-10-authority-rows-design.md`
+    /// section 4 as amended by section 12, F7). `ratahq-api init` generates it. `None` is an
+    /// older configuration: R8 phase 3 then keys its in-process row shadow with a process-local
+    /// random key; phase 4 makes this secret required.
+    pub authority_integrity: Option<[u8; 32]>,
 }
 
 /// One tenant's continuity-governor signing seed, supplied by the operator at startup.
@@ -126,6 +131,7 @@ pub struct ServiceCustody {
     /// derived at startup from the operator's seeds. `Arc` so a detached ledger fetch can
     /// hold the key without extending a custody borrow past the service lock.
     evidence_governors: BTreeMap<TenantId, Arc<SigningKey>>,
+    authority_integrity: crate::authority_integrity::AuthorityIntegrityKeys,
 }
 
 /// A capability for authenticating opaque consumer-history cursor material.
@@ -205,6 +211,9 @@ impl ServiceCustody {
                 .iter()
                 .map(|seed| ("evidence-continuity-governor", seed.seed)),
         );
+        if let Some(authority_integrity) = material.authority_integrity {
+            secrets.push(("authority-integrity", authority_integrity));
+        }
 
         for (domain, secret) in &secrets {
             if secret.iter().all(|byte| *byte == 0) {
@@ -252,6 +261,10 @@ impl ServiceCustody {
             RegistrySnapshotSigner::from_custody_secret(material.registry_snapshot);
         let history_cursor_key = derive_history_cursor_key(material.history_cursor_secret);
         let subject_session_key = derive_subject_session_key(material.history_cursor_secret);
+        let authority_integrity = match &material.authority_integrity {
+            Some(secret) => crate::authority_integrity::AuthorityIntegrityKeys::from_secret(secret),
+            None => crate::authority_integrity::AuthorityIntegrityKeys::process_local()?,
+        };
 
         Ok(Self {
             identity_snapshot,
@@ -261,7 +274,14 @@ impl ServiceCustody {
             subject_session_key,
             evidence_attestation: material.evidence.attestation_secret,
             evidence_governors,
+            authority_integrity,
         })
+    }
+
+    pub(crate) fn authority_integrity(
+        &self,
+    ) -> &crate::authority_integrity::AuthorityIntegrityKeys {
+        &self.authority_integrity
     }
 
     pub(crate) fn identity_snapshot(&self) -> &IdentitySnapshotSigner {
@@ -455,6 +475,7 @@ mod tests {
             state_binding: [5u8; 32],
             registry_snapshot: [6u8; 32],
             evidence: EvidenceCustodyMaterial::default(),
+            authority_integrity: Some([0xa1; 32]),
         }
     }
 
@@ -524,5 +545,99 @@ mod tests {
         let material_rendered = format!("{:?}", material());
         assert!(!material_rendered.contains("0101010101"));
         assert!(!material_rendered.contains('['));
+    }
+}
+
+#[cfg(test)]
+mod authority_integrity_custody_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// RFC 4231 section 4, HMAC-SHA-256, test cases 1, 2, 3, 4, 6 and 7 (case 5 is a truncated
+    /// output and does not apply).
+    #[test]
+    fn hmac_sha256_matches_rfc4231() {
+        let long_key = [0xaa_u8; 131];
+        let cases: [(&[u8], &[u8], &str); 6] = [
+            (
+                &[0x0b; 20],
+                b"Hi There",
+                "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+            ),
+            (
+                b"Jefe",
+                b"what do ya want for nothing?",
+                "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+            ),
+            (
+                &[0xaa; 20],
+                &[0xdd; 50],
+                "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe",
+            ),
+            (
+                &[
+                    0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+                    0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19,
+                ],
+                &[0xcd; 50],
+                "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b",
+            ),
+            (
+                &long_key,
+                b"Test Using Larger Than Block-Size Key - Hash Key First",
+                "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54",
+            ),
+            (
+                &long_key,
+                b"This is a test using a larger than block-size key and a larger than \
+                  block-size data. The key needs to be hashed before being used by the HMAC \
+                  algorithm.",
+                "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2",
+            ),
+        ];
+        for (index, (key, data, expected)) in cases.iter().enumerate() {
+            assert_eq!(
+                hex::encode(hmac_sha256(key, data)),
+                *expected,
+                "case {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_all_zero_authority_integrity_secret_refuses_by_name() {
+        let mut zeroed = tests::material();
+        zeroed.authority_integrity = Some([0u8; 32]);
+        let error = ServiceCustody::establish(zeroed).unwrap_err();
+        assert!(
+            matches!(error, ServiceError::CustodyRefused { ref detail }
+                if detail.contains("authority-integrity") && detail.contains("all zero")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn an_authority_integrity_secret_reused_from_another_domain_refuses() {
+        let mut reused = tests::material();
+        reused.authority_integrity = Some(reused.state_binding);
+        let error = ServiceCustody::establish(reused).unwrap_err();
+        assert!(
+            matches!(error, ServiceError::CustodyRefused { ref detail }
+                if detail.contains("authority-integrity") && detail.contains("identical")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn an_absent_authority_integrity_secret_keys_the_shadow_per_process() {
+        let mut absent = tests::material();
+        absent.authority_integrity = None;
+        let first = ServiceCustody::establish(absent).unwrap();
+        assert!(first.authority_integrity().is_ephemeral());
+        let configured = ServiceCustody::establish(tests::material()).unwrap();
+        assert!(!configured.authority_integrity().is_ephemeral());
+        let rendered = format!("{:?}", configured.authority_integrity());
+        assert!(rendered.contains("<redacted>"), "{rendered}");
     }
 }

@@ -157,6 +157,7 @@ fn config(at: u64) -> ServiceConfig {
             state_binding: [105; 32],
             registry_snapshot: [106; 32],
             evidence: ratahq_service::EvidenceCustodyMaterial::default(),
+            authority_integrity: Some([0xa1; 32]),
         },
         contextual_evidence: ratahq_service::ContextualEvidenceCatalog::default(),
     }

@@ -88,6 +88,8 @@
 //!   rather than silently winning — but nothing elects which writer should exist. Everything above is a statement about one address space.
 //!
 
+mod authority_integrity;
+mod authority_rows;
 pub mod client_auth;
 pub mod consumer;
 pub mod context_contracts;

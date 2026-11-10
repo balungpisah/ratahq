@@ -248,6 +248,12 @@ pub struct PersistedService<S: Store> {
     /// candidate after installation. With it, a command is staged without re-sealing and
     /// re-decoding the checkpoint; without it, staging uses the original checkpoint path.
     checkpoint: Option<crate::service::SealedServiceState>,
+    /// The authority-row shadow at `revision` (R8 phase 3): its integrity state, witness index
+    /// and head advance with every installed commit and with nothing else. Never persisted.
+    authority: crate::authority_rows::AuthorityShadow,
+    /// The configured handle-derivation key, which the shadow oracle's identity loader needs.
+    #[cfg(any(test, feature = "authority-shadow-oracle"))]
+    handle_key: ratahq_identity::domain::HandleDerivationKey,
     /// Exact local operator intent fixed before this persisted service was started.
     genesis_approval: Option<LocalGenesisApproval>,
     health: PersistenceHealth,
@@ -2475,6 +2481,8 @@ impl<S: Store> PersistedService<S> {
     pub async fn start(config: ServiceConfig, store: S) -> Result<Self, ServiceError> {
         let operator = config.operator.clone();
         let genesis_approval = config.local_genesis_approval.clone();
+        #[cfg(any(test, feature = "authority-shadow-oracle"))]
+        let handle_key = config.handle_key.clone();
 
         let complete = store
             .get_service_snapshot(&operator)
@@ -2498,6 +2506,12 @@ impl<S: Store> PersistedService<S> {
                 .seal(stored.revision)
                 .is_ok_and(|resealed| resealed == sealed)
                 .then_some(sealed);
+            let authority = crate::authority_rows::AuthorityShadow::bootstrap(
+                service.core.custody(),
+                &operator,
+                stored.revision,
+                &crate::authority_rows::ComponentBases::of(&service.core),
+            )?;
             let store = Arc::new(store);
             let health = PersistenceHealth::new();
             let evidence = Arc::new(evidence_intake(&service, &store));
@@ -2510,19 +2524,25 @@ impl<S: Store> PersistedService<S> {
                 projection_fetches: Arc::new(ProjectionFetchCoalescer::default()),
                 evidence: Arc::clone(&evidence),
             }));
-            return Ok(Self {
+            let started = Self {
                 service,
                 store,
                 operator,
                 revision: Some(stored.revision),
                 checkpoint,
+                authority,
+                #[cfg(any(test, feature = "authority-shadow-oracle"))]
+                handle_key,
                 genesis_approval,
                 health,
                 reads,
                 evidence,
                 #[cfg(test)]
                 reference_staging: false,
-            });
+            };
+            #[cfg(any(test, feature = "authority-shadow-oracle"))]
+            started.assert_authority_shadow();
+            return Ok(started);
         }
 
         if load_contribution_chain_head(&store, &operator)
@@ -2554,6 +2574,9 @@ impl<S: Store> PersistedService<S> {
             operator,
             revision: None,
             checkpoint: None,
+            authority: crate::authority_rows::AuthorityShadow::empty(),
+            #[cfg(any(test, feature = "authority-shadow-oracle"))]
+            handle_key,
             genesis_approval,
             health,
             reads,
@@ -2609,6 +2632,27 @@ impl<S: Store> PersistedService<S> {
             std::mem::replace(&mut publication.authority, next)
         };
         drop(previous);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn authority_shadow(&self) -> &crate::authority_rows::AuthorityShadow {
+        &self.authority
+    }
+
+    /// The phase 3 shadow oracle against the installed live components; see
+    /// [`crate::authority_rows::AuthorityShadow::assert_matches_live`].
+    #[cfg(any(test, feature = "authority-shadow-oracle"))]
+    fn assert_authority_shadow(&self) {
+        if let Some(revision) = self.revision {
+            self.authority.assert_matches_live(
+                self.service.core.custody(),
+                self.operator.as_str(),
+                &self.handle_key,
+                &crate::authority_rows::ComponentBases::of(&self.service.core),
+                revision,
+                || self.service.core.legacy_round_trip_refuses(revision),
+            );
+        }
     }
 
     /// Read-only access to the service. Available even when poisoned: reading state that is
@@ -2839,6 +2883,22 @@ impl<S: Store> PersistedService<S> {
                 detail: format!("complete genesis state exceeds the publication budget: {error}"),
             }
         })?;
+        // Genesis is the shadow's first commit: every row of the staged state is an insert.
+        let staged_authority = {
+            let core = &self.service.core;
+            let components = crate::authority_rows::ComponentBases {
+                registry: &candidate,
+                ..crate::authority_rows::ComponentBases::of(core)
+            };
+            let changes = crate::authority_rows::full_changes(&components)?;
+            self.authority.stage(
+                core.custody(),
+                &self.operator,
+                publication_revision,
+                &core.client_authority().head_scalars(),
+                &changes,
+            )?
+        };
 
         // Deliberately before the first await. Dropping this future at any persistence await
         // leaves the detached candidate uninstalled and this instance stopped.
@@ -2856,8 +2916,11 @@ impl<S: Store> PersistedService<S> {
 
         self.service
             .install_sealed_candidate(&sealed, publication_revision)?;
+        self.authority.install(staged_authority);
         self.revision = Some(revision);
         self.checkpoint = Some(sealed);
+        #[cfg(any(test, feature = "authority-shadow-oracle"))]
+        self.assert_authority_shadow();
         self.publish_read_authority();
         self.clear_poisoned();
         Ok(DurableGenesisReceipt {
@@ -3644,6 +3707,27 @@ impl<S: Store> PersistedService<S> {
         limit: usize,
         command: impl FnOnce(&mut RataHqService) -> Result<Outcome, ServiceError>,
     ) -> Result<Outcome, ServiceError> {
+        #[cfg(any(test, feature = "authority-shadow-oracle"))]
+        let before = (self.revision, self.authority.fingerprint());
+        let result = self.stage_and_commit(limit, command).await;
+        // A command that installed nothing (refused, rolled back, failed or an exact replay)
+        // must leave the shadow exactly as it was.
+        #[cfg(any(test, feature = "authority-shadow-oracle"))]
+        if self.revision == before.0 {
+            assert!(
+                self.authority.fingerprint() == before.1,
+                "authority shadow moved on a command that installed nothing: {:?}",
+                result.as_ref().err()
+            );
+        }
+        result
+    }
+
+    async fn stage_and_commit<Outcome>(
+        &mut self,
+        limit: usize,
+        command: impl FnOnce(&mut RataHqService) -> Result<Outcome, ServiceError>,
+    ) -> Result<Outcome, ServiceError> {
         let mut timing = ratahq_telemetry::Timing::start("persist-command");
         self.ensure_not_poisoned()?;
 
@@ -3693,6 +3777,7 @@ impl<S: Store> PersistedService<S> {
                 outcome: Outcome,
                 candidate: crate::service::SealedServiceState,
                 pending_operation: Option<crate::service::PendingOperation>,
+                shadow: crate::authority_rows::ShadowInput,
             },
         }
 
@@ -3712,14 +3797,15 @@ impl<S: Store> PersistedService<S> {
                 .service
                 .stage_command(current_revision, candidate_revision, command)
                 .map(
-                    |(outcome, candidate, pending_operation)| Staging::Reference {
+                    |(outcome, candidate, pending_operation, shadow)| Staging::Reference {
                         outcome,
                         candidate,
                         pending_operation,
+                        shadow,
                     },
                 ),
         };
-        let staged = match staged {
+        let mut staged = match staged {
             Ok(staged) => staged,
             Err(error) => {
                 // A checkpoint that could not be reinstalled leaves live memory uncertain
@@ -3729,6 +3815,45 @@ impl<S: Store> PersistedService<S> {
                 }
                 return Err(error);
             }
+        };
+        // Live memory is at the checkpoint on both paths, so a refusal here is an ordinary
+        // error: the staged candidate drops with its working copies (design section 12, F2).
+        let staged_authority = {
+            let core = &self.service.core;
+            let shadow = match &mut staged {
+                Staging::OnCheckpoint { staged, .. } => {
+                    let components = &mut staged.components;
+                    let scalars = components
+                        .client_auth
+                        .as_deref()
+                        .unwrap_or(core.client_authority())
+                        .head_scalars();
+                    let changes = crate::authority_rows::take_changes(
+                        &crate::authority_rows::ComponentBases::of(core),
+                        crate::authority_rows::WorkingComponents {
+                            identity: components.identity.as_mut(),
+                            registry: components.registry.as_mut(),
+                            client_auth: components.client_auth.as_mut(),
+                            owner_grants: components.owner_grants.as_mut(),
+                        },
+                    )?;
+                    crate::authority_rows::ShadowInput { changes, scalars }
+                }
+                Staging::Reference { shadow, .. } => std::mem::replace(
+                    shadow,
+                    crate::authority_rows::ShadowInput {
+                        changes: Default::default(),
+                        scalars: core.client_authority().head_scalars(),
+                    },
+                ),
+            };
+            self.authority.stage(
+                core.custody(),
+                &self.operator,
+                candidate_revision,
+                &shadow.scalars,
+                &shadow.changes,
+            )?
         };
 
         timing.mark("stage");
@@ -3825,8 +3950,11 @@ impl<S: Store> PersistedService<S> {
                 candidate
             }
         };
+        self.authority.install(staged_authority);
         self.revision = Some(revision);
         self.checkpoint = Some(candidate);
+        #[cfg(any(test, feature = "authority-shadow-oracle"))]
+        self.assert_authority_shadow();
         self.publish_read_authority();
         self.clear_poisoned();
         Ok(outcome)

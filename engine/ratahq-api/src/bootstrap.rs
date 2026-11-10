@@ -379,7 +379,8 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
         handle_derivation_key,
         evidence_attestation,
         evidence_governor_seed,
-    ] = random_distinct_secrets::<7>()?;
+        authority_integrity,
+    ] = random_distinct_secrets::<8>()?;
     let custody = CustodyBundle {
         identity_snapshot: hex::encode(&identity_snapshot),
         history_cursor_secret: hex::encode(&history_cursor_secret),
@@ -393,6 +394,7 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
                 seed: hex::encode(&evidence_governor_seed),
             }],
         }),
+        authority_integrity: Some(hex::encode(&authority_integrity)),
     };
     let genesis_bytes = json_bytes(&genesis_plan)?;
     let mut management_bootstrap = ManagementBootstrap::from(&initial_authority);

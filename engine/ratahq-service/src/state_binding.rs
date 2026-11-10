@@ -244,6 +244,12 @@ mod tests {
         let domains = [
             // ratahq-service
             SERVICE_STATE_SIGNING_DOMAIN,
+            crate::authority_integrity::ENTITY_ROW_DOMAIN,
+            crate::authority_integrity::SET_TERM_DOMAIN,
+            crate::authority_integrity::HEAD_TAG_DOMAIN,
+            crate::authority_integrity::HEAD_SIGNATURE_DOMAIN,
+            crate::authority_integrity::TOKEN_ROW_DOMAIN,
+            crate::authority_integrity::WITNESS_INDEX_DOMAIN,
             // ratahq-engine (the control-receipt domain)
             ratahq_engine::admission::RECEIPT_SIGNING_DOMAIN,
             ratahq_engine::admission::RECEIPT_AUDIT_DIGEST_DOMAIN,
