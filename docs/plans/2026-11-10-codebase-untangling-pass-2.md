@@ -213,11 +213,12 @@ before the pass closes.
 
 | Wave | Scope | Status |
 | --- | --- | --- |
-| 1A-i | `ratahq-canonical` (R1) + engine/cli clean-up (R2 except executor) | running |
-| 1B | shell, consumer-client, contract additions, browser JS (R12) | running |
-| 1A-ii | engine executor: exact clipped-restart chain, group-linear values, on-demand path explanation, `ratahq-cli execute`, oracle cross-check, scaling bench (R2) | pending |
-| 2A | identity + tenancy (R6, R7) | pending |
-| 2B | store + PostgreSQL internals and conformance (R9 non-surface part) | pending |
+| 1A-i | `ratahq-canonical` (R1) + engine/cli clean-up (R2 except executor) | done `5fb841b` |
+| 1B | shell, consumer-client, contract additions, browser JS (R12) | done `5fb841b` |
+| 1A-ii(a) | trust math core: certified Beta quantile, `Scalar`/`Interval64`, clipped-restart chain, oracle cross-check (spec `2026-11-10-trust-math-v2.md` §5, §7, §8) | done `5fb841b` |
+| 1A-ii(b) | trust engine layer: signals, graph, last step, opinion, explanation, attack-bound tests, `ratahq-cli trust`, scaling (spec §3, §4, §6, §10) | running (worktree) |
+| 2A | identity + tenancy (R6, R7) | running |
+| 2B | store + PostgreSQL internals and conformance (R9 non-surface part) | running |
 | 3 | evidence ledger: incremental authenticated tenant view, paged store reads (R4, R5) | pending |
 | 4 | derivations and reliability arithmetic (R3) | pending |
 | 5 | platform evidence intake: service command, API, contract, clients (R14) | pending |
@@ -230,3 +231,17 @@ before the pass closes.
 ## Evidence log
 
 (appended as waves land: commands, exits, counts)
+
+- Wave 1, commit `5fb841b`: `cargo test` ratahq-canonical 6, ratahq-engine 135, ratahq-cli 6+26,
+  ratahq-contract 15, ratahq-telemetry 6, ratahq-consumer-client 50+11, ratahq-shell 112+105; oracle
+  suite 182 passed; `cargo check --workspace --all-targets` exit 0; `cargo fmt --all -- --check` exit 0;
+  `python3 scripts/development/check-edge-route-contract.py` → `DEVELOPMENT_EDGE_ROUTE_CONTRACT_OK`.
+  Measured (release): chain on 200,000 members / 2,000,000 edges / 8 seed groups / depth 4 in 174–452 ms,
+  359 MB peak. Quantile 4–120 ms for ordinary shapes at 64 bisection steps; lopsided edge shapes
+  (quantile within ~1e-3 of 0 or 1) are slow (0.58 s for Beta(1,50)) — hardening item.
+- Lead math revision after the owner's "do not downplay the math": trust math v2
+  (`2026-11-10-trust-math-v2.md`) replaces the standing-mass design for production: the chain decides
+  whose testimony counts (referral, earned from first-hand evidence and proven judgement); the last
+  step aggregates favourable and unfavourable evidence into a Beta posterior with a certified lower
+  bound. Owner answers: both personal and community views; unfavourable evidence counts at the last
+  step. The older executor plan (ExecutionArtifact producer) is dropped as surplus.
