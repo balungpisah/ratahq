@@ -441,6 +441,24 @@
           "503":{"$ref":"#/components/responses/Problem"}
         }
       }
+    },
+    "/evidence/records": {
+      "post": {
+        "operationId":"submitEvidenceRecord","security":[{"workloadBearer":[]}],
+        "description":"Admit one signed evidence record (event, assessment, outcome, resolution, boundary action, safety report, or portable claim) into the workload tenant's evidence ledger. The envelope's tenant and application must be the workload's, its actor an Active membership of that application, every identifier inside the application's namespace, and the signature valid under the submitting client's currently registered Ed25519 key. The `Idempotency-Key` header must equal the envelope's signed `idempotency_key`; a byte-identical redelivery answers `duplicate-delivery` with the original receipt.",
+        "parameters":[{"$ref":"#/components/parameters/IdempotencyKey"}],
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"schemas/evidence-record-request.schema.json"}}}},
+        "responses":{"200":{"$ref":"#/components/responses/EvidenceRecordReceipt"},"400":{"$ref":"#/components/responses/Problem"},"401":{"$ref":"#/components/responses/Problem"},"403":{"$ref":"#/components/responses/Problem"},"404":{"$ref":"#/components/responses/Problem"},"409":{"$ref":"#/components/responses/Problem"},"413":{"$ref":"#/components/responses/Problem"},"415":{"$ref":"#/components/responses/Problem"},"422":{"$ref":"#/components/responses/Problem"},"503":{"$ref":"#/components/responses/Problem"}}
+      }
+    },
+    "/evidence/transitions": {
+      "post": {
+        "operationId":"submitEvidenceTransition","security":[{"workloadBearer":[]}],
+        "description":"Apply one signed lifecycle transition (correction, withdrawal, dispute, appeal, revocation, erasure, re-entry) to a record this application stored. The ledger's transition-actor rule applies; a record that does not exist and a record of another application are refused alike with `evidence-record-not-found`. The `Idempotency-Key` header must equal the transition's signed `idempotency_key`.",
+        "parameters":[{"$ref":"#/components/parameters/IdempotencyKey"}],
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"schemas/evidence-transition-request.schema.json"}}}},
+        "responses":{"200":{"$ref":"#/components/responses/EvidenceTransitionReceipt"},"400":{"$ref":"#/components/responses/Problem"},"401":{"$ref":"#/components/responses/Problem"},"403":{"$ref":"#/components/responses/Problem"},"404":{"$ref":"#/components/responses/Problem"},"409":{"$ref":"#/components/responses/Problem"},"413":{"$ref":"#/components/responses/Problem"},"415":{"$ref":"#/components/responses/Problem"},"422":{"$ref":"#/components/responses/Problem"},"503":{"$ref":"#/components/responses/Problem"}}
+      }
     }
   },
   "components": {
@@ -462,6 +480,8 @@
     },
     "responses": {
       "Problem": {"description": "Typed refusal", "content": {"application/problem+json": {"schema": {"$ref": "schemas/problem.schema.json"}}}},
+      "EvidenceRecordReceipt": {"description": "The stored record's reference, content digest, delivery outcome and ledger-stamped ingestion time", "content": {"application/json": {"schema": {"$ref": "schemas/evidence-record-response.schema.json"}}}},
+      "EvidenceTransitionReceipt": {"description": "The stored transition's identity, target, content digest, delivery outcome, resulting lifecycle status and ledger-stamped ingestion time", "content": {"application/json": {"schema": {"$ref": "schemas/evidence-transition-response.schema.json"}}}},
       "OnboardingOperation":{"description":"Completed durable onboarding projection","content":{"application/json":{"schema":{"$ref":"schemas/onboarding-operation-response.schema.json"}}}},
       "LifecycleOperation":{"description":"Completed durable lifecycle projection","content":{"application/json":{"schema":{"$ref":"schemas/lifecycle-operation-response.schema.json"}}}},
       "RegistrationFilingOperation":{"description":"Filed pending registration request","content":{"application/json":{"schema":{"$ref":"schemas/registration-filing-operation-response.schema.json"}}}},

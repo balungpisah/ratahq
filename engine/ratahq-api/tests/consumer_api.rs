@@ -793,12 +793,15 @@ fn public_contract_golden_fixtures_match_wire_adapters() {
         "/contribution/typed-claims",
         "/contribution/lifecycle-events",
         "/registration-requests",
+        "/evidence/records",
+        "/evidence/transitions",
     ] {
         assert_eq!(
             paths[path]["post"]["parameters"][0]["$ref"],
             "#/components/parameters/IdempotencyKey"
         );
     }
+    evidence_fixtures_match_the_wire_adapters();
 
     let onboarding_schema: Value = serde_json::from_str(include_str!(
         "../../../api/production-consumer-v1/schemas/management-onboarding-request.schema.json"
@@ -858,6 +861,184 @@ fn public_contract_golden_fixtures_match_wire_adapters() {
     ))
     .unwrap();
     assert!(decision.reason.is_some());
+}
+
+/// The evidence fixtures are produced outside Rust from the documented canonical-bytes rule.
+/// Each positive one must decode into the route's request type, re-serialize to exactly the
+/// signed bytes, and verify under the illustrative client key; each wire-level negative one must
+/// not decode. Receipt fixtures must be what the route's response types encode.
+fn evidence_fixtures_match_the_wire_adapters() {
+    use ratahq_service::{
+        DeliveryOutcome, EvidenceRecordReceipt, EvidenceRecordRef, EvidenceRecordRequest,
+        EvidenceTransitionReceipt, EvidenceTransitionRequest, LifecycleStatus,
+        SubmittedEvidenceRecord,
+    };
+    use sha2::{Digest, Sha256};
+
+    let key = signing_key(12).verifying_key();
+    let digest = |bytes: &[u8]| format!("sha256:{:x}", Sha256::digest(bytes));
+    let verify = |content: Vec<u8>, content_digest: &str, signature_sha256: &str, hex: &str| {
+        assert_eq!(digest(&content), content_digest, "canonical content bytes");
+        let signature: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
+            .collect();
+        assert_eq!(digest(&signature), signature_sha256);
+        key.verify_strict(
+            &content,
+            &ed25519_dalek::Signature::from_slice(&signature).unwrap(),
+        )
+        .unwrap();
+    };
+    let records = [
+        include_str!(
+            "../../../api/production-consumer-v1/fixtures/positive/evidence-record-request.json"
+        ),
+        include_str!(
+            "../../../api/production-consumer-v1/fixtures/positive/evidence-record-request-event.json"
+        ),
+        include_str!(
+            "../../../api/production-consumer-v1/fixtures/positive/evidence-record-request-outcome.json"
+        ),
+        include_str!(
+            "../../../api/production-consumer-v1/fixtures/positive/evidence-record-request-resolution.json"
+        ),
+        include_str!(
+            "../../../api/production-consumer-v1/fixtures/positive/evidence-record-request-boundary-action.json"
+        ),
+        include_str!(
+            "../../../api/production-consumer-v1/fixtures/positive/evidence-record-request-safety-report.json"
+        ),
+        include_str!(
+            "../../../api/production-consumer-v1/fixtures/positive/evidence-record-request-portable-claim.json"
+        ),
+        include_str!(
+            "../../../api/production-consumer-v1/fixtures/boundary/evidence-record-request-four-contexts.json"
+        ),
+    ];
+    let mut kinds = BTreeSet::new();
+    for fixture in records {
+        let request: EvidenceRecordRequest = serde_json::from_str(fixture).unwrap();
+        macro_rules! check {
+            ($kind:literal, $wire:expr) => {{
+                kinds.insert($kind);
+                verify(
+                    serde_json::to_vec(&$wire.content).unwrap(),
+                    &$wire.content_digest,
+                    &$wire.signature_sha256,
+                    &request.signature_hex,
+                );
+            }};
+        }
+        match &request.record {
+            SubmittedEvidenceRecord::Event { wire } => check!("event", wire),
+            SubmittedEvidenceRecord::Assessment { wire } => check!("assessment", wire),
+            SubmittedEvidenceRecord::Outcome { wire } => check!("outcome", wire),
+            SubmittedEvidenceRecord::Resolution { wire } => check!("resolution", wire),
+            SubmittedEvidenceRecord::BoundaryAction { wire } => check!("boundary-action", wire),
+            SubmittedEvidenceRecord::SafetyReport { wire } => check!("safety-report", wire),
+            SubmittedEvidenceRecord::PortableClaim { wire } => check!("portable-claim", wire),
+        }
+    }
+    assert_eq!(kinds.len(), 7, "{kinds:?}");
+    for fixture in [
+        include_str!(
+            "../../../api/production-consumer-v1/fixtures/positive/evidence-transition-request.json"
+        ),
+        include_str!(
+            "../../../api/production-consumer-v1/fixtures/positive/evidence-transition-request-correction.json"
+        ),
+    ] {
+        let request: EvidenceTransitionRequest = serde_json::from_str(fixture).unwrap();
+        let wire = &request.transition;
+        verify(
+            serde_json::to_vec(&wire.content).unwrap(),
+            &wire.content_digest,
+            &wire.signature_sha256,
+            &request.signature_hex,
+        );
+    }
+    for fixture in [
+        include_str!(
+            "../../../api/production-consumer-v1/fixtures/negative/evidence-record-request-unknown-field.json"
+        ),
+        include_str!(
+            "../../../api/production-consumer-v1/fixtures/negative/evidence-record-request-provenance-source-application.json"
+        ),
+        include_str!(
+            "../../../api/production-consumer-v1/fixtures/negative/evidence-record-request-reference-custodian.json"
+        ),
+        include_str!(
+            "../../../api/production-consumer-v1/fixtures/negative/evidence-record-request-unknown-kind.json"
+        ),
+    ] {
+        assert!(
+            serde_json::from_str::<EvidenceRecordRequest>(fixture).is_err(),
+            "{fixture}"
+        );
+    }
+    for fixture in [
+        include_str!(
+            "../../../api/production-consumer-v1/fixtures/negative/evidence-transition-request-reinstate-kind.json"
+        ),
+        include_str!(
+            "../../../api/production-consumer-v1/fixtures/negative/evidence-transition-request-target-extra-field.json"
+        ),
+        include_str!(
+            "../../../api/production-consumer-v1/fixtures/negative/evidence-transition-request-body-idempotency-key.json"
+        ),
+    ] {
+        assert!(
+            serde_json::from_str::<EvidenceTransitionRequest>(fixture).is_err(),
+            "{fixture}"
+        );
+    }
+    // Five contexts decode as a set but are refused at admission, as the schema refuses them.
+    let five: EvidenceRecordRequest = serde_json::from_str(include_str!(
+        "../../../api/production-consumer-v1/fixtures/negative/evidence-record-request-five-contexts.json"
+    ))
+    .unwrap();
+    let SubmittedEvidenceRecord::Assessment { wire } = five.record else {
+        panic!("five-context fixture is an assessment");
+    };
+    let at = wire.content.envelope.occurred_at;
+    assert!(matches!(
+        ratahq_service::Assessment::admit(wire, at),
+        Err(ratahq_service::EvidenceContractError::ExcessiveCollection { .. })
+    ));
+
+    let record_response: Value = serde_json::from_str(include_str!(
+        "../../../api/production-consumer-v1/fixtures/positive/evidence-record-response.json"
+    ))
+    .unwrap();
+    let result = &record_response["result"];
+    let encoded = serde_json::to_value(ratahq_api::dto::EvidenceRecordResponse {
+        result: EvidenceRecordReceipt {
+            record: serde_json::from_value::<EvidenceRecordRef>(result["record"].clone()).unwrap(),
+            content_digest: result["content_digest"].as_str().unwrap().to_owned(),
+            outcome: DeliveryOutcome::Accepted,
+            ingested_at_unix_seconds: result["ingested_at_unix_seconds"].as_u64().unwrap(),
+        },
+    })
+    .unwrap();
+    assert_eq!(encoded, record_response);
+    let transition_response: Value = serde_json::from_str(include_str!(
+        "../../../api/production-consumer-v1/fixtures/positive/evidence-transition-response.json"
+    ))
+    .unwrap();
+    let result = &transition_response["result"];
+    let encoded = serde_json::to_value(ratahq_api::dto::EvidenceTransitionResponse {
+        result: EvidenceTransitionReceipt {
+            transition_id: serde_json::from_value(result["transition_id"].clone()).unwrap(),
+            record: serde_json::from_value::<EvidenceRecordRef>(result["record"].clone()).unwrap(),
+            content_digest: result["content_digest"].as_str().unwrap().to_owned(),
+            outcome: DeliveryOutcome::Accepted,
+            lifecycle_status: LifecycleStatus::Withdrawn,
+            ingested_at_unix_seconds: result["ingested_at_unix_seconds"].as_u64().unwrap(),
+        },
+    })
+    .unwrap();
+    assert_eq!(encoded, transition_response);
 }
 
 #[test]

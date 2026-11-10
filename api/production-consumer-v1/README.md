@@ -293,6 +293,61 @@ material refuses with `contextual-evidence-unconfigured`; requests do not select
 parameter or policy documents. Computation does not authorize production standing propagation.
 The consumer contract exposes no contextual-orientation or propagation output.
 
+Platform evidence intake is `POST /api/v1/evidence/records` (one signed record of any of the
+seven kinds: `event`, `assessment`, `outcome`, `resolution`, `boundary-action`, `safety-report`,
+`portable-claim`) and `POST /api/v1/evidence/transitions` (one signed lifecycle transition:
+`correction`, `withdrawal`, `dispute`, `appeal`, `revocation`, `erasure`, `re-entry`). Both take a
+`trust-submit` workload bearer and an `Idempotency-Key`, and are the only public HTTP reach into
+the evidence ledger. They are ordinary writes but not sealed-state commits: no service writer
+lock is taken, the ledger's own delivery key and atomic store write decide idempotency, and a
+write already received keeps running if the caller disconnects. A platform supplies a record
+this way:
+
+1. Build the wire's `content` exactly as the schemas list its members (`schemas/evidence-*.schema.json`).
+   The envelope's `tenant_id` and `application_id` are the authenticated workload's; the envelope
+   `actor_handle` (a transition's `actor_handle`) must be an Active membership of that
+   application, refused otherwise with `membership-not-admitted`. Every record id, transition id,
+   referenced record id, `upstream_fact`, and declared independence dependency begins with the
+   application's evidence namespace `<application_id>:`; any other prefix is
+   `403 evidence-scope-refused`. The ledger's identities are tenant-wide, and the namespace is
+   what keeps one application from learning whether another application's evidence exists.
+2. Serialize `content` to its canonical bytes: compact JSON, no insignificant whitespace, members
+   in the schema's `properties` order, `contexts` sorted ascending by `(context_id,
+   vocabulary_pack_id, vocabulary_pack_version)` without duplicates, an absent optional member
+   (`assessed_record`, `registered_meaning_id`, `justification`, `successor`) written as `null`,
+   integers in plain decimal, and strings escaped only where JSON requires it. The service
+   re-serializes what it receives and compares; a byte the platform signed differently is
+   `evidence-record-invalid` (content digest mismatch).
+3. Set `content_digest` to `sha256:` of those bytes. Sign the same bytes with the Ed25519 key the
+   client registered for workload authentication (the key its token assertions use); put the
+   64-byte signature as lowercase hex in the request's `signature_hex` and its `sha256:` digest in
+   the wire's `signature_sha256`. The service verifies against the client's currently registered
+   key only, inside the client's own tenant and application: a rotated-away key, any other key, or
+   a malformed or unbound signature is `evidence-signature-refused`; a disabled client's token no
+   longer authorizes at all. Operator-configured trusted signers are used only by the offline
+   operator tool, through the same intake.
+4. The envelope's signed `idempotency_key` (a transition's `idempotency_key`) is the delivery key,
+   and the `Idempotency-Key` header must equal it byte for byte, otherwise `400
+   malformed-request`. There is one key, not two; the request body carries no other one. A
+   byte-identical redelivery answers `200` with `outcome: "duplicate-delivery"` and the original
+   receipt; the same key with different content is `409 idempotency-conflict`; a record id
+   already admitted under another key is `409 evidence-record-conflict`.
+5. Declare `provenance` (`channel`, `observation_opportunity_id`), `authority` (purposes,
+   conflicts, independence dependencies), digest-only `protected_references`, and `retention`.
+   The source application and the protected references' custodian are stamped from the
+   authenticated workload, and ingestion time is stamped by the ledger; none is a request field.
+
+The answer is `{"result": {...}}` with the record reference, content digest, outcome
+(`accepted` | `duplicate-delivery`) and `ingested_at_unix_seconds`; a transition's receipt also
+names the transition id and the target's resulting `lifecycle_status`. A transition obeys the
+ledger's actor rule (correction, withdrawal and re-entry by the record's actor; dispute by any
+member; appeal, revocation and erasure by another member) and state machine, refused with
+`409 evidence-transition-forbidden`. A target that does not exist and a target another
+application stored are refused alike with `404 evidence-record-not-found`. Contract and field-class
+refusals are `422 evidence-record-invalid`; ledger or store unavailability is `503
+evidence-unavailable`, and the identical request may be retried. A deployment without evidence
+attestation custody refuses with `contextual-evidence-unconfigured`.
+
 The checker requires Python `jsonschema` 4.26 or newer. It checks every schema under Draft
 2020-12, recursively rejects network, escaping, or missing references, validates positive and
 boundary fixtures, proves negative fixtures fail, compares the runtime problem allowlist exactly

@@ -1,0 +1,73 @@
+{
+  "record": {
+    "kind": "assessment",
+    "wire": {
+      "schema_version": "ratahq-assessment/1",
+      "content": {
+        "assessment_id": "application-example:assessment-5ctx",
+        "envelope": {
+          "tenant_id": "tenant-example",
+          "application_id": "application-example",
+          "actor_handle": "0123456789abcdef0123456789abcdef",
+          "idempotency_key": "Fv5GhI7jK9lM1nO3pQ5rS7",
+          "key_epoch": 1,
+          "contexts": [
+            {
+              "context_id": "context-a",
+              "vocabulary_pack_id": "community-vocabulary",
+              "vocabulary_pack_version": 1
+            },
+            {
+              "context_id": "context-b",
+              "vocabulary_pack_id": "community-vocabulary",
+              "vocabulary_pack_version": 1
+            },
+            {
+              "context_id": "context-c",
+              "vocabulary_pack_id": "community-vocabulary",
+              "vocabulary_pack_version": 1
+            },
+            {
+              "context_id": "context-d",
+              "vocabulary_pack_id": "community-vocabulary",
+              "vocabulary_pack_version": 1
+            },
+            {
+              "context_id": "context-e",
+              "vocabulary_pack_id": "community-vocabulary",
+              "vocabulary_pack_version": 1
+            }
+          ],
+          "visibility": "purpose-bound-recipient",
+          "portability": "portable-passport-evidence",
+          "occurred_at": 1798761000,
+          "expires_at": 1830297600
+        },
+        "subject_handle": "fedcba9876543210fedcba9876543210",
+        "meaning": "observation",
+        "direction": "favorable",
+        "upstream_fact": "application-example:exchange-44"
+      },
+      "signature_sha256": "sha256:a0ae6e1fdcc6f830207249910255606e47681f8d3c85f4186531b278383a22d7",
+      "content_digest": "sha256:7bb9d0c5b4d1075f50c6d4876adec1644c21bef3b53e7ac1de3753386e618347"
+    }
+  },
+  "signature_hex": "47e21ed2acd014f1456c76aba060994815d6aa2a36775a32ba64e2ba39ff8a6f633e7ffca01015e0ba2605bcfd391e7e751061832a8d89e8406e122cb8d2aa0c",
+  "provenance": {
+    "channel": "direct-observation",
+    "observation_opportunity_id": "room-42-session-7"
+  },
+  "authority": {
+    "purposes": [
+      "moderation"
+    ],
+    "conflicts": [],
+    "independence_dependencies": []
+  },
+  "protected_references": [
+    {
+      "content_sha256": "sha256:61ef1e6c90767b32650f98bd4b527a603491efca37bcf2b517826ce23e2d7b32"
+    }
+  ],
+  "retention": "retained-until-expiry"
+}

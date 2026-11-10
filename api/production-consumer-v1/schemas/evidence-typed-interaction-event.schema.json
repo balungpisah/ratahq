@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:evidence-typed-interaction-event",
+  "description": "One typed interaction event (`record.kind` `event`).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "content",
+    "signature_sha256",
+    "content_digest"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "ratahq-typed-interaction-event/1"
+    },
+    "content": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "event_id",
+        "envelope",
+        "subject_handle",
+        "room_id",
+        "event_type",
+        "upstream_fact"
+      ],
+      "properties": {
+        "event_id": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/namespacedIdentifier"
+        },
+        "envelope": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/envelope"
+        },
+        "subject_handle": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/handle"
+        },
+        "room_id": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/identifier"
+        },
+        "event_type": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/identifier"
+        },
+        "upstream_fact": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/namespacedIdentifier"
+        }
+      }
+    },
+    "signature_sha256": {
+      "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/digest"
+    },
+    "content_digest": {
+      "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/digest",
+      "description": "`sha256:` of the canonical content bytes."
+    }
+  }
+}

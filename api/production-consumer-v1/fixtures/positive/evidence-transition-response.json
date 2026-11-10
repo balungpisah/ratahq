@@ -1,0 +1,13 @@
+{
+  "result": {
+    "transition_id": "application-example:withdraw-7f3a",
+    "record": {
+      "kind": "assessment",
+      "id": "application-example:assessment-7f3a"
+    },
+    "content_digest": "sha256:807399b5e908f6b238a28ed6eb5d9f32a0aa66099056d7c9df00a3c7f47f61c0",
+    "outcome": "accepted",
+    "lifecycle_status": "withdrawn",
+    "ingested_at_unix_seconds": 1798762140
+  }
+}

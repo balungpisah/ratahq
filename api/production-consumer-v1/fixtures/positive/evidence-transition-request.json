@@ -1,0 +1,28 @@
+{
+  "transition": {
+    "schema_version": "ratahq-evidence-lifecycle-transition/1",
+    "content": {
+      "transition_id": "application-example:withdraw-7f3a",
+      "actor_handle": "0123456789abcdef0123456789abcdef",
+      "idempotency_key": "Wd9XyZ1aB3cD5eF7gH9iJ1",
+      "key_epoch": 1,
+      "target": {
+        "kind": "assessment",
+        "id": "application-example:assessment-7f3a"
+      },
+      "kind": "withdrawal",
+      "predecessor_digest": "sha256:cd53c3237981617c9487d03fe1e1253fbeed79c49dfb9a580b040589ae90d1b1",
+      "justification": null,
+      "successor": null,
+      "occurred_at": 1798761540,
+      "expires_at": 1798848000
+    },
+    "signature_sha256": "sha256:9ef0b0c57fdbcffecfc511aea7802eb45e9b234716c9d3441558ff1bb9a34068",
+    "content_digest": "sha256:807399b5e908f6b238a28ed6eb5d9f32a0aa66099056d7c9df00a3c7f47f61c0"
+  },
+  "signature_hex": "252e913177593b89b68c0114070ad199077190883bb59a6f08776c0bc31f39e6828def3375d09648de1d656952807395288995b260b01efd6580e0f84d679901",
+  "provenance": {
+    "channel": "consumer-declaration",
+    "observation_opportunity_id": "member-settings-withdraw"
+  }
+}

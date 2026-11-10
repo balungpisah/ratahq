@@ -121,6 +121,10 @@ def main(root: pathlib.Path) -> None:
         "subject-recovery-codes-response": "subject-recovery-codes-response.schema.json",
         "subject-recovery-attempt-request": "subject-recovery-attempt-request.schema.json",
         "subject-recovery-attempt-response": "subject-recovery-attempt-response.schema.json",
+        "evidence-record-request": "evidence-record-request.schema.json",
+        "evidence-record-response": "evidence-record-response.schema.json",
+        "evidence-transition-request": "evidence-transition-request.schema.json",
+        "evidence-transition-response": "evidence-transition-response.schema.json",
     }
 
     def max_utf8_bytes(validator: Any, maximum: int, instance: Any, schema: Any) -> Iterator[Any]:

@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:evidence-boundary-action",
+  "description": "One boundary action (`record.kind` `boundary-action`). Its envelope visibility and portability must both be `personal`.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "content",
+    "signature_sha256",
+    "content_digest"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "ratahq-boundary-action/1"
+    },
+    "content": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "boundary_action_id",
+        "envelope",
+        "target_handle",
+        "action"
+      ],
+      "properties": {
+        "boundary_action_id": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/namespacedIdentifier"
+        },
+        "envelope": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/envelope"
+        },
+        "target_handle": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/handle"
+        },
+        "action": {
+          "enum": [
+            "block",
+            "mute",
+            "allow",
+            "deny"
+          ]
+        }
+      }
+    },
+    "signature_sha256": {
+      "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/digest"
+    },
+    "content_digest": {
+      "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/digest",
+      "description": "`sha256:` of the canonical content bytes."
+    }
+  }
+}

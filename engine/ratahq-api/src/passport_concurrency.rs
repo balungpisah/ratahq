@@ -49,6 +49,8 @@ fn read_path(subject: &str) -> String {
 }
 const DEADLINE: Duration = Duration::from_secs(15);
 
+#[path = "consumer/evidence_http_tests.rs"]
+mod evidence_http_tests;
 #[path = "consumer/mutation_http_tests.rs"]
 mod mutation_http_tests;
 
@@ -79,6 +81,12 @@ struct ReadGate {
     /// Panic once the held acknowledgement is released, as a committed-then-panicking writer.
     panic_after_ack_gate: AtomicBool,
     projection_calls: AtomicU64,
+    /// Hold evidence record/transition writes behind `entered`/`release` before they reach the
+    /// inner store, counting each one that does.
+    gate_evidence_writes: AtomicBool,
+    evidence_writes: AtomicU64,
+    /// Refuse evidence record/transition writes as a backend failure.
+    fail_evidence_writes: AtomicBool,
 }
 
 impl ReadGate {
@@ -100,7 +108,24 @@ impl ReadGate {
             ack_release: Semaphore::new(0),
             panic_after_ack_gate: AtomicBool::new(false),
             projection_calls: AtomicU64::new(0),
+            gate_evidence_writes: AtomicBool::new(false),
+            evidence_writes: AtomicU64::new(0),
+            fail_evidence_writes: AtomicBool::new(false),
         }
+    }
+
+    async fn hold_evidence_write(&self) -> Result<(), StoreError> {
+        if self.gate_evidence_writes.load(Ordering::SeqCst) {
+            self.entered.add_permits(1);
+            self.release.acquire().await.unwrap().forget();
+        }
+        if self.fail_evidence_writes.load(Ordering::SeqCst) {
+            return Err(StoreError::Backend {
+                reason: "injected evidence write failure".to_owned(),
+            });
+        }
+        self.evidence_writes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 
     async fn wait_for_reads(&self, count: u32) {
@@ -387,7 +412,118 @@ impl ContributionLedgerStore for GatedStore {
     }
 }
 
-impl EvidenceV2Store for GatedStore {}
+impl EvidenceV2Store for GatedStore {
+    async fn put_evidence_record(
+        &self,
+        envelope: &ratahq_store::EvidenceRecordEnvelope,
+    ) -> Result<ratahq_store::EvidencePutOutcome, StoreError> {
+        self.gate.hold_evidence_write().await?;
+        self.inner.put_evidence_record(envelope).await
+    }
+    async fn get_evidence_record(
+        &self,
+        tenant_id: &str,
+        record_kind: &str,
+        record_id: &str,
+    ) -> Result<Option<ratahq_store::StoredEvidenceRecord>, StoreError> {
+        self.inner
+            .get_evidence_record(tenant_id, record_kind, record_id)
+            .await
+    }
+    async fn list_evidence_records(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<ratahq_store::StoredEvidenceRecord>, StoreError> {
+        self.inner.list_evidence_records(tenant_id).await
+    }
+    async fn list_evidence_record_coordinates(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<ratahq_store::StoredEvidenceRecordCoordinate>, StoreError> {
+        self.inner.list_evidence_record_coordinates(tenant_id).await
+    }
+    async fn put_evidence_transition(
+        &self,
+        envelope: &ratahq_store::EvidenceTransitionEnvelope,
+    ) -> Result<ratahq_store::EvidencePutOutcome, StoreError> {
+        self.gate.hold_evidence_write().await?;
+        self.inner.put_evidence_transition(envelope).await
+    }
+    async fn get_evidence_transition(
+        &self,
+        tenant_id: &str,
+        transition_id: &str,
+    ) -> Result<Option<ratahq_store::StoredEvidenceTransition>, StoreError> {
+        self.inner
+            .get_evidence_transition(tenant_id, transition_id)
+            .await
+    }
+    async fn list_evidence_transitions(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<ratahq_store::StoredEvidenceTransition>, StoreError> {
+        self.inner.list_evidence_transitions(tenant_id).await
+    }
+    async fn list_evidence_transition_coordinates(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<ratahq_store::StoredEvidenceTransitionCoordinate>, StoreError> {
+        self.inner
+            .list_evidence_transition_coordinates(tenant_id)
+            .await
+    }
+    async fn erase_evidence_record(
+        &self,
+        request: &ratahq_store::EvidenceErasureRequest,
+    ) -> Result<(), StoreError> {
+        self.inner.erase_evidence_record(request).await
+    }
+    async fn get_evidence_delivery(
+        &self,
+        delivery: &ratahq_store::EvidenceDeliveryKey,
+    ) -> Result<Option<String>, StoreError> {
+        self.inner.get_evidence_delivery(delivery).await
+    }
+    async fn list_evidence_deliveries(
+        &self,
+        tenant_id: &str,
+    ) -> Result<std::collections::BTreeMap<ratahq_store::EvidenceDeliveryKey, String>, StoreError>
+    {
+        self.inner.list_evidence_deliveries(tenant_id).await
+    }
+    async fn put_continuity_roster(
+        &self,
+        tenant_id: &str,
+        roster: &ratahq_store::SealedContinuityRoster,
+        expected: Option<SnapshotRevision>,
+    ) -> Result<SnapshotRevision, StoreError> {
+        self.inner
+            .put_continuity_roster(tenant_id, roster, expected)
+            .await
+    }
+    async fn get_continuity_roster(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Option<ratahq_store::StoredContinuityRoster>, StoreError> {
+        self.inner.get_continuity_roster(tenant_id).await
+    }
+    async fn tenant_journal(
+        &self,
+        tenant_id: &str,
+        after_tenant_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ratahq_store::TenantJournalRecord>, StoreError> {
+        self.inner
+            .tenant_journal(tenant_id, after_tenant_sequence, limit)
+            .await
+    }
+    async fn tenant_journal_high_water(&self, tenant_id: &str) -> Result<u64, StoreError> {
+        self.inner.tenant_journal_high_water(tenant_id).await
+    }
+    async fn tenant_journal_head(&self, tenant_id: &str) -> Result<u64, StoreError> {
+        self.inner.tenant_journal_head(tenant_id).await
+    }
+}
 
 struct Fixture {
     app: Router,

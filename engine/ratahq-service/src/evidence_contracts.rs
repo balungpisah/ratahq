@@ -1,7 +1,7 @@
 //! Contextual Passport v2 evidence object and lifecycle contracts.
 //!
-//! This module owns Phase 2 admission only. It does not persist evidence, derive reliability or
-//! stewardship, expose an API, or widen the production consumer surface. Admitted records prove
+//! This module owns Phase 2 admission only. It does not persist evidence or derive reliability
+//! or stewardship. Admitted records prove
 //! that their schema, digest, signature shape, lifecycle, visibility, portability, authority, and
 //! dependency coordinates were internally coherent at one evaluated instant. Later phases must
 //! revalidate them against authoritative persistence and identity-control state before use.
@@ -251,7 +251,8 @@ pub enum TransitionKind {
     ReEntry,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum DeliveryOutcome {
     Accepted,
     DuplicateDelivery,
@@ -270,7 +271,12 @@ pub struct EvidenceContextRef {
 /// A stable reference to one admitted evidence record, used by resolutions and lifecycle
 /// transitions so predecessor/successor lineage stays typed.
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "kebab-case", tag = "kind", content = "id")]
+#[serde(
+    rename_all = "kebab-case",
+    tag = "kind",
+    content = "id",
+    deny_unknown_fields
+)]
 pub enum EvidenceRecordRef {
     Event(EventId),
     Assessment(AssessmentId),

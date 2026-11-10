@@ -1,0 +1,34 @@
+{
+  "transition": {
+    "schema_version": "ratahq-evidence-lifecycle-transition/1",
+    "content": {
+      "transition_id": "application-example:correct-7f3a",
+      "actor_handle": "0123456789abcdef0123456789abcdef",
+      "idempotency_key": "Cr3KlM5nO7pQ9rS1tU3vW5",
+      "key_epoch": 1,
+      "target": {
+        "kind": "assessment",
+        "id": "application-example:assessment-7f3a"
+      },
+      "kind": "correction",
+      "predecessor_digest": "sha256:cd53c3237981617c9487d03fe1e1253fbeed79c49dfb9a580b040589ae90d1b1",
+      "justification": "the observation named the wrong exchange",
+      "successor": {
+        "record": {
+          "kind": "assessment",
+          "id": "application-example:assessment-4ctx"
+        },
+        "content_digest": "sha256:548e56fceb6ba189d7cd154c1a0af13de44f8cbfdb454a98ee9ebf3c10d30479"
+      },
+      "occurred_at": 1798761570,
+      "expires_at": 1798848000
+    },
+    "signature_sha256": "sha256:ed1c5265cc4e726bc2aee8efc9efa31c8e3e39a338a5bc066f79cb4460ce0603",
+    "content_digest": "sha256:a298999729ba4b39ab2c7f08500a334cced7d2d7f601b411fd339b7a86fac0ed"
+  },
+  "signature_hex": "84a53ed23ed2cc2d928f6c3e87cf972cdd4bbedcc1fdc9c86b06ec3c1074d1b57358727f0354e5864263bcb83228a065429a08166e97438e5b48ca03097d1707",
+  "provenance": {
+    "channel": "consumer-declaration",
+    "observation_opportunity_id": "member-settings-withdraw"
+  }
+}

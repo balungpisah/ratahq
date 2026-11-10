@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:evidence-assessment",
+  "description": "One assessment (`record.kind` `assessment`).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "content",
+    "signature_sha256",
+    "content_digest"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "ratahq-assessment/1"
+    },
+    "content": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "assessment_id",
+        "envelope",
+        "subject_handle",
+        "meaning",
+        "direction",
+        "upstream_fact"
+      ],
+      "properties": {
+        "assessment_id": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/namespacedIdentifier"
+        },
+        "envelope": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/envelope"
+        },
+        "subject_handle": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/handle",
+          "description": "Must differ from the envelope's actor_handle."
+        },
+        "meaning": {
+          "enum": [
+            "observation",
+            "inferred-capability",
+            "collaboration-willingness"
+          ]
+        },
+        "direction": {
+          "enum": [
+            "favorable",
+            "adverse"
+          ]
+        },
+        "upstream_fact": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/namespacedIdentifier"
+        }
+      }
+    },
+    "signature_sha256": {
+      "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/digest"
+    },
+    "content_digest": {
+      "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/digest",
+      "description": "`sha256:` of the canonical content bytes."
+    }
+  }
+}

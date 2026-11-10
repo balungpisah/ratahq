@@ -226,6 +226,11 @@ impl ContextualEvidence {
         }))
     }
 
+    /// The signer, governor, and attestation material ledger handles open with.
+    pub(crate) fn keys(&self) -> &EvidenceKeyRegistry {
+        &self.keys
+    }
+
     /// Admit every configured vocabulary pack at `now`. Stale or malformed wires drop out;
     /// anything that needs one fails precisely at the point of use.
     fn admit_packs(&self, now: u64) -> BTreeMap<(VocabularyPackId, u64), VocabularyPack> {

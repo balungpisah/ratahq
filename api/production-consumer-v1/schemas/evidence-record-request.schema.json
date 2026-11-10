@@ -1,0 +1,152 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:evidence-record-request",
+  "description": "POST /evidence/records: one signed evidence record of any of the seven kinds, signed by the submitting workload client's registered Ed25519 key.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "record",
+    "signature_hex",
+    "provenance",
+    "authority",
+    "protected_references",
+    "retention"
+  ],
+  "properties": {
+    "record": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "wire"
+          ],
+          "properties": {
+            "kind": {
+              "const": "event"
+            },
+            "wire": {
+              "$ref": "urn:ratahq:production-consumer-v1:evidence-typed-interaction-event"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "wire"
+          ],
+          "properties": {
+            "kind": {
+              "const": "assessment"
+            },
+            "wire": {
+              "$ref": "urn:ratahq:production-consumer-v1:evidence-assessment"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "wire"
+          ],
+          "properties": {
+            "kind": {
+              "const": "outcome"
+            },
+            "wire": {
+              "$ref": "urn:ratahq:production-consumer-v1:evidence-outcome"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "wire"
+          ],
+          "properties": {
+            "kind": {
+              "const": "resolution"
+            },
+            "wire": {
+              "$ref": "urn:ratahq:production-consumer-v1:evidence-resolution"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "wire"
+          ],
+          "properties": {
+            "kind": {
+              "const": "boundary-action"
+            },
+            "wire": {
+              "$ref": "urn:ratahq:production-consumer-v1:evidence-boundary-action"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "wire"
+          ],
+          "properties": {
+            "kind": {
+              "const": "safety-report"
+            },
+            "wire": {
+              "$ref": "urn:ratahq:production-consumer-v1:evidence-safety-report"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "wire"
+          ],
+          "properties": {
+            "kind": {
+              "const": "portable-claim"
+            },
+            "wire": {
+              "$ref": "urn:ratahq:production-consumer-v1:evidence-portable-claim"
+            }
+          }
+        }
+      ]
+    },
+    "signature_hex": {
+      "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/signatureHex"
+    },
+    "provenance": {
+      "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/provenance"
+    },
+    "authority": {
+      "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/authority"
+    },
+    "protected_references": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/protectedReference"
+      }
+    },
+    "retention": {
+      "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/retention"
+    }
+  }
+}

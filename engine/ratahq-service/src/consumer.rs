@@ -9,6 +9,7 @@
 mod access;
 mod adjudication;
 mod claims;
+mod evidence;
 mod grants;
 mod history;
 mod onboarding;
@@ -41,6 +42,11 @@ pub use claims::{
     MAX_LIFECYCLE_EVENTS_PER_CLAIM, StampedContributionClaim, SubmitLifecycleEventCommand,
     SubmitTypedClaimCommand, TestimonyVantage, TypedClaimResult,
     UnstampedContributionClaimEnvelope, UnstampedTypedClaim,
+};
+pub(crate) use evidence::{EvidenceRecordPlan, EvidenceTransitionPlan};
+pub use evidence::{
+    EvidenceRecordRequest, EvidenceTransitionRequest, SubmittedEvidenceRecord,
+    SubmittedProtectedReference, SubmittedProvenance,
 };
 pub use grants::{
     NarrowOwnerPresentationGrantCommand, OwnerPresentationGrantNarrowedResult,

@@ -1,0 +1,53 @@
+{
+  "record": {
+    "kind": "portable-claim",
+    "wire": {
+      "schema_version": "ratahq-portable-claim/1",
+      "content": {
+        "portable_claim_id": "application-example:claim-3d18",
+        "envelope": {
+          "tenant_id": "tenant-example",
+          "application_id": "application-example",
+          "actor_handle": "00112233445566778899aabbccddeeff",
+          "idempotency_key": "Pc5DeF7gH9iJ1kL3mN5oP7",
+          "key_epoch": 1,
+          "contexts": [
+            {
+              "context_id": "moderation-context",
+              "vocabulary_pack_id": "community-vocabulary",
+              "vocabulary_pack_version": 1
+            }
+          ],
+          "visibility": "purpose-bound-recipient",
+          "portability": "portable-passport-evidence",
+          "occurred_at": 1798761000,
+          "expires_at": 1830297600
+        },
+        "subject_handle": "fedcba9876543210fedcba9876543210",
+        "purpose": "moderation",
+        "meaning": "direct-observation",
+        "registered_meaning_id": null
+      },
+      "signature_sha256": "sha256:d637c52b111a0970c6a984e1bc42e9fcb57047652d24d71fb35c408c576ea5b8",
+      "content_digest": "sha256:675ce6a9a2f7bdfb0c6aee720976bec8f26e62406a33f3832d148ed25081e5b3"
+    }
+  },
+  "signature_hex": "7b93266cedc8d93f90993924281c717963399cc47d74dc54c714520de2ee7fbdeaa15cff4ea6006d55cdf6a7277e496e83721ab3cdac57c0d0fc92fbd8425201",
+  "provenance": {
+    "channel": "direct-observation",
+    "observation_opportunity_id": "room-42-session-7"
+  },
+  "authority": {
+    "purposes": [
+      "moderation"
+    ],
+    "conflicts": [],
+    "independence_dependencies": []
+  },
+  "protected_references": [
+    {
+      "content_sha256": "sha256:61ef1e6c90767b32650f98bd4b527a603491efca37bcf2b517826ce23e2d7b32"
+    }
+  ],
+  "retention": "retained-until-expiry"
+}

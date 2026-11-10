@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:evidence-safety-report",
+  "description": "One safety report (`record.kind` `safety-report`). Its envelope visibility and portability must both be `restricted-safety`.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "content",
+    "signature_sha256",
+    "content_digest"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "ratahq-safety-report/1"
+    },
+    "content": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "safety_report_id",
+        "envelope",
+        "subject_handle",
+        "justification",
+        "corroborations"
+      ],
+      "properties": {
+        "safety_report_id": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/namespacedIdentifier"
+        },
+        "envelope": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/envelope"
+        },
+        "subject_handle": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/handle"
+        },
+        "justification": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S",
+          "x-maxUtf8Bytes": 1024,
+          "description": "Nonblank; at most 1024 bytes once trimmed."
+        },
+        "corroborations": {
+          "type": "array",
+          "maxItems": 4,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "source_handle",
+              "evidence_sha256"
+            ],
+            "properties": {
+              "source_handle": {
+                "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/handle"
+              },
+              "evidence_sha256": {
+                "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/digest"
+              }
+            }
+          },
+          "description": "Distinct sources, none equal to the reporting actor; signed in the order given."
+        }
+      }
+    },
+    "signature_sha256": {
+      "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/digest"
+    },
+    "content_digest": {
+      "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/digest",
+      "description": "`sha256:` of the canonical content bytes."
+    }
+  }
+}

@@ -141,6 +141,16 @@
 		reverse_proxy ratahq:8791
 	}
 
+	# Platform evidence intake: workload-authenticated (submission scope) writes into the
+	# tenant's evidence ledger. These two routes are the only public HTTP reach into the ledger.
+	@evidence_intake {
+		method POST
+		path /api/v1/evidence/records /api/v1/evidence/transitions
+	}
+	handle @evidence_intake {
+		reverse_proxy ratahq:8791
+	}
+
 	# First-binding invitations: the application's own workload credential (owner decision 1).
 	@membership_invitation {
 		method POST

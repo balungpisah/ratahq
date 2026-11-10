@@ -1,0 +1,68 @@
+{
+  "record": {
+    "kind": "assessment",
+    "wire": {
+      "schema_version": "ratahq-assessment/1",
+      "content": {
+        "assessment_id": "application-example:assessment-4ctx",
+        "envelope": {
+          "tenant_id": "tenant-example",
+          "application_id": "application-example",
+          "actor_handle": "0123456789abcdef0123456789abcdef",
+          "idempotency_key": "Bd6EfG8hI0jK2lM4nO6pQ8",
+          "key_epoch": 1,
+          "contexts": [
+            {
+              "context_id": "context-a",
+              "vocabulary_pack_id": "community-vocabulary",
+              "vocabulary_pack_version": 1
+            },
+            {
+              "context_id": "context-b",
+              "vocabulary_pack_id": "community-vocabulary",
+              "vocabulary_pack_version": 1
+            },
+            {
+              "context_id": "context-c",
+              "vocabulary_pack_id": "community-vocabulary",
+              "vocabulary_pack_version": 1
+            },
+            {
+              "context_id": "context-d",
+              "vocabulary_pack_id": "community-vocabulary",
+              "vocabulary_pack_version": 1
+            }
+          ],
+          "visibility": "purpose-bound-recipient",
+          "portability": "portable-passport-evidence",
+          "occurred_at": 1798761000,
+          "expires_at": 1830297600
+        },
+        "subject_handle": "fedcba9876543210fedcba9876543210",
+        "meaning": "collaboration-willingness",
+        "direction": "adverse",
+        "upstream_fact": "application-example:exchange-43"
+      },
+      "signature_sha256": "sha256:5260581abf8dc951dfb7b981de3fb94d34f16453d5462a7184d1a948e1ec13b9",
+      "content_digest": "sha256:b5ff4e35487ed1811732cde7021506729d5302f5f697627fbea50b1964d4d705"
+    }
+  },
+  "signature_hex": "d9a1fbfd757bb24a1a808cb1b751db3eeffd2539606d352afcb74ce6fff32f4bc7050044710143859ade309b18296a34a68bf57341e9669bedea1f2657faae02",
+  "provenance": {
+    "channel": "direct-observation",
+    "observation_opportunity_id": "room-42-session-7"
+  },
+  "authority": {
+    "purposes": [
+      "moderation"
+    ],
+    "conflicts": [],
+    "independence_dependencies": []
+  },
+  "protected_references": [
+    {
+      "content_sha256": "sha256:61ef1e6c90767b32650f98bd4b527a603491efca37bcf2b517826ce23e2d7b32"
+    }
+  ],
+  "retention": "retained-until-expiry"
+}

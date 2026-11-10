@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:evidence-resolution",
+  "description": "One resolution (`record.kind` `resolution`). Its assessment and outcome must be Active records this application stored, and its actor must differ from both of theirs.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "content",
+    "signature_sha256",
+    "content_digest"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "ratahq-resolution/1"
+    },
+    "content": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "resolution_id",
+        "envelope",
+        "assessment_id",
+        "outcome_id",
+        "bearing",
+        "finding_justification"
+      ],
+      "properties": {
+        "resolution_id": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/namespacedIdentifier"
+        },
+        "envelope": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/envelope"
+        },
+        "assessment_id": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/namespacedIdentifier"
+        },
+        "outcome_id": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/namespacedIdentifier"
+        },
+        "bearing": {
+          "enum": [
+            "corroborates",
+            "contradicts",
+            "inconclusive"
+          ]
+        },
+        "finding_justification": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S",
+          "x-maxUtf8Bytes": 1024,
+          "description": "Nonblank; at most 1024 bytes once trimmed."
+        }
+      }
+    },
+    "signature_sha256": {
+      "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/digest"
+    },
+    "content_digest": {
+      "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/digest",
+      "description": "`sha256:` of the canonical content bytes."
+    }
+  }
+}

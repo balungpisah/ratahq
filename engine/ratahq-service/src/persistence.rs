@@ -125,6 +125,7 @@ use ratahq_tenancy::{
     domain::{AttemptId, UnixSeconds},
 };
 
+pub mod evidence;
 pub mod registration_status;
 pub mod subject;
 
@@ -250,6 +251,7 @@ pub struct PersistedService<S: Store> {
     genesis_approval: Option<LocalGenesisApproval>,
     health: PersistenceHealth,
     reads: ReadAuthorityHandle<S>,
+    evidence: Arc<crate::evidence_intake::EvidenceIntake<S>>,
     /// Test-only: stage every command through the original checkpoint path, as the reference
     /// the staging oracle compares the checkpoint-reusing path against.
     #[cfg(test)]
@@ -271,6 +273,7 @@ pub struct ReadAuthority<S: Store> {
     revision: Option<SnapshotRevision>,
     health: PersistenceHealth,
     projection_fetches: Arc<ProjectionFetchCoalescer>,
+    evidence: Arc<crate::evidence_intake::EvidenceIntake<S>>,
 }
 
 /// The publication, exact selection, rendered subject and decode eligibility one flight covers.
@@ -2407,6 +2410,22 @@ impl<S: Store> std::fmt::Debug for PersistedService<S> {
     }
 }
 
+/// The evidence intake for one started service: the governed catalog's keys and the system
+/// ingestion clock.
+fn evidence_intake<S: Store>(
+    service: &RataHqService,
+    store: &Arc<S>,
+) -> crate::evidence_intake::EvidenceIntake<S> {
+    crate::evidence_intake::EvidenceIntake::new(
+        Arc::clone(store),
+        service
+            .core
+            .contextual_evidence()
+            .map(|catalog| catalog.keys().clone()),
+        crate::evidence_persistence::system_evidence_clock(),
+    )
+}
+
 impl<S: Store> PersistedService<S> {
     /// Start a service, restoring its complete sealed state if one was written before.
     ///
@@ -2442,6 +2461,7 @@ impl<S: Store> PersistedService<S> {
                 .then_some(sealed);
             let store = Arc::new(store);
             let health = PersistenceHealth::new();
+            let evidence = Arc::new(evidence_intake(&service, &store));
             let reads = ReadAuthorityHandle::new(Arc::new(ReadAuthority {
                 core: service.core.clone(),
                 store: Arc::clone(&store),
@@ -2449,6 +2469,7 @@ impl<S: Store> PersistedService<S> {
                 revision: Some(stored.revision),
                 health: health.clone(),
                 projection_fetches: Arc::new(ProjectionFetchCoalescer::default()),
+                evidence: Arc::clone(&evidence),
             }));
             return Ok(Self {
                 service,
@@ -2459,6 +2480,7 @@ impl<S: Store> PersistedService<S> {
                 genesis_approval,
                 health,
                 reads,
+                evidence,
                 #[cfg(test)]
                 reference_staging: false,
             });
@@ -2476,6 +2498,7 @@ impl<S: Store> PersistedService<S> {
         let service = RataHqService::start(config)?;
         let store = Arc::new(store);
         let health = PersistenceHealth::new();
+        let evidence = Arc::new(evidence_intake(&service, &store));
         let reads = ReadAuthorityHandle::new(Arc::new(ReadAuthority {
             core: service.core.clone(),
             store: Arc::clone(&store),
@@ -2483,6 +2506,7 @@ impl<S: Store> PersistedService<S> {
             revision: None,
             health: health.clone(),
             projection_fetches: Arc::new(ProjectionFetchCoalescer::default()),
+            evidence: Arc::clone(&evidence),
         }));
 
         Ok(Self {
@@ -2494,6 +2518,7 @@ impl<S: Store> PersistedService<S> {
             genesis_approval,
             health,
             reads,
+            evidence,
             #[cfg(test)]
             reference_staging: false,
         })
@@ -2509,6 +2534,27 @@ impl<S: Store> PersistedService<S> {
         self.reads.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn evidence_intake(&self) -> Arc<crate::evidence_intake::EvidenceIntake<S>> {
+        Arc::clone(&self.evidence)
+    }
+
+    /// Replace the ingestion clock every evidence ledger handle stamps from. Handles opened
+    /// under the previous clock are dropped; the next submission reopens from durable truth.
+    pub fn set_evidence_clock(&mut self, clock: crate::evidence_persistence::EvidenceClock) {
+        let keys = self
+            .service
+            .core
+            .contextual_evidence()
+            .map(|catalog| catalog.keys().clone());
+        self.evidence = Arc::new(crate::evidence_intake::EvidenceIntake::new(
+            Arc::clone(&self.store),
+            keys,
+            clock,
+        ));
+        self.publish_read_authority();
+    }
+
     fn publish_read_authority(&self) {
         let next = Arc::new(ReadAuthority {
             core: self.service.core.clone(),
@@ -2517,6 +2563,7 @@ impl<S: Store> PersistedService<S> {
             revision: self.revision,
             health: self.health.clone(),
             projection_fetches: Arc::new(ProjectionFetchCoalescer::default()),
+            evidence: Arc::clone(&self.evidence),
         });
         let previous = {
             let mut publication = self.reads.publication_mut();

@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:evidence-transition-response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "result"
+  ],
+  "properties": {
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "transition_id",
+        "record",
+        "content_digest",
+        "outcome",
+        "lifecycle_status",
+        "ingested_at_unix_seconds"
+      ],
+      "properties": {
+        "transition_id": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/namespacedIdentifier"
+        },
+        "record": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/recordRef"
+        },
+        "content_digest": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/digest"
+        },
+        "outcome": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/deliveryOutcome"
+        },
+        "lifecycle_status": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/lifecycleStatus"
+        },
+        "ingested_at_unix_seconds": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/unsigned64",
+          "description": "Ledger-stamped ingestion time of the stored transition; a duplicate delivery answers the original stamp."
+        }
+      }
+    }
+  }
+}

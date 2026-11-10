@@ -1,0 +1,116 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:evidence-lifecycle-transition",
+  "description": "One lifecycle transition. Correction requires a stored successor; every other kind forbids one. `justification` and `successor` may be omitted and are signed as `null` when absent.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "content",
+    "signature_sha256",
+    "content_digest"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "ratahq-evidence-lifecycle-transition/1"
+    },
+    "content": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "transition_id",
+        "actor_handle",
+        "idempotency_key",
+        "key_epoch",
+        "target",
+        "kind",
+        "predecessor_digest",
+        "occurred_at",
+        "expires_at"
+      ],
+      "properties": {
+        "transition_id": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/namespacedIdentifier"
+        },
+        "actor_handle": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/handle"
+        },
+        "idempotency_key": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/deliveryKey"
+        },
+        "key_epoch": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/unsigned64"
+        },
+        "target": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/recordRef",
+          "description": "A record this application stored; its id is in the application's namespace."
+        },
+        "kind": {
+          "enum": [
+            "correction",
+            "withdrawal",
+            "dispute",
+            "appeal",
+            "revocation",
+            "erasure",
+            "re-entry"
+          ]
+        },
+        "predecessor_digest": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/digest",
+          "description": "The target record's content digest."
+        },
+        "justification": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "\\S",
+              "x-maxUtf8Bytes": 1024,
+              "description": "Nonblank; at most 1024 bytes once trimmed."
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "successor": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "record",
+                "content_digest"
+              ],
+              "properties": {
+                "record": {
+                  "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/recordRef"
+                },
+                "content_digest": {
+                  "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/digest"
+                }
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "occurred_at": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/unsigned64"
+        },
+        "expires_at": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/unsigned64"
+        }
+      }
+    },
+    "signature_sha256": {
+      "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/digest"
+    },
+    "content_digest": {
+      "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/digest",
+      "description": "`sha256:` of the canonical content bytes."
+    }
+  }
+}

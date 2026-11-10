@@ -90,6 +90,18 @@ pub struct BusinessHistoryDetailResponse {
     pub detail: ratahq_store::BusinessEventSummary,
 }
 
+/// `POST /api/v1/evidence/records` answer.
+#[derive(Clone, Debug, Serialize)]
+pub struct EvidenceRecordResponse {
+    pub result: ratahq_service::EvidenceRecordReceipt,
+}
+
+/// `POST /api/v1/evidence/transitions` answer.
+#[derive(Clone, Debug, Serialize)]
+pub struct EvidenceTransitionResponse {
+    pub result: ratahq_service::EvidenceTransitionReceipt,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientInventoryResponse {

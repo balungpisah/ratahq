@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:evidence-transition-request",
+  "description": "POST /evidence/transitions: one signed lifecycle transition of a record this application stored.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "transition",
+    "signature_hex",
+    "provenance"
+  ],
+  "properties": {
+    "transition": {
+      "$ref": "urn:ratahq:production-consumer-v1:evidence-lifecycle-transition"
+    },
+    "signature_hex": {
+      "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/signatureHex"
+    },
+    "provenance": {
+      "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/provenance"
+    }
+  }
+}

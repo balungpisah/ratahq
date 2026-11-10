@@ -11,8 +11,8 @@
 //!
 //! | Command | Action |
 //! | --- | --- |
-//! | `ratahq-api evidence admit --file bundle.json` | Admit a signed Phase 2 evidence bundle through `DurableEvidenceLedger::admit`. |
-//! | `ratahq-api evidence transition --file transitions.json` | Submit signed lifecycle transitions (including erasure) through `DurableEvidenceLedger::submit_transition`. |
+//! | `ratahq-api evidence admit --file bundle.json` | Admit a signed Phase 2 evidence bundle through `EvidenceIntake::admit_record`, the path the public evidence routes use, under the configured trusted signers. |
+//! | `ratahq-api evidence transition --file transitions.json` | Submit signed lifecycle transitions (including erasure) through `EvidenceIntake::submit_transition`, the path the public evidence routes use. |
 //! | `ratahq-api evidence retention --file query.json` | Read one record's retention/erasure disposition. |
 //! | `ratahq-api grouping sign --file content.json` | Sign a `RoomInfluenceGroupingContent` under the tenant's custody governor seed and emit the POST-ready wire (the request body's `grouping` field). |
 //! | `ratahq-api roster publish --file roster.json` | Resolve a roster's entries through the live identity register (tenant-checked), sign under custody, publish durably. |
@@ -30,10 +30,10 @@ use ratahq_engine::SubjectId;
 use ratahq_service::{
     CANONICAL_CONTINUITY_ROSTER_SCHEMA, CanonicalContinuityRosterContent,
     CanonicalContinuityRosterWire, ContinuityEntry, ControlGroupId, DeliveryOutcome,
-    DurableEvidenceLedger, EvidenceKeyRegistry, EvidenceProvenance, EvidenceRecordRef,
-    EvidenceRetentionPolicy, EvidenceSubmission, EvidenceWire, MAX_CONTINUITY_ENTRIES,
-    MAX_GROUP_IDENTIFIER_BYTES, MAX_ROOM_PARTICIPANTS, MembershipHandle, PersistedRecord,
-    ProtectedContentReference, RecordAuthorityDeclaration, RoomInfluenceGrouping,
+    DurableEvidenceLedger, EvidenceIntake, EvidenceKeyRegistry, EvidenceProvenance,
+    EvidenceRecordRef, EvidenceRecordSubmission, EvidenceRetentionPolicy, EvidenceSigner,
+    MAX_CONTINUITY_ENTRIES, MAX_GROUP_IDENTIFIER_BYTES, MAX_ROOM_PARTICIPANTS, MembershipHandle,
+    PersistedRecord, ProtectedContentReference, RecordAuthorityDeclaration, RoomInfluenceGrouping,
     RoomInfluenceGroupingContent, TransitionSubmission, publish_continuity_roster,
 };
 use ratahq_store::EvidenceV2Store;
@@ -314,22 +314,10 @@ async fn evidence_admit(runtime: LoadedRuntime, path: &Path) -> Result<(), Strin
     if bundle.records.is_empty() || bundle.records.len() > MAX_BUNDLE_RECORDS {
         return Err("evidence bundle record count is out of bounds".to_owned());
     }
-    let keys = evidence_key_registry(
-        &runtime.service_config.custody.evidence,
-        &runtime.service_config.contextual_evidence,
-        true,
-    )?;
-    let tenant = ratahq_tenancy::domain::TenantId::new(bundle.tenant_id.clone())
-        .map_err(|_| "evidence bundle tenant id is invalid".to_owned())?;
-    let store = connect_checked_store(&runtime.database_url).await?;
-    let mut ledger =
-        DurableEvidenceLedger::open(store, keys, tenant, ratahq_service::system_evidence_clock())
-            .await
-            .map_err(|_| "evidence ledger open refused".to_owned())?;
-
+    let (intake, tenant) = operator_evidence_intake(&runtime, &bundle.tenant_id, "bundle").await?;
     let mut rows = Vec::with_capacity(bundle.records.len());
     for (index, record) in bundle.records.into_iter().enumerate() {
-        let (outcome, reference) = admit_record(&mut ledger, record)
+        let (outcome, reference) = admit_bundle_record(&intake, &tenant, record)
             .await
             .map_err(|detail| format!("evidence bundle record {index}: {detail}"))?;
         rows.push(serde_json::json!({
@@ -344,137 +332,69 @@ async fn evidence_admit(runtime: LoadedRuntime, path: &Path) -> Result<(), Strin
     }))
 }
 
-/// Dispatch one bundle record onto the typed `admit` entry point. The wire's record ref is
-/// read before the wire moves into the submission, because `PersistedRecord::record_ref` is
-/// crate-private while `EvidenceWire::record_ref` is the public surface for the same fact.
-async fn admit_record<S: EvidenceV2Store>(
-    ledger: &mut DurableEvidenceLedger<S>,
+/// Submit one bundle record through the shared intake as a trusted operator signer.
+async fn admit_bundle_record<S: EvidenceV2Store>(
+    intake: &EvidenceIntake<S>,
+    tenant: &ratahq_tenancy::domain::TenantId,
     record: EvidenceBundleRecord,
 ) -> Result<(&'static str, Value), String> {
-    let EvidenceBundleRecord {
-        signature_hex,
-        provenance,
-        authority,
-        protected_references,
-        retention,
-        record,
-    } = record;
-    match record {
-        PersistedRecord::Event { wire } => {
-            admit_one(
-                ledger,
-                wire,
-                signature_hex,
-                provenance,
-                authority,
-                protected_references,
-                retention,
-            )
-            .await
-        }
-        PersistedRecord::Assessment { wire } => {
-            admit_one(
-                ledger,
-                wire,
-                signature_hex,
-                provenance,
-                authority,
-                protected_references,
-                retention,
-            )
-            .await
-        }
-        PersistedRecord::Outcome { wire } => {
-            admit_one(
-                ledger,
-                wire,
-                signature_hex,
-                provenance,
-                authority,
-                protected_references,
-                retention,
-            )
-            .await
-        }
-        PersistedRecord::Resolution { wire } => {
-            admit_one(
-                ledger,
-                wire,
-                signature_hex,
-                provenance,
-                authority,
-                protected_references,
-                retention,
-            )
-            .await
-        }
-        PersistedRecord::BoundaryAction { wire } => {
-            admit_one(
-                ledger,
-                wire,
-                signature_hex,
-                provenance,
-                authority,
-                protected_references,
-                retention,
-            )
-            .await
-        }
-        PersistedRecord::SafetyReport { wire } => {
-            admit_one(
-                ledger,
-                wire,
-                signature_hex,
-                provenance,
-                authority,
-                protected_references,
-                retention,
-            )
-            .await
-        }
-        PersistedRecord::PortableClaim { wire } => {
-            admit_one(
-                ledger,
-                wire,
-                signature_hex,
-                provenance,
-                authority,
-                protected_references,
-                retention,
-            )
-            .await
-        }
-    }
-}
-
-async fn admit_one<S: EvidenceV2Store, W: EvidenceWire>(
-    ledger: &mut DurableEvidenceLedger<S>,
-    wire: W,
-    signature_hex: String,
-    provenance: EvidenceProvenance,
-    authority: RecordAuthorityDeclaration,
-    protected_references: Vec<ProtectedContentReference>,
-    retention: EvidenceRetentionPolicy,
-) -> Result<(&'static str, Value), String> {
-    let reference = wire.record_ref();
-    let outcome = ledger
-        .admit(EvidenceSubmission {
-            wire,
-            signature_hex,
-            provenance,
-            authority,
-            protected_references,
-            retention,
-        })
+    let receipt = intake
+        .admit_record(
+            tenant,
+            EvidenceRecordSubmission {
+                record: record.record,
+                signature_hex: record.signature_hex,
+                provenance: record.provenance,
+                authority: record.authority,
+                protected_references: record.protected_references,
+                retention: record.retention,
+            },
+            &EvidenceSigner::TrustedActor,
+        )
         .await
         .map_err(|error| format!("{error}"))?;
-    let token = match outcome {
+    let outcome = match receipt.outcome {
         DeliveryOutcome::Accepted => "accepted",
         DeliveryOutcome::DuplicateDelivery => "duplicate-delivery",
     };
-    let reference = serde_json::to_value(&reference)
+    let reference = serde_json::to_value(&receipt.record)
         .map_err(|_| "record reference does not encode".to_owned())?;
-    Ok((token, reference))
+    Ok((outcome, reference))
+}
+
+/// The served intake path for one operator invocation: the same [`EvidenceIntake`] the
+/// public evidence routes submit through, keyed by the custody and catalog this process loaded
+/// and stamping from the system clock. The tenant's ledger is opened before any submission so
+/// an unopenable ledger refuses with one message.
+async fn operator_evidence_intake(
+    runtime: &LoadedRuntime,
+    tenant_id: &str,
+    input: &str,
+) -> Result<
+    (
+        EvidenceIntake<PostgresStore>,
+        ratahq_tenancy::domain::TenantId,
+    ),
+    String,
+> {
+    let keys = evidence_key_registry(
+        &runtime.service_config.custody.evidence,
+        &runtime.service_config.contextual_evidence,
+        true,
+    )?;
+    let tenant = ratahq_tenancy::domain::TenantId::new(tenant_id.to_owned())
+        .map_err(|_| format!("evidence {input} tenant id is invalid"))?;
+    let store = connect_checked_store(&runtime.database_url).await?;
+    let intake = EvidenceIntake::new(
+        std::sync::Arc::new(store),
+        Some(keys),
+        ratahq_service::system_evidence_clock(),
+    );
+    intake
+        .prepare_tenant(&tenant)
+        .await
+        .map_err(|_| "evidence ledger open refused".to_owned())?;
+    Ok((intake, tenant))
 }
 
 /// One transition bundle file: signed lifecycle transitions for one tenant partition.
@@ -499,34 +419,26 @@ async fn evidence_transition(runtime: LoadedRuntime, path: &Path) -> Result<(), 
     if bundle.transitions.is_empty() || bundle.transitions.len() > MAX_BUNDLE_TRANSITIONS {
         return Err("evidence transition count is out of bounds".to_owned());
     }
-    let keys = evidence_key_registry(
-        &runtime.service_config.custody.evidence,
-        &runtime.service_config.contextual_evidence,
-        true,
-    )?;
-    let tenant = ratahq_tenancy::domain::TenantId::new(bundle.tenant_id.clone())
-        .map_err(|_| "evidence transition tenant id is invalid".to_owned())?;
-    let store = connect_checked_store(&runtime.database_url).await?;
-    let mut ledger =
-        DurableEvidenceLedger::open(store, keys, tenant, ratahq_service::system_evidence_clock())
-            .await
-            .map_err(|_| "evidence ledger open refused".to_owned())?;
-
+    let (intake, tenant) =
+        operator_evidence_intake(&runtime, &bundle.tenant_id, "transition").await?;
     let mut rows = Vec::with_capacity(bundle.transitions.len());
     for (index, entry) in bundle.transitions.into_iter().enumerate() {
-        let transition_id = entry.wire.content.transition_id.as_str().to_owned();
-        let status = ledger
-            .submit_transition(TransitionSubmission {
-                wire: entry.wire,
-                signature_hex: entry.signature_hex,
-                provenance: entry.provenance,
-            })
+        let receipt = intake
+            .submit_transition(
+                &tenant,
+                TransitionSubmission {
+                    wire: entry.wire,
+                    signature_hex: entry.signature_hex,
+                    provenance: entry.provenance,
+                },
+                &EvidenceSigner::TrustedActor,
+            )
             .await
             .map_err(|error| format!("evidence transition {index}: {error}"))?;
         rows.push(serde_json::json!({
             "index": index,
-            "transition_id": transition_id,
-            "status": status,
+            "transition_id": receipt.transition_id.as_str(),
+            "status": receipt.lifecycle_status,
         }));
     }
     print_receipt(serde_json::json!({
@@ -964,13 +876,18 @@ mod tests {
         std::sync::Arc::new(|| 1_800_000_000)
     }
 
-    async fn ledger(signing: &SigningKey) -> DurableEvidenceLedger<InMemoryStore> {
-        let store = InMemoryStore::new();
-        let keys = registry(signing);
-        let tenant = ratahq_tenancy::domain::TenantId::new(TENANT).unwrap();
-        DurableEvidenceLedger::open(store, keys, tenant, clock())
-            .await
-            .unwrap()
+    fn tenant() -> ratahq_tenancy::domain::TenantId {
+        ratahq_tenancy::domain::TenantId::new(TENANT).unwrap()
+    }
+
+    async fn intake(signing: &SigningKey) -> EvidenceIntake<InMemoryStore> {
+        let intake = EvidenceIntake::new(
+            std::sync::Arc::new(InMemoryStore::new()),
+            Some(registry(signing)),
+            clock(),
+        );
+        intake.prepare_tenant(&tenant()).await.unwrap();
+        intake
     }
 
     /// One signed event record inside a full bundle JSON, returned with the signature so the
@@ -1035,11 +952,13 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn admit_accepts_signed_record_and_reports_ref() {
         let signing = signer();
-        let mut ledger = ledger(&signing).await;
+        let intake = intake(&signing).await;
         let (bundle, _) = bundle_json(&signing);
         let file: EvidenceBundleFile = serde_json::from_value(bundle).unwrap();
         let record = file.records.into_iter().next().unwrap();
-        let (outcome, reference) = admit_record(&mut ledger, record).await.unwrap();
+        let (outcome, reference) = admit_bundle_record(&intake, &tenant(), record)
+            .await
+            .unwrap();
         assert_eq!(outcome, "accepted");
         assert_eq!(reference["kind"], json!("event"));
         assert_eq!(reference["id"], json!("evt-01"));
@@ -1048,7 +967,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn admit_refuses_record_for_foreign_tenant() {
         let signing = signer();
-        let mut ledger = ledger(&signing).await;
+        let intake = intake(&signing).await;
         let (mut bundle, _) = bundle_json(&signing);
         bundle["records"][0]["record"]["wire"]["content"]["envelope"]["tenant_id"] =
             json!("tenant-beta");
@@ -1066,23 +985,31 @@ mod tests {
         bundle["records"][0]["signature_hex"] = json!(crate::hex::encode(&signature));
         let file: EvidenceBundleFile = serde_json::from_value(bundle).unwrap();
         let record = file.records.into_iter().next().unwrap();
-        assert!(admit_record(&mut ledger, record).await.is_err());
+        assert!(
+            admit_bundle_record(&intake, &tenant(), record)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn admit_is_idempotent_on_redelivery() {
         let signing = signer();
-        let mut ledger = ledger(&signing).await;
+        let intake = intake(&signing).await;
         let (bundle, _) = bundle_json(&signing);
         let file: EvidenceBundleFile = serde_json::from_value(bundle).unwrap();
         for record in file.records.into_iter() {
-            let (outcome, _) = admit_record(&mut ledger, record).await.unwrap();
+            let (outcome, _) = admit_bundle_record(&intake, &tenant(), record)
+                .await
+                .unwrap();
             assert_eq!(outcome, "accepted");
         }
         let (bundle, _) = bundle_json(&signing);
         let file: EvidenceBundleFile = serde_json::from_value(bundle).unwrap();
         for record in file.records.into_iter() {
-            let (outcome, _) = admit_record(&mut ledger, record).await.unwrap();
+            let (outcome, _) = admit_bundle_record(&intake, &tenant(), record)
+                .await
+                .unwrap();
             assert_eq!(outcome, "duplicate-delivery");
         }
     }

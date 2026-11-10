@@ -1,0 +1,57 @@
+{
+  "record": {
+    "kind": "safety-report",
+    "wire": {
+      "schema_version": "ratahq-safety-report/1",
+      "content": {
+        "safety_report_id": "application-example:safety-77c2",
+        "envelope": {
+          "tenant_id": "tenant-example",
+          "application_id": "application-example",
+          "actor_handle": "0123456789abcdef0123456789abcdef",
+          "idempotency_key": "Sf2QrS4tU6vW8xY0zA2bC4",
+          "key_epoch": 1,
+          "contexts": [
+            {
+              "context_id": "moderation-context",
+              "vocabulary_pack_id": "community-vocabulary",
+              "vocabulary_pack_version": 1
+            }
+          ],
+          "visibility": "restricted-safety",
+          "portability": "restricted-safety",
+          "occurred_at": 1798761000,
+          "expires_at": 1830297600
+        },
+        "subject_handle": "fedcba9876543210fedcba9876543210",
+        "justification": "repeated unwanted contact after a block",
+        "corroborations": [
+          {
+            "source_handle": "00112233445566778899aabbccddeeff",
+            "evidence_sha256": "sha256:b1c8b87f92cf0f4446206ffeb3c4d4eaba15fd89eaae4e132e66a1dc87beff31"
+          }
+        ]
+      },
+      "signature_sha256": "sha256:1a37c17da77f89ec4db67df228052f3ab53d9f1ea42b2a289debebaee7217f4c",
+      "content_digest": "sha256:86e3cb68ef1c0633c523390bec9a4fcc9d7abfa472ab209280769cb1d08de68d"
+    }
+  },
+  "signature_hex": "845d2381c8a6c4e1363d9284af91a3271738aed52507ffff28f710622f6d8f5a30fd502c383713182e7d87ec8f18c680c38b8b5c62dfdf871e01e1478e5a120e",
+  "provenance": {
+    "channel": "direct-observation",
+    "observation_opportunity_id": "room-42-session-7"
+  },
+  "authority": {
+    "purposes": [
+      "moderation"
+    ],
+    "conflicts": [],
+    "independence_dependencies": []
+  },
+  "protected_references": [
+    {
+      "content_sha256": "sha256:61ef1e6c90767b32650f98bd4b527a603491efca37bcf2b517826ce23e2d7b32"
+    }
+  ],
+  "retention": "erasure-obligated"
+}

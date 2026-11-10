@@ -94,11 +94,19 @@
   "subject-confirmation-required",
   "subject-recovery-quarantine-active",
   "subject-recovery-contested",
-  "identity-recovery-adjudicator-conflict"
+  "identity-recovery-adjudicator-conflict",
+  "evidence-record-invalid",
+  "evidence-signature-refused",
+  "evidence-scope-refused",
+  "evidence-record-not-found",
+  "evidence-record-conflict",
+  "evidence-transition-forbidden",
+  "evidence-unavailable"
  ],
  "collapsed_non_enumerating_codes": [
   "invalid-client",
   "invalid-token",
-  "operation-not-found"
+  "operation-not-found",
+  "evidence-record-not-found"
  ]
 }

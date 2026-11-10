@@ -1,0 +1,264 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:evidence-common",
+  "description": "Shared shapes of the evidence intake routes. Every `content` object is signed over its canonical bytes: compact JSON (no insignificant whitespace) with members in the order of each object's `properties`, set-valued arrays (`contexts`) sorted ascending and unique, absent optional members written as `null`.",
+  "$defs": {
+    "identifier": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$",
+      "description": "Evidence identifier grammar: 1..128 bytes of ASCII alphanumeric, `-`, `_`, `.`, `:`."
+    },
+    "namespacedIdentifier": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?:[A-Za-z0-9._:-]+$",
+      "description": "An identifier inside the submitting application's namespace: `<application_id>:<local part>`. The service refuses any other prefix with `evidence-scope-refused`."
+    },
+    "handle": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$",
+      "description": "Application-scoped membership handle. An acting handle must be an Active membership of the submitting application."
+    },
+    "unsigned64": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615
+    },
+    "digest": {
+      "$ref": "urn:ratahq:production-consumer-v1:common#/$defs/digest"
+    },
+    "signatureHex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{128}$",
+      "description": "The Ed25519 signature over the wire's canonical content bytes, 64 bytes as lowercase hex. Its `sha256:` digest is the wire's `signature_sha256`."
+    },
+    "deliveryKey": {
+      "type": "string",
+      "minLength": 22,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "description": "The signed delivery key. It must equal the request's `Idempotency-Key` header exactly."
+    },
+    "visibility": {
+      "enum": [
+        "application-local",
+        "personal",
+        "purpose-bound-recipient",
+        "restricted-safety"
+      ]
+    },
+    "portability": {
+      "enum": [
+        "application-local",
+        "portable-passport-evidence",
+        "personal",
+        "restricted-safety"
+      ]
+    },
+    "contextRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "context_id",
+        "vocabulary_pack_id",
+        "vocabulary_pack_version"
+      ],
+      "properties": {
+        "context_id": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/identifier"
+        },
+        "vocabulary_pack_id": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/identifier"
+        },
+        "vocabulary_pack_version": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/unsigned64"
+        }
+      }
+    },
+    "envelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tenant_id",
+        "application_id",
+        "actor_handle",
+        "idempotency_key",
+        "key_epoch",
+        "contexts",
+        "visibility",
+        "portability",
+        "occurred_at",
+        "expires_at"
+      ],
+      "properties": {
+        "tenant_id": {
+          "$ref": "urn:ratahq:production-consumer-v1:common#/$defs/identifier",
+          "description": "Must equal the authenticated workload's tenant."
+        },
+        "application_id": {
+          "$ref": "urn:ratahq:production-consumer-v1:common#/$defs/identifier",
+          "description": "Must equal the authenticated workload's application."
+        },
+        "actor_handle": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/handle"
+        },
+        "idempotency_key": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/deliveryKey"
+        },
+        "key_epoch": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/unsigned64"
+        },
+        "contexts": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/contextRef"
+          },
+          "description": "A set: sorted ascending by (context_id, vocabulary_pack_id, vocabulary_pack_version) in the signed bytes."
+        },
+        "visibility": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/visibility"
+        },
+        "portability": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/portability"
+        },
+        "occurred_at": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/unsigned64"
+        },
+        "expires_at": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/unsigned64",
+          "description": "Exclusive end of the record's lifecycle; must exceed `occurred_at`, and ingestion must fall inside [occurred_at, expires_at)."
+        }
+      }
+    },
+    "recordKind": {
+      "enum": [
+        "event",
+        "assessment",
+        "outcome",
+        "resolution",
+        "boundary-action",
+        "safety-report",
+        "portable-claim"
+      ]
+    },
+    "recordRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "id"
+      ],
+      "properties": {
+        "kind": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/recordKind"
+        },
+        "id": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/identifier"
+        }
+      }
+    },
+    "lifecycleStatus": {
+      "enum": [
+        "active",
+        "disputed",
+        "corrected",
+        "withdrawn",
+        "revoked",
+        "erased"
+      ]
+    },
+    "deliveryOutcome": {
+      "enum": [
+        "accepted",
+        "duplicate-delivery"
+      ]
+    },
+    "provenance": {
+      "description": "The source application is stamped from the authenticated workload and is not a request field.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "channel",
+        "observation_opportunity_id"
+      ],
+      "properties": {
+        "channel": {
+          "enum": [
+            "direct-observation",
+            "consumer-declaration",
+            "propagated-or-inferred"
+          ],
+          "description": "`propagated-or-inferred` is always refused (`evidence-record-invalid`): a propagated or inferred value never re-enters the ledger as direct truth."
+        },
+        "observation_opportunity_id": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/identifier"
+        }
+      }
+    },
+    "authority": {
+      "description": "Purposes and conflicts are disjoint.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "purposes",
+        "conflicts",
+        "independence_dependencies"
+      ],
+      "properties": {
+        "purposes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/identifier"
+          }
+        },
+        "conflicts": {
+          "type": "array",
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/identifier"
+          }
+        },
+        "independence_dependencies": {
+          "type": "array",
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/namespacedIdentifier"
+          },
+          "description": "Each must be the record's own upstream fact or one the ledger already holds."
+        }
+      }
+    },
+    "protectedReference": {
+      "description": "A digest-only reference to content the submitting platform keeps; the custodian is stamped as the authenticated application.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "content_sha256"
+      ],
+      "properties": {
+        "content_sha256": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/digest"
+        }
+      }
+    },
+    "retention": {
+      "enum": [
+        "retained-until-expiry",
+        "erasure-obligated"
+      ]
+    }
+  }
+}

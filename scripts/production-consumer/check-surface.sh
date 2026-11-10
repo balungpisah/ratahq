@@ -43,6 +43,8 @@ expected_methods = {
     "/passport/grants/{grant_id}/narrow": "post",
     "/passport/reliability-derivation": "post",
     "/passport/room-moderation-projection": "post",
+    "/evidence/records": "post",
+    "/evidence/transitions": "post",
     "/contribution/claims/{claim_id}/dispute-state": "get",
     "/registration-requests": "post",
     "/management/registration-requests": "get",
@@ -94,7 +96,10 @@ if documented != expected:
         f"missing={sorted(expected-documented)} extra={sorted(documented-expected)}"
     )
 
-routes = set(re.findall(r'\.route\(\s*"([^"]+)"', source))
+# POST read routes are registered through `register_post_read(router, &mut admissions, "path",
+# method(handler))` so their admission class is chosen beside the handler.
+POST_READ = r'register_post_read\(\s*\w+\s*,\s*&mut\s+\w+\s*,\s*"([^"]+)"'
+routes = set(re.findall(r'\.route\(\s*"([^"]+)"', source)) | set(re.findall(POST_READ, source))
 if routes != expected:
     raise SystemExit(
         "PRODUCTION_CONSUMER_SURFACE_REFUSED: router path set drift: "
@@ -113,7 +118,13 @@ for path, method in expected_methods.items():
             f"PRODUCTION_CONSUMER_SURFACE_REFUSED: OpenAPI method drift: {method.upper()} {path}"
         )
     route_pattern = rf'\.route\(\s*"{re.escape(path)}"\s*,\s*{method}\s*\('
-    if re.search(route_pattern, source, flags=re.DOTALL) is None:
+    post_read_pattern = (
+        rf'register_post_read\(\s*\w+\s*,\s*&mut\s+\w+\s*,\s*"{re.escape(path)}"\s*,\s*{method}\s*\('
+    )
+    if (
+        re.search(route_pattern, source, flags=re.DOTALL) is None
+        and re.search(post_read_pattern, source, flags=re.DOTALL) is None
+    ):
         raise SystemExit(
             f"PRODUCTION_CONSUMER_SURFACE_REFUSED: router method drift: {method.upper()} {path}"
         )

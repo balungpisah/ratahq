@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:evidence-portable-claim",
+  "description": "One portable claim (`record.kind` `portable-claim`). Its envelope portability must be `portable-passport-evidence`; `registered_meaning_id` is present exactly when `meaning` is `registered-claim-type`, and is signed as `null` when absent.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "content",
+    "signature_sha256",
+    "content_digest"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "ratahq-portable-claim/1"
+    },
+    "content": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "portable_claim_id",
+        "envelope",
+        "subject_handle",
+        "purpose",
+        "meaning"
+      ],
+      "properties": {
+        "portable_claim_id": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/namespacedIdentifier"
+        },
+        "envelope": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/envelope"
+        },
+        "subject_handle": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/handle",
+          "description": "Must differ from the envelope's actor_handle."
+        },
+        "purpose": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/identifier"
+        },
+        "meaning": {
+          "enum": [
+            "direct-observation",
+            "bounded-capability-assessment",
+            "collaboration-willingness",
+            "registered-claim-type"
+          ]
+        },
+        "registered_meaning_id": {
+          "oneOf": [
+            {
+              "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/identifier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "signature_sha256": {
+      "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/digest"
+    },
+    "content_digest": {
+      "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/digest",
+      "description": "`sha256:` of the canonical content bytes."
+    }
+  }
+}

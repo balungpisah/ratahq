@@ -1,0 +1,11 @@
+{
+  "result": {
+    "record": {
+      "kind": "assessment",
+      "id": "application-example:assessment-7f3a"
+    },
+    "content_digest": "sha256:cd53c3237981617c9487d03fe1e1253fbeed79c49dfb9a580b040589ae90d1b1",
+    "outcome": "accepted",
+    "ingested_at_unix_seconds": 1798761600
+  }
+}

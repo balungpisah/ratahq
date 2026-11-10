@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:evidence-record-response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "result"
+  ],
+  "properties": {
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "record",
+        "content_digest",
+        "outcome",
+        "ingested_at_unix_seconds"
+      ],
+      "properties": {
+        "record": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/recordRef"
+        },
+        "content_digest": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/digest"
+        },
+        "outcome": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/deliveryOutcome"
+        },
+        "ingested_at_unix_seconds": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/unsigned64",
+          "description": "Ledger-stamped ingestion time of the stored record; a duplicate delivery answers the original stamp."
+        }
+      }
+    }
+  }
+}

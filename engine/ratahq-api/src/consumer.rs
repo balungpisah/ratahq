@@ -1,8 +1,10 @@
 //! Supported `/api/v1` consumer transport.
 //!
 //! Handlers decode bounded HTTP values and call exactly one authority operation. Writes and
-//! `/api/v1/token` acquire the one durable owning service under its mutex; ordinary reads
-//! clone the last durably installed published authority without it. They never reach the
+//! `/api/v1/token` acquire the one durable owning service under its mutex; evidence intake
+//! writes authorize against the published authority and write through the tenant's evidence
+//! ledger handle instead; ordinary reads clone the last durably installed published authority
+//! without it. They never reach the
 //! engine, store, custody material, maintenance token, or authority records directly.
 
 use std::{
@@ -181,14 +183,15 @@ use crate::{
     dto::{
         BusinessHistoryDetailRequest, BusinessHistoryDetailResponse, BusinessHistoryRequest,
         BusinessHistoryResponse, CanonicalOperationResponse, ClientInventoryResponse,
-        IdentityAdjudicationRequest, ManagementOnboardingRequest,
-        NarrowOwnerPresentationGrantRequest, OpenResolutionCaseRequest,
-        OwnerPresentationGrantInspectQuery, PassportProjectionQuery, ProposalDecisionRequest,
-        ProposeMergeRequest, ProposeSplitRequest, RegisterOwnerPresentationGrantRequest,
-        RegisterProviderRouteRequest, RegistrationDecisionRequest, RegistrationFilingRequest,
-        RegistrationListQuery, RegistrationStatusChallengeRequest,
-        RegistrationStatusChallengeResponse, RegistrationStatusRequest, RegistrationStatusResponse,
-        RotateProviderRouteKeysRequest, SubmitLifecycleEventRequest, SubmitTypedClaimRequest,
+        EvidenceRecordResponse, EvidenceTransitionResponse, IdentityAdjudicationRequest,
+        ManagementOnboardingRequest, NarrowOwnerPresentationGrantRequest,
+        OpenResolutionCaseRequest, OwnerPresentationGrantInspectQuery, PassportProjectionQuery,
+        ProposalDecisionRequest, ProposeMergeRequest, ProposeSplitRequest,
+        RegisterOwnerPresentationGrantRequest, RegisterProviderRouteRequest,
+        RegistrationDecisionRequest, RegistrationFilingRequest, RegistrationListQuery,
+        RegistrationStatusChallengeRequest, RegistrationStatusChallengeResponse,
+        RegistrationStatusRequest, RegistrationStatusResponse, RotateProviderRouteKeysRequest,
+        SubmitLifecycleEventRequest, SubmitTypedClaimRequest,
         SupersedeOwnerPresentationGrantRequest, TokenRequest, TokenResponse,
         WithdrawOwnerPresentationGrantRequest, WithdrawProviderRouteRequest,
     },
@@ -601,6 +604,55 @@ impl<S: Store> ConsumerAppState<S> {
         receive.await.map_err(|_| ApiError::DependencyUnavailable)?
     }
 
+    /// Run one evidence ledger write. It takes no service lock — the tenant's ledger handle
+    /// serializes its own writes — but, like an owned mutation, it runs as a supervised task that
+    /// keeps the request's admission permits until the store write settles, so a client that
+    /// disconnects after sending its body cannot cancel a half-done write. A deadline that
+    /// expires mid-write drops the task, and the ledger handle poisons itself and is reopened from
+    /// durable truth by the next submission.
+    async fn run_evidence_write<T, F>(&self, admission: Admission, write: F) -> Result<T, ApiError>
+    where
+        T: Send + 'static,
+        F: std::future::Future<Output = Result<T, ApiError>> + Send + 'static,
+    {
+        let deadline = tokio::time::Instant::now() + self.mutation_timeout;
+        let (send, receive) = tokio::sync::oneshot::channel();
+        {
+            let mut tasks = self
+                .mutations
+                .tasks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            while let Some(result) = tasks.try_join_next() {
+                self.mutations.observe(result);
+            }
+            if self
+                .mutations
+                .closed
+                .load(std::sync::atomic::Ordering::Acquire)
+                || tasks.len() >= MAX_IN_FLIGHT_REQUESTS / 2
+            {
+                return Err(ApiError::DependencyUnavailable);
+            }
+            tasks.spawn(async move {
+                let _admission = admission;
+                let _duration = WorkTimer::start(telemetry::WorkPhase::Mutation);
+                let result = tokio::time::timeout_at(deadline, write)
+                    .await
+                    .unwrap_or_else(|_| {
+                        telemetry::log(
+                            telemetry::Level::Error,
+                            "evidence-write-deadline-expired",
+                            &[],
+                        );
+                        Err(ApiError::DependencyUnavailable)
+                    });
+                let _ = send.send(result);
+            });
+        }
+        receive.await.map_err(|_| ApiError::DependencyUnavailable)?
+    }
+
     fn trusted_unix_now(&self) -> Result<u64, ApiError> {
         #[cfg(test)]
         if let Some(forced) = &self.test_unix_now {
@@ -861,6 +913,13 @@ fn build_consumer_router<S: Store + Clone + 'static>(
         .route(
             "/contribution/lifecycle-events",
             post(submit_lifecycle_event::<S>),
+        )
+        // Platform evidence intake: workload-authenticated writes into the tenant's evidence
+        // ledger. Ordinary write admission; no service writer lock.
+        .route("/evidence/records", post(submit_evidence_record::<S>))
+        .route(
+            "/evidence/transitions",
+            post(submit_evidence_transition::<S>),
         )
         .route(
             "/passport/subjects/{subject}/projection",
@@ -1473,6 +1532,62 @@ async fn submit_lifecycle_event<S: Store + 'static>(
                     .map(CanonicalOperationResponse::from)
                     .map_err(map_protected_error)
             })
+        })
+        .await
+}
+
+async fn submit_evidence_record<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    idempotency_key: IdempotencyKey,
+    StrictJson(request): StrictJson<ratahq_service::EvidenceRecordRequest>,
+) -> Result<Json<EvidenceRecordResponse>, ApiError> {
+    let prepared = {
+        let (read, now) = state.read_for_authorized_now()?;
+        read.prepare_evidence_record(
+            token.expose_to_service(),
+            &idempotency_key.into_inner(),
+            request,
+            now,
+        )
+        .map_err(map_protected_error)?
+    };
+    state
+        .run_evidence_write(admission, async move {
+            prepared
+                .submit()
+                .await
+                .map(|result| Json(EvidenceRecordResponse { result }))
+                .map_err(map_protected_error)
+        })
+        .await
+}
+
+async fn submit_evidence_transition<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    idempotency_key: IdempotencyKey,
+    StrictJson(request): StrictJson<ratahq_service::EvidenceTransitionRequest>,
+) -> Result<Json<EvidenceTransitionResponse>, ApiError> {
+    let prepared = {
+        let (read, now) = state.read_for_authorized_now()?;
+        read.prepare_evidence_transition(
+            token.expose_to_service(),
+            &idempotency_key.into_inner(),
+            request,
+            now,
+        )
+        .map_err(map_protected_error)?
+    };
+    state
+        .run_evidence_write(admission, async move {
+            prepared
+                .submit()
+                .await
+                .map(|result| Json(EvidenceTransitionResponse { result }))
+                .map_err(map_protected_error)
         })
         .await
 }

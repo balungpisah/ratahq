@@ -1,0 +1,51 @@
+{
+  "record": {
+    "kind": "boundary-action",
+    "wire": {
+      "schema_version": "ratahq-boundary-action/1",
+      "content": {
+        "boundary_action_id": "application-example:boundary-0a91",
+        "envelope": {
+          "tenant_id": "tenant-example",
+          "application_id": "application-example",
+          "actor_handle": "0123456789abcdef0123456789abcdef",
+          "idempotency_key": "Ba8NoP0qR2sT4uV6wX8yZ0",
+          "key_epoch": 1,
+          "contexts": [
+            {
+              "context_id": "moderation-context",
+              "vocabulary_pack_id": "community-vocabulary",
+              "vocabulary_pack_version": 1
+            }
+          ],
+          "visibility": "personal",
+          "portability": "personal",
+          "occurred_at": 1798761000,
+          "expires_at": 1830297600
+        },
+        "target_handle": "fedcba9876543210fedcba9876543210",
+        "action": "mute"
+      },
+      "signature_sha256": "sha256:d26b90f33f55a30ad199807002df54efb9b5733732bea9d3309b74d06734959d",
+      "content_digest": "sha256:d3b22e8bae3168ee38916fd055f4f3242cea859966eedbc91b8b65c8cfb18607"
+    }
+  },
+  "signature_hex": "703b2bba9158aa0089646ab8ba3b742e744a8bda974e7c7e9c3ce2068e918f41d4bb6f566d0639889a0c09fc80160a6543ac40a9d781dfe870bc975d1ae0c20f",
+  "provenance": {
+    "channel": "direct-observation",
+    "observation_opportunity_id": "room-42-session-7"
+  },
+  "authority": {
+    "purposes": [
+      "moderation"
+    ],
+    "conflicts": [],
+    "independence_dependencies": []
+  },
+  "protected_references": [
+    {
+      "content_sha256": "sha256:61ef1e6c90767b32650f98bd4b527a603491efca37bcf2b517826ce23e2d7b32"
+    }
+  ],
+  "retention": "retained-until-expiry"
+}

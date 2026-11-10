@@ -1,0 +1,53 @@
+{
+  "record": {
+    "kind": "event",
+    "wire": {
+      "schema_version": "ratahq-typed-interaction-event/1",
+      "content": {
+        "event_id": "application-example:event-9c1d",
+        "envelope": {
+          "tenant_id": "tenant-example",
+          "application_id": "application-example",
+          "actor_handle": "0123456789abcdef0123456789abcdef",
+          "idempotency_key": "Ev7LmQ2pR9sT4uV6wX8yZ0",
+          "key_epoch": 1,
+          "contexts": [
+            {
+              "context_id": "moderation-context",
+              "vocabulary_pack_id": "community-vocabulary",
+              "vocabulary_pack_version": 1
+            }
+          ],
+          "visibility": "purpose-bound-recipient",
+          "portability": "portable-passport-evidence",
+          "occurred_at": 1798761000,
+          "expires_at": 1830297600
+        },
+        "subject_handle": "fedcba9876543210fedcba9876543210",
+        "room_id": "room-42",
+        "event_type": "helpful-answer",
+        "upstream_fact": "application-example:exchange-42"
+      },
+      "signature_sha256": "sha256:4f390a6f1abe856b984e838339e7b6cce227ff09e8cf7ddbc2de53f2a268ee90",
+      "content_digest": "sha256:715135a3de663b08cfe1e9e91c6fec8d504c55b9178865cd9db9bd9757d05d2e"
+    }
+  },
+  "signature_hex": "46515bb55cf1c748d6c8e7d6da2f94327b42c40bab85f48555c3f3215dca5ff73cfe257cf4b9a5e17cd7d9f2cb91825f034f0106ba1c86208d9a0541b024400c",
+  "provenance": {
+    "channel": "direct-observation",
+    "observation_opportunity_id": "room-42-session-7"
+  },
+  "authority": {
+    "purposes": [
+      "moderation"
+    ],
+    "conflicts": [],
+    "independence_dependencies": []
+  },
+  "protected_references": [
+    {
+      "content_sha256": "sha256:61ef1e6c90767b32650f98bd4b527a603491efca37bcf2b517826ce23e2d7b32"
+    }
+  ],
+  "retention": "retained-until-expiry"
+}

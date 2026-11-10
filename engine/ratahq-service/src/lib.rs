@@ -95,6 +95,9 @@ pub mod contextual_evidence;
 pub mod custody;
 pub mod error;
 pub mod evidence_contracts;
+pub mod evidence_intake;
+#[cfg(test)]
+mod evidence_intake_tests;
 pub mod evidence_persistence;
 pub mod owner_grants;
 pub mod persistence;
@@ -159,19 +162,24 @@ pub use evidence_contracts::{
 /// this only adds an option, never removes one.
 pub use evidence_contracts::IdempotencyKey as EvidenceIdempotencyKey;
 
+pub use evidence_intake::{
+    EvidenceIntake, EvidenceRecordReceipt, EvidenceRecordSubmission, EvidenceTransitionReceipt,
+};
+pub use persistence::evidence::{PreparedEvidenceRecord, PreparedEvidenceTransition};
+
 pub use evidence_persistence::{
     CANONICAL_CONTINUITY_ROSTER_SCHEMA, CanonicalContinuityRosterContent,
     CanonicalContinuityRosterWire, ContinuityDisposition, ContinuityEntry, ControlBudgetView,
     ControlGroupId, DurableEvidenceLedger, EVIDENCE_PERSISTENCE_ENTRY_SCHEMA,
     EVIDENCE_STATE_MANIFEST_SCHEMA, EVIDENCE_TOMBSTONE_SCHEMA, EVIDENCE_TRANSITION_ENTRY_SCHEMA,
-    EvidenceClock, EvidenceKeyRegistry, EvidencePersistenceError, EvidenceProvenance,
-    EvidenceStateManifest, EvidenceSubmission, EvidenceWire, InspectionRequestor,
-    MAX_AUTHORITY_CONFLICTS, MAX_AUTHORITY_PURPOSES, MAX_CONTINUITY_ENTRIES,
+    EvidenceAdmission, EvidenceClock, EvidenceKeyRegistry, EvidencePersistenceError,
+    EvidenceProvenance, EvidenceSigner, EvidenceStateManifest, EvidenceSubmission, EvidenceWire,
+    InspectionRequestor, MAX_AUTHORITY_CONFLICTS, MAX_AUTHORITY_PURPOSES, MAX_CONTINUITY_ENTRIES,
     MAX_INDEPENDENCE_DEPENDENCIES, MAX_PROTECTED_REFERENCES, ObservationOpportunityId,
     PersistedRecord, ProtectedContentReference, ProvenanceChannel, RecordAuthorityDeclaration,
-    RetentionDisposition, RetentionPolicy as EvidenceRetentionPolicy, TransitionSubmission,
-    publish_continuity_roster, record_kind_of, shared_control_budget, system_evidence_clock,
-    verify_protected_content,
+    RetentionDisposition, RetentionPolicy as EvidenceRetentionPolicy, TransitionAdmission,
+    TransitionSubmission, WorkloadSigningKey, publish_continuity_roster, record_kind_of,
+    shared_control_budget, system_evidence_clock, verify_protected_content,
 };
 
 pub use client_auth::{
@@ -211,6 +219,10 @@ pub use consumer::{
     IdentityProposalRefusedResult, IdentityProposalResult, IdentityProposalView,
     IdentityProposalWithdrawnResult, MAX_PROPOSAL_ENTRIES, ProposalDecision, ProposeMergeCommand,
     ProposeSplitCommand,
+};
+pub use consumer::{
+    EvidenceRecordRequest, EvidenceTransitionRequest, SubmittedEvidenceRecord,
+    SubmittedProtectedReference, SubmittedProvenance,
 };
 pub use consumer::{
     InvitationIssuedResult, InvitationRedeemedResult, IssueInvitationCommand,
