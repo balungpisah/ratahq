@@ -162,6 +162,22 @@ item, and a change is a new version, never an edit):
 - A platform learns its handle from `GET /api/v1/evidence/platform-handle`; the derivation is
   documented so clients can also compute it.
 
+**Two prerequisites the first zero-configuration build still had, removed by the next wave (6e).**
+- *Per-tenant evidence custody.* The server configuration had to carry an attestation secret and a
+  governor seed for each tenant before any evidence or trust route worked. Now, when a tenant has no
+  explicit entry, its attestation secret and governor signing key are derived from the service's
+  custody master secret with the tenant id in the derivation label (one HKDF-style derivation per
+  purpose). An explicit configuration entry still wins. Nothing else changes about what those keys
+  protect; the residual "keys live in this process's memory" is unchanged.
+- *Established roster entries.* A member counted as a source, or could be a personal viewer, only
+  with an established continuity-roster entry published by the operator. Now a currently admitted
+  member with NO roster entry is a source with its own budget key and the `provisional` budget class
+  (default budget 1/4): it counts, with less outgoing reliance, until the roster says more. Identity
+  already guarantees one membership per person per application, which is the base protection; the
+  roster adds knowledge of common control on top. A roster entry that says something other than
+  established (contested, unknown by declaration) keeps its current meaning. `viewer-control-unknown`
+  then applies only to a viewer whose roster entry declares unknown control.
+
 ## 4a. Governed release (optional override)
 
 Trust is computed for an (application, area) only when the tenant's governor has signed a release:
