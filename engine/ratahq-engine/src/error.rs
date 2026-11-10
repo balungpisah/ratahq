@@ -241,4 +241,12 @@ pub enum TrustError {
         limit: usize,
         requested: usize,
     },
+    /// A trust parameter set breaks a bound of `docs/plans/2026-11-10-trust-math-v2.md` §3 and
+    /// is not admitted.
+    #[error("trust parameter set refused: {reason}")]
+    ParameterSet { reason: String },
+    /// Area evidence or a view request is inconsistent (a member listed twice, one budget key
+    /// with two control classes, contradictory judgement records, an unknown viewer).
+    #[error("trust input refused: {reason}")]
+    TrustInput { reason: String },
 }

@@ -45,7 +45,7 @@ For one area `c` and one evaluation time `now`:
   `outcome-verified` (a real activity whose outcome is known), `activity-attested` (first-hand,
   names an activity), `vouch` (first-hand, no activity), `hearsay` (relayed), `interaction` (passive
   contact). `dependency` names the upstream fact (the activity, or the relayed statement).
-- **Judgement endorsements**: `(source, referee, dependency, observed_at)` — "I rely on this member's
+- **Judgement endorsements**: `(source, referee, area, dependency, observed_at)` — "I rely on this member's
   judgement". They feed referral only.
 - **Judgement records**: `(assessor, corroborated | contradicted, dependency)` — an earlier assessment
   by this member that a real outcome later confirmed or refuted.
@@ -55,7 +55,7 @@ For one area `c` and one evaluation time `now`:
   restart `ρ` (0<ρ<1), decay `δ` (0<δ≤1), depth `D` (1..=6), prior weight `W`>0, base rate `β0`
   (0<β0<1), judge prior `q0` (0<q0<1) and its weight `Wq`>0, class weights `w[class]` ∈ [0,1] with
   `w[outcome-verified] ≥ w[activity-attested] ≥ w[vouch] ≥ w[hearsay] ≥ w[interaction]`, endorsement
-  weight `w_e` ∈ [0,1], per-class time decay (disabled, or `retention` ∈ (0,1] per `bucket_seconds`>0),
+  weight `w_e` ∈ [0,1] with its own time decay, per-class time decay (disabled, or `retention` ∈ (0,1] per `bucket_seconds`>0),
   area mapping factors `m[c'→c]` ∈ [0,1] (identity 1 for `c`), pair cap `K`>0, budgets
   `B[class]` ∈ (0,1], clip cap `C` ∈ (0,1] with `C ≥ ρ·max seed share`, anchor quorum `q ≥ 1`,
   publication floor `M_min ≥ 0`, band thresholds `0 < M_weak ≤ M_moderate ≤ M_strong`, lower tail
@@ -81,11 +81,12 @@ All sums are in canonical order (lexicographic by the byte encoding of the keys 
 5. **Judge reliability.** For member `u` with `c_u` corroborated and `x_u` contradicted distinct
    dependencies: `q_u = (Wq·q0 + c_u) / (Wq + c_u + x_u)`.
 6. **Referral weight.** Reliance on someone's judgement is earned, so it is built only from
-   first-hand evidence: `r¹_su` = the part of `r_su` that comes from the classes `outcome-verified`,
-   `activity-attested` and `vouch`. `hearsay` and `interaction` never create or strengthen a referral
+   first-hand evidence: `r¹_su` and `n¹_su` are steps 2–4 run again on the atoms of the classes
+   `outcome-verified`, `activity-attested` and `vouch` alone (a separate run, so that hearsay sharing
+   a dependency cannot shift a first-hand share or the pair cap). `hearsay` and `interaction` never create or strengthen a referral
    edge (they are cheap to farm); they count only as weak functional evidence in §6. `e_su` = sum of
    collapsed endorsement weights `w_e·decay` from `s` to `u`.
-   `b_su = (r¹_su + e_su) / (r¹_su + e_su + n_su + W)` and `ω_su = b_su · q_u`. `s`'s own unfavourable
+   `b_su = (r¹_su + e_su) / (r¹_su + e_su + n¹_su + W)` and `ω_su = b_su · q_u`. `s`'s own unfavourable
    evidence about `u` lowers `s`'s reliance on `u`; it never travels further. A member with no proven
    judgement has `q_u = q0`; `q_u` rises only with judgements that real outcomes confirmed.
 7. **Row budget.** For budget key `b` with class budget `B_b`: `H_b = Σ_{s∈b} Σ_u ω_su`,
@@ -111,10 +112,15 @@ No final renormalisation. Sinks are recorded and must reconcile exactly in exact
 `f = x_u/y_u` (`f = 1` when not clipped). So the same iteration, run per group with the stored factors,
 gives `π^(g)` with `Σ_g π^(g) = π` exactly. Cost: `O(D · edges · groups)`; no path enumeration.
 
-**Referee weight.** `h_gu = π^(g)_u / (ρ · a_g)` (how strongly group `g`'s trust reaches `u`, relative
-to `g` itself; unchanged when an unrelated anchor is revoked). `g_u = min(1, q-th largest h_gu over
-groups)`, with `q` capped at the number of groups. A seed has `g = 1`. With quorum `q`, `q − 1`
-captured anchors alone give a member no weight.
+**Referee weight.** `h_gu = π^(g)_u / (ρ · a_g / n_g)`, where `n_g` is the number of seeds in group
+`g`: the mass group `g` delivers to `u`, relative to the restart mass of one mean seed of that group.
+With equal seed weights inside a group this is the sum, over the group's seeds, of each seed's own
+path weight to `u`, so a member vouched for by one anchor gets the same weight whether that anchor's
+group has one seed or fifty, and several anchors of one group add up (capped below). It is unchanged
+when an unrelated anchor is revoked. (The first draft divided by `ρ·a_g`; that diluted every member by
+the size of the anchor group and made almost every community opinion abstain.)
+`g_u = min(1, q-th largest h_gu over groups)`, with `q` capped at the number of groups. A seed has
+`g = 1`. With quorum `q`, `q − 1` captured anchor groups alone give a member no weight.
 
 ## 6. The last step (evidence, both polarities)
 
@@ -220,9 +226,12 @@ controls, and an *attack edge* a referral edge from an honest member to an attac
    one. Test.
 5. **A captured anchor below quorum gives nothing.** With quorum `q`, members reached only by `q − 1`
    anchor groups have `g = 0`. Test.
-6. **Unfavourable evidence does not spread and is bounded.** A report about `T` changes only `T`'s
-   opinion (and the reporter's own row); its effect on `N_T` is at most `g_reporter·K`. Test that no
-   other member's opinion moves.
+6. **Unfavourable evidence is bounded and travels only through the reporter's own row.** A report
+   about `T` adds at most `g_reporter·K` to `N_T`. It also lowers the reporter's own reliance on `T`
+   (§4.6), so where the reporter was a path to `T`, `T`'s weight as a referee falls and opinions that
+   `T` speaks to can move by that much. It never creates unfavourable evidence about anyone but `T`.
+   For a reporter with no referral edge to `T` and a dependency nobody shares, no other member's
+   opinion moves at all. Test both cases.
 7. **New judges start small.** A member with no judgement record relays at most `q0` of the reliance
    placed in them; contradicted judgements lower it. Test monotonicity of `g` downstream in `q_u`.
 

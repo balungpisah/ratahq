@@ -11,15 +11,18 @@
 //! - it grants no authority. Nothing here designates an anchor, admits evidence, or
 //!   authorizes execution; a manifest it prints still carries
 //!   `execution_authorization: withheld`, exactly as the engine emits it;
-//! - it executes no propagation. The engine ships no propagation rule and this tool opens
-//!   no door to one. An `ExecutionArtifact` is an input to be read, never an output;
+//! - it executes no mechanism manifest. An `ExecutionArtifact` is an input to be read, never
+//!   an output. `trust` evaluates the evidence-flow computation of
+//!   `docs/plans/2026-11-10-trust-math-v2.md` over one self-contained request document and
+//!   prints the result; it publishes nothing and stores nothing;
 //! - it is not the storage or service layer. Persistence lives in `ratahq-store` /
 //!   `ratahq-store-postgres` and the network surface in `ratahq-api`; this tool touches
 //!   neither, so local manifest custody or authenticity is not established by this CLI.
 //!
 //! Everything is fail-closed, including argument handling: an unknown command, an unknown
 //! flag, a flag given twice, a flag missing its value, or two inputs both asking to read
-//! stdin all refuse rather than being guessed at.
+//! stdin all refuse rather than being guessed at. A switch (a flag without a value) is
+//! accepted only by the commands that list it, at most once and never with `=value`.
 //!
 //! Exit codes: `0` success, `1` an engine refusal (`refused: <engine message>` on stderr),
 //! `2` a usage error (`usage error: <message>` on stderr, followed by the usage text), and
@@ -33,8 +36,13 @@ use std::{
 
 use ratahq_engine::{
     AnchorRelativeScores, AttributionSet, ControlDispositionSet, EngineError, ExecutionArtifact,
-    FirstPartyControlRoster, MechanismManifest, ObservationSnapshot, SubjectId,
-    anchor_relative_scores, attribute, revoke_anchor, verify_residue_free,
+    FirstPartyControlRoster, MechanismManifest, ObservationSnapshot, Rational, SubjectId,
+    TrustError, anchor_relative_scores, attribute, revoke_anchor,
+    trust::{
+        number::Interval64,
+        request::{AreaRequest, Arithmetic, assess},
+    },
+    verify_residue_free,
 };
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -48,12 +56,15 @@ pub const EXIT_REFUSED: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_FAULT: i32 = 3;
 
+/// Referees listed per target by `trust --explain`.
+pub const TRUST_EXPLAINED_REFEREES: usize = 10;
+
 /// The operator-facing usage text, printed by `help` and alongside any usage error.
 pub const USAGE: &str = "\
 ratahq-cli - offline operator tool for the RataHQ first-party engine
 
-It grants no authority and executes no propagation: it reads JSON files and prints what
-the engine computes from them. Storage and the service surface are separate crates.
+It grants no authority: it reads JSON files and prints what the engine computes from
+them. Storage and the service surface are separate crates.
 
 usage:
   ratahq-cli roster-dispositions --roster <file> --subjects <comma-list>
@@ -63,6 +74,7 @@ usage:
   ratahq-cli revoke --snapshot <file> --subject <id>
   ratahq-cli residue --artifact <file> --group <anchor-group>
   ratahq-cli verify-manifest --manifest <file>
+  ratahq-cli trust --input <file> [--exact] [--explain]
   ratahq-cli help
 
 commands:
@@ -75,6 +87,11 @@ commands:
                        a group naming no subject the artifact knows is refused
   verify-manifest      recompute a manifest's digest, compare it to the declared one,
                        and check its content against the engine's construction rules
+  trust                assess the request's targets in one area from one view: opinions
+                       (published decimals or typed abstentions), with --explain the top
+                       10 referees per target; --exact computes in exact rationals instead
+                       of the production Interval64 enclosures. An inadmissible parameter
+                       set is a refusal (exit 1)
 
 Any <file> may be \"-\" to read that input from stdin; at most one input may do so.
 Artifact outputs always include `manifest_binding.status`: `unverified` without
@@ -105,6 +122,12 @@ enum Failure {
 
 impl From<EngineError> for Failure {
     fn from(error: EngineError) -> Self {
+        Self::Refused(error.to_string())
+    }
+}
+
+impl From<TrustError> for Failure {
+    fn from(error: TrustError) -> Self {
         Self::Refused(error.to_string())
     }
 }
@@ -155,7 +178,8 @@ fn dispatch<R: Read>(args: &[String], stdin: &mut R) -> Result<String, Failure> 
     {
         return Err(Failure::Usage(format!("help takes no arguments: {extra}")));
     }
-    let flags = parse_flags(rest, command.flags())?;
+    let (rest, switches) = take_switches(rest, command.switches())?;
+    let flags = parse_flags(&rest, command.flags())?;
     let mut inputs = Inputs::new(stdin);
     match command {
         Command::Help => Ok(USAGE.to_owned()),
@@ -166,6 +190,7 @@ fn dispatch<R: Read>(args: &[String], stdin: &mut R) -> Result<String, Failure> 
         Command::Revoke => revoke(&flags, &mut inputs),
         Command::Residue => residue(&flags, &mut inputs),
         Command::VerifyManifest => verify_manifest(&flags, &mut inputs),
+        Command::Trust => trust(&flags, &switches, &mut inputs),
     }
 }
 
@@ -245,6 +270,23 @@ fn verify_manifest<R: Read>(flags: &Flags, inputs: &mut Inputs<'_, R>) -> Result
     emit(&DigestReport {
         mechanism_sha256: manifest.mechanism_sha256,
     })
+}
+
+fn trust<R: Read>(
+    flags: &Flags,
+    switches: &[&'static str],
+    inputs: &mut Inputs<'_, R>,
+) -> Result<String, Failure> {
+    let request: AreaRequest = inputs.read_json(require(flags, "input")?)?;
+    let explain = switches
+        .contains(&"explain")
+        .then_some(TRUST_EXPLAINED_REFEREES);
+    let assessment = if switches.contains(&"exact") {
+        assess::<Rational>(&request, Arithmetic::Exact, explain)?
+    } else {
+        assess::<Interval64>(&request, Arithmetic::Interval64, explain)?
+    };
+    emit(&assessment)
 }
 
 fn manifest_binding<'artifact, R: Read>(
@@ -419,6 +461,32 @@ fn parse_flags(
         index += 1;
     }
     Ok(found)
+}
+
+/// Remove the switches `allowed` from `args`, returning the remaining arguments and the
+/// switches found. A repeated switch refuses; anything else is left for [`parse_flags`], so a
+/// switch a command does not accept, or one written `--switch=value`, is an unknown flag there.
+fn take_switches(
+    args: &[String],
+    allowed: &'static [&'static str],
+) -> Result<(Vec<String>, Vec<&'static str>), Failure> {
+    let mut rest = Vec::with_capacity(args.len());
+    let mut found: Vec<&'static str> = Vec::new();
+    for argument in args {
+        let switch = argument
+            .strip_prefix("--")
+            .and_then(|name| allowed.iter().find(|candidate| **candidate == name));
+        match switch {
+            Some(switch) if found.contains(switch) => {
+                return Err(Failure::Usage(format!(
+                    "flag --{switch} given more than once"
+                )));
+            }
+            Some(switch) => found.push(switch),
+            None => rest.push(argument.clone()),
+        }
+    }
+    Ok((rest, found))
 }
 
 fn require<'a>(flags: &'a BTreeMap<&'static str, String>, name: &str) -> Result<&'a str, Failure> {

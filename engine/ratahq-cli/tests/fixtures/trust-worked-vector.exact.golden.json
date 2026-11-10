@@ -1,0 +1,118 @@
+{
+  "area": "area-c",
+  "now": 1000,
+  "arithmetic": "exact",
+  "exclusions": {
+    "atoms": {},
+    "endorsements": {},
+    "judgements": {}
+  },
+  "opinions": [
+    {
+      "target": "T",
+      "abstentions": [],
+      "contributing_referees": 1,
+      "distinct_dependencies": 4,
+      "values": {
+        "favourable": "0.5000",
+        "unfavourable": "0.1667",
+        "evidence": "0.6666",
+        "expected": "0.5625",
+        "lower_bound": "0.1198",
+        "uncertainty": "0.7500",
+        "band": "weak"
+      }
+    },
+    {
+      "target": "R",
+      "abstentions": [],
+      "contributing_referees": 1,
+      "distinct_dependencies": 2,
+      "values": {
+        "favourable": "2.0000",
+        "unfavourable": "0.0000",
+        "evidence": "2.0000",
+        "expected": "0.7500",
+        "lower_bound": "0.3684",
+        "uncertainty": "0.5000",
+        "band": "moderate"
+      }
+    },
+    {
+      "target": "nobody",
+      "abstentions": [
+        "target-unknown"
+      ],
+      "contributing_referees": 0,
+      "distinct_dependencies": 0,
+      "values": null
+    }
+  ],
+  "explanations": [
+    {
+      "target": "T",
+      "referees": [
+        {
+          "member": "R",
+          "referee_weight": "0.1666",
+          "weight": "0.6666",
+          "evidence": [
+            {
+              "class": "activity-attested",
+              "polarity": "favourable",
+              "amount": "1.0000"
+            },
+            {
+              "class": "vouch",
+              "polarity": "favourable",
+              "amount": "2.0000"
+            },
+            {
+              "class": "vouch",
+              "polarity": "unfavourable",
+              "amount": "1.0000"
+            }
+          ],
+          "path": {
+            "members": [
+              "A",
+              "R"
+            ],
+            "mass": "0.0833"
+          }
+        }
+      ],
+      "omitted": 0
+    },
+    {
+      "target": "R",
+      "referees": [
+        {
+          "member": "A",
+          "referee_weight": "1.0000",
+          "weight": "2.0000",
+          "evidence": [
+            {
+              "class": "outcome-verified",
+              "polarity": "favourable",
+              "amount": "1.0000"
+            },
+            {
+              "class": "vouch",
+              "polarity": "favourable",
+              "amount": "1.0000"
+            }
+          ],
+          "path": {
+            "members": [
+              "A"
+            ],
+            "mass": "0.5000"
+          }
+        }
+      ],
+      "omitted": 0
+    },
+    null
+  ]
+}

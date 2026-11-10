@@ -59,6 +59,19 @@ pub trait Scalar: Clone + fmt::Debug + PartialEq {
 
     /// The value on the grid `10^-places`, rounded in `rounding`'s direction.
     fn to_decimal(&self, places: u8, rounding: Rounding) -> Rational;
+
+    fn maximum(&self, other: &Self) -> Self;
+
+    /// `min(1, self / divisor)` for non-negative operands, with the value 1 at a zero divisor
+    /// (the limit for a positive numerator). Spec §4.3, §4.4 and §4.7 write their caps in this
+    /// form so that no branch depends on a value; it never refuses.
+    fn ratio_capped_at_one(&self, divisor: &Self) -> Self;
+
+    /// The smallest value this may stand for, exactly (the value itself for [`Rational`]).
+    fn lower_bound(&self) -> Rational;
+
+    /// The largest value this may stand for, exactly (the value itself for [`Rational`]).
+    fn upper_bound(&self) -> Rational;
 }
 
 impl Scalar for Rational {
@@ -127,6 +140,29 @@ impl Scalar for Rational {
         let grid = rounded_quotient(&(big.numer() * &scale), big.denom(), rounding);
         Rational::from_big_ratio(grid, scale)
     }
+
+    fn maximum(&self, other: &Self) -> Self {
+        if self >= other {
+            self.clone()
+        } else {
+            other.clone()
+        }
+    }
+
+    fn ratio_capped_at_one(&self, divisor: &Self) -> Self {
+        match Rational::checked_div(self, divisor) {
+            Some(ratio) if divisor > &Rational::zero() => ratio.min_ref(&Rational::one()),
+            _ => Rational::one(),
+        }
+    }
+
+    fn lower_bound(&self) -> Rational {
+        self.clone()
+    }
+
+    fn upper_bound(&self) -> Rational {
+        self.clone()
+    }
 }
 
 fn not_positive(divisor: &impl fmt::Debug) -> TrustError {
@@ -154,7 +190,7 @@ pub const INTERVAL64_FRACTION_BITS: u32 = 64;
 /// Integer bits of [`Interval64`] endpoints: every endpoint is below `2^63`.
 ///
 /// Assumed bound: inside the chain every value is a mass or factor at most 1 (or a referee
-/// weight `h ≤ 1/(ρ·a_g)`), and the last step's evidence sums are at most `K` per pair times
+/// weight `h ≤ n_g/(ρ·a_g)`), and the last step's evidence sums are at most `K` per pair times
 /// the number of contributing members, far below `2^63` for any admitted parameter set. An
 /// operation whose result would reach `2^63` is refused with [`TrustError::NumericRange`].
 pub const INTERVAL64_INTEGER_BITS: u32 = 63;
@@ -399,6 +435,39 @@ impl Scalar for Interval64 {
         );
         Rational::from_big_ratio(grid, scale)
     }
+
+    fn maximum(&self, other: &Self) -> Self {
+        Self {
+            lo: self.lo.max(other.lo),
+            hi: self.hi.max(other.hi),
+        }
+    }
+
+    /// `min(1, a/b)` rises with `a` and falls with `b` (reaching 1 at `b = 0`), so the lower
+    /// end uses `(a_lo, b_hi)` and the upper end `(a_hi, b_lo)`. A quotient past the integer
+    /// range is above 1 and so capped.
+    fn ratio_capped_at_one(&self, divisor: &Self) -> Self {
+        let capped = |quotient: Option<u128>| quotient.map_or(ONE_RAW, |raw| raw.min(ONE_RAW));
+        let lo = if divisor.hi == 0 {
+            ONE_RAW
+        } else {
+            capped(div_down(self.lo, divisor.hi))
+        };
+        let hi = if divisor.lo == 0 {
+            ONE_RAW
+        } else {
+            capped(div_up(self.hi, divisor.lo))
+        };
+        Self { lo, hi }
+    }
+
+    fn lower_bound(&self) -> Rational {
+        self.lower()
+    }
+
+    fn upper_bound(&self) -> Rational {
+        self.upper()
+    }
 }
 
 #[cfg(test)]
@@ -608,6 +677,42 @@ mod tests {
         let above = Interval64 { lo: 31, hi: 40 };
         assert!(above.certainly_above(&other));
         assert!(other.certainly_at_most(&Interval64 { lo: 30, hi: 31 }));
+    }
+
+    #[test]
+    fn maxima_and_capped_ratios_enclose_the_exact_result() {
+        let mut generator = Generator(41);
+        for _ in 0..3_000 {
+            let (a, b) = (generator.rational(), generator.rational());
+            let (ia, ib) = (enclose(&a), enclose(&b));
+            assert!(ia.maximum(&ib).contains(&a.maximum(&b)));
+            let exact = a.ratio_capped_at_one(&b);
+            assert!(exact <= Rational::one());
+            assert!(ia.ratio_capped_at_one(&ib).contains(&exact), "{a} / {b}");
+            assert_eq!(ia.lower_bound(), ia.lower());
+            assert_eq!(ia.upper_bound(), ia.upper());
+            assert_eq!(a.lower_bound(), a);
+        }
+        let two = Rational::from_integer(2);
+        assert_eq!(
+            Rational::one().ratio_capped_at_one(&two),
+            Rational::new(1, 2)
+        );
+        assert_eq!(two.ratio_capped_at_one(&Rational::one()), Rational::one());
+        // A zero divisor gives the limit 1, never a refusal.
+        assert_eq!(
+            Rational::zero().ratio_capped_at_one(&Rational::zero()),
+            Rational::one()
+        );
+        assert_eq!(
+            Interval64::zero().ratio_capped_at_one(&Interval64::zero()),
+            Interval64::one()
+        );
+        // A divisor enclosure touching 0 widens the result up to 1 but keeps the lower end.
+        let straddling = Interval64 { lo: 0, hi: ONE_RAW };
+        let half = enclose(&Rational::new(1, 2));
+        let ratio = half.ratio_capped_at_one(&straddling);
+        assert_eq!((ratio.lo, ratio.hi), (ONE_RAW / 2, ONE_RAW));
     }
 
     #[test]

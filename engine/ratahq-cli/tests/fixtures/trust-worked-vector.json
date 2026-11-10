@@ -1,0 +1,63 @@
+{
+  "area": "area-c",
+  "now": 1000,
+  "parameters": {
+    "restart": "1/2",
+    "decay": "1",
+    "depth": 2,
+    "prior_weight": "2",
+    "base_rate": "1/2",
+    "judge_prior": "1/2",
+    "judge_prior_weight": "2",
+    "class_weights": {
+      "outcome-verified": "1",
+      "activity-attested": "1",
+      "vouch": "1",
+      "hearsay": "1",
+      "interaction": "1"
+    },
+    "endorsement_weight": "1",
+    "time_decay": {
+      "outcome-verified": { "kind": "disabled" },
+      "activity-attested": { "kind": "disabled" },
+      "vouch": { "kind": "disabled" },
+      "hearsay": { "kind": "disabled" },
+      "interaction": { "kind": "disabled" }
+    },
+    "endorsement_decay": { "kind": "disabled" },
+    "area_mapping": [],
+    "pair_cap": "1000000",
+    "budgets": { "independent": "1", "common_control": "1", "provisional": "1" },
+    "clip_cap": "1",
+    "anchor_quorum": 1,
+    "publication_floor": "0",
+    "bands": { "weak": "1/2", "moderate": "2", "strong": "8" },
+    "lower_tail": "1/20",
+    "decimal_places": 4,
+    "quantile_series_terms": 4096,
+    "ceilings": { "members": 1000, "atoms": 1000, "edges": 1000, "seed_groups": 8 }
+  },
+  "evidence": {
+    "members": [
+      { "id": "A", "budget_key": "A", "budget_class": "independent" },
+      { "id": "R", "budget_key": "R", "budget_class": "independent" },
+      { "id": "T", "budget_key": "T", "budget_class": "independent" }
+    ],
+    "atoms": [
+      { "source": "A", "target": "R", "area": "area-c", "polarity": "favourable", "class": "vouch", "dependency": "a-r-1", "observed_at": 0 },
+      { "source": "A", "target": "R", "area": "area-c", "polarity": "favourable", "class": "outcome-verified", "dependency": "a-r-2", "observed_at": 0 },
+      { "source": "R", "target": "T", "area": "area-c", "polarity": "favourable", "class": "vouch", "dependency": "r-t-1", "observed_at": 0 },
+      { "source": "R", "target": "T", "area": "area-c", "polarity": "favourable", "class": "vouch", "dependency": "r-t-2", "observed_at": 0 },
+      { "source": "R", "target": "T", "area": "area-c", "polarity": "favourable", "class": "activity-attested", "dependency": "r-t-3", "observed_at": 0 },
+      { "source": "R", "target": "T", "area": "area-c", "polarity": "unfavourable", "class": "vouch", "dependency": "r-t-4", "observed_at": 0 }
+    ],
+    "judgements": [
+      { "assessor": "R", "outcome": "corroborated", "dependency": "case-1" },
+      { "assessor": "R", "outcome": "corroborated", "dependency": "case-2" },
+      { "assessor": "R", "outcome": "corroborated", "dependency": "case-3" },
+      { "assessor": "R", "outcome": "contradicted", "dependency": "case-4" }
+    ]
+  },
+  "view": { "kind": "personal", "viewer": "A" },
+  "targets": ["T", "R", "nobody"]
+}

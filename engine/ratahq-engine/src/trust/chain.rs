@@ -14,13 +14,23 @@
 //!
 //! Every step's mass reconciles with three sinks:
 //! `Σxᵏ + distanceᵏ + rowᵏ + clipᵏ = ρ + (1−ρ)·Σxᵏ⁻¹`, exactly in [`Rational`] mode.
+//!
+//! [`PreparedChain`] holds a validated `P` so that many views can run over one graph; each run
+//! reads only the rows of members that hold mass. Mass only reaches members within `D` hops of
+//! a seed, so a run seeded at one member costs what its `D`-hop neighbourhood costs, not what
+//! the graph costs. [`evaluate`] is the same computation with dense, member-indexed output.
 
-use std::fmt;
+use std::{collections::BTreeSet, fmt};
 
 use crate::{error::TrustError, rational::Rational, trust::number::Scalar};
 
 /// Largest admitted depth `D` (§3).
 pub const MAX_CHAIN_DEPTH: u32 = 6;
+
+/// A step accumulates densely once its contributions reach `1/DENSE_ACCUMULATION_RATIO` of the
+/// member count; below that it sorts them. Both sum the same terms exactly (fixed-point and
+/// rational addition are exact), so the choice changes cost, never a value.
+const DENSE_ACCUMULATION_RATIO: usize = 8;
 
 /// One row of the transition matrix `P`: the referral weights from `source`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -98,7 +108,7 @@ pub struct ChainOutput<M, G, S> {
     pub standing: Vec<S>,
     /// `π^(g)_u` as `[group][member]`.
     pub group_standing: Vec<Vec<S>>,
-    /// `h_gu = π^(g)_u / (ρ·a_g)` as `[group][member]`.
+    /// `h_gu = π^(g)_u · n_g / (ρ·a_g)` as `[group][member]` (spec §5).
     pub anchor_relative: Vec<Vec<S>>,
     /// `g_u = min(1, q-th largest h_gu)`, and 1 for every seed member.
     pub referee_weight: Vec<S>,
@@ -118,6 +128,55 @@ impl<M: Ord, G: Ord, S> ChainOutput<M, G, S> {
     pub fn group_index(&self, group: &G) -> Option<usize> {
         self.groups.binary_search(group).ok()
     }
+}
+
+/// Member-indexed values in ascending member index. A member that is absent holds exactly the
+/// vector's default (0 for masses and weights, 1 for clip factors).
+pub type SparseVector<S> = Vec<(usize, S)>;
+
+/// Work one run did, for cost accounting: a run reads only rows of members holding mass.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ChainWork {
+    /// Rows propagated, summed over steps and group replays.
+    pub rows_read: usize,
+    /// Row entries propagated, summed over steps and group replays.
+    pub edges_read: usize,
+}
+
+/// The sparse result of [`PreparedChain::run`]: the quantities of [`ChainOutput`] over member
+/// indices `0..PreparedChain::members()`, with absent members at their default.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChainRun<G, S> {
+    /// Seed groups in ascending order.
+    pub groups: Vec<G>,
+    /// Exact group shares `a_g`, summing to 1.
+    pub group_shares: Vec<Rational>,
+    /// `ρ·a_u` per seed member.
+    pub restart: SparseVector<S>,
+    /// `π_u`; also the set of members that held mass at any step (support only grows).
+    pub standing: SparseVector<S>,
+    /// `π^(g)_u` per group.
+    pub group_standing: Vec<SparseVector<S>>,
+    /// `h_gu = π^(g)_u · n_g / (ρ·a_g)` per group (spec §5).
+    pub anchor_relative: Vec<SparseVector<S>>,
+    /// Non-zero `g_u`, including 1 for every seed member.
+    pub referee_weight: SparseVector<S>,
+    /// Steps `0..=D`.
+    pub steps: Vec<StepAccount<S>>,
+    /// Per step `k = 1..=D` (index `k−1`), the factors of members whose clip may bind; every
+    /// absent member has `f = 1`.
+    pub clip_factors: Vec<SparseVector<S>>,
+    /// `min(q, number of groups)`.
+    pub effective_quorum: usize,
+    pub work: ChainWork,
+}
+
+/// Value of `member` in a sparse vector, if present.
+pub fn sparse_get<S>(vector: &SparseVector<S>, member: usize) -> Option<&S> {
+    vector
+        .binary_search_by_key(&member, |(index, _)| *index)
+        .ok()
+        .map(|position| &vector[position].1)
 }
 
 /// Runs the chain of §5 over `input`.
@@ -141,10 +200,7 @@ where
 {
     validate_parameters(parameters)?;
     within_ceiling("members", limits.max_members, input.members.len())?;
-    let edge_count = input.rows.iter().fold(0_usize, |total, row| {
-        total.saturating_add(row.entries.len())
-    });
-    within_ceiling("edges", limits.max_edges, edge_count)?;
+    within_ceiling("edges", limits.max_edges, edge_count(&input.rows))?;
 
     let mut members = input.members.clone();
     members.sort_unstable();
@@ -152,40 +208,21 @@ where
         return Err(invalid(format!("member {:?} is listed twice", pair[0])));
     }
     let index = MemberIndex(&members);
-    let seeds = SeedPlan::new(&input.seeds, &index, parameters, limits)?;
-    let graph = Graph::new(&input.rows, &index, parameters)?;
-
-    let total = run_total(&graph, &seeds, parameters)?;
-    let group_standing = seeds
-        .group_restart
-        .iter()
-        .map(|restart| replay_group(&graph, restart, &total.clip_factors))
-        .collect::<Result<Vec<_>, _>>()?;
-    let anchor_relative = group_standing
-        .iter()
-        .zip(&seeds.inverse_restart)
-        .map(|(standing, inverse)| {
-            standing
-                .iter()
-                .map(|value| value.mul(inverse))
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let effective_quorum = parameters.quorum.min(seeds.groups.len());
-    let referee_weight = referee_weights(&anchor_relative, &seeds.is_seed, effective_quorum)?;
-
-    Ok(ChainOutput {
-        members,
-        groups: seeds.groups,
-        group_shares: seeds.group_shares,
-        standing: total.standing,
-        group_standing,
-        anchor_relative,
-        referee_weight,
-        steps: total.steps,
-        clip_factors: total.clip_factors,
-        effective_quorum,
-    })
+    let plan = SeedPlan::new(
+        &input.seeds,
+        |member| index.of(member, "seed"),
+        parameters,
+        limits,
+    )?;
+    let chain = PreparedChain::build(
+        members.len(),
+        &input.rows,
+        &|member: &M, role: &str| index.of(member, role),
+        parameters,
+        limits,
+    )?;
+    let run = chain.run_plan(plan)?;
+    Ok(run.into_dense(members))
 }
 
 fn invalid(reason: impl Into<String>) -> TrustError {
@@ -209,7 +246,13 @@ fn within_ceiling(
     Ok(())
 }
 
-fn validate_parameters(parameters: &ChainParameters) -> Result<(), TrustError> {
+fn edge_count<M, S>(rows: &[TransitionRow<M, S>]) -> usize {
+    rows.iter().fold(0_usize, |total, row| {
+        total.saturating_add(row.entries.len())
+    })
+}
+
+pub(crate) fn validate_parameters(parameters: &ChainParameters) -> Result<(), TrustError> {
     let zero = Rational::zero();
     let one = Rational::one();
     let ChainParameters {
@@ -247,29 +290,26 @@ impl<M: Ord + fmt::Debug> MemberIndex<'_, M> {
             .binary_search(member)
             .map_err(|_| invalid(format!("{role} {member:?} is not a member")))
     }
-
-    fn len(&self) -> usize {
-        self.0.len()
-    }
 }
 
 /// Seeds normalised to exact shares and converted once.
 struct SeedPlan<G, S> {
     groups: Vec<G>,
     group_shares: Vec<Rational>,
-    /// `ρ·a_u` per member (zero for non-seeds).
-    restart: Vec<S>,
-    /// Per group, the `(member, ρ·a_k)` of its seeds.
-    group_restart: Vec<Vec<(usize, S)>>,
-    /// `1 / (ρ·a_g)` per group.
+    /// `ρ·a_u` per seed member.
+    restart: SparseVector<S>,
+    /// Per group, `ρ·a_k` of its seeds.
+    group_restart: Vec<SparseVector<S>>,
+    /// `n_g / (ρ·a_g)` per group: the inverse of the restart mass of the group's mean seed.
     inverse_restart: Vec<S>,
-    is_seed: Vec<bool>,
+    /// Seed members, ascending.
+    seed_members: Vec<usize>,
 }
 
 impl<G: Ord + Clone + fmt::Debug, S: Scalar> SeedPlan<G, S> {
-    fn new<M: Ord + fmt::Debug>(
+    fn new<M: fmt::Debug>(
         seeds: &[Seed<M, G>],
-        index: &MemberIndex<'_, M>,
+        resolve: impl Fn(&M) -> Result<usize, TrustError>,
         parameters: &ChainParameters,
         limits: &ChainLimits,
     ) -> Result<Self, TrustError> {
@@ -291,21 +331,20 @@ impl<G: Ord + Clone + fmt::Debug, S: Scalar> SeedPlan<G, S> {
         let total = Rational::checked_sum(seeds.iter().map(|seed| &seed.raw_weight))
             .ok_or_else(|| invalid("seed weights sum past the running-size bound"))?;
 
-        let members = index.len();
         let mut plan = Self {
             group_shares: vec![Rational::zero(); groups.len()],
-            restart: vec![S::zero(); members],
+            restart: Vec::with_capacity(seeds.len()),
             group_restart: vec![Vec::new(); groups.len()],
             inverse_restart: Vec::with_capacity(groups.len()),
-            is_seed: vec![false; members],
+            seed_members: Vec::with_capacity(seeds.len()),
             groups,
         };
+        let mut seeded = BTreeSet::new();
         for seed in seeds {
-            let member = index.of(&seed.member, "seed")?;
-            if plan.is_seed[member] {
+            let member = resolve(&seed.member)?;
+            if !seeded.insert(member) {
                 return Err(invalid(format!("member {:?} is seeded twice", seed.member)));
             }
-            plan.is_seed[member] = true;
             let share = seed
                 .raw_weight
                 .checked_div(&total)
@@ -323,11 +362,17 @@ impl<G: Ord + Clone + fmt::Debug, S: Scalar> SeedPlan<G, S> {
                 .map_err(|_| invalid("seed group missing from its own group list"))?;
             plan.group_shares[group] = &plan.group_shares[group] + &share;
             let mass = S::from_rational(&restart_mass)?;
-            plan.restart[member] = mass.clone();
+            plan.restart.push((member, mass.clone()));
             plan.group_restart[group].push((member, mass));
         }
-        for share in &plan.group_shares {
-            let inverse = Rational::one()
+        plan.restart.sort_unstable_by_key(|(member, _)| *member);
+        for group in &mut plan.group_restart {
+            group.sort_unstable_by_key(|(member, _)| *member);
+        }
+        plan.seed_members = seeded.into_iter().collect();
+        for (share, seeds_in_group) in plan.group_shares.iter().zip(&plan.group_restart) {
+            let seed_count = Rational::from_integer(seeds_in_group.len());
+            let inverse = seed_count
                 .checked_div(&(&parameters.restart * share))
                 .ok_or_else(|| invalid("seed group has zero share"))?;
             plan.inverse_restart.push(S::from_rational(&inverse)?);
@@ -336,27 +381,54 @@ impl<G: Ord + Clone + fmt::Debug, S: Scalar> SeedPlan<G, S> {
     }
 }
 
-/// `P` in compressed rows, pre-multiplied by `(1−ρ)δ`.
-struct Graph<S> {
+/// A validated transition matrix `P` over member indices `0..members`, in compressed rows, with
+/// the chain parameters it runs under. Build once per graph; run once per view.
+#[derive(Clone, Debug)]
+pub struct PreparedChain<S> {
+    members: usize,
+    parameters: ChainParameters,
+    limits: ChainLimits,
     row_start: Vec<usize>,
     targets: Vec<usize>,
+    /// `P_uv`, non-zero entries only.
+    weights: Vec<S>,
+    /// `(1−ρ)δ·P_uv`.
     transfer: Vec<S>,
     /// `(1−ρ)δ·(1 − Σ_v P_uv)` per member.
     row_loss: Vec<S>,
-    restart: Rational,
-    decay: Rational,
 }
 
-impl<S: Scalar> Graph<S> {
-    fn new<M: Ord + fmt::Debug>(
-        rows: &[TransitionRow<M, S>],
-        index: &MemberIndex<'_, M>,
+impl<S: Scalar> PreparedChain<S> {
+    /// Validates `rows` over member indices `0..members` with the refusals of [`evaluate`].
+    pub fn new(
+        members: usize,
+        rows: &[TransitionRow<usize, S>],
         parameters: &ChainParameters,
+        limits: &ChainLimits,
     ) -> Result<Self, TrustError> {
-        let members = index.len();
+        validate_parameters(parameters)?;
+        within_ceiling("members", limits.max_members, members)?;
+        within_ceiling("edges", limits.max_edges, edge_count(rows))?;
+        let resolve = |member: &usize, role: &str| {
+            if *member < members {
+                Ok(*member)
+            } else {
+                Err(invalid(format!("{role} {member:?} is not a member")))
+            }
+        };
+        Self::build(members, rows, &resolve, parameters, limits)
+    }
+
+    fn build<M: fmt::Debug>(
+        members: usize,
+        rows: &[TransitionRow<M, S>],
+        resolve: &impl Fn(&M, &str) -> Result<usize, TrustError>,
+        parameters: &ChainParameters,
+        limits: &ChainLimits,
+    ) -> Result<Self, TrustError> {
         let mut row_of: Vec<Option<usize>> = vec![None; members];
         for (position, row) in rows.iter().enumerate() {
-            let source = index.of(&row.source, "row source")?;
+            let source = resolve(&row.source, "row source")?;
             if row_of[source].replace(position).is_some() {
                 return Err(invalid(format!("two rows for source {:?}", row.source)));
             }
@@ -366,25 +438,27 @@ impl<S: Scalar> Graph<S> {
         let one = S::one();
         let zero = S::zero();
 
-        let mut graph = Self {
+        let mut chain = Self {
+            members,
+            parameters: parameters.clone(),
+            limits: *limits,
             row_start: Vec::with_capacity(members + 1),
             targets: Vec::new(),
+            weights: Vec::new(),
             transfer: Vec::new(),
             row_loss: Vec::with_capacity(members),
-            restart: parameters.restart.clone(),
-            decay: parameters.decay.clone(),
         };
         let mut entries: Vec<(usize, &S)> = Vec::new();
         for (source, position) in row_of.iter().enumerate() {
-            graph.row_start.push(graph.targets.len());
+            chain.row_start.push(chain.targets.len());
             let Some(position) = position else {
-                graph.row_loss.push(transfer_factor.clone());
+                chain.row_loss.push(transfer_factor.clone());
                 continue;
             };
             let row = &rows[*position];
             entries.clear();
             for (target, weight) in &row.entries {
-                entries.push((index.of(target, "row target")?, weight));
+                entries.push((resolve(target, "row target")?, weight));
             }
             entries.sort_unstable_by_key(|(target, _)| *target);
             if entries.windows(2).any(|pair| pair[0].0 == pair[1].0) {
@@ -406,155 +480,361 @@ impl<S: Scalar> Graph<S> {
                 }
                 sum = sum.add(weight)?;
                 if !weight.is_exact_zero() {
-                    graph.targets.push(*target);
-                    graph.transfer.push(transfer_factor.mul(weight)?);
+                    chain.targets.push(*target);
+                    chain.weights.push((*weight).clone());
+                    chain.transfer.push(transfer_factor.mul(weight)?);
                 }
             }
             if sum.certainly_above(&one) {
                 return Err(invalid(format!("row {:?} sums to more than 1", row.source)));
             }
-            graph
+            chain
                 .row_loss
                 .push(transfer_factor.mul(&one.saturating_sub(&sum))?);
         }
-        graph.row_start.push(graph.targets.len());
-        Ok(graph)
+        chain.row_start.push(chain.targets.len());
+        Ok(chain)
     }
 
-    /// `y += (1−ρ)δ·Pᵀ·x`, sources in index order, targets ascending within a row.
-    fn propagate(&self, x: &[S], y: &mut [S]) -> Result<(), TrustError> {
-        for (source, mass) in x.iter().enumerate() {
-            if mass.is_exact_zero() {
-                continue;
-            }
-            let range = self.row_start[source]..self.row_start[source + 1];
+    pub fn members(&self) -> usize {
+        self.members
+    }
+
+    pub fn parameters(&self) -> &ChainParameters {
+        &self.parameters
+    }
+
+    /// Non-zero entries stored, i.e. edges of `P`.
+    pub fn edges(&self) -> usize {
+        self.targets.len()
+    }
+
+    /// `(targets ascending, P_source,target)` of one row; empty for an index out of range.
+    pub fn row(&self, source: usize) -> (&[usize], &[S]) {
+        let range = self.row_range(source);
+        (&self.targets[range.clone()], &self.weights[range])
+    }
+
+    /// `(targets ascending, (1−ρ)δ·P_source,target)` of one row.
+    pub fn transfer_row(&self, source: usize) -> (&[usize], &[S]) {
+        let range = self.row_range(source);
+        (&self.targets[range.clone()], &self.transfer[range])
+    }
+
+    fn row_range(&self, source: usize) -> std::ops::Range<usize> {
+        match (self.row_start.get(source), self.row_start.get(source + 1)) {
+            (Some(start), Some(end)) => *start..*end,
+            _ => 0..0,
+        }
+    }
+
+    /// Runs the chain from `seeds` (member indices) with the refusals of [`evaluate`] for seeds.
+    pub fn run<G: Ord + Clone + fmt::Debug>(
+        &self,
+        seeds: &[Seed<usize, G>],
+    ) -> Result<ChainRun<G, S>, TrustError> {
+        let plan = SeedPlan::new(
+            seeds,
+            |member| {
+                if *member < self.members {
+                    Ok(*member)
+                } else {
+                    Err(invalid(format!("seed {member:?} is not a member")))
+                }
+            },
+            &self.parameters,
+            &self.limits,
+        )?;
+        self.run_plan(plan)
+    }
+
+    fn run_plan<G>(&self, plan: SeedPlan<G, S>) -> Result<ChainRun<G, S>, TrustError> {
+        let mut work = ChainWork::default();
+        let total = self.run_total(&plan.restart, &mut work)?;
+        let group_standing = plan
+            .group_restart
+            .iter()
+            .map(|restart| self.replay_group(restart, &total.clip_factors, &mut work))
+            .collect::<Result<Vec<_>, _>>()?;
+        let anchor_relative = group_standing
+            .iter()
+            .zip(&plan.inverse_restart)
+            .map(|(standing, inverse)| {
+                standing
+                    .iter()
+                    .map(|(member, value)| Ok((*member, value.mul(inverse)?)))
+                    .collect::<Result<SparseVector<S>, TrustError>>()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let effective_quorum = self.parameters.quorum.min(plan.groups.len());
+        let referee_weight =
+            referee_weights(&anchor_relative, &plan.seed_members, effective_quorum)?;
+        Ok(ChainRun {
+            groups: plan.groups,
+            group_shares: plan.group_shares,
+            restart: plan.restart,
+            standing: total.standing,
+            group_standing,
+            anchor_relative,
+            referee_weight,
+            steps: total.steps,
+            clip_factors: total.clip_factors,
+            effective_quorum,
+            work,
+        })
+    }
+
+    /// `restart + (1−ρ)δ·Pᵀ·x`, reading only the rows of members in `x`.
+    fn propagate(
+        &self,
+        x: &SparseVector<S>,
+        restart: &SparseVector<S>,
+        work: &mut ChainWork,
+    ) -> Result<SparseVector<S>, TrustError> {
+        let reach = x.iter().fold(restart.len(), |total, (source, _)| {
+            total.saturating_add(self.row_range(*source).len())
+        });
+        let mut sink = Accumulator::new(self.members, reach);
+        for (member, mass) in restart {
+            sink.add(*member, mass.clone())?;
+        }
+        for (source, mass) in x {
+            let range = self.row_range(*source);
+            work.rows_read += 1;
+            work.edges_read += range.len();
             for (target, transfer) in self.targets[range.clone()]
                 .iter()
                 .zip(&self.transfer[range])
             {
-                y[*target] = y[*target].add(&transfer.mul(mass)?)?;
+                sink.add(*target, transfer.mul(mass)?)?;
             }
         }
+        sink.finish()
+    }
+
+    fn run_total(
+        &self,
+        restart: &SparseVector<S>,
+        work: &mut ChainWork,
+    ) -> Result<TotalRun<S>, TrustError> {
+        let one = S::one();
+        let cap = S::from_rational(&self.parameters.clip_cap)?;
+        let distance_factor = S::from_rational(
+            &(&(&Rational::one() - &self.parameters.restart)
+                * &(&Rational::one() - &self.parameters.decay)),
+        )?;
+        // x⁰ = clip(ρ·a) = ρ·a: `SeedPlan::new` refused any seed with ρ·a_k > C.
+        let mut x = restart.clone();
+        let mut steps = vec![StepAccount {
+            mass: sum(&x)?,
+            distance_sink: S::zero(),
+            row_sink: S::zero(),
+            clip_sink: S::zero(),
+        }];
+        let mut clip_factors = Vec::with_capacity(self.parameters.depth as usize);
+        for _ in 0..self.parameters.depth {
+            let mut y = self.propagate(&x, restart, work)?;
+            let previous_mass = &steps[steps.len() - 1].mass;
+            let distance_sink = distance_factor.mul(previous_mass)?;
+            let row_sink = x.iter().try_fold(S::zero(), |total, (member, mass)| {
+                total.add(&self.row_loss[*member].mul(mass)?)
+            })?;
+            let mut clip_sink = S::zero();
+            let mut factors = Vec::new();
+            for (member, value) in &mut y {
+                // Both arms are enclosures of the same continuous f = min(1, C/y) and
+                // x = min(C, y); the test only avoids dividing where no clip can bind.
+                if value.certainly_at_most(&cap) {
+                    continue;
+                }
+                factors.push((*member, cap.checked_div(value)?.minimum(&one)));
+                clip_sink = clip_sink.add(&value.saturating_sub(&cap))?;
+                *value = value.minimum(&cap);
+            }
+            x = y;
+            steps.push(StepAccount {
+                mass: sum(&x)?,
+                distance_sink,
+                row_sink,
+                clip_sink,
+            });
+            clip_factors.push(factors);
+        }
+        Ok(TotalRun {
+            standing: x,
+            steps,
+            clip_factors,
+        })
+    }
+
+    fn replay_group(
+        &self,
+        restart: &SparseVector<S>,
+        clip_factors: &[SparseVector<S>],
+        work: &mut ChainWork,
+    ) -> Result<SparseVector<S>, TrustError> {
+        let mut x = restart.clone();
+        for factors in clip_factors {
+            let mut y = self.propagate(&x, restart, work)?;
+            let mut pending = factors.iter().peekable();
+            for (member, value) in &mut y {
+                while pending.next_if(|(clipped, _)| clipped < member).is_some() {}
+                if let Some((_, factor)) = pending.next_if(|(clipped, _)| clipped == member) {
+                    *value = factor.mul(value)?;
+                }
+            }
+            x = y;
+        }
+        Ok(x)
+    }
+}
+
+/// Sums contributions per member, densely or by sorting (see [`DENSE_ACCUMULATION_RATIO`]).
+enum Accumulator<S> {
+    Dense(Vec<Option<S>>),
+    Sorted(Vec<(usize, S)>),
+}
+
+impl<S: Scalar> Accumulator<S> {
+    fn new(members: usize, contributions: usize) -> Self {
+        if contributions.saturating_mul(DENSE_ACCUMULATION_RATIO) >= members {
+            Self::Dense(vec![None; members])
+        } else {
+            Self::Sorted(Vec::with_capacity(contributions))
+        }
+    }
+
+    fn add(&mut self, member: usize, value: S) -> Result<(), TrustError> {
+        match self {
+            Self::Dense(slots) => {
+                let slot = &mut slots[member];
+                *slot = Some(match slot.take() {
+                    Some(total) => total.add(&value)?,
+                    None => value,
+                });
+            }
+            Self::Sorted(contributions) => contributions.push((member, value)),
+        }
         Ok(())
+    }
+
+    fn finish(self) -> Result<SparseVector<S>, TrustError> {
+        let summed: SparseVector<S> = match self {
+            Self::Dense(slots) => slots
+                .into_iter()
+                .enumerate()
+                .filter_map(|(member, value)| value.map(|value| (member, value)))
+                .collect(),
+            Self::Sorted(mut contributions) => {
+                contributions.sort_by_key(|(member, _)| *member);
+                let mut summed: SparseVector<S> = Vec::with_capacity(contributions.len());
+                for (member, value) in contributions {
+                    match summed.last_mut() {
+                        Some((last, total)) if *last == member => *total = total.add(&value)?,
+                        _ => summed.push((member, value)),
+                    }
+                }
+                summed
+            }
+        };
+        Ok(summed
+            .into_iter()
+            .filter(|(_, value)| !value.is_exact_zero())
+            .collect())
     }
 }
 
 struct TotalRun<S> {
-    standing: Vec<S>,
+    standing: SparseVector<S>,
     steps: Vec<StepAccount<S>>,
-    clip_factors: Vec<Vec<S>>,
+    clip_factors: Vec<SparseVector<S>>,
 }
 
-fn sum<S: Scalar>(values: &[S]) -> Result<S, TrustError> {
+fn sum<S: Scalar>(values: &SparseVector<S>) -> Result<S, TrustError> {
     values
         .iter()
-        .try_fold(S::zero(), |total, value| total.add(value))
-}
-
-fn run_total<G, S: Scalar>(
-    graph: &Graph<S>,
-    seeds: &SeedPlan<G, S>,
-    parameters: &ChainParameters,
-) -> Result<TotalRun<S>, TrustError> {
-    let one = S::one();
-    let cap = S::from_rational(&parameters.clip_cap)?;
-    let distance_factor = S::from_rational(
-        &(&(&Rational::one() - &graph.restart) * &(&Rational::one() - &graph.decay)),
-    )?;
-    // x⁰ = clip(ρ·a) = ρ·a: `SeedPlan::new` refused any seed with ρ·a_k > C.
-    let mut x = seeds.restart.clone();
-    let mut steps = vec![StepAccount {
-        mass: sum(&x)?,
-        distance_sink: S::zero(),
-        row_sink: S::zero(),
-        clip_sink: S::zero(),
-    }];
-    let mut clip_factors = Vec::with_capacity(parameters.depth as usize);
-    for _ in 0..parameters.depth {
-        let mut y = seeds.restart.clone();
-        graph.propagate(&x, &mut y)?;
-        let previous_mass = &steps[steps.len() - 1].mass;
-        let distance_sink = distance_factor.mul(previous_mass)?;
-        let row_sink = graph
-            .row_loss
-            .iter()
-            .zip(&x)
-            .try_fold(S::zero(), |total, (loss, mass)| total.add(&loss.mul(mass)?))?;
-        let mut clip_sink = S::zero();
-        let mut factors = Vec::with_capacity(y.len());
-        for value in &mut y {
-            // Both arms are enclosures of the same continuous f = min(1, C/y) and x = min(C, y);
-            // the test only avoids dividing where no clip can bind.
-            if value.certainly_at_most(&cap) {
-                factors.push(one.clone());
-            } else {
-                factors.push(cap.checked_div(value)?.minimum(&one));
-                clip_sink = clip_sink.add(&value.saturating_sub(&cap))?;
-                *value = value.minimum(&cap);
-            }
-        }
-        x = y;
-        steps.push(StepAccount {
-            mass: sum(&x)?,
-            distance_sink,
-            row_sink,
-            clip_sink,
-        });
-        clip_factors.push(factors);
-    }
-    Ok(TotalRun {
-        standing: x,
-        steps,
-        clip_factors,
-    })
-}
-
-fn replay_group<S: Scalar>(
-    graph: &Graph<S>,
-    restart: &[(usize, S)],
-    clip_factors: &[Vec<S>],
-) -> Result<Vec<S>, TrustError> {
-    let members = graph.row_loss.len();
-    let mut seeded = vec![S::zero(); members];
-    for (member, mass) in restart {
-        seeded[*member] = mass.clone();
-    }
-    let mut x = seeded.clone();
-    for factors in clip_factors {
-        let mut y = seeded.clone();
-        graph.propagate(&x, &mut y)?;
-        for (value, factor) in y.iter_mut().zip(factors) {
-            if !value.is_exact_zero() {
-                *value = factor.mul(value)?;
-            }
-        }
-        x = y;
-    }
-    Ok(x)
+        .try_fold(S::zero(), |total, (_, value)| total.add(value))
 }
 
 fn referee_weights<S: Scalar>(
-    anchor_relative: &[Vec<S>],
-    is_seed: &[bool],
+    anchor_relative: &[SparseVector<S>],
+    seed_members: &[usize],
     quorum: usize,
-) -> Result<Vec<S>, TrustError> {
+) -> Result<SparseVector<S>, TrustError> {
     let one = S::one();
-    let mut column = Vec::with_capacity(anchor_relative.len());
-    is_seed
+    let mut members: Vec<usize> = anchor_relative
         .iter()
-        .enumerate()
-        .map(|(member, seed)| {
-            if *seed {
-                return Ok(one.clone());
+        .flat_map(|group| group.iter().map(|(member, _)| *member))
+        .chain(seed_members.iter().copied())
+        .collect();
+    members.sort_unstable();
+    members.dedup();
+    let mut cursors = vec![0_usize; anchor_relative.len()];
+    let mut column = Vec::with_capacity(anchor_relative.len());
+    let mut weights = Vec::with_capacity(members.len());
+    for member in members {
+        column.clear();
+        for (group, cursor) in anchor_relative.iter().zip(&mut cursors) {
+            match group.get(*cursor) {
+                Some((holder, value)) if *holder == member => {
+                    column.push(value.clone());
+                    *cursor += 1;
+                }
+                _ => column.push(S::zero()),
             }
-            column.clear();
-            column.extend(anchor_relative.iter().map(|group| group[member].clone()));
+        }
+        let weight = if seed_members.binary_search(&member).is_ok() {
+            one.clone()
+        } else {
             S::nth_largest(&column, quorum)
                 .map(|value| value.minimum(&one))
-                .ok_or_else(|| invalid("quorum exceeds the number of seed groups"))
-        })
-        .collect()
+                .ok_or_else(|| invalid("quorum exceeds the number of seed groups"))?
+        };
+        if !weight.is_exact_zero() {
+            weights.push((member, weight));
+        }
+    }
+    Ok(weights)
 }
 
+fn densify<S: Clone>(members: usize, sparse: &SparseVector<S>, default: &S) -> Vec<S> {
+    let mut dense = vec![default.clone(); members];
+    for (member, value) in sparse {
+        dense[*member] = value.clone();
+    }
+    dense
+}
+
+impl<G, S: Scalar> ChainRun<G, S> {
+    fn into_dense<M>(self, members: Vec<M>) -> ChainOutput<M, G, S> {
+        let count = members.len();
+        let (zero, one) = (S::zero(), S::one());
+        let dense = |vector: &SparseVector<S>| densify(count, vector, &zero);
+        ChainOutput {
+            groups: self.groups,
+            group_shares: self.group_shares,
+            standing: dense(&self.standing),
+            group_standing: self.group_standing.iter().map(dense).collect(),
+            anchor_relative: self.anchor_relative.iter().map(dense).collect(),
+            referee_weight: dense(&self.referee_weight),
+            steps: self.steps,
+            clip_factors: self
+                .clip_factors
+                .iter()
+                .map(|factors| densify(count, factors, &one))
+                .collect(),
+            effective_quorum: self.effective_quorum,
+            members,
+        }
+    }
+
+    /// Members that held mass at any step.
+    pub fn members_reached(&self) -> usize {
+        self.standing.len()
+    }
+}
+
+#[cfg(test)]
+mod sparse_tests;
 #[cfg(test)]
 mod tests;

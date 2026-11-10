@@ -196,6 +196,53 @@ fn worked_vector_of_the_specification() {
     assert_eq!(output.steps[1].mass, r(7, 12));
 }
 
+/// Spec §5: `h` is relative to one mean seed of the group, so the size of an anchor group does
+/// not dilute a member one of its anchors vouches for, and two anchors of one group add up.
+#[test]
+fn the_size_of_an_anchor_group_does_not_dilute_a_member_it_vouches_for() {
+    let chain = parameters(r(1, 2), r(1, 1), 2, r(1, 1), 1);
+    let alone = run(
+        &input(
+            &["anchor", "member"],
+            vec![row("anchor", &[("member", r(1, 3))])],
+            vec![seed("anchor", "council", 1)],
+        ),
+        &chain,
+    );
+    let among_five = run(
+        &input(
+            &["anchor", "b", "c", "d", "e", "member"],
+            vec![row("anchor", &[("member", r(1, 3))])],
+            vec![
+                seed("anchor", "council", 1),
+                seed("b", "council", 1),
+                seed("c", "council", 1),
+                seed("d", "council", 1),
+                seed("e", "council", 1),
+            ],
+        ),
+        &chain,
+    );
+    assert_eq!(relative(&alone, "council", "member"), &r(1, 6));
+    assert_eq!(
+        relative(&among_five, "council", "member"),
+        relative(&alone, "council", "member")
+    );
+
+    let two_vouch = run(
+        &input(
+            &["anchor", "b", "member"],
+            vec![
+                row("anchor", &[("member", r(1, 3))]),
+                row("b", &[("member", r(1, 3))]),
+            ],
+            vec![seed("anchor", "council", 1), seed("b", "council", 1)],
+        ),
+        &chain,
+    );
+    assert_eq!(relative(&two_vouch, "council", "member"), &r(1, 3));
+}
+
 fn two_anchor_chain() -> ChainInput<Member, Member, Rational> {
     input(
         &["S1", "S2", "M", "N"],

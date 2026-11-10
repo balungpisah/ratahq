@@ -1,7 +1,8 @@
-//! Offline command names and accepted flags; handlers retain validation order.
+//! Offline command names, accepted value flags and accepted switches (flags without a value);
+//! handlers retain validation order.
 
 macro_rules! commands {
-    ($($($variant:ident => $name:literal)|+ [$($flag:literal),* $(,)?]),+ $(,)?) => {
+    ($($($variant:ident => $name:literal)|+ [$($flag:literal),* $(,)?] $({$($switch:literal),* $(,)?})?),+ $(,)?) => {
         #[derive(Clone, Copy, Eq, PartialEq)]
         pub(super) enum Command {
             $($($variant,)+)+
@@ -20,6 +21,12 @@ macro_rules! commands {
                     $($(Self::$variant)|+ => &[$($flag),*],)+
                 }
             }
+
+            pub(super) fn switches(self) -> &'static [&'static str] {
+                match self {
+                    $($(Self::$variant)|+ => &[$($($switch),*)?],)+
+                }
+            }
         }
     };
 }
@@ -32,4 +39,5 @@ commands! {
     Revoke => "revoke" ["snapshot", "subject"],
     Residue => "residue" ["artifact", "group"],
     VerifyManifest => "verify-manifest" ["manifest"],
+    Trust => "trust" ["input"] {"exact", "explain"},
 }
