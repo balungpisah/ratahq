@@ -216,17 +216,20 @@ before the pass closes.
 | 1A-i | `ratahq-canonical` (R1) + engine/cli clean-up (R2 except executor) | done `5fb841b` |
 | 1B | shell, consumer-client, contract additions, browser JS (R12) | done `5fb841b` |
 | 1A-ii(a) | trust math core: certified Beta quantile, `Scalar`/`Interval64`, clipped-restart chain, oracle cross-check (spec `2026-11-10-trust-math-v2.md` §5, §7, §8) | done `5fb841b` |
-| 1A-ii(b) | trust engine layer: signals, graph, last step, opinion, explanation, attack-bound tests, `ratahq-cli trust`, scaling (spec §3, §4, §6, §10) | running (worktree) |
-| 2A | identity + tenancy (R6, R7) | running |
+| 1A-ii(b) | trust engine layer: signals, graph, last step, opinion, explanation, attack-bound tests, `ratahq-cli trust`, scaling (spec §3, §4, §6, §10) | done `2756523`; independent math review running |
+| 2A | identity + tenancy (R6, R7) | done `7c87ba7`; independent review running |
 | 2B | store + PostgreSQL internals and conformance (R9 non-surface part) | running |
-| 3 | evidence ledger: incremental authenticated tenant view, paged store reads (R4, R5) | pending |
-| 4 | derivations and reliability arithmetic (R3) | pending |
-| 5 | platform evidence intake: service command, API, contract, clients (R14) | pending |
-| 6 | live standing: graph derivation, governed release, cache, passport channel, contract, clients, risk-acceptance card (R15) | pending |
+| 5 | platform evidence intake (R14; design `2026-11-10-platform-trust-api.md` §2) | next, after 2B |
+| 6 | live trust opinions: evidence→engine mapping, governed release, cache, route, contract, clients, end-to-end proof, knowledge card (R15; design §3–§5) | pending |
+| 3 | hardening: evidence ledger incremental authenticated view, paged store reads (R4, R5) | pending |
+| 4 | derivations and reliability arithmetic on the engine's certified quantile (R3) | pending |
 | 7 | sealed format 11 + store surface (R8, R9 surface part) | pending |
 | 8 | service command skeleton (R10) + API (R11) | pending |
 | 9 | integration tests, gates, comments sweep, docs (R13) | pending |
 | 10 | full gate, independent review, re-survey until nothing worth fixing, push | pending |
+
+Order changed on the owner's instruction: foundation first (5, 6 and their end-to-end proof), then
+hardening (3, 4, 7, 8, 9).
 
 ## Evidence log
 
