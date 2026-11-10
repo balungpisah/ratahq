@@ -59,6 +59,12 @@ pub fn map_client_error(error: ClientError) -> (StatusCode, String, String) {
         ClientError::InvalidContributionIdentifier => {
             malformed("claim or subject identifier is invalid")
         }
+        ClientError::InvalidMembershipAccountRef => {
+            malformed("membership account reference is invalid")
+        }
+        ClientError::InvalidMembershipHandle => {
+            malformed("membership handle must be 32 lowercase hexadecimal characters")
+        }
         ClientError::InvalidExpectedParticipationEpoch | ClientError::InvalidProjectionBinding => {
             malformed("contribution binding is invalid")
         }
@@ -310,6 +316,8 @@ mod tests {
             ClientError::InvalidCredential,
             ClientError::InvalidOperationId,
             ClientError::InvalidContributionIdentifier,
+            ClientError::InvalidMembershipAccountRef,
+            ClientError::InvalidMembershipHandle,
             ClientError::InvalidExpectedParticipationEpoch,
             ClientError::InvalidProjectionBinding,
             ClientError::InvalidClientId,
@@ -351,6 +359,8 @@ mod tests {
                 ClientError::InvalidCredential
                 | ClientError::InvalidOperationId
                 | ClientError::InvalidContributionIdentifier
+                | ClientError::InvalidMembershipAccountRef
+                | ClientError::InvalidMembershipHandle
                 | ClientError::InvalidExpectedParticipationEpoch
                 | ClientError::InvalidProjectionBinding
                 | ClientError::InvalidClientId
