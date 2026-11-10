@@ -117,6 +117,8 @@ struct Fixture {
     store: InMemoryStore,
     consumer: String,
     members: Members,
+    /// Membership id by scenario role, for lifecycle transitions.
+    memberships: BTreeMap<&'static str, String>,
 }
 
 async fn token(
@@ -188,6 +190,7 @@ async fn provisioned() -> Fixture {
         .unwrap();
     let consumer = token(&mut service, CONSUMER_CLIENT, CONSUMER_KEY, CONSUMER_SEED).await;
     let mut handles = BTreeMap::new();
+    let mut memberships = BTreeMap::new();
     for (application, subject) in [
         (CONSUMER_APPLICATION, "anchor"),
         (CONSUMER_APPLICATION, "referee"),
@@ -209,6 +212,7 @@ async fn provisioned() -> Fixture {
             .await
             .unwrap();
         handles.insert(subject, provisioned.handle);
+        memberships.insert(subject, provisioned.membership);
     }
     set_clock(&mut service);
     let members = Members {
@@ -224,6 +228,7 @@ async fn provisioned() -> Fixture {
         store,
         consumer,
         members,
+        memberships,
     };
     let members = &fixture.members;
     publish_roster(
@@ -284,6 +289,7 @@ async fn restart(fixture: Fixture, releases: Vec<TrustRelease>) -> Fixture {
         store,
         consumer,
         members,
+        memberships,
     } = fixture;
     drop(service);
     let mut service = PersistedService::start(config(releases), store.clone())
@@ -295,29 +301,50 @@ async fn restart(fixture: Fixture, releases: Vec<TrustRelease>) -> Fixture {
         store,
         consumer,
         members,
+        memberships,
     }
+}
+
+/// Suspends the membership of scenario role `role`: it is no longer admitted.
+async fn suspend(fixture: &mut Fixture, role: &str) {
+    let membership = fixture.memberships[role].clone();
+    fixture
+        .service
+        .commit(|owner| {
+            owner.transition_identity_membership(
+                &membership,
+                ratahq_identity::MembershipTransition::Suspend,
+                "trust-opinion-test",
+            )
+        })
+        .await
+        .unwrap();
 }
 
 fn release(fixture: &Fixture, window: (u64, u64)) -> TrustRelease {
     release_with(fixture, window, parameter_set())
 }
 
+/// The scenario's release: the anchor seeds the community view; the anchor and the target
+/// are the verifiers, because the worked vector's resolutions are theirs.
 fn release_with(
     fixture: &Fixture,
     window: (u64, u64),
     parameters: ratahq_engine::trust::parameters::TrustParameterSet,
 ) -> TrustRelease {
-    sign_release(
-        release_content(
-            TENANT,
-            CONSUMER_APPLICATION,
-            CONTEXT,
-            &[&fixture.members.anchor],
-            parameters,
-            window,
-        ),
-        &governor(),
-    )
+    let mut content = release_content(
+        TENANT,
+        CONSUMER_APPLICATION,
+        CONTEXT,
+        &[&fixture.members.anchor],
+        parameters,
+        window,
+    );
+    content.verifiers = Some(vec![
+        MembershipHandle::new(fixture.members.anchor.as_str()).unwrap(),
+        MembershipHandle::new(fixture.members.target.as_str()).unwrap(),
+    ]);
+    sign_release(content, &governor())
 }
 
 fn envelope(actor: &str, delivery: &str, occurred_at: u64) -> EvidenceEnvelope {
@@ -504,7 +531,7 @@ async fn submit(fixture: &Fixture, request: EvidenceRecordRequest) {
 /// R vouches for the target T twice, observes T once and gives one adverse vouch; R's four
 /// observations of a fourth member resolve three times corroborating and once contradicting,
 /// so R's judgement records are 3 corroborated, 1 contradicted. Resolvers are distinct from the
-/// assessment and outcome actors, as the ledger requires.
+/// assessment and outcome actors, as the ledger requires, and are the release's verifiers.
 fn worked_vector(members: &Members) -> Vec<EvidenceRecordRequest> {
     use AssessmentDirection::{Adverse, Favorable};
     use AssessmentMeaning::{InferredCapability, Observation};
@@ -617,6 +644,56 @@ async fn read(
     request: TrustOpinionRequest,
 ) -> Result<TrustOpinionAnswer, ServiceError> {
     read_at(fixture, request, NOW).await
+}
+
+/// Disputes the record `target` (with predecessor `disputed`) as member `actor`.
+async fn dispute(
+    fixture: &Fixture,
+    label: &str,
+    actor: &str,
+    target: EvidenceRecordRef,
+    disputed: &EvidenceRecordRequest,
+) {
+    let content = EvidenceLifecycleTransitionContent {
+        transition_id: TransitionId::new(local(&format!("dispute-{label}"))).unwrap(),
+        actor_handle: MembershipHandle::new(actor).unwrap(),
+        idempotency_key: IdempotencyKey::new(key(&format!("dispute-{label}"))).unwrap(),
+        key_epoch: 1,
+        target,
+        kind: TransitionKind::Dispute,
+        predecessor_digest: record_digest(disputed),
+        justification: Some("the subject contests this record".to_owned()),
+        successor: None,
+        occurred_at: NOW - 10,
+        expires_at: NOW + 1_000,
+    };
+    let (signature_sha256, content_digest, signature_hex) = sign(&content);
+    let transition = EvidenceTransitionRequest {
+        transition: EvidenceLifecycleTransitionWire {
+            schema_version: EVIDENCE_LIFECYCLE_TRANSITION_SCHEMA.to_owned(),
+            content,
+            signature_sha256,
+            content_digest,
+        },
+        signature_hex,
+        provenance: SubmittedProvenance {
+            channel: ProvenanceChannel::ConsumerDeclaration,
+            observation_opportunity_id: ObservationOpportunityId::new("opportunity-2").unwrap(),
+        },
+    };
+    fixture
+        .service
+        .read_authority()
+        .prepare_evidence_transition(
+            &fixture.consumer,
+            &key(&format!("dispute-{label}")),
+            transition,
+            NOW,
+        )
+        .unwrap()
+        .submit(fixture.service.read_authority_handle())
+        .await
+        .unwrap();
 }
 
 async fn read_at(
@@ -1156,9 +1233,10 @@ fn key_for(head: u64, release: &str, bucket: Option<u64>) -> AreaKey {
             application: ApplicationId::new(CONSUMER_APPLICATION).unwrap(),
             context: ContextId::new(CONTEXT).unwrap(),
             release_digest: release.to_owned(),
-            bucket,
         },
+        bucket,
         journal_head: head,
+        excluded_sources: Vec::new(),
     }
 }
 
@@ -1166,10 +1244,14 @@ fn empty_area() -> Arc<CachedArea> {
     let mapped = crate::trust_evidence::map_area(
         &[],
         None,
-        &ApplicationId::new(CONSUMER_APPLICATION).unwrap(),
-        &ContextId::new(CONTEXT).unwrap(),
-        std::iter::empty(),
-        0,
+        &crate::trust_evidence::AreaSelection {
+            application: &ApplicationId::new(CONSUMER_APPLICATION).unwrap(),
+            context: &ContextId::new(CONTEXT).unwrap(),
+            anchors: Vec::new(),
+            verifiers: BTreeSet::new(),
+            excluded_sources: &BTreeSet::new(),
+            cutoff: 0,
+        },
     )
     .unwrap();
     Arc::new(build_area(mapped, &parameter_set().validate().unwrap(), 0).unwrap())
@@ -1269,11 +1351,11 @@ async fn single_flight_shares_one_build_and_a_failure_is_not_cached() {
 #[tokio::test]
 async fn the_cache_holds_a_bounded_number_of_areas() {
     let cache = TrustAreaCache::default();
-    for index in 0..(MAX_CACHED_AREAS as u64 + 8) {
+    for index in 0..(DEFAULT_CACHED_AREAS as u64 + 8) {
         take(&cache, key_for(1, &format!("release-{index:03}"), None)).await;
     }
     let keys = cache.cached_keys();
-    assert_eq!(keys.len(), MAX_CACHED_AREAS);
+    assert_eq!(keys.len(), DEFAULT_CACHED_AREAS);
     assert!(
         !keys.contains(&key_for(1, "release-000", None)),
         "least recently used goes first"
@@ -1373,3 +1455,455 @@ async fn the_community_chain_runs_once_per_cached_area() {
     );
     assert!(explained.explanation.is_some());
 }
+
+#[tokio::test]
+async fn disputed_excluded_counts_only_records_about_the_target() {
+    let fixture = served().await;
+    let about_target = assessment(
+        "r-t-1",
+        &fixture.members.referee,
+        &fixture.members.target,
+        AssessmentMeaning::InferredCapability,
+        AssessmentDirection::Favorable,
+        NOW - 500,
+    );
+    dispute(
+        &fixture,
+        "r-t-1",
+        &fixture.members.target,
+        EvidenceRecordRef::Assessment(AssessmentId::new(local("r-t-1")).unwrap()),
+        &about_target,
+    )
+    .await;
+    let about_other = assessment(
+        "case-1",
+        &fixture.members.referee,
+        &fixture.members.other,
+        AssessmentMeaning::Observation,
+        AssessmentDirection::Favorable,
+        NOW - 500,
+    );
+    dispute(
+        &fixture,
+        "case-1",
+        &fixture.members.other,
+        EvidenceRecordRef::Assessment(AssessmentId::new(local("case-1")).unwrap()),
+        &about_other,
+    )
+    .await;
+    let answer = read(&fixture, community(&fixture)).await.unwrap();
+    assert_eq!(
+        answer.disputed_excluded,
+        Some(1),
+        "the dispute about another member is not this answer's"
+    );
+}
+
+#[tokio::test]
+async fn a_resource_ceiling_leaves_the_counts_absent() {
+    let mut fixture = provisioned().await;
+    for record in worked_vector(&fixture.members) {
+        submit(&fixture, record).await;
+    }
+    register_grant(&mut fixture, GRANT_PERIOD).await;
+    let mut parameters = parameter_set();
+    parameters.ceilings.members = 2;
+    let release = release_with(&fixture, WINDOW, parameters);
+    let fixture = restart(fixture, vec![release]).await;
+    let answer = read(&fixture, community(&fixture)).await.unwrap();
+    assert_eq!(
+        answer.abstentions,
+        vec![TrustAbstention::ResourceBudgetExceeded]
+    );
+    assert_eq!(answer.contributing_referees, None);
+    assert_eq!(answer.distinct_dependencies, None);
+    assert_eq!(answer.favourable, None);
+    let wire = serde_json::to_value(&answer).unwrap();
+    assert!(wire.get("contributing_referees").is_none());
+    assert!(wire.get("distinct_dependencies").is_none());
+}
+
+#[tokio::test]
+async fn a_viewer_without_an_established_entry_abstains_with_viewer_control_unknown() {
+    let fixture = served().await;
+    let members = &fixture.members;
+    publish_roster(
+        &fixture.store,
+        2,
+        &[
+            &members.anchor,
+            &members.referee,
+            &members.target,
+            &members.other,
+        ],
+    )
+    .await;
+    let answer = read(
+        &fixture,
+        request(
+            &fixture,
+            TrustOpinionView::Personal,
+            Some(&fixture.members.silent),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        answer.abstentions,
+        vec![TrustAbstention::ViewerControlUnknown]
+    );
+    assert_eq!(answer.favourable, None);
+    assert_eq!(answer.contributing_referees, None);
+    assert_eq!(answer.disputed_excluded, None);
+    assert_eq!(answer.explanation, None);
+    assert!(answer.lineage.release_digest.is_some());
+    assert!(answer.lineage.evidence_journal_head.is_some());
+    let community = read(&fixture, community(&fixture)).await.unwrap();
+    assert_worked_vector(&community, &fixture);
+}
+
+#[tokio::test]
+async fn every_verifier_must_be_an_admitted_established_member() {
+    let base = || async {
+        let mut fixture = provisioned().await;
+        for record in worked_vector(&fixture.members) {
+            submit(&fixture, record).await;
+        }
+        register_grant(&mut fixture, GRANT_PERIOD).await;
+        fixture
+    };
+    let with_verifiers = |fixture: &Fixture, verifiers: &[&String]| {
+        let mut content = release(fixture, WINDOW).content;
+        content.verifiers = Some(
+            verifiers
+                .iter()
+                .map(|handle| MembershipHandle::new(handle.as_str()).unwrap())
+                .collect(),
+        );
+        sign_release(content, &governor())
+    };
+
+    let fixture = base().await;
+    let foreign = with_verifiers(
+        &fixture,
+        &[&fixture.members.anchor, &fixture.members.foreign],
+    );
+    let fixture = restart(fixture, vec![foreign]).await;
+    let answer = read(&fixture, community(&fixture)).await.unwrap();
+    assert_eq!(
+        answer.abstentions,
+        vec![TrustAbstention::ReleaseUnavailable]
+    );
+    assert_eq!(
+        answer.lineage.evidence_journal_head, None,
+        "refused at prepare"
+    );
+
+    let fixture = base().await;
+    let members = &fixture.members;
+    publish_roster(
+        &fixture.store,
+        2,
+        &[
+            &members.anchor,
+            &members.referee,
+            &members.target,
+            &members.other,
+        ],
+    )
+    .await;
+    let unestablished = with_verifiers(
+        &fixture,
+        &[&fixture.members.anchor, &fixture.members.silent],
+    );
+    let fixture = restart(fixture, vec![unestablished]).await;
+    let answer = read(&fixture, community(&fixture)).await.unwrap();
+    assert_eq!(
+        answer.abstentions,
+        vec![TrustAbstention::ReleaseUnavailable]
+    );
+    assert!(
+        answer.lineage.evidence_journal_head.is_some(),
+        "refused against the cut's roster"
+    );
+    assert_eq!(answer.favourable, None);
+}
+
+/// A member that leaves between two reads stops counting, and is never named again.
+#[tokio::test]
+async fn a_source_that_leaves_between_two_reads_stops_counting() {
+    let fixture = served().await;
+    submit(
+        &fixture,
+        event(
+            "e-x-t",
+            &fixture.members.other,
+            &fixture.members.target,
+            NOW - 100,
+        ),
+    )
+    .await;
+    let before = read(&fixture, community(&fixture)).await.unwrap();
+    let other = fixture.members.other.clone();
+    let named = |answer: &TrustOpinionAnswer| {
+        answer
+            .explanation
+            .as_ref()
+            .unwrap()
+            .referees
+            .iter()
+            .any(|referee| referee.member == other)
+    };
+    assert!(named(&before), "the interaction's author is a referee");
+    assert_ne!(before.favourable.as_deref(), Some("0.4999"));
+
+    let mut fixture = fixture;
+    suspend(&mut fixture, "other").await;
+    let after = read(&fixture, community(&fixture)).await.unwrap();
+    assert!(!named(&after), "a departed member is never named");
+    assert_eq!(
+        after.lineage.evidence_journal_head,
+        before.lineage.evidence_journal_head
+    );
+    assert_worked_vector(&after, &fixture);
+    assert_eq!(
+        fixture.service.read_authority().trust_area_builds(),
+        2,
+        "admission is part of the cache key"
+    );
+}
+
+async fn prepared_and_fetched(
+    fixture: &Fixture,
+    request: TrustOpinionRequest,
+    now: u64,
+) -> crate::FetchedTrustOpinion<InMemoryStore> {
+    fixture
+        .service
+        .read_authority()
+        .prepare_trust_opinion(&fixture.consumer, request, now)
+        .unwrap()
+        .fetch()
+        .await
+}
+
+fn assert_lapsed(answer: &TrustOpinionAnswer) {
+    assert_eq!(
+        answer.abstentions,
+        vec![TrustAbstention::ReleaseUnavailable]
+    );
+    assert_eq!(answer.favourable, None);
+    assert_eq!(answer.contributing_referees, None);
+    assert_eq!(answer.explanation, None);
+    assert!(answer.lineage.release_digest.is_some());
+}
+
+#[tokio::test]
+async fn an_anchor_leaving_between_prepare_and_finalize_answers_release_unavailable() {
+    let mut fixture = served().await;
+    let fetched = prepared_and_fetched(&fixture, community(&fixture), NOW).await;
+    suspend(&mut fixture, "anchor").await;
+    let answer = fixture
+        .service
+        .read_authority()
+        .finalize_trust_opinion(fetched, NOW)
+        .unwrap();
+    assert_lapsed(&answer);
+    assert!(answer.lineage.evidence_journal_head.is_some());
+}
+
+#[tokio::test]
+async fn a_release_window_closing_between_prepare_and_finalize_answers_release_unavailable() {
+    let mut fixture = provisioned().await;
+    for record in worked_vector(&fixture.members) {
+        submit(&fixture, record).await;
+    }
+    register_grant(&mut fixture, GRANT_PERIOD).await;
+    let closing = release(&fixture, (NOW - 1_000, NOW + 1));
+    let fixture = restart(fixture, vec![closing]).await;
+    let fetched = prepared_and_fetched(&fixture, community(&fixture), NOW).await;
+    let answer = fixture
+        .service
+        .read_authority()
+        .finalize_trust_opinion(fetched, NOW + 1)
+        .unwrap();
+    assert_lapsed(&answer);
+}
+
+#[tokio::test]
+async fn a_decay_bucket_ending_between_prepare_and_finalize_answers_release_unavailable() {
+    let mut fixture = provisioned().await;
+    for record in worked_vector(&fixture.members) {
+        submit(&fixture, record).await;
+    }
+    register_grant(&mut fixture, GRANT_PERIOD).await;
+    let mut parameters = parameter_set();
+    parameters.time_decay.vouch = TimeDecay::Retention {
+        retention: Rational::new(1, 2),
+        bucket_seconds: 400,
+    };
+    let release = release_with(&fixture, WINDOW, parameters);
+    let fixture = restart(fixture, vec![release]).await;
+    let last_second = NOW - NOW % 400 + 399;
+    let fetched = prepared_and_fetched(&fixture, community(&fixture), last_second).await;
+    let same_bucket = fixture
+        .service
+        .read_authority()
+        .finalize_trust_opinion(fetched, last_second)
+        .unwrap();
+    assert!(same_bucket.abstentions.is_empty());
+    let fetched = prepared_and_fetched(&fixture, community(&fixture), last_second).await;
+    let next_bucket = fixture
+        .service
+        .read_authority()
+        .finalize_trust_opinion(fetched, last_second + 1)
+        .unwrap();
+    assert_lapsed(&next_bucket);
+}
+
+#[tokio::test]
+async fn a_grant_withdrawn_between_prepare_and_finalize_is_refused() {
+    let mut fixture = served().await;
+    let fetched = prepared_and_fetched(&fixture, community(&fixture), NOW).await;
+    let consumer = fixture.consumer.clone();
+    let target = fixture.members.target.clone();
+    fixture
+        .service
+        .withdraw_owner_presentation_grant(
+            &consumer,
+            WithdrawOwnerPresentationGrantCommand {
+                idempotency_key: key("withdraw-mid-read"),
+                created_at_unix_seconds: NOW,
+                owner_presentation_grant_id: GRANT.to_owned(),
+                subject: target,
+                expected_consent_revision: 1,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        code(
+            fixture
+                .service
+                .read_authority()
+                .finalize_trust_opinion(fetched, NOW)
+        ),
+        "owner-presentation-refused"
+    );
+}
+
+#[tokio::test]
+async fn a_build_whose_caller_went_away_completes_and_a_retry_joins_it() {
+    let cache = TrustAreaCache::default();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let first = {
+        let cache = cache.clone();
+        let gate = Arc::clone(&gate);
+        tokio::spawn(async move {
+            cache
+                .get_or_build(key_for(1, "release-a", None), || async move {
+                    gate.notified().await;
+                    Ok(empty_area())
+                })
+                .await
+        })
+    };
+    while cache.builds() == 0 {
+        tokio::task::yield_now().await;
+    }
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    gate.notify_one();
+    let joined = cache
+        .get_or_build(key_for(1, "release-a", None), || async {
+            panic!("the retry must join the running build")
+        })
+        .await
+        .unwrap();
+    assert_eq!(cache.builds(), 1);
+    assert!(Arc::ptr_eq(
+        &joined,
+        &take(&cache, key_for(1, "release-a", None)).await
+    ));
+}
+
+#[tokio::test]
+async fn a_newer_decay_bucket_evicts_the_older_buckets_of_its_scope() {
+    let cache = TrustAreaCache::default();
+    take(&cache, key_for(1, "release-a", Some(0))).await;
+    take(&cache, key_for(1, "release-b", Some(0))).await;
+    take(&cache, key_for(1, "release-a", Some(400))).await;
+    let keys = cache.cached_keys();
+    assert!(!keys.contains(&key_for(1, "release-a", Some(0))));
+    assert!(
+        keys.contains(&key_for(1, "release-b", Some(0))),
+        "another scope keeps its bucket"
+    );
+    assert!(keys.contains(&key_for(1, "release-a", Some(400))));
+    take(&cache, key_for(1, "release-a", Some(0))).await;
+    assert!(
+        !cache
+            .cached_keys()
+            .contains(&key_for(1, "release-a", Some(0))),
+        "a read of an older bucket is answered without being cached"
+    );
+    assert_eq!(cache.builds(), 4);
+}
+
+#[tokio::test]
+async fn cut_opens_of_one_tenant_are_serial_and_other_tenants_proceed() {
+    let cache = TrustAreaCache::default();
+    let running = Arc::new(AtomicU64::new(0));
+    let peak = Arc::new(AtomicU64::new(0));
+    let open = |tenant: &'static str| {
+        let cache = cache.clone();
+        let running = Arc::clone(&running);
+        let peak = Arc::clone(&peak);
+        async move {
+            cache
+                .open_cut_serially(&TenantId::new(tenant).unwrap(), || async {
+                    let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    for _ in 0..4 {
+                        tokio::task::yield_now().await;
+                    }
+                    running.fetch_sub(1, Ordering::SeqCst);
+                })
+                .await
+        }
+    };
+    tokio::join!(open("tenant-a"), open("tenant-a"), open("tenant-a"));
+    assert_eq!(peak.load(Ordering::SeqCst), 1);
+    peak.store(0, Ordering::SeqCst);
+    tokio::join!(open("tenant-a"), open("tenant-b"));
+    assert_eq!(peak.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn the_cache_bound_is_configurable_and_checked_at_start() {
+    let cache = TrustAreaCache::with_capacity(2);
+    for index in 0..4 {
+        take(&cache, key_for(1, &format!("release-{index}"), None)).await;
+    }
+    assert_eq!(cache.cached_keys().len(), 2);
+
+    let fixture = provisioned().await;
+    let store = fixture.store.clone();
+    let release = release(&fixture, WINDOW);
+    drop(fixture);
+    for (entries, starts) in [
+        (Some(0), false),
+        (Some(MAX_CACHED_AREAS + 1), false),
+        (Some(1), true),
+        (None, true),
+    ] {
+        let mut config = config(vec![release.clone()]);
+        config.contextual_evidence.trust_area_cache_entries = entries;
+        let started = PersistedService::start(config, store.clone()).await;
+        assert_eq!(started.is_ok(), starts, "{entries:?}");
+    }
+}
+
+#[path = "trust_opinion_scenario_tests.rs"]
+mod scenarios;

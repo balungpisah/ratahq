@@ -1158,6 +1158,8 @@ mod trust_scenario {
                 "anchor_group": group,
                 "raw_weight": "1",
             })).collect::<Vec<_>>(),
+            // The scenario's one resolution is the target's: it counts only from a verifier.
+            "verifiers": [handles["target"]],
             "effective_at_unix_seconds": fixture.now - 60,
             "expires_at_unix_seconds": fixture.now + 3_600,
         })
@@ -1267,8 +1269,8 @@ mod trust_scenario {
     /// The scenario, with `t` = the fixture's start time:
     ///
     /// - anchor-one vouches for the referee (inferred capability, favourable);
-    /// - anchor-two observes the referee; the witness records the outcome; the target resolves
-    ///   it as corroborating;
+    /// - anchor-two observes the referee; the witness records the outcome; the target, the
+    ///   release's verifier, resolves it as corroborating;
     /// - the referee vouches for the target, observes the target (no resolution), and gives
     ///   one adverse vouch;
     /// - the viewer vouches for the referee;

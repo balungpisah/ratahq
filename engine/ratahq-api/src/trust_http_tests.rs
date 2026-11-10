@@ -117,13 +117,15 @@ fn parameters() -> Value {
     })
 }
 
-fn signed_release(anchor: &str) -> TrustRelease {
+/// The worked vector's resolutions are the anchor's and the target's, so both verify.
+fn signed_release(anchor: &str, target: &str) -> TrustRelease {
     let content: TrustReleaseContent = serde_json::from_value(json!({
         "tenant_id": TENANT,
         "application_id": APPLICATION,
         "context_id": CONTEXT,
         "parameters": parameters(),
         "anchors": [{"membership_handle": anchor, "anchor_group": "anchor-group-0", "raw_weight": "1"}],
+        "verifiers": [anchor, target],
         "effective_at_unix_seconds": NOW - 1_000,
         "expires_at_unix_seconds": NOW + 1_000,
     }))
@@ -449,7 +451,7 @@ async fn fixture() -> Fixture {
         assert_eq!(status, StatusCode::OK, "{body}");
     }
     drop(app);
-    let release = signed_release(&members[0]);
+    let release = signed_release(&members[0], &members[2]);
     let service = PersistedService::start(service_config(vec![release.clone()]), store.clone())
         .await
         .unwrap();

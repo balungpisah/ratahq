@@ -7,7 +7,9 @@
 //! opinion has no claim page whose rows could carry the grant instead. The grant's period must
 //! also cover the serving time, because the opinion is about now. A personal view's viewer is
 //! admitted by [`ReadCore::admit_membership_subject`], the admission every workload effect uses.
-//! Finalize re-runs the whole authorization with fresh time and refuses any drift.
+//! Finalize re-runs the whole authorization with fresh time: a drift of the grant or the
+//! selection is refused; a release that stopped serving (window, anchor or verifier admission,
+//! or a new decay bucket) is reported so the read answers `release-unavailable`.
 
 use std::sync::Arc;
 
@@ -23,18 +25,18 @@ use crate::{
     error::ServiceError,
     evidence_contracts::MembershipHandle,
     service::ReadCore,
-    trust_opinion::{AnswerFrame, TrustOpinionRequest, TrustOpinionView},
+    trust_opinion::{AnswerFrame, TrustOpinionRequest, TrustOpinionView, evaluation_time},
     trust_release::AdmittedTrustRelease,
 };
 
 /// What the release lets this read do, frozen at preparation.
 pub(crate) enum TrustServing {
     /// Answer `release-unavailable` without computing; the digest is known when a release is
-    /// configured but outside its window, or an anchor is not an admitted member.
+    /// configured but outside its window, or an anchor or verifier is not an admitted member.
     Unavailable {
         release_digest: Option<String>,
     },
-    Available(TrustAvailable),
+    Available(Box<TrustAvailable>),
 }
 
 pub(crate) struct TrustAvailable {
@@ -43,16 +45,21 @@ pub(crate) struct TrustAvailable {
 }
 
 impl TrustServing {
-    /// The comparable part: which release, and whether it serves.
-    fn witness(&self) -> (Option<&str>, bool) {
+    fn release(&self) -> Option<&AdmittedTrustRelease> {
         match self {
-            Self::Unavailable { release_digest } => (release_digest.as_deref(), false),
-            Self::Available(available) => (
-                Some(available.parts.release.release.content_digest.as_str()),
-                true,
-            ),
+            Self::Unavailable { .. } => None,
+            Self::Available(available) => Some(&available.parts.release),
         }
     }
+}
+
+/// Whether the release a fetched answer was computed under still serves at finalize.
+pub(crate) enum ReleaseCheck {
+    Holds,
+    /// Release `release_unavailable` instead of the computed answer.
+    Lapsed {
+        release_digest: Option<String>,
+    },
 }
 
 pub(crate) struct TrustOpinionPlan {
@@ -147,9 +154,10 @@ impl ReadCore {
     }
 
     /// The release that governs this read, and whether it serves at `now`: configured for the
-    /// workload's tenant, application and context, inside its window, every anchor an
-    /// admitted member of the application, and a governor seed in custody. Established
-    /// continuity of the anchors is checked against the cut's roster at fetch.
+    /// workload's tenant, application and context, inside its window, every anchor and
+    /// verifier an admitted member of the application, and a governor seed in custody.
+    /// Established continuity of the anchors and verifiers is checked against the cut's roster
+    /// at fetch.
     fn trust_serving(
         &self,
         workload: &AuthorizedWorkload,
@@ -175,26 +183,32 @@ impl ReadCore {
             return Ok(unavailable(None));
         };
         let release = Arc::clone(&parts.release);
-        let anchors_admitted = release.release.content.anchors.iter().all(|anchor| {
-            self.admit_membership_subject(workload, anchor.membership_handle.as_str())
-                .is_ok()
-        });
-        match (&parts.governor, release.in_effect(now) && anchors_admitted) {
-            (Some(governor), true) => Ok(TrustServing::Available(TrustAvailable {
+        let content = &release.release.content;
+        let governed_admitted = content
+            .anchor_handles()
+            .into_iter()
+            .chain(content.verifier_handles())
+            .all(|handle| {
+                self.admit_membership_subject(workload, handle.as_str())
+                    .is_ok()
+            });
+        match (&parts.governor, release.in_effect(now) && governed_admitted) {
+            (Some(governor), true) => Ok(TrustServing::Available(Box::new(TrustAvailable {
                 governor: Arc::clone(governor),
                 parts,
-            })),
+            }))),
             _ => Ok(unavailable(Some(&release))),
         }
     }
 
-    /// Re-run the authorization with fresh time and refuse any drift since preparation.
+    /// Re-run the authorization with fresh time and refuse any drift of the grant or selection
+    /// since preparation; report whether the release still serves the computed answer.
     pub(crate) fn finalize_trust_opinion_authorization(
         &self,
         presented_token: &str,
         plan: &TrustOpinionPlan,
         now: u64,
-    ) -> Result<(), ServiceError> {
+    ) -> Result<ReleaseCheck, ServiceError> {
         self.check_frozen_workload(presented_token, &plan.workload, now)?;
         let fresh = self.prepare_trust_opinion(presented_token, plan.request.clone(), now)?;
         if fresh.query != plan.query {
@@ -208,11 +222,21 @@ impl ReadCore {
                 "consent or membership state changed during the read",
             );
         }
-        if fresh.serving.witness() != plan.serving.witness() {
-            return Err(ServiceError::DurableStateUnreadable {
-                detail: "the trust release changed its availability during fetch".to_owned(),
-            });
-        }
-        Ok(())
+        let Some(release) = plan.serving.release() else {
+            // The answer is already `release-unavailable`.
+            return Ok(ReleaseCheck::Holds);
+        };
+        let serves = fresh.serving.release().is_some_and(|fresh| {
+            fresh.release.content_digest == release.release.content_digest
+                && evaluation_time(fresh.decay_bucket_seconds, now).0
+                    == evaluation_time(release.decay_bucket_seconds, plan.prepared_at).0
+        });
+        Ok(if serves {
+            ReleaseCheck::Holds
+        } else {
+            ReleaseCheck::Lapsed {
+                release_digest: Some(release.release.content_digest.clone()),
+            }
+        })
     }
 }

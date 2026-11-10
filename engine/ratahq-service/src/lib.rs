@@ -171,13 +171,13 @@ pub use evidence_intake::{
 pub use persistence::evidence::{PreparedEvidenceRecord, PreparedEvidenceTransition};
 pub use persistence::trust::{FetchedTrustOpinion, PreparedTrustOpinion};
 pub use trust_opinion::{
-    MAX_CACHED_AREAS, MAX_EXPLAINED_REFEREES, TRUST_OPINION_METHOD_ID, TrustAbstention,
-    TrustClassEvidence, TrustExplanation, TrustLineage, TrustOpinionAnswer, TrustOpinionRequest,
-    TrustOpinionView, TrustPath, TrustRefereeExplanation,
+    DEFAULT_CACHED_AREAS, MAX_CACHED_AREAS, MAX_EXPLAINED_REFEREES, TRUST_OPINION_METHOD_ID,
+    TrustAbstention, TrustClassEvidence, TrustExplanation, TrustLineage, TrustOpinionAnswer,
+    TrustOpinionRequest, TrustOpinionView, TrustPath, TrustRefereeExplanation,
 };
 pub use trust_release::{
-    MAX_TRUST_RELEASE_ANCHORS, TRUST_RELEASE_SCHEMA, TrustRelease, TrustReleaseAnchor,
-    TrustReleaseContent, TrustReleaseError,
+    MAX_TRUST_RELEASE_ANCHORS, MAX_TRUST_RELEASE_VERIFIERS, TRUST_RELEASE_SCHEMA, TrustRelease,
+    TrustReleaseAnchor, TrustReleaseContent, TrustReleaseError,
 };
 
 pub use evidence_persistence::{

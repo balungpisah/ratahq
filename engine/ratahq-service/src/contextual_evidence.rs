@@ -30,7 +30,7 @@ use crate::{
     room_moderation_projection::{
         RoomInfluenceGrouping, RoomModerationPolicy, check_snapshot_admissibility,
     },
-    trust_opinion::TrustAreaCache,
+    trust_opinion::{DEFAULT_CACHED_AREAS, MAX_CACHED_AREAS, TrustAreaCache},
     trust_release::{AdmittedTrustRelease, TrustRelease},
 };
 
@@ -84,6 +84,14 @@ pub struct ContextualEvidenceCatalog {
     /// Governor-signed trust releases, at most one per (tenant, application, context).
     #[serde(default)]
     pub trust_releases: Vec<TrustRelease>,
+    /// Area graphs this instance keeps, `1..=MAX_CACHED_AREAS`; absent means
+    /// `DEFAULT_CACHED_AREAS` (8). Each entry holds one area's mapped evidence, its graph, the
+    /// community chain run and up to `MAX_MEMOIZED_COMMUNITY_OPINIONS` memoized opinions: about
+    /// 0.75 KB per admitted evidence atom of the area (about 1.5 GB at 2,000,000 atoms, the
+    /// measurement of `docs/plans/2026-11-10-platform-trust-api.md` §6), so size the bound to
+    /// the largest areas served, not to their number. A runtime knob, not governed material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_area_cache_entries: Option<usize>,
 }
 
 impl ContextualEvidenceCatalog {
@@ -224,6 +232,16 @@ impl ContextualEvidence {
             }
         }
 
+        let cached_areas = catalog
+            .trust_area_cache_entries
+            .unwrap_or(DEFAULT_CACHED_AREAS);
+        if !(1..=MAX_CACHED_AREAS).contains(&cached_areas) {
+            return Err(ServiceError::StartRefused {
+                detail: format!(
+                    "trust_area_cache_entries must be between 1 and {MAX_CACHED_AREAS}"
+                ),
+            });
+        }
         let mut trust_releases = BTreeMap::new();
         for release in &catalog.trust_releases {
             let admitted =
@@ -257,7 +275,7 @@ impl ContextualEvidence {
             vocabulary_packs: catalog.vocabulary_packs.clone(),
             mapping_sets: catalog.mapping_sets.clone(),
             trust_releases,
-            trust_areas: TrustAreaCache::default(),
+            trust_areas: TrustAreaCache::with_capacity(cached_areas),
         }))
     }
 

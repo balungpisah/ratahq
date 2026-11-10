@@ -335,16 +335,54 @@ static PASSPORT_COMPUTE_SLOTS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> 
         Arc::new(tokio::sync::Semaphore::new(workers))
     });
 
+/// Trust graph builds and views, kept off the passport projection's slots so a burst of trust
+/// reads cannot starve projections (and the reverse). Two, because one graph build at the
+/// design's measured scale takes seconds and about 1.5 GB (`docs/plans/2026-11-10-platform-
+/// trust-api.md` §6): two bound the peak at about 3 GB while a view still runs beside a build.
+/// A trust read also opens its tenant's cut while holding one of these slots.
+pub(crate) const TRUST_COMPUTE_PERMITS: usize = 2;
+
+static TRUST_COMPUTE_SLOTS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(TRUST_COMPUTE_PERMITS)));
+
 async fn compute_passport<T: Send + 'static>(
     guard: Option<Arc<dyn Send + Sync>>,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, StoreError> {
-    let permit = Arc::clone(&PASSPORT_COMPUTE_SLOTS)
+    let permit = admit(&PASSPORT_COMPUTE_SLOTS, "passport").await?;
+    compute_with(permit, guard, work).await
+}
+
+/// One slot of the trust compute pool.
+async fn trust_admission() -> Result<tokio::sync::OwnedSemaphorePermit, StoreError> {
+    admit(&TRUST_COMPUTE_SLOTS, "trust").await
+}
+
+/// Trust work on the blocking pool under one trust compute slot.
+async fn compute_trust<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, StoreError> {
+    let permit = trust_admission().await?;
+    compute_with(permit, None, work).await
+}
+
+async fn admit(
+    slots: &Arc<tokio::sync::Semaphore>,
+    pool: &str,
+) -> Result<tokio::sync::OwnedSemaphorePermit, StoreError> {
+    Arc::clone(slots)
         .acquire_owned()
         .await
         .map_err(|_| StoreError::Backend {
-            reason: "passport compute admission closed".to_owned(),
-        })?;
+            reason: format!("{pool} compute admission closed"),
+        })
+}
+
+async fn compute_with<T: Send + 'static>(
+    permit: tokio::sync::OwnedSemaphorePermit,
+    guard: Option<Arc<dyn Send + Sync>>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, StoreError> {
     tokio::task::spawn_blocking(move || {
         // Blocking work may finish after its awaiting caller is cancelled. Keep both
         // its compute slot and the caller's page-admission guard until its data is gone.

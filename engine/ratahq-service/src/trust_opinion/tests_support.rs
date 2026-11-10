@@ -97,6 +97,7 @@ pub(crate) fn release_content(
                 raw_weight: Rational::one(),
             })
             .collect(),
+        verifiers: None,
         effective_at_unix_seconds: window.0,
         expires_at_unix_seconds: window.1,
     }
@@ -261,12 +262,25 @@ pub(crate) mod cut {
         assessed: Option<&str>,
         occurred_at: u64,
     ) -> PersistedRecord {
+        outcome_in(APP, CONTEXT, id, (actor, subject), assessed, occurred_at)
+    }
+
+    /// An outcome whose envelope names `application` and `context`; its ids keep the `APP`
+    /// namespace, so a resolution of `APP` can name it.
+    pub(crate) fn outcome_in(
+        application: &str,
+        context: &str,
+        id: &str,
+        (actor, subject): (u8, u8),
+        assessed: Option<&str>,
+        occurred_at: u64,
+    ) -> PersistedRecord {
         PersistedRecord::Outcome {
             wire: OutcomeWire {
                 schema_version: OUTCOME_SCHEMA.to_owned(),
                 content: OutcomeContent {
                     outcome_id: OutcomeId::new(format!("{APP}:{id}")).unwrap(),
-                    envelope: envelope(APP, CONTEXT, &handle(actor), occurred_at),
+                    envelope: envelope(application, context, &handle(actor), occurred_at),
                     subject_handle: handle(subject),
                     outcome_type: OutcomeTypeId::new("delivered").unwrap(),
                     upstream_fact: UpstreamFactId::new(format!("{APP}:fact-{id}")).unwrap(),

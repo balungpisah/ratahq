@@ -5,11 +5,21 @@
 //! # Cache
 //!
 //! One [`AreaGraph<Interval64>`] per (tenant, application, context, release content digest,
-//! decay bucket, tenant evidence journal head), built once on the bounded compute pool with
-//! single flight per key, held in a cache of at most [`MAX_CACHED_AREAS`] entries (least
-//! recently used evicted first). An entry for a newer journal head of the same scope evicts the
-//! older ones; a read whose cut is older than a cached head is computed and answered without
-//! being cached, so an older completion never displaces a newer head.
+//! decay bucket, tenant evidence journal head, the area's sources that are not currently
+//! admitted), built once on the trust compute pool with single flight per key, held in a cache
+//! of a configured number of entries ([`DEFAULT_CACHED_AREAS`], least recently used evicted
+//! first). A build runs in its own task: a caller that goes away does not stop it, the result is
+//! cached, and a retry joins it. An entry for a newer (bucket, journal head) of the same scope
+//! evicts the older ones; a read older than a cached entry of its scope is computed and answered
+//! without being cached, so an older completion never displaces a newer one.
+//!
+//! The journal head is the tenant's: every admitted record of the tenant, in any application or
+//! context, starts a new entry. A per-scope incremental view replaces it in the hardening phase
+//! (`docs/plans/2026-11-10-platform-trust-api.md` §6).
+//!
+//! Membership admission is identity state, not journal state, so it is part of the key: a graph
+//! never reads the records of a source that is not currently an admitted member of the
+//! application, and a member leaving or returning selects another graph.
 //!
 //! The decay bucket: when every decay of the release is disabled the bucket is constant and the
 //! graph is evaluated with no time cut (every admitted record counts; nothing ages). Otherwise
@@ -57,7 +67,10 @@ use crate::{
 pub const TRUST_OPINION_METHOD_ID: &str = "ratahq-evidence-flow-trust/1";
 /// Referees an explanation lists before it counts the rest as `omitted`.
 pub const MAX_EXPLAINED_REFEREES: usize = 16;
-pub const MAX_CACHED_AREAS: usize = 64;
+/// Area graphs one service instance caches when the runtime config does not say.
+pub const DEFAULT_CACHED_AREAS: usize = 8;
+/// The largest configurable cache bound.
+pub const MAX_CACHED_AREAS: usize = 256;
 pub const MAX_MEMOIZED_COMMUNITY_OPINIONS: usize = 1_024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -100,9 +113,13 @@ pub enum TrustAbstention {
     ResourceBudgetExceeded,
     ArithmeticUnavailable,
     /// No release is configured for this application and context, it is outside its effective
-    /// window, or one of its anchors is not an active member with an established continuity
-    /// entry. Nothing is computed with defaults.
+    /// window, one of its anchors or verifiers is not an active member with an established
+    /// continuity entry, or one of these changed while the read was computed. Nothing is
+    /// computed with defaults.
     ReleaseUnavailable,
+    /// A personal view's viewer holds no established continuity entry: whose budget the
+    /// viewer's reports spend is unknown, so the view is not computed.
+    ViewerControlUnknown,
 }
 
 impl From<Abstention> for TrustAbstention {
@@ -244,14 +261,26 @@ impl AnswerFrame {
         release_digest: Option<String>,
         evidence_journal_head: Option<u64>,
     ) -> TrustOpinionAnswer {
-        let mut answer = self.empty(TrustLineage {
-            method_id: TRUST_OPINION_METHOD_ID,
-            release_digest,
-            parameter_digest: None,
-            evidence_journal_head,
-            evaluated_at_unix_seconds: None,
-        });
-        answer.abstentions = vec![TrustAbstention::ReleaseUnavailable];
+        self.abstaining(
+            TrustAbstention::ReleaseUnavailable,
+            TrustLineage {
+                method_id: TRUST_OPINION_METHOD_ID,
+                release_digest,
+                parameter_digest: None,
+                evidence_journal_head,
+                evaluated_at_unix_seconds: None,
+            },
+        )
+    }
+
+    /// An answer computed from nothing: one abstention, no numbers and no counts.
+    pub(crate) fn abstaining(
+        &self,
+        abstention: TrustAbstention,
+        lineage: TrustLineage,
+    ) -> TrustOpinionAnswer {
+        let mut answer = self.empty(lineage);
+        answer.abstentions = vec![abstention];
         answer
     }
 
@@ -269,8 +298,15 @@ impl AnswerFrame {
             .copied()
             .map(TrustAbstention::from)
             .collect();
-        answer.contributing_referees = Some(opinion.contributing_referees);
-        answer.distinct_dependencies = Some(opinion.distinct_dependencies);
+        // A resource ceiling stopped the computation: the engine counted nothing, and an
+        // absent count is not a zero.
+        if !opinion
+            .abstentions
+            .contains(&Abstention::ResourceBudgetExceeded)
+        {
+            answer.contributing_referees = Some(opinion.contributing_referees);
+            answer.distinct_dependencies = Some(opinion.distinct_dependencies);
+        }
         if let Some(values) = &opinion.values {
             answer.favourable = Some(values.favourable.to_string());
             answer.unfavourable = Some(values.unfavourable.to_string());
@@ -699,21 +735,30 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The cache key without the journal head: entries of one scope differ only by head.
+/// The part of the cache key one release serves; its entries differ by position (decay bucket,
+/// journal head) and by the excluded sources.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct AreaScope {
     pub tenant: TenantId,
     pub application: ApplicationId,
     pub context: ContextId,
     pub release_digest: String,
-    /// The decay bucket start; `None` when the release configures no decay.
-    pub bucket: Option<u64>,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct AreaKey {
     pub scope: AreaScope,
+    /// The decay bucket start; `None` when the release configures no decay.
+    pub bucket: Option<u64>,
     pub journal_head: u64,
+    /// The area's sources that are not currently admitted members, sorted.
+    pub excluded_sources: Vec<MembershipHandle>,
+}
+
+impl AreaKey {
+    fn position(&self) -> (Option<u64>, u64) {
+        (self.bucket, self.journal_head)
+    }
 }
 
 /// `(bucket start, graph evaluation time)` for serving time `now` (module docs): the
@@ -736,110 +781,236 @@ pub(crate) fn evaluation_time(bucket_seconds: Option<u64>, now: u64) -> (Option<
     }
 }
 
-type AreaCell = Arc<tokio::sync::OnceCell<Arc<CachedArea>>>;
+type BuildOutcome = Result<Arc<CachedArea>, ServiceError>;
+
+enum SlotState {
+    /// A build task is running; `id` tells this build from a later one of the same key.
+    Building {
+        id: u64,
+        done: tokio::sync::watch::Receiver<Option<BuildOutcome>>,
+    },
+    Ready(Arc<CachedArea>),
+}
 
 struct Slot {
-    cell: AreaCell,
+    state: SlotState,
     last_used: u64,
 }
+
+type SourcesScope = (TenantId, ApplicationId, ContextId);
 
 #[derive(Default)]
 struct CacheState {
     entries: BTreeMap<AreaKey, Slot>,
     tick: u64,
     builds: u64,
+    /// The sources of each served area at the newest journal head seen, so a read checks their
+    /// admission without scanning the cut again.
+    sources: BTreeMap<SourcesScope, (u64, Arc<Vec<MembershipHandle>>)>,
 }
 
 /// The bounded, single-flight cache of area graphs (module docs). Clones share one cache.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct TrustAreaCache {
     state: Arc<Mutex<CacheState>>,
+    capacity: usize,
+    /// One gate per tenant: a trust read opens the tenant's cut behind it, so concurrent reads
+    /// of one tenant wait for one open instead of each reading the whole tenant.
+    cut_gates: Arc<Mutex<BTreeMap<TenantId, Arc<tokio::sync::Mutex<()>>>>>,
+}
+
+impl Default for TrustAreaCache {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_CACHED_AREAS)
+    }
+}
+
+enum Next {
+    Ready(Arc<CachedArea>),
+    Wait(u64, tokio::sync::watch::Receiver<Option<BuildOutcome>>),
+    Start(
+        u64,
+        tokio::sync::watch::Sender<Option<BuildOutcome>>,
+        tokio::sync::watch::Receiver<Option<BuildOutcome>>,
+    ),
+    Uncached,
 }
 
 impl TrustAreaCache {
+    /// A cache of at most `capacity` areas (at least one).
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            state: Arc::default(),
+            capacity: capacity.max(1),
+            cut_gates: Arc::default(),
+        }
+    }
+
     /// The cached area for `key`, building it with `build` when absent. Concurrent callers of
-    /// one key share one build; a failed or cancelled build leaves the key absent for the next
-    /// caller.
-    pub(crate) async fn get_or_build<F, Fut>(
-        &self,
-        key: AreaKey,
-        build: F,
-    ) -> Result<Arc<CachedArea>, ServiceError>
+    /// one key share one build. The build runs in its own task: it completes and is cached even
+    /// when every caller went away, and a later caller joins it. A failed build leaves the key
+    /// absent for the next caller.
+    pub(crate) async fn get_or_build<F, Fut>(&self, key: AreaKey, build: F) -> BuildOutcome
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<Arc<CachedArea>, ServiceError>>,
+        Fut: Future<Output = BuildOutcome> + Send + 'static,
     {
-        let cell =
-            {
-                let mut state = lock(&self.state);
-                if state.entries.keys().any(|cached| {
-                    cached.scope == key.scope && cached.journal_head > key.journal_head
-                }) {
-                    None
-                } else {
-                    state.tick += 1;
-                    let tick = state.tick;
-                    state.entries.retain(|cached, _| {
-                        cached.scope != key.scope || cached.journal_head >= key.journal_head
-                    });
-                    let cell = match state.entries.get_mut(&key) {
-                        Some(slot) => {
-                            slot.last_used = tick;
-                            Arc::clone(&slot.cell)
-                        }
-                        None => {
-                            let cell: AreaCell = Arc::default();
-                            state.entries.insert(
-                                key.clone(),
-                                Slot {
-                                    cell: Arc::clone(&cell),
-                                    last_used: tick,
-                                },
-                            );
-                            while state.entries.len() > MAX_CACHED_AREAS {
-                                let Some(oldest) = state
-                                    .entries
-                                    .iter()
-                                    .min_by_key(|(_, slot)| slot.last_used)
-                                    .map(|(key, _)| key.clone())
-                                else {
-                                    break;
-                                };
-                                state.entries.remove(&oldest);
-                            }
-                            cell
-                        }
-                    };
-                    Some(cell)
-                }
-            };
-        let Some(cell) = cell else {
-            self.count_build();
-            return build().await;
-        };
-        let built = cell
-            .get_or_try_init(|| {
+        let next = self.next(&key);
+        match next {
+            Next::Ready(area) => Ok(area),
+            Next::Uncached => {
                 self.count_build();
-                build()
-            })
-            .await
-            .map(Arc::clone);
-        if built.is_err() {
-            let mut state = lock(&self.state);
-            if state
+                build().await
+            }
+            Next::Start(id, sender, receiver) => {
+                self.count_build();
+                let work = build();
+                let cache = self.clone();
+                let built = key.clone();
+                tokio::spawn(async move {
+                    let outcome = work.await;
+                    cache.settle(&built, id, outcome.as_ref().ok());
+                    // No receiver left means the entry was evicted and nobody waits.
+                    let _ = sender.send(Some(outcome));
+                });
+                self.wait(&key, id, receiver).await
+            }
+            Next::Wait(id, receiver) => self.wait(&key, id, receiver).await,
+        }
+    }
+
+    fn next(&self, key: &AreaKey) -> Next {
+        let mut state = lock(&self.state);
+        if state
+            .entries
+            .keys()
+            .any(|cached| cached.scope == key.scope && cached.position() > key.position())
+        {
+            return Next::Uncached;
+        }
+        state.tick += 1;
+        let tick = state.tick;
+        state
+            .entries
+            .retain(|cached, _| cached.scope != key.scope || cached.position() >= key.position());
+        if let Some(slot) = state.entries.get_mut(key) {
+            slot.last_used = tick;
+            return match &slot.state {
+                SlotState::Ready(area) => Next::Ready(Arc::clone(area)),
+                SlotState::Building { id, done } => Next::Wait(*id, done.clone()),
+            };
+        }
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        state.entries.insert(
+            key.clone(),
+            Slot {
+                state: SlotState::Building {
+                    id: tick,
+                    done: receiver.clone(),
+                },
+                last_used: tick,
+            },
+        );
+        while state.entries.len() > self.capacity {
+            let Some(oldest) = state
                 .entries
-                .get(&key)
-                .is_some_and(|slot| Arc::ptr_eq(&slot.cell, &cell) && !slot.cell.initialized())
-            {
-                state.entries.remove(&key);
+                .iter()
+                .min_by_key(|(_, slot)| slot.last_used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            state.entries.remove(&oldest);
+        }
+        Next::Start(tick, sender, receiver)
+    }
+
+    /// Records the end of build `id` of `key`: kept when it succeeded, forgotten otherwise.
+    fn settle(&self, key: &AreaKey, id: u64, built: Option<&Arc<CachedArea>>) {
+        let mut state = lock(&self.state);
+        let Some(slot) = state.entries.get_mut(key) else {
+            return;
+        };
+        if !matches!(slot.state, SlotState::Building { id: building, .. } if building == id) {
+            return;
+        }
+        match built {
+            Some(area) => slot.state = SlotState::Ready(Arc::clone(area)),
+            None => {
+                state.entries.remove(key);
             }
         }
-        built
+    }
+
+    async fn wait(
+        &self,
+        key: &AreaKey,
+        id: u64,
+        mut receiver: tokio::sync::watch::Receiver<Option<BuildOutcome>>,
+    ) -> BuildOutcome {
+        let outcome = receiver
+            .wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|outcome| outcome.clone());
+        match outcome {
+            Some(outcome) => outcome,
+            None => {
+                // The build task ended without a result (it panicked).
+                self.settle(key, id, None);
+                Err(ServiceError::DurableStateUnreadable {
+                    detail: "trust area build ended without a result".to_owned(),
+                })
+            }
+        }
     }
 
     fn count_build(&self) {
         let mut state = lock(&self.state);
         state.builds = state.builds.saturating_add(1);
+    }
+
+    /// Runs `open` behind `tenant`'s gate: one cut open per tenant at a time.
+    pub(crate) async fn open_cut_serially<T, Fut>(
+        &self,
+        tenant: &TenantId,
+        open: impl FnOnce() -> Fut,
+    ) -> T
+    where
+        Fut: Future<Output = T>,
+    {
+        let gate = Arc::clone(lock(&self.cut_gates).entry(tenant.clone()).or_default());
+        let _serial = gate.lock().await;
+        open().await
+    }
+
+    /// The sources kept for `scope` at exactly `head`.
+    pub(crate) fn sources(
+        &self,
+        scope: &SourcesScope,
+        head: u64,
+    ) -> Option<Arc<Vec<MembershipHandle>>> {
+        lock(&self.state)
+            .sources
+            .get(scope)
+            .filter(|(kept, _)| *kept == head)
+            .map(|(_, sources)| Arc::clone(sources))
+    }
+
+    /// Keeps `sources` of `scope` at `head` unless a newer head is kept.
+    pub(crate) fn keep_sources(
+        &self,
+        scope: SourcesScope,
+        head: u64,
+        sources: Arc<Vec<MembershipHandle>>,
+    ) {
+        let mut state = lock(&self.state);
+        match state.sources.get(&scope) {
+            Some((kept, _)) if *kept > head => {}
+            _ => {
+                state.sources.insert(scope, (head, sources));
+            }
+        }
     }
 
     /// Builds started since the cache was created.
@@ -859,8 +1030,10 @@ impl TrustAreaCache {
         lock(&self.state)
             .entries
             .values()
-            .filter_map(|slot| slot.cell.get())
-            .map(|area| area.community_runs())
+            .filter_map(|slot| match &slot.state {
+                SlotState::Ready(area) => Some(area.community_runs()),
+                SlotState::Building { .. } => None,
+            })
             .sum()
     }
 }

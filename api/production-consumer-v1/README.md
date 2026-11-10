@@ -394,18 +394,26 @@ direct-evidence projection, and is never merged into one number with it.
 Two views. `community` starts from the governed anchors of the release; `personal` starts from
 one `viewer`, an Active membership of the calling application (otherwise `422
 membership-not-admitted`), so only members the viewer has first-hand evidence about, and the
-members they in turn speak for, can carry weight. A community request with a `viewer`, or a
-personal one without, is `400 malformed-request`.
+members they in turn speak for, can carry weight. A viewer without an established entry in the
+tenant's continuity roster is answered `200` with the single abstention
+`viewer-control-unknown` and no numbers: whose budget the viewer's reports spend is unknown. A
+community request with a `viewer`, or a personal one without, is `400 malformed-request`.
 
 Nothing is computed until the tenant's continuity governor has signed a release
-`ratahq-trust-release/1` for this application and context: the full parameter set and the
-anchors (membership handle, anchor group, raw weight), with an effective window. The operator
-signs one with `ratahq-api trust-release sign --file <content.json>` and installs the printed wire
-in the runtime config's `contextual_evidence.trust_releases`; a release that is malformed,
-digest-mismatched or not signed by the governor refuses start. Without a serving release — none
-configured, outside its window, or an anchor that is not an Active member with an established
-continuity entry — the answer is `200` with the single abstention `release-unavailable` and no
-numbers.
+`ratahq-trust-release/1` for this application and context: the full parameter set, the anchors
+(membership handle, anchor group, raw weight), optionally the `verifiers` (membership handles
+whose resolutions count; when absent, the anchors), and an effective window. Content parsing is
+strict: an unknown field refuses the release. The operator signs one with `ratahq-api
+trust-release sign --file <content.json>` and installs the printed wire in the runtime config's
+`contextual_evidence.trust_releases`; a release that is malformed, digest-mismatched or not
+signed by the governor refuses start. Without a serving release — none configured, outside its
+window, or an anchor or verifier that is not an Active member with an established continuity
+entry — the answer is `200` with the single abstention `release-unavailable` and no numbers.
+The same answer is given when the release stops serving while the opinion is computed: its
+window closes, an anchor or verifier stops being admitted, or the decay bucket ends between
+preparation and release (retry). The runtime config's
+`contextual_evidence.trust_area_cache_entries` bounds the area graphs one instance keeps (1..=256,
+default 8; each holds about 0.75 KB per admitted evidence atom of its area).
 
 What the numbers mean (decimal strings on the release's grid, rounded in the direction that
 claims less trust):
@@ -421,13 +429,14 @@ claims less trust):
   no evidence, it falls as evidence accumulates.
 - `band`: `none` | `weak` | `moderate` | `strong`, from the amount of evidence alone.
 - `contributing_referees`, `distinct_dependencies`, `disputed_excluded`: how many reporters
-  carried weight, how many distinct facts they reported, and how many disputed records were left
-  out.
+  carried weight, how many distinct facts they reported, and how many disputed records about
+  this subject were left out. When `resource-budget-exceeded` stopped the computation the first
+  two are absent: nothing was counted.
 
 `abstentions` explain an answer that is not (fully) given: `no-evidence`,
 `insufficient-evidence`, `no-reachable-referee` (evidence exists, but nobody who reported it is
 trusted from this view), `target-unknown`, `resource-budget-exceeded`, `arithmetic-unavailable`
-(the lower bound alone is withheld) and `release-unavailable`. **An abstention is not a low
+(the lower bound alone is withheld), `release-unavailable` and `viewer-control-unknown`. **An abstention is not a low
 value**: every value it withholds is absent from the answer, never zero, and an explanation then
 carries no number either. `explain: true` adds the contributing referees — each with its weight,
 its evidence by class, and its strongest path from a seed — naming only this application's
@@ -439,11 +448,28 @@ graph is evaluated at the last second of the current decay bucket (bucket start 
 at bucket boundaries, not continuously, while a record observed at any time up to serving counts
 as soon as it is admitted.
 
-Only the calling application's own Active evidence in the context enters: observation
-assessments as attested activity (raised to outcome-verified when a terminal resolution
-corroborates them, removed when one contradicts them), other assessments and portable claims as
-vouches, typed interaction events as interactions. Safety reports and boundary actions never
-enter; disputed, corrected, withdrawn, revoked and erased records never enter.
+Only the calling application's own Active evidence in the context enters, and only from
+members who are currently admitted to the application: a member who leaves stops counting at
+once and is never named in an explanation. Observation assessments enter as attested activity,
+other assessments and portable claims as vouches, typed interaction events as interactions.
+Safety reports and boundary actions never enter; disputed, corrected, withdrawn, revoked and
+erased records never enter.
+
+Verification is governance, like anchoring. A resolution counts for an observation assessment
+only when its actor is one of the release's verifiers, is neither the assessment's author nor its
+subject, shares a continuity control group with neither, and the outcome it names is Active, in
+the same application and context, about the same subject, and — when it names an assessment —
+names this one. When every counting resolution corroborates, the observation is raised to
+outcome-verified and its author's judgement is credited; when every one contradicts, the
+observation is removed and its author's judgement is debited; when they disagree, the
+observation stays attested activity and nobody's judgement changes. `inconclusive` resolutions,
+and resolutions by anyone who is not a verifier, have no effect: the assessed member cannot
+refute a report about itself, and extra accounts cannot credit an ally.
+
+Answers depend on your tenant's continuity roster: one person or controller has one budget, so
+a platform can infer facts of its own tenant's roster from them (for example that two members
+share a control group). The roster is signed by that tenant's own governor; nothing about another
+tenant is ever inferable. This is revisited before evidence from other platforms enters a graph.
 
 The checker requires Python `jsonschema` 4.26 or newer. It checks every schema under Draft
 2020-12, recursively rejects network, escaping, or missing references, validates positive and

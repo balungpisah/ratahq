@@ -1,19 +1,23 @@
 //! One trust-opinion read (`docs/plans/2026-11-10-platform-trust-api.md` §5): prepared against
 //! the published read authority, fetched without it (cut, cached graph, engine run on the
-//! bounded compute pool), released only after reauthorization by the same instance.
+//! trust compute pool), released only after reauthorization by the same instance.
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use ratahq_store::Store;
 
-use super::{ReadAuthority, compute_passport};
+use super::{ReadAuthority, compute_trust, trust_admission};
 use crate::{
     ServiceError,
-    consumer::{TrustOpinionPlan, TrustServing},
-    trust_evidence::{anchors_established, map_area},
+    consumer::{ReleaseCheck, TrustOpinionPlan, TrustServing},
+    evidence_contracts::MembershipHandle,
+    service::ReadCore,
+    trust_evidence::{
+        AreaSelection, all_established, area_sources, has_established_entry, map_area,
+    },
     trust_opinion::{
-        AreaKey, AreaScope, CachedArea, TRUST_OPINION_METHOD_ID, TrustLineage, TrustOpinionAnswer,
-        TrustOpinionRequest, ViewRequest, build_area, evaluation_time, opinion,
+        AreaKey, AreaScope, CachedArea, TRUST_OPINION_METHOD_ID, TrustAbstention, TrustLineage,
+        TrustOpinionAnswer, TrustOpinionRequest, ViewRequest, build_area, evaluation_time, opinion,
     },
 };
 
@@ -23,6 +27,9 @@ pub struct PreparedTrustOpinion<S: Store> {
     operator: ratahq_engine::OperatorPrincipal,
     presented_token: String,
     plan: TrustOpinionPlan,
+    /// The authority the read was prepared against: the evidence sources' membership admission
+    /// is read from it while the graph is selected.
+    core: ReadCore,
 }
 
 /// A computed answer that is released only after reauthorization by the same instance.
@@ -48,10 +55,13 @@ impl<S: Store> ReadAuthority<S> {
             operator: self.operator.clone(),
             presented_token: presented_token.to_owned(),
             plan,
+            core: self.core.clone(),
         })
     }
 
-    /// Reauthorize with a freshly sampled trusted time, then release the computed answer.
+    /// Reauthorize with a freshly sampled trusted time, then release the computed answer. A
+    /// release that stopped serving since preparation — its window, an anchor's or verifier's
+    /// admission, or the decay bucket moved — answers `release-unavailable`.
     pub fn finalize_trust_opinion(
         &self,
         fetched: FetchedTrustOpinion<S>,
@@ -64,12 +74,24 @@ impl<S: Store> ReadAuthority<S> {
                 detail: "trust opinion belongs to a different service instance".to_owned(),
             });
         }
-        self.core.finalize_trust_opinion_authorization(
+        let check = self.core.finalize_trust_opinion_authorization(
             &prepared.presented_token,
             &prepared.plan,
             now,
         )?;
-        fetched.outcome
+        match check {
+            ReleaseCheck::Holds => fetched.outcome,
+            ReleaseCheck::Lapsed { release_digest } => {
+                let head = fetched
+                    .outcome
+                    .ok()
+                    .and_then(|answer| answer.lineage.evidence_journal_head);
+                Ok(prepared
+                    .plan
+                    .frame
+                    .release_unavailable(release_digest, head))
+            }
+        }
     }
 }
 
@@ -80,10 +102,10 @@ fn compute_refused(error: ratahq_store::StoreError) -> ServiceError {
 }
 
 impl<S: Store + Clone> PreparedTrustOpinion<S> {
-    /// Open the tenant's authenticated cut, check the anchors' continuity, take or build the
-    /// area graph, and run the view. Failures stay opaque until finalize.
+    /// Open the tenant's authenticated cut, check the anchors' and verifiers' continuity, take
+    /// or build the area graph, and run the view. Failures stay opaque until finalize.
     pub async fn fetch(self) -> FetchedTrustOpinion<S> {
-        let outcome = answer(&*self.store, &self.plan).await;
+        let outcome = answer(&*self.store, &self.plan, &self.core).await;
         FetchedTrustOpinion {
             prepared: self,
             outcome,
@@ -94,6 +116,7 @@ impl<S: Store + Clone> PreparedTrustOpinion<S> {
 async fn answer<S: Store>(
     store: &S,
     plan: &TrustOpinionPlan,
+    core: &ReadCore,
 ) -> Result<TrustOpinionAnswer, ServiceError> {
     let frame = &plan.frame;
     let available = match &plan.serving {
@@ -105,42 +128,99 @@ async fn answer<S: Store>(
     let parts = &available.parts;
     let release = Arc::clone(&parts.release);
     let governor = Arc::clone(&available.governor);
-    let cut = crate::evidence_persistence::open_authenticated_derivation_cut_cached(
-        store,
-        &parts.cut_cache,
-        &parts.keys,
-        &parts.tenant,
-        move |bytes| {
-            use ed25519_dalek::Signer;
-            hex::encode(governor.sign(bytes).to_bytes())
-        },
-    )
-    .await
-    .map_err(|error| ServiceError::DurableStateUnreadable {
-        detail: error.to_string(),
-    })?;
+    let cut = parts
+        .areas
+        .open_cut_serially(&parts.tenant, || async {
+            let _admitted = trust_admission().await.map_err(compute_refused)?;
+            crate::evidence_persistence::open_authenticated_derivation_cut_cached(
+                store,
+                &parts.cut_cache,
+                &parts.keys,
+                &parts.tenant,
+                move |bytes| {
+                    use ed25519_dalek::Signer;
+                    hex::encode(governor.sign(bytes).to_bytes())
+                },
+            )
+            .await
+            .map_err(|error| ServiceError::DurableStateUnreadable {
+                detail: error.to_string(),
+            })
+        })
+        .await?;
     let content = &release.release.content;
-    let anchors: Vec<_> = content
-        .anchors
-        .iter()
-        .map(|anchor| &anchor.membership_handle)
-        .collect();
     let head = cut.tenant_evidence_revision;
-    if !anchors_established(cut.roster.as_ref(), &anchors) {
+    let roster = cut.roster.as_ref();
+    if !all_established(roster, &content.anchor_handles())
+        || !all_established(roster, &content.verifier_handles())
+    {
         return Ok(
             frame.release_unavailable(Some(release.release.content_digest.clone()), Some(head))
         );
     }
     let (bucket, now) = evaluation_time(release.decay_bucket_seconds, plan.prepared_at);
+    let lineage = TrustLineage {
+        method_id: TRUST_OPINION_METHOD_ID,
+        release_digest: Some(release.release.content_digest.clone()),
+        parameter_digest: Some(release.parameter_digest.clone()),
+        evidence_journal_head: Some(head),
+        evaluated_at_unix_seconds: bucket.map(|_| now),
+    };
+    if let Some(viewer) = &frame.viewer
+        && !has_established_entry(roster, viewer)
+    {
+        return Ok(frame.abstaining(TrustAbstention::ViewerControlUnknown, lineage));
+    }
+
+    let sources_scope = (
+        parts.tenant.clone(),
+        parts.application.clone(),
+        content.context_id.clone(),
+    );
+    let sources = match parts.areas.sources(&sources_scope, head) {
+        Some(sources) => sources,
+        None => {
+            let cut = Arc::clone(&cut);
+            let application = parts.application.clone();
+            let context = content.context_id.clone();
+            let sources = Arc::new(
+                compute_trust(move || area_sources(&cut.records, &application, &context))
+                    .await
+                    .map_err(compute_refused)?,
+            );
+            parts
+                .areas
+                .keep_sources(sources_scope, head, Arc::clone(&sources));
+            sources
+        }
+    };
+    let excluded_sources: Vec<MembershipHandle> = {
+        let core = core.clone();
+        let workload = plan.workload.clone();
+        compute_trust(move || {
+            sources
+                .iter()
+                .filter(|source| {
+                    core.admit_membership_subject(&workload, source.as_str())
+                        .is_err()
+                })
+                .cloned()
+                .collect()
+        })
+        .await
+        .map_err(compute_refused)?
+    };
+
     let key = AreaKey {
         scope: AreaScope {
             tenant: parts.tenant.clone(),
             application: parts.application.clone(),
             context: content.context_id.clone(),
             release_digest: release.release.content_digest.clone(),
-            bucket,
         },
+        bucket,
         journal_head: head,
+        excluded_sources: excluded_sources.clone(),
     };
     let area = parts
         .areas
@@ -149,18 +229,21 @@ async fn answer<S: Store>(
             let release = Arc::clone(&release);
             let application = parts.application.clone();
             async move {
-                let built = compute_passport(None, move || {
+                let built = compute_trust(move || {
                     let content = &release.release.content;
+                    let excluded: BTreeSet<MembershipHandle> =
+                        excluded_sources.into_iter().collect();
                     let mapped = map_area(
                         &cut.records,
                         cut.roster.as_ref(),
-                        &application,
-                        &content.context_id,
-                        content
-                            .anchors
-                            .iter()
-                            .map(|anchor| &anchor.membership_handle),
-                        now,
+                        &AreaSelection {
+                            application: &application,
+                            context: &content.context_id,
+                            anchors: content.anchor_handles(),
+                            verifiers: content.verifier_handles().into_iter().collect(),
+                            excluded_sources: &excluded,
+                            cutoff: now,
+                        },
                     )?;
                     build_area(mapped, &release.parameters, now)
                 })
@@ -170,14 +253,14 @@ async fn answer<S: Store>(
             }
         })
         .await?;
-    let disputed = area.mapped.exclusions.disputed;
+    let disputed = area.mapped.exclusions.disputed_about(&frame.subject);
     let computed = {
         let area: Arc<CachedArea> = Arc::clone(&area);
         let release = Arc::clone(&release);
         let target = frame.subject.clone();
         let viewer = frame.viewer.clone();
         let explain = frame.explain;
-        compute_passport(None, move || {
+        compute_trust(move || {
             let view = match &viewer {
                 Some(viewer) => ViewRequest::Personal(viewer),
                 None => ViewRequest::Community(&release.release.content.anchors),
@@ -187,17 +270,7 @@ async fn answer<S: Store>(
         .await
         .map_err(compute_refused)??
     };
-    Ok(frame.published(
-        &computed,
-        disputed,
-        TrustLineage {
-            method_id: TRUST_OPINION_METHOD_ID,
-            release_digest: Some(release.release.content_digest.clone()),
-            parameter_digest: Some(release.parameter_digest.clone()),
-            evidence_journal_head: Some(head),
-            evaluated_at_unix_seconds: bucket.map(|_| now),
-        },
-    ))
+    Ok(frame.published(&computed, disputed, lineage))
 }
 
 #[cfg(test)]

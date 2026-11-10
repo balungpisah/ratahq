@@ -1,0 +1,18 @@
+{
+  "result": {
+    "subject": "c47e2a9b05d13f86e1a4b7c2d9f0e358",
+    "area": "context-delivery",
+    "view": "personal",
+    "viewer": "5d2c8e1f7a094b3ce6a1f2d48b70c935",
+    "abstentions": [
+      "viewer-control-unknown"
+    ],
+    "lineage": {
+      "method_id": "ratahq-evidence-flow-trust/1",
+      "release_digest": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+      "parameter_digest": "sha256:7777777777777777777777777777777777777777777777777777777777777777",
+      "evidence_journal_head": 23
+    },
+    "disputed_excluded": 0
+  }
+}

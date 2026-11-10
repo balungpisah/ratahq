@@ -363,6 +363,7 @@ fn catalog(
         vocabulary_packs: vec![pack_wire()],
         mapping_sets: vec![mapping_set_wire()],
         trust_releases: Vec::new(),
+        trust_area_cache_entries: None,
     }
 }
 

@@ -1,0 +1,1259 @@
+//! End-to-end scenarios through the persisted service over the in-memory store: evidence enters
+//! through the workload evidence path of two platforms of one tenant, and every answer is
+//! compared with `ratahq_engine::trust` run on an engine input written out by hand from the
+//! scenario — the mapping module is not used to build the expected side.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use ratahq_engine::trust::{
+    number::Interval64,
+    parameters::TrustParameterSet,
+    request::{AreaRequest, Arithmetic, assess},
+};
+use serde_json::{Value, json};
+
+use super::*;
+
+const SECOND_APPLICATION: &str = "application-second-trust";
+const SECOND_CLIENT: &str = "client-second-trust";
+const SECOND_KEY: &str = "second-trust-key";
+const SECOND_SEED: u8 = 24;
+
+/// Another application of the same tenant with its own workload client.
+fn authority_with_second_platform() -> crate::consumer::InitialManagementAuthority {
+    let mut authority = initial_management_authority();
+    let mut second = authority.approved_packages[0].clone();
+    second.application_template.application = ApplicationId::new(SECOND_APPLICATION).unwrap();
+    second.application_template.credential_references =
+        BTreeSet::from([ratahq_tenancy::domain::CredentialReference::new(
+            "credential-second-trust",
+        )
+        .unwrap()]);
+    second.registration.client_id = SECOND_CLIENT.to_owned();
+    second.registration.key_id = SECOND_KEY.to_owned();
+    second.registration.verifying_key = signing_key(SECOND_SEED).verifying_key().to_bytes();
+    second.registration.workload_id = "workload-second-trust".to_owned();
+    second.registration.application_id = SECOND_APPLICATION.to_owned();
+    second.registration.credential_reference = "credential-second-trust".to_owned();
+    second.grant.client_id = SECOND_CLIENT.to_owned();
+    second.grant.workload_id = "workload-second-trust".to_owned();
+    second.grant.application_id = SECOND_APPLICATION.to_owned();
+    authority.approved_packages.push(second);
+    authority
+}
+
+#[derive(Clone, Copy)]
+struct Platform {
+    application: &'static str,
+    seed: u8,
+}
+
+const FIRST: Platform = Platform {
+    application: CONSUMER_APPLICATION,
+    seed: CONSUMER_SEED,
+};
+const SECOND: Platform = Platform {
+    application: SECOND_APPLICATION,
+    seed: SECOND_SEED,
+};
+
+struct World {
+    service: PersistedService<InMemoryStore>,
+    store: InMemoryStore,
+    consumer: String,
+    second: String,
+    /// Handle by role; a role belongs to one platform.
+    handles: BTreeMap<&'static str, String>,
+    platforms: BTreeMap<&'static str, Platform>,
+    deliveries: u64,
+}
+
+impl World {
+    fn h(&self, role: &str) -> &str {
+        self.handles[role].as_str()
+    }
+}
+
+async fn world(first: &[&'static str], second: &[&'static str]) -> World {
+    let store = InMemoryStore::new();
+    let mut service = PersistedService::start(config(Vec::new()), store.clone())
+        .await
+        .unwrap();
+    service
+        .genesis(
+            plan(),
+            ratahq_tenancy::domain::AttemptId::new(ATTEMPT).unwrap(),
+            ratahq_tenancy::domain::UnixSeconds(NOW),
+        )
+        .await
+        .unwrap();
+    service
+        .commit(|owner| {
+            owner.install_initial_management_authority(authority_with_second_platform())
+        })
+        .await
+        .unwrap();
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        MANAGEMENT_KEY,
+        MANAGEMENT_SEED,
+    )
+    .await;
+    for application in [CONSUMER_APPLICATION, SECOND_APPLICATION] {
+        service
+            .onboard_workload(
+                &manager,
+                ManagementOnboardingCommand {
+                    idempotency_key: key(&format!("onboard-{application}")),
+                    created_at_unix_seconds: NOW,
+                    application_id: application.to_owned(),
+                },
+                NOW,
+            )
+            .await
+            .unwrap();
+    }
+    let consumer = token(&mut service, CONSUMER_CLIENT, CONSUMER_KEY, CONSUMER_SEED).await;
+    let second_token = token(&mut service, SECOND_CLIENT, SECOND_KEY, SECOND_SEED).await;
+    let mut handles = BTreeMap::new();
+    let mut platforms = BTreeMap::new();
+    let roles = first
+        .iter()
+        .map(|role| (*role, FIRST))
+        .chain(second.iter().map(|role| (*role, SECOND)));
+    for (role, platform) in roles {
+        let provisioned = service
+            .commit(|owner| {
+                owner.provision_identity_membership(crate::IdentityMembershipProvisioning {
+                    application: platform.application.to_owned(),
+                    tenant: TENANT.to_owned(),
+                    subject: format!("scenario-{role}"),
+                    participation_epoch: format!("epoch-{role}"),
+                    account_user: format!("user-{role}"),
+                })
+            })
+            .await
+            .unwrap();
+        handles.insert(role, provisioned.handle);
+        platforms.insert(role, platform);
+    }
+    set_clock(&mut service);
+    World {
+        service,
+        store,
+        consumer,
+        second: second_token,
+        handles,
+        platforms,
+        deliveries: 0,
+    }
+}
+
+/// Publishes the tenant's continuity roster: `(role, control group)` entries, all established.
+async fn roster(world: &World, version: u64, entries: &[(&str, &str)]) {
+    let content = CanonicalContinuityRosterContent {
+        tenant_id: tenant(),
+        roster_version: version,
+        entries: entries
+            .iter()
+            .map(|(role, group)| ContinuityEntry {
+                membership_handle: MembershipHandle::new(world.h(role)).unwrap(),
+                control_group_id: ControlGroupId::new(*group).unwrap(),
+                disposition: ContinuityDisposition::Established,
+            })
+            .collect(),
+    };
+    let bytes = serde_json::to_vec(&content).unwrap();
+    let signature = governor().sign(&bytes).to_bytes();
+    let wire = CanonicalContinuityRosterWire {
+        schema_version: CANONICAL_CONTINUITY_ROSTER_SCHEMA.to_owned(),
+        content_digest: digest(&bytes),
+        content,
+        signature_sha256: digest(&signature),
+    };
+    publish_continuity_roster(&world.store, &governor_keys(), wire, &hex(&signature))
+        .await
+        .unwrap();
+}
+
+fn platform_id(platform: Platform, id: &str) -> String {
+    format!("{}:{id}", platform.application)
+}
+
+/// One evidence record of the scenario, signed by its platform.
+enum Fact<'a> {
+    Assess {
+        id: &'a str,
+        by: &'a str,
+        about: &'a str,
+        meaning: AssessmentMeaning,
+        direction: AssessmentDirection,
+        at: u64,
+    },
+    Outcome {
+        id: &'a str,
+        by: &'a str,
+        about: &'a str,
+        assessed: &'a str,
+        at: u64,
+    },
+    Resolve {
+        id: &'a str,
+        by: &'a str,
+        assessment: &'a str,
+        outcome: &'a str,
+        bearing: ResolutionBearing,
+        at: u64,
+    },
+}
+
+fn vouch<'a>(id: &'a str, by: &'a str, about: &'a str, at: u64) -> Fact<'a> {
+    Fact::Assess {
+        id,
+        by,
+        about,
+        meaning: AssessmentMeaning::InferredCapability,
+        direction: AssessmentDirection::Favorable,
+        at,
+    }
+}
+
+fn observe<'a>(id: &'a str, by: &'a str, about: &'a str, at: u64) -> Fact<'a> {
+    Fact::Assess {
+        id,
+        by,
+        about,
+        meaning: AssessmentMeaning::Observation,
+        direction: AssessmentDirection::Favorable,
+        at,
+    }
+}
+
+fn platform_envelope(
+    platform: Platform,
+    actor: &str,
+    delivery: &str,
+    occurred_at: u64,
+) -> EvidenceEnvelope {
+    let mut envelope = envelope(actor, delivery, occurred_at);
+    envelope.application_id = ApplicationId::new(platform.application).unwrap();
+    envelope
+}
+
+fn signed_by<C: Serialize>(platform: Platform, content: &C) -> (String, String, String) {
+    let bytes = serde_json::to_vec(content).unwrap();
+    let signature = signing_key(platform.seed).sign(&bytes).to_bytes();
+    (digest(&signature), digest(&bytes), hex(&signature))
+}
+
+fn fact_request(world: &World, fact: &Fact<'_>, delivery: &str) -> EvidenceRecordRequest {
+    let by = match fact {
+        Fact::Assess { by, .. } | Fact::Outcome { by, .. } | Fact::Resolve { by, .. } => *by,
+    };
+    let platform = world.platforms[by];
+    let local = |id: &str| platform_id(platform, id);
+    let record = match fact {
+        Fact::Assess {
+            id,
+            by,
+            about,
+            meaning,
+            direction,
+            at,
+        } => {
+            let content = AssessmentContent {
+                assessment_id: AssessmentId::new(local(id)).unwrap(),
+                envelope: platform_envelope(platform, world.h(by), delivery, *at),
+                subject_handle: MembershipHandle::new(world.h(about)).unwrap(),
+                meaning: *meaning,
+                direction: *direction,
+                upstream_fact: UpstreamFactId::new(local(&format!("fact-{id}"))).unwrap(),
+            };
+            let (signature_sha256, content_digest, signature_hex) = signed_by(platform, &content);
+            (
+                SubmittedEvidenceRecord::Assessment {
+                    wire: AssessmentWire {
+                        schema_version: ASSESSMENT_SCHEMA.to_owned(),
+                        content,
+                        signature_sha256,
+                        content_digest,
+                    },
+                },
+                signature_hex,
+            )
+        }
+        Fact::Outcome {
+            id,
+            by,
+            about,
+            assessed,
+            at,
+        } => {
+            let content = OutcomeContent {
+                outcome_id: OutcomeId::new(local(id)).unwrap(),
+                envelope: platform_envelope(platform, world.h(by), delivery, *at),
+                subject_handle: MembershipHandle::new(world.h(about)).unwrap(),
+                outcome_type: OutcomeTypeId::new("delivered").unwrap(),
+                upstream_fact: UpstreamFactId::new(local(&format!("fact-{id}"))).unwrap(),
+                assessed_record: Some(AssessmentId::new(local(assessed)).unwrap()),
+            };
+            let (signature_sha256, content_digest, signature_hex) = signed_by(platform, &content);
+            (
+                SubmittedEvidenceRecord::Outcome {
+                    wire: OutcomeWire {
+                        schema_version: OUTCOME_SCHEMA.to_owned(),
+                        content,
+                        signature_sha256,
+                        content_digest,
+                    },
+                },
+                signature_hex,
+            )
+        }
+        Fact::Resolve {
+            id,
+            by,
+            assessment,
+            outcome,
+            bearing,
+            at,
+        } => {
+            let content = ResolutionContent {
+                resolution_id: ResolutionId::new(local(id)).unwrap(),
+                envelope: platform_envelope(platform, world.h(by), delivery, *at),
+                assessment_id: AssessmentId::new(local(assessment)).unwrap(),
+                outcome_id: OutcomeId::new(local(outcome)).unwrap(),
+                bearing: *bearing,
+                finding_justification: "independent finding".to_owned(),
+            };
+            let (signature_sha256, content_digest, signature_hex) = signed_by(platform, &content);
+            (
+                SubmittedEvidenceRecord::Resolution {
+                    wire: ResolutionWire {
+                        schema_version: RESOLUTION_SCHEMA.to_owned(),
+                        content,
+                        signature_sha256,
+                        content_digest,
+                    },
+                },
+                signature_hex,
+            )
+        }
+    };
+    submission(record.0, record.1)
+}
+
+/// Submits `facts` through each fact's platform; returns the requests by id for disputes.
+async fn feed(world: &mut World, facts: &[Fact<'_>]) -> BTreeMap<String, EvidenceRecordRequest> {
+    let mut submitted = BTreeMap::new();
+    for fact in facts {
+        world.deliveries += 1;
+        let delivery = key(&format!("scenario-{}", world.deliveries));
+        let request = fact_request(world, fact, &delivery);
+        let (by, id) = match fact {
+            Fact::Assess { by, id, .. }
+            | Fact::Outcome { by, id, .. }
+            | Fact::Resolve { by, id, .. } => (*by, *id),
+        };
+        let token = if world.platforms[by].application == SECOND_APPLICATION {
+            &world.second
+        } else {
+            &world.consumer
+        };
+        world
+            .service
+            .read_authority()
+            .prepare_evidence_record(token, &delivery, request.clone(), NOW)
+            .unwrap()
+            .submit(world.service.read_authority_handle())
+            .await
+            .unwrap();
+        submitted.insert(id.to_owned(), request);
+    }
+    submitted
+}
+
+/// Disputes the first-platform assessment `id`, as its subject `by`.
+async fn dispute_assessment(
+    world: &mut World,
+    id: &str,
+    by: &str,
+    disputed: &EvidenceRecordRequest,
+) {
+    world.deliveries += 1;
+    let delivery = key(&format!("scenario-{}", world.deliveries));
+    let content = EvidenceLifecycleTransitionContent {
+        transition_id: TransitionId::new(local(&format!("dispute-{id}"))).unwrap(),
+        actor_handle: MembershipHandle::new(world.h(by)).unwrap(),
+        idempotency_key: IdempotencyKey::new(delivery.clone()).unwrap(),
+        key_epoch: 1,
+        target: EvidenceRecordRef::Assessment(AssessmentId::new(local(id)).unwrap()),
+        kind: TransitionKind::Dispute,
+        predecessor_digest: record_digest(disputed),
+        justification: Some("the subject contests this record".to_owned()),
+        successor: None,
+        occurred_at: NOW - 10,
+        expires_at: NOW + 1_000,
+    };
+    let (signature_sha256, content_digest, signature_hex) = sign(&content);
+    let transition = EvidenceTransitionRequest {
+        transition: EvidenceLifecycleTransitionWire {
+            schema_version: EVIDENCE_LIFECYCLE_TRANSITION_SCHEMA.to_owned(),
+            content,
+            signature_sha256,
+            content_digest,
+        },
+        signature_hex,
+        provenance: SubmittedProvenance {
+            channel: ProvenanceChannel::ConsumerDeclaration,
+            observation_opportunity_id: ObservationOpportunityId::new("opportunity-2").unwrap(),
+        },
+    };
+    world
+        .service
+        .read_authority()
+        .prepare_evidence_transition(&world.consumer, &delivery, transition, NOW)
+        .unwrap()
+        .submit(world.service.read_authority_handle())
+        .await
+        .unwrap();
+}
+
+/// Registers the grant `grant-scenario-<role>` of each target.
+async fn grants(world: &mut World, targets: &[&str]) {
+    let consumer = world.consumer.clone();
+    for target in targets {
+        world
+            .service
+            .register_owner_presentation_grant(
+                &consumer,
+                RegisterOwnerPresentationGrantCommand {
+                    idempotency_key: key(&format!("grant-{target}")),
+                    created_at_unix_seconds: NOW,
+                    owner_presentation_grant_id: format!("grant-scenario-subject-{target}"),
+                    subject: world.h(target).to_owned(),
+                    purpose: ContributionPurpose::StandingEvidence,
+                    recipient: RECIPIENT.to_owned(),
+                    period: ContributionPeriod {
+                        starts_at_unix_seconds: GRANT_PERIOD.0,
+                        ends_at_unix_seconds: GRANT_PERIOD.1,
+                    },
+                    expected_consent_revision: 0,
+                },
+                NOW,
+            )
+            .await
+            .unwrap();
+    }
+}
+
+struct Governance<'a> {
+    anchors: &'a [(&'a str, &'a str)],
+    verifiers: Option<&'a [&'a str]>,
+    parameters: TrustParameterSet,
+}
+
+fn governance<'a>(anchors: &'a [(&'a str, &'a str)]) -> Governance<'a> {
+    Governance {
+        anchors,
+        verifiers: None,
+        parameters: parameter_set(),
+    }
+}
+
+/// Signs the release of `governance` and restarts the service with it.
+async fn release_and_restart(world: World, governance: &Governance<'_>) -> World {
+    let anchors: Vec<&str> = governance
+        .anchors
+        .iter()
+        .map(|(role, _)| world.h(role))
+        .collect();
+    let mut content = release_content(
+        TENANT,
+        CONSUMER_APPLICATION,
+        CONTEXT,
+        &anchors,
+        governance.parameters.clone(),
+        WINDOW,
+    );
+    for (anchor, (_, group)) in content.anchors.iter_mut().zip(governance.anchors) {
+        anchor.anchor_group = ratahq_engine::trust::signal::SeedGroupId::new(*group).unwrap();
+    }
+    content.verifiers = governance.verifiers.map(|verifiers| {
+        verifiers
+            .iter()
+            .map(|role| MembershipHandle::new(world.h(role)).unwrap())
+            .collect()
+    });
+    let release = sign_release(content, &governor());
+    let World {
+        service,
+        store,
+        consumer,
+        second,
+        handles,
+        platforms,
+        deliveries,
+    } = world;
+    drop(service);
+    let mut service = PersistedService::start(config(vec![release]), store.clone())
+        .await
+        .unwrap();
+    set_clock(&mut service);
+    World {
+        service,
+        store,
+        consumer,
+        second,
+        handles,
+        platforms,
+        deliveries,
+    }
+}
+
+async fn ask(world: &World, target: &str, viewer: Option<&str>, now: u64) -> TrustOpinionAnswer {
+    let request = TrustOpinionRequest {
+        subject: world.h(target).to_owned(),
+        context_id: ContextId::new(CONTEXT).unwrap(),
+        view: if viewer.is_some() {
+            TrustOpinionView::Personal
+        } else {
+            TrustOpinionView::Community
+        },
+        viewer: viewer.map(|viewer| world.h(viewer).to_owned()),
+        owner_presentation_grant_id: format!("grant-scenario-subject-{target}"),
+        purpose: ContributionPurpose::StandingEvidence,
+        recipient: RECIPIENT.to_owned(),
+        period: ContributionPeriod {
+            starts_at_unix_seconds: GRANT_PERIOD.0,
+            ends_at_unix_seconds: GRANT_PERIOD.1,
+        },
+        explain: true,
+    };
+    let authority = world.service.read_authority();
+    let fetched = authority
+        .prepare_trust_opinion(&world.consumer, request, now)
+        .unwrap()
+        .fetch()
+        .await;
+    world
+        .service
+        .read_authority()
+        .finalize_trust_opinion(fetched, now)
+        .unwrap()
+}
+
+// The expected side, written out by hand in the engine's terms.
+
+fn mapped(prefix: &str, domain: &str, fields: &[&str]) -> String {
+    format!(
+        "{prefix}-{}",
+        ratahq_canonical::sha256_hex(&ratahq_canonical::signing_message(domain, fields))
+    )
+}
+
+fn area() -> String {
+    mapped("a", "ratahq-trust-area/1", &[CONTEXT])
+}
+
+fn dependency(id: &str) -> String {
+    mapped(
+        "d",
+        "ratahq-trust-dependency/1",
+        &[
+            "upstream-fact",
+            &format!("{CONSUMER_APPLICATION}:fact-{id}"),
+        ],
+    )
+}
+
+enum Control<'a> {
+    Independent(&'a str),
+    Common(&'a str),
+    Unknown,
+}
+
+#[derive(Default)]
+struct Input {
+    members: Vec<Value>,
+    atoms: Vec<Value>,
+    judgements: Vec<Value>,
+}
+
+impl Input {
+    fn member(mut self, world: &World, role: &str, control: Control<'_>) -> Self {
+        let handle = world.h(role);
+        let (budget_key, class) = match control {
+            Control::Independent(group) => (
+                mapped("b", "ratahq-trust-budget/1", &[group]),
+                "independent",
+            ),
+            Control::Common(group) => (
+                mapped("b", "ratahq-trust-budget/1", &[group]),
+                "common-control",
+            ),
+            Control::Unknown => (
+                mapped("u", "ratahq-trust-unknown-control/1", &[handle]),
+                "unknown",
+            ),
+        };
+        self.members
+            .push(json!({"id": handle, "budget_key": budget_key, "budget_class": class}));
+        self
+    }
+
+    fn atom(
+        mut self,
+        world: &World,
+        (source, target): (&str, &str),
+        class: &str,
+        id: &str,
+        at: u64,
+    ) -> Self {
+        self.atoms.push(json!({
+            "source": world.h(source), "target": world.h(target), "area": area(),
+            "polarity": "favourable", "class": class, "dependency": dependency(id),
+            "observed_at": at,
+        }));
+        self
+    }
+
+    fn judgement(mut self, world: &World, assessor: &str, outcome: &str, id: &str) -> Self {
+        self.judgements.push(json!({
+            "assessor": world.h(assessor), "area": area(), "outcome": outcome,
+            "dependency": dependency(id),
+        }));
+        self
+    }
+
+    /// Runs the engine for `target` from `view` at `now`; returns its opinion and explanation.
+    fn run(
+        &self,
+        world: &World,
+        parameters: &TrustParameterSet,
+        view: Value,
+        target: &str,
+        now: u64,
+    ) -> Value {
+        let mut members = self.members.clone();
+        members.sort_by(|left, right| left["id"].as_str().cmp(&right["id"].as_str()));
+        let request: AreaRequest = serde_json::from_value(json!({
+            "area": area(),
+            "now": now,
+            "parameters": serde_json::to_value(parameters).unwrap(),
+            "evidence": {
+                "members": members,
+                "atoms": self.atoms,
+                "judgements": self.judgements,
+            },
+            "view": view,
+            "targets": [world.h(target)],
+        }))
+        .unwrap();
+        let assessment = assess::<Interval64>(
+            &request,
+            Arithmetic::Interval64,
+            Some(MAX_EXPLAINED_REFEREES),
+        )
+        .unwrap();
+        let mut explanation = assessment
+            .explanations
+            .and_then(|mut explanations| explanations.remove(0))
+            .map(|explanation| serde_json::to_value(explanation).unwrap())
+            .unwrap_or(Value::Null);
+        if let Some(object) = explanation.as_object_mut() {
+            object.remove("target");
+        }
+        json!({
+            "opinion": serde_json::to_value(&assessment.opinions[0]).unwrap(),
+            "explanation": explanation,
+        })
+    }
+}
+
+fn community_seeds(world: &World, anchors: &[(&str, &str)]) -> Value {
+    json!({"kind": "community", "anchors": anchors.iter().map(|(role, group)| json!({
+        "member": world.h(role), "group": group, "raw_weight": "1",
+    })).collect::<Vec<_>>()})
+}
+
+fn personal_seed(world: &World, viewer: &str) -> Value {
+    json!({"kind": "personal", "viewer": world.h(viewer)})
+}
+
+/// Every published number, abstention, count and explanation entry equals the engine's.
+fn assert_matches(served: &TrustOpinionAnswer, engine: &Value, label: &str) {
+    let served = serde_json::to_value(served).unwrap();
+    let opinion = &engine["opinion"];
+    assert_eq!(
+        served["abstentions"], opinion["abstentions"],
+        "{label}: abstentions"
+    );
+    for count in ["contributing_referees", "distinct_dependencies"] {
+        assert_eq!(served[count], opinion[count], "{label}: {count}");
+    }
+    let values = &opinion["values"];
+    for field in [
+        "favourable",
+        "unfavourable",
+        "evidence",
+        "expected",
+        "lower_bound",
+        "uncertainty",
+        "band",
+    ] {
+        let expected = values.get(field).cloned().unwrap_or(Value::Null);
+        assert_eq!(served[field], expected, "{label}: {field}");
+    }
+    assert_eq!(
+        served["explanation"], engine["explanation"],
+        "{label}: explanation"
+    );
+}
+
+const AT: u64 = NOW - 500;
+
+fn independent<'a>(roles: &[&'a str]) -> Vec<(&'a str, String)> {
+    roles
+        .iter()
+        .map(|role| (*role, format!("control-{role}")))
+        .collect()
+}
+
+async fn roster_of(world: &World, version: u64, entries: &[(&str, String)]) {
+    let entries: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|(role, group)| (*role, group.as_str()))
+        .collect();
+    roster(world, version, &entries).await;
+}
+
+#[tokio::test]
+async fn scenario_a_disputed_record_is_left_out_and_counted_for_its_subject() {
+    let mut world = world(&["anchor", "referee", "target"], &[]).await;
+    roster_of(&world, 1, &independent(&["anchor", "referee", "target"])).await;
+    let submitted = feed(
+        &mut world,
+        &[
+            vouch("a-r", "anchor", "referee", AT),
+            vouch("r-t-1", "referee", "target", AT + 1),
+            vouch("r-t-2", "referee", "target", AT + 2),
+        ],
+    )
+    .await;
+    dispute_assessment(&mut world, "r-t-2", "target", &submitted["r-t-2"]).await;
+    grants(&mut world, &["target"]).await;
+    let anchors = [("anchor", "group-a")];
+    let governance = governance(&anchors);
+    let world = release_and_restart(world, &governance).await;
+    let served = ask(&world, "target", None, NOW).await;
+    let expected = Input::default()
+        .member(&world, "anchor", Control::Independent("control-anchor"))
+        .member(&world, "referee", Control::Independent("control-referee"))
+        .member(&world, "target", Control::Independent("control-target"))
+        .atom(&world, ("anchor", "referee"), "vouch", "a-r", AT)
+        .atom(&world, ("referee", "target"), "vouch", "r-t-1", AT + 1)
+        .run(
+            &world,
+            &governance.parameters,
+            community_seeds(&world, &anchors),
+            "target",
+            u64::MAX,
+        );
+    assert_matches(&served, &expected, "disputed");
+    assert_eq!(served.disputed_excluded, Some(1));
+}
+
+/// The witness records the outcome; the verifier refutes the referee's observation.
+#[tokio::test]
+async fn scenario_a_verifier_contradiction_drops_the_report_and_debits_its_author() {
+    let mut world = world(&["anchor", "referee", "target", "witness", "verifier"], &[]).await;
+    roster_of(
+        &world,
+        1,
+        &independent(&["anchor", "referee", "target", "witness", "verifier"]),
+    )
+    .await;
+    feed(
+        &mut world,
+        &[
+            vouch("a-r", "anchor", "referee", AT),
+            vouch("r-t", "referee", "target", AT + 1),
+            observe("obs", "referee", "target", AT + 2),
+            Fact::Outcome {
+                id: "o-obs",
+                by: "witness",
+                about: "target",
+                assessed: "obs",
+                at: AT + 3,
+            },
+            Fact::Resolve {
+                id: "res-obs",
+                by: "verifier",
+                assessment: "obs",
+                outcome: "o-obs",
+                bearing: ResolutionBearing::Contradicts,
+                at: AT + 4,
+            },
+        ],
+    )
+    .await;
+    grants(&mut world, &["target"]).await;
+    let anchors = [("anchor", "group-a")];
+    let mut governance = governance(&anchors);
+    governance.verifiers = Some(&["verifier"]);
+    let world = release_and_restart(world, &governance).await;
+    let served = ask(&world, "target", None, NOW).await;
+    let expected = Input::default()
+        .member(&world, "anchor", Control::Independent("control-anchor"))
+        .member(&world, "referee", Control::Independent("control-referee"))
+        .member(&world, "target", Control::Independent("control-target"))
+        .atom(&world, ("anchor", "referee"), "vouch", "a-r", AT)
+        .atom(&world, ("referee", "target"), "vouch", "r-t", AT + 1)
+        .judgement(&world, "referee", "contradicted", "obs")
+        .run(
+            &world,
+            &governance.parameters,
+            community_seeds(&world, &anchors),
+            "target",
+            u64::MAX,
+        );
+    assert_matches(&served, &expected, "verifier contradiction");
+}
+
+/// The target is named a verifier and still cannot refute a report about itself.
+#[tokio::test]
+async fn scenario_the_target_contradicting_a_report_about_itself_has_no_effect() {
+    let mut world = world(&["anchor", "referee", "target", "witness"], &[]).await;
+    roster_of(
+        &world,
+        1,
+        &independent(&["anchor", "referee", "target", "witness"]),
+    )
+    .await;
+    feed(
+        &mut world,
+        &[
+            vouch("a-r", "anchor", "referee", AT),
+            vouch("r-t", "referee", "target", AT + 1),
+            observe("obs", "referee", "target", AT + 2),
+            Fact::Outcome {
+                id: "o-obs",
+                by: "witness",
+                about: "target",
+                assessed: "obs",
+                at: AT + 3,
+            },
+            Fact::Resolve {
+                id: "res-obs",
+                by: "target",
+                assessment: "obs",
+                outcome: "o-obs",
+                bearing: ResolutionBearing::Contradicts,
+                at: AT + 4,
+            },
+        ],
+    )
+    .await;
+    grants(&mut world, &["target"]).await;
+    let anchors = [("anchor", "group-a")];
+    let mut governance = governance(&anchors);
+    governance.verifiers = Some(&["anchor", "target"]);
+    let world = release_and_restart(world, &governance).await;
+    let served = ask(&world, "target", None, NOW).await;
+    let expected = Input::default()
+        .member(&world, "anchor", Control::Independent("control-anchor"))
+        .member(&world, "referee", Control::Independent("control-referee"))
+        .member(&world, "target", Control::Independent("control-target"))
+        .atom(&world, ("anchor", "referee"), "vouch", "a-r", AT)
+        .atom(&world, ("referee", "target"), "vouch", "r-t", AT + 1)
+        .atom(
+            &world,
+            ("referee", "target"),
+            "activity-attested",
+            "obs",
+            AT + 2,
+        )
+        .run(
+            &world,
+            &governance.parameters,
+            community_seeds(&world, &anchors),
+            "target",
+            u64::MAX,
+        );
+    assert_matches(&served, &expected, "target contradiction");
+}
+
+/// The same person reports on the second platform under the anchor's control group: had its
+/// records entered, the anchor would share a (smaller) budget with it and the referee's weight
+/// would fall.
+#[tokio::test]
+async fn scenario_another_application_of_the_tenant_changes_no_number() {
+    let mut world = world(
+        &["anchor", "referee", "target"],
+        &["second-anchor", "second-target"],
+    )
+    .await;
+    let mut entries = independent(&["anchor", "referee", "target", "second-target"]);
+    entries.push(("second-anchor", "control-anchor".to_owned()));
+    roster_of(&world, 1, &entries).await;
+    feed(
+        &mut world,
+        &[
+            vouch("a-r", "anchor", "referee", AT),
+            vouch("r-t", "referee", "target", AT + 1),
+        ],
+    )
+    .await;
+    grants(&mut world, &["target"]).await;
+    let anchors = [("anchor", "group-a")];
+    let mut governance = governance(&anchors);
+    // A shared controller's budget is smaller, so a second-platform record that entered the
+    // graph would change the anchor's row and so the referee's weight.
+    governance.parameters.budgets.common_control = Rational::new(1, 4);
+    let world = release_and_restart(world, &governance).await;
+    let before = ask(&world, "target", None, NOW).await;
+    let mut world = world;
+    feed(
+        &mut world,
+        &[
+            vouch("s-1", "second-anchor", "second-target", AT + 2),
+            vouch("s-2", "second-anchor", "second-target", AT + 3),
+        ],
+    )
+    .await;
+    let after = ask(&world, "target", None, NOW).await;
+    assert!(
+        after.lineage.evidence_journal_head > before.lineage.evidence_journal_head,
+        "the second platform's records are in the tenant's journal"
+    );
+    let expected = Input::default()
+        .member(&world, "anchor", Control::Independent("control-anchor"))
+        .member(&world, "referee", Control::Independent("control-referee"))
+        .member(&world, "target", Control::Independent("control-target"))
+        .atom(&world, ("anchor", "referee"), "vouch", "a-r", AT)
+        .atom(&world, ("referee", "target"), "vouch", "r-t", AT + 1)
+        .run(
+            &world,
+            &governance.parameters,
+            community_seeds(&world, &anchors),
+            "target",
+            u64::MAX,
+        );
+    assert_matches(&before, &expected, "before");
+    assert_matches(&after, &expected, "after the second platform's evidence");
+}
+
+/// Two referees under one controller share one budget; a member without a continuity entry
+/// can be reported on but never reports.
+#[tokio::test]
+async fn scenario_common_control_and_unknown_control() {
+    let roles = ["anchor", "referee-1", "referee-2", "target", "unrostered"];
+    let mut world = world(&roles, &[]).await;
+    roster(
+        &world,
+        1,
+        &[
+            ("anchor", "control-anchor"),
+            ("referee-1", "control-shared"),
+            ("referee-2", "control-shared"),
+            ("target", "control-target"),
+        ],
+    )
+    .await;
+    feed(
+        &mut world,
+        &[
+            vouch("a-r1", "anchor", "referee-1", AT),
+            vouch("a-r2", "anchor", "referee-2", AT),
+            vouch("a-u", "anchor", "unrostered", AT),
+            vouch("r1-t", "referee-1", "target", AT + 1),
+            vouch("r2-t", "referee-2", "target", AT + 1),
+            vouch("u-t", "unrostered", "target", AT + 1),
+        ],
+    )
+    .await;
+    grants(&mut world, &["target"]).await;
+    let anchors = [("anchor", "group-a")];
+    let governance = governance(&anchors);
+    let world = release_and_restart(world, &governance).await;
+    let served = ask(&world, "target", None, NOW).await;
+    let expected = Input::default()
+        .member(&world, "anchor", Control::Independent("control-anchor"))
+        .member(&world, "referee-1", Control::Common("control-shared"))
+        .member(&world, "referee-2", Control::Common("control-shared"))
+        .member(&world, "target", Control::Independent("control-target"))
+        .member(&world, "unrostered", Control::Unknown)
+        .atom(&world, ("anchor", "referee-1"), "vouch", "a-r1", AT)
+        .atom(&world, ("anchor", "referee-2"), "vouch", "a-r2", AT)
+        .atom(&world, ("anchor", "unrostered"), "vouch", "a-u", AT)
+        .atom(&world, ("referee-1", "target"), "vouch", "r1-t", AT + 1)
+        .atom(&world, ("referee-2", "target"), "vouch", "r2-t", AT + 1)
+        .atom(&world, ("unrostered", "target"), "vouch", "u-t", AT + 1)
+        .run(
+            &world,
+            &governance.parameters,
+            community_seeds(&world, &anchors),
+            "target",
+            u64::MAX,
+        );
+    assert_matches(&served, &expected, "common and unknown control");
+    let referees = &served.explanation.as_ref().unwrap().referees;
+    assert!(
+        referees
+            .iter()
+            .all(|referee| referee.member != world.h("unrostered")),
+        "an unknown-control member never carries weight"
+    );
+}
+
+#[tokio::test]
+async fn scenario_quorum_two_with_two_anchor_groups() {
+    let roles = ["anchor-1", "anchor-2", "referee", "lonely", "target"];
+    let mut world = world(&roles, &[]).await;
+    roster_of(&world, 1, &independent(&roles)).await;
+    feed(
+        &mut world,
+        &[
+            vouch("a1-r", "anchor-1", "referee", AT),
+            vouch("a2-r", "anchor-2", "referee", AT),
+            vouch("a1-l", "anchor-1", "lonely", AT),
+            vouch("r-t", "referee", "target", AT + 1),
+            vouch("l-t", "lonely", "target", AT + 1),
+        ],
+    )
+    .await;
+    grants(&mut world, &["target"]).await;
+    let anchors = [("anchor-1", "group-1"), ("anchor-2", "group-2")];
+    let mut governance = governance(&anchors);
+    governance.parameters.anchor_quorum = 2;
+    let world = release_and_restart(world, &governance).await;
+    let served = ask(&world, "target", None, NOW).await;
+    let mut input = Input::default();
+    for role in roles {
+        input = input.member(
+            &world,
+            role,
+            Control::Independent(&format!("control-{role}")),
+        );
+    }
+    let expected = input
+        .atom(&world, ("anchor-1", "referee"), "vouch", "a1-r", AT)
+        .atom(&world, ("anchor-2", "referee"), "vouch", "a2-r", AT)
+        .atom(&world, ("anchor-1", "lonely"), "vouch", "a1-l", AT)
+        .atom(&world, ("referee", "target"), "vouch", "r-t", AT + 1)
+        .atom(&world, ("lonely", "target"), "vouch", "l-t", AT + 1)
+        .run(
+            &world,
+            &governance.parameters,
+            community_seeds(&world, &anchors),
+            "target",
+            u64::MAX,
+        );
+    assert_matches(&served, &expected, "quorum 2");
+}
+
+#[tokio::test]
+async fn scenario_decay_across_a_bucket_boundary() {
+    let roles = ["anchor", "referee", "target"];
+    let mut world = world(&roles, &[]).await;
+    roster_of(&world, 1, &independent(&roles)).await;
+    feed(
+        &mut world,
+        &[
+            vouch("a-r", "anchor", "referee", NOW - 500),
+            vouch("r-t", "referee", "target", NOW - 300),
+        ],
+    )
+    .await;
+    grants(&mut world, &["target"]).await;
+    let anchors = [("anchor", "group-a")];
+    let mut governance = governance(&anchors);
+    governance.parameters.time_decay.vouch = TimeDecay::Retention {
+        retention: Rational::new(1, 2),
+        bucket_seconds: 400,
+    };
+    let world = release_and_restart(world, &governance).await;
+    let input = Input::default()
+        .member(&world, "anchor", Control::Independent("control-anchor"))
+        .member(&world, "referee", Control::Independent("control-referee"))
+        .member(&world, "target", Control::Independent("control-target"))
+        .atom(&world, ("anchor", "referee"), "vouch", "a-r", NOW - 500)
+        .atom(&world, ("referee", "target"), "vouch", "r-t", NOW - 300);
+    let start = NOW - NOW % 400;
+    let mut answers = Vec::new();
+    for serving in [NOW, start + 400] {
+        let bucket_end = serving - serving % 400 + 399;
+        let served = ask(&world, "target", None, serving).await;
+        assert_eq!(served.lineage.evaluated_at_unix_seconds, Some(bucket_end));
+        let expected = input.run(
+            &world,
+            &governance.parameters,
+            community_seeds(&world, &anchors),
+            "target",
+            bucket_end,
+        );
+        assert_matches(&served, &expected, &format!("served at {serving}"));
+        answers.push(served.favourable);
+    }
+    assert_ne!(answers[0], answers[1], "the vouches aged one bucket");
+}
+
+/// A viewer with no evidence and a target with no evidence: the full graph with that member
+/// added is the expected side.
+#[tokio::test]
+async fn scenario_a_viewer_and_a_target_without_evidence() {
+    let roles = [
+        "anchor",
+        "referee",
+        "target",
+        "quiet-viewer",
+        "quiet-target",
+    ];
+    let mut world = world(&roles, &[]).await;
+    roster_of(&world, 1, &independent(&roles)).await;
+    feed(
+        &mut world,
+        &[
+            vouch("a-r", "anchor", "referee", AT),
+            vouch("r-t", "referee", "target", AT + 1),
+        ],
+    )
+    .await;
+    grants(&mut world, &["target", "quiet-target"]).await;
+    let anchors = [("anchor", "group-a")];
+    let governance = governance(&anchors);
+    let world = release_and_restart(world, &governance).await;
+    let base = || {
+        Input::default()
+            .member(&world, "anchor", Control::Independent("control-anchor"))
+            .member(&world, "referee", Control::Independent("control-referee"))
+            .member(&world, "target", Control::Independent("control-target"))
+            .atom(&world, ("anchor", "referee"), "vouch", "a-r", AT)
+            .atom(&world, ("referee", "target"), "vouch", "r-t", AT + 1)
+    };
+
+    let served = ask(&world, "target", Some("quiet-viewer"), NOW).await;
+    let expected = base()
+        .member(
+            &world,
+            "quiet-viewer",
+            Control::Independent("control-quiet-viewer"),
+        )
+        .run(
+            &world,
+            &governance.parameters,
+            personal_seed(&world, "quiet-viewer"),
+            "target",
+            u64::MAX,
+        );
+    assert_matches(&served, &expected, "viewer without evidence");
+    assert_eq!(
+        served.abstentions,
+        vec![TrustAbstention::NoReachableReferee]
+    );
+
+    let served = ask(&world, "quiet-target", None, NOW).await;
+    let expected = base()
+        .member(
+            &world,
+            "quiet-target",
+            Control::Independent("control-quiet-target"),
+        )
+        .run(
+            &world,
+            &governance.parameters,
+            community_seeds(&world, &anchors),
+            "quiet-target",
+            u64::MAX,
+        );
+    assert_matches(&served, &expected, "target without evidence");
+    assert_eq!(served.abstentions, vec![TrustAbstention::NoEvidence]);
+}
+
+/// Without named verifiers the anchors verify: the anchor's resolution counts, another
+/// member's does not.
+#[tokio::test]
+async fn scenario_without_named_verifiers_the_anchors_verify() {
+    let roles = ["anchor", "referee", "target", "witness", "bystander"];
+    let mut world = world(&roles, &[]).await;
+    roster_of(&world, 1, &independent(&roles)).await;
+    let outcome = |id: &'static str, assessed: &'static str| Fact::Outcome {
+        id,
+        by: "witness",
+        about: "target",
+        assessed,
+        at: AT + 3,
+    };
+    let resolve =
+        |id: &'static str, by: &'static str, assessment: &'static str, outcome| Fact::Resolve {
+            id,
+            by,
+            assessment,
+            outcome,
+            bearing: ResolutionBearing::Corroborates,
+            at: AT + 4,
+        };
+    feed(
+        &mut world,
+        &[
+            vouch("a-r", "anchor", "referee", AT),
+            observe("obs-1", "referee", "target", AT + 1),
+            observe("obs-2", "referee", "target", AT + 2),
+            outcome("o-1", "obs-1"),
+            outcome("o-2", "obs-2"),
+            resolve("res-1", "anchor", "obs-1", "o-1"),
+            resolve("res-2", "bystander", "obs-2", "o-2"),
+        ],
+    )
+    .await;
+    grants(&mut world, &["target"]).await;
+    let anchors = [("anchor", "group-a")];
+    let governance = governance(&anchors);
+    let world = release_and_restart(world, &governance).await;
+    let served = ask(&world, "target", None, NOW).await;
+    let expected = Input::default()
+        .member(&world, "anchor", Control::Independent("control-anchor"))
+        .member(&world, "referee", Control::Independent("control-referee"))
+        .member(&world, "target", Control::Independent("control-target"))
+        .atom(&world, ("anchor", "referee"), "vouch", "a-r", AT)
+        .atom(
+            &world,
+            ("referee", "target"),
+            "outcome-verified",
+            "obs-1",
+            AT + 1,
+        )
+        .atom(
+            &world,
+            ("referee", "target"),
+            "activity-attested",
+            "obs-2",
+            AT + 2,
+        )
+        .judgement(&world, "referee", "corroborated", "obs-1")
+        .run(
+            &world,
+            &governance.parameters,
+            community_seeds(&world, &anchors),
+            "target",
+            u64::MAX,
+        );
+    assert_matches(&served, &expected, "anchors verify");
+}
+
+/// The response schema's handle pattern holds because identity mints every handle a workload
+/// can name, on every platform.
+#[tokio::test]
+async fn scenario_every_provisioned_handle_is_32_lowercase_hex() {
+    let world = world(&["anchor"], &["second-anchor"]).await;
+    for handle in world.handles.values() {
+        assert!(
+            handle.len() == 32
+                && handle
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+            "{handle}"
+        );
+    }
+}

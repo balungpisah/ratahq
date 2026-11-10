@@ -525,8 +525,8 @@ pub(crate) fn verify_snapshot_from_cut(
 /// The terminal resolution of each resolved assessment at `cutoff`: an Active resolution that
 /// occurred before the cutoff and was ingested by it. A missing key means unresolved; `None`
 /// marks several qualifying resolutions, so a caller cannot erase a durable binding or choose
-/// one favorable resolution from an ambiguous set. The reliability derivation and the trust
-/// evidence mapping (`crate::trust_evidence`) share this one definition.
+/// one favorable resolution from an ambiguous set. The trust evidence mapping has its own,
+/// governed verification rule (`crate::trust_evidence`).
 pub(crate) fn terminal_resolutions<'a>(
     records: impl IntoIterator<Item = &'a DerivationLedgerRecord>,
     cutoff: u64,

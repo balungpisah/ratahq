@@ -1,6 +1,8 @@
-//! Every row of the mapping table, the member/control rule and the identifier rule, over
-//! hand-built cut records.
+//! Every row of the mapping table, the verification rule, the member/control rule and the
+//! identifier rule, over hand-built cut records.
 #![allow(clippy::unwrap_used)]
+
+use std::collections::BTreeSet;
 
 use ratahq_engine::trust::signal::{
     EvidenceAtom, EvidenceClass, JudgementOutcome, MemberControl, Polarity,
@@ -28,6 +30,9 @@ fn with_status(stored: PersistedRecord, status: LifecycleStatus) -> DerivationLe
     record(stored, status, T)
 }
 
+/// Members 4 and 5 are the verifiers unless a test names others.
+const VERIFIERS: [u8; 2] = [4, 5];
+
 fn map(records: &[DerivationLedgerRecord]) -> MappedArea {
     map_with(records, Some(&established(&[1, 2, 3, 4, 5, 6])), &[])
 }
@@ -37,15 +42,70 @@ fn map_with(
     roster: Option<&CanonicalContinuityRosterWire>,
     anchors: &[MembershipHandle],
 ) -> MappedArea {
+    map_full(records, roster, anchors, &VERIFIERS, &[])
+}
+
+fn map_verified_by(records: &[DerivationLedgerRecord], verifiers: &[u8]) -> MappedArea {
+    map_full(
+        records,
+        Some(&established(&[1, 2, 3, 4, 5, 6])),
+        &[],
+        verifiers,
+        &[],
+    )
+}
+
+fn map_full(
+    records: &[DerivationLedgerRecord],
+    roster: Option<&CanonicalContinuityRosterWire>,
+    anchors: &[MembershipHandle],
+    verifiers: &[u8],
+    excluded: &[u8],
+) -> MappedArea {
+    let verifiers: Vec<MembershipHandle> = verifiers.iter().map(|n| handle(*n)).collect();
+    let excluded: BTreeSet<MembershipHandle> = excluded.iter().map(|n| handle(*n)).collect();
     map_area(
         records,
         roster,
-        &ApplicationId::new(APP).unwrap(),
-        &ContextId::new(CONTEXT).unwrap(),
-        anchors.iter(),
-        CUTOFF,
+        &AreaSelection {
+            application: &ApplicationId::new(APP).unwrap(),
+            context: &ContextId::new(CONTEXT).unwrap(),
+            anchors: anchors.iter().collect(),
+            verifiers: verifiers.iter().collect(),
+            excluded_sources: &excluded,
+            cutoff: CUTOFF,
+        },
     )
     .unwrap()
+}
+
+/// An observation of 2 by 1, the outcome 3 recorded for it, and `resolutions` of it as
+/// `(id, resolver, bearing)`.
+fn resolved(resolutions: &[(&str, u8, ResolutionBearing)]) -> Vec<DerivationLedgerRecord> {
+    let mut records = vec![
+        active(observation("a1", 1, 2, AssessmentDirection::Favorable, 900)),
+        active(outcome("o1", 3, 2, Some("a1"), 950)),
+    ];
+    for (index, (id, resolver, bearing)) in resolutions.iter().enumerate() {
+        records.push(active(resolution(
+            id,
+            *resolver,
+            "a1",
+            "o1",
+            *bearing,
+            960 + index as u64,
+        )));
+    }
+    records
+}
+
+fn assert_unverified(area: &MappedArea, case: &str) {
+    assert_eq!(
+        only_atom(area).class,
+        EvidenceClass::ActivityAttested,
+        "{case}"
+    );
+    assert!(area.evidence.judgements.is_empty(), "{case}");
 }
 
 fn id(n: u8) -> ratahq_engine::SubjectId {
@@ -89,7 +149,7 @@ fn an_adverse_assessment_is_unfavourable() {
 }
 
 #[test]
-fn a_corroborating_terminal_resolution_verifies_the_outcome_and_records_judgement() {
+fn a_corroborating_verifier_resolution_verifies_the_outcome_and_records_judgement() {
     let area = map(&[
         active(observation("a1", 1, 2, AssessmentDirection::Favorable, 900)),
         active(outcome("o1", 3, 2, Some("a1"), 950)),
@@ -113,7 +173,7 @@ fn a_corroborating_terminal_resolution_verifies_the_outcome_and_records_judgemen
 }
 
 #[test]
-fn a_contradicting_terminal_resolution_drops_the_atom_and_records_judgement() {
+fn a_contradicting_verifier_resolution_drops_the_atom_and_records_judgement() {
     let area = map(&[
         active(observation("a1", 1, 2, AssessmentDirection::Favorable, 900)),
         active(outcome("o1", 3, 2, Some("a1"), 950)),
@@ -141,129 +201,282 @@ fn a_contradicting_terminal_resolution_drops_the_atom_and_records_judgement() {
 }
 
 #[test]
-fn inconclusive_ambiguous_late_or_unbound_resolutions_leave_the_observation_attested() {
+fn inconclusive_late_or_unbound_resolutions_leave_the_observation_attested() {
     let base = || {
         vec![
             active(observation("a1", 1, 2, AssessmentDirection::Favorable, 900)),
             active(outcome("o1", 3, 2, Some("a1"), 950)),
         ]
     };
+    let with = |extra: Vec<DerivationLedgerRecord>| {
+        let mut records = base();
+        records.extend(extra);
+        records
+    };
+    let corroboration = || resolution("r1", 4, "a1", "o1", ResolutionBearing::Corroborates, 960);
+    let observed = || active(observation("a1", 1, 2, AssessmentDirection::Favorable, 900));
     let cases: Vec<(&str, Vec<DerivationLedgerRecord>)> = vec![
-        ("inconclusive", {
-            let mut records = base();
-            records.push(active(resolution(
+        (
+            "inconclusive",
+            with(vec![active(resolution(
                 "r1",
                 4,
                 "a1",
                 "o1",
                 ResolutionBearing::Inconclusive,
                 960,
-            )));
-            records
-        }),
-        ("two resolutions", {
-            let mut records = base();
-            records.push(active(resolution(
-                "r1",
-                4,
-                "a1",
-                "o1",
-                ResolutionBearing::Corroborates,
-                960,
-            )));
-            records.push(active(resolution(
-                "r2",
-                5,
-                "a1",
-                "o1",
-                ResolutionBearing::Corroborates,
-                970,
-            )));
-            records
-        }),
-        ("occurred at the cutoff", {
-            let mut records = base();
-            records.push(active(resolution(
+            ))]),
+        ),
+        (
+            "occurred at the cutoff",
+            with(vec![active(resolution(
                 "r1",
                 4,
                 "a1",
                 "o1",
                 ResolutionBearing::Corroborates,
                 CUTOFF,
-            )));
-            records
-        }),
-        ("ingested after the cutoff", {
-            let mut records = base();
-            records.push(record(
-                resolution("r1", 4, "a1", "o1", ResolutionBearing::Corroborates, 960),
+            ))]),
+        ),
+        (
+            "ingested after the cutoff",
+            with(vec![record(
+                corroboration(),
                 LifecycleStatus::Active,
                 CUTOFF + 1,
-            ));
-            records
-        }),
-        ("withdrawn resolution", {
-            let mut records = base();
-            records.push(with_status(
-                resolution("r1", 4, "a1", "o1", ResolutionBearing::Corroborates, 960),
+            )]),
+        ),
+        (
+            "withdrawn resolution",
+            with(vec![with_status(
+                corroboration(),
                 LifecycleStatus::Withdrawn,
-            ));
-            records
-        }),
-        ("withdrawn outcome", {
+            )]),
+        ),
+        (
+            "withdrawn outcome",
             vec![
-                active(observation("a1", 1, 2, AssessmentDirection::Favorable, 900)),
+                observed(),
                 with_status(
                     outcome("o1", 3, 2, Some("a1"), 950),
                     LifecycleStatus::Withdrawn,
                 ),
-                active(resolution(
-                    "r1",
-                    4,
-                    "a1",
-                    "o1",
-                    ResolutionBearing::Corroborates,
-                    960,
-                )),
-            ]
-        }),
-        ("outcome of another assessment", {
+                active(corroboration()),
+            ],
+        ),
+        (
+            "outcome of another assessment",
             vec![
-                active(observation("a1", 1, 2, AssessmentDirection::Favorable, 900)),
+                observed(),
                 active(outcome("o1", 3, 2, Some("a9"), 950)),
-                active(resolution(
-                    "r1",
-                    4,
-                    "a1",
-                    "o1",
-                    ResolutionBearing::Corroborates,
-                    960,
-                )),
-            ]
-        }),
-        ("missing outcome", {
+                active(corroboration()),
+            ],
+        ),
+        (
+            "outcome about another subject",
             vec![
-                active(observation("a1", 1, 2, AssessmentDirection::Favorable, 900)),
-                active(resolution(
-                    "r1",
-                    4,
-                    "a1",
+                observed(),
+                active(outcome("o1", 3, 6, Some("a1"), 950)),
+                active(corroboration()),
+            ],
+        ),
+        (
+            "outcome in another context",
+            vec![
+                observed(),
+                active(outcome_in(
+                    APP,
+                    OTHER_CONTEXT,
                     "o1",
-                    ResolutionBearing::Corroborates,
-                    960,
+                    (3, 2),
+                    Some("a1"),
+                    950,
                 )),
-            ]
-        }),
+                active(corroboration()),
+            ],
+        ),
+        (
+            "outcome of another application",
+            vec![
+                observed(),
+                active(outcome_in(
+                    OTHER_APP,
+                    CONTEXT,
+                    "o1",
+                    (3, 2),
+                    Some("a1"),
+                    950,
+                )),
+                active(corroboration()),
+            ],
+        ),
+        ("missing outcome", vec![observed(), active(corroboration())]),
     ];
     for (case, records) in cases {
-        let area = map(&records);
-        assert_eq!(
-            only_atom(&area).class,
-            EvidenceClass::ActivityAttested,
-            "{case}"
-        );
-        assert!(area.evidence.judgements.is_empty(), "{case}");
+        assert_unverified(&map(&records), case);
     }
+}
+
+#[test]
+fn verifiers_who_agree_verify_once() {
+    let area = map(&resolved(&[
+        ("r1", 4, ResolutionBearing::Corroborates),
+        ("r2", 5, ResolutionBearing::Corroborates),
+    ]));
+    assert_eq!(only_atom(&area).class, EvidenceClass::OutcomeVerified);
+    assert_eq!(area.evidence.judgements.len(), 1);
+}
+
+#[test]
+fn verifiers_who_disagree_leave_the_observation_contested() {
+    let area = map(&resolved(&[
+        ("r1", 4, ResolutionBearing::Corroborates),
+        ("r2", 5, ResolutionBearing::Contradicts),
+    ]));
+    assert_unverified(&area, "mixed bearings");
+    assert_eq!(area.exclusions.verification_contested, 1);
+    assert_eq!(area.exclusions.contradicted, 0);
+    let inconclusive_beside = map(&resolved(&[
+        ("r1", 4, ResolutionBearing::Corroborates),
+        ("r2", 5, ResolutionBearing::Inconclusive),
+    ]));
+    assert_eq!(
+        only_atom(&inconclusive_beside).class,
+        EvidenceClass::OutcomeVerified,
+        "an inconclusive resolution is ignored"
+    );
+}
+
+/// The assessed member cannot refute an honest report about itself: neither as an ordinary
+/// account nor when the release names it a verifier.
+#[test]
+fn the_assessed_member_contradicting_has_no_effect() {
+    for verifiers in [&VERIFIERS[..], &[2, 4, 5][..]] {
+        let area = map_verified_by(
+            &resolved(&[("r1", 2, ResolutionBearing::Contradicts)]),
+            verifiers,
+        );
+        assert_unverified(&area, &format!("verifiers {verifiers:?}"));
+        assert_eq!(area.exclusions.contradicted, 0);
+    }
+    let author = map_verified_by(
+        &resolved(&[("r1", 1, ResolutionBearing::Corroborates)]),
+        &[1, 4],
+    );
+    assert_unverified(&author, "the author verifying its own report");
+    // Without a roster entry the subject shares no control group, so only the identity rule
+    // keeps it from refuting the report.
+    let unrostered = map_full(
+        &resolved(&[("r1", 2, ResolutionBearing::Contradicts)]),
+        Some(&established(&[1, 3, 4, 5])),
+        &[],
+        &[2, 4, 5],
+        &[],
+    );
+    assert_unverified(&unrostered, "an unrostered subject named a verifier");
+    let unrostered_author = map_full(
+        &resolved(&[("r1", 1, ResolutionBearing::Corroborates)]),
+        Some(&established(&[2, 3, 4, 5])),
+        &[],
+        &[1, 4],
+        &[],
+    );
+    assert_unverified(&unrostered_author, "an unrostered author named a verifier");
+}
+
+/// Extra accounts cannot mint verified judgements for an ally.
+#[test]
+fn a_non_verifier_corroborating_gives_no_judgement_credit() {
+    let area = map_verified_by(
+        &resolved(&[("r1", 5, ResolutionBearing::Corroborates)]),
+        &[4],
+    );
+    assert_unverified(&area, "resolution by a non-verifier");
+    assert_eq!(area.exclusions.resolution_not_by_verifier, 1);
+}
+
+#[test]
+fn an_opposite_resolution_by_a_non_verifier_does_not_undo_a_verifier() {
+    let area = map_verified_by(
+        &resolved(&[
+            ("r1", 4, ResolutionBearing::Corroborates),
+            ("r2", 5, ResolutionBearing::Contradicts),
+        ]),
+        &[4],
+    );
+    assert_eq!(only_atom(&area).class, EvidenceClass::OutcomeVerified);
+    assert_eq!(area.evidence.judgements.len(), 1);
+    assert_eq!(
+        area.evidence.judgements[0].outcome,
+        JudgementOutcome::Corroborated
+    );
+    assert_eq!(area.exclusions.resolution_not_by_verifier, 1);
+    assert_eq!(area.exclusions.verification_contested, 0);
+}
+
+#[test]
+fn a_verifier_sharing_control_with_the_author_or_subject_does_not_count() {
+    let shared = |partner: u8| {
+        let mut entries: Vec<(MembershipHandle, String, ContinuityDisposition)> = [1, 2, 3, 4, 5]
+            .iter()
+            .map(|n| {
+                (
+                    handle(*n),
+                    format!("control-{n}"),
+                    ContinuityDisposition::Established,
+                )
+            })
+            .collect();
+        entries[3].1 = format!("control-{partner}");
+        entries
+    };
+    for partner in [1, 2] {
+        let entries = shared(partner);
+        let roster = roster(
+            &entries
+                .iter()
+                .map(|(handle, group, disposition)| (handle.clone(), group.as_str(), *disposition))
+                .collect::<Vec<_>>(),
+        );
+        let area = map_full(
+            &resolved(&[("r1", 4, ResolutionBearing::Contradicts)]),
+            Some(&roster),
+            &[],
+            &[4],
+            &[],
+        );
+        assert_unverified(&area, &format!("verifier shares control with {partner}"));
+    }
+}
+
+#[test]
+fn records_of_a_source_that_is_not_admitted_are_left_out_and_counted() {
+    let records = vec![
+        active(observation("a1", 1, 2, AssessmentDirection::Favorable, 900)),
+        active(portable_claim("c1", 3, 2, 900)),
+        active(event("e1", 3, 2, 910)),
+    ];
+    let area = map_full(
+        &records,
+        Some(&established(&[1, 2, 3])),
+        &[],
+        &VERIFIERS,
+        &[3],
+    );
+    assert_eq!(only_atom(&area).source, id(1));
+    assert_eq!(area.exclusions.source_not_admitted, 2);
+    assert!(
+        area.member(&handle(3)).is_none(),
+        "a departed source is not a member"
+    );
+    assert_eq!(
+        area_sources(
+            &records,
+            &ApplicationId::new(APP).unwrap(),
+            &ContextId::new(CONTEXT).unwrap()
+        ),
+        vec![handle(1), handle(3)]
+    );
 }
 
 #[test]
@@ -373,7 +586,27 @@ fn disputed_records_are_counted_and_other_inactive_records_are_dropped() {
     ];
     let area = map(&records);
     assert!(area.evidence.atoms.is_empty());
-    assert_eq!(area.exclusions.disputed, 2, "outcomes are not inputs");
+    assert_eq!(
+        area.exclusions.disputed_about(&handle(2)),
+        2,
+        "outcomes are not inputs"
+    );
+}
+
+#[test]
+fn disputed_records_are_counted_against_their_own_subject() {
+    let records = vec![
+        with_status(
+            observation("a1", 1, 2, AssessmentDirection::Favorable, 900),
+            LifecycleStatus::Disputed,
+        ),
+        with_status(portable_claim("c1", 1, 3, 900), LifecycleStatus::Disputed),
+        with_status(event("e1", 4, 3, 900), LifecycleStatus::Disputed),
+    ];
+    let area = map(&records);
+    assert_eq!(area.exclusions.disputed_about(&handle(2)), 1);
+    assert_eq!(area.exclusions.disputed_about(&handle(3)), 2);
+    assert_eq!(area.exclusions.disputed_about(&handle(1)), 0);
 }
 
 #[test]
@@ -581,16 +814,17 @@ fn the_mapping_is_canonical_whatever_the_cut_order() {
 }
 
 #[test]
-fn anchors_must_all_be_established() {
+fn anchors_and_verifiers_must_all_be_established() {
     let roster = roster(&[
         (handle(1), "group-1", ContinuityDisposition::Established),
         (handle(2), "group-2", ContinuityDisposition::Insufficient),
     ]);
-    assert!(anchors_established(Some(&roster), &[&handle(1)]));
-    assert!(!anchors_established(
-        Some(&roster),
-        &[&handle(1), &handle(2)]
-    ));
-    assert!(!anchors_established(Some(&roster), &[&handle(3)]));
-    assert!(!anchors_established(None, &[&handle(1)]));
+    assert!(all_established(Some(&roster), &[&handle(1)]));
+    assert!(!all_established(Some(&roster), &[&handle(1), &handle(2)]));
+    assert!(!all_established(Some(&roster), &[&handle(3)]));
+    assert!(!all_established(None, &[&handle(1)]));
+    assert!(!all_established(Some(&roster), &[&handle(1), &handle(1)]));
+    assert!(has_established_entry(Some(&roster), &handle(1)));
+    assert!(!has_established_entry(Some(&roster), &handle(2)));
+    assert!(!has_established_entry(None, &handle(1)));
 }

@@ -2,7 +2,10 @@
 //!
 //! A trust opinion is computed for one (tenant, application, context) only under a release the
 //! tenant's continuity governor signed: `ratahq-trust-release/1` carries the complete
-//! evidence-flow parameter set and the community view's anchors. The wire follows the room
+//! evidence-flow parameter set, the community view's anchors and, optionally, the verifiers —
+//! the members whose resolutions count when an outcome confirms or refutes an assessment (the
+//! anchors when the release names none; verification is governance, like anchoring). The wire
+//! follows the room
 //! influence grouping exactly: `content_digest` is the `sha256:` digest of the content's JSON
 //! bytes, the governor's Ed25519 signature covers those same bytes, and `signature_sha256` binds
 //! the signature. Verification uses the same governor keys and
@@ -10,8 +13,9 @@
 //!
 //! Admission happens once, when the service starts: a configured release that is malformed,
 //! digest-mismatched, unsigned or inadmissible refuses start. The effective window and the
-//! anchors' current standing are checked per request, because both depend on `now` and on the
-//! continuity roster; failing either answers the typed abstention `release-unavailable`.
+//! current standing of the anchors and verifiers are checked per request, because both depend
+//! on `now`, on membership and on the continuity roster; failing either answers the typed
+//! abstention `release-unavailable`.
 
 use std::collections::BTreeSet;
 
@@ -34,6 +38,7 @@ use crate::{
 pub const TRUST_RELEASE_SCHEMA: &str = "ratahq-trust-release/1";
 /// Anchors one release may name. The community view seeds one chain entry per anchor.
 pub const MAX_TRUST_RELEASE_ANCHORS: usize = 1_024;
+pub const MAX_TRUST_RELEASE_VERIFIERS: usize = 1_024;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -52,6 +57,11 @@ pub struct TrustReleaseContent {
     pub context_id: ContextId,
     pub parameters: TrustParameterSet,
     pub anchors: Vec<TrustReleaseAnchor>,
+    /// Membership handles whose resolutions count (`docs/plans/2026-11-10-platform-trust-api.md`
+    /// §3). Absent means the anchors; absent is not serialized, so a release without verifiers
+    /// signs the same bytes it did before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifiers: Option<Vec<MembershipHandle>>,
     /// The release serves requests at `effective_at ≤ now < expires_at`.
     pub effective_at_unix_seconds: u64,
     pub expires_at_unix_seconds: u64,
@@ -126,6 +136,18 @@ impl TrustReleaseContent {
         if Rational::checked_sum(self.anchors.iter().map(|anchor| &anchor.raw_weight)).is_none() {
             return Err(bound("anchor weights sum past the running-size bound"));
         }
+        if let Some(verifiers) = &self.verifiers {
+            if verifiers.is_empty() || verifiers.len() > MAX_TRUST_RELEASE_VERIFIERS {
+                return Err(bound(format!(
+                    "a release names 1..={MAX_TRUST_RELEASE_VERIFIERS} verifiers, or none to \
+                     let the anchors verify"
+                )));
+            }
+            let distinct: BTreeSet<&MembershipHandle> = verifiers.iter().collect();
+            if distinct.len() != verifiers.len() {
+                return Err(bound("a verifier is named twice"));
+            }
+        }
         if !self.parameters.area_mapping.is_empty() {
             return Err(bound(
                 "area_mapping must be empty: the served area is exactly one context",
@@ -157,6 +179,23 @@ pub(crate) struct AdmittedTrustRelease {
     pub parameter_digest: String,
     /// The smallest `bucket_seconds` of any enabled decay, `None` when every decay is disabled.
     pub decay_bucket_seconds: Option<u64>,
+}
+
+impl TrustReleaseContent {
+    pub fn anchor_handles(&self) -> Vec<&MembershipHandle> {
+        self.anchors
+            .iter()
+            .map(|anchor| &anchor.membership_handle)
+            .collect()
+    }
+
+    /// The members whose resolutions count: the named verifiers, else the anchors.
+    pub fn verifier_handles(&self) -> Vec<&MembershipHandle> {
+        match &self.verifiers {
+            Some(verifiers) => verifiers.iter().collect(),
+            None => self.anchor_handles(),
+        }
+    }
 }
 
 impl AdmittedTrustRelease {
@@ -325,6 +364,40 @@ mod tests {
             inadmissible.check(),
             Err(TrustReleaseError::Parameters(_))
         ));
+    }
+
+    #[test]
+    fn verifiers_default_to_the_anchors_and_are_checked_when_named() {
+        let anchors = content();
+        assert_eq!(anchors.verifier_handles(), anchors.anchor_handles());
+        let bytes = String::from_utf8(anchors.signed_bytes().unwrap()).unwrap();
+        assert!(
+            !bytes.contains("verifiers"),
+            "absent verifiers sign the bytes of a release without the field"
+        );
+
+        let mut named = content();
+        let verifier = MembershipHandle::new("b".repeat(32)).unwrap();
+        named.verifiers = Some(vec![verifier.clone()]);
+        assert_eq!(named.verifier_handles(), vec![&verifier]);
+        named.check().unwrap();
+
+        let mut empty = content();
+        empty.verifiers = Some(Vec::new());
+        assert!(matches!(empty.check(), Err(TrustReleaseError::Bound(_))));
+        let mut twice = content();
+        twice.verifiers = Some(vec![verifier.clone(), verifier]);
+        assert!(matches!(twice.check(), Err(TrustReleaseError::Bound(_))));
+    }
+
+    #[test]
+    fn release_content_parsing_stays_strict() {
+        let mut value = serde_json::to_value(content()).unwrap();
+        value["verifiers"] = serde_json::json!(["b".repeat(32)]);
+        let parsed: TrustReleaseContent = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(parsed.verifiers.unwrap().len(), 1);
+        value["verifier"] = serde_json::json!(["c".repeat(32)]);
+        assert!(serde_json::from_value::<TrustReleaseContent>(value).is_err());
     }
 
     #[test]

@@ -31,8 +31,11 @@ WITHHOLDING = [
     "target-unknown",
     "resource-budget-exceeded",
     "release-unavailable",
+    "viewer-control-unknown",
 ]
-ABSTENTIONS = WITHHOLDING[:5] + ["arithmetic-unavailable", "release-unavailable"]
+ABSTENTIONS = WITHHOLDING[:5] + ["arithmetic-unavailable", "release-unavailable", "viewer-control-unknown"]
+# Answers computed from nothing: one abstention, no counts, no explanation.
+UNCOMPUTED = ["release-unavailable", "viewer-control-unknown"]
 VALUES = ["favourable", "unfavourable", "evidence", "expected", "lower_bound", "uncertainty", "band"]
 
 
@@ -59,7 +62,7 @@ request = {
         "subject": {**HANDLE, "description": "The target's membership handle in the calling application."},
         "context_id": {"$ref": EVIDENCE + "identifier"},
         "view": {"enum": ["community", "personal"]},
-        "viewer": {**HANDLE, "description": "Required for `personal`, refused for `community`: an Active membership of the calling application."},
+        "viewer": {**HANDLE, "description": "Required for `personal`, refused for `community`: an Active membership of the calling application. A viewer without an established continuity-roster entry is answered with the abstention `viewer-control-unknown`."},
         "owner_presentation_grant_id": {
             "type": "string",
             "minLength": 22,
@@ -149,7 +152,10 @@ answer = {
         "contributing_referees": COUNT,
         "distinct_dependencies": COUNT,
         "abstentions": {"type": "array", "uniqueItems": True, "items": {"enum": ABSTENTIONS}},
-        "disputed_excluded": COUNT,
+        "disputed_excluded": {
+            **COUNT,
+            "description": "Disputed records about this answer's subject that were left out.",
+        },
         "lineage": {
             "type": "object",
             "additionalProperties": False,
@@ -180,8 +186,13 @@ answer = {
             "then": absent("lower_bound"),
         },
         {
-            "description": "Nothing is computed without a serving release.",
-            "if": {"properties": {"abstentions": {"contains": {"const": "release-unavailable"}}}},
+            "description": "A resource ceiling stopped the computation: nothing was counted, and an absent count is not a zero.",
+            "if": {"properties": {"abstentions": {"contains": {"const": "resource-budget-exceeded"}}}},
+            "then": absent("contributing_referees", "distinct_dependencies"),
+        },
+        {
+            "description": "Nothing is computed without a serving release, or for a viewer whose control is unknown.",
+            "if": {"properties": {"abstentions": {"contains": {"enum": UNCOMPUTED}}}},
             "then": {
                 "allOf": [
                     absent("contributing_referees", "distinct_dependencies", "disputed_excluded", "explanation"),
@@ -307,6 +318,32 @@ number_as_float = json.loads(json.dumps(published))
 number_as_float["result"]["expected"] = 0.5624
 unavailable_with_counts = json.loads(json.dumps(unavailable))
 unavailable_with_counts["result"]["contributing_referees"] = 0
+exceeded = {
+    "result": {
+        "subject": TARGET,
+        "area": "context-delivery",
+        "view": "community",
+        "abstentions": ["resource-budget-exceeded"],
+        "disputed_excluded": 0,
+        "lineage": lineage,
+        "explanation": {"withheld_because": ["resource-budget-exceeded"], "referees": [], "omitted": 0},
+    }
+}
+exceeded_with_counts = json.loads(json.dumps(exceeded))
+exceeded_with_counts["result"]["contributing_referees"] = 0
+exceeded_with_counts["result"]["distinct_dependencies"] = 0
+viewer_unknown = {
+    "result": {
+        "subject": TARGET,
+        "area": "context-delivery",
+        "view": "personal",
+        "viewer": SILENT,
+        "abstentions": ["viewer-control-unknown"],
+        "lineage": lineage,
+    }
+}
+viewer_unknown_with_counts = json.loads(json.dumps(viewer_unknown))
+viewer_unknown_with_counts["result"]["disputed_excluded"] = 0
 
 fixtures = {
     "positive/trust-opinion-request.json": request_fixture(),
@@ -315,6 +352,8 @@ fixtures = {
     "positive/trust-opinion-response-withheld.json": withheld,
     "positive/trust-opinion-response-release-unavailable.json": unavailable,
     "positive/trust-opinion-response-arithmetic-unavailable.json": no_lower_bound,
+    "positive/trust-opinion-response-resource-budget-exceeded.json": exceeded,
+    "positive/trust-opinion-response-viewer-control-unknown.json": viewer_unknown,
     "negative/trust-opinion-request-unknown-field.json": request_fixture(score=1),
     "negative/trust-opinion-request-community-viewer.json": request_fixture(viewer=ANCHOR),
     "negative/trust-opinion-request-personal-without-viewer.json": request_fixture(view="personal"),
@@ -323,6 +362,8 @@ fixtures = {
     "negative/trust-opinion-response-lower-bound-beside-arithmetic.json": lower_bound_beside_arithmetic,
     "negative/trust-opinion-response-number-as-float.json": number_as_float,
     "negative/trust-opinion-response-release-unavailable-with-counts.json": unavailable_with_counts,
+    "negative/trust-opinion-response-resource-budget-exceeded-with-counts.json": exceeded_with_counts,
+    "negative/trust-opinion-response-viewer-control-unknown-with-counts.json": viewer_unknown_with_counts,
 }
 
 

@@ -116,7 +116,7 @@ pub use subject_invitations::{
 pub(crate) use subject_invitations::{
     parse_route_coordinates as subject_invitations_coordinates, subject_refused,
 };
-pub(crate) use trust::{TrustOpinionPlan, TrustServing};
+pub(crate) use trust::{ReleaseCheck, TrustOpinionPlan, TrustServing};
 
 pub const MANAGEMENT_SCOPE: &str = "management-onboard";
 /// The separately accountable identity adjudicator's scope. Only a startup-installed

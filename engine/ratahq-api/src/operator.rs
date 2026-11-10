@@ -1091,8 +1091,6 @@ mod tests {
         assert!(check_grouping_content(&content).is_err());
     }
 
-    /// Governed-room-only: a catalog that declares no rooms admits no groupings at all,
-    /// so signing must refuse — this is the regression for the removed empty-catalog bypass.
     #[test]
     fn trust_release_sign_parses_like_grouping_sign() {
         let words = |words: &[&str]| {
@@ -1123,6 +1121,8 @@ mod tests {
         );
     }
 
+    /// Governed-room-only: a catalog that declares no rooms admits no groupings at all,
+    /// so signing must refuse — this is the regression for the removed empty-catalog bypass.
     #[test]
     fn grouping_sign_refuses_when_room_catalog_is_empty() {
         let catalog = ratahq_service::ContextualEvidenceCatalog::default();

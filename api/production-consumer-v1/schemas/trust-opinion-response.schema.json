@@ -98,13 +98,15 @@
               "target-unknown",
               "resource-budget-exceeded",
               "arithmetic-unavailable",
-              "release-unavailable"
+              "release-unavailable",
+              "viewer-control-unknown"
             ]
           }
         },
         "disputed_excluded": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "Disputed records about this answer's subject that were left out."
         },
         "lineage": {
           "type": "object",
@@ -151,7 +153,8 @@
                   "no-reachable-referee",
                   "target-unknown",
                   "resource-budget-exceeded",
-                  "release-unavailable"
+                  "release-unavailable",
+                  "viewer-control-unknown"
                 ]
               }
             },
@@ -280,7 +283,8 @@
                     "no-reachable-referee",
                     "target-unknown",
                     "resource-budget-exceeded",
-                    "release-unavailable"
+                    "release-unavailable",
+                    "viewer-control-unknown"
                   ]
                 }
               }
@@ -362,12 +366,43 @@
           }
         },
         {
-          "description": "Nothing is computed without a serving release.",
+          "description": "A resource ceiling stopped the computation: nothing was counted, and an absent count is not a zero.",
           "if": {
             "properties": {
               "abstentions": {
                 "contains": {
-                  "const": "release-unavailable"
+                  "const": "resource-budget-exceeded"
+                }
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "contributing_referees"
+                  ]
+                },
+                {
+                  "required": [
+                    "distinct_dependencies"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "description": "Nothing is computed without a serving release, or for a viewer whose control is unknown.",
+          "if": {
+            "properties": {
+              "abstentions": {
+                "contains": {
+                  "enum": [
+                    "release-unavailable",
+                    "viewer-control-unknown"
+                  ]
                 }
               }
             }
