@@ -133,6 +133,9 @@ fn sweep_snapshot_decode_refuses_oversized_input_before_parsing() {
     let bytes = vec![b' '; ratahq_store::MAX_SERVICE_SNAPSHOT_BYTES + 1];
     assert!(matches!(
         SealedServiceState::from_bytes(&bytes),
-        Err(ratahq_service::ServiceError::PersistenceFailed { .. })
+        Err(ratahq_service::ServiceError::ConsumerRefused {
+            code: "registration-capacity-exhausted",
+            ..
+        })
     ));
 }
