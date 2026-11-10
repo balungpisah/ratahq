@@ -22,6 +22,8 @@ FORBIDDEN = (
     # Development-only loopback provider routes / token endpoints and operator invitations.
     'ratahq-identity feature "loopback-routes"',
     'ratahq-api feature "dev-identity"',
+    # The R8 phase 3 authority-row shadow oracle: a test hook that panics on divergence.
+    'ratahq-service feature "authority-shadow-oracle"',
 )
 # The dev/test OpenID provider must never be reachable from a shipped binary.
 FORBIDDEN_PACKAGES = ("ratahq-test-idp",)
