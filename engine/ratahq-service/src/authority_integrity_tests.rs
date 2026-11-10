@@ -274,15 +274,12 @@ fn a_present_but_empty_tenant_is_refused() {
             revision: SnapshotRevision(1),
             scalars: &scalars(0, 0, VECTOR_CHAIN_HEAD),
         },
-        &AuthorityChanges {
-            rows: vec![RowChange {
-                collection: "client/meta",
-                key: "-".to_owned(),
-                tenant: Some(String::new()),
-                value: Some(b"{}".to_vec()),
-            }],
-            tokens: Vec::new(),
-        },
+        &AuthorityChanges::unknown_base(vec![RowChange {
+            collection: "client/meta",
+            key: "-".to_owned(),
+            tenant: Some(String::new()),
+            value: Some(b"{}".to_vec()),
+        }]),
     );
     assert!(
         matches!(refused, Err(IntegrityError::EmptyTenant { .. })),
@@ -397,10 +394,7 @@ fn advance_classifies_against_the_witness_and_tracks_the_recomputed_sum() {
             .advance(
                 &witness,
                 &context(&keys, &signer, revision, &scalars),
-                &AuthorityChanges {
-                    rows: changes.clone(),
-                    tokens: Vec::new(),
-                },
+                &AuthorityChanges::unknown_base(changes.clone()),
             )
             .unwrap();
         let found: Vec<&str> = advance
@@ -429,7 +423,7 @@ fn advance_classifies_against_the_witness_and_tracks_the_recomputed_sum() {
                 stored_revision: SnapshotRevision(revision),
             },
             &advance.head_bytes,
-            rows.values(),
+            rows.values().cloned(),
             std::iter::empty(),
             |_| Ok(()),
             |_| Ok(()),
@@ -448,10 +442,7 @@ fn a_replace_subtracts_the_witnessed_term_not_a_reencoded_one() {
         .advance(
             &WitnessIndex::default(),
             &context(&keys, &signer, 1, &scalars),
-            &AuthorityChanges {
-                rows: vec![upsert("a/x", "1", b"one")],
-                tokens: Vec::new(),
-            },
+            &AuthorityChanges::unknown_base(vec![upsert("a/x", "1", b"one")]),
         )
         .unwrap();
     let mut witness = WitnessIndex::default();
@@ -461,10 +452,7 @@ fn a_replace_subtracts_the_witnessed_term_not_a_reencoded_one() {
     let mut forged = witness.clone();
     let slot = keys.witness_slot("a/x", "1");
     forged.slots.insert(slot, [0x42; 32]);
-    let change = AuthorityChanges {
-        rows: vec![upsert("a/x", "1", b"two")],
-        tokens: Vec::new(),
-    };
+    let change = AuthorityChanges::unknown_base(vec![upsert("a/x", "1", b"two")]);
     let honest = first
         .integrity_after
         .advance(&witness, &context(&keys, &signer, 2, &scalars), &change)
@@ -490,10 +478,7 @@ fn advance_refuses_an_unwitnessed_delete_and_a_key_written_twice() {
     let missing = state.advance(
         &WitnessIndex::default(),
         &context(&keys, &signer, 1, &scalars),
-        &AuthorityChanges {
-            rows: vec![delete("a/x", "1")],
-            tokens: Vec::new(),
-        },
+        &AuthorityChanges::unknown_base(vec![delete("a/x", "1")]),
     );
     assert!(
         matches!(missing, Err(IntegrityError::DeleteWithoutWitness { .. })),
@@ -502,10 +487,7 @@ fn advance_refuses_an_unwitnessed_delete_and_a_key_written_twice() {
     let twice = state.advance(
         &WitnessIndex::default(),
         &context(&keys, &signer, 1, &scalars),
-        &AuthorityChanges {
-            rows: vec![upsert("a/x", "1", b"one"), upsert("a/x", "1", b"two")],
-            tokens: Vec::new(),
-        },
+        &AuthorityChanges::unknown_base(vec![upsert("a/x", "1", b"one"), upsert("a/x", "1", b"two")]),
     );
     assert!(
         matches!(twice, Err(IntegrityError::DuplicateChange { .. })),
@@ -659,9 +641,15 @@ fn every_info_label_and_domain_is_distinct_from_every_other() {
         WITNESS_INDEX_DOMAIN.as_bytes(),
         HEAD_FORMAT_FIELD,
         // The custody derivations that already exist.
-        b"ratahq:subject-session-key:v1",
-        b"ratahq:custody-hkdf-salt:v1",
-        b"ratahq:consumer-history-cursor-mac:v1",
+        crate::custody::SUBJECT_SESSION_HKDF_INFO,
+        crate::custody::SUBJECT_SESSION_HKDF_SALT,
+        crate::custody::HISTORY_CURSOR_MAC_DOMAIN,
+        crate::custody::SUBJECT_SESSION_VERIFIER_LABEL,
+        crate::custody::SUBJECT_SESSION_CSRF_LABEL,
+        crate::custody::SUBJECT_BINDING_REF_LABEL,
+        crate::custody::EVIDENCE_HKDF_SALT,
+        crate::custody::EVIDENCE_ATTESTATION_INFO,
+        crate::custody::EVIDENCE_GOVERNOR_SEED_INFO,
         b"ratahq-identity/handle-key-commitment/v1",
         crate::state_binding::SERVICE_STATE_SIGNING_DOMAIN.as_bytes(),
     ];

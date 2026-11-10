@@ -330,6 +330,86 @@ impl ServiceStateStore for TestStore {
             .await
     }
 
+    /// Genesis now commits through `commit_authority` with its authority rows (R8 phase 4):
+    /// a commit without an operation takes exactly the faults `put_service_snapshot` takes.
+    async fn commit_authority(
+        &self,
+        operator: &OperatorPrincipal,
+        commit: ratahq_store::AuthorityCommit<'_>,
+    ) -> Result<AtomicServiceOperationOutcome, StoreError> {
+        if commit.operation.is_some() {
+            return self.inner.commit_authority(operator, commit).await;
+        }
+        let (fault, put_number) = {
+            let mut state = self.state.lock().unwrap();
+            state.puts += 1;
+            (state.fault, state.puts)
+        };
+        let injected = || StoreError::Backend {
+            reason: "injected genesis persistence fault".to_owned(),
+        };
+        match fault {
+            Fault::None => self.inner.commit_authority(operator, commit).await,
+            Fault::Fail | Fault::FailBlind => Err(injected()),
+            Fault::CommitThenError | Fault::CommitThenErrorBlind => {
+                self.inner.commit_authority(operator, commit).await?;
+                Err(injected())
+            }
+            Fault::ReturnWrongRevision => match self.inner.commit_authority(operator, commit).await? {
+                AtomicServiceOperationOutcome::Committed { revision } => {
+                    Ok(AtomicServiceOperationOutcome::Committed {
+                        revision: SnapshotRevision(revision.0 + 1),
+                    })
+                }
+                existing => Ok(existing),
+            },
+            Fault::LostAckStaleThenConflict if put_number == 1 => {
+                self.inner.commit_authority(operator, commit).await?;
+                Err(injected())
+            }
+            Fault::LostAckStaleThenConflict => self.inner.commit_authority(operator, commit).await,
+            Fault::BlockBeforeCommit => {
+                self.entered.store(true, Ordering::SeqCst);
+                pending::<()>().await;
+                unreachable!()
+            }
+            Fault::BlockAfterCommit => {
+                self.inner.commit_authority(operator, commit).await?;
+                self.entered.store(true, Ordering::SeqCst);
+                pending::<()>().await;
+                unreachable!()
+            }
+        }
+    }
+
+    async fn authority_snapshot(
+        &self,
+        operator: &OperatorPrincipal,
+        limits: ratahq_store::AuthoritySnapshotLimits,
+    ) -> Result<ratahq_store::AuthoritySnapshotRead, StoreError> {
+        self.inner.authority_snapshot(operator, limits).await
+    }
+
+    async fn authority_entities_page(
+        &self,
+        operator: &OperatorPrincipal,
+        after: Option<&ratahq_store::EntityKey>,
+        limit: usize,
+    ) -> Result<ratahq_store::AuthorityEntityPage, StoreError> {
+        self.inner
+            .authority_entities_page(operator, after, limit)
+            .await
+    }
+
+    async fn authority_tokens_page(
+        &self,
+        operator: &OperatorPrincipal,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<ratahq_store::AuthorityTokenPage, StoreError> {
+        self.inner.authority_tokens_page(operator, after, limit).await
+    }
+
     async fn get_operation(
         &self,
         operator: &OperatorPrincipal,

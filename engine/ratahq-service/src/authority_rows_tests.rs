@@ -713,6 +713,7 @@ async fn the_loader_stops_reading_once_the_rows_exceed_the_head_count() {
         .entities
         .iter()
         .chain(std::iter::repeat(&last))
+        .cloned()
         .inspect(|_| read += 1);
     let outcome = verify_load(
         &LoadContext {

@@ -238,31 +238,54 @@ mod tests {
         }
     }
 
-    /// Domain-separated signatures and digests must not share a purpose tag.
+    /// Domain-separated signatures, digests, MAC prefixes and key-derivation labels must not
+    /// share a purpose tag.
     #[test]
     fn every_signing_domain_in_the_workspace_is_distinct() {
-        let domains = [
+        let domains: [&[u8]; 29] = [
             // ratahq-service
-            SERVICE_STATE_SIGNING_DOMAIN,
-            crate::authority_integrity::ENTITY_ROW_DOMAIN,
-            crate::authority_integrity::SET_TERM_DOMAIN,
-            crate::authority_integrity::HEAD_TAG_DOMAIN,
-            crate::authority_integrity::HEAD_SIGNATURE_DOMAIN,
-            crate::authority_integrity::TOKEN_ROW_DOMAIN,
-            crate::authority_integrity::WITNESS_INDEX_DOMAIN,
+            SERVICE_STATE_SIGNING_DOMAIN.as_bytes(),
+            crate::authority_integrity::ENTITY_ROW_DOMAIN.as_bytes(),
+            crate::authority_integrity::SET_TERM_DOMAIN.as_bytes(),
+            crate::authority_integrity::HEAD_TAG_DOMAIN.as_bytes(),
+            crate::authority_integrity::HEAD_SIGNATURE_DOMAIN.as_bytes(),
+            crate::authority_integrity::TOKEN_ROW_DOMAIN.as_bytes(),
+            crate::authority_integrity::WITNESS_INDEX_DOMAIN.as_bytes(),
+            crate::authority_integrity::ROW_KEY_INFO,
+            crate::authority_integrity::TERM_KEY_INFO,
+            crate::authority_integrity::HEAD_KEY_INFO,
+            crate::authority_integrity::TOKEN_KEY_INFO,
+            crate::authority_integrity::WITNESS_KEY_INFO,
+            crate::custody::HISTORY_CURSOR_MAC_DOMAIN,
+            crate::custody::SUBJECT_SESSION_HKDF_SALT,
+            crate::custody::SUBJECT_SESSION_HKDF_INFO,
+            crate::custody::SUBJECT_SESSION_VERIFIER_LABEL,
+            crate::custody::SUBJECT_SESSION_CSRF_LABEL,
+            crate::custody::SUBJECT_BINDING_REF_LABEL,
+            crate::custody::EVIDENCE_HKDF_SALT,
+            crate::custody::EVIDENCE_ATTESTATION_INFO,
+            crate::custody::EVIDENCE_GOVERNOR_SEED_INFO,
             // ratahq-engine (the control-receipt domain)
-            ratahq_engine::admission::RECEIPT_SIGNING_DOMAIN,
-            ratahq_engine::admission::RECEIPT_AUDIT_DIGEST_DOMAIN,
-            ratahq_engine::roster::CONTROL_AUTHORITY_SIGNING_DOMAIN,
+            ratahq_engine::admission::RECEIPT_SIGNING_DOMAIN.as_bytes(),
+            ratahq_engine::admission::RECEIPT_AUDIT_DIGEST_DOMAIN.as_bytes(),
+            ratahq_engine::roster::CONTROL_AUTHORITY_SIGNING_DOMAIN.as_bytes(),
             // ratahq-identity
-            ratahq_identity::snapshot::REGISTER_SNAPSHOT_SIGNING_DOMAIN,
+            ratahq_identity::snapshot::REGISTER_SNAPSHOT_SIGNING_DOMAIN.as_bytes(),
+            ratahq_identity::provider_verify::PROVIDER_SUBJECT_DIGEST_DOMAIN.as_bytes(),
+            b"ratahq-identity/handle-key-commitment/v1",
             // ratahq-tenancy
-            ratahq_tenancy::snapshot::REGISTRY_SNAPSHOT_SIGNING_DOMAIN,
-            ratahq_tenancy::genesis::GENESIS_REGISTRY_PLAN_DIGEST_DOMAIN,
+            ratahq_tenancy::snapshot::REGISTRY_SNAPSHOT_SIGNING_DOMAIN.as_bytes(),
+            ratahq_tenancy::genesis::GENESIS_REGISTRY_PLAN_DIGEST_DOMAIN.as_bytes(),
         ];
         for (index, domain) in domains.iter().enumerate() {
             for other in domains.iter().skip(index + 1) {
-                assert_ne!(domain, other, "two signing domains collide");
+                assert_ne!(domain, other, "two signing domains or labels collide");
+                assert!(
+                    !other.starts_with(domain) && !domain.starts_with(other),
+                    "one label is a prefix of another: {:?} / {:?}",
+                    String::from_utf8_lossy(domain),
+                    String::from_utf8_lossy(other)
+                );
             }
         }
     }

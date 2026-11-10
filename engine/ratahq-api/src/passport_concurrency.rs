@@ -245,6 +245,41 @@ impl ServiceStateStore for GatedStore {
         let committed = matches!(result, Ok(AtomicServiceOperationOutcome::Committed { .. }));
         self.gate.acknowledge(committed, result).await
     }
+    async fn commit_authority(
+        &self,
+        operator: &OperatorPrincipal,
+        commit: ratahq_store::AuthorityCommit<'_>,
+    ) -> Result<AtomicServiceOperationOutcome, StoreError> {
+        self.gate.hold_write().await;
+        let result = self.inner.commit_authority(operator, commit).await;
+        let committed = matches!(result, Ok(AtomicServiceOperationOutcome::Committed { .. }));
+        self.gate.acknowledge(committed, result).await
+    }
+    async fn authority_snapshot(
+        &self,
+        operator: &OperatorPrincipal,
+        limits: ratahq_store::AuthoritySnapshotLimits,
+    ) -> Result<ratahq_store::AuthoritySnapshotRead, StoreError> {
+        self.inner.authority_snapshot(operator, limits).await
+    }
+    async fn authority_entities_page(
+        &self,
+        operator: &OperatorPrincipal,
+        after: Option<&ratahq_store::EntityKey>,
+        limit: usize,
+    ) -> Result<ratahq_store::AuthorityEntityPage, StoreError> {
+        self.inner
+            .authority_entities_page(operator, after, limit)
+            .await
+    }
+    async fn authority_tokens_page(
+        &self,
+        operator: &OperatorPrincipal,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<ratahq_store::AuthorityTokenPage, StoreError> {
+        self.inner.authority_tokens_page(operator, after, limit).await
+    }
     async fn get_operation(
         &self,
         operator: &OperatorPrincipal,

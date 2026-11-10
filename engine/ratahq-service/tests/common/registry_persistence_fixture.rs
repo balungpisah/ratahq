@@ -305,6 +305,77 @@ impl ServiceStateStore for TestStore {
             .await
     }
 
+    /// The service's one commit path (R8 phase 4). A commit without an operation (genesis and
+    /// plain state commits) takes exactly the faults `put_service_snapshot` takes; one with an
+    /// operation passes through, as `put_service_snapshot_and_operation` does.
+    async fn commit_authority(
+        &self,
+        operator: &OperatorPrincipal,
+        commit: ratahq_store::AuthorityCommit<'_>,
+    ) -> Result<AtomicServiceOperationOutcome, StoreError> {
+        if commit.operation.is_some() {
+            return self.inner.commit_authority(operator, commit).await;
+        }
+        *self.put_calls.lock().unwrap() += 1;
+        let fault = *self.fault.lock().unwrap();
+        let injected = || StoreError::Backend {
+            reason: "injected write failure".to_owned(),
+        };
+        match fault {
+            Fault::None | Fault::BlindObservationOnly => {
+                self.inner.commit_authority(operator, commit).await
+            }
+            Fault::CommitThenReportFailure => {
+                self.inner.commit_authority(operator, commit).await?;
+                Err(injected())
+            }
+            Fault::FailWithoutCommitting | Fault::FailAndBlindObservation => Err(injected()),
+            Fault::NotCommitted => Err(StoreError::NotCommitted {
+                reason: "injected pre-commit failure".to_owned(),
+            }),
+            Fault::FailThenNotCommitted => {
+                *self.fault.lock().unwrap() = Fault::NotCommitted;
+                Err(injected())
+            }
+            Fault::FailTimes(remaining) => {
+                if remaining == 0 {
+                    self.inner.commit_authority(operator, commit).await
+                } else {
+                    *self.fault.lock().unwrap() = Fault::FailTimes(remaining - 1);
+                    Err(injected())
+                }
+            }
+        }
+    }
+
+    async fn authority_snapshot(
+        &self,
+        operator: &OperatorPrincipal,
+        limits: ratahq_store::AuthoritySnapshotLimits,
+    ) -> Result<ratahq_store::AuthoritySnapshotRead, StoreError> {
+        self.inner.authority_snapshot(operator, limits).await
+    }
+
+    async fn authority_entities_page(
+        &self,
+        operator: &OperatorPrincipal,
+        after: Option<&ratahq_store::EntityKey>,
+        limit: usize,
+    ) -> Result<ratahq_store::AuthorityEntityPage, StoreError> {
+        self.inner
+            .authority_entities_page(operator, after, limit)
+            .await
+    }
+
+    async fn authority_tokens_page(
+        &self,
+        operator: &OperatorPrincipal,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<ratahq_store::AuthorityTokenPage, StoreError> {
+        self.inner.authority_tokens_page(operator, after, limit).await
+    }
+
     async fn get_operation(
         &self,
         operator: &OperatorPrincipal,

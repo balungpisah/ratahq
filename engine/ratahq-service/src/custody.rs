@@ -378,7 +378,7 @@ impl ServiceCustody {
         hex::encode(hmac_sha256(
             &self.subject_session_key,
             &[
-                b"ratahq:subject-session-verifier:v1:".as_slice(),
+                SUBJECT_SESSION_VERIFIER_LABEL,
                 raw_handle,
             ]
             .concat(),
@@ -389,7 +389,7 @@ impl ServiceCustody {
     pub(crate) fn subject_session_csrf(&self, raw_handle: &[u8]) -> [u8; 32] {
         hmac_sha256(
             &self.subject_session_key,
-            &[b"ratahq:subject-session-csrf:v1:".as_slice(), raw_handle].concat(),
+            &[SUBJECT_SESSION_CSRF_LABEL, raw_handle].concat(),
         )
     }
 
@@ -399,7 +399,7 @@ impl ServiceCustody {
         hmac_sha256(
             &self.subject_session_key,
             &[
-                b"ratahq:subject-binding-ref:v1:".as_slice(),
+                SUBJECT_BINDING_REF_LABEL,
                 raw_handle,
                 b":",
                 binding_id.as_bytes(),
@@ -457,7 +457,10 @@ impl ServiceCustody {
     }
 }
 
-const HISTORY_CURSOR_MAC_DOMAIN: &[u8] = b"ratahq:consumer-history-cursor-mac:v1";
+pub(crate) const HISTORY_CURSOR_MAC_DOMAIN: &[u8] = b"ratahq:consumer-history-cursor-mac:v1";
+pub(crate) const SUBJECT_SESSION_VERIFIER_LABEL: &[u8] = b"ratahq:subject-session-verifier:v1:";
+pub(crate) const SUBJECT_SESSION_CSRF_LABEL: &[u8] = b"ratahq:subject-session-csrf:v1:";
+pub(crate) const SUBJECT_BINDING_REF_LABEL: &[u8] = b"ratahq:subject-binding-ref:v1:";
 
 #[cfg(test)]
 mod subject_session_key_tests {
@@ -493,8 +496,8 @@ mod subject_session_key_tests {
 
 /// Version of the subject-session verifier key, stored with every session row.
 pub const SUBJECT_SESSION_KEY_VERSION: u16 = 1;
-const SUBJECT_SESSION_HKDF_SALT: &[u8] = b"ratahq:custody-hkdf-salt:v1";
-const SUBJECT_SESSION_HKDF_INFO: &[u8] = b"ratahq:subject-session-key:v1";
+pub(crate) const SUBJECT_SESSION_HKDF_SALT: &[u8] = b"ratahq:custody-hkdf-salt:v1";
+pub(crate) const SUBJECT_SESSION_HKDF_INFO: &[u8] = b"ratahq:subject-session-key:v1";
 
 /// RFC 5869 HKDF-SHA-256 with one output block: extract under a fixed domain salt, expand
 /// under a purpose-distinct `info`. The input is the history-cursor custody secret; the
@@ -529,9 +532,10 @@ pub(crate) enum EvidenceKeyPurpose {
     GovernorSeed,
 }
 
-const EVIDENCE_HKDF_SALT: &[u8] = b"ratahq:evidence-custody-hkdf-salt:v1";
-const EVIDENCE_ATTESTATION_INFO: &[u8] = b"ratahq:evidence-attestation-secret:v1";
-const EVIDENCE_GOVERNOR_SEED_INFO: &[u8] = b"ratahq:evidence-continuity-governor-seed:v1";
+pub(crate) const EVIDENCE_HKDF_SALT: &[u8] = b"ratahq:evidence-custody-hkdf-salt:v1";
+pub(crate) const EVIDENCE_ATTESTATION_INFO: &[u8] = b"ratahq:evidence-attestation-secret:v1";
+pub(crate) const EVIDENCE_GOVERNOR_SEED_INFO: &[u8] =
+    b"ratahq:evidence-continuity-governor-seed:v1";
 
 /// One tenant's evidence key for `purpose`: HKDF-SHA-256 over the master secret with the salt
 /// `ratahq:evidence-custody-hkdf-salt:v1` and `info` = the purpose label, one zero byte, the
@@ -649,7 +653,8 @@ mod tests {
         }
     }
 
-    /// RFC 5869 Appendix A.1 and A.3 (empty salt and info), first 32 bytes of the OKM.
+    /// RFC 5869 Appendix A.1, A.2 (80-byte inputs) and A.3 (empty salt and info), first 32
+    /// bytes of the OKM.
     #[test]
     fn hkdf_sha256_matches_rfc5869_vectors() {
         let salt: Vec<u8> = (0x00_u8..=0x0c).collect();
@@ -657,6 +662,13 @@ mod tests {
         assert_eq!(
             hex::encode(hkdf_sha256(&salt, &[0x0b_u8; 22], &info)),
             "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf"
+        );
+        let long_ikm: Vec<u8> = (0x00_u8..=0x4f).collect();
+        let long_salt: Vec<u8> = (0x60_u8..=0xaf).collect();
+        let long_info: Vec<u8> = (0xb0_u8..=0xff).collect();
+        assert_eq!(
+            hex::encode(hkdf_sha256(&long_salt, &long_ikm, &long_info)),
+            "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c"
         );
         assert_eq!(
             hex::encode(hkdf_sha256(&[], &[0x0b_u8; 22], &[])),
