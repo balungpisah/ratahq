@@ -116,34 +116,41 @@ fn tenant_text(tenant: &TenantId) -> String {
 }
 
 /// Emits rows; `upsert` and `delete` name the collection once per call site.
-struct Rows<'e, E: FnMut(RowChange)> {
+struct Rows<'e, E: FnMut(RowChange, bool)> {
     emit: &'e mut E,
 }
 
-impl<E: FnMut(RowChange)> Rows<'_, E> {
+impl<E: FnMut(RowChange, bool)> Rows<'_, E> {
     fn upsert<T: Serialize + ?Sized>(
         &mut self,
         collection: &'static str,
         key: String,
         tenant: Option<String>,
         value: &T,
+        base_present: bool,
     ) -> Result<(), IdentityError> {
-        (self.emit)(RowChange {
-            collection,
-            key,
-            tenant,
-            value: Some(encode(value)?),
-        });
+        (self.emit)(
+            RowChange {
+                collection,
+                key,
+                tenant,
+                value: Some(encode(value)?),
+            },
+            base_present,
+        );
         Ok(())
     }
 
     fn delete(&mut self, collection: &'static str, key: String, tenant: Option<String>) {
-        (self.emit)(RowChange {
-            collection,
-            key,
-            tenant,
-            value: None,
-        });
+        (self.emit)(
+            RowChange {
+                collection,
+                key,
+                tenant,
+                value: None,
+            },
+            true,
+        );
     }
 }
 
@@ -349,14 +356,25 @@ impl IdentityRegister {
         base: &Self,
         emit: &mut impl FnMut(RowChange),
     ) -> Result<(), IdentityError> {
+        self.take_changes_with_base(base, &mut |row, _| emit(row))
+    }
+
+    /// [`Self::take_changes`], also reporting whether `base` held the emitted row's exact key.
+    /// `true` means replacement or deletion; `false` means insertion. Presence comes from
+    /// the base state, independently of any persistence witness index.
+    pub fn take_changes_with_base(
+        &mut self,
+        base: &Self,
+        emit: &mut impl FnMut(RowChange, bool),
+    ) -> Result<(), IdentityError> {
         let mut rows = Rows { emit };
         let meta = self.meta_row();
         if meta != base.meta_row() {
-            rows.upsert(META, SINGLETON_KEY.to_owned(), None, &meta)?;
+            rows.upsert(META, SINGLETON_KEY.to_owned(), None, &meta, true)?;
         }
         let counters = self.counters_row();
         if counters != base.counters_row() {
-            rows.upsert(COUNTERS, SINGLETON_KEY.to_owned(), None, &counters)?;
+            rows.upsert(COUNTERS, SINGLETON_KEY.to_owned(), None, &counters, true)?;
         }
         for change in self.applications.changes_against(&base.applications) {
             match change {
@@ -365,6 +383,7 @@ impl IdentityRegister {
                     application.to_string(),
                     Some(tenant_text(tenant)),
                     tenant,
+                    base.applications.contains_key(&application),
                 )?,
                 Change::Delete(application) => rows.delete(
                     APPLICATION,
@@ -378,9 +397,13 @@ impl IdentityRegister {
             .changes_against(&base.provider_adapters)
         {
             match change {
-                Change::Upsert(key, adapter) => {
-                    rows.upsert(PROVIDER_ADAPTER, key, None, adapter)?
-                }
+                Change::Upsert(key, adapter) => rows.upsert(
+                    PROVIDER_ADAPTER,
+                    key.clone(),
+                    None,
+                    adapter,
+                    base.provider_adapters.contains_key(&key),
+                )?,
                 Change::Delete(key) => rows.delete(PROVIDER_ADAPTER, key, None),
             }
         }
@@ -388,9 +411,10 @@ impl IdentityRegister {
             match change {
                 Change::Upsert(key, route) => rows.upsert(
                     PROVIDER_ROUTE,
-                    key,
+                    key.clone(),
                     Some(tenant_text(route.tenant())),
                     route,
+                    base.provider_routes.contains_key(&key),
                 )?,
                 Change::Delete(key) => {
                     let tenant = base
@@ -409,7 +433,13 @@ impl IdentityRegister {
                 (Some(before), Some(after)) if before == after => {}
                 (_, Some(after)) => {
                     let tenant = self.invitation_tenant(after);
-                    rows.upsert(INVITATION, verifier, tenant, after)?;
+                    rows.upsert(
+                        INVITATION,
+                        verifier.clone(),
+                        tenant,
+                        after,
+                        base.invitations.contains_key(&verifier),
+                    )?;
                 }
                 (Some(before), None) => {
                     rows.delete(INVITATION, verifier, base.invitation_tenant(before));
@@ -425,7 +455,13 @@ impl IdentityRegister {
                 (Some(before), Some(after)) if before == after => {}
                 (_, Some(after)) => {
                     let tenant = self.membership_tenant(&membership);
-                    rows.upsert(RECOVERY_CODES, membership.to_string(), tenant, after)?;
+                    rows.upsert(
+                        RECOVERY_CODES,
+                        membership.to_string(),
+                        tenant,
+                        after,
+                        base.recovery_codes.contains_key(&membership),
+                    )?;
                 }
                 (Some(_), None) => {
                     let tenant = base.membership_tenant(&membership);
@@ -440,7 +476,13 @@ impl IdentityRegister {
         {
             match change {
                 Change::Upsert(subject, attempt) => {
-                    rows.upsert(RECOVERY_ATTEMPT, subject.to_string(), None, attempt)?;
+                    rows.upsert(
+                        RECOVERY_ATTEMPT,
+                        subject.to_string(),
+                        None,
+                        attempt,
+                        base.recovery_attempts.contains_key(&subject),
+                    )?;
                 }
                 Change::Delete(subject) => rows.delete(RECOVERY_ATTEMPT, subject.to_string(), None),
             }
@@ -448,7 +490,13 @@ impl IdentityRegister {
         for change in self.persons.changes_against(&base.persons) {
             match change {
                 Change::Upsert(subject, person) => {
-                    rows.upsert(PERSON, subject.to_string(), None, person)?;
+                    rows.upsert(
+                        PERSON,
+                        subject.to_string(),
+                        None,
+                        person,
+                        base.persons.contains_key(&subject),
+                    )?;
                 }
                 Change::Delete(subject) => rows.delete(PERSON, subject.to_string(), None),
             }
@@ -460,6 +508,7 @@ impl IdentityRegister {
                     id.to_string(),
                     Some(tenant_text(&membership.tenant)),
                     membership,
+                    base.memberships.contains_key(&id),
                 )?,
                 Change::Delete(id) => {
                     let tenant = base.membership_tenant(&id);
@@ -472,7 +521,13 @@ impl IdentityRegister {
                 (Some(before), Some(after)) if before == after => {}
                 (_, Some(after)) => {
                     let tenant = self.membership_tenant(&after.membership_id);
-                    rows.upsert(BINDING, id.to_string(), tenant, after)?;
+                    rows.upsert(
+                        BINDING,
+                        id.to_string(),
+                        tenant,
+                        after,
+                        base.bindings.contains_key(&id),
+                    )?;
                 }
                 (Some(before), None) => {
                     let tenant = base.membership_tenant(&before.membership_id);
@@ -483,7 +538,13 @@ impl IdentityRegister {
         }
         for change in self.merges.changes_against(&base.merges) {
             match change {
-                Change::Upsert(case, merge) => rows.upsert(MERGE, case.to_string(), None, merge)?,
+                Change::Upsert(case, merge) => rows.upsert(
+                    MERGE,
+                    case.to_string(),
+                    None,
+                    merge,
+                    base.merges.contains_key(&case),
+                )?,
                 Change::Delete(case) => rows.delete(MERGE, case.to_string(), None),
             }
         }
@@ -494,6 +555,10 @@ impl IdentityRegister {
                     event_key(event.sequence),
                     event.tenant.as_ref().map(tenant_text),
                     event,
+                    base.events
+                        .since(event.sequence)
+                        .next()
+                        .is_some_and(|before| before.sequence == event.sequence),
                 )?,
                 Change::Delete(position) => {
                     if let Some(event) = base.events.slots.get(&position) {
@@ -950,11 +1015,15 @@ impl IdentityRegister {
         scope: &CommandScope,
     ) {
         let mut targeted = Vec::new();
-        let mut collect = |row| targeted.push(row);
+        let mut captured_presence = Vec::new();
+        let mut collect = |row, held| {
+            targeted.push(row);
+            captured_presence.push(held);
+        };
         let taken = if KEEP_TOUCHES.get() || !scope.outermost {
-            self.clone().take_changes(before, &mut collect)
+            self.clone().take_changes_with_base(before, &mut collect)
         } else {
-            self.take_changes(before, &mut collect)
+            self.take_changes_with_base(before, &mut collect)
         };
         taken.unwrap_or_else(|error| panic!("take_changes failed: {error}"));
         assert!(
@@ -965,8 +1034,18 @@ impl IdentityRegister {
         if self.stored_row_count() + before.stored_row_count() > ORACLE_MAX_ROWS {
             return;
         }
+        let base_entries = before.entry_view();
+        for (row, held) in targeted.iter().zip(captured_presence) {
+            assert_eq!(
+                held,
+                base_entries.contains_key(&(row.collection, row.key.clone())),
+                "incorrect base presence for {}/{}",
+                row.collection,
+                row.key
+            );
+        }
         sort_rows(&mut targeted);
-        let full = entry_diff(&before.entry_view(), &self.entry_view());
+        let full = entry_diff(&base_entries, &self.entry_view());
         assert!(
             targeted == full,
             "targeted change set\n{}\ndiffers from the full row diff\n{}",
@@ -1185,6 +1264,80 @@ mod tests {
         settled_person(&mut register, "alice", APP_A, "user-1");
         flood_journal(&mut register, MAX_RETAINED_IDENTITY_EVENTS + 3);
         register
+    }
+
+    #[test]
+    fn capture_reports_exact_base_presence_and_preserves_the_wrapper() {
+        let mut live = register();
+        settle(&mut live);
+        let base = live.register.clone();
+        live.applications
+            .insert(application(APP_A), TenantId::new("replacement").unwrap());
+        live.applications.remove(&application(APP_B));
+        live.applications
+            .insert(application("new-app"), TenantId::new("new-tenant").unwrap());
+        live.applications
+            .insert(application("transient"), TenantId::new("t").unwrap());
+        live.applications.remove(&application("transient"));
+        let mut legacy = Vec::new();
+        live.register
+            .clone()
+            .take_changes(&base, &mut |row| legacy.push(row))
+            .unwrap();
+        let mut captured = Vec::new();
+        live.take_changes_with_base(&base, &mut |row, held| captured.push((row, held)))
+            .unwrap();
+        assert_eq!(
+            legacy,
+            captured
+                .iter()
+                .map(|(row, _)| row.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(captured.len(), 3);
+        for (row, held) in &captured {
+            assert_eq!(*held, row.key != "new-app");
+            assert_eq!(row.value.is_none(), row.key == APP_B);
+        }
+        live.take_changes_with_base(&base, &mut |_, _| panic!("touches were not drained"))
+            .unwrap();
+        let base = live.register.clone();
+        live.applications
+            .insert(application(APP_A), TenantId::new("replacement").unwrap());
+        live.take_changes_with_base(&base, &mut |_, _| panic!("unchanged touch emitted a row"))
+            .unwrap();
+    }
+
+    #[test]
+    fn capture_uses_event_sequence_presence_after_restore_and_retention() {
+        keep_touches_on_this_thread();
+        let mut live = lagging_journal();
+        settle(&mut live);
+        let base = live.register.clone();
+        let base_rows = base.row_set();
+        // Exercise journal position/sequence capture directly. Running thousands of commands
+        // while deliberately retaining every touch would repeatedly copy a growing dirty set.
+        let template = live.events.last().unwrap().clone();
+        for _ in 0..MAX_RETAINED_IDENTITY_EVENTS + 3 {
+            let mut event = template.clone();
+            event.sequence = live.next_sequence;
+            live.next_sequence += 1;
+            live.events.push(event, MAX_RETAINED_IDENTITY_EVENTS);
+        }
+        let mut saw_insert = false;
+        let mut saw_delete = false;
+        live.take_changes_with_base(&base, &mut |row, held| {
+            assert_eq!(
+                held,
+                base_rows.contains_key(&(row.collection, row.key.clone()))
+            );
+            if row.collection == super::EVENT {
+                saw_insert |= row.value.is_some() && !held;
+                saw_delete |= row.value.is_none() && held;
+            }
+        })
+        .unwrap();
+        assert!(saw_insert && saw_delete);
     }
 
     #[test]

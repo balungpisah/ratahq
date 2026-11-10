@@ -391,6 +391,17 @@ impl ApplicationRegistry {
         base: &Self,
         mut emit: impl FnMut(RowChange),
     ) -> Result<(), TenancyError> {
+        self.take_changes_with_base(base, |row, _| emit(row))
+    }
+
+    /// [`Self::take_changes`], also reporting whether `base` held the emitted row's exact key.
+    /// Presence is independent of the witness index: `true` means replacement or deletion,
+    /// and `false` means insertion.
+    pub fn take_changes_with_base(
+        &mut self,
+        base: &Self,
+        mut emit: impl FnMut(RowChange, bool),
+    ) -> Result<(), TenancyError> {
         let tenants = self.tenants.take_dirty();
         let applications = self.applications.take_dirty();
         let histories = self.histories.take_dirty();
@@ -407,8 +418,8 @@ impl ApplicationRegistry {
         let mut compare = |before: Option<Row<'_>>, after: Option<Row<'_>>| {
             match (before, after) {
                 (Some(before), Some(after)) if before.same_as(&after) => {}
-                (_, Some(after)) => emit(after.encode()?),
-                (Some(before), None) => emit(before.deletion()),
+                (before, Some(after)) => emit(after.encode()?, before.is_some()),
+                (Some(before), None) => emit(before.deletion(), true),
                 (None, None) => {}
             }
             Ok::<(), TenancyError>(())
@@ -899,6 +910,22 @@ impl ApplicationRegistry {
             None => {
                 let size = self.tenants.len() + self.applications.len() + self.tombstones.len();
                 if size <= FULL_DIFF_EVERY_COMMAND_UP_TO || size.is_multiple_of(FULL_DIFF_STRIDE) {
+                    let mut base_keys = BTreeSet::new();
+                    before
+                        .each_row(|row| {
+                            base_keys.insert((row.collection, row.key));
+                            Ok(())
+                        })
+                        .unwrap();
+                    self.clone()
+                        .take_changes_with_base(before, |row, held| {
+                            assert_eq!(
+                                held,
+                                base_keys.contains(&(row.collection, row.key)),
+                                "incorrect base presence"
+                            );
+                        })
+                        .unwrap();
                     assert_eq!(
                         self.targeted_changes(before),
                         self.full_row_diff(before),
@@ -907,5 +934,56 @@ impl ApplicationRegistry {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn capture_reports_exact_base_presence_and_preserves_the_wrapper() {
+        let mut base = ApplicationRegistry::new();
+        let old = AttemptId::new("old").unwrap();
+        let deleted = AttemptId::new("deleted").unwrap();
+        let new = AttemptId::new("new").unwrap();
+        let transient = AttemptId::new("transient").unwrap();
+        base.attempts.insert(old.clone(), "before".to_owned());
+        base.attempts.insert(deleted.clone(), "before".to_owned());
+        base.take_changes(&base.clone(), |_| {}).unwrap();
+        let mut live = base.clone();
+        live.attempts.insert(old, "after".to_owned());
+        live.attempts.remove(&deleted);
+        live.attempts.insert(new, "after".to_owned());
+        live.attempts
+            .insert(transient.clone(), "temporary".to_owned());
+        live.attempts.remove(&transient);
+        let mut legacy = Vec::new();
+        live.clone()
+            .take_changes(&base, |row| legacy.push(row))
+            .unwrap();
+        let mut captured = Vec::new();
+        live.take_changes_with_base(&base, |row, held| captured.push((row, held)))
+            .unwrap();
+        assert_eq!(
+            legacy,
+            captured
+                .iter()
+                .map(|(row, _)| row.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(captured.len(), 3);
+        for (row, held) in &captured {
+            assert_eq!(*held, row.key != "new");
+            assert_eq!(row.value.is_none(), row.key == "deleted");
+        }
+        live.take_changes_with_base(&base, |_, _| panic!("touches were not drained"))
+            .unwrap();
+        let base = live.clone();
+        live.attempts
+            .insert(AttemptId::new("old").unwrap(), "after".to_owned());
+        live.take_changes_with_base(&base, |_, _| panic!("unchanged touch emitted a row"))
+            .unwrap();
     }
 }
