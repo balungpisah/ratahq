@@ -1069,7 +1069,7 @@ impl RataHqService {
         command: impl FnOnce(&mut Self) -> Result<Outcome, ServiceError>,
     ) -> Result<(Outcome, StagedCandidate, Option<PendingOperation>), ServiceError> {
         // Refuse incompatible checkpoints before running the command.
-        checkpoint.check_capacity(crate::snapshot_capacity::MAX_AUTHORITY_BYTES)?;
+        checkpoint.check_stored_capacity()?;
         self.dirty = ComponentTracker::default();
         self.pending_operation = None;
         self.staging_backup = Some(Box::new(StagingBackup {
@@ -1433,7 +1433,7 @@ struct VerifiedComposite {
 
 impl VerifiedComposite {
     fn decode(custody: &ServiceCustody, sealed: &SealedServiceState) -> Result<Self, ServiceError> {
-        sealed.check_capacity(crate::snapshot_capacity::MAX_AUTHORITY_BYTES)?;
+        sealed.check_stored_capacity()?;
         // The binding is the only check that can tell a spliced composite from a state that
         // was actually sealed as one. It is recomputed over the sealed state's OWN revision,
         // which the signature therefore covers: rewriting the revision to match the store
@@ -1570,6 +1570,18 @@ struct SealedServiceStateWire<B: AsRef<[u8]> + From<Vec<u8>> = Vec<u8>, S = Stri
 }
 
 impl SealedServiceState {
+    /// Stored-state faults cannot become retryable workload capacity refusals.
+    fn check_stored_capacity(&self) -> Result<(), ServiceError> {
+        self.check_capacity(crate::snapshot_capacity::MAX_AUTHORITY_BYTES)
+            .map_err(|error| match error {
+                ServiceError::ConsumerRefused {
+                    code: "registration-capacity-exhausted",
+                    detail,
+                } => ServiceError::PersistenceFailed { detail },
+                other => other,
+            })
+    }
+
     /// Canonical payload budgets over raw component lengths; no component is parsed.
     /// Identity, registry and client authority share `limit`. The owner-grant component is
     /// independently bounded by [`crate::snapshot_capacity::OWNER_GRANT_PARTITION_BYTES`], and
@@ -1639,9 +1651,12 @@ impl SealedServiceState {
     /// happens in [`RataHqService::restore_sealed_with_chain_head`] or `install_sealed_candidate`.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ServiceError> {
         if bytes.len() > ratahq_store::MAX_SERVICE_SNAPSHOT_BYTES {
-            return Err(crate::snapshot_capacity::refused(
-                ratahq_store::MAX_SERVICE_SNAPSHOT_BYTES,
-            ));
+            return Err(ServiceError::PersistenceFailed {
+                detail: format!(
+                    "stored authority snapshot exceeds the decode budget ({} bytes)",
+                    ratahq_store::MAX_SERVICE_SNAPSHOT_BYTES
+                ),
+            });
         }
         #[derive(Deserialize)]
         struct FormatVersion {
@@ -1679,7 +1694,7 @@ impl SealedServiceState {
             binding_signature_hex: wire.binding_signature_hex,
             revision: ratahq_store::SnapshotRevision(wire.revision),
         };
-        sealed.check_capacity(crate::snapshot_capacity::MAX_AUTHORITY_BYTES)?;
+        sealed.check_stored_capacity()?;
         Ok(sealed)
     }
 }
@@ -1961,6 +1976,24 @@ mod tests {
             ),
             "{error:?}"
         );
+    }
+
+    #[test]
+    fn oversized_stored_component_is_not_retryable_workload_capacity() {
+        use base64::Engine as _;
+        let sealed = started().seal(EARLIER).unwrap();
+        let mut wire: serde_json::Value =
+            serde_json::from_slice(&sealed.to_bytes().unwrap()).unwrap();
+        wire["owner_grants"] =
+            serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(
+                vec![0_u8; crate::snapshot_capacity::OWNER_GRANT_PARTITION_BYTES + 1],
+            ));
+        let bytes = serde_json::to_vec(&wire).unwrap();
+        assert!(bytes.len() <= ratahq_store::MAX_SERVICE_SNAPSHOT_BYTES);
+        assert!(matches!(
+            SealedServiceState::from_bytes(&bytes),
+            Err(ServiceError::PersistenceFailed { .. })
+        ));
     }
 
     #[test]
