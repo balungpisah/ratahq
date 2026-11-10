@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
+/// The platform handle of an application: the handle the platform names as the actor of
+/// evidence it states as itself. A pure derivation — the contract crate's, shared with the
+/// service — so it needs no request; `ConsumerClient::get_platform_handle` asks the service.
+pub use ratahq_contract::platform_handle;
 pub use ratahq_contract::problem;
 pub use ratahq_contract::{
     CLIENT_ASSERTION_TYPE, HistoryFilter, MAX_CONSUMER_IDENTIFIER_BYTES, MAX_IDEMPOTENCY_KEY_BYTES,
@@ -1681,6 +1685,59 @@ mod tests {
             .get_consumer_history_detail("event-one")
             .await
             .unwrap();
+        server.join().unwrap();
+    }
+
+    /// The shared contract fixture pins the derivation the client re-exports.
+    #[test]
+    fn platform_handle_equals_the_published_fixture() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../api/production-consumer-v1/fixtures/positive/platform-handle-response.json"
+        ))
+        .unwrap();
+        let result = &fixture["result"];
+        assert_eq!(
+            crate::platform_handle(
+                result["tenant_id"].as_str().unwrap(),
+                result["application_id"].as_str().unwrap()
+            ),
+            result["platform_handle"].as_str().unwrap()
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn get_platform_handle_reads_the_evidence_surface_with_the_bearer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (token_stream, _) = listener.accept().unwrap();
+            let (headers, _) = read_request(&token_stream);
+            assert!(headers.starts_with("POST /api/v1/token HTTP/1.1"));
+            respond(
+                token_stream,
+                "200 OK",
+                token_body("rt1_platform_handle", 600),
+            );
+            let (stream, _) = listener.accept().unwrap();
+            let headers = read_head(&stream);
+            assert!(headers.starts_with("GET /api/v1/evidence/platform-handle HTTP/1.1"));
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer rt1_platform_handle\r\n")
+            );
+            respond(
+                stream,
+                "200 OK",
+                json!({"result": {"platform_handle": "86dbafadf89fac849a392392f5015f83"}}),
+            );
+        });
+        let client = cached_test_client(&address);
+        let answer = client.get_platform_handle().await.unwrap();
+        assert_eq!(
+            answer["result"]["platform_handle"],
+            "86dbafadf89fac849a392392f5015f83"
+        );
         server.join().unwrap();
     }
 

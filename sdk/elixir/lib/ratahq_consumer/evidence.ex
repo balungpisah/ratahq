@@ -151,6 +151,28 @@ defmodule RatahqConsumer.Evidence do
   end
 
   @doc """
+  The platform handle of `application_id` in `tenant_id`: the reserved handle
+  through which the platform states what it knows first-hand, as the `actor`
+  of its own application's evidence (never a subject). It is derived, never
+  provisioned: the first 16 bytes, as 32 lowercase hex digits, of SHA-256
+  over the length-prefixed fields (each a `u64` big-endian byte length, then
+  the bytes) `ratahq-platform-handle/1`, `tenant_id`, `application_id`
+  (`api/production-consumer-v1/README.md`). `Session.platform_handle/1` asks
+  the service for the same value.
+  """
+  @spec platform_handle(String.t(), String.t()) :: String.t()
+  def platform_handle(tenant_id, application_id)
+      when is_binary(tenant_id) and is_binary(application_id) do
+    message =
+      for field <- ["ratahq-platform-handle/1", tenant_id, application_id], into: <<>> do
+        <<byte_size(field)::unsigned-big-integer-size(64), field::binary>>
+      end
+
+    <<prefix::binary-size(16), _rest::binary>> = :crypto.hash(:sha256, message)
+    Base.encode16(prefix, case: :lower)
+  end
+
+  @doc """
   The canonical signed bytes of one record's `content` for record `kind`
   (`"event"`, `"assessment"`, `"outcome"`, `"resolution"`, `"boundary-action"`,
   `"safety-report"`, `"portable-claim"`).

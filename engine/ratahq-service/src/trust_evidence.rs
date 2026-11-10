@@ -7,6 +7,7 @@
 //!
 //! | Record (lifecycle Active) | Engine input |
 //! | --- | --- |
+//! | assessment, meaning `observation`, by the platform handle | `outcome-verified` atom; no judgement record |
 //! | assessment, meaning `observation` | `activity-attested` atom, actor → subject, polarity from the direction, dependency = upstream fact |
 //! | … whose counting resolutions all corroborate | `outcome-verified` atom; corroborated judgement record for the actor |
 //! | … whose counting resolutions all contradict | no atom (counted: contradicted); contradicted judgement record for the actor |
@@ -29,7 +30,8 @@
 //!
 //! - it is Active, occurred before the evaluation time and was ingested by it, and names the
 //!   assessment;
-//! - its actor is one of the release's verifiers (the anchors when the release names none);
+//! - its actor is one of the verifiers: the release's (its anchors when it names none), or the
+//!   platform handle under the defaults;
 //!   any other actor's resolution has no effect (counted: resolution not by a verifier);
 //! - its actor is neither the assessment's author nor its subject, and shares an established
 //!   control group with neither;
@@ -42,12 +44,30 @@
 //! (`crate::reliability_derivation::terminal_resolutions`). Envelope expiry is not read, as in
 //! the reliability derivation.
 //!
+//! # The platform handle
+//!
+//! The application's platform handle (`ratahq_contract::platform_handle`; design §4, "The
+//! platform handle in the evidence rules") is recognised by recomputation for the requesting
+//! application, never by a lookup in identity or the roster:
+//!
+//! - it is a member with its own budget key, `p-` + the hash over
+//!   `("ratahq-trust-platform-budget/1", [application_id])`, and the class `independent` by
+//!   rule: it is the application itself, so it shares control with no member;
+//! - it counts as an admitted, established source for its own application (the caller never
+//!   excludes it);
+//! - an `observation` assessment it authored is the platform's first-hand knowledge of an
+//!   outcome: an `outcome-verified` atom directly, without a resolution and without a judgement
+//!   record;
+//! - it is never a target: a record naming it as subject is left out (counted: platform as
+//!   subject), which intake already refuses.
+//!
 //! # Members and control
 //!
 //! Members are the actors and subjects of the atoms, the assessors of the judgement records and
-//! the release's anchors. A handle with an `established` roster entry gets the budget key of its
-//! control group and the class `independent`, or `common-control` when another member of this
-//! area shares the group; any other handle has `unknown` control (a target, never a source).
+//! the anchors. A handle with an `established` roster entry gets the budget key of its control
+//! group and the class `independent`, or `common-control` when another member of this area shares
+//! the group; the platform handle is as above; any other handle has `unknown` control (a target,
+//! never a source).
 //!
 //! Because one person or controller has one budget, answers depend on the tenant's continuity
 //! roster: a platform can infer facts of its own tenant's roster from them (for example that two
@@ -106,6 +126,7 @@ const DEPENDENCY_DOMAIN: &str = "ratahq-trust-dependency/1";
 const AREA_DOMAIN: &str = "ratahq-trust-area/1";
 const BUDGET_DOMAIN: &str = "ratahq-trust-budget/1";
 const UNKNOWN_CONTROL_DOMAIN: &str = "ratahq-trust-unknown-control/1";
+const PLATFORM_BUDGET_DOMAIN: &str = "ratahq-trust-platform-budget/1";
 
 fn hashed(prefix: &str, domain: &str, fields: &[&str]) -> String {
     let message = ratahq_canonical::signing_message(domain, fields);
@@ -191,6 +212,8 @@ pub(crate) struct MappedExclusions {
     pub source_not_admitted: usize,
     /// Safety reports and boundary actions: restricted purpose or personal by contract.
     pub restricted: usize,
+    /// Input records whose subject is the platform handle.
+    pub platform_as_subject: usize,
 }
 
 impl MappedExclusions {
@@ -218,6 +241,19 @@ impl MappedArea {
             .ok()
             .map(|index| &self.evidence.members[index])
     }
+}
+
+/// The platform handle as an engine member (module docs).
+fn platform_member(
+    platform: &MembershipHandle,
+    application: &ApplicationId,
+) -> Result<Member, MappingDefect> {
+    Ok(Member {
+        id: engine_member_id(platform)?,
+        budget_key: BudgetKey::new(hashed("p", PLATFORM_BUDGET_DOMAIN, &[application.as_str()]))
+            .map_err(defect)?,
+        budget_class: MemberControl::Independent,
+    })
 }
 
 /// A member outside the area's evidence, as the engine must see it when it is added to a
@@ -289,6 +325,8 @@ enum Verification {
 pub(crate) struct AreaSelection<'a> {
     pub application: &'a ApplicationId,
     pub context: &'a ContextId,
+    /// The application's platform handle.
+    pub platform: &'a MembershipHandle,
     /// Members even without evidence, so the community view can seed them.
     pub anchors: Vec<&'a MembershipHandle>,
     /// Only their resolutions count.
@@ -465,6 +503,10 @@ pub(crate) fn map_area(
             exclusions.source_not_admitted += 1;
             continue;
         }
+        if subject == Some(selection.platform) {
+            exclusions.platform_as_subject += 1;
+            continue;
+        }
         let observed_at = envelope.occurred_at;
         let atom = |target: &MembershipHandle,
                     polarity: Polarity,
@@ -489,6 +531,9 @@ pub(crate) fn map_area(
                     engine_dependency("upstream-fact", content.upstream_fact.as_str())?;
                 let polarity = polarity(content.direction);
                 let class = match content.meaning {
+                    AssessmentMeaning::Observation if source == selection.platform => {
+                        EvidenceClass::OutcomeVerified
+                    }
                     AssessmentMeaning::Observation => {
                         match verifier.verify(content, source, &mut exclusions) {
                             Verification::Unresolved => EvidenceClass::ActivityAttested,
@@ -570,6 +615,10 @@ pub(crate) fn map_area(
     }
     let mut engine_members = Vec::new();
     for handle in members.handles() {
+        if handle == selection.platform {
+            engine_members.push(platform_member(selection.platform, selection.application)?);
+            continue;
+        }
         let member = match groups.get(handle) {
             Some(group) => Member {
                 id: engine_member_id(handle)?,

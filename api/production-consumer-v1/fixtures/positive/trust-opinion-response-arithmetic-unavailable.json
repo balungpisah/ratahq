@@ -17,6 +17,7 @@
     "disputed_excluded": 0,
     "lineage": {
       "method_id": "ratahq-evidence-flow-trust/1",
+      "parameter_source": "release",
       "release_digest": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
       "parameter_digest": "sha256:7777777777777777777777777777777777777777777777777777777777777777",
       "evidence_journal_head": 23

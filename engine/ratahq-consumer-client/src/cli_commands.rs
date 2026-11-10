@@ -81,6 +81,10 @@ commands! {
         required: ["credential", "input"],
         optional: []
     },
+    GetPlatformHandle => "get-platform-handle" {
+        required: ["base-url", "credential"],
+        optional: ["token-audience"]
+    },
     GetDisputeState => "get-dispute-state" {
         required: ["base-url", "credential", "claim-id"],
         optional: ["token-audience"]

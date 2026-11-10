@@ -571,6 +571,8 @@ enum Control<'a> {
     Independent(&'a str),
     Common(&'a str),
     Unknown,
+    /// The application's platform handle: its own budget key, independent by rule.
+    Platform,
 }
 
 #[derive(Default)]
@@ -596,23 +598,35 @@ impl Input {
                 mapped("u", "ratahq-trust-unknown-control/1", &[handle]),
                 "unknown",
             ),
+            Control::Platform => (
+                mapped(
+                    "p",
+                    "ratahq-trust-platform-budget/1",
+                    &[CONSUMER_APPLICATION],
+                ),
+                "independent",
+            ),
         };
         self.members
             .push(json!({"id": handle, "budget_key": budget_key, "budget_class": class}));
         self
     }
 
-    fn atom(
+    fn atom(self, world: &World, pair: (&str, &str), class: &str, id: &str, at: u64) -> Self {
+        self.polar_atom(world, pair, ("favourable", class), id, at)
+    }
+
+    fn polar_atom(
         mut self,
         world: &World,
         (source, target): (&str, &str),
-        class: &str,
+        (polarity, class): (&str, &str),
         id: &str,
         at: u64,
     ) -> Self {
         self.atoms.push(json!({
             "source": world.h(source), "target": world.h(target), "area": area(),
-            "polarity": "favourable", "class": class, "dependency": dependency(id),
+            "polarity": polarity, "class": class, "dependency": dependency(id),
             "observed_at": at,
         }));
         self
@@ -1256,4 +1270,202 @@ async fn scenario_every_provisioned_handle_is_32_lowercase_hex() {
             "{handle}"
         );
     }
+}
+
+/// Zero configuration (design §4): no release, no restart. The members' own signals give a
+/// personal view at once; the community view abstains `no-platform-attestation` until the
+/// platform speaks as itself, then equals the engine run seeded at the platform handle alone
+/// under `ratahq-trust-defaults/1`, where only the platform's resolutions verify.
+#[tokio::test]
+async fn scenario_zero_configuration_from_platform_and_member_signals() {
+    let mut world = world(&["referee", "target", "viewer", "witness", "other"], &[]).await;
+    let platform = platform_handle_of(
+        &tenant(),
+        &ApplicationId::new(CONSUMER_APPLICATION).unwrap(),
+    );
+    world
+        .handles
+        .insert("platform", platform.as_str().to_owned());
+    world.platforms.insert("platform", FIRST);
+    roster_of(
+        &world,
+        1,
+        &independent(&["referee", "target", "viewer", "witness", "other"]),
+    )
+    .await;
+    feed(
+        &mut world,
+        &[
+            vouch("r-t-1", "referee", "target", AT),
+            observe("r-t-2", "referee", "target", AT + 1),
+            Fact::Assess {
+                id: "r-t-3",
+                by: "referee",
+                about: "target",
+                meaning: AssessmentMeaning::InferredCapability,
+                direction: AssessmentDirection::Adverse,
+                at: AT + 2,
+            },
+            vouch("v-r", "viewer", "referee", AT + 3),
+            observe("v-t", "viewer", "target", AT + 4),
+            Fact::Outcome {
+                id: "o-r-t-2",
+                by: "witness",
+                about: "target",
+                assessed: "r-t-2",
+                at: AT + 5,
+            },
+            // A member's resolution: not a default verifier, no effect.
+            Fact::Resolve {
+                id: "res-other",
+                by: "other",
+                assessment: "r-t-2",
+                outcome: "o-r-t-2",
+                bearing: ResolutionBearing::Contradicts,
+                at: AT + 6,
+            },
+        ],
+    )
+    .await;
+    grants(&mut world, &["target"]).await;
+    let defaults = crate::trust_release::trust_defaults()
+        .unwrap()
+        .parameters
+        .set()
+        .clone();
+    let community = ask(&world, "target", None, NOW).await;
+    assert_eq!(
+        community.abstentions,
+        vec![TrustAbstention::NoPlatformAttestation]
+    );
+    assert_eq!(community.expected, None);
+    let personal = ask(&world, "target", Some("viewer"), NOW).await;
+    let now = personal.lineage.evaluated_at_unix_seconds.unwrap();
+    assert_eq!(now, evaluation_time(Some(2_592_000), NOW).1);
+    let members_only = |world: &World| {
+        Input::default()
+            .member(world, "referee", Control::Independent("control-referee"))
+            .member(world, "target", Control::Independent("control-target"))
+            .member(world, "viewer", Control::Independent("control-viewer"))
+            .atom(world, ("referee", "target"), "vouch", "r-t-1", AT)
+            .polar_atom(
+                world,
+                ("referee", "target"),
+                ("unfavourable", "vouch"),
+                "r-t-3",
+                AT + 2,
+            )
+            .atom(world, ("viewer", "referee"), "vouch", "v-r", AT + 3)
+            .atom(
+                world,
+                ("viewer", "target"),
+                "activity-attested",
+                "v-t",
+                AT + 4,
+            )
+    };
+    let expected = members_only(&world)
+        .atom(
+            &world,
+            ("referee", "target"),
+            "activity-attested",
+            "r-t-2",
+            AT + 1,
+        )
+        .run(
+            &world,
+            &defaults,
+            personal_seed(&world, "viewer"),
+            "target",
+            now,
+        );
+    assert_matches(&personal, &expected, "personal before the platform speaks");
+    assert!(personal.abstentions.is_empty(), "{personal:?}");
+
+    feed(
+        &mut world,
+        &[
+            observe("p-r", "platform", "referee", AT + 7),
+            observe("p-w", "platform", "witness", AT + 8),
+            observe("p-t", "platform", "target", AT + 10),
+            Fact::Resolve {
+                id: "res-r-t-2",
+                by: "platform",
+                assessment: "r-t-2",
+                outcome: "o-r-t-2",
+                bearing: ResolutionBearing::Corroborates,
+                at: AT + 9,
+            },
+        ],
+    )
+    .await;
+    let verified = |world: &World| {
+        members_only(world)
+            .member(world, "platform", Control::Platform)
+            .member(world, "witness", Control::Independent("control-witness"))
+            .atom(
+                world,
+                ("referee", "target"),
+                "outcome-verified",
+                "r-t-2",
+                AT + 1,
+            )
+            .atom(
+                world,
+                ("platform", "referee"),
+                "outcome-verified",
+                "p-r",
+                AT + 7,
+            )
+            .atom(
+                world,
+                ("platform", "witness"),
+                "outcome-verified",
+                "p-w",
+                AT + 8,
+            )
+            .atom(
+                world,
+                ("platform", "target"),
+                "outcome-verified",
+                "p-t",
+                AT + 10,
+            )
+            .judgement(world, "referee", "corroborated", "r-t-2")
+    };
+    let community = ask(&world, "target", None, NOW).await;
+    let expected = verified(&world).run(
+        &world,
+        &defaults,
+        community_seeds(&world, &[("platform", "platform")]),
+        "target",
+        now,
+    );
+    assert_matches(&community, &expected, "community under the defaults");
+    assert!(community.abstentions.is_empty(), "{community:?}");
+    let referees = &community.explanation.as_ref().unwrap().referees;
+    assert!(
+        referees
+            .iter()
+            .any(|referee| referee.member == platform.as_str())
+    );
+    assert!(
+        referees
+            .iter()
+            .any(|referee| referee.member == world.h("referee"))
+    );
+    assert_eq!(
+        community.lineage.parameter_source,
+        crate::trust_opinion::ParameterSource::Default
+    );
+    let personal = ask(&world, "target", Some("viewer"), NOW).await;
+    let expected = verified(&world).run(
+        &world,
+        &defaults,
+        personal_seed(&world, "viewer"),
+        "target",
+        now,
+    );
+    assert_matches(&personal, &expected, "personal after the platform speaks");
+    assert!(personal.abstentions.is_empty(), "{personal:?}");
 }

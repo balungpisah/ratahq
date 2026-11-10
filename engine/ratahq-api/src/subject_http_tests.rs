@@ -797,6 +797,19 @@ async fn only_the_applications_own_workload_issues_invitations_and_sees_the_secr
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
     assert_eq!(problem["code"], "membership-not-admitted");
     assert_eq!(shown_foreign, None);
+    // The application's platform handle is no membership: refused alike.
+    let platform = ratahq_contract::platform_handle(TENANT, APP);
+    let (status, shown_platform, problem) = issue_invitation(
+        &world.app,
+        &world.consumer,
+        &platform,
+        "platform-invite",
+        at,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+    assert_eq!(problem["code"], "membership-not-admitted");
+    assert_eq!(shown_platform, None);
     // Management cannot issue at all, even for its own application's membership.
     for handle in [&bob_handle, &carol_handle] {
         let (status, shown_management, problem) =

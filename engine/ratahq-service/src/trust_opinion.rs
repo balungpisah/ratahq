@@ -4,8 +4,8 @@
 //!
 //! # Cache
 //!
-//! One [`AreaGraph<Interval64>`] per (tenant, application, context, release content digest,
-//! decay bucket, tenant evidence journal head, the area's sources that are not currently
+//! One [`AreaGraph<Interval64>`] per (tenant, application, context, governance — the release
+//! content digest or the defaults' version id —, decay bucket, tenant evidence journal head, the area's sources that are not currently
 //! admitted), built once on the trust compute pool with single flight per key, held in a cache
 //! of a configured number of entries ([`DEFAULT_CACHED_AREAS`], least recently used evicted
 //! first). A build runs in its own task: a caller that goes away does not stop it, the result is
@@ -21,14 +21,14 @@
 //! never reads the records of a source that is not currently an admitted member of the
 //! application, and a member leaving or returning selects another graph.
 //!
-//! The decay bucket: when every decay of the release is disabled the bucket is constant and the
+//! The decay bucket: when every decay of the parameter set is disabled the bucket is constant and the
 //! graph is evaluated with no time cut (every admitted record counts; nothing ages). Otherwise
 //! serving time is quantised to the smallest configured `bucket_seconds` and the graph is
 //! evaluated at the last second of the current bucket (its exclusive end minus one second):
 //! ages, and therefore opinions, change at bucket boundaries, not continuously, while a record
 //! observed at any moment up to serving time counts as soon as the evidence journal head moves.
 //!
-//! The community view's chain run depends only on the graph and the release's anchors, so it
+//! The community view's chain run depends only on the graph and the anchors, so it
 //! is run once per entry and kept beside the graph as an engine [`ViewState`]; each new target
 //! costs only the last step. Finished community opinions are memoized in the entry too (at most
 //! [`MAX_MEMOIZED_COMMUNITY_OPINIONS`] per entry): a repeated community read is a lookup. A
@@ -76,7 +76,7 @@ pub const MAX_MEMOIZED_COMMUNITY_OPINIONS: usize = 1_024;
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TrustOpinionView {
-    /// Seeded at the release's governed anchors.
+    /// Seeded at the release's governed anchors, or at the platform handle under the defaults.
     Community,
     /// Seeded at the viewer alone.
     Personal,
@@ -112,11 +112,16 @@ pub enum TrustAbstention {
     TargetUnknown,
     ResourceBudgetExceeded,
     ArithmeticUnavailable,
-    /// No release is configured for this application and context, it is outside its effective
-    /// window, one of its anchors or verifiers is not an active member with an established
-    /// continuity entry, or one of these changed while the read was computed. Nothing is
-    /// computed with defaults.
+    /// A release IS configured for this application and context and cannot serve: it is
+    /// outside its effective window, one of its anchors or verifiers is not an active member
+    /// with an established continuity entry, or one of these changed while the read was
+    /// computed. A broken release is never replaced by the defaults.
     ReleaseUnavailable,
+    /// Community view under the defaults, and the platform handle has no outgoing referral
+    /// edge in the area: it never attested, first-hand and favourably (`outcome-verified`,
+    /// `activity-attested` or `vouch`), anything about another member, so the chain seeded at it
+    /// gives weight to nobody but the platform. Nothing is computed.
+    NoPlatformAttestation,
     /// A personal view's viewer holds no established continuity entry: whose budget the
     /// viewer's reports spend is unknown, so the view is not computed.
     ViewerControlUnknown,
@@ -135,9 +140,24 @@ impl From<Abstention> for TrustAbstention {
     }
 }
 
+/// Which parameter set an answer was computed under.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ParameterSource {
+    /// The built-in set [`crate::trust_release::TRUST_DEFAULTS_ID`]; no release is configured.
+    Default,
+    /// The configured release's set.
+    Release,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct TrustLineage {
     pub method_id: &'static str,
+    pub parameter_source: ParameterSource,
+    /// The built-in set's version id; present exactly when `parameter_source` is `default`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parameter_set_id: Option<&'static str>,
+    /// Present exactly when `parameter_source` is `release`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub release_digest: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -145,7 +165,7 @@ pub struct TrustLineage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evidence_journal_head: Option<u64>,
     /// The instant the graph was evaluated at — the last second of the current decay bucket;
-    /// absent when no decay is configured.
+    /// absent when the parameter set configures no decay.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evaluated_at_unix_seconds: Option<u64>,
 }
@@ -183,7 +203,7 @@ pub struct TrustExplanation {
     pub omitted: usize,
 }
 
-/// One served opinion. Decimal values are strings on the release's grid; every value an
+/// One served opinion. Decimal values are strings on the parameter set's grid; every value an
 /// abstention withholds is absent, never zero.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct TrustOpinionAnswer {
@@ -255,17 +275,19 @@ impl AnswerFrame {
         }
     }
 
-    /// The typed abstention for a release that cannot serve. Nothing else is said.
+    /// The typed abstention for a configured release that cannot serve. Nothing else is said.
     pub(crate) fn release_unavailable(
         &self,
-        release_digest: Option<String>,
+        release_digest: String,
         evidence_journal_head: Option<u64>,
     ) -> TrustOpinionAnswer {
         self.abstaining(
             TrustAbstention::ReleaseUnavailable,
             TrustLineage {
                 method_id: TRUST_OPINION_METHOD_ID,
-                release_digest,
+                parameter_source: ParameterSource::Release,
+                parameter_set_id: None,
+                release_digest: Some(release_digest),
                 parameter_digest: None,
                 evidence_journal_head,
                 evaluated_at_unix_seconds: None,
@@ -337,7 +359,7 @@ pub(crate) struct CachedArea {
     /// `None` when a resource ceiling stopped the build: every opinion then abstains with
     /// `resource-budget-exceeded`.
     graph: Option<AreaGraph<Interval64>>,
-    /// Run on the first community read; the anchors are fixed by the entry's release digest.
+    /// Run on the first community read; the anchors are fixed by the entry's governance key.
     community_view: std::sync::OnceLock<CommunityView>,
     community: Mutex<BTreeMap<(MembershipHandle, bool), Arc<ComputedOpinion>>>,
     #[cfg(test)]
@@ -412,6 +434,20 @@ pub(crate) fn build_area(
 }
 
 impl CachedArea {
+    /// True when the graph was built and `anchor` has no outgoing referral edge in it (or is
+    /// not in it): a community chain seeded at `anchor` alone reaches nobody else.
+    pub(crate) fn anchor_row_empty(&self, anchor: &MembershipHandle) -> bool {
+        let Some(graph) = &self.graph else {
+            return false;
+        };
+        let Ok(id) = engine_member_id(anchor) else {
+            return false;
+        };
+        graph
+            .member_index(&id)
+            .is_none_or(|index| graph.chain().row(index).0.is_empty())
+    }
+
     /// Community chain runs this entry has performed.
     #[cfg(test)]
     pub(crate) fn community_runs(&self) -> u64 {
@@ -735,20 +771,21 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The part of the cache key one release serves; its entries differ by position (decay bucket,
-/// journal head) and by the excluded sources.
+/// The part of the cache key one governance serves; its entries differ by position (decay
+/// bucket, journal head) and by the excluded sources.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct AreaScope {
     pub tenant: TenantId,
     pub application: ApplicationId,
     pub context: ContextId,
-    pub release_digest: String,
+    /// [`crate::trust_release::TrustGovernance::key`]: the release digest or the defaults' id.
+    pub governance: String,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct AreaKey {
     pub scope: AreaScope,
-    /// The decay bucket start; `None` when the release configures no decay.
+    /// The decay bucket start; `None` when the parameter set configures no decay.
     pub bucket: Option<u64>,
     pub journal_head: u64,
     /// The area's sources that are not currently admitted members, sorted.

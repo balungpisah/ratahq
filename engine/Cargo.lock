@@ -1853,6 +1853,7 @@ name = "ratahq-contract"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "ratahq-canonical",
  "ratahq-identifiers",
  "serde",
  "serde_json",

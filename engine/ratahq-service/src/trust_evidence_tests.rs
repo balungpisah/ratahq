@@ -70,6 +70,7 @@ fn map_full(
         &AreaSelection {
             application: &ApplicationId::new(APP).unwrap(),
             context: &ContextId::new(CONTEXT).unwrap(),
+            platform: &platform(),
             anchors: anchors.iter().collect(),
             verifiers: verifiers.iter().collect(),
             excluded_sources: &excluded,
@@ -827,4 +828,169 @@ fn anchors_and_verifiers_must_all_be_established() {
     assert!(has_established_entry(Some(&roster), &handle(1)));
     assert!(!has_established_entry(Some(&roster), &handle(2)));
     assert!(!has_established_entry(None, &handle(1)));
+}
+
+// The platform handle (module docs; design §4).
+
+fn by_platform(record: PersistedRecord) -> PersistedRecord {
+    let mut record = record;
+    let envelope = match &mut record {
+        PersistedRecord::Assessment { wire } => &mut wire.content.envelope,
+        PersistedRecord::Outcome { wire } => &mut wire.content.envelope,
+        PersistedRecord::Resolution { wire } => &mut wire.content.envelope,
+        PersistedRecord::Event { wire } => &mut wire.content.envelope,
+        PersistedRecord::PortableClaim { wire } => &mut wire.content.envelope,
+        PersistedRecord::SafetyReport { wire } => &mut wire.content.envelope,
+        PersistedRecord::BoundaryAction { wire } => &mut wire.content.envelope,
+    };
+    envelope.actor_handle = platform();
+    record
+}
+
+fn platform_observation(id: &str, subject: u8, direction: AssessmentDirection) -> PersistedRecord {
+    assessment_in(
+        APP,
+        CONTEXT,
+        Assessed {
+            id,
+            actor: platform(),
+            subject: handle(subject),
+            meaning: AssessmentMeaning::Observation,
+            direction,
+            fact: &format!("fact-{id}"),
+            occurred_at: 900,
+        },
+    )
+}
+
+#[test]
+fn a_platform_observation_is_outcome_verified_without_a_resolution_or_judgement() {
+    let area = map(&[active(platform_observation(
+        "p1",
+        2,
+        AssessmentDirection::Favorable,
+    ))]);
+    let atom = only_atom(&area);
+    assert_eq!(atom.source, engine_member_id(&platform()).unwrap());
+    assert_eq!(atom.target, id(2));
+    assert_eq!(atom.class, EvidenceClass::OutcomeVerified);
+    assert!(area.evidence.judgements.is_empty());
+    assert_eq!(area.exclusions.source_not_admitted, 0);
+}
+
+#[test]
+fn the_platform_is_an_independent_member_with_its_own_budget_key_outside_the_roster() {
+    // No roster at all: every member is of unknown control except the platform.
+    let area = map_with(
+        &[active(platform_observation(
+            "p1",
+            2,
+            AssessmentDirection::Favorable,
+        ))],
+        None,
+        &[],
+    );
+    let platform_member = area.member(&platform()).unwrap();
+    assert_eq!(platform_member.budget_class, MemberControl::Independent);
+    let expected_key = format!(
+        "p-{}",
+        ratahq_canonical::sha256_hex(&ratahq_canonical::signing_message(
+            "ratahq-trust-platform-budget/1",
+            [APP]
+        ))
+    );
+    assert_eq!(platform_member.budget_key.as_str(), expected_key);
+    assert_eq!(
+        area.member(&handle(2)).unwrap().budget_class,
+        MemberControl::Unknown
+    );
+    // Its budget key is never a roster group's, so it never shares control with a member.
+    let area = map(&[
+        active(platform_observation(
+            "p1",
+            2,
+            AssessmentDirection::Favorable,
+        )),
+        active(observation("a1", 1, 2, AssessmentDirection::Favorable, 900)),
+    ]);
+    let keys: BTreeSet<&str> = area
+        .evidence
+        .members
+        .iter()
+        .map(|member| member.budget_key.as_str())
+        .collect();
+    assert_eq!(keys.len(), area.evidence.members.len());
+}
+
+#[test]
+fn a_record_about_the_platform_is_never_an_input() {
+    let area = map(&[active(assessment_in(
+        APP,
+        CONTEXT,
+        Assessed {
+            id: "about-platform",
+            actor: handle(1),
+            subject: platform(),
+            meaning: AssessmentMeaning::InferredCapability,
+            direction: AssessmentDirection::Favorable,
+            fact: "fact-about-platform",
+            occurred_at: 900,
+        },
+    ))]);
+    assert!(area.evidence.atoms.is_empty());
+    assert_eq!(area.exclusions.platform_as_subject, 1);
+    assert!(area.member(&platform()).is_none());
+}
+
+#[test]
+fn the_platform_as_verifier_counts_its_resolution_of_a_members_observation() {
+    let resolved = |resolver: PersistedRecord| {
+        let records = [
+            active(observation("a1", 1, 2, AssessmentDirection::Favorable, 900)),
+            active(by_platform(outcome("o1", 3, 2, Some("a1"), 950))),
+            active(resolver),
+        ];
+        let platform = platform();
+        map_area(
+            &records,
+            Some(&established(&[1, 2, 3])),
+            &AreaSelection {
+                application: &ApplicationId::new(APP).unwrap(),
+                context: &ContextId::new(CONTEXT).unwrap(),
+                platform: &platform,
+                anchors: vec![&platform],
+                verifiers: BTreeSet::from([&platform]),
+                excluded_sources: &BTreeSet::new(),
+                cutoff: CUTOFF,
+            },
+        )
+        .unwrap()
+    };
+    let area = resolved(by_platform(resolution(
+        "r1",
+        4,
+        "a1",
+        "o1",
+        ResolutionBearing::Corroborates,
+        960,
+    )));
+    assert_eq!(only_atom(&area).class, EvidenceClass::OutcomeVerified);
+    assert_eq!(area.evidence.judgements.len(), 1);
+    assert_eq!(area.evidence.judgements[0].assessor, id(1));
+
+    // A member's resolution is not the platform's: under the defaults it does not count.
+    let area = resolved(resolution(
+        "r1",
+        4,
+        "a1",
+        "o1",
+        ResolutionBearing::Corroborates,
+        960,
+    ));
+    assert_unverified(&area, "a member is not a default verifier");
+    assert_eq!(area.exclusions.resolution_not_by_verifier, 1);
+    assert!(
+        area.member(&platform()).is_some(),
+        "the anchor is a member even without evidence"
+    );
 }

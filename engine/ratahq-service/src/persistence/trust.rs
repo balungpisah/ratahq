@@ -16,9 +16,11 @@ use crate::{
         AreaSelection, all_established, area_sources, has_established_entry, map_area,
     },
     trust_opinion::{
-        AreaKey, AreaScope, CachedArea, TRUST_OPINION_METHOD_ID, TrustAbstention, TrustLineage,
-        TrustOpinionAnswer, TrustOpinionRequest, ViewRequest, build_area, evaluation_time, opinion,
+        AreaKey, AreaScope, CachedArea, ParameterSource, TRUST_OPINION_METHOD_ID, TrustAbstention,
+        TrustLineage, TrustOpinionAnswer, TrustOpinionRequest, ViewRequest, build_area,
+        evaluation_time, opinion,
     },
+    trust_release::TRUST_DEFAULTS_ID,
 };
 
 /// An authorized trust-opinion read bound to this instance.
@@ -60,8 +62,8 @@ impl<S: Store> ReadAuthority<S> {
     }
 
     /// Reauthorize with a freshly sampled trusted time, then release the computed answer. A
-    /// release that stopped serving since preparation — its window, an anchor's or verifier's
-    /// admission, or the decay bucket moved — answers `release-unavailable`.
+    /// configured release that stopped serving since preparation — its window, an anchor's or
+    /// verifier's admission, or the decay bucket moved — answers `release-unavailable`.
     pub fn finalize_trust_opinion(
         &self,
         fetched: FetchedTrustOpinion<S>,
@@ -102,8 +104,9 @@ fn compute_refused(error: ratahq_store::StoreError) -> ServiceError {
 }
 
 impl<S: Store + Clone> PreparedTrustOpinion<S> {
-    /// Open the tenant's authenticated cut, check the anchors' and verifiers' continuity, take
-    /// or build the area graph, and run the view. Failures stay opaque until finalize.
+    /// Open the tenant's authenticated cut, check a release's anchors' and verifiers'
+    /// continuity, take or build the area graph, and run the view. Failures stay opaque until
+    /// finalize.
     pub async fn fetch(self) -> FetchedTrustOpinion<S> {
         let outcome = answer(&*self.store, &self.plan, &self.core).await;
         FetchedTrustOpinion {
@@ -126,7 +129,7 @@ async fn answer<S: Store>(
         TrustServing::Available(available) => available,
     };
     let parts = &available.parts;
-    let release = Arc::clone(&parts.release);
+    let governance = Arc::clone(&parts.governance);
     let governor = Arc::clone(&available.governor);
     let cut = parts
         .areas
@@ -148,21 +151,31 @@ async fn answer<S: Store>(
             })
         })
         .await?;
-    let content = &release.release.content;
     let head = cut.tenant_evidence_revision;
     let roster = cut.roster.as_ref();
-    if !all_established(roster, &content.anchor_handles())
-        || !all_established(roster, &content.verifier_handles())
-    {
-        return Ok(
-            frame.release_unavailable(Some(release.release.content_digest.clone()), Some(head))
-        );
+    if let Some(release) = governance.release() {
+        let content = &release.release.content;
+        if !all_established(roster, &content.anchor_handles())
+            || !all_established(roster, &content.verifier_handles())
+        {
+            return Ok(
+                frame.release_unavailable(release.release.content_digest.clone(), Some(head))
+            );
+        }
     }
-    let (bucket, now) = evaluation_time(release.decay_bucket_seconds, plan.prepared_at);
+    let (bucket, now) = evaluation_time(governance.decay_bucket_seconds(), plan.prepared_at);
+    let (parameter_source, parameter_set_id) = match governance.release() {
+        Some(_) => (ParameterSource::Release, None),
+        None => (ParameterSource::Default, Some(TRUST_DEFAULTS_ID)),
+    };
     let lineage = TrustLineage {
         method_id: TRUST_OPINION_METHOD_ID,
-        release_digest: Some(release.release.content_digest.clone()),
-        parameter_digest: Some(release.parameter_digest.clone()),
+        parameter_source,
+        parameter_set_id,
+        release_digest: governance
+            .release()
+            .map(|release| release.release.content_digest.clone()),
+        parameter_digest: Some(governance.parameter_digest().to_owned()),
         evidence_journal_head: Some(head),
         evaluated_at_unix_seconds: bucket.map(|_| now),
     };
@@ -175,14 +188,14 @@ async fn answer<S: Store>(
     let sources_scope = (
         parts.tenant.clone(),
         parts.application.clone(),
-        content.context_id.clone(),
+        parts.context.clone(),
     );
     let sources = match parts.areas.sources(&sources_scope, head) {
         Some(sources) => sources,
         None => {
             let cut = Arc::clone(&cut);
             let application = parts.application.clone();
-            let context = content.context_id.clone();
+            let context = parts.context.clone();
             let sources = Arc::new(
                 compute_trust(move || area_sources(&cut.records, &application, &context))
                     .await
@@ -194,15 +207,20 @@ async fn answer<S: Store>(
             sources
         }
     };
+    // The platform handle is admitted for its own application by recomputation, never by an
+    // identity lookup (`docs/plans/2026-11-10-platform-trust-api.md` §4).
     let excluded_sources: Vec<MembershipHandle> = {
         let core = core.clone();
         let workload = plan.workload.clone();
+        let platform = parts.platform.clone();
         compute_trust(move || {
             sources
                 .iter()
                 .filter(|source| {
-                    core.admit_membership_subject(&workload, source.as_str())
-                        .is_err()
+                    **source != platform
+                        && core
+                            .admit_membership_subject(&workload, source.as_str())
+                            .is_err()
                 })
                 .cloned()
                 .collect()
@@ -215,8 +233,8 @@ async fn answer<S: Store>(
         scope: AreaScope {
             tenant: parts.tenant.clone(),
             application: parts.application.clone(),
-            context: content.context_id.clone(),
-            release_digest: release.release.content_digest.clone(),
+            context: parts.context.clone(),
+            governance: governance.key().to_owned(),
         },
         bucket,
         journal_head: head,
@@ -226,11 +244,12 @@ async fn answer<S: Store>(
         .areas
         .get_or_build(key, || {
             let cut = Arc::clone(&cut);
-            let release = Arc::clone(&release);
+            let governance = Arc::clone(&governance);
             let application = parts.application.clone();
+            let context = parts.context.clone();
+            let platform = parts.platform.clone();
             async move {
                 let built = compute_trust(move || {
-                    let content = &release.release.content;
                     let excluded: BTreeSet<MembershipHandle> =
                         excluded_sources.into_iter().collect();
                     let mapped = map_area(
@@ -238,14 +257,15 @@ async fn answer<S: Store>(
                         cut.roster.as_ref(),
                         &AreaSelection {
                             application: &application,
-                            context: &content.context_id,
-                            anchors: content.anchor_handles(),
-                            verifiers: content.verifier_handles().into_iter().collect(),
+                            context: &context,
+                            platform: &platform,
+                            anchors: governance.anchor_handles(),
+                            verifiers: governance.verifier_handles().into_iter().collect(),
                             excluded_sources: &excluded,
                             cutoff: now,
                         },
                     )?;
-                    build_area(mapped, &release.parameters, now)
+                    build_area(mapped, governance.parameters(), now)
                 })
                 .await
                 .map_err(compute_refused)??;
@@ -253,19 +273,25 @@ async fn answer<S: Store>(
             }
         })
         .await?;
+    if governance.release().is_none()
+        && frame.viewer.is_none()
+        && area.anchor_row_empty(&parts.platform)
+    {
+        return Ok(frame.abstaining(TrustAbstention::NoPlatformAttestation, lineage));
+    }
     let disputed = area.mapped.exclusions.disputed_about(&frame.subject);
     let computed = {
         let area: Arc<CachedArea> = Arc::clone(&area);
-        let release = Arc::clone(&release);
+        let governance = Arc::clone(&governance);
         let target = frame.subject.clone();
         let viewer = frame.viewer.clone();
         let explain = frame.explain;
         compute_trust(move || {
             let view = match &viewer {
                 Some(viewer) => ViewRequest::Personal(viewer),
-                None => ViewRequest::Community(&release.release.content.anchors),
+                None => ViewRequest::Community(governance.anchors()),
             };
-            opinion(&area, &release.parameters, now, &target, view, explain)
+            opinion(&area, governance.parameters(), now, &target, view, explain)
         })
         .await
         .map_err(compute_refused)??

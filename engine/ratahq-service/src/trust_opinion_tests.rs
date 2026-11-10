@@ -962,6 +962,7 @@ async fn members_without_evidence_get_the_engine_abstentions_and_no_numbers() {
     assert_eq!(answer.disputed_excluded, Some(0));
 }
 
+/// `release-unavailable` means only "a release is configured for this scope and cannot serve".
 #[tokio::test]
 async fn release_unavailable_is_one_typed_answer_for_every_cause() {
     let base = || async {
@@ -982,11 +983,10 @@ async fn release_unavailable_is_one_typed_answer_for_every_cause() {
         assert_eq!(answer.contributing_referees, None);
         assert_eq!(answer.disputed_excluded, None);
         assert_eq!(answer.explanation, None);
+        assert_eq!(answer.lineage.parameter_source, ParameterSource::Release);
+        assert_eq!(answer.lineage.parameter_set_id, None);
         assert_eq!(answer.lineage.release_digest.as_deref(), digest);
     };
-
-    let none = restart(base().await, Vec::new()).await;
-    assert_unavailable(read(&none, community(&none)).await.unwrap(), None);
 
     let fixture = base().await;
     let expired = release(&fixture, (NOW - 1_000, NOW));
@@ -1040,14 +1040,6 @@ async fn release_unavailable_is_one_typed_answer_for_every_cause() {
         read(&fixture, community(&fixture)).await.unwrap(),
         Some(&digest),
     );
-
-    // A release of another context does not serve this one.
-    let fixture = base().await;
-    let mut other_context = release(&fixture, WINDOW).content;
-    other_context.context_id = ContextId::new("context-2").unwrap();
-    let other_context = sign_release(other_context, &governor());
-    let fixture = restart(fixture, vec![other_context]).await;
-    assert_unavailable(read(&fixture, community(&fixture)).await.unwrap(), None);
 }
 
 #[tokio::test]
@@ -1232,7 +1224,7 @@ fn key_for(head: u64, release: &str, bucket: Option<u64>) -> AreaKey {
             tenant: tenant(),
             application: ApplicationId::new(CONSUMER_APPLICATION).unwrap(),
             context: ContextId::new(CONTEXT).unwrap(),
-            release_digest: release.to_owned(),
+            governance: release.to_owned(),
         },
         bucket,
         journal_head: head,
@@ -1247,6 +1239,10 @@ fn empty_area() -> Arc<CachedArea> {
         &crate::trust_evidence::AreaSelection {
             application: &ApplicationId::new(CONSUMER_APPLICATION).unwrap(),
             context: &ContextId::new(CONTEXT).unwrap(),
+            platform: &platform_handle_of(
+                &tenant(),
+                &ApplicationId::new(CONSUMER_APPLICATION).unwrap(),
+            ),
             anchors: Vec::new(),
             verifiers: BTreeSet::new(),
             excluded_sources: &BTreeSet::new(),
@@ -1907,3 +1903,484 @@ async fn the_cache_bound_is_configurable_and_checked_at_start() {
 
 #[path = "trust_opinion_scenario_tests.rs"]
 mod scenarios;
+
+// Zero configuration (`docs/plans/2026-11-10-platform-trust-api.md` §4): no release, the
+// built-in defaults, the platform handle as the one anchor and verifier.
+
+fn platform() -> String {
+    platform_handle_of(
+        &tenant(),
+        &ApplicationId::new(CONSUMER_APPLICATION).unwrap(),
+    )
+    .as_str()
+    .to_owned()
+}
+
+async fn try_submit(
+    fixture: &Fixture,
+    request: EvidenceRecordRequest,
+) -> Result<crate::EvidenceRecordReceipt, ServiceError> {
+    let header = crate::evidence_persistence::PersistedRecord::from(request.record.clone())
+        .envelope()
+        .idempotency_key
+        .as_str()
+        .to_owned();
+    fixture
+        .service
+        .read_authority()
+        .prepare_evidence_record(&fixture.consumer, &header, request, NOW)?
+        .submit(fixture.service.read_authority_handle())
+        .await
+}
+
+fn refusal<T: std::fmt::Debug>(result: Result<T, ServiceError>) -> &'static str {
+    match result {
+        Err(ServiceError::ConsumerRefused { code, .. }) => code,
+        other => panic!("expected a typed refusal, got {other:?}"),
+    }
+}
+
+/// The worked vector, the anchor's own observation of the target and the target's grant,
+/// served with no release and no restart. Under the defaults the worked vector alone stays
+/// below the publication floor for a viewer two hops away (`insufficient-evidence`); the
+/// direct observation makes the personal view publish.
+async fn unconfigured() -> Fixture {
+    let mut fixture = provisioned().await;
+    for record in worked_vector(&fixture.members) {
+        submit(&fixture, record).await;
+    }
+    submit(
+        &fixture,
+        assessment(
+            "a-t-direct",
+            &fixture.members.anchor,
+            &fixture.members.target,
+            AssessmentMeaning::Observation,
+            AssessmentDirection::Favorable,
+            NOW - 400,
+        ),
+    )
+    .await;
+    register_grant(&mut fixture, GRANT_PERIOD).await;
+    fixture
+}
+
+fn assert_default_lineage(answer: &TrustOpinionAnswer) {
+    let lineage = &answer.lineage;
+    assert_eq!(lineage.parameter_source, ParameterSource::Default);
+    assert_eq!(lineage.parameter_set_id, Some("ratahq-trust-defaults/1"));
+    assert_eq!(lineage.release_digest, None);
+    assert_eq!(
+        lineage.parameter_digest.as_deref(),
+        Some(
+            crate::trust_release::trust_defaults()
+                .unwrap()
+                .parameter_digest
+                .as_str()
+        )
+    );
+    assert_eq!(
+        lineage.evaluated_at_unix_seconds,
+        Some(evaluation_time(Some(2_592_000), NOW).1),
+        "the defaults age evidence in 30-day buckets"
+    );
+}
+
+fn personal_from_anchor(fixture: &Fixture) -> TrustOpinionRequest {
+    request(
+        fixture,
+        TrustOpinionView::Personal,
+        Some(&fixture.members.anchor),
+    )
+}
+
+#[tokio::test]
+async fn without_a_release_the_defaults_serve_every_context_of_the_evidence() {
+    let fixture = unconfigured().await;
+    let personal = read(&fixture, personal_from_anchor(&fixture))
+        .await
+        .unwrap();
+    assert!(personal.abstentions.is_empty(), "{personal:?}");
+    assert!(personal.expected.is_some() && personal.band.is_some());
+    assert_default_lineage(&personal);
+
+    // A context nobody declared and no evidence names is served too, not refused.
+    let mut elsewhere = personal_from_anchor(&fixture);
+    elsewhere.context_id = ContextId::new("context-undeclared").unwrap();
+    let answer = read(&fixture, elsewhere).await.unwrap();
+    assert!(
+        answer.abstentions.contains(&TrustAbstention::NoEvidence),
+        "{answer:?}"
+    );
+    assert_eq!(answer.expected, None);
+    assert_default_lineage(&answer);
+}
+
+#[tokio::test]
+async fn a_release_overrides_the_defaults_for_its_own_context_only() {
+    let fixture = unconfigured().await;
+    let mut other_context = release(&fixture, WINDOW).content;
+    other_context.context_id = ContextId::new("context-2").unwrap();
+    let other_context = sign_release(other_context, &governor());
+    let fixture = restart(fixture, vec![other_context]).await;
+    let answer = read(&fixture, personal_from_anchor(&fixture))
+        .await
+        .unwrap();
+    assert_default_lineage(&answer);
+
+    let current = release(&fixture, WINDOW);
+    let fixture = restart(fixture, vec![current.clone()]).await;
+    let answer = read(&fixture, community(&fixture)).await.unwrap();
+    assert!(answer.abstentions.is_empty(), "{answer:?}");
+    assert_eq!(answer.lineage.parameter_source, ParameterSource::Release);
+    assert_eq!(answer.lineage.parameter_set_id, None);
+    assert_eq!(
+        answer.lineage.release_digest.as_deref(),
+        Some(current.content_digest.as_str())
+    );
+}
+
+/// `no-platform-attestation` holds exactly while the platform handle has no outgoing referral
+/// edge: unfavourable and interaction evidence by the platform create none; a favourable
+/// first-hand report does. The personal view answers throughout.
+#[tokio::test]
+async fn no_platform_attestation_holds_exactly_while_the_platform_row_is_empty() {
+    let fixture = unconfigured().await;
+    let assert_abstains = |answer: TrustOpinionAnswer| {
+        assert_eq!(
+            answer.abstentions,
+            vec![TrustAbstention::NoPlatformAttestation]
+        );
+        for value in [
+            &answer.favourable,
+            &answer.unfavourable,
+            &answer.evidence,
+            &answer.expected,
+            &answer.lower_bound,
+            &answer.uncertainty,
+        ] {
+            assert_eq!(value, &None);
+        }
+        assert_eq!(answer.band, None);
+        assert_eq!(answer.contributing_referees, None);
+        assert_eq!(answer.disputed_excluded, None);
+        assert_eq!(answer.explanation, None);
+        assert_default_lineage(&answer);
+    };
+    let platform = platform();
+    assert_abstains(read(&fixture, community(&fixture)).await.unwrap());
+
+    submit(
+        &fixture,
+        assessment(
+            "p-t-adverse",
+            &platform,
+            &fixture.members.target,
+            AssessmentMeaning::Observation,
+            AssessmentDirection::Adverse,
+            NOW - 50,
+        ),
+    )
+    .await;
+    submit(
+        &fixture,
+        event("p-r-event", &platform, &fixture.members.referee, NOW - 40),
+    )
+    .await;
+    assert_abstains(read(&fixture, community(&fixture)).await.unwrap());
+    let personal = read(&fixture, personal_from_anchor(&fixture))
+        .await
+        .unwrap();
+    assert!(personal.expected.is_some(), "{personal:?}");
+
+    submit(
+        &fixture,
+        assessment(
+            "p-r-order",
+            &platform,
+            &fixture.members.referee,
+            AssessmentMeaning::Observation,
+            AssessmentDirection::Favorable,
+            NOW - 30,
+        ),
+    )
+    .await;
+    let answer = read(&fixture, community(&fixture)).await.unwrap();
+    assert!(
+        !answer
+            .abstentions
+            .contains(&TrustAbstention::NoPlatformAttestation),
+        "{answer:?}"
+    );
+    assert!(answer.expected.is_some(), "{answer:?}");
+    assert_default_lineage(&answer);
+    let explanation = answer.explanation.unwrap();
+    assert!(
+        explanation
+            .referees
+            .iter()
+            .any(|referee| referee.member == platform),
+        "the platform's own adverse report about the target counts"
+    );
+    for referee in &explanation.referees {
+        if let Some(path) = &referee.path {
+            assert_eq!(
+                path.members[0], platform,
+                "every path starts at the platform"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_platform_handle_is_never_a_target_or_a_viewer() {
+    let fixture = unconfigured().await;
+    let mut as_target = community(&fixture);
+    as_target.subject = platform();
+    assert_eq!(
+        code(read(&fixture, as_target).await),
+        "membership-not-admitted"
+    );
+    let as_viewer = request(&fixture, TrustOpinionView::Personal, Some(&platform()));
+    assert_eq!(
+        code(read(&fixture, as_viewer).await),
+        "membership-not-admitted"
+    );
+}
+
+fn boundary_action(id: &str, actor: &str, target: &str) -> EvidenceRecordRequest {
+    let mut envelope = envelope(actor, &key(id), NOW - 20);
+    envelope.visibility = VisibilityDefault::Personal;
+    envelope.portability = PortabilityDefault::Personal;
+    let content = BoundaryActionContent {
+        boundary_action_id: BoundaryActionId::new(local(id)).unwrap(),
+        envelope,
+        target_handle: MembershipHandle::new(target).unwrap(),
+        action: BoundaryActionKind::Block,
+    };
+    let (signature_sha256, content_digest, signature_hex) = sign(&content);
+    submission(
+        SubmittedEvidenceRecord::BoundaryAction {
+            wire: BoundaryActionWire {
+                schema_version: BOUNDARY_ACTION_SCHEMA.to_owned(),
+                content,
+                signature_sha256,
+                content_digest,
+            },
+        },
+        signature_hex,
+    )
+}
+
+fn safety_report(
+    id: &str,
+    actor: &str,
+    subject: &str,
+    corroborator: &str,
+) -> EvidenceRecordRequest {
+    let mut envelope = envelope(actor, &key(id), NOW - 20);
+    envelope.visibility = VisibilityDefault::RestrictedSafety;
+    envelope.portability = PortabilityDefault::RestrictedSafety;
+    let content = SafetyReportContent {
+        safety_report_id: SafetyReportId::new(local(id)).unwrap(),
+        envelope,
+        subject_handle: MembershipHandle::new(subject).unwrap(),
+        justification: "reported conduct".to_owned(),
+        corroborations: vec![CorroborationRef {
+            source_handle: MembershipHandle::new(corroborator).unwrap(),
+            evidence_sha256: digest(b"corroborating evidence"),
+        }],
+    };
+    let (signature_sha256, content_digest, signature_hex) = sign(&content);
+    submission(
+        SubmittedEvidenceRecord::SafetyReport {
+            wire: SafetyReportWire {
+                schema_version: SAFETY_REPORT_SCHEMA.to_owned(),
+                content,
+                signature_sha256,
+                content_digest,
+            },
+        },
+        signature_hex,
+    )
+}
+
+#[tokio::test]
+async fn the_platform_handle_is_admitted_only_as_its_own_applications_actor() {
+    let fixture = provisioned().await;
+    let members = &fixture.members;
+    let platform = platform();
+    let observation = |id: &str, actor: &str, subject: &str| {
+        assessment(
+            id,
+            actor,
+            subject,
+            AssessmentMeaning::Observation,
+            AssessmentDirection::Favorable,
+            NOW - 20,
+        )
+    };
+    try_submit(
+        &fixture,
+        observation("p-as-actor", &platform, &members.referee),
+    )
+    .await
+    .unwrap();
+    try_submit(
+        &fixture,
+        boundary_action("p-blocks", &platform, &members.target),
+    )
+    .await
+    .unwrap();
+
+    let foreign_platform =
+        platform_handle_of(&tenant(), &ApplicationId::new(FOREIGN_APPLICATION).unwrap());
+    let unknown = "0".repeat(31) + "9";
+    for (label, refused) in [
+        (
+            "subject",
+            observation("p-as-subject", &members.referee, &platform),
+        ),
+        (
+            "boundary target",
+            boundary_action("p-blocked", &members.referee, &platform),
+        ),
+        (
+            "corroboration source",
+            safety_report(
+                "p-corroborates",
+                &members.referee,
+                &members.target,
+                &platform,
+            ),
+        ),
+        (
+            "another application's platform handle as actor",
+            observation(
+                "foreign-platform",
+                foreign_platform.as_str(),
+                &members.referee,
+            ),
+        ),
+    ] {
+        assert_eq!(
+            refusal(try_submit(&fixture, refused).await),
+            "membership-not-admitted",
+            "{label}"
+        );
+    }
+    // The same refusal as a handle that is no member at all.
+    assert_eq!(
+        refusal(
+            try_submit(
+                &fixture,
+                observation("unknown-subject", &members.referee, &unknown)
+            )
+            .await
+        ),
+        "membership-not-admitted"
+    );
+}
+
+/// The platform may record an outcome and the resolution that names it (design §4); it never
+/// resolves an assessment it authored. The ledger rebuilds what it admitted.
+#[tokio::test]
+async fn the_platform_resolves_its_own_outcome_never_its_own_assessment_and_rebuilds() {
+    let mut fixture = provisioned().await;
+    let members = &fixture.members;
+    let platform = platform();
+    for record in [
+        assessment(
+            "r-t-obs",
+            &members.referee,
+            &members.target,
+            AssessmentMeaning::Observation,
+            AssessmentDirection::Favorable,
+            NOW - 60,
+        ),
+        outcome("o-r-t-obs", &platform, &members.target, "r-t-obs", NOW - 50),
+        resolution(
+            "res-r-t-obs",
+            &platform,
+            "r-t-obs",
+            "o-r-t-obs",
+            ResolutionBearing::Corroborates,
+            NOW - 40,
+        ),
+        assessment(
+            "p-r-obs",
+            &platform,
+            &members.referee,
+            AssessmentMeaning::Observation,
+            AssessmentDirection::Favorable,
+            NOW - 60,
+        ),
+        outcome(
+            "o-p-r-obs",
+            &members.target,
+            &members.referee,
+            "p-r-obs",
+            NOW - 50,
+        ),
+        assessment(
+            "p-t-obs",
+            &platform,
+            &members.target,
+            AssessmentMeaning::Observation,
+            AssessmentDirection::Favorable,
+            NOW - 60,
+        ),
+    ] {
+        try_submit(&fixture, record).await.unwrap();
+    }
+    assert_eq!(
+        refusal(
+            try_submit(
+                &fixture,
+                resolution(
+                    "res-p-r-obs",
+                    &platform,
+                    "p-r-obs",
+                    "o-p-r-obs",
+                    ResolutionBearing::Corroborates,
+                    NOW - 40,
+                ),
+            )
+            .await
+        ),
+        "evidence-transition-forbidden"
+    );
+    register_grant(&mut fixture, GRANT_PERIOD).await;
+    let before = read(&fixture, community(&fixture)).await.unwrap();
+    assert!(before.expected.is_some(), "{before:?}");
+    let explanation = before.explanation.as_ref().unwrap();
+    let referee = explanation
+        .referees
+        .iter()
+        .find(|referee| referee.member == fixture.members.referee)
+        .unwrap();
+    assert_eq!(
+        referee.evidence[0].class,
+        ratahq_engine::trust::signal::EvidenceClass::OutcomeVerified,
+        "the platform's resolution verified the referee's observation"
+    );
+
+    // A new instance rebuilds the tenant's ledger from the store, platform entries included.
+    let fixture = restart(fixture, Vec::new()).await;
+    let after = read(&fixture, community(&fixture)).await.unwrap();
+    assert_eq!(after, before);
+    let again = try_submit(
+        &fixture,
+        resolution(
+            "res-r-t-obs",
+            &platform,
+            "r-t-obs",
+            "o-r-t-obs",
+            ResolutionBearing::Corroborates,
+            NOW - 40,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(again.outcome, DeliveryOutcome::DuplicateDelivery);
+}

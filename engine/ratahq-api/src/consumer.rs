@@ -186,7 +186,7 @@ use crate::{
         EvidenceRecordResponse, EvidenceTransitionResponse, IdentityAdjudicationRequest,
         ManagementOnboardingRequest, NarrowOwnerPresentationGrantRequest,
         OpenResolutionCaseRequest, OwnerPresentationGrantInspectQuery, PassportProjectionQuery,
-        ProposalDecisionRequest, ProposeMergeRequest, ProposeSplitRequest,
+        PlatformHandleResponse, ProposalDecisionRequest, ProposeMergeRequest, ProposeSplitRequest,
         RegisterOwnerPresentationGrantRequest, RegisterProviderRouteRequest,
         RegistrationDecisionRequest, RegistrationFilingRequest, RegistrationListQuery,
         RegistrationStatusChallengeRequest, RegistrationStatusChallengeResponse,
@@ -917,6 +917,8 @@ fn build_consumer_router<S: Store + Clone + 'static>(
         // Platform evidence intake: workload-authenticated writes into the tenant's evidence
         // ledger. Ordinary write admission; no service writer lock.
         .route("/evidence/records", post(submit_evidence_record::<S>))
+        // The calling application's platform handle: a pure derivation, a read.
+        .route("/evidence/platform-handle", get(get_platform_handle::<S>))
         .route(
             "/evidence/transitions",
             post(submit_evidence_transition::<S>),
@@ -1542,6 +1544,16 @@ async fn submit_lifecycle_event<S: Store + 'static>(
         .await
 }
 
+async fn get_platform_handle<S: Store>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+) -> Result<Json<PlatformHandleResponse>, ApiError> {
+    let (read, now) = state.read_for_authorized_now()?;
+    read.platform_handle(token.expose_to_service(), now)
+        .map(|result| Json(PlatformHandleResponse { result }))
+        .map_err(map_protected_error)
+}
+
 async fn submit_evidence_record<S: Store + 'static>(
     State(state): State<ConsumerAppState<S>>,
     axum::Extension(admission): axum::Extension<Admission>,
@@ -1895,7 +1907,8 @@ async fn project_passport_room_moderation<S: Store + Clone>(
 }
 
 /// `{ "result": answer }`: one live trust opinion for the target in one context, from the
-/// community or a viewer's point of view, under the governed trust release.
+/// community or a viewer's point of view, under the configured trust release or the built-in
+/// defaults.
 #[derive(Debug, Serialize)]
 pub struct TrustOpinionResponse {
     pub result: ratahq_service::TrustOpinionAnswer,

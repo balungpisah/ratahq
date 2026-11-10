@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:ratahq:production-consumer-v1:trust-opinion-request",
-  "description": "POST /passport/trust-opinion: the live trust opinion about one member (`subject`) in one context, from the community (the governed release's anchors) or from one viewer. The grant coordinates are the passport projection's: the subject's standalone owner-presentation grant to this recipient, for this purpose, over a period that contains the requested one and the serving time.",
+  "description": "POST /passport/trust-opinion: the live trust opinion about one member (`subject`) in one context, from the community (the platform handle under the built-in defaults, or the configured release's anchors) or from one viewer. Any context id that appears in the calling application's evidence is served; no release or declaration is needed. The grant coordinates are the passport projection's: the subject's standalone owner-presentation grant to this recipient, for this purpose, over a period that contains the requested one and the serving time.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -17,7 +17,7 @@
     "subject": {
       "type": "string",
       "pattern": "^[0-9a-f]{32}$",
-      "description": "The target's membership handle in the calling application."
+      "description": "The target's membership handle in the calling application. The application's platform handle is never a target: it is refused like a non-member."
     },
     "context_id": {
       "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/identifier"
@@ -31,7 +31,7 @@
     "viewer": {
       "type": "string",
       "pattern": "^[0-9a-f]{32}$",
-      "description": "Required for `personal`, refused for `community`: an Active membership of the calling application. A viewer without an established continuity-roster entry is answered with the abstention `viewer-control-unknown`."
+      "description": "Required for `personal`, refused for `community`: an Active membership of the calling application (never the platform handle). A viewer without an established continuity-roster entry is answered with the abstention `viewer-control-unknown`."
     },
     "owner_presentation_grant_id": {
       "type": "string",

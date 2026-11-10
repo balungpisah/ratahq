@@ -326,6 +326,48 @@ defmodule RatahqConsumer.EvidenceTest do
     session
   end
 
+  test "the platform handle derivation equals the published fixture" do
+    %{"result" => result} = fixture_named("fixtures/positive/platform-handle-response.json")
+
+    assert Evidence.platform_handle(result["tenant_id"], result["application_id"]) ==
+             result["platform_handle"]
+
+    assert Evidence.platform_handle("tenant-a", "application-b") ==
+             "fb303ffbafb3388a8e8764962bccf4d6"
+
+    refute Evidence.platform_handle("ab", "c") == Evidence.platform_handle("a", "bc")
+  end
+
+  test "the platform handle signs as a record's and a transition's actor like any handle" do
+    signed = fixture_named("fixtures/positive/evidence-record-request.json")
+    envelope = signed["record"]["wire"]["content"]["envelope"]
+    platform = Evidence.platform_handle(envelope["tenant_id"], envelope["application_id"])
+    unsigned = put_in(unsigned_record(signed), ["content", "envelope", "actor_handle"], platform)
+
+    assert {:ok, %{body: body}} = Evidence.sign_record(fixture_credentials(), unsigned)
+    assert decode(body)["record"]["wire"]["content"]["envelope"]["actor_handle"] == platform
+
+    transition = fixture_named("fixtures/positive/evidence-transition-request.json")
+    unsigned = put_in(unsigned_transition(transition), ["content", "actor_handle"], platform)
+    assert {:ok, %{body: body}} = Evidence.sign_transition(fixture_credentials(), unsigned)
+    assert decode(body)["transition"]["content"]["actor_handle"] == platform
+  end
+
+  test "platform_handle reads the evidence surface with the bearer" do
+    response = File.read!(Path.join(@contract, "fixtures/positive/platform-handle-response.json"))
+
+    session =
+      session(fn {:get, url, headers, _body} ->
+        assert url == "https://ratahq.internal/api/v1/evidence/platform-handle"
+        assert {_, "Bearer rt1_" <> _} = List.keyfind(headers, "authorization", 0)
+        refute List.keyfind(headers, "idempotency-key", 0)
+        {:ok, {200, [], response}}
+      end)
+
+    assert {:ok, result} = Session.platform_handle(session)
+    assert result == decode(response)
+  end
+
   test "submit_evidence_record posts the signed fixture with the content's key" do
     signed = fixture_named("fixtures/positive/evidence-record-request.json")
     receipt = File.read!(Path.join(@contract, "fixtures/positive/evidence-record-response.json"))

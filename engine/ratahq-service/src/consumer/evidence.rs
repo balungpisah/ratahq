@@ -12,7 +12,10 @@
 //! The authenticated workload's tenant and application must equal the record envelope's,
 //! every membership handle the record names (actor, subject, boundary target, corroboration
 //! sources) must be an Active membership of that application — the admission every workload
-//! surface uses, so an unknown, foreign or inactive handle answers identically — and the
+//! surface uses, so an unknown, foreign or inactive handle answers identically — except that the
+//! actor of a record or transition may be the application's own platform handle, recognised by
+//! recomputation (`docs/plans/2026-11-10-platform-trust-api.md` §4); as any other handle, and
+//! for any other application, the platform handle is refused like a non-member. The
 //! signature must verify under the submitting client's currently registered key at its current
 //! key epoch. Every record, transition, and upstream-fact identifier a workload submits lives
 //! in its application's namespace — it begins with `<application_id>:` — because the ledger's
@@ -106,6 +109,14 @@ pub struct EvidenceTransitionRequest {
     pub provenance: SubmittedProvenance,
 }
 
+/// `GET /api/v1/evidence/platform-handle`: the calling application's platform handle.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct PlatformHandleAnswer {
+    pub platform_handle: String,
+    pub tenant_id: String,
+    pub application_id: String,
+}
+
 /// One authorized record submission, frozen against the published authority.
 pub(crate) struct EvidenceRecordPlan {
     pub tenant: TenantId,
@@ -121,6 +132,24 @@ pub(crate) struct EvidenceTransitionPlan {
 }
 
 impl ReadCore {
+    /// The authenticated workload's platform handle (`ratahq_contract::platform_handle`).
+    pub(crate) fn platform_handle(
+        &self,
+        presented_token: &str,
+        now: u64,
+    ) -> Result<PlatformHandleAnswer, ServiceError> {
+        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
+        let (tenant, application) = workload_scope(&workload)?;
+        Ok(PlatformHandleAnswer {
+            platform_handle: ratahq_contract::platform_handle(
+                tenant.as_str(),
+                application.as_str(),
+            ),
+            tenant_id: tenant.as_str().to_owned(),
+            application_id: application.as_str().to_owned(),
+        })
+    }
+
     /// Authorize one workload record submission. `idempotency_key` is the request's
     /// `Idempotency-Key` header, which must equal the envelope's delivery key: one key, not two.
     pub(crate) fn prepare_evidence_record(
@@ -152,7 +181,9 @@ impl ReadCore {
                 .map(|dependency| ("independence_dependencies", dependency.as_str().to_owned())),
         );
         require_namespace(&application, identifiers)?;
-        for handle in record_person_handles(&record) {
+        let (actor, others) = record.named_handles();
+        self.admit_evidence_actor(&workload, actor)?;
+        for handle in others {
             self.admit_membership_subject(&workload, handle.as_str())?;
         }
         let signer = self.workload_signer(&workload, &tenant, &application)?;
@@ -201,7 +232,7 @@ impl ReadCore {
             identifiers.push(("successor", record_local_id(&successor.record)));
         }
         require_namespace(&application, identifiers)?;
-        self.admit_membership_subject(&workload, content.actor_handle.as_str())?;
+        self.admit_evidence_actor(&workload, &content.actor_handle)?;
         let signer = self.workload_signer(&workload, &tenant, &application)?;
         Ok(EvidenceTransitionPlan {
             tenant,
@@ -212,6 +243,21 @@ impl ReadCore {
             },
             signer,
         })
+    }
+
+    /// The actor of a workload record or transition: the application's own platform handle,
+    /// recognised by recomputation (the platform speaks as itself, `docs/plans/2026-11-10-
+    /// platform-trust-api.md` §4), or an admitted membership.
+    fn admit_evidence_actor(
+        &self,
+        workload: &AuthorizedWorkload,
+        actor: &MembershipHandle,
+    ) -> Result<(), ServiceError> {
+        if super::is_workload_platform_handle(workload, actor.as_str()) {
+            return Ok(());
+        }
+        self.admit_membership_subject(workload, actor.as_str())
+            .map(|_| ())
     }
 
     /// The submitting client's currently registered verifying key and key epoch, scoped to its
@@ -260,29 +306,6 @@ impl ReadCore {
                     && registration.verifying_key == planned.verifying_key
             })
     }
-}
-
-/// Every membership handle one record names. Each is admitted like the actor.
-fn record_person_handles(record: &PersistedRecord) -> Vec<&MembershipHandle> {
-    let mut handles = vec![&record.envelope().actor_handle];
-    match record {
-        PersistedRecord::Event { wire } => handles.push(&wire.content.subject_handle),
-        PersistedRecord::Assessment { wire } => handles.push(&wire.content.subject_handle),
-        PersistedRecord::Outcome { wire } => handles.push(&wire.content.subject_handle),
-        PersistedRecord::Resolution { .. } => {}
-        PersistedRecord::BoundaryAction { wire } => handles.push(&wire.content.target_handle),
-        PersistedRecord::SafetyReport { wire } => {
-            handles.push(&wire.content.subject_handle);
-            handles.extend(
-                wire.content
-                    .corroborations
-                    .iter()
-                    .map(|corroboration| &corroboration.source_handle),
-            );
-        }
-        PersistedRecord::PortableClaim { wire } => handles.push(&wire.content.subject_handle),
-    }
-    handles
 }
 
 fn require_declared_channel(provenance: &SubmittedProvenance) -> Result<(), ServiceError> {

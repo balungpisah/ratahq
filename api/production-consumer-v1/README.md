@@ -290,8 +290,10 @@ human consent. Example handles are illustrative, not registered identities.
 Reliability derivation and room moderation execute the governed computation against the
 authenticated tenant's persisted evidence and signed continuity material. Missing configured
 material refuses with `contextual-evidence-unconfigured`; requests do not select arbitrary
-parameter or policy documents. Computation does not authorize production standing propagation.
-The consumer contract exposes no contextual-orientation or propagation output.
+parameter or policy documents. The contract's one propagated output is the live trust opinion
+(`POST /api/v1/passport/trust-opinion`, [below](#live-trust-opinions)): computed from the calling
+application's own evidence, per context and per view, with typed abstentions, and separate from
+the direct-evidence projection; it never merges into one number with it.
 
 Platform evidence intake is `POST /api/v1/evidence/records` (one signed record of any of the
 seven kinds: `event`, `assessment`, `outcome`, `resolution`, `boundary-action`, `safety-report`,
@@ -319,7 +321,9 @@ A platform supplies a record this way:
    boundary action's `target_handle`, each safety-report corroboration's `source_handle`, and a
    transition's `actor_handle` — must be an Active membership of that application; an unknown
    handle, another application's member and an inactive member are all refused alike with
-   `422 membership-not-admitted`. Every record id, transition id,
+   `422 membership-not-admitted`. The one exception is the actor: the envelope `actor_handle` and
+   a transition's `actor_handle` may be the application's own platform handle (next section).
+   Every record id, transition id,
    referenced record id, `upstream_fact`, and declared independence dependency begins with the
    application's evidence namespace `<application_id>:`; any other prefix is
    `403 evidence-scope-refused`. The ledger's identities are tenant-wide, and the namespace is
@@ -379,52 +383,176 @@ refusals are `422 evidence-record-invalid`; ledger or store unavailability is `5
 evidence-unavailable`, and the identical request may be retried. A deployment without evidence
 attestation custody refuses with `contextual-evidence-unconfigured`.
 
+### The platform handle
+
+Every application has one reserved platform handle, through which the platform states what it
+knows first-hand as itself — "this member completed these orders", "this member is staff",
+"this outcome confirmed that assessment". It is derived, never provisioned and never in identity:
+
+```
+platform_handle(tenant_id, application_id) =
+  lowercase hex of the first 16 bytes of
+  SHA-256( u64be(len("ratahq-platform-handle/1")) || "ratahq-platform-handle/1"
+         || u64be(len(tenant_id))                  || tenant_id
+         || u64be(len(application_id))             || application_id )
+```
+
+(32 lowercase hex digits: the length-prefixed, domain-separated encoding RataHQ uses for every
+signing message.) `GET /api/v1/evidence/platform-handle` (workload bearer, `trust-submit`, a
+read) answers `{"result": {"platform_handle", "tenant_id", "application_id"}}` for the calling
+application; `fixtures/positive/platform-handle-response.json` pins the derivation, and the Rust
+client (`ratahq_consumer_client::platform_handle`, `ConsumerClient::get_platform_handle`,
+`ratahq-consumer get-platform-handle`) and the Elixir SDK (`RatahqConsumer.Evidence.platform_handle/2`,
+`Session.platform_handle/1`) compute or fetch the same value.
+
+Its rules (`docs/plans/2026-11-10-platform-trust-api.md` §4):
+
+- It is admitted only as the **actor** of a record or a transition, only on a workload
+  submission, and only for its own application. As a subject, a boundary target or a
+  corroboration source it is refused exactly like a non-member (`422 membership-not-admitted`);
+  another application's platform handle is just an unknown handle; the operator's offline tool
+  cannot use it.
+- The service never looks it up: it recomputes the handle of the authenticated application and
+  compares, so it cannot be confused with a member's handle even though both are 32 hex digits.
+- It may record an outcome and the resolution that names it — the ledger's "the resolver
+  differs from the outcome's author" rule exists to stop members validating themselves, and the
+  platform is the declared authority in its own application. It never resolves an assessment it
+  authored (`409 evidence-transition-forbidden`).
+- It is never the subject or viewer of a trust opinion (`422 membership-not-admitted`).
+
 ## Live trust opinions
 
 `POST /api/v1/passport/trust-opinion` answers one question for one member (`subject`) in one
 context (`context_id`): what does this platform's evidence say about this member here, and how
-sure is it? It is a read (`trust-submit` workload bearer, no `Idempotency-Key`, strict JSON
-`schemas/trust-opinion-request.schema.json`), authorized exactly like the passport projection:
-the subject must have registered a standalone owner-presentation grant (`POST
+sure is it? RataHQ owns the counting; the platform feeds the data. Nothing has to be configured
+for it: once your application is onboarded, your members are provisioned and your evidence
+arrives, opinions are served — no release, no declaration of the context, no restart.
+
+### Zero configuration: the first path
+
+1. **Get onboarded** (`POST /api/v1/management/applications`) and get your members provisioned.
+   A member reports with weight only when the tenant's continuity roster holds an established
+   entry for it (one person or controller has one budget); members are provisioned with that
+   entry by the operator's provisioning (`ratahq-api seed`, `ratahq-api roster publish`).
+2. **(Optional) fetch your platform handle** — `GET /api/v1/evidence/platform-handle` — or compute
+   it ([the platform handle](#the-platform-handle)).
+3. **Submit what you yourself know, as the platform** (`POST /api/v1/evidence/records`, actor =
+   your platform handle): an `observation` assessment for a completed order, a delivered job or a
+   verified payment; an `inferred-capability` assessment or a portable claim for a staff role or
+   a credential you checked. An `observation` by the platform handle counts directly as
+   `outcome-verified` evidence.
+4. **Submit your members' own assessments** (actor = the member): what one member observed of,
+   or vouches for, another, favourable or adverse; outcomes they report; interaction events.
+   When a member's observation is borne out, record the outcome and submit **your** resolution
+   naming it: under the defaults only the platform's resolutions verify, so a corroborated
+   observation becomes `outcome-verified` and its author's judgement is credited.
+5. **Read a personal opinion** — `"view": "personal"`, `"viewer": <member>` — "what this member's
+   own experience, and the members they rely on, say about the subject". It works from the first
+   signal and needs no platform evidence.
+6. **Read a community opinion** — `"view": "community"` — "what this platform knows first-hand
+   and what the members it relies on say". It is seeded at your platform handle: until you have
+   spoken as the platform, it answers the abstention `no-platform-attestation`.
+
+Both reads take the subject's owner-presentation grant (below). Any `context_id` that appears in
+your application's evidence is served.
+
+**`no-platform-attestation`** means: the community view runs under the defaults and your platform
+handle has no outgoing referral edge in this context — you never attested, first-hand and
+favourably (`observation`, `inferred-capability`, `collaboration-willingness` or a portable claim
+by the platform handle), anything about one of your members here. The chain seeded at the
+platform would then reach nobody but the platform, so nothing is computed and no number is
+shown (never a guess, never a uniform seed over all accounts — that would hand weight to fake
+accounts). Adverse reports and interaction events by the platform create no reliance and do not
+lift it. **To fix it, speak as the platform**: submit, with your platform handle as actor, a
+favourable first-hand record about a member you know — a completed order, a staff role.
+
+**Built-in parameters `ratahq-trust-defaults/1`** serve every (application, context) without a
+release. They are version 1 and untuned: tuning is a hardening item, and a change is a new
+version id, never an edit. The parameter digest is
+`sha256:d72131c852ac5d05b8e4e0516a3569709bd473fd1c177007b8e72c4766ee95f8`.
+
+| Parameter | Value |
+| --- | --- |
+| restart `ρ` | 1/4 |
+| decay `δ` | 1 |
+| depth `D` | 3 |
+| prior weight `W`, base rate `β0` | 2, 1/2 |
+| judge prior `q0`, weight `Wq` | 1/4, 2 |
+| class weights | outcome-verified 1, activity-attested 3/4, vouch 1/2, hearsay 1/8, interaction 1/20 |
+| endorsement weight | 1/2 |
+| time decay | retention 17/18 per 30 days for every class and for endorsements (half-life about one year); interaction 3/4 per 30 days |
+| pair cap `K` | 5 |
+| budgets | independent 1, common-control 1/2, provisional 1/4 |
+| clip cap `C` | 1 |
+| quorum | 1 |
+| publication floor `M_min` | 1/4 |
+| bands | weak from 1/2, moderate from 3, strong from 10 |
+| lower tail `τ` | 1/10 |
+| decimal places | 4 |
+| also fixed (not in the design table) | no area mapping; quantile series terms 4,096; ceilings 200,000 members, 2,000,000 atoms, 2,000,000 edges, 64 seed groups |
+
+Under the defaults the only anchor is your platform handle (one anchor group, `platform`, weight
+1) and the only verifier is your platform handle. In the engine's terms the platform handle is a
+member with its own budget key and the budget class of an independent principal; it is never a
+target. In an explanation the platform appears as its handle: as the first member of every path
+and, when it reported about the subject itself, as a contributing referee.
+
+### Authorization and the two views
+
+A read uses a `trust-submit` workload bearer, no `Idempotency-Key`, strict JSON
+(`schemas/trust-opinion-request.schema.json`), and is authorized exactly like the passport
+projection: the subject must have registered a standalone owner-presentation grant (`POST
 /api/v1/passport/grants`) to this `recipient` for this `purpose`, over a period that contains the
 requested `period` and the serving time; anything else is `422 owner-presentation-refused`, the
 projection's own refusal. The answer is one part of the passport, separate from the
 direct-evidence projection, and is never merged into one number with it.
 
-Two views. `community` starts from the governed anchors of the release; `personal` starts from
-one `viewer`, an Active membership of the calling application (otherwise `422
-membership-not-admitted`), so only members the viewer has first-hand evidence about, and the
-members they in turn speak for, can carry weight. A viewer without an established entry in the
-tenant's continuity roster is answered `200` with the single abstention
-`viewer-control-unknown` and no numbers: whose budget the viewer's reports spend is unknown. A
-community request with a `viewer`, or a personal one without, is `400 malformed-request`.
+`community` starts from the anchors — the platform handle under the defaults, a release's
+governed anchors otherwise; `personal` starts from one `viewer`, an Active membership of the
+calling application (otherwise `422 membership-not-admitted`), so only members the viewer has
+first-hand evidence about, and the members they in turn speak for, can carry weight. A viewer
+without an established entry in the tenant's continuity roster is answered `200` with the single
+abstention `viewer-control-unknown` and no numbers: whose budget the viewer's reports spend is
+unknown. A community request with a `viewer`, or a personal one without, is `400
+malformed-request`. A service without evidence custody for the tenant (the ledger attestation
+secret and the tenant's continuity-governor seed) refuses with `422
+contextual-evidence-unconfigured`.
 
-Nothing is computed until the tenant's continuity governor has signed a release
-`ratahq-trust-release/1` for this application and context: the full parameter set, the anchors
-(membership handle, anchor group, raw weight), optionally the `verifiers` (membership handles
-whose resolutions count; when absent, the anchors), and an effective window. Content parsing is
-strict: an unknown field refuses the release. The operator signs one with `ratahq-api
-trust-release sign --file <content.json>` and installs the printed wire in the runtime config's
-`contextual_evidence.trust_releases`; a release that is malformed, digest-mismatched or not
-signed by the governor refuses start. Without a serving release — none configured, outside its
-window, or an anchor or verifier that is not an Active member with an established continuity
-entry — the answer is `200` with the single abstention `release-unavailable` and no numbers.
-The same answer is given when the release stops serving while the opinion is computed: its
-window closes, an anchor or verifier stops being admitted, or the decay bucket ends between
-preparation and release (retry). The runtime config's
-`contextual_evidence.trust_area_cache_entries` bounds the area graphs one instance keeps (1..=256,
-default 8; each holds about 0.75 KB per admitted evidence atom of its area).
+### Optional: your own anchors, verifiers and parameters
 
-What the numbers mean (decimal strings on the release's grid, rounded in the direction that
-claims less trust):
+A governor-signed release `ratahq-trust-release/1` for one (application, context) replaces the
+defaults there: the full parameter set, the anchors (membership handle, anchor group, raw
+weight), optionally the `verifiers` (membership handles whose resolutions count; when absent,
+the anchors), and an effective window. Content parsing is strict: an unknown field refuses the
+release. Today the operator signs one with `ratahq-api trust-release sign --file <content.json>`
+and installs the printed wire in the runtime config's `contextual_evidence.trust_releases`; a
+release that is malformed, digest-mismatched or not signed by the governor refuses start. A
+platform-facing route that sets a release without an operator or a restart is a follow-up.
+
+`release-unavailable` now means only this: a release **is** configured for this application and
+context and cannot serve — outside its window, or an anchor or verifier that is not an Active
+member with an established continuity entry. The answer is `200` with that single abstention and
+no numbers; a broken release is never silently replaced by the defaults. The same answer is given
+when the release stops serving while the opinion is computed: its window closes, an anchor or
+verifier stops being admitted, or the decay bucket ends between preparation and release (retry).
+Under the defaults nothing can stop serving; an answer is released for the decay bucket it was
+prepared in, which its lineage names.
+
+The runtime config's `contextual_evidence.trust_area_cache_entries` bounds the area graphs one
+instance keeps (1..=256, default 8; each holds about 0.75 KB per admitted evidence atom of its
+area).
+
+### What the answer says
+
+Decimal strings are on the parameter set's grid, rounded in the direction that claims less trust:
 
 - `favourable`, `unfavourable`: the weight of evidence for and against the member. Each fact
   counts once, at the weight of the most trusted member who reported it; a report from a member
   nobody trusted in this context counts nothing. `evidence` is their sum.
-- `expected`: expected trust, between 0 and 1, starting from the release's base rate and moved
-  by the evidence.
+- `expected`: expected trust, between 0 and 1, starting from the base rate and moved by the
+  evidence.
 - `lower_bound`: a careful lower bound on trust — the value trust is unlikely to fall below
-  (the release's lower-tail quantile, certified).
+  (the lower-tail quantile, certified).
 - `uncertainty`: how much the answer still rests on the prior rather than on evidence; 1 means
   no evidence, it falls as evidence accumulates.
 - `band`: `none` | `weak` | `moderate` | `strong`, from the amount of evidence alone.
@@ -434,37 +562,44 @@ claims less trust):
   two are absent: nothing was counted.
 
 `abstentions` explain an answer that is not (fully) given: `no-evidence`,
-`insufficient-evidence`, `no-reachable-referee` (evidence exists, but nobody who reported it is
-trusted from this view), `target-unknown`, `resource-budget-exceeded`, `arithmetic-unavailable`
-(the lower bound alone is withheld), `release-unavailable` and `viewer-control-unknown`. **An abstention is not a low
-value**: every value it withholds is absent from the answer, never zero, and an explanation then
-carries no number either. `explain: true` adds the contributing referees — each with its weight,
-its evidence by class, and its strongest path from a seed — naming only this application's
-membership handles. `lineage` names the method (`ratahq-evidence-flow-trust/1`), the release and
-parameter-set digests, and the evidence journal head the graph was built at; a new admitted
-record advances the head and the opinion with it. When the release configures time decay, the
-graph is evaluated at the last second of the current decay bucket (bucket start +
-`bucket_seconds` − 1), reported as `evaluated_at_unix_seconds`: ages, and so opinions, change
-at bucket boundaries, not continuously, while a record observed at any time up to serving counts
-as soon as it is admitted.
+`insufficient-evidence` (less evidence than the publication floor), `no-reachable-referee`
+(evidence exists, but nobody who reported it is trusted from this view), `target-unknown`,
+`resource-budget-exceeded`, `arithmetic-unavailable` (the lower bound alone is withheld),
+`release-unavailable`, `viewer-control-unknown` and `no-platform-attestation`. **An abstention is
+not a low value**: every value it withholds is absent from the answer, never zero, and an
+explanation then carries no number either. `explain: true` adds the contributing referees — each
+with its weight, its evidence by class, and its strongest path from a seed — naming only this
+application's membership handles and its platform handle.
 
-Only the calling application's own Active evidence in the context enters, and only from
-members who are currently admitted to the application: a member who leaves stops counting at
-once and is never named in an explanation. Observation assessments enter as attested activity,
-other assessments and portable claims as vouches, typed interaction events as interactions.
-Safety reports and boundary actions never enter; disputed, corrected, withdrawn, revoked and
-erased records never enter.
+`lineage` names the method (`ratahq-evidence-flow-trust/1`); `parameter_source` — `default` with
+`parameter_set_id: "ratahq-trust-defaults/1"` and no `release_digest`, or `release` with the
+release's `release_digest`; the `parameter_digest`; and the evidence journal head the graph was
+built at — a new admitted record advances the head and the opinion with it. When the parameter
+set configures time decay (the defaults do), the graph is evaluated at the last second of the
+current decay bucket (bucket start + `bucket_seconds` − 1), reported as
+`evaluated_at_unix_seconds`: ages, and so opinions, change at bucket boundaries, not
+continuously, while a record observed at any time up to serving counts as soon as it is admitted.
+
+### What enters
+
+Only the calling application's own Active evidence in the context enters, and only from members
+who are currently admitted to the application (and from its platform handle): a member who
+leaves stops counting at once and is never named in an explanation. Observation assessments
+enter as attested activity (as outcome-verified when the platform handle authored them), other
+assessments and portable claims as vouches, typed interaction events as interactions. Safety
+reports and boundary actions never enter; disputed, corrected, withdrawn, revoked and erased
+records never enter; nothing about the platform handle as a subject enters.
 
 Verification is governance, like anchoring. A resolution counts for an observation assessment
-only when its actor is one of the release's verifiers, is neither the assessment's author nor its
-subject, shares a continuity control group with neither, and the outcome it names is Active, in
-the same application and context, about the same subject, and — when it names an assessment —
-names this one. When every counting resolution corroborates, the observation is raised to
-outcome-verified and its author's judgement is credited; when every one contradicts, the
-observation is removed and its author's judgement is debited; when they disagree, the
-observation stays attested activity and nobody's judgement changes. `inconclusive` resolutions,
-and resolutions by anyone who is not a verifier, have no effect: the assessed member cannot
-refute a report about itself, and extra accounts cannot credit an ally.
+only when its actor is one of the verifiers (the platform handle under the defaults), is neither
+the assessment's author nor its subject, shares a continuity control group with neither, and the
+outcome it names is Active, in the same application and context, about the same subject, and —
+when it names an assessment — names this one. When every counting resolution corroborates, the
+observation is raised to outcome-verified and its author's judgement is credited; when every one
+contradicts, the observation is removed and its author's judgement is debited; when they
+disagree, the observation stays attested activity and nobody's judgement changes.
+`inconclusive` resolutions, and resolutions by anyone who is not a verifier, have no effect: the
+assessed member cannot refute a report about itself, and extra accounts cannot credit an ally.
 
 Answers depend on your tenant's continuity roster: one person or controller has one budget, so
 a platform can infer facts of its own tenant's roster from them (for example that two members

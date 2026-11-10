@@ -382,6 +382,8 @@ fn contract_refusal(error: EvidenceContractError) -> ServiceError {
         | C::PredecessorDigestMismatch
         | C::ResolutionAuthorityNotPlural
         | C::ReEntryBudgetExhausted => refused("evidence-transition-forbidden", error.to_string()),
+        // The same answer as a handle that is not an admitted member of the application.
+        C::PlatformHandleMisplaced => crate::consumer::membership_not_admitted(),
         C::IdempotencyConflict => refused("idempotency-conflict", error.to_string()),
         C::ImmutableRecordIdentity => refused("evidence-record-conflict", error.to_string()),
         C::UnknownRecord => evidence_record_not_found(),

@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:platform-handle-response",
+  "description": "GET /evidence/platform-handle: the calling application's platform handle, the reserved handle through which the platform speaks as itself in its own evidence (as an actor only). Derived, never provisioned: the first 16 bytes, as 32 lowercase hex digits, of SHA-256 over the length-prefixed fields (each: u64 big-endian byte length, then the bytes) `ratahq-platform-handle/1`, tenant_id, application_id.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "result"
+  ],
+  "properties": {
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "platform_handle",
+        "tenant_id",
+        "application_id"
+      ],
+      "properties": {
+        "platform_handle": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "tenant_id": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/identifier"
+        },
+        "application_id": {
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/identifier"
+        }
+      }
+    }
+  }
+}

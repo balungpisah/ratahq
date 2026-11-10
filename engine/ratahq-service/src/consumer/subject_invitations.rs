@@ -147,13 +147,18 @@ fn not_admitted() -> ServiceError {
 }
 
 /// The membership a workload names by handle, inside its own application and tenant only, and
-/// only while it can still take a binding. Any other case is one non-enumerating refusal.
+/// only while it can still take a binding. Any other case is one non-enumerating refusal. The
+/// application's platform handle is recognised by recomputation before any identity lookup and
+/// refused the same way: it is never a membership.
 fn workload_membership(
     identity: &ratahq_identity::IdentityRegister,
     workload: &AuthorizedWorkload,
     handle: &str,
 ) -> Result<ratahq_identity::domain::MembershipId, ServiceError> {
     use serde::Deserialize as _;
+    if super::is_workload_platform_handle(workload, handle) {
+        return Err(not_admitted());
+    }
     let handle =
         ratahq_identity::MembershipHandle::deserialize(serde::de::value::StrDeserializer::<
             serde::de::value::Error,

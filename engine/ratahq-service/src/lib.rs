@@ -155,9 +155,9 @@ pub use evidence_contracts::{
     PortableClaimContent, PortableClaimId, PortableClaimWire, RESOLUTION_SCHEMA, RegisteredClaimId,
     Resolution, ResolutionBearing, ResolutionContent, ResolutionId, ResolutionWire,
     SAFETY_REPORT_SCHEMA, SafetyReport, SafetyReportContent, SafetyReportId, SafetyReportWire,
-    SuccessorRef, TYPED_INTERACTION_EVENT_SCHEMA, TransitionId, TransitionKind,
-    TypedInteractionEvent, TypedInteractionEventContent, TypedInteractionEventWire,
-    UnifiedEvidenceLedger, UpstreamFactId, VouchMeaning,
+    SubmissionAuthority, SuccessorRef, TYPED_INTERACTION_EVENT_SCHEMA, TransitionId,
+    TransitionKind, TypedInteractionEvent, TypedInteractionEventContent, TypedInteractionEventWire,
+    UnifiedEvidenceLedger, UpstreamFactId, VouchMeaning, platform_handle_of,
 };
 
 /// Additive disambiguating alias (K-S3): the evidence idempotency key re-exported under a name
@@ -171,13 +171,14 @@ pub use evidence_intake::{
 pub use persistence::evidence::{PreparedEvidenceRecord, PreparedEvidenceTransition};
 pub use persistence::trust::{FetchedTrustOpinion, PreparedTrustOpinion};
 pub use trust_opinion::{
-    DEFAULT_CACHED_AREAS, MAX_CACHED_AREAS, MAX_EXPLAINED_REFEREES, TRUST_OPINION_METHOD_ID,
-    TrustAbstention, TrustClassEvidence, TrustExplanation, TrustLineage, TrustOpinionAnswer,
-    TrustOpinionRequest, TrustOpinionView, TrustPath, TrustRefereeExplanation,
+    DEFAULT_CACHED_AREAS, MAX_CACHED_AREAS, MAX_EXPLAINED_REFEREES, ParameterSource,
+    TRUST_OPINION_METHOD_ID, TrustAbstention, TrustClassEvidence, TrustExplanation, TrustLineage,
+    TrustOpinionAnswer, TrustOpinionRequest, TrustOpinionView, TrustPath, TrustRefereeExplanation,
 };
 pub use trust_release::{
-    MAX_TRUST_RELEASE_ANCHORS, MAX_TRUST_RELEASE_VERIFIERS, TRUST_RELEASE_SCHEMA, TrustRelease,
-    TrustReleaseAnchor, TrustReleaseContent, TrustReleaseError,
+    MAX_TRUST_RELEASE_ANCHORS, MAX_TRUST_RELEASE_VERIFIERS, PLATFORM_ANCHOR_GROUP,
+    TRUST_DEFAULTS_ID, TRUST_RELEASE_SCHEMA, TrustRelease, TrustReleaseAnchor, TrustReleaseContent,
+    TrustReleaseError,
 };
 
 pub use evidence_persistence::{
@@ -234,8 +235,8 @@ pub use consumer::{
     ProposeSplitCommand,
 };
 pub use consumer::{
-    EvidenceRecordRequest, EvidenceTransitionRequest, SubmittedEvidenceRecord,
-    SubmittedProtectedReference, SubmittedProvenance,
+    EvidenceRecordRequest, EvidenceTransitionRequest, PlatformHandleAnswer,
+    SubmittedEvidenceRecord, SubmittedProtectedReference, SubmittedProvenance,
 };
 pub use consumer::{
     InvitationIssuedResult, InvitationRedeemedResult, IssueInvitationCommand,

@@ -72,6 +72,10 @@ pub(crate) fn evidence_url(origin: &Url, route: EvidenceRoute) -> Result<Url, Er
     )
 }
 
+pub(crate) fn evidence_platform_handle_url(origin: &Url) -> Result<Url, Error> {
+    api_url(origin, "api/v1/evidence/platform-handle")
+}
+
 pub(crate) fn contribution_dispute_url(origin: &Url, claim_id: &str) -> Result<Url, Error> {
     validate_claim_identifier(claim_id)?;
     api_url_with_segments(

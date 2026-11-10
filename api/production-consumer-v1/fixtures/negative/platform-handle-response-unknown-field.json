@@ -1,0 +1,8 @@
+{
+  "result": {
+    "platform_handle": "86dbafadf89fac849a392392f5015f83",
+    "tenant_id": "tenant-example",
+    "application_id": "application-example",
+    "membership": "platform"
+  }
+}

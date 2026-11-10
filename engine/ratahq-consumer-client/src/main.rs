@@ -30,6 +30,7 @@ const USAGE: &str = r#"usage:
   ratahq-consumer submit-evidence-transition --base-url <origin> --credential <file> --input <file|->
   ratahq-consumer sign-evidence-record --credential <file> --input <file|->
   ratahq-consumer sign-evidence-transition --credential <file> --input <file|->
+  ratahq-consumer get-platform-handle --base-url <origin> --credential <file>
   ratahq-consumer get-dispute-state --base-url <origin> --credential <file> --claim-id <id>
   ratahq-consumer get-management-dispute-state --base-url <origin> --credential <file> --application-id <id> --claim-id <id>
   ratahq-consumer get-application-roster --base-url <origin> --credential <file> --application-id <id>
@@ -55,7 +56,7 @@ environment:
 
 --input (file or - for stdin) is read up to 4 MiB; credential and prepared-request files up to 64 KiB.
 
-Evidence --input is the unsigned request: {kind, content, provenance, authority, protected_references, retention} for a record, {content, provenance} for a transition. The client writes the content's canonical bytes, signs them with the credential's key, and sends the content's own idempotency_key as the Idempotency-Key. sign-evidence-* prints the signed request without sending it.
+Evidence --input is the unsigned request: {kind, content, provenance, authority, protected_references, retention} for a record, {content, provenance} for a transition. Its actor may be the application's platform handle (get-platform-handle) when the platform states what it knows as itself. The client writes the content's canonical bytes, signs them with the credential's key, and sends the content's own idempotency_key as the Idempotency-Key. sign-evidence-* prints the signed request without sending it.
 
 Onboard writes <credential>.onboard.<application-id>.json (or --prepared-request) before HTTP so a lost response can be retried after process restart without changing the service fingerprint. Keep that file until the operation is observed.
 "#;
@@ -213,6 +214,10 @@ async fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, Strin
             .map(|signed| signed.body().clone())
             .map_err(|e| e.to_string())
         }
+        Command::GetPlatformHandle => client(&flags, credential()?)?
+            .get_platform_handle()
+            .await
+            .map_err(|e| e.to_string()),
         Command::GetDisputeState => client(&flags, credential()?)?
             .get_dispute_state(req(&flags, "claim-id")?)
             .await

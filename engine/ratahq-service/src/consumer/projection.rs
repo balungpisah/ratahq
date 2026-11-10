@@ -139,11 +139,19 @@ impl ReadCore {
     /// non-active membership state, a provisional or terminal person, suspected-duplicate or
     /// contested uncertainty, withdrawn control, and a non-active epoch all return the same
     /// refusal so the endpoint is never an oracle over identity states.
+    ///
+    /// The workload application's platform handle is never a membership: it is recognised by
+    /// recomputation (`ratahq_contract::platform_handle`) before any identity lookup and refused
+    /// like an unknown handle, so no identity record can ever be confused with it. The one place
+    /// it is admitted is as an evidence actor ([`Self::admit_evidence_actor`]).
     pub(crate) fn admit_membership_subject(
         &self,
         workload: &AuthorizedWorkload,
         subject: &str,
     ) -> Result<AdmittedMembership, ServiceError> {
+        if is_workload_platform_handle(workload, subject) {
+            return Err(membership_not_admitted());
+        }
         let handle = MembershipHandle::deserialize(serde::de::value::StrDeserializer::<
             serde::de::value::Error,
         >::new(subject))
@@ -669,7 +677,12 @@ pub(crate) struct ConsentWitness {
 
 /// The one refusal identity admission emits: no caller can distinguish a malformed handle,
 /// an unknown membership, a foreign tenant, or a person in any non-admitting state.
-fn membership_not_admitted() -> ServiceError {
+/// Whether `handle` is the platform handle of the workload's own application.
+pub(crate) fn is_workload_platform_handle(workload: &AuthorizedWorkload, handle: &str) -> bool {
+    ratahq_contract::is_platform_handle(handle, &workload.tenant_id, &workload.application_id)
+}
+
+pub(crate) fn membership_not_admitted() -> ServiceError {
     ServiceError::ConsumerRefused {
         code: "membership-not-admitted",
         detail: "the presented membership does not admit this effect".to_owned(),

@@ -78,6 +78,14 @@ impl ConsumerClient {
         .await
     }
 
+    /// `GET /api/v1/evidence/platform-handle`: this application's platform handle, as the
+    /// service derives it (equal to [`crate::platform_handle`] of the workload's tenant and
+    /// application).
+    pub async fn get_platform_handle(&self) -> Result<Value, Error> {
+        let url = endpoints::evidence_platform_handle_url(&self.origin)?;
+        self.get_with_retry(&url).await
+    }
+
     pub async fn get_dispute_state(&self, claim_id: &str) -> Result<Value, Error> {
         let url = endpoints::contribution_dispute_url(&self.origin, claim_id)?;
         self.get_with_retry(&url).await

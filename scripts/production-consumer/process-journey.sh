@@ -199,6 +199,7 @@ if [ "${RATAHQ_PROCESS_GATE_MODE:-journey}" = contribution ]; then
         process_refuses_all_negative_cases_without_bypass \
         process_proves_backup_restore_into_isolated_database \
         process_proves_live_trust_opinions_match_an_independent_engine_run \
+        process_proves_zero_configuration_trust_from_platform_and_member_signals \
         boundary_routes_fixtures_shapes_headers \
         boundary_idempotency_and_parallel_replay \
         boundary_auth_tenants_and_gets \
@@ -265,6 +266,7 @@ tests=(
     process_refuses_all_negative_cases_without_bypass
     process_proves_backup_restore_into_isolated_database
     process_proves_live_trust_opinions_match_an_independent_engine_run
+    process_proves_zero_configuration_trust_from_platform_and_member_signals
 )
 
 if [ "$#" -gt 1 ]; then
@@ -277,7 +279,8 @@ if [ "$#" -eq 1 ]; then
         process_proves_result_retry_conflict_restart_and_recovery | \
         process_refuses_all_negative_cases_without_bypass | \
         process_proves_backup_restore_into_isolated_database | \
-        process_proves_live_trust_opinions_match_an_independent_engine_run)
+        process_proves_live_trust_opinions_match_an_independent_engine_run | \
+        process_proves_zero_configuration_trust_from_platform_and_member_signals)
             tests=("$selected_test")
             ;;
         *) fail "unsupported process test: $selected_test" ;;

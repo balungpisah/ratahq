@@ -46,8 +46,8 @@ pub use claims::{
 };
 pub(crate) use evidence::{EvidenceRecordPlan, EvidenceTransitionPlan};
 pub use evidence::{
-    EvidenceRecordRequest, EvidenceTransitionRequest, SubmittedEvidenceRecord,
-    SubmittedProtectedReference, SubmittedProvenance,
+    EvidenceRecordRequest, EvidenceTransitionRequest, PlatformHandleAnswer,
+    SubmittedEvidenceRecord, SubmittedProtectedReference, SubmittedProvenance,
 };
 pub use grants::{
     NarrowOwnerPresentationGrantCommand, OwnerPresentationGrantNarrowedResult,
@@ -74,7 +74,8 @@ pub use operation::{ConsumerOperationResult, OperationView};
 pub(crate) use operation::{PreparedConsumerOperation, decode_operation_view};
 pub(crate) use projection::{
     AdmittedMembership, AuthorizedSourceScope, ConsentWitness, MAX_PROJECTION_CURSOR_BYTES,
-    ReliabilityDerivationPlan, RoomModerationPlan,
+    ReliabilityDerivationPlan, RoomModerationPlan, is_workload_platform_handle,
+    membership_not_admitted,
 };
 pub use projection::{
     ContributionCoverageState, DEFAULT_PASSPORT_LIMIT, DisputeState, MAX_PASSPORT_LIMIT,

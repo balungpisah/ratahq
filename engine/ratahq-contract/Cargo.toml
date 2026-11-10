@@ -7,6 +7,7 @@ description = "Dependency-light RataHQ consumer wire contract: problem registry 
 
 [dependencies]
 base64.workspace = true
+ratahq-canonical.workspace = true
 ratahq-identifiers.workspace = true
 serde.workspace = true
 url.workspace = true

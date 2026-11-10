@@ -6,9 +6,11 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
 mod history;
+mod platform;
 pub mod problem;
 
 pub use history::{BUSINESS_EVENT_KINDS, BusinessEventKind, HistoryFilter, MAX_HISTORY_TEXT_BYTES};
+pub use platform::{PLATFORM_HANDLE_DOMAIN, is_platform_handle, platform_handle};
 
 use base64::{
     DecodeError, DecodeSliceError, Engine as _, engine::general_purpose::URL_SAFE_NO_PAD,

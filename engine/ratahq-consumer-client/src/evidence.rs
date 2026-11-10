@@ -943,6 +943,42 @@ pub(crate) mod tests {
         key.verify_strict(content, &signature).unwrap();
     }
 
+    /// The platform handle is just a handle to the client: a record and a transition naming it
+    /// as the actor sign and canonicalise like any other (design §4).
+    #[test]
+    fn the_platform_handle_signs_as_an_actor_like_any_handle() {
+        let credential = fixture_credential();
+        let signed = fixture(&contract().join("fixtures/positive/evidence-record-request.json"));
+        let envelope = &signed["record"]["wire"]["content"]["envelope"];
+        let platform = crate::platform_handle(
+            envelope["tenant_id"].as_str().unwrap(),
+            envelope["application_id"].as_str().unwrap(),
+        );
+        let mut unsigned = unsigned_record(&signed);
+        unsigned["content"]["envelope"]["actor_handle"] = json!(platform);
+        let produced = SignedEvidence::sign_record(&credential, &unsigned).unwrap();
+        assert_eq!(
+            produced.body()["record"]["wire"]["content"]["envelope"]["actor_handle"],
+            json!(platform)
+        );
+        let bytes = canonical_evidence_record_content(
+            unsigned["kind"].as_str().unwrap(),
+            &produced.body()["record"]["wire"]["content"],
+        )
+        .unwrap();
+        verify(&bytes, produced.body()["signature_hex"].as_str().unwrap());
+
+        let signed =
+            fixture(&contract().join("fixtures/positive/evidence-transition-request.json"));
+        let mut unsigned = unsigned_transition(&signed);
+        unsigned["content"]["actor_handle"] = json!(platform);
+        let produced = SignedEvidence::sign_transition(&credential, &unsigned).unwrap();
+        assert_eq!(
+            produced.body()["transition"]["content"]["actor_handle"],
+            json!(platform)
+        );
+    }
+
     /// Every positive (and boundary) evidence request fixture: the client's canonical bytes are
     /// exactly the fixture content's bytes in document order, the fixture's signature verifies
     /// over them under the fixture key, and signing the unsigned input reproduces the whole

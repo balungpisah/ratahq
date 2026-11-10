@@ -31,7 +31,7 @@ use crate::{
         RoomInfluenceGrouping, RoomModerationPolicy, check_snapshot_admissibility,
     },
     trust_opinion::{DEFAULT_CACHED_AREAS, MAX_CACHED_AREAS, TrustAreaCache},
-    trust_release::{AdmittedTrustRelease, TrustRelease},
+    trust_release::{AdmittedTrustRelease, TrustGovernance, TrustRelease, trust_defaults},
 };
 
 /// One evidence signer identity trusted for ledger ingestion, expressed as public material.
@@ -81,7 +81,8 @@ pub struct ContextualEvidenceCatalog {
     /// Mapping set wires; admitted per request against the admitted packs.
     #[serde(default)]
     pub mapping_sets: Vec<MappingSetWire>,
-    /// Governor-signed trust releases, at most one per (tenant, application, context).
+    /// Governor-signed trust releases, at most one per (tenant, application, context). Optional:
+    /// a scope without one is served under the built-in defaults.
     #[serde(default)]
     pub trust_releases: Vec<TrustRelease>,
     /// Area graphs this instance keeps, `1..=MAX_CACHED_AREAS`; absent means
@@ -242,6 +243,9 @@ impl ContextualEvidence {
                 ),
             });
         }
+        trust_defaults().map_err(|error| ServiceError::StartRefused {
+            detail: format!("the built-in trust parameter set refused: {error}"),
+        })?;
         let mut trust_releases = BTreeMap::new();
         for release in &catalog.trust_releases {
             let admitted =
@@ -439,22 +443,36 @@ impl ContextualEvidence {
 }
 
 impl ContextualEvidence {
-    /// The governed pieces one trust opinion needs, or `None` when no release is configured for
-    /// this workload and context. The window and anchors are checked by the caller.
+    /// The governed pieces one trust opinion needs: the release configured for this workload
+    /// and context, else the built-in defaults with the application's platform handle as the
+    /// one anchor and verifier. A configured release's window and anchors are checked by the
+    /// caller.
     pub(crate) fn trust_parts(
         &self,
         tenant: &TenantId,
         application: &ApplicationId,
         context: &ContextId,
         custody: &ServiceCustody,
-    ) -> Option<TrustServingParts> {
-        let release =
-            self.trust_releases
-                .get(&(tenant.clone(), application.clone(), context.clone()))?;
-        Some(TrustServingParts {
+    ) -> Result<TrustServingParts, ServiceError> {
+        let platform = crate::evidence_contracts::platform_handle_of(tenant, application);
+        let governance =
+            match self
+                .trust_releases
+                .get(&(tenant.clone(), application.clone(), context.clone()))
+            {
+                Some(release) => TrustGovernance::Release(Arc::clone(release)),
+                None => TrustGovernance::defaults(platform.clone()).map_err(|error| {
+                    ServiceError::DurableStateUnreadable {
+                        detail: format!("the built-in trust parameter set refused: {error}"),
+                    }
+                })?,
+            };
+        Ok(TrustServingParts {
             tenant: tenant.clone(),
             application: application.clone(),
-            release: Arc::clone(release),
+            context: context.clone(),
+            platform,
+            governance: Arc::new(governance),
             keys: self.keys.clone(),
             cut_cache: self.cut_cache.clone(),
             areas: self.trust_areas.clone(),
@@ -478,7 +496,10 @@ impl ContextualEvidence {
 pub(crate) struct TrustServingParts {
     pub tenant: TenantId,
     pub application: ApplicationId,
-    pub release: Arc<AdmittedTrustRelease>,
+    pub context: ContextId,
+    /// The application's platform handle (`ratahq_contract::platform_handle`).
+    pub platform: MembershipHandle,
+    pub governance: Arc<TrustGovernance>,
     pub keys: EvidenceKeyRegistry,
     pub cut_cache: crate::evidence_persistence::DerivationCutCache,
     pub areas: TrustAreaCache,

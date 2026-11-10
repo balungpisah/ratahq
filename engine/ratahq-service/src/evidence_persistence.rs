@@ -3,10 +3,10 @@
 //! This module extends the Phase 2 admission boundary into authoritative persistence. It does
 //! not create a rival person-balance store, a fixture, or a parameter: persistence runs through
 //! the existing [`ratahq_store::Store`] contract, and admission rules stay exactly the Phase 2
-//! ones. Its only HTTP reach is the workload evidence intake
-//! ([`crate::evidence_intake::EvidenceIntake`]). No consumer surface emits
-//! contextual-orientation or propagated-standing output. Nothing here authorizes a concealed
-//! evaluation, an external pilot, person-facing contextual output, or production activation.
+//! ones. The public evidence routes write this ledger through the workload evidence intake
+//! ([`crate::evidence_intake::EvidenceIntake`]); the trust-opinion route
+//! (`POST /api/v1/passport/trust-opinion`) reads it, through the authenticated derivation cut,
+//! to compute live trust opinions (`docs/plans/2026-11-10-platform-trust-api.md`).
 //!
 //! # What Phase 3 adds
 //!
@@ -108,8 +108,9 @@ use crate::evidence_contracts::{
     AssessmentWire, BoundaryActionWire, DeliveryIdentity, DeliveryOutcome, EvidenceContractError,
     EvidenceEnvelope, EvidenceLifecycleTransitionWire, EvidenceRecordRef, IdempotencyKey,
     LedgerRecordState, LifecycleStatus, MembershipHandle, OutcomeWire, PortableClaimWire,
-    ResolutionWire, SafetyReportWire, TransitionId, TransitionKind, TypedInteractionEventWire,
-    UnifiedEvidenceLedger, UpstreamFactId, require_digest, validate_identifier,
+    ResolutionWire, SafetyReportWire, SubmissionAuthority, TransitionId, TransitionKind,
+    TypedInteractionEventWire, UnifiedEvidenceLedger, UpstreamFactId, require_digest,
+    require_platform_handle_placement, validate_identifier,
 };
 
 /// Version 3 names the admission authority of every entry and scopes delivery identities by
@@ -360,6 +361,15 @@ pub enum EvidenceSigner {
     WorkloadClient(WorkloadSigningKey),
 }
 
+impl EvidenceSigner {
+    pub(crate) fn authority(&self) -> SubmissionAuthority {
+        match self {
+            Self::TrustedActor => SubmissionAuthority::Operator,
+            Self::WorkloadClient(_) => SubmissionAuthority::Workload,
+        }
+    }
+}
+
 /// A workload client's registered Ed25519 verifying key, the only scope it may sign for, and
 /// the registration coordinates its entries record.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -399,6 +409,13 @@ impl AdmittedUnder {
                 key_epoch: key.key_epoch,
                 verifying_key_hex: hex::encode(key.verifying_key),
             },
+        }
+    }
+
+    fn authority(&self) -> SubmissionAuthority {
+        match self {
+            Self::TrustedActor => SubmissionAuthority::Operator,
+            Self::WorkloadClient { .. } => SubmissionAuthority::Workload,
         }
     }
 
@@ -897,6 +914,7 @@ pub trait EvidenceWire: Clone + Sized {
         view: &mut UnifiedEvidenceLedger,
         wire: Self,
         now: u64,
+        authority: SubmissionAuthority,
     ) -> Result<DeliveryOutcome, EvidenceContractError>;
 }
 
@@ -938,8 +956,9 @@ macro_rules! durable_evidence_wire {
                 view: &mut UnifiedEvidenceLedger,
                 wire: Self,
                 now: u64,
+                authority: SubmissionAuthority,
             ) -> Result<DeliveryOutcome, EvidenceContractError> {
-                $admit(view, wire, now)
+                $admit(view, wire, now, authority)
             }
         }
     };
@@ -959,7 +978,7 @@ durable_evidence_wire!(
     Event,
     event_id,
     upstream,
-    |view: &mut UnifiedEvidenceLedger, wire, now| view.deliver_event(wire, now)
+    |view: &mut UnifiedEvidenceLedger, wire, now, _| view.deliver_event(wire, now)
 );
 durable_evidence_wire!(
     AssessmentWire,
@@ -967,7 +986,7 @@ durable_evidence_wire!(
     Assessment,
     assessment_id,
     upstream,
-    |view: &mut UnifiedEvidenceLedger, wire, now| view.deliver_assessment(wire, now)
+    |view: &mut UnifiedEvidenceLedger, wire, now, _| view.deliver_assessment(wire, now)
 );
 durable_evidence_wire!(
     OutcomeWire,
@@ -975,7 +994,7 @@ durable_evidence_wire!(
     Outcome,
     outcome_id,
     upstream,
-    |view: &mut UnifiedEvidenceLedger, wire, now| view.admit_outcome(wire, now)
+    |view: &mut UnifiedEvidenceLedger, wire, now, _| view.admit_outcome(wire, now)
 );
 durable_evidence_wire!(
     ResolutionWire,
@@ -983,8 +1002,8 @@ durable_evidence_wire!(
     Resolution,
     resolution_id,
     none,
-    |view: &mut UnifiedEvidenceLedger, wire, now| view
-        .resolve(wire, now)
+    |view: &mut UnifiedEvidenceLedger, wire, now, authority| view
+        .resolve_under(wire, now, authority)
         .map(|_| DeliveryOutcome::Accepted)
 );
 durable_evidence_wire!(
@@ -993,7 +1012,7 @@ durable_evidence_wire!(
     BoundaryAction,
     boundary_action_id,
     none,
-    |view: &mut UnifiedEvidenceLedger, wire, now| view.admit_boundary_action(wire, now)
+    |view: &mut UnifiedEvidenceLedger, wire, now, _| view.admit_boundary_action(wire, now)
 );
 durable_evidence_wire!(
     SafetyReportWire,
@@ -1001,7 +1020,7 @@ durable_evidence_wire!(
     SafetyReport,
     safety_report_id,
     none,
-    |view: &mut UnifiedEvidenceLedger, wire, now| view.admit_safety_report(wire, now)
+    |view: &mut UnifiedEvidenceLedger, wire, now, _| view.admit_safety_report(wire, now)
 );
 durable_evidence_wire!(
     PortableClaimWire,
@@ -1009,7 +1028,7 @@ durable_evidence_wire!(
     PortableClaim,
     portable_claim_id,
     none,
-    |view: &mut UnifiedEvidenceLedger, wire, now| view.admit_portable_claim(wire, now)
+    |view: &mut UnifiedEvidenceLedger, wire, now, _| view.admit_portable_claim(wire, now)
 );
 
 /// The stored form of one admitted record: the exact Phase 2 wire plus the Phase 3 field
@@ -1117,32 +1136,67 @@ impl PersistedRecord {
         }
     }
 
-    /// Revalidate-and-apply one stored record into a rebuilding view, through the exact
-    /// Phase 2 admission path for its kind at the stamped ingestion instant.
+    /// Every membership handle this record names: the actor, then the others (subject,
+    /// boundary target, corroboration sources).
+    pub(crate) fn named_handles(&self) -> (&MembershipHandle, Vec<&MembershipHandle>) {
+        let others = match self {
+            Self::Event { wire } => vec![&wire.content.subject_handle],
+            Self::Assessment { wire } => vec![&wire.content.subject_handle],
+            Self::Outcome { wire } => vec![&wire.content.subject_handle],
+            Self::Resolution { .. } => Vec::new(),
+            Self::BoundaryAction { wire } => vec![&wire.content.target_handle],
+            Self::SafetyReport { wire } => std::iter::once(&wire.content.subject_handle)
+                .chain(
+                    wire.content
+                        .corroborations
+                        .iter()
+                        .map(|corroboration| &corroboration.source_handle),
+                )
+                .collect(),
+            Self::PortableClaim { wire } => vec![&wire.content.subject_handle],
+        };
+        (&self.envelope().actor_handle, others)
+    }
+
+    /// Apply one record into a view through the exact Phase 2 admission path for its kind at
+    /// instant `now`, under the authority it is (or was) submitted under. Admission and
+    /// rebuild both come here, so a rebuild accepts exactly what admission accepted.
     fn admit_into(
         &self,
         view: &mut UnifiedEvidenceLedger,
         now: u64,
+        authority: SubmissionAuthority,
     ) -> Result<DeliveryOutcome, EvidenceContractError> {
+        let envelope = self.envelope();
+        let (actor, others) = self.named_handles();
+        require_platform_handle_placement(
+            &envelope.tenant_id,
+            &envelope.application_id,
+            actor,
+            &others,
+            authority,
+        )?;
         match self.clone() {
             Self::Event { wire } => {
-                <TypedInteractionEventWire as EvidenceWire>::admit_into(view, wire, now)
+                <TypedInteractionEventWire as EvidenceWire>::admit_into(view, wire, now, authority)
             }
             Self::Assessment { wire } => {
-                <AssessmentWire as EvidenceWire>::admit_into(view, wire, now)
+                <AssessmentWire as EvidenceWire>::admit_into(view, wire, now, authority)
             }
-            Self::Outcome { wire } => <OutcomeWire as EvidenceWire>::admit_into(view, wire, now),
+            Self::Outcome { wire } => {
+                <OutcomeWire as EvidenceWire>::admit_into(view, wire, now, authority)
+            }
             Self::Resolution { wire } => {
-                <ResolutionWire as EvidenceWire>::admit_into(view, wire, now)
+                <ResolutionWire as EvidenceWire>::admit_into(view, wire, now, authority)
             }
             Self::BoundaryAction { wire } => {
-                <BoundaryActionWire as EvidenceWire>::admit_into(view, wire, now)
+                <BoundaryActionWire as EvidenceWire>::admit_into(view, wire, now, authority)
             }
             Self::SafetyReport { wire } => {
-                <SafetyReportWire as EvidenceWire>::admit_into(view, wire, now)
+                <SafetyReportWire as EvidenceWire>::admit_into(view, wire, now, authority)
             }
             Self::PortableClaim { wire } => {
-                <PortableClaimWire as EvidenceWire>::admit_into(view, wire, now)
+                <PortableClaimWire as EvidenceWire>::admit_into(view, wire, now, authority)
             }
         }
     }
@@ -2154,7 +2208,10 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
         // Full Phase 2 admission on a probe: nothing is persisted that admission would
         // refuse, and nothing is applied that the store has not accepted.
         let mut probe = self.view.clone();
-        let outcome = W::admit_into(&mut probe, wire.clone(), now)?;
+        let outcome =
+            wire.clone()
+                .into_persisted()
+                .admit_into(&mut probe, now, signer.authority())?;
         if outcome != DeliveryOutcome::Accepted {
             // The delivery binding was checked above; a duplicate here means the view and
             // the binding table disagree, which is a divergence, not an admission.
@@ -2356,7 +2413,7 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
         }
         let now = self.stamp_ingestion_time()?;
         let mut probe = self.view.clone();
-        let next = probe.apply_transition(wire.clone(), now)?;
+        let next = probe.apply_transition_under(wire.clone(), now, signer.authority())?;
         let resulting_lifecycle_revision = probe
             .lifecycle_revision(&wire.content.target)
             .ok_or(EvidencePersistenceError::LedgerViewDiverged)?;
@@ -3484,10 +3541,11 @@ async fn rebuild_from_loaded<S: EvidenceV2Store>(
                     )));
                 }
             }
-            match entry
-                .record
-                .admit_into(view, entry.ingested_at_unix_seconds)
-            {
+            match entry.record.admit_into(
+                view,
+                entry.ingested_at_unix_seconds,
+                entry.admitted_under.authority(),
+            ) {
                 Ok(DeliveryOutcome::Accepted) => {
                     admitted_entries.push(entry);
                 }
@@ -3612,7 +3670,11 @@ async fn rebuild_from_loaded<S: EvidenceV2Store>(
                     "two stored transitions share one delivery identity".to_owned(),
                 ));
             }
-            match view.apply_transition(entry.wire.clone(), entry.ingested_at_unix_seconds) {
+            match view.apply_transition_under(
+                entry.wire.clone(),
+                entry.ingested_at_unix_seconds,
+                entry.admitted_under.authority(),
+            ) {
                 Ok(_) => {
                     let found = view
                         .lifecycle_revision(&entry.wire.content.target)

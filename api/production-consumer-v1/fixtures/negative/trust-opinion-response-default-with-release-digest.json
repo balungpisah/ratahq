@@ -1,0 +1,79 @@
+{
+  "result": {
+    "subject": "c47e2a9b05d13f86e1a4b7c2d9f0e358",
+    "area": "context-delivery",
+    "view": "community",
+    "favourable": "1.1093",
+    "unfavourable": "0.0313",
+    "evidence": "1.1406",
+    "expected": "0.6716",
+    "lower_bound": "0.3294",
+    "uncertainty": "0.6369",
+    "band": "weak",
+    "contributing_referees": 2,
+    "distinct_dependencies": 5,
+    "abstentions": [],
+    "disputed_excluded": 0,
+    "lineage": {
+      "method_id": "ratahq-evidence-flow-trust/1",
+      "parameter_source": "default",
+      "parameter_set_id": "ratahq-trust-defaults/1",
+      "parameter_digest": "sha256:d72131c852ac5d05b8e4e0516a3569709bd473fd1c177007b8e72c4766ee95f8",
+      "evidence_journal_head": 23,
+      "evaluated_at_unix_seconds": 1700351999,
+      "release_digest": "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+    },
+    "explanation": {
+      "referees": [
+        {
+          "member": "86dbafadf89fac849a392392f5015f83",
+          "referee_weight": "1.0000",
+          "weight": "1.0000",
+          "evidence": [
+            {
+              "class": "outcome-verified",
+              "polarity": "favourable",
+              "amount": "1.0000"
+            }
+          ],
+          "path": {
+            "members": [
+              "86dbafadf89fac849a392392f5015f83"
+            ],
+            "mass": "0.2500"
+          }
+        },
+        {
+          "member": "1b6e0d4f8a2c47e9b3f5a1c09d7e2b68",
+          "referee_weight": "0.0624",
+          "weight": "0.1406",
+          "evidence": [
+            {
+              "class": "activity-attested",
+              "polarity": "favourable",
+              "amount": "0.7500"
+            },
+            {
+              "class": "vouch",
+              "polarity": "favourable",
+              "amount": "1.0000"
+            },
+            {
+              "class": "vouch",
+              "polarity": "unfavourable",
+              "amount": "0.5000"
+            }
+          ],
+          "path": {
+            "members": [
+              "86dbafadf89fac849a392392f5015f83",
+              "1b6e0d4f8a2c47e9b3f5a1c09d7e2b68"
+            ],
+            "mass": "0.0156"
+          }
+        }
+      ],
+      "omitted": 0
+    }
+  }
+}

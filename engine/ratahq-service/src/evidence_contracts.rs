@@ -181,10 +181,51 @@ pub enum EvidenceContractError {
     SelfDirectedEvidence,
     #[error("the governed re-entry budget is exhausted")]
     ReEntryBudgetExhausted,
+    #[error(
+        "the platform handle may only be the actor of its own application's workload submissions"
+    )]
+    PlatformHandleMisplaced,
     #[error("record identity is immutable and already admitted")]
     ImmutableRecordIdentity,
     #[error("serialization failed: {0}")]
     Serialization(String),
+}
+
+/// Who submitted a record or transition: the operator's offline tool or an authenticated
+/// workload. Only a workload may speak as its application's platform handle.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SubmissionAuthority {
+    Operator,
+    Workload,
+}
+
+/// The platform handle of `application` in `tenant` (`ratahq_contract::platform_handle`).
+pub fn platform_handle_of(tenant: &TenantId, application: &ApplicationId) -> MembershipHandle {
+    // 32 lowercase hex always passes the identifier grammar; the fallback is unreachable and
+    // keeps this total without a panic.
+    let handle = ratahq_contract::platform_handle(tenant.as_str(), application.as_str());
+    MembershipHandle::new(handle).unwrap_or_else(|_| MembershipHandle(String::new()))
+}
+
+/// The platform-handle rule of `docs/plans/2026-11-10-platform-trust-api.md` §4 ("The platform
+/// handle in the evidence rules"): the application's platform handle is admitted only as the
+/// `actor` and only under workload authority; as any other handle a record names (subject,
+/// boundary target, corroboration source) it is refused. Another application's platform handle
+/// is not special here: it is an unknown handle, which workload admission already refuses.
+pub(crate) fn require_platform_handle_placement(
+    tenant: &TenantId,
+    application: &ApplicationId,
+    actor: &MembershipHandle,
+    others: &[&MembershipHandle],
+    authority: SubmissionAuthority,
+) -> Result<(), EvidenceContractError> {
+    let platform = platform_handle_of(tenant, application);
+    if others.contains(&&platform)
+        || (*actor == platform && authority != SubmissionAuthority::Workload)
+    {
+        return Err(EvidenceContractError::PlatformHandleMisplaced);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -948,6 +989,24 @@ impl UnifiedEvidenceLedger {
         wire: ResolutionWire,
         now: u64,
     ) -> Result<Resolution, EvidenceContractError> {
+        self.resolve_under(wire, now, SubmissionAuthority::Operator)
+    }
+
+    /// [`Self::resolve`] under an explicit submitting authority.
+    ///
+    /// The resolver must differ from the outcome's actor because that rule stops members
+    /// validating themselves. It is relaxed only when the resolver and the outcome's actor are
+    /// both the application's own platform handle on a workload submission: the platform is
+    /// the declared authority in its own application and may record an outcome and the
+    /// resolution that names it (`docs/plans/2026-11-10-platform-trust-api.md` §4, "The
+    /// platform handle in the evidence rules"). The resolver must still differ from the
+    /// assessment's actor, so the platform never resolves an assessment it authored.
+    pub fn resolve_under(
+        &mut self,
+        wire: ResolutionWire,
+        now: u64,
+        authority: SubmissionAuthority,
+    ) -> Result<Resolution, EvidenceContractError> {
         let resolution = Resolution::admit(wire, now)?;
         let wire = resolution.wire();
         match self.delivery_binding(&DeliveryIdentity::of_envelope(&wire.content.envelope)) {
@@ -963,8 +1022,12 @@ impl UnifiedEvidenceLedger {
         let outcome_ref = EvidenceRecordRef::Outcome(wire.content.outcome_id.clone());
         let assessment = self.require_live_active(&assessment_ref, now)?;
         let outcome_state = self.require_live_active(&outcome_ref, now)?;
-        if wire.content.envelope.actor_handle == assessment.actor_handle
-            || wire.content.envelope.actor_handle == outcome_state.actor_handle
+        let envelope = &wire.content.envelope;
+        let resolver = &envelope.actor_handle;
+        let platform_outcome = authority == SubmissionAuthority::Workload
+            && *resolver == platform_handle_of(&envelope.tenant_id, &envelope.application_id);
+        if *resolver == assessment.actor_handle
+            || (*resolver == outcome_state.actor_handle && !platform_outcome)
         {
             return Err(EvidenceContractError::ResolutionAuthorityNotPlural);
         }
@@ -987,6 +1050,18 @@ impl UnifiedEvidenceLedger {
         &mut self,
         wire: EvidenceLifecycleTransitionWire,
         now: u64,
+    ) -> Result<LifecycleStatus, EvidenceContractError> {
+        self.apply_transition_under(wire, now, SubmissionAuthority::Operator)
+    }
+
+    /// [`Self::apply_transition`] under an explicit submitting authority: the target
+    /// application's platform handle ([`platform_handle_of`]) may be the transition's actor only
+    /// on a workload submission.
+    pub fn apply_transition_under(
+        &mut self,
+        wire: EvidenceLifecycleTransitionWire,
+        now: u64,
+        authority: SubmissionAuthority,
     ) -> Result<LifecycleStatus, EvidenceContractError> {
         require_schema(
             &wire.schema_version,
@@ -1019,6 +1094,13 @@ impl UnifiedEvidenceLedger {
                 .records
                 .get(&content.target)
                 .ok_or(EvidenceContractError::UnknownRecord)?;
+            require_platform_handle_placement(
+                &state.tenant_id,
+                &state.application_id,
+                &content.actor_handle,
+                &[],
+                authority,
+            )?;
             (
                 DeliveryIdentity::of_transition(state, content),
                 state.status,
@@ -2067,6 +2149,138 @@ mod tests {
             ),
             NOW,
         ));
+    }
+
+    fn platform() -> String {
+        ratahq_contract::platform_handle("tenant-1", "application-1")
+    }
+
+    /// Design §4: the platform handle may author an outcome and the resolution naming it on a
+    /// workload submission, never on an operator one, and never resolves its own assessment.
+    #[test]
+    fn the_platform_may_resolve_its_own_outcome_only_as_a_workload_and_never_its_assessment() {
+        let platform = platform();
+        let mut ledger = UnifiedEvidenceLedger::new();
+        must(ledger.deliver_assessment(
+            assessment_wire("assessment-1", "assessor-1", "delivery-1", "fact-1"),
+            NOW,
+        ));
+        must(ledger.admit_outcome(
+            outcome_wire("outcome-1", &platform, "delivery-2", "fact-2"),
+            NOW,
+        ));
+        let by_platform =
+            |id: &str, key: &str| resolution_wire(id, &platform, key, "assessment-1", "outcome-1");
+        assert_eq!(
+            ledger.resolve_under(
+                by_platform("resolution-1", "delivery-3"),
+                NOW,
+                SubmissionAuthority::Operator
+            ),
+            Err(EvidenceContractError::ResolutionAuthorityNotPlural),
+            "the relaxation is a workload's alone"
+        );
+        must(ledger.resolve_under(
+            by_platform("resolution-1", "delivery-3"),
+            NOW,
+            SubmissionAuthority::Workload,
+        ));
+
+        // A member's outcome resolved by that same member stays refused on a workload.
+        must(ledger.admit_outcome(
+            outcome_wire("outcome-2", "observer-1", "delivery-4", "fact-3"),
+            NOW,
+        ));
+        assert_eq!(
+            ledger.resolve_under(
+                resolution_wire(
+                    "resolution-2",
+                    "observer-1",
+                    "delivery-5",
+                    "assessment-1",
+                    "outcome-2"
+                ),
+                NOW,
+                SubmissionAuthority::Workload
+            ),
+            Err(EvidenceContractError::ResolutionAuthorityNotPlural)
+        );
+
+        // The platform's own assessment, resolved by the platform against its own outcome.
+        must(ledger.deliver_assessment(
+            assessment_wire("assessment-2", &platform, "delivery-6", "fact-4"),
+            NOW,
+        ));
+        assert_eq!(
+            ledger.resolve_under(
+                resolution_wire(
+                    "resolution-3",
+                    &platform,
+                    "delivery-7",
+                    "assessment-2",
+                    "outcome-1"
+                ),
+                NOW,
+                SubmissionAuthority::Workload
+            ),
+            Err(EvidenceContractError::ResolutionAuthorityNotPlural)
+        );
+    }
+
+    #[test]
+    fn the_platform_handle_is_placed_only_as_a_workload_actor() {
+        let tenant = must(TenantId::new("tenant-1"));
+        let application = must(ApplicationId::new("application-1"));
+        let platform_handle = platform_handle_of(&tenant, &application);
+        assert_eq!(platform_handle.as_str(), platform());
+        let member = id("member-1", MembershipHandle::new);
+        let place = |actor: &MembershipHandle, others: &[&MembershipHandle], authority| {
+            require_platform_handle_placement(&tenant, &application, actor, others, authority)
+        };
+        assert_eq!(
+            place(&platform_handle, &[&member], SubmissionAuthority::Workload),
+            Ok(())
+        );
+        assert_eq!(
+            place(&platform_handle, &[&member], SubmissionAuthority::Operator),
+            Err(EvidenceContractError::PlatformHandleMisplaced)
+        );
+        for authority in [SubmissionAuthority::Workload, SubmissionAuthority::Operator] {
+            assert_eq!(
+                place(&member, &[&platform_handle], authority),
+                Err(EvidenceContractError::PlatformHandleMisplaced),
+                "never a subject, target or corroboration source"
+            );
+            assert_eq!(place(&member, &[], authority), Ok(()));
+        }
+        // Another application's platform handle is not special to this application.
+        let foreign = platform_handle_of(&tenant, &must(ApplicationId::new("application-2")));
+        assert_eq!(
+            place(&foreign, &[&member], SubmissionAuthority::Operator),
+            Ok(())
+        );
+
+        // A transition by the platform handle: refused for the operator, applied for a workload.
+        let mut ledger = UnifiedEvidenceLedger::new();
+        let wire = assessment_wire("assessment-1", &platform(), "delivery-1", "fact-1");
+        let digest = wire.content_digest.clone();
+        must(ledger.deliver_assessment(wire, NOW));
+        let withdrawal = transition_wire(
+            &platform(),
+            "delivery-2",
+            EvidenceRecordRef::Assessment(id("assessment-1", AssessmentId::new)),
+            TransitionKind::Withdrawal,
+            &digest,
+            None,
+        );
+        assert_eq!(
+            ledger.apply_transition(withdrawal.clone(), NOW),
+            Err(EvidenceContractError::PlatformHandleMisplaced)
+        );
+        assert_eq!(
+            ledger.apply_transition_under(withdrawal, NOW, SubmissionAuthority::Workload),
+            Ok(LifecycleStatus::Withdrawn)
+        );
     }
 
     #[test]

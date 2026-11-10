@@ -16,13 +16,20 @@
 //! current standing of the anchors and verifiers are checked per request, because both depend
 //! on `now`, on membership and on the continuity roster; failing either answers the typed
 //! abstention `release-unavailable`.
+//!
+//! A release is optional (design §4, "Zero configuration by default"): with none configured for
+//! an (application, context), the built-in parameter set [`TRUST_DEFAULTS_ID`] serves, the
+//! application's platform handle is the one anchor (one group, weight 1) and the one verifier.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 use ratahq_engine::{
     Rational,
     trust::{
-        parameters::{TimeDecay, TrustParameterSet, TrustParameters},
+        parameters::{
+            BandThresholds, ClassBudgets, ClassTable, ResourceCeilings, TimeDecay,
+            TrustParameterSet, TrustParameters,
+        },
         signal::{EvidenceClass, SeedGroupId},
     },
 };
@@ -77,7 +84,7 @@ pub struct TrustRelease {
     pub signature_hex: String,
 }
 
-#[derive(Debug, Error, Eq, PartialEq)]
+#[derive(Clone, Debug, Error, Eq, PartialEq)]
 pub enum TrustReleaseError {
     #[error("trust release schema is not {TRUST_RELEASE_SCHEMA}")]
     SchemaRefused,
@@ -236,6 +243,193 @@ impl AdmittedTrustRelease {
     pub fn in_effect(&self, now: u64) -> bool {
         self.release.content.effective_at_unix_seconds <= now
             && now < self.release.content.expires_at_unix_seconds
+    }
+}
+
+/// The version id of the built-in parameter set. A change of any value is a new version,
+/// never an edit of this one (design §4).
+pub const TRUST_DEFAULTS_ID: &str = "ratahq-trust-defaults/1";
+/// The one anchor group of the default community view: the platform handle alone.
+pub const PLATFORM_ANCHOR_GROUP: &str = "platform";
+const THIRTY_DAYS_SECONDS: u64 = 30 * 24 * 60 * 60;
+
+/// `ratahq-trust-defaults/1`: exactly the table of `docs/plans/2026-11-10-platform-trust-api.md`
+/// §4 (first values, untuned). The table does not fix `area_mapping` (empty: the served area is
+/// one context), `quantile_series_terms` (4,096, the value every trust test runs at) or the
+/// resource ceilings (200,000 members, 2,000,000 atoms, 2,000,000 edges, 64 seed groups: the
+/// largest scale measured in design §6).
+fn default_parameter_set() -> TrustParameterSet {
+    let monthly = |numerator, denominator| TimeDecay::Retention {
+        retention: Rational::new(numerator, denominator),
+        bucket_seconds: THIRTY_DAYS_SECONDS,
+    };
+    TrustParameterSet {
+        restart: Rational::new(1, 4),
+        decay: Rational::one(),
+        depth: 3,
+        prior_weight: Rational::from_integer(2),
+        base_rate: Rational::new(1, 2),
+        judge_prior: Rational::new(1, 4),
+        judge_prior_weight: Rational::from_integer(2),
+        class_weights: ClassTable {
+            outcome_verified: Rational::one(),
+            activity_attested: Rational::new(3, 4),
+            vouch: Rational::new(1, 2),
+            hearsay: Rational::new(1, 8),
+            interaction: Rational::new(1, 20),
+        },
+        endorsement_weight: Rational::new(1, 2),
+        time_decay: ClassTable {
+            outcome_verified: monthly(17, 18),
+            activity_attested: monthly(17, 18),
+            vouch: monthly(17, 18),
+            hearsay: monthly(17, 18),
+            interaction: monthly(3, 4),
+        },
+        endorsement_decay: monthly(17, 18),
+        area_mapping: Vec::new(),
+        pair_cap: Rational::from_integer(5),
+        budgets: ClassBudgets {
+            independent: Rational::one(),
+            common_control: Rational::new(1, 2),
+            provisional: Rational::new(1, 4),
+        },
+        clip_cap: Rational::one(),
+        anchor_quorum: 1,
+        publication_floor: Rational::new(1, 4),
+        bands: BandThresholds {
+            weak: Rational::new(1, 2),
+            moderate: Rational::from_integer(3),
+            strong: Rational::from_integer(10),
+        },
+        lower_tail: Rational::new(1, 10),
+        decimal_places: 4,
+        quantile_series_terms: 4_096,
+        ceilings: ResourceCeilings {
+            members: 200_000,
+            atoms: 2_000_000,
+            edges: 2_000_000,
+            seed_groups: 64,
+        },
+    }
+}
+
+/// The built-in parameter set, admitted by the same checks a release's set passes.
+#[derive(Debug)]
+pub(crate) struct TrustDefaults {
+    pub parameters: TrustParameters,
+    /// `sha256:` digest of the parameter set's JSON bytes, as for a release.
+    pub parameter_digest: String,
+    pub decay_bucket_seconds: Option<u64>,
+}
+
+static TRUST_DEFAULTS: std::sync::LazyLock<Result<TrustDefaults, TrustReleaseError>> =
+    std::sync::LazyLock::new(|| {
+        let set = default_parameter_set();
+        if !set.area_mapping.is_empty() || set.clip_cap < set.restart {
+            return Err(bound("the built-in parameter set cannot serve both views"));
+        }
+        let bytes = serde_json::to_vec(&set)
+            .map_err(|error| TrustReleaseError::Serialization(error.to_string()))?;
+        let decay_bucket_seconds = smallest_decay_bucket(&set);
+        let parameters = set
+            .validate()
+            .map_err(|error| TrustReleaseError::Parameters(error.to_string()))?;
+        Ok(TrustDefaults {
+            parameters,
+            parameter_digest: digest(&bytes),
+            decay_bucket_seconds,
+        })
+    });
+
+/// The admitted built-in parameter set; the service refuses start when it does not admit.
+pub(crate) fn trust_defaults() -> Result<&'static TrustDefaults, TrustReleaseError> {
+    TRUST_DEFAULTS.as_ref().map_err(Clone::clone)
+}
+
+/// What one (application, context) is served under: its configured release, or the defaults.
+#[derive(Debug)]
+pub(crate) enum TrustGovernance {
+    Release(Arc<AdmittedTrustRelease>),
+    Defaults {
+        defaults: &'static TrustDefaults,
+        /// The platform handle as the one anchor, group [`PLATFORM_ANCHOR_GROUP`], weight 1.
+        anchors: Vec<TrustReleaseAnchor>,
+    },
+}
+
+impl TrustGovernance {
+    /// The defaults with `platform` as the one anchor and the one verifier.
+    pub(crate) fn defaults(platform: MembershipHandle) -> Result<Self, TrustReleaseError> {
+        Ok(Self::Defaults {
+            defaults: trust_defaults()?,
+            anchors: vec![TrustReleaseAnchor {
+                membership_handle: platform,
+                anchor_group: SeedGroupId::new(PLATFORM_ANCHOR_GROUP)
+                    .map_err(|error| bound(error.to_string()))?,
+                raw_weight: Rational::one(),
+            }],
+        })
+    }
+
+    /// Tells the cache entries of one governance from another's: the release's content
+    /// digest, or the defaults' version id (a digest never equals it).
+    pub(crate) fn key(&self) -> &str {
+        match self {
+            Self::Release(release) => &release.release.content_digest,
+            Self::Defaults { .. } => TRUST_DEFAULTS_ID,
+        }
+    }
+
+    pub(crate) fn release(&self) -> Option<&Arc<AdmittedTrustRelease>> {
+        match self {
+            Self::Release(release) => Some(release),
+            Self::Defaults { .. } => None,
+        }
+    }
+
+    pub(crate) fn parameters(&self) -> &TrustParameters {
+        match self {
+            Self::Release(release) => &release.parameters,
+            Self::Defaults { defaults, .. } => &defaults.parameters,
+        }
+    }
+
+    pub(crate) fn parameter_digest(&self) -> &str {
+        match self {
+            Self::Release(release) => &release.parameter_digest,
+            Self::Defaults { defaults, .. } => &defaults.parameter_digest,
+        }
+    }
+
+    pub(crate) fn decay_bucket_seconds(&self) -> Option<u64> {
+        match self {
+            Self::Release(release) => release.decay_bucket_seconds,
+            Self::Defaults { defaults, .. } => defaults.decay_bucket_seconds,
+        }
+    }
+
+    pub(crate) fn anchors(&self) -> &[TrustReleaseAnchor] {
+        match self {
+            Self::Release(release) => &release.release.content.anchors,
+            Self::Defaults { anchors, .. } => anchors,
+        }
+    }
+
+    pub(crate) fn anchor_handles(&self) -> Vec<&MembershipHandle> {
+        self.anchors()
+            .iter()
+            .map(|anchor| &anchor.membership_handle)
+            .collect()
+    }
+
+    /// The release's verifiers (its anchors when it names none); under the defaults, the
+    /// platform handle.
+    pub(crate) fn verifier_handles(&self) -> Vec<&MembershipHandle> {
+        match self {
+            Self::Release(release) => release.release.content.verifier_handles(),
+            Self::Defaults { .. } => self.anchor_handles(),
+        }
     }
 }
 
@@ -398,6 +592,64 @@ mod tests {
         assert_eq!(parsed.verifiers.unwrap().len(), 1);
         value["verifier"] = serde_json::json!(["c".repeat(32)]);
         assert!(serde_json::from_value::<TrustReleaseContent>(value).is_err());
+    }
+
+    /// The digest of `ratahq-trust-defaults/1`, computed outside Rust from the design §4 table
+    /// (`json.dumps` of the same fields, compact, in declaration order). A silent edit of any
+    /// default value fails here; a deliberate change is a new version id and a new pin.
+    const TRUST_DEFAULTS_DIGEST: &str =
+        "sha256:d72131c852ac5d05b8e4e0516a3569709bd473fd1c177007b8e72c4766ee95f8";
+
+    #[test]
+    fn the_built_in_defaults_are_the_design_table_and_their_digest_is_pinned() {
+        let defaults = trust_defaults().unwrap();
+        assert_eq!(defaults.parameter_digest, TRUST_DEFAULTS_DIGEST);
+        assert_eq!(
+            defaults.parameter_digest,
+            digest(&serde_json::to_vec(defaults.parameters.set()).unwrap())
+        );
+        assert_eq!(defaults.decay_bucket_seconds, Some(2_592_000));
+        let set = defaults.parameters.set();
+        assert_eq!(set.restart, Rational::new(1, 4));
+        assert_eq!(set.depth, 3);
+        assert_eq!(set.judge_prior, Rational::new(1, 4));
+        assert_eq!(set.class_weights.interaction, Rational::new(1, 20));
+        assert_eq!(set.pair_cap, Rational::from_integer(5));
+        assert_eq!(set.budgets.common_control, Rational::new(1, 2));
+        assert_eq!(set.publication_floor, Rational::new(1, 4));
+        assert_eq!(set.bands.strong, Rational::from_integer(10));
+        assert_eq!(set.lower_tail, Rational::new(1, 10));
+        assert_eq!(
+            set.time_decay.interaction,
+            TimeDecay::Retention {
+                retention: Rational::new(3, 4),
+                bucket_seconds: 2_592_000
+            }
+        );
+        assert_eq!(TRUST_DEFAULTS_ID, "ratahq-trust-defaults/1");
+    }
+
+    #[test]
+    fn default_governance_anchors_and_verifies_at_the_platform_handle_alone() {
+        let platform = MembershipHandle::new("f".repeat(32)).unwrap();
+        let governance = TrustGovernance::defaults(platform.clone()).unwrap();
+        assert_eq!(governance.key(), TRUST_DEFAULTS_ID);
+        assert!(governance.release().is_none());
+        assert_eq!(governance.anchor_handles(), vec![&platform]);
+        assert_eq!(governance.verifier_handles(), vec![&platform]);
+        let anchor = &governance.anchors()[0];
+        assert_eq!(anchor.anchor_group.as_str(), PLATFORM_ANCHOR_GROUP);
+        assert_eq!(anchor.raw_weight, Rational::one());
+        assert_eq!(governance.parameter_digest(), TRUST_DEFAULTS_DIGEST);
+
+        let governor = SigningKey::from_bytes(&[7; 32]);
+        let release =
+            AdmittedTrustRelease::admit(sign_release(content(), &governor), &keys(&governor))
+                .unwrap();
+        let digest = release.release.content_digest.clone();
+        let governance = TrustGovernance::Release(Arc::new(release));
+        assert_eq!(governance.key(), digest);
+        assert_ne!(governance.key(), TRUST_DEFAULTS_ID);
     }
 
     #[test]

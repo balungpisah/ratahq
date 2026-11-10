@@ -153,6 +153,12 @@ duplicates, absent optional members as `null`), signs them, and fills `content_d
 signed body, so it is the same delivery; to redeliver after a lost response, submit the same
 content (and so the same key) again.
 
+To state what the platform knows first-hand as itself (a completed order, a staff role), use the
+application's platform handle as the `actor_handle`: `RatahqConsumer.Evidence.platform_handle/2`
+computes it from the tenant and application ids, and `Session.platform_handle/1` reads it from
+`GET /api/v1/evidence/platform-handle`. It is accepted only as an actor; see the contract README,
+"The platform handle".
+
 `Session.request/5` is the authenticated escape hatch for contract routes not yet wrapped;
 `Session.public_request/5` is its unauthenticated counterpart. Tests inject `:transport` and
 `:now`, so the unit tests need no external service. Transport regressions use loopback TCP/TLS

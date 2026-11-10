@@ -99,7 +99,8 @@
               "resource-budget-exceeded",
               "arithmetic-unavailable",
               "release-unavailable",
-              "viewer-control-unknown"
+              "viewer-control-unknown",
+              "no-platform-attestation"
             ]
           }
         },
@@ -112,11 +113,22 @@
           "type": "object",
           "additionalProperties": false,
           "required": [
-            "method_id"
+            "method_id",
+            "parameter_source"
           ],
           "properties": {
             "method_id": {
               "const": "ratahq-evidence-flow-trust/1"
+            },
+            "parameter_source": {
+              "enum": [
+                "default",
+                "release"
+              ],
+              "description": "`default`: no release is configured for this application and context, and the built-in parameter set `ratahq-trust-defaults/1` served, with the platform handle as the one anchor and verifier. `release`: the configured release served (or, with `release-unavailable`, could not)."
+            },
+            "parameter_set_id": {
+              "const": "ratahq-trust-defaults/1"
             },
             "release_digest": {
               "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/digest"
@@ -131,9 +143,60 @@
             "evaluated_at_unix_seconds": {
               "type": "integer",
               "minimum": 0,
-              "description": "Present only when the release configures time decay: the instant the graph was evaluated at, the last second of the current decay bucket (bucket start + bucket_seconds - 1)."
+              "description": "Present only when the parameter set configures time decay (the defaults do): the instant the graph was evaluated at, the last second of the current decay bucket (bucket start + bucket_seconds - 1)."
             }
-          }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "parameter_source": {
+                    "const": "default"
+                  }
+                }
+              },
+              "then": {
+                "allOf": [
+                  {
+                    "required": [
+                      "parameter_set_id"
+                    ]
+                  },
+                  {
+                    "not": {
+                      "anyOf": [
+                        {
+                          "required": [
+                            "release_digest"
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                ]
+              },
+              "else": {
+                "allOf": [
+                  {
+                    "required": [
+                      "release_digest"
+                    ]
+                  },
+                  {
+                    "not": {
+                      "anyOf": [
+                        {
+                          "required": [
+                            "parameter_set_id"
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ]
         },
         "explanation": {
           "type": "object",
@@ -154,7 +217,8 @@
                   "target-unknown",
                   "resource-budget-exceeded",
                   "release-unavailable",
-                  "viewer-control-unknown"
+                  "viewer-control-unknown",
+                  "no-platform-attestation"
                 ]
               }
             },
@@ -284,7 +348,8 @@
                     "target-unknown",
                     "resource-budget-exceeded",
                     "release-unavailable",
-                    "viewer-control-unknown"
+                    "viewer-control-unknown",
+                    "no-platform-attestation"
                   ]
                 }
               }
@@ -394,14 +459,15 @@
           }
         },
         {
-          "description": "Nothing is computed without a serving release, or for a viewer whose control is unknown.",
+          "description": "Nothing is computed for a configured release that cannot serve, for a viewer whose control is unknown, or for a community view under the defaults that the platform handle never seeded.",
           "if": {
             "properties": {
               "abstentions": {
                 "contains": {
                   "enum": [
                     "release-unavailable",
-                    "viewer-control-unknown"
+                    "viewer-control-unknown",
+                    "no-platform-attestation"
                   ]
                 }
               }

@@ -148,6 +148,14 @@ pub(crate) mod cut {
         MembershipHandle::new(format!("{n:032x}")).unwrap()
     }
 
+    /// The platform handle of `APP`.
+    pub(crate) fn platform() -> MembershipHandle {
+        platform_handle_of(
+            &TenantId::new("tenant-trust").unwrap(),
+            &ApplicationId::new(APP).unwrap(),
+        )
+    }
+
     fn digest() -> String {
         format!("sha256:{}", "0".repeat(64))
     }

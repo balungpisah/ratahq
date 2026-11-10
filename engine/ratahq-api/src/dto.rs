@@ -90,6 +90,12 @@ pub struct BusinessHistoryDetailResponse {
     pub detail: ratahq_store::BusinessEventSummary,
 }
 
+/// `GET /api/v1/evidence/platform-handle` answer.
+#[derive(Clone, Debug, Serialize)]
+pub struct PlatformHandleResponse {
+    pub result: ratahq_service::PlatformHandleAnswer,
+}
+
 /// `POST /api/v1/evidence/records` answer.
 #[derive(Clone, Debug, Serialize)]
 pub struct EvidenceRecordResponse {

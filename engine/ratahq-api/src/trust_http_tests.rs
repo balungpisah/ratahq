@@ -1,5 +1,6 @@
-//! `POST /api/v1/passport/trust-opinion` over the in-process router: exact bodies for a
-//! published and two abstaining opinions, strict JSON, authentication and scope.
+//! `POST /api/v1/passport/trust-opinion` and `GET /api/v1/evidence/platform-handle` over the
+//! in-process router: exact bodies for published (release and zero-configuration) and
+//! abstaining opinions, strict JSON, authentication and scope.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -524,6 +525,7 @@ async fn a_published_opinion_answers_its_exact_body() {
             "disputed_excluded": 0,
             "lineage": {
                 "method_id": "ratahq-evidence-flow-trust/1",
+                "parameter_source": "release",
                 "release_digest": fixture.release.content_digest,
                 "parameter_digest": digest(&parameters),
                 "evidence_journal_head": head(&fixture.store).await,
@@ -550,6 +552,7 @@ async fn a_published_opinion_answers_its_exact_body() {
 async fn abstaining_opinions_carry_no_numbers() {
     let fixture = fixture().await;
     let [_, _, target, _, silent] = &fixture.members;
+    // No release for this context: the defaults serve, and the platform never spoke.
     let (status, _, unreleased) = send(
         &fixture.app,
         post(
@@ -565,8 +568,8 @@ async fn abstaining_opinions_carry_no_numbers() {
             "subject": target,
             "area": "context-http-unreleased",
             "view": "community",
-            "abstentions": ["release-unavailable"],
-            "lineage": {"method_id": "ratahq-evidence-flow-trust/1"},
+            "abstentions": ["no-platform-attestation"],
+            "lineage": default_lineage(head(&fixture.store).await),
         }})
     );
 
@@ -593,6 +596,7 @@ async fn abstaining_opinions_carry_no_numbers() {
             "disputed_excluded": 0,
             "lineage": {
                 "method_id": "ratahq-evidence-flow-trust/1",
+                "parameter_source": "release",
                 "release_digest": fixture.release.content_digest,
                 "parameter_digest": digest(&parameters),
                 "evidence_journal_head": head(&fixture.store).await,
@@ -730,5 +734,279 @@ fn contract_request_fixtures_match_the_wire_adapter() {
         ),
     ] {
         assert!(serde_json::from_str::<TrustOpinionRequest>(refused).is_err());
+    }
+}
+
+const DEFAULTS_DIGEST: &str =
+    "sha256:d72131c852ac5d05b8e4e0516a3569709bd473fd1c177007b8e72c4766ee95f8";
+const THIRTY_DAYS: u64 = 2_592_000;
+
+fn default_lineage(head: u64) -> Value {
+    json!({
+        "method_id": "ratahq-evidence-flow-trust/1",
+        "parameter_source": "default",
+        "parameter_set_id": "ratahq-trust-defaults/1",
+        "parameter_digest": DEFAULTS_DIGEST,
+        "evidence_journal_head": head,
+        "evaluated_at_unix_seconds": NOW - NOW % THIRTY_DAYS + THIRTY_DAYS - 1,
+    })
+}
+
+fn platform_handle() -> String {
+    ratahq_contract::platform_handle(TENANT, APPLICATION)
+}
+
+#[tokio::test]
+async fn the_platform_handle_route_answers_its_exact_body_scope_and_method() {
+    let fixture = fixture().await;
+    let path = "/api/v1/evidence/platform-handle";
+    let (status, headers, answer) = send(
+        &fixture.app,
+        request("GET", path, String::new(), Some(&fixture.consumer)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+    assert_eq!(
+        answer,
+        json!({"result": {
+            "platform_handle": platform_handle(),
+            "tenant_id": TENANT,
+            "application_id": APPLICATION,
+        }})
+    );
+    assert_eq!(platform_handle().len(), 32);
+    assert!(!fixture.members.contains(&platform_handle()));
+
+    assert_problem(
+        &fixture.app,
+        request("GET", path, String::new(), None),
+        "invalid-token",
+    )
+    .await;
+    assert_problem(
+        &fixture.app,
+        request("GET", path, String::new(), Some(&fixture.manager)),
+        "access_token_scope_insufficient",
+    )
+    .await;
+    assert_problem(
+        &fixture.app,
+        request("POST", path, "{}".to_owned(), Some(&fixture.consumer)),
+        "method-not-allowed",
+    )
+    .await;
+}
+
+/// One platform observation, signed by the workload and naming the platform handle as actor.
+fn platform_observation(id: &str, subject: &str) -> (String, EvidenceRecordRequest) {
+    assessment(
+        id,
+        (&platform_handle(), subject),
+        AssessmentMeaning::Observation,
+        AssessmentDirection::Favorable,
+    )
+}
+
+/// The engine's answer for the zero-configuration body: members and atoms written out by hand.
+fn zero_configuration_engine(fixture: &Fixture, now: u64) -> Value {
+    use ratahq_engine::trust::{
+        number::Interval64,
+        request::{AreaRequest, Arithmetic, assess},
+    };
+    // `u64` length then bytes for each field, the domain first: written out, not called.
+    let mapped = |prefix: &str, domain: &str, fields: &[&str]| {
+        let mut message = Vec::new();
+        for field in std::iter::once(&domain).chain(fields) {
+            message.extend_from_slice(&(field.len() as u64).to_be_bytes());
+            message.extend_from_slice(field.as_bytes());
+        }
+        format!("{prefix}-{:x}", Sha256::digest(&message))
+    };
+    let area = mapped("a", "ratahq-trust-area/1", &[CONTEXT]);
+    let fact = |id: &str| {
+        mapped(
+            "d",
+            "ratahq-trust-dependency/1",
+            &["upstream-fact", &local(&format!("fact-{id}"))],
+        )
+    };
+    let [_, referee, target, ..] = &fixture.members;
+    let platform = platform_handle();
+    let mut members = vec![json!({
+        "id": platform,
+        "budget_key": mapped("p", "ratahq-trust-platform-budget/1", &[APPLICATION]),
+        "budget_class": "independent",
+    })];
+    for (index, handle) in fixture.members.iter().enumerate().take(4) {
+        members.push(json!({
+            "id": handle,
+            "budget_key": mapped("b", "ratahq-trust-budget/1", &[&format!("control-{index}")]),
+            "budget_class": "independent",
+        }));
+    }
+    members.sort_by(|left, right| left["id"].as_str().cmp(&right["id"].as_str()));
+    let atom = |source: &str, target: &str, polarity: &str, class: &str, id: &str| {
+        json!({
+            "source": source, "target": target, "area": area, "polarity": polarity,
+            "class": class, "dependency": fact(id), "observed_at": NOW - 500,
+        })
+    };
+    let [anchor, _, _, other, _] = &fixture.members;
+    // The worked vector under the defaults: no resolution counts (none is the platform's).
+    let mut atoms = vec![
+        atom(anchor, referee, "favourable", "vouch", "a-r-1"),
+        atom(anchor, referee, "favourable", "activity-attested", "a-r-2"),
+        atom(referee, target, "favourable", "vouch", "r-t-1"),
+        atom(referee, target, "favourable", "vouch", "r-t-2"),
+        atom(referee, target, "favourable", "activity-attested", "r-t-3"),
+        atom(referee, target, "unfavourable", "vouch", "r-t-4"),
+        atom(&platform, referee, "favourable", "outcome-verified", "p-r"),
+        atom(&platform, target, "favourable", "outcome-verified", "p-t"),
+    ];
+    for case in ["case-1", "case-2", "case-3", "case-4"] {
+        atoms.push(atom(
+            referee,
+            other,
+            "favourable",
+            "activity-attested",
+            case,
+        ));
+    }
+    let defaults: Value = serde_json::from_str(include_str!(
+        "../../../api/production-consumer-v1/fixtures/positive/trust-opinion-response-default.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        defaults["result"]["lineage"]["parameter_digest"],
+        DEFAULTS_DIGEST
+    );
+    let request: AreaRequest = serde_json::from_value(json!({
+        "area": area,
+        "now": now,
+        "parameters": default_parameters(),
+        "evidence": {"members": members, "atoms": atoms},
+        "view": {"kind": "community", "anchors": [{"member": platform, "group": "platform", "raw_weight": "1"}]},
+        "targets": [target],
+    }))
+    .unwrap();
+    let assessment = assess::<Interval64>(&request, Arithmetic::Interval64, Some(16)).unwrap();
+    let mut explanation = serde_json::to_value(&assessment.explanations.unwrap()[0]).unwrap();
+    explanation.as_object_mut().unwrap().remove("target");
+    json!({
+        "opinion": serde_json::to_value(&assessment.opinions[0]).unwrap(),
+        "explanation": explanation,
+    })
+}
+
+/// `ratahq-trust-defaults/1` as design §4 tabulates it, written out by hand; its digest is the
+/// pinned one.
+fn default_parameters() -> Value {
+    let monthly = |retention: &str| json!({"kind": "retention", "retention": retention, "bucket_seconds": THIRTY_DAYS});
+    let parameters = json!({
+        "restart": "1/4", "decay": "1", "depth": 3, "prior_weight": "2", "base_rate": "1/2",
+        "judge_prior": "1/4", "judge_prior_weight": "2",
+        "class_weights": {"outcome-verified": "1", "activity-attested": "3/4", "vouch": "1/2",
+            "hearsay": "1/8", "interaction": "1/20"},
+        "endorsement_weight": "1/2",
+        "time_decay": {"outcome-verified": monthly("17/18"), "activity-attested": monthly("17/18"),
+            "vouch": monthly("17/18"), "hearsay": monthly("17/18"), "interaction": monthly("3/4")},
+        "endorsement_decay": monthly("17/18"),
+        "area_mapping": [],
+        "pair_cap": "5",
+        "budgets": {"independent": "1", "common_control": "1/2", "provisional": "1/4"},
+        "clip_cap": "1", "anchor_quorum": 1, "publication_floor": "1/4",
+        "bands": {"weak": "1/2", "moderate": "3", "strong": "10"},
+        "lower_tail": "1/10", "decimal_places": 4, "quantile_series_terms": 4096,
+        "ceilings": {"members": 200000, "atoms": 2000000, "edges": 2000000, "seed_groups": 64}
+    });
+    // The digest covers the parameter set's own field order, not a re-sorted JSON map.
+    let set: ratahq_engine::trust::parameters::TrustParameterSet =
+        serde_json::from_value(parameters.clone()).unwrap();
+    assert_eq!(digest(&serde_json::to_vec(&set).unwrap()), DEFAULTS_DIGEST);
+    parameters
+}
+
+#[tokio::test]
+async fn a_zero_configuration_opinion_answers_its_exact_body() {
+    // The fixture's service restarted with a release; this one serves the same store with none.
+    let fixture = fixture().await;
+    let service = PersistedService::start(service_config(Vec::new()), fixture.store.clone())
+        .await
+        .unwrap();
+    let app = router(service).await;
+    let [_, referee, target, ..] = &fixture.members;
+    for (key, record) in [
+        platform_observation("p-r", referee),
+        platform_observation("p-t", target),
+    ] {
+        let (status, _, body) = send(
+            &app,
+            command_request(
+                "/api/v1/evidence/records",
+                serde_json::to_value(&record).unwrap(),
+                &fixture.consumer,
+                &key,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (status, _, answer) = send(
+        &app,
+        post(
+            Some(&fixture.consumer),
+            &body(&fixture, target, None, CONTEXT),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let lineage = default_lineage(head(&fixture.store).await);
+    let now = lineage["evaluated_at_unix_seconds"].as_u64().unwrap();
+    let engine = zero_configuration_engine(&fixture, now);
+    let opinion = &engine["opinion"];
+    let values = &opinion["values"];
+    assert!(
+        values.is_object(),
+        "the scenario publishes values: {engine}"
+    );
+    assert_eq!(
+        answer,
+        json!({"result": {
+            "subject": target,
+            "area": CONTEXT,
+            "view": "community",
+            "favourable": values["favourable"],
+            "unfavourable": values["unfavourable"],
+            "evidence": values["evidence"],
+            "expected": values["expected"],
+            "lower_bound": values["lower_bound"],
+            "uncertainty": values["uncertainty"],
+            "band": values["band"],
+            "contributing_referees": opinion["contributing_referees"],
+            "distinct_dependencies": opinion["distinct_dependencies"],
+            "abstentions": [],
+            "disputed_excluded": 0,
+            "lineage": lineage,
+            "explanation": engine["explanation"],
+        }})
+    );
+    // The published example is a real zero-configuration answer of this shape.
+    let example: Value = serde_json::from_str(include_str!(
+        "../../../api/production-consumer-v1/fixtures/positive/trust-opinion-response-default.json"
+    ))
+    .unwrap();
+    for field in [
+        "favourable",
+        "unfavourable",
+        "evidence",
+        "expected",
+        "lower_bound",
+        "uncertainty",
+        "band",
+        "contributing_referees",
+        "distinct_dependencies",
+    ] {
+        assert_eq!(example["result"][field], answer["result"][field], "{field}");
     }
 }

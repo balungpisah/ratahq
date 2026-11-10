@@ -28,6 +28,17 @@ pub struct PreparedEvidenceTransition<S: Store> {
 }
 
 impl<S: Store> ReadAuthority<S> {
+    /// The calling application's platform handle: a pure derivation, authorized like every
+    /// evidence route (workload bearer, submission scope).
+    pub fn platform_handle(
+        &self,
+        presented_token: &str,
+        now: u64,
+    ) -> Result<crate::consumer::PlatformHandleAnswer, ServiceError> {
+        self.ensure_not_poisoned()?;
+        self.core.platform_handle(presented_token, now)
+    }
+
     /// Authorize one record submission. `idempotency_key` is the request's `Idempotency-Key`
     /// header value.
     pub fn prepare_evidence_record(

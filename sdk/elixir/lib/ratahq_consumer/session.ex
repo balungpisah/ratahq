@@ -495,6 +495,17 @@ defmodule RatahqConsumer.Session do
     end
   end
 
+  @doc """
+  Reads this application's platform handle
+  (`GET /api/v1/evidence/platform-handle`): `%{"result" => %{"platform_handle",
+  "tenant_id", "application_id"}}`. `RatahqConsumer.Evidence.platform_handle/2`
+  computes the same value locally.
+  """
+  @spec platform_handle(GenServer.server()) :: {:ok, map()} | {:error, Error.t()}
+  def platform_handle(session) do
+    request(session, :get, "/api/v1/evidence/platform-handle")
+  end
+
   @doc "Reads a claim's dispute state."
   @spec dispute_state(GenServer.server(), String.t()) :: {:ok, map()} | {:error, Error.t()}
   def dispute_state(session, claim_id) do

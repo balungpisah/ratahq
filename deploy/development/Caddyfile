@@ -142,12 +142,21 @@
 	}
 
 	# Platform evidence intake: workload-authenticated (submission scope) writes into the
-	# tenant's evidence ledger. These two routes are the only public HTTP reach into the ledger.
+	# tenant's evidence ledger. These two routes are the only public HTTP writes into the ledger.
 	@evidence_intake {
 		method POST
 		path /api/v1/evidence/records /api/v1/evidence/transitions
 	}
 	handle @evidence_intake {
+		reverse_proxy ratahq:8791
+	}
+
+	# The calling application's platform handle (a derivation; reads nothing from the ledger).
+	@evidence_platform_handle {
+		method GET
+		path /api/v1/evidence/platform-handle
+	}
+	handle @evidence_platform_handle {
 		reverse_proxy ratahq:8791
 	}
 
