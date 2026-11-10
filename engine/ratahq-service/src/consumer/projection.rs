@@ -242,6 +242,20 @@ impl ReadCore {
                     code: "owner-presentation-refused",
                     detail: "a source scope has no matching owner-presented grant".to_owned(),
                 })?;
+            // A workload-enrolled member remains confined to its own application even if
+            // its application-route login was later redeemed and unlinked.  The identity
+            // query is historical by proof class, so unlinking the live binding cannot
+            // launder the declaration into a cross-application source.
+            if self
+                .identity()
+                .membership_claim(&membership.membership_id)
+                .is_some()
+            {
+                return consumer_refusal(
+                    "owner-presentation-refused",
+                    "an application-declared membership cannot be used as a cross-application source",
+                );
+            }
             // Claim rows cannot consent to cross-application selection: the source scope is
             // authorized only by a standalone owner-presentation grant the source
             // application registered for its own handle, under the epochs live right now.

@@ -507,15 +507,9 @@ impl RataHqService {
         let provisioner = self
             .bootstrap
             .grant(IdentityActorRole::IdentityProvisioner, operator.clone())?;
-        let policy = self.bootstrap.grant(
-            IdentityActorRole::ConstitutionalPolicyAuthority,
-            operator.clone(),
-        )?;
-        let adjudicator = self
-            .bootstrap
-            .grant(IdentityActorRole::IdentityAdjudicator, operator)?;
+        let operator_actor = operator.clone();
         let identity = self.touch_identity();
-        identity.register_application(&administrator, application.clone(), tenant)?;
+        identity.register_application(&administrator, application.clone(), tenant.clone())?;
         if let Some(existing) = identity.pair_reserving_membership(&subject, &application) {
             return Ok(ProvisionedMembership {
                 membership: existing.membership_id.to_string(),
@@ -530,44 +524,27 @@ impl RataHqService {
                 ratahq_identity::CreationRoute::DirectSignup,
             )?
         } else {
-            let account = ratahq_identity::domain::ApplicationAccountRef::new(
+            // The shared enrolment command owns the create ceremony.  The operator origin
+            // preserves the historical `ApplicationCredential` proof class and all journal
+            // reasons; workload enrolment uses the declaration proof class through the same
+            // command and is therefore impossible to confuse with a verified login.
+            let capability = self.bootstrap.grant_enrolment(
+                tenant.clone(),
                 application.clone(),
-                ratahq_identity::domain::AccountNamespace::new("local")
-                    .map_err(ServiceError::Identity)?,
-                ratahq_identity::domain::ApplicationUserId::new(provisioning.account_user.clone())
-                    .map_err(ServiceError::Identity)?,
-                ratahq_identity::domain::NamespaceVersion::new("v1")
-                    .map_err(ServiceError::Identity)?,
+                operator_actor,
+                ratahq_identity::EnrolmentOrigin::Operator,
             );
-            let authenticated = identity.authenticate_account_login(
-                &provisioner,
-                account,
-                &application,
-                ratahq_identity::ProofClass::ApplicationCredential,
+            let account =
+                ratahq_identity::domain::ApplicationUserId::new(provisioning.account_user.clone())?;
+            let epoch = ratahq_identity::domain::ParticipationEpochId::new(
+                provisioning.participation_epoch.clone(),
             )?;
-            let record = identity.create_or_bind(
-                &provisioner,
-                ratahq_identity::CreateOrBindRequest {
-                    authenticated,
-                    application: application.clone(),
-                    route: ratahq_identity::CreationRoute::DirectSignup,
-                    branch: ratahq_identity::CeremonyBranch::CreateProvisionalPerson {
-                        subject: subject.clone(),
-                        participation_epoch: ratahq_identity::domain::ParticipationEpochId::new(
-                            provisioning.participation_epoch.clone(),
-                        )
-                        .map_err(ServiceError::Identity)?,
-                    },
-                },
-            )?;
-            identity.activate_participation_epoch(&policy, &subject)?;
-            identity.canonicalize_person(&adjudicator, &subject, "duplicate-review-complete")?;
-            record
+            identity
+                .enrol_application_account(&capability, account, subject.clone(), epoch)?
                 .membership
-                .clone()
                 .ok_or_else(|| ServiceError::ConsumerRefused {
                     code: "identity-provisioning-refused",
-                    detail: "create-or-bind returned no membership for a created person".to_owned(),
+                    detail: "enrolment returned no membership for a created person".to_owned(),
                 })?
         };
         // A join under a fully canonical person already opens Active; only a provisional
