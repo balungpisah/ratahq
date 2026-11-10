@@ -268,4 +268,15 @@ hardening (3, 4, 7, 8, 9).
   items adopted in the design, `d7d6d68`).
 - `ratahq-state` measured (release, 1,000,000 entries): clone 10–14 ns versus 77 ms for a deep copy;
   clone + change one key + diff 3.0 µs.
+- **Full gate and push (2026-11-10).** On `a6a15d6`: `bash scripts/production-consumer/workspace-gate.sh`
+  → `PRODUCTION_CONSUMER_WORKSPACE_OK`, 56 targets, 1,850 passed, 0 failed, 0 ignored (baseline on
+  `c70cb53`: 49 targets, 1,533 passed); `bash scripts/verify.sh` → `VERIFY_OK`; requirement-test-map
+  check → `VERIFICATION_LAYERED_OK` (212 live names exist, 89 retired absent); phase 4/5 and journey
+  pinned names all present. Pushed `c70cb53..a6a15d6` to `origin/main` (22 commits). The remote
+  Verification workflow did not start: a run for `c70cb53` had been queued for 16 hours before the
+  push, so the evidence for this push is the local gate run.
+- Commits after the earlier log entries: `876ac2b` (security-review fixes for the evidence routes,
+  owned view state, bucket-end evaluation), `68ce622` (tenancy on copy-on-write collections),
+  `a6a15d6` (identity on copy-on-write collections; 1,000,000 persons = 4,016,388 rows, 3.6 GB,
+  change capture 6–13 µs and clone 0.08 µs independent of population).
 
