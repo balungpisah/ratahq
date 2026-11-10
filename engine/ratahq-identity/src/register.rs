@@ -748,6 +748,7 @@ impl IdentityRegister {
     /// holds — the account must belong to that same application, and a provider-assertion proof
     /// class is refused over an account key, so this mint cannot launder an application account
     /// into a provider assertion.
+    /// Application declarations are also refused here; they require the sealed enrolment command.
     ///
     /// The residual trust assumption is the mirror of the provider one: this crate performs no
     /// credential check, no recovery challenge, and no invitation redemption. It records the
@@ -766,6 +767,11 @@ impl IdentityRegister {
             &[IdentityActorRole::IdentityProvisioner],
             "authenticate-account-login",
         )?;
+        if proof_class == ProofClass::ApplicationDeclaration {
+            return Err(IdentityError::NamespaceUnsupported {
+                detail: "application declarations require a sealed enrolment capability".to_owned(),
+            });
+        }
         self.owning_tenant(application)?;
         AuthenticatedPrincipal::from_account_login(account, application.clone(), proof_class)
     }

@@ -103,6 +103,9 @@ impl IdentityRegister {
                 continue;
             }
             let membership = self.memberships.get(&id)?;
+            if self.is_repaired_terminal_merge_successor(&id) {
+                continue;
+            }
             if !membership.state.is_terminal() {
                 return Some(membership);
             }
@@ -139,6 +142,9 @@ impl IdentityRegister {
             if !visited.insert(id.clone()) {
                 continue;
             }
+            if self.is_repaired_terminal_merge_successor(&id) {
+                continue;
+            }
             // Only original declarations establish provenance. Rebind copies are resolved
             // through the merge manifest, whose reversal removes the mistaken attribution.
             if let Some(binding) = self
@@ -167,6 +173,25 @@ impl IdentityRegister {
             }
         }
         None
+    }
+
+    /// A repaired merge's terminal successor is a mistaken attribution, not the
+    /// continuing human's history. A still-live ambiguous successor remains confined
+    /// by its declaration until adjudication resolves it.
+    fn is_repaired_terminal_merge_successor(&self, membership: &MembershipId) -> bool {
+        self.memberships
+            .get(membership)
+            .is_some_and(|record| record.state.is_terminal())
+            && self.indexes.merges_of(membership).any(|case| {
+                self.merges.get(case).is_some_and(|merge| {
+                    merge.split_repaired_by.is_some()
+                        && merge.memberships.iter().any(|entry| {
+                            matches!(&entry.outcome,
+                            MergeMembershipOutcome::SupersededWithSuccessor { successor_membership }
+                            if successor_membership == membership)
+                        })
+                })
+            })
     }
 }
 
@@ -624,5 +649,216 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn repro_setup() -> (RegisterHarness, SubjectId, ApplicationUserId, MembershipId) {
+        repro_setup_with_assignment(false)
+    }
+
+    fn repro_setup_with_assignment(
+        ambiguous: bool,
+    ) -> (RegisterHarness, SubjectId, ApplicationUserId, MembershipId) {
+        let mut harness = register();
+        settled_person(&mut harness, "alice", APP_B, "alice-user");
+        let duplicate = subject("enr-0123456789abcdef0123456789abcdef");
+        let user = ApplicationUserId::new("declared-user").unwrap();
+        let source = harness
+            .register
+            .enrol_application_account(
+                &capability(EnrolmentOrigin::Workload),
+                user.clone(),
+                duplicate.clone(),
+                epoch("epoch-declared"),
+            )
+            .unwrap()
+            .membership
+            .unwrap();
+        harness
+            .open_resolution_case(
+                &adjudicator(),
+                &duplicate,
+                case("case-declaration"),
+                DuplicateRiskDecision::SuspectedDuplicate,
+                "identity-resolution-case-opened",
+            )
+            .unwrap();
+        let merged = harness
+            .merge_persons(
+                &adjudicator(),
+                MergeAuthorization {
+                    case: case("case-declaration"),
+                    continuing: subject("alice"),
+                    duplicate: duplicate.clone(),
+                    rebind: BTreeSet::new(),
+                },
+            )
+            .unwrap();
+        let assignments = merged
+            .memberships
+            .iter()
+            .map(|entry| {
+                let assignment = if entry.origin_membership == source {
+                    if ambiguous {
+                        SplitAssignment::Ambiguous
+                    } else {
+                        SplitAssignment::AssignTo {
+                            subject: duplicate.clone(),
+                        }
+                    }
+                } else {
+                    SplitAssignment::RemainsWith {
+                        subject: entry.origin_subject.clone(),
+                    }
+                };
+                (entry.origin_membership.clone(), assignment)
+            })
+            .collect();
+        harness
+            .split_merge(
+                &adjudicator(),
+                SplitAuthorization {
+                    case: case("case-declaration-split"),
+                    merge_case: case("case-declaration"),
+                    assignments,
+                },
+            )
+            .unwrap();
+        (harness, duplicate, user, source)
+    }
+
+    #[test]
+    fn repro_a_continuing_person_later_join_inherits_declaration_after_split() {
+        let (mut harness, _duplicate, _user, _source) = repro_setup();
+        let (alice_a, _) = harness.join_existing("alice", APP_A, "alice-own").unwrap();
+        let record = harness.membership(&alice_a).unwrap().clone();
+        eprintln!(
+            "alice new membership {:?} predecessor {:?}",
+            alice_a, record.predecessor
+        );
+        let claim = harness
+            .membership_claim(&alice_a)
+            .map(|b| (b.membership_id.clone(), b.key.clone()));
+        eprintln!("claim on alice: {claim:?}");
+        assert!(
+            claim.is_none(),
+            "alice inherited another human's declaration"
+        );
+        let restored = restore_sealed_roundtrip(&harness.register);
+        assert_whole_state_eq(&restored, &harness.register);
+        assert!(restored.membership_claim(&alice_a).is_none());
+    }
+
+    #[test]
+    fn repro_b_account_resolves_to_continuing_person_after_origin_departs() {
+        let (mut harness, duplicate, user, _source) = repro_setup();
+        let restored = harness
+            .account_membership(&application(APP_A), &user)
+            .unwrap()
+            .clone();
+        assert_eq!(restored.subject, duplicate);
+        harness.leave_as(&duplicate, &application(APP_A)).unwrap();
+        harness.close_departure_as(&restored.membership_id).unwrap();
+        assert!(
+            harness
+                .account_membership(&application(APP_A), &user)
+                .is_none()
+        );
+        let (alice_a, _) = harness.join_existing("alice", APP_A, "alice-own").unwrap();
+        let found = harness
+            .account_membership(&application(APP_A), &user)
+            .map(|m| (m.membership_id.clone(), m.subject.clone()));
+        eprintln!("account declared-user resolves to {found:?}; alice membership {alice_a:?}");
+        assert!(
+            found.is_none(),
+            "declared-user resolved to another human's membership"
+        );
+        let restored = restore_sealed_roundtrip(&harness.register);
+        assert_whole_state_eq(&restored, &harness.register);
+        assert!(
+            restored
+                .account_membership(&application(APP_A), &user)
+                .is_none()
+        );
+        assert!(restored.membership_claim(&alice_a).is_none());
+    }
+
+    #[test]
+    fn repaired_ambiguous_successor_stops_propagating_when_it_terminates() {
+        let (mut harness, _, user, source) = repro_setup_with_assignment(true);
+        let successor = harness
+            .membership(&source)
+            .unwrap()
+            .successor
+            .clone()
+            .unwrap();
+        assert_eq!(
+            harness.membership(&successor).unwrap().state,
+            MembershipState::Suspended
+        );
+        assert!(harness.membership_claim(&successor).is_some());
+        assert_eq!(
+            harness
+                .account_membership(&application(APP_A), &user)
+                .unwrap()
+                .membership_id,
+            successor
+        );
+        let restored = restore_sealed_roundtrip(&harness.register);
+        assert!(restored.membership_claim(&successor).is_some());
+        assert_eq!(
+            restored
+                .account_membership(&application(APP_A), &user)
+                .unwrap()
+                .membership_id,
+            successor
+        );
+
+        harness
+            .leave_as(&subject("alice"), &application(APP_A))
+            .unwrap();
+        harness.close_departure_as(&successor).unwrap();
+        let (alice_a, _) = harness.join_existing("alice", APP_A, "alice-own").unwrap();
+        assert!(harness.membership_claim(&alice_a).is_none());
+        assert!(
+            harness
+                .account_membership(&application(APP_A), &user)
+                .is_none()
+        );
+        let restored = restore_sealed_roundtrip(&harness.register);
+        assert_whole_state_eq(&restored, &harness.register);
+        assert!(restored.membership_claim(&alice_a).is_none());
+        assert!(
+            restored
+                .account_membership(&application(APP_A), &user)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn general_account_login_cannot_mint_a_declaration() {
+        let harness = register();
+        assert_eq!(
+            harness
+                .authenticate_account_login(
+                    &provisioner(),
+                    account_ref(APP_A, "declared-user"),
+                    &application(APP_A),
+                    ProofClass::ApplicationDeclaration,
+                )
+                .unwrap_err(),
+            IdentityError::NamespaceUnsupported {
+                detail: "application declarations require a sealed enrolment capability".to_owned(),
+            }
+        );
+        assert!(
+            harness
+                .authenticate_account_login(
+                    &provisioner(),
+                    account_ref(APP_A, "operator-user"),
+                    &application(APP_A),
+                    ProofClass::ApplicationCredential,
+                )
+                .is_ok()
+        );
     }
 }
