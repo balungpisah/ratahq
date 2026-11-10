@@ -359,9 +359,24 @@ fn opaque_workload_tokens_are_bounded_and_separately_authorized() {
         Err(ClientAuthError::InvalidOperation),
         "only a fully installed service authority is restartable"
     );
-    authority
-        .revoke_token(&token.access_token)
-        .unwrap_or_else(|error| panic!("known token must revoke: {error:?}"));
+    // A token is invalidated only through the epochs it recorded: a rotated key (or a disabled
+    // client) advances them, and no per-token revocation exists.
+    let rotated = RegisteredWorkloadClient {
+        key_epoch: registered.key_epoch + 1,
+        ..registered.clone()
+    };
+    assert_eq!(
+        authority.authorize_operation(
+            &token.access_token,
+            "ratahq-consumer-api",
+            "submit-evidence",
+            "evidence-submit",
+            current(&rotated),
+            NOW + 1,
+        ),
+        Err(ClientAuthError::StaleAuthority)
+    );
+    // Its lifetime is bounded: refused from its expiry on, whether or not it is still retained.
     assert_eq!(
         authority.authorize_operation(
             &token.access_token,
@@ -369,9 +384,24 @@ fn opaque_workload_tokens_are_bounded_and_separately_authorized() {
             "submit-evidence",
             "evidence-submit",
             current(&registered),
-            NOW + 1,
+            token.expires_at,
         ),
-        Err(ClientAuthError::TokenRevoked)
+        Err(ClientAuthError::TokenExpired)
+    );
+
+    // And its client's retained assertions are bounded: at the default per-client bound the
+    // next authentication refuses, whatever other clients hold.
+    let mut authority = ClientAuthAuthority::new();
+    for index in 0..ratahq_service::client_auth::DEFAULT_MAX_LIVE_ASSERTIONS_PER_CLIENT {
+        let jwt = valid_assertion(&format!("bounded-{index}"));
+        authority
+            .authenticate(request(&jwt), &registered, NOW)
+            .unwrap_or_else(|error| panic!("authentication {index} must pass: {error:?}"));
+    }
+    let jwt = valid_assertion("bounded-over");
+    assert_eq!(
+        authority.authenticate(request(&jwt), &registered, NOW),
+        Err(ClientAuthError::ReplayCapacity)
     );
 }
 

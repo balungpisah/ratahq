@@ -12,6 +12,7 @@ use std::fmt;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::{Signature, VerifyingKey};
+use ratahq_state::{CowMap, CowSet, Depth};
 use ratahq_store::{
     ContributionChainHead, ContributionProjectionFields, ContributionRecordKind,
     ContributionRecordWrite, check_contribution_record, contribution_chain_genesis_sha256,
@@ -36,8 +37,21 @@ const MAX_IDEMPOTENCY_AGE_SECONDS: u64 = 7 * 24 * 60 * 60;
 const MAX_IDEMPOTENCY_FUTURE_SKEW_SECONDS: u64 = 5 * 60;
 const MAX_REPLAY_HORIZON_SECONDS: u64 =
     MAX_IDEMPOTENCY_AGE_SECONDS + MAX_IDEMPOTENCY_FUTURE_SKEW_SECONDS;
+// R8 phase 6 removes this guard: the ceiling on the configured global replay and token caps.
 const MAX_RETAINED_ASSERTIONS: usize = 10_000;
 const MAX_RETAINED_TOKENS: usize = 10_000;
+/// The only sealed client-authority version restore accepts. Version 12 carried the
+/// `eligible_clients` set and a per-token `revoked` flag; it is refused, not migrated.
+pub(crate) const CLIENT_AUTH_STATE_VERSION: u8 = 13;
+/// Fairness bounds of design section 6 and lead decision 7: one client cannot crowd out
+/// another, and each client's retained tokens and replay entries are bounded.
+pub const DEFAULT_MAX_LIVE_TOKENS_PER_CLIENT: usize = 1_024;
+pub const DEFAULT_MAX_LIVE_ASSERTIONS_PER_CLIENT: usize = 512;
+/// Expired token or replay entries removed per commit and collection (a per-request bound).
+/// An expired entry is refused whether or not it is still retained.
+const PRUNE_BATCH: usize = 64;
+/// Expiry seconds one prune walks at most, so an idle gap costs a bounded walk per commit.
+const PRUNE_SECONDS_PER_COMMIT: u64 = 4_096;
 /// Pending self-service registration requests one authority may hold. Filing past this
 /// refuses until the operator decides requests or they lapse.
 pub(crate) const MAX_PENDING_REGISTRATION_REQUESTS: usize = 100;
@@ -361,73 +375,134 @@ pub struct AuthorizedWorkload {
     pub scope: String,
 }
 
+/// The sealed client authority, version 13. Serialised in sorted key order, so its bytes are
+/// those of the ordered maps it replaced. The derived indexes of [`ClientAuthAuthority`] are
+/// not part of it and are rebuilt by every restore.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientAuthState {
     version: u8,
     retention_policy: Option<RetentionPolicy>,
     clock_high_water_unix_seconds: u64,
-    registrations: BTreeMap<String, RegisteredWorkloadClient>,
-    grants: BTreeMap<String, WorkloadGrant>,
-    #[serde(with = "crate::sealed_bytes::byte_map")]
-    application_authority: BTreeMap<String, Vec<u8>>,
-    #[serde(with = "crate::sealed_bytes::byte_map")]
-    onboarding_packages: BTreeMap<String, Vec<u8>>,
-    eligible_clients: BTreeSet<String>,
+    #[serde(deserialize_with = "cow::map_three")]
+    registrations: CowMap<String, RegisteredWorkloadClient>,
+    #[serde(deserialize_with = "cow::map_three")]
+    grants: CowMap<String, WorkloadGrant>,
+    #[serde(with = "cow::byte_map_two")]
+    application_authority: CowMap<String, Vec<u8>>,
+    #[serde(with = "cow::byte_map_one")]
+    onboarding_packages: CowMap<String, Vec<u8>>,
     /// Constant-size witness over append-only contribution rows stored with each revision.
     contribution_chain: ContributionChain,
-    consumed_onboarding_packages: BTreeSet<String>,
-    replay: BTreeMap<String, ReplayRecord>,
-    tokens: BTreeMap<String, TokenRecord>,
-    /// Self-service registration queue.
+    consumed_onboarding_packages: CowSet<String>,
+    #[serde(deserialize_with = "cow::map_three")]
+    replay: CowMap<String, ReplayRecord>,
+    #[serde(deserialize_with = "cow::map_three")]
+    tokens: CowMap<String, TokenRecord>,
     #[serde(default)]
-    registration_requests: BTreeMap<String, StoredRegistrationRequest>,
+    registration_requests: CowMap<String, StoredRegistrationRequest>,
     /// Clients created by registration approval. Unlike queue rows this set never prunes: it
     /// tells restore which non-package registrations are legitimate authority.
-    #[serde(default)]
-    registration_approved_clients: BTreeSet<String>,
+    #[serde(default = "cow::set_two", deserialize_with = "cow::set_two_from")]
+    registration_approved_clients: CowSet<String>,
     /// Clients installed at startup as the separately accountable identity adjudicator. They
     /// are the only registrations whose grant may carry the identity-adjudication scope, and
     /// no management, onboarding or registration path can create or retarget one. Omitted
-    /// from the seal when empty so states without an adjudicator keep their exact bytes.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    adjudication_clients: BTreeSet<String>,
+    /// from the seal when empty.
+    #[serde(default, skip_serializing_if = "CowSet::is_empty")]
+    adjudication_clients: CowSet<String>,
     /// Dual-control identity merge and split proposals, keyed by proposal id. Omitted from the
-    /// seal when empty so earlier states keep their exact bytes.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    identity_proposals: BTreeMap<String, StoredIdentityProposal>,
+    /// seal when empty.
+    #[serde(default, skip_serializing_if = "CowMap::is_empty")]
+    identity_proposals: CowMap<String, StoredIdentityProposal>,
     /// Verifying keys of adjudicators that were rotated away or disabled. No client, adjudicator
     /// or ordinary, may register or rotate to one again. Omitted from the seal when empty.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    retired_adjudicator_keys: BTreeSet<[u8; 32]>,
+    #[serde(
+        default = "cow::set_two",
+        deserialize_with = "cow::set_two_from",
+        skip_serializing_if = "CowSet::is_empty"
+    )]
+    retired_adjudicator_keys: CowSet<[u8; 32]>,
+}
+
+/// Depths of the copy-on-write collections (design section 1): population-scale ones at
+/// [`Depth::Three`], administrative ones smaller, and the serde glue that keeps them there.
+pub(crate) mod cow {
+    use super::*;
+
+    pub(crate) fn map_three<'de, D, K, V>(deserializer: D) -> Result<CowMap<K, V>, D::Error>
+    where
+        D: Deserializer<'de>,
+        K: Ord + std::hash::Hash + Clone + Deserialize<'de>,
+        V: Clone + Deserialize<'de>,
+    {
+        CowMap::deserialize_with_depth(deserializer, Depth::Three)
+    }
+
+    pub(crate) fn set_two<K>() -> CowSet<K> {
+        CowSet::with_depth(Depth::Two)
+    }
+
+    pub(crate) fn set_two_from<'de, D, K>(deserializer: D) -> Result<CowSet<K>, D::Error>
+    where
+        D: Deserializer<'de>,
+        K: Ord + std::hash::Hash + Clone + Deserialize<'de>,
+    {
+        CowSet::deserialize_with_depth(deserializer, Depth::Two)
+    }
+
+    pub(crate) mod byte_map_one {
+        use super::*;
+
+        pub(crate) use crate::sealed_bytes::byte_map::serialize;
+
+        pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<CowMap<String, Vec<u8>>, D::Error> {
+            crate::sealed_bytes::byte_map::deserialize_with_depth(deserializer, Depth::One)
+        }
+    }
+
+    pub(crate) mod byte_map_two {
+        use super::*;
+
+        pub(crate) use crate::sealed_bytes::byte_map::serialize;
+
+        pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<CowMap<String, Vec<u8>>, D::Error> {
+            crate::sealed_bytes::byte_map::deserialize_with_depth(deserializer, Depth::Two)
+        }
+    }
 }
 
 impl Default for ClientAuthState {
     fn default() -> Self {
         Self {
-            version: 12,
+            version: CLIENT_AUTH_STATE_VERSION,
             retention_policy: Some(RetentionPolicy {
                 idempotency_max_age_seconds: MAX_IDEMPOTENCY_AGE_SECONDS,
                 idempotency_max_future_skew_seconds: MAX_IDEMPOTENCY_FUTURE_SKEW_SECONDS,
                 replay_horizon_seconds: MAX_REPLAY_HORIZON_SECONDS,
                 max_assertion_replays: MAX_RETAINED_ASSERTIONS,
                 max_tokens: MAX_RETAINED_TOKENS,
+                max_live_assertions_per_client: DEFAULT_MAX_LIVE_ASSERTIONS_PER_CLIENT,
+                max_live_tokens_per_client: DEFAULT_MAX_LIVE_TOKENS_PER_CLIENT,
             }),
             clock_high_water_unix_seconds: 0,
-            registrations: BTreeMap::new(),
-            grants: BTreeMap::new(),
-            application_authority: BTreeMap::new(),
-            onboarding_packages: BTreeMap::new(),
-            eligible_clients: BTreeSet::new(),
+            registrations: CowMap::with_depth(Depth::Three),
+            grants: CowMap::with_depth(Depth::Three),
+            application_authority: CowMap::with_depth(Depth::Two),
+            onboarding_packages: CowMap::with_depth(Depth::One),
             contribution_chain: ContributionChain::default(),
-            consumed_onboarding_packages: BTreeSet::new(),
-            replay: BTreeMap::new(),
-            tokens: BTreeMap::new(),
-            registration_requests: BTreeMap::new(),
-            registration_approved_clients: BTreeSet::new(),
-            adjudication_clients: BTreeSet::new(),
-            identity_proposals: BTreeMap::new(),
-            retired_adjudicator_keys: BTreeSet::new(),
+            consumed_onboarding_packages: CowSet::with_depth(Depth::One),
+            replay: CowMap::with_depth(Depth::Three),
+            tokens: CowMap::with_depth(Depth::Three),
+            registration_requests: CowMap::with_depth(Depth::One),
+            registration_approved_clients: CowSet::with_depth(Depth::Two),
+            adjudication_clients: CowSet::with_depth(Depth::One),
+            identity_proposals: CowMap::with_depth(Depth::One),
+            retired_adjudicator_keys: CowSet::with_depth(Depth::Two),
         }
     }
 }
@@ -455,6 +530,9 @@ struct ReplayRecord {
     expires_at: u64,
 }
 
+/// One issued token. Immutable after insert (design section 6): a token is invalidated only by
+/// the registration and grant epochs it records, and is refused once expired whether or not it
+/// is still retained.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TokenRecord {
@@ -472,7 +550,6 @@ struct TokenRecord {
     grant_epoch: u64,
     policy_root_epoch: u64,
     expires_at: u64,
-    revoked: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -491,18 +568,257 @@ pub struct RetentionPolicy {
     pub idempotency_max_age_seconds: u64,
     pub idempotency_max_future_skew_seconds: u64,
     pub replay_horizon_seconds: u64,
+    // R8 phase 6 removes this guard. Together with `max_tokens` it caps the token and replay
+    // entries of all clients, which bounds their share of the sealed composite's ordinary
+    // 4 MiB budget; the per-client bounds below are the fairness rule.
     pub max_assertion_replays: usize,
     pub max_tokens: usize,
+    /// Retained assertion-replay entries one client may hold. Omitted from the seal at its
+    /// default, [`DEFAULT_MAX_LIVE_ASSERTIONS_PER_CLIENT`].
+    #[serde(
+        default = "default_max_live_assertions_per_client",
+        skip_serializing_if = "is_default_max_live_assertions_per_client"
+    )]
+    pub max_live_assertions_per_client: usize,
+    /// Retained tokens one client may hold. Omitted from the seal at its default,
+    /// [`DEFAULT_MAX_LIVE_TOKENS_PER_CLIENT`].
+    #[serde(
+        default = "default_max_live_tokens_per_client",
+        skip_serializing_if = "is_default_max_live_tokens_per_client"
+    )]
+    pub max_live_tokens_per_client: usize,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+fn default_max_live_assertions_per_client() -> usize {
+    DEFAULT_MAX_LIVE_ASSERTIONS_PER_CLIENT
+}
+
+fn default_max_live_tokens_per_client() -> usize {
+    DEFAULT_MAX_LIVE_TOKENS_PER_CLIENT
+}
+
+fn is_default_max_live_assertions_per_client(value: &usize) -> bool {
+    *value == DEFAULT_MAX_LIVE_ASSERTIONS_PER_CLIENT
+}
+
+fn is_default_max_live_tokens_per_client(value: &usize) -> bool {
+    *value == DEFAULT_MAX_LIVE_TOKENS_PER_CLIENT
+}
+
+/// The client authority: the sealed state, the indexes derived from it, and the contribution
+/// records staged by the current command (transient, never sealed and never a row).
+#[derive(Clone)]
 pub struct ClientAuthAuthority {
     state: ClientAuthState,
+    indexes: ClientAuthIndexes,
     pending_records: Vec<ContributionRecordWrite>,
+}
+
+/// The sealed state and the staged records; the indexes are a function of the state.
+impl fmt::Debug for ClientAuthAuthority {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ClientAuthAuthority")
+            .field("state", &self.state)
+            .field("pending_records", &self.pending_records)
+            .finish_non_exhaustive()
+    }
+}
+
+/// By the sealed state and the staged records; the indexes are a function of the state.
+impl PartialEq for ClientAuthAuthority {
+    fn eq(&self, other: &Self) -> bool {
+        self.state == other.state && self.pending_records == other.pending_records
+    }
+}
+
+impl Eq for ClientAuthAuthority {}
+
+/// Indexes derived from [`ClientAuthState`], never serialised and rebuilt by every restore and
+/// row load (design section 6, "Pruning"). Expiry buckets hold every retained token or replay
+/// entry under its expiry second; `*_oldest` is a lower bound on every bucket key, which is
+/// where the next prune starts. Counters hold each client's retained entries.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ClientAuthIndexes {
+    token_expiry: CowMap<u64, BTreeSet<String>>,
+    token_oldest: u64,
+    replay_expiry: CowMap<u64, BTreeSet<String>>,
+    replay_oldest: u64,
+    tokens_by_client: CowMap<String, usize>,
+    replays_by_client: CowMap<String, usize>,
+    /// application id → `(tenant, client)` of each registration that holds it.
+    applications: CowMap<String, BTreeSet<(String, String)>>,
+}
+
+impl Default for ClientAuthIndexes {
+    fn default() -> Self {
+        Self {
+            token_expiry: CowMap::with_depth(Depth::Two),
+            token_oldest: 0,
+            replay_expiry: CowMap::with_depth(Depth::Two),
+            replay_oldest: 0,
+            tokens_by_client: CowMap::with_depth(Depth::Two),
+            replays_by_client: CowMap::with_depth(Depth::Two),
+            applications: CowMap::with_depth(Depth::Three),
+        }
+    }
+}
+
+fn bucket_insert(buckets: &mut CowMap<u64, BTreeSet<String>>, second: u64, key: &str) {
+    buckets
+        .get_or_insert_with(second, BTreeSet::new)
+        .insert(key.to_owned());
+}
+
+fn bucket_remove(buckets: &mut CowMap<u64, BTreeSet<String>>, second: u64, key: &str) {
+    let emptied = buckets.get_mut(&second).is_some_and(|bucket| {
+        bucket.remove(key);
+        bucket.is_empty()
+    });
+    if emptied {
+        buckets.remove(&second);
+    }
+}
+
+fn count_up(counts: &mut CowMap<String, usize>, client: &str) {
+    *counts.get_or_insert_with(client.to_owned(), || 0) += 1;
+}
+
+fn count_down(counts: &mut CowMap<String, usize>, client: &str) {
+    let emptied = counts.get_mut(client).is_some_and(|count| {
+        *count = count.saturating_sub(1);
+        *count == 0
+    });
+    if emptied {
+        counts.remove(client);
+    }
+}
+
+impl ClientAuthIndexes {
+    /// Every index from the state alone; the buckets' lower bounds are their exact minimum.
+    fn rebuild(state: &ClientAuthState) -> Self {
+        let mut indexes = Self::default();
+        // Order-insensitive folds: every index is a set or a count keyed by the record.
+        for (verifier, token) in state.scan_tokens() {
+            indexes.add_token(verifier, token);
+        }
+        for (key, replay) in state.replay.unordered_iter() {
+            indexes.add_replay(key, replay);
+        }
+        for (_, registration) in state.registrations.unordered_iter() {
+            indexes.add_registration(registration);
+        }
+        indexes.token_oldest = indexes
+            .token_expiry
+            .unordered_iter()
+            .map(|(second, _)| *second)
+            .min()
+            .unwrap_or(0);
+        indexes.replay_oldest = indexes
+            .replay_expiry
+            .unordered_iter()
+            .map(|(second, _)| *second)
+            .min()
+            .unwrap_or(0);
+        indexes.forget_touches();
+        indexes
+    }
+
+    fn add_token(&mut self, verifier: &str, token: &TokenRecord) {
+        bucket_insert(&mut self.token_expiry, token.expires_at, verifier);
+        self.token_oldest = self.token_oldest.min(token.expires_at);
+        count_up(&mut self.tokens_by_client, &token.client_id);
+    }
+
+    fn remove_token(&mut self, verifier: &str, token: &TokenRecord) {
+        bucket_remove(&mut self.token_expiry, token.expires_at, verifier);
+        count_down(&mut self.tokens_by_client, &token.client_id);
+    }
+
+    fn add_replay(&mut self, key: &str, replay: &ReplayRecord) {
+        bucket_insert(&mut self.replay_expiry, replay.expires_at, key);
+        self.replay_oldest = self.replay_oldest.min(replay.expires_at);
+        count_up(&mut self.replays_by_client, &replay.client_id);
+    }
+
+    fn remove_replay(&mut self, key: &str, replay: &ReplayRecord) {
+        bucket_remove(&mut self.replay_expiry, replay.expires_at, key);
+        count_down(&mut self.replays_by_client, &replay.client_id);
+    }
+
+    fn add_registration(&mut self, registration: &RegisteredWorkloadClient) {
+        self.applications
+            .get_or_insert_with(registration.application_id.clone(), BTreeSet::new)
+            .insert((
+                registration.tenant_id.clone(),
+                registration.client_id.clone(),
+            ));
+    }
+
+    fn retained_tokens_of(&self, client_id: &str) -> usize {
+        self.tokens_by_client.get(client_id).copied().unwrap_or(0)
+    }
+
+    fn retained_replays_of(&self, client_id: &str) -> usize {
+        self.replays_by_client.get(client_id).copied().unwrap_or(0)
+    }
+
+    /// Index touches are never rows, so they are dropped after every command.
+    fn forget_touches(&mut self) {
+        self.token_expiry.take_dirty();
+        self.replay_expiry.take_dirty();
+        self.tokens_by_client.take_dirty();
+        self.replays_by_client.take_dirty();
+        self.applications.take_dirty();
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: token-map lookups and full token-map walks on this thread, so the
+    /// authorization fast path can be shown to do the first a bounded number of times and the
+    /// second never.
+    static TOKEN_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TOKEN_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl ClientAuthState {
+    fn token(&self, verifier: &str) -> Option<&TokenRecord> {
+        #[cfg(test)]
+        TOKEN_LOOKUPS.with(|count| count.set(count.get() + 1));
+        self.tokens.get(verifier)
+    }
+
+    /// Every retained token, in an order that differs between processes. The only way the
+    /// token map is walked; callers needing order sort.
+    fn scan_tokens(&self) -> impl Iterator<Item = (&String, &TokenRecord)> {
+        #[cfg(test)]
+        TOKEN_SCANS.with(|count| count.set(count.get() + 1));
+        self.tokens.unordered_iter()
+    }
 }
 
 impl ClientAuthAuthority {
     pub(crate) fn stage_contribution_record(
+        &mut self,
+        kind: ContributionRecordKind,
+        record_key: String,
+        scope_key: String,
+        record_bytes: Vec<u8>,
+        projection: Option<ContributionProjectionFields>,
+    ) -> Result<(), ClientAuthError> {
+        self.command(|this| {
+            this.stage_contribution_record_now(
+                kind,
+                record_key,
+                scope_key,
+                record_bytes,
+                projection,
+            )
+        })
+    }
+
+    fn stage_contribution_record_now(
         &mut self,
         kind: ContributionRecordKind,
         record_key: String,
@@ -581,8 +897,32 @@ impl ClientAuthAuthority {
     pub fn new() -> Self {
         Self {
             state: ClientAuthState::default(),
+            indexes: ClientAuthIndexes::default(),
             pending_records: Vec::new(),
         }
+    }
+
+    /// Every public mutating entry point runs through here. A refusal returns the state and its
+    /// indexes to their pre-command values, so a refused command writes nothing (design section
+    /// 2: undo is dropping the working copy). Under test, a successful command's targeted change
+    /// set must equal the full row diff, its derived indexes a fresh rebuild, and the row loader
+    /// its restore (`client_auth_rows`).
+    fn command<T>(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<T, ClientAuthError>,
+    ) -> Result<T, ClientAuthError> {
+        let (state, indexes) = (self.state.clone(), self.indexes.clone());
+        #[cfg(test)]
+        let before = self.clone();
+        let outcome = run(self);
+        if outcome.is_err() {
+            self.state = state;
+            self.indexes = indexes;
+        }
+        self.indexes.forget_touches();
+        #[cfg(test)]
+        self.assert_change_capture(&before, outcome.as_ref().err());
+        outcome
     }
 
     /// Restore sealed authority only when the store's current contribution head matches it.
@@ -595,15 +935,49 @@ impl ClientAuthAuthority {
         Ok(authority)
     }
 
+    /// The one validation path of both the sealed restore and the row loader: every check of
+    /// [`validate_restored_state`], then the derived indexes rebuilt from the state.
     pub(crate) fn restore(state: ClientAuthState) -> Result<Self, ClientAuthError> {
-        if state.version != 12 {
+        if state.version != CLIENT_AUTH_STATE_VERSION {
             return Err(ClientAuthError::UnsupportedStateVersion);
         }
         validate_restored_state(&state)?;
+        let indexes = ClientAuthIndexes::rebuild(&state);
         Ok(Self {
             state,
+            indexes,
             pending_records: Vec::new(),
         })
+    }
+
+    /// Decode sealed client-authority bytes. Another version is refused by name before the
+    /// strict decode, which would otherwise fail on the first field that version carried.
+    pub(crate) fn decode_sealed_state(bytes: &[u8]) -> Result<ClientAuthState, String> {
+        #[derive(Deserialize)]
+        struct Version {
+            version: u8,
+        }
+        if let Ok(Version { version }) = serde_json::from_slice::<Version>(bytes)
+            && version != CLIENT_AUTH_STATE_VERSION
+        {
+            return Err(format!(
+                "the bound client authority is version {version}; this build reads only version \
+                 {CLIENT_AUTH_STATE_VERSION} and migrates none: initialise a new deployment"
+            ));
+        }
+        serde_json::from_slice(bytes)
+            .map_err(|error| format!("the bound client authority did not decode: {error}"))
+    }
+
+    /// Test-only: an authority over a state no restore would accept, with its indexes built.
+    #[cfg(test)]
+    pub(crate) fn from_state_for_test(state: ClientAuthState) -> Self {
+        let indexes = ClientAuthIndexes::rebuild(&state);
+        Self {
+            state,
+            indexes,
+            pending_records: Vec::new(),
+        }
     }
 
     /// The canonical seal.
@@ -619,6 +993,14 @@ impl ClientAuthAuthority {
     /// an authentication or consumer request; the owning service calls this only after its
     /// management authorization and coordinate checks have succeeded.
     pub(crate) fn register(
+        &mut self,
+        registration: RegisteredWorkloadClient,
+        grant: WorkloadGrant,
+    ) -> Result<(), ClientAuthError> {
+        self.command(|this| this.register_now(registration, grant))
+    }
+
+    fn register_now(
         &mut self,
         registration: RegisteredWorkloadClient,
         grant: WorkloadGrant,
@@ -656,27 +1038,39 @@ impl ClientAuthAuthority {
         // Contribution records are namespaced by (tenant, application): a second client on
         // an occupied pair would share one ledger's claim-identifier space, so the pair may
         // be held by exactly one registered client, enabled or not.
-        if self.state.registrations.values().any(|existing| {
-            existing.tenant_id == registration.tenant_id
-                && existing.application_id == registration.application_id
-        }) {
+        if self
+            .indexes
+            .applications
+            .get(&registration.application_id)
+            .is_some_and(|holders| {
+                holders
+                    .iter()
+                    .any(|(tenant, _)| *tenant == registration.tenant_id)
+            })
+        {
             return Err(ClientAuthError::RegistrationConflict);
         }
+        self.install_registration(registration, grant);
+        Ok(())
+    }
+
+    fn install_registration(
+        &mut self,
+        registration: RegisteredWorkloadClient,
+        grant: WorkloadGrant,
+    ) {
+        self.indexes.add_registration(&registration);
         self.state
             .grants
             .insert(registration.client_id.clone(), grant);
         self.state
             .registrations
             .insert(registration.client_id.clone(), registration);
-        Ok(())
     }
 
     /// True when any registered client already holds the application identifier, in any tenant.
     pub(crate) fn application_registered(&self, application_id: &str) -> bool {
-        self.state
-            .registrations
-            .values()
-            .any(|registration| registration.application_id == application_id)
+        self.indexes.applications.contains_key(application_id)
     }
 
     pub(crate) fn registration_request(
@@ -687,14 +1081,17 @@ impl ClientAuthAuthority {
     }
 
     pub(crate) fn registration_requests(&self) -> impl Iterator<Item = &StoredRegistrationRequest> {
-        self.state.registration_requests.values()
+        self.state
+            .registration_requests
+            .sorted_iter()
+            .map(|(_, request)| request)
     }
 
     pub(crate) fn pending_registration_request_count(&self) -> usize {
         self.state
             .registration_requests
-            .values()
-            .filter(|request| request.decision.is_none())
+            .unordered_iter()
+            .filter(|(_, request)| request.decision.is_none())
             .count()
     }
 
@@ -704,33 +1101,34 @@ impl ClientAuthAuthority {
     ) -> bool {
         self.state
             .registration_requests
-            .values()
-            .any(|request| request.decision.is_none() && request.application_id == application_id)
-    }
-
-    pub(crate) fn eligible_client_count(&self) -> usize {
-        self.state.eligible_clients.len()
-    }
-
-    pub(crate) fn replay_token_capacity(&self) -> Option<usize> {
-        self.state
-            .retention_policy
-            .as_ref()
-            .map(|policy| policy.max_assertion_replays.min(policy.max_tokens))
+            .unordered_iter()
+            .any(|(_, request)| {
+                request.decision.is_none() && request.application_id == application_id
+            })
     }
 
     /// Remove undecided requests that have lapsed at the trusted `now`. Called inside staged
     /// filing and decision commands after `observe_service_time`, so the sealed result depends
     /// only on sealed state and the monotone service clock.
     pub(crate) fn prune_lapsed_registration_requests(&mut self, now: u64) {
-        self.state
-            .registration_requests
-            .retain(|_, request| !request.lapsed_at(now));
+        let _ = self.command(|this| {
+            this.state
+                .registration_requests
+                .retain(|_, request| !request.lapsed_at(now));
+            Ok(())
+        });
     }
 
     /// File a new pending request. The caller guarantees a fresh request identifier; a repeat
     /// is a staged-command bug and refuses rather than overwriting the original filing.
     pub(crate) fn insert_registration_request(
+        &mut self,
+        request: StoredRegistrationRequest,
+    ) -> Result<(), ClientAuthError> {
+        self.command(|this| this.insert_registration_request_now(request))
+    }
+
+    fn insert_registration_request_now(
         &mut self,
         request: StoredRegistrationRequest,
     ) -> Result<(), ClientAuthError> {
@@ -754,6 +1152,14 @@ impl ClientAuthAuthority {
         request_id: &str,
         decision: StoredRegistrationDecision,
     ) -> Result<(), ClientAuthError> {
+        self.command(|this| this.decide_registration_request_now(request_id, decision))
+    }
+
+    fn decide_registration_request_now(
+        &mut self,
+        request_id: &str,
+        decision: StoredRegistrationDecision,
+    ) -> Result<(), ClientAuthError> {
         let Some(request) = self.state.registration_requests.get_mut(request_id) else {
             return Err(ClientAuthError::InvalidOperation);
         };
@@ -765,13 +1171,15 @@ impl ClientAuthAuthority {
         Ok(())
     }
 
-    /// Admit an approval-created client to token and replay capacity. Called after its
+    /// Record an approval-created client as legitimate authority for restore. Called after its
     /// registration installs, under the same staged command.
     pub(crate) fn admit_registration_approved_client(&mut self, client_id: &str) {
-        self.state.eligible_clients.insert(client_id.to_owned());
-        self.state
-            .registration_approved_clients
-            .insert(client_id.to_owned());
+        let _ = self.command(|this| {
+            this.state
+                .registration_approved_clients
+                .insert(client_id.to_owned());
+            Ok(())
+        });
     }
 
     /// Retain pending requests whole and the newest decided ones; the operation ledger keeps
@@ -780,7 +1188,7 @@ impl ClientAuthAuthority {
         let mut decided: Vec<(u64, String)> = self
             .state
             .registration_requests
-            .iter()
+            .sorted_iter()
             .filter_map(|(request_id, request)| {
                 request
                     .decision
@@ -805,26 +1213,29 @@ impl ClientAuthAuthority {
         onboarding_packages: BTreeMap<String, Vec<u8>>,
         retention_policy: RetentionPolicy,
     ) -> Result<(), ClientAuthError> {
+        self.command(|this| {
+            this.install_initial_now(registration, grant, onboarding_packages, retention_policy)
+        })
+    }
+
+    fn install_initial_now(
+        &mut self,
+        registration: RegisteredWorkloadClient,
+        grant: WorkloadGrant,
+        onboarding_packages: BTreeMap<String, Vec<u8>>,
+        retention_policy: RetentionPolicy,
+    ) -> Result<(), ClientAuthError> {
         validate_registration(&registration)?;
         validate_grant_pair(&grant, &registration)?;
         let client_id = registration.client_id.clone();
         validate_retention_policy(&retention_policy)?;
-        let mut eligible_clients = BTreeSet::from([client_id.clone()]);
+        let mut package_clients = BTreeSet::from([client_id.clone()]);
         for (application_id, bytes) in &onboarding_packages {
             let summary = crate::consumer::validate_onboarding_package(application_id, bytes)
                 .ok_or(ClientAuthError::InvalidOperation)?;
-            if !eligible_clients.insert(summary.client_id) {
+            if !package_clients.insert(summary.client_id) {
                 return Err(ClientAuthError::RegistrationConflict);
             }
-        }
-        if [
-            retention_policy.max_assertion_replays,
-            retention_policy.max_tokens,
-        ]
-        .into_iter()
-        .any(|capacity| capacity < eligible_clients.len())
-        {
-            return Err(ClientAuthError::InvalidOperation);
         }
         if self.state.registrations.is_empty()
             && self.state.grants.is_empty()
@@ -832,22 +1243,21 @@ impl ClientAuthAuthority {
             && self.state.tokens.is_empty()
         {
             self.state.retention_policy = Some(retention_policy);
-            self.register(registration, grant)?;
-            self.state.onboarding_packages = onboarding_packages;
-            self.state.eligible_clients = eligible_clients;
+            self.register_now(registration, grant)?;
+            // Replaced key by key, so every replaced key is touched.
+            self.state.onboarding_packages.retain(|_, _| false);
+            for (application_id, bytes) in onboarding_packages {
+                self.state.onboarding_packages.insert(application_id, bytes);
+            }
             return Ok(());
         }
-        // Approvals admit clients to replay/token capacity after boot, so the restart
-        // check expects the bootstrap set plus every approval-admitted client. Both sets
-        // only grow, and restore validation already requires each admitted client to
-        // hold a registration, so the union is exact.
-        let mut expected_eligible = eligible_clients;
-        expected_eligible.extend(self.state.registration_approved_clients.iter().cloned());
-        expected_eligible.extend(self.state.adjudication_clients.iter().cloned());
+        let same_packages = self.state.onboarding_packages.len() == onboarding_packages.len()
+            && onboarding_packages.iter().all(|(application_id, bytes)| {
+                self.state.onboarding_packages.get(application_id) == Some(bytes)
+            });
         if self.state.registrations.get(&client_id) == Some(&registration)
             && self.state.grants.get(&client_id) == Some(&grant)
-            && self.state.onboarding_packages == onboarding_packages
-            && self.state.eligible_clients == expected_eligible
+            && same_packages
             && self.state.retention_policy.as_ref() == Some(&retention_policy)
         {
             return Ok(());
@@ -880,6 +1290,13 @@ impl ClientAuthAuthority {
         &mut self,
         configured: Vec<(RegisteredWorkloadClient, WorkloadGrant)>,
     ) -> Result<(), ClientAuthError> {
+        self.command(|this| this.reconcile_adjudicators_now(configured))
+    }
+
+    fn reconcile_adjudicators_now(
+        &mut self,
+        configured: Vec<(RegisteredWorkloadClient, WorkloadGrant)>,
+    ) -> Result<(), ClientAuthError> {
         // The configured set must itself be coherent: distinct client ids and pairwise
         // distinct keys. Keys distinct from every other registered client are checked per
         // adjudicator below.
@@ -895,7 +1312,7 @@ impl ClientAuthAuthority {
         let retired: Vec<String> = self
             .state
             .adjudication_clients
-            .iter()
+            .sorted_iter()
             .filter(|client| !ids.contains(*client))
             .cloned()
             .collect();
@@ -924,9 +1341,14 @@ impl ClientAuthAuthority {
         if self.is_retired_adjudicator_key(&registration.verifying_key) {
             return Err(ClientAuthError::RegistrationConflict);
         }
-        if self.state.registrations.iter().any(|(other, existing)| {
-            other != &client_id && existing.verifying_key == registration.verifying_key
-        }) {
+        if self
+            .state
+            .registrations
+            .unordered_iter()
+            .any(|(other, existing)| {
+                other != &client_id && existing.verifying_key == registration.verifying_key
+            })
+        {
             return Err(ClientAuthError::RegistrationConflict);
         }
         match (
@@ -984,21 +1406,13 @@ impl ClientAuthAuthority {
                 self.retire_adjudicator_key(retired_key)
             }
             (None, None) => {
-                let Some(policy) = self.state.retention_policy.as_ref() else {
+                if self.state.retention_policy.is_none() {
                     return Err(ClientAuthError::RetentionPolicyMissing);
-                };
-                if self.state.registrations.is_empty()
-                    || [policy.max_assertion_replays, policy.max_tokens]
-                        .into_iter()
-                        .any(|capacity| capacity <= self.state.eligible_clients.len())
-                {
+                }
+                if self.state.registrations.is_empty() {
                     return Err(ClientAuthError::InvalidOperation);
                 }
-                self.state.grants.insert(client_id.clone(), grant);
-                self.state
-                    .registrations
-                    .insert(client_id.clone(), registration);
-                self.state.eligible_clients.insert(client_id.clone());
+                self.install_registration(registration, grant);
                 self.state.adjudication_clients.insert(client_id);
                 Ok(())
             }
@@ -1040,18 +1454,27 @@ impl ClientAuthAuthority {
     /// other is pre-existing, separately tested behaviour and is not changed here.
     fn key_unavailable_for(&self, client_id: &str, key: &[u8; 32]) -> bool {
         self.is_retired_adjudicator_key(key)
-            || self.state.adjudication_clients.iter().any(|adjudicator| {
-                adjudicator != client_id
-                    && self
-                        .state
-                        .registrations
-                        .get(adjudicator)
-                        .is_some_and(|existing| &existing.verifying_key == key)
-            })
+            || self
+                .state
+                .adjudication_clients
+                .unordered_iter()
+                .any(|adjudicator| {
+                    adjudicator != client_id
+                        && self
+                            .state
+                            .registrations
+                            .get(adjudicator)
+                            .is_some_and(|existing| &existing.verifying_key == key)
+                })
     }
 
     /// Remember a retired adjudicator key. Re-retiring a remembered key is a no-op; a new key
     /// beyond [`MAX_RETIRED_ADJUDICATOR_KEYS`] fails closed, blocking the lifecycle change.
+    #[cfg(test)]
+    fn retire_adjudicator_key_command(&mut self, key: [u8; 32]) -> Result<(), ClientAuthError> {
+        self.command(|this| this.retire_adjudicator_key(key))
+    }
+
     fn retire_adjudicator_key(&mut self, key: [u8; 32]) -> Result<(), ClientAuthError> {
         if self.state.retired_adjudicator_keys.contains(&key) {
             return Ok(());
@@ -1070,7 +1493,7 @@ impl ClientAuthAuthority {
 
     /// Installed adjudicator client ids, enabled or not.
     pub(crate) fn adjudication_clients(&self) -> impl Iterator<Item = &String> {
-        self.state.adjudication_clients.iter()
+        self.state.adjudication_clients.sorted_iter()
     }
 
     pub(crate) fn identity_proposal(&self, proposal_id: &str) -> Option<&StoredIdentityProposal> {
@@ -1078,12 +1501,23 @@ impl ClientAuthAuthority {
     }
 
     pub(crate) fn identity_proposals(&self) -> impl Iterator<Item = &StoredIdentityProposal> {
-        self.state.identity_proposals.values()
+        self.state
+            .identity_proposals
+            .sorted_iter()
+            .map(|(_, proposal)| proposal)
     }
 
     /// File a new proposal. The caller has validated it under the same staged command; a
     /// repeated id is a staged-command bug and refuses. Open proposals are bounded.
     pub(crate) fn insert_identity_proposal(
+        &mut self,
+        proposal: StoredIdentityProposal,
+        now: u64,
+    ) -> Result<(), ClientAuthError> {
+        self.command(|this| this.insert_identity_proposal_now(proposal, now))
+    }
+
+    fn insert_identity_proposal_now(
         &mut self,
         proposal: StoredIdentityProposal,
         now: u64,
@@ -1098,14 +1532,14 @@ impl ClientAuthAuthority {
         let open = self
             .state
             .identity_proposals
-            .values()
-            .filter(|existing| existing.is_open_at(now))
+            .unordered_iter()
+            .filter(|(_, existing)| existing.is_open_at(now))
             .count();
         let open_by_proposer = self
             .state
             .identity_proposals
-            .values()
-            .filter(|existing| {
+            .unordered_iter()
+            .filter(|(_, existing)| {
                 existing.is_open_at(now)
                     && existing.proposer_client_id == proposal.proposer_client_id
             })
@@ -1130,6 +1564,15 @@ impl ClientAuthAuthority {
         decision: StoredIdentityProposalDecision,
         now: u64,
     ) -> Result<(), ClientAuthError> {
+        self.command(|this| this.decide_identity_proposal_now(proposal_id, decision, now))
+    }
+
+    fn decide_identity_proposal_now(
+        &mut self,
+        proposal_id: &str,
+        decision: StoredIdentityProposalDecision,
+        now: u64,
+    ) -> Result<(), ClientAuthError> {
         let Some(proposal) = self.state.identity_proposals.get_mut(proposal_id) else {
             return Err(ClientAuthError::InvalidOperation);
         };
@@ -1145,17 +1588,21 @@ impl ClientAuthAuthority {
     /// expiry is testable without forging token or assertion clocks.
     #[cfg(test)]
     pub(crate) fn expire_identity_proposal_for_test(&mut self, proposal_id: &str, now: u64) {
-        if let Some(proposal) = self.state.identity_proposals.get_mut(proposal_id) {
-            proposal.created_at_unix_seconds = now - 1;
-            proposal.expires_at_unix_seconds = now;
-        }
+        let _ = self.command(|this| {
+            if let Some(proposal) = this.state.identity_proposals.get_mut(proposal_id) {
+                proposal.created_at_unix_seconds = now - 1;
+                proposal.expires_at_unix_seconds = now;
+            }
+            Ok(())
+        });
     }
 
     fn prune_closed_identity_proposals(&mut self, now: u64) {
         let mut closed: Vec<(u64, String)> = self
             .state
             .identity_proposals
-            .values()
+            .sorted_iter()
+            .map(|(_, proposal)| proposal)
             .filter(|proposal| !proposal.is_open_at(now))
             .map(|proposal| {
                 let closed_at = proposal
@@ -1192,6 +1639,15 @@ impl ClientAuthAuthority {
         key_id: String,
         verifying_key: [u8; 32],
     ) -> Result<(u64, u64, u64, bool), ClientAuthError> {
+        self.command(|this| this.rotate_registered_key_now(expectation, key_id, verifying_key))
+    }
+
+    fn rotate_registered_key_now(
+        &mut self,
+        expectation: &LifecycleExpectation,
+        key_id: String,
+        verifying_key: [u8; 32],
+    ) -> Result<(u64, u64, u64, bool), ClientAuthError> {
         if !valid_identifier(&key_id) || VerifyingKey::from_bytes(&verifying_key).is_err() {
             return Err(ClientAuthError::InvalidRegistration);
         }
@@ -1219,6 +1675,13 @@ impl ClientAuthAuthority {
     }
 
     pub(crate) fn disable_registered_authority(
+        &mut self,
+        expectation: &LifecycleExpectation,
+    ) -> Result<(u64, u64, u64, bool), ClientAuthError> {
+        self.command(|this| this.disable_registered_authority_now(expectation))
+    }
+
+    fn disable_registered_authority_now(
         &mut self,
         expectation: &LifecycleExpectation,
     ) -> Result<(u64, u64, u64, bool), ClientAuthError> {
@@ -1279,7 +1742,10 @@ impl ClientAuthAuthority {
     }
 
     pub(crate) fn registered_clients(&self) -> impl Iterator<Item = &RegisteredWorkloadClient> {
-        self.state.registrations.values()
+        self.state
+            .registrations
+            .sorted_iter()
+            .map(|(_, registration)| registration)
     }
 
     pub(crate) fn is_registration_approved_client(&self, client_id: &str) -> bool {
@@ -1287,6 +1753,14 @@ impl ClientAuthAuthority {
     }
 
     pub(crate) fn put_application_authority(
+        &mut self,
+        application_id: &str,
+        bytes: Vec<u8>,
+    ) -> Result<(), ClientAuthError> {
+        self.command(|this| this.put_application_authority_now(application_id, bytes))
+    }
+
+    fn put_application_authority_now(
         &mut self,
         application_id: &str,
         bytes: Vec<u8>,
@@ -1324,17 +1798,27 @@ impl ClientAuthAuthority {
         &mut self,
         application_id: &str,
     ) -> Result<(), ClientAuthError> {
-        if !self
-            .state
-            .consumed_onboarding_packages
-            .insert(application_id.to_owned())
-        {
-            return Err(ClientAuthError::OnboardingClosed);
-        }
-        Ok(())
+        self.command(|this| {
+            if !this
+                .state
+                .consumed_onboarding_packages
+                .insert(application_id.to_owned())
+            {
+                return Err(ClientAuthError::OnboardingClosed);
+            }
+            Ok(())
+        })
     }
 
     pub(crate) fn prepare_operation(
+        &mut self,
+        created_at_unix_seconds: u64,
+        now: u64,
+    ) -> Result<u64, ClientAuthError> {
+        self.command(|this| this.prepare_operation_now(created_at_unix_seconds, now))
+    }
+
+    fn prepare_operation_now(
         &mut self,
         created_at_unix_seconds: u64,
         now: u64,
@@ -1356,19 +1840,17 @@ impl ClientAuthAuthority {
         request: ClientAssertionRequest<'_>,
         now: u64,
     ) -> Result<AuthenticatedClient, ClientAuthError> {
-        self.observe_time(now)?;
-        self.state
-            .replay
-            .retain(|_, replay| replay.expires_at > now);
-        self.state.tokens.retain(|_, token| token.expires_at > now);
-        self.retention_policy()?;
-        let registration = self
-            .state
-            .registrations
-            .get(request.client_id)
-            .cloned()
-            .ok_or(ClientAuthError::UnknownClient)?;
-        self.authenticate(request, &registration, now)
+        self.command(|this| {
+            this.observe_time(now)?;
+            this.retention_policy()?;
+            let registration = this
+                .state
+                .registrations
+                .get(request.client_id)
+                .cloned()
+                .ok_or(ClientAuthError::UnknownClient)?;
+            this.authenticate_now(request, &registration, now)
+        })
     }
 
     /// Read-only filter run before a token exchange is staged. It performs every check
@@ -1390,7 +1872,7 @@ impl ClientAuthAuthority {
             .get(request.client_id)
             .ok_or(ClientAuthError::UnknownClient)?;
         let claims = verify_assertion(&request, registration, now)?;
-        // `authenticate_registered` purges expired replay records before its lookup.
+        // An expired entry still retained is not a replay.
         if self
             .state
             .replay
@@ -1415,22 +1897,68 @@ impl ClientAuthAuthority {
             .ok_or(ClientAuthError::RetentionPolicyMissing)
     }
 
-    fn client_share(
-        &self,
-        client_id: &str,
-        global_capacity: usize,
-    ) -> Result<usize, ClientAuthError> {
-        if self.state.eligible_clients.is_empty() {
-            return Ok(global_capacity);
+    /// Remove up to [`PRUNE_BATCH`] tokens expired at `now`, oldest expiry first, walking at
+    /// most [`PRUNE_SECONDS_PER_COMMIT`] expiry seconds.
+    fn prune_expired_tokens(&mut self, now: u64) {
+        let (second, doomed) = expired_batch(
+            &self.indexes.token_expiry,
+            self.indexes.token_oldest,
+            self.state.tokens.is_empty(),
+            now,
+        );
+        for verifier in doomed {
+            self.remove_token(&verifier);
         }
-        if !self.state.eligible_clients.contains(client_id) {
-            return Err(ClientAuthError::InvalidOperation);
+        self.indexes.token_oldest = second;
+    }
+
+    /// As [`Self::prune_expired_tokens`], for assertion-replay entries.
+    fn prune_expired_replays(&mut self, now: u64) {
+        let (second, doomed) = expired_batch(
+            &self.indexes.replay_expiry,
+            self.indexes.replay_oldest,
+            self.state.replay.is_empty(),
+            now,
+        );
+        for key in doomed {
+            self.remove_replay(&key);
         }
-        let share = global_capacity / self.state.eligible_clients.len();
-        if share == 0 {
-            return Err(ClientAuthError::InvalidOperation);
+        self.indexes.replay_oldest = second;
+    }
+
+    fn insert_token(&mut self, verifier: String, token: TokenRecord) {
+        self.indexes.add_token(&verifier, &token);
+        self.state.tokens.insert(verifier, token);
+    }
+
+    fn remove_token(&mut self, verifier: &str) {
+        if let Some(token) = self.state.tokens.remove(verifier) {
+            self.indexes.remove_token(verifier, &token);
         }
-        Ok(share)
+    }
+
+    fn insert_replay(&mut self, key: String, replay: ReplayRecord) {
+        self.remove_replay(&key);
+        self.indexes.add_replay(&key, &replay);
+        self.state.replay.insert(key, replay);
+    }
+
+    fn remove_replay(&mut self, key: &str) {
+        if let Some(replay) = self.state.replay.remove(key) {
+            self.indexes.remove_replay(key, &replay);
+        }
+    }
+
+    /// Refuse a new token for `client_id` at its own bound, and at the global guard.
+    fn check_token_capacity(&self, client_id: &str) -> Result<(), ClientAuthError> {
+        let policy = self.retention_policy()?;
+        if self.indexes.retained_tokens_of(client_id) >= policy.max_live_tokens_per_client
+            // R8 phase 6 removes this guard.
+            || self.state.tokens.len() >= policy.max_tokens
+        {
+            return Err(ClientAuthError::TokenCapacity);
+        }
+        Ok(())
     }
 
     fn observe_time(&mut self, now: u64) -> Result<(), ClientAuthError> {
@@ -1442,7 +1970,7 @@ impl ClientAuthAuthority {
     }
 
     pub(crate) fn observe_service_time(&mut self, now: u64) -> Result<(), ClientAuthError> {
-        self.observe_time(now)
+        self.command(|this| this.observe_time(now))
     }
 
     pub(crate) fn issue_registered_token(
@@ -1451,8 +1979,16 @@ impl ClientAuthAuthority {
         entropy: TokenEntropy,
         now: u64,
     ) -> Result<TokenOutcome, ClientAuthError> {
+        self.command(|this| this.issue_registered_token_now(authenticated, entropy, now))
+    }
+
+    fn issue_registered_token_now(
+        &mut self,
+        authenticated: &AuthenticatedClient,
+        entropy: TokenEntropy,
+        now: u64,
+    ) -> Result<TokenOutcome, ClientAuthError> {
         self.observe_time(now)?;
-        self.state.tokens.retain(|_, token| token.expires_at > now);
         let registration = self
             .state
             .registrations
@@ -1472,20 +2008,8 @@ impl ClientAuthAuthority {
             policy_root_epoch: grant.policy_root_epoch,
             grant_enabled: true,
         };
-        let max_tokens = self.retention_policy()?.max_tokens;
-        let share = self.client_share(authenticated.client_id(), max_tokens)?;
-        if self
-            .state
-            .tokens
-            .values()
-            .filter(|token| token.client_id == authenticated.client_id())
-            .count()
-            >= share
-            || self.state.tokens.len() >= max_tokens
-        {
-            return Err(ClientAuthError::TokenCapacity);
-        }
-        self.issue_token(authenticated, &grant, current, entropy, now)
+        self.retention_policy()?;
+        self.issue_token_now(authenticated, &grant, current, entropy, now)
     }
 
     pub(crate) fn authorize_registered(
@@ -1499,8 +2023,7 @@ impl ClientAuthAuthority {
         let verifier = token_verifier(presented_token);
         let client_id = self
             .state
-            .tokens
-            .get(&verifier)
+            .token(&verifier)
             .map(|record| record.client_id.as_str())
             .ok_or(ClientAuthError::InvalidToken)?;
         let registration = self
@@ -1542,8 +2065,7 @@ impl ClientAuthAuthority {
         }
         let record = self
             .state
-            .tokens
-            .get(&token_verifier(presented_token))
+            .token(&token_verifier(presented_token))
             .ok_or(ClientAuthError::InvalidToken)?;
         self.authorize_registered(
             presented_token,
@@ -1562,35 +2084,40 @@ impl ClientAuthAuthority {
         registered: &RegisteredWorkloadClient,
         now: u64,
     ) -> Result<AuthenticatedClient, ClientAuthError> {
+        self.command(|this| this.authenticate_now(request, registered, now))
+    }
+
+    fn authenticate_now(
+        &mut self,
+        request: ClientAssertionRequest<'_>,
+        registered: &RegisteredWorkloadClient,
+        now: u64,
+    ) -> Result<AuthenticatedClient, ClientAuthError> {
         if self.state.retention_policy.is_some() {
             self.observe_time(now)?;
-            self.state
-                .replay
-                .retain(|_, replay| replay.expires_at > now);
-            self.state.tokens.retain(|_, token| token.expires_at > now);
+            self.prune_expired_replays(now);
         }
         let claims = verify_assertion(&request, registered, now)?;
         let replay_key = replay_key(&registered.client_id, &claims.jti);
-        if self.state.replay.contains_key(&replay_key) {
-            return Err(ClientAuthError::AssertionReplay);
-        }
-        if let Some(policy) = self.state.retention_policy.as_ref() {
-            let share = self.client_share(&registered.client_id, policy.max_assertion_replays)?;
-            if self
-                .state
-                .replay
-                .values()
-                .filter(|replay| replay.client_id == registered.client_id)
-                .count()
-                >= share
-                || self.state.replay.len() >= policy.max_assertion_replays
-            {
-                return Err(ClientAuthError::ReplayCapacity);
+        match self.state.replay.get(&replay_key) {
+            Some(replay) if replay.expires_at > now => {
+                return Err(ClientAuthError::AssertionReplay);
             }
+            // An expired entry the bounded prune has not reached yet is not a replay.
+            Some(_) => self.remove_replay(&replay_key),
+            None => {}
+        }
+        if let Some(policy) = self.state.retention_policy.as_ref()
+            && (self.indexes.retained_replays_of(&registered.client_id)
+                >= policy.max_live_assertions_per_client
+                // R8 phase 6 removes this guard.
+                || self.state.replay.len() >= policy.max_assertion_replays)
+        {
+            return Err(ClientAuthError::ReplayCapacity);
         }
         // `&mut self` makes check-and-insert one indivisible authority operation. A durable caller
         // must commit `snapshot()` before acknowledging authentication.
-        self.state.replay.insert(
+        self.insert_replay(
             replay_key,
             ReplayRecord {
                 client_id: registered.client_id.clone(),
@@ -1614,22 +2141,21 @@ impl ClientAuthAuthority {
         entropy: TokenEntropy,
         now: u64,
     ) -> Result<TokenOutcome, ClientAuthError> {
+        self.command(|this| this.issue_token_now(authenticated, grant, current, entropy, now))
+    }
+
+    fn issue_token_now(
+        &mut self,
+        authenticated: &AuthenticatedClient,
+        grant: &WorkloadGrant,
+        current: CurrentAuthority<'_>,
+        entropy: TokenEntropy,
+        now: u64,
+    ) -> Result<TokenOutcome, ClientAuthError> {
         if self.state.retention_policy.is_some() {
             self.observe_time(now)?;
-            self.state.tokens.retain(|_, token| token.expires_at > now);
-            let max_tokens = self.retention_policy()?.max_tokens;
-            let share = self.client_share(&grant.client_id, max_tokens)?;
-            if self
-                .state
-                .tokens
-                .values()
-                .filter(|token| token.client_id == grant.client_id)
-                .count()
-                >= share
-                || self.state.tokens.len() >= max_tokens
-            {
-                return Err(ClientAuthError::TokenCapacity);
-            }
+            self.prune_expired_tokens(now);
+            self.check_token_capacity(&grant.client_id)?;
         }
         ensure_current_authentication(authenticated, current.registration)?;
         validate_grant(grant, current, now)?;
@@ -1642,7 +2168,7 @@ impl ClientAuthAuthority {
         if self.state.tokens.contains_key(&verifier) {
             return Err(ClientAuthError::EntropyCollision);
         }
-        self.state.tokens.insert(
+        self.insert_token(
             verifier,
             TokenRecord {
                 client_id: grant.client_id.clone(),
@@ -1659,7 +2185,6 @@ impl ClientAuthAuthority {
                 grant_epoch: grant.grant_epoch,
                 policy_root_epoch: grant.policy_root_epoch,
                 expires_at,
-                revoked: false,
             },
         );
 
@@ -1690,12 +2215,8 @@ impl ClientAuthAuthority {
         }
         let record = self
             .state
-            .tokens
-            .get(&token_verifier(presented_token))
+            .token(&token_verifier(presented_token))
             .ok_or(ClientAuthError::InvalidToken)?;
-        if record.revoked {
-            return Err(ClientAuthError::TokenRevoked);
-        }
         if now >= record.expires_at {
             return Err(ClientAuthError::TokenExpired);
         }
@@ -1732,19 +2253,41 @@ impl ClientAuthAuthority {
             scope: required_scope.to_owned(),
         })
     }
+}
 
-    pub fn revoke_token(&mut self, presented_token: &str) -> Result<(), ClientAuthError> {
-        if !valid_token_shape(presented_token) {
-            return Err(ClientAuthError::InvalidToken);
-        }
-        let record = self
-            .state
-            .tokens
-            .get_mut(&token_verifier(presented_token))
-            .ok_or(ClientAuthError::InvalidToken)?;
-        record.revoked = true;
-        Ok(())
+/// The keys a bounded prune removes, oldest expiry first (each bucket in key order), and the new
+/// lower bound for the buckets left. `oldest` is a lower bound on every bucket key; every entry
+/// inserted later expires after `now`, so an empty collection moves the bound to `now + 1`.
+fn expired_batch(
+    buckets: &CowMap<u64, BTreeSet<String>>,
+    oldest: u64,
+    empty: bool,
+    now: u64,
+) -> (u64, Vec<String>) {
+    if empty {
+        return (oldest.max(now.saturating_add(1)), Vec::new());
     }
+    let last = now.min(oldest.saturating_add(PRUNE_SECONDS_PER_COMMIT - 1));
+    let mut doomed = Vec::new();
+    let mut second = oldest;
+    while second <= last {
+        if let Some(bucket) = buckets.get(&second) {
+            let room = PRUNE_BATCH - doomed.len();
+            if room == 0 {
+                break;
+            }
+            let drained = bucket.len() <= room;
+            doomed.extend(bucket.iter().take(room).cloned());
+            if !drained {
+                break;
+            }
+        }
+        if second == u64::MAX {
+            break;
+        }
+        second += 1;
+    }
+    (second, doomed)
 }
 
 impl Default for ClientAuthAuthority {
@@ -1785,7 +2328,6 @@ pub enum ClientAuthError {
     InvalidEntropy,
     EntropyCollision,
     InvalidToken,
-    TokenRevoked,
     TokenExpired,
     ContextMismatch,
     InsufficientScope,
@@ -1831,7 +2373,6 @@ impl ClientAuthError {
             Self::InvalidEntropy => "token_entropy_invalid",
             Self::EntropyCollision => "token_entropy_collision",
             Self::InvalidToken => "access_token_invalid",
-            Self::TokenRevoked => "access_token_revoked",
             Self::TokenExpired => "access_token_expired",
             Self::ContextMismatch => "access_token_context_mismatch",
             Self::InsufficientScope => "access_token_scope_insufficient",
@@ -2097,6 +2638,8 @@ fn validate_retention_policy(policy: &RetentionPolicy) -> Result<(), ClientAuthE
         || policy.replay_horizon_seconds < required_horizon
         || policy.max_assertion_replays == 0
         || policy.max_tokens == 0
+        || policy.max_live_assertions_per_client == 0
+        || policy.max_live_tokens_per_client == 0
         || policy.idempotency_max_age_seconds > MAX_IDEMPOTENCY_AGE_SECONDS
         || policy.idempotency_max_future_skew_seconds > MAX_IDEMPOTENCY_FUTURE_SKEW_SECONDS
         || policy.replay_horizon_seconds > MAX_REPLAY_HORIZON_SECONDS
@@ -2155,7 +2698,8 @@ fn validate_identity_proposals(state: &ClientAuthState) -> Result<(), ClientAuth
     {
         return Err(ClientAuthError::InvalidOperation);
     }
-    for (key, proposal) in &state.identity_proposals {
+    // Order-insensitive: every incoherence refuses with the same error.
+    for (key, proposal) in state.identity_proposals.unordered_iter() {
         let coherent = key == &proposal.proposal_id
             && valid_hex_digest(key)
             && proposal.payload_digest == proposal.payload.digest()
@@ -2196,6 +2740,9 @@ fn grant_carries_adjudication(grant: &WorkloadGrant) -> bool {
         .any(|scope| scope == crate::consumer::ADJUDICATION_SCOPE)
 }
 
+/// Every check a restore runs over a decoded state: each retained collection must be one live
+/// admission could have produced. Loops whose elements can fail with different errors walk in
+/// key order, so the error a corrupt state reports does not depend on hash placement.
 fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthError> {
     if !valid_sha256(&state.contribution_chain.head_sha256)
         || (state.contribution_chain.length == 0
@@ -2207,7 +2754,6 @@ fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthErro
         || !state.grants.is_empty()
         || !state.application_authority.is_empty()
         || !state.onboarding_packages.is_empty()
-        || !state.eligible_clients.is_empty()
         || state.contribution_chain.length != 0
         || !state.consumed_onboarding_packages.is_empty()
         || !state.replay.is_empty()
@@ -2227,20 +2773,21 @@ fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthErro
         }
         None => return Ok(()),
     };
+    // R8 phase 6 removes this guard.
     if state.replay.len() > policy.max_assertion_replays || state.tokens.len() > policy.max_tokens {
         return Err(ClientAuthError::InvalidOperation);
     }
     if state.onboarding_packages.len() > 256
         || state
             .consumed_onboarding_packages
-            .iter()
+            .unordered_iter()
             .any(|application| !state.onboarding_packages.contains_key(application))
     {
         return Err(ClientAuthError::InvalidOperation);
     }
     let mut package_clients = BTreeSet::new();
     let mut tenant_templates = BTreeMap::new();
-    for (application, bytes) in &state.onboarding_packages {
+    for (application, bytes) in state.onboarding_packages.sorted_iter() {
         if !valid_identifier(application) || bytes.is_empty() || bytes.len() > 1024 * 1024 {
             return Err(ClientAuthError::InvalidOperation);
         }
@@ -2261,18 +2808,14 @@ fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthErro
         }
     }
     if populated {
-        let non_package_clients = state
-            .registrations
-            .keys()
-            .filter(|client| !package_clients.contains(*client))
-            .cloned()
-            .collect::<Vec<_>>();
         // The management client is the one non-package registration no approval created and
         // that is not a startup-installed identity adjudicator.
-        let unapproved = non_package_clients
-            .iter()
-            .filter(|client| {
-                !state.registration_approved_clients.contains(*client)
+        let unapproved = state
+            .registrations
+            .unordered_iter()
+            .filter(|(client, _)| {
+                !package_clients.contains(*client)
+                    && !state.registration_approved_clients.contains(*client)
                     && !state.adjudication_clients.contains(*client)
             })
             .count();
@@ -2281,7 +2824,7 @@ fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthErro
         }
         // An adjudicator is a registered, non-package, non-approval client whose grant is
         // exactly the adjudication scope; no other grant may carry that scope.
-        for client in &state.adjudication_clients {
+        for client in state.adjudication_clients.unordered_iter() {
             let exact = state
                 .grants
                 .get(client)
@@ -2294,7 +2837,7 @@ fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthErro
                 return Err(ClientAuthError::InvalidOperation);
             }
         }
-        if state.grants.iter().any(|(client, grant)| {
+        if state.grants.unordered_iter().any(|(client, grant)| {
             grant_carries_adjudication(grant) && !state.adjudication_clients.contains(client)
         }) {
             return Err(ClientAuthError::InvalidGrant);
@@ -2303,29 +2846,23 @@ fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthErro
         // A retired adjudicator key is never live: only a disabled adjudicator may still hold
         // it (it stays on its disabled registration), and no enabled client may.
         if state.retired_adjudicator_keys.len() > MAX_RETIRED_ADJUDICATOR_KEYS
-            || state.registrations.values().any(|registration| {
-                state
-                    .retired_adjudicator_keys
-                    .contains(&registration.verifying_key)
-                    && (registration.enabled
-                        || !state.adjudication_clients.contains(&registration.client_id))
-            })
+            || state
+                .registrations
+                .unordered_iter()
+                .any(|(_, registration)| {
+                    state
+                        .retired_adjudicator_keys
+                        .contains(&registration.verifying_key)
+                        && (registration.enabled
+                            || !state.adjudication_clients.contains(&registration.client_id))
+                })
         {
             return Err(ClientAuthError::InvalidOperation);
         }
         if !state
             .registration_approved_clients
-            .iter()
+            .unordered_iter()
             .all(|client| state.registrations.contains_key(client))
-        {
-            return Err(ClientAuthError::InvalidOperation);
-        }
-        let mut expected_eligible = package_clients;
-        expected_eligible.extend(non_package_clients);
-        if state.eligible_clients != expected_eligible
-            || [policy.max_assertion_replays, policy.max_tokens]
-                .into_iter()
-                .any(|capacity| capacity < state.eligible_clients.len())
         {
             return Err(ClientAuthError::InvalidOperation);
         }
@@ -2333,7 +2870,8 @@ fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthErro
     if state.registrations.len() != state.grants.len() {
         return Err(ClientAuthError::InvalidGrant);
     }
-    for (client_id, registration) in &state.registrations {
+    let mut registered_applications = BTreeSet::new();
+    for (client_id, registration) in state.registrations.sorted_iter() {
         if client_id != &registration.client_id {
             return Err(ClientAuthError::InvalidRegistration);
         }
@@ -2343,42 +2881,46 @@ fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthErro
             .get(client_id)
             .ok_or(ClientAuthError::InvalidGrant)?;
         validate_grant_pair(grant, registration)?;
+        registered_applications.insert(registration.application_id.as_str());
     }
     if state
         .grants
-        .keys()
-        .any(|client_id| !state.registrations.contains_key(client_id))
+        .unordered_iter()
+        .any(|(client_id, _)| !state.registrations.contains_key(client_id))
     {
         return Err(ClientAuthError::InvalidGrant);
     }
     if state
         .application_authority
-        .iter()
+        .unordered_iter()
         .any(|(application, bytes)| {
             !valid_identifier(application)
                 || bytes.is_empty()
                 || bytes.len() > 1024 * 1024
                 || !crate::consumer::application_authority_is_valid(bytes)
-                || !state
-                    .registrations
-                    .values()
-                    .any(|registration| registration.application_id == *application)
+                || !registered_applications.contains(application.as_str())
         })
         || state
             .consumed_onboarding_packages
-            .iter()
+            .unordered_iter()
             .any(|id| !valid_identifier(id))
     {
         return Err(ClientAuthError::InvalidGrant);
     }
-    if state.replay.iter().any(|(key, replay)| {
-        !valid_hex_digest(key) || !valid_identifier(&replay.client_id) || replay.expires_at == 0
+    // Every replay entry and token names a registered client (design section 1).
+    if state.replay.unordered_iter().any(|(key, replay)| {
+        !valid_hex_digest(key)
+            || !valid_identifier(&replay.client_id)
+            || replay.expires_at == 0
+            || !state.registrations.contains_key(&replay.client_id)
     }) {
         return Err(ClientAuthError::InvalidOperation);
     }
-    for (verifier, token) in &state.tokens {
+    // Order-insensitive: every malformed token refuses with the same error.
+    for (verifier, token) in state.scan_tokens() {
         if !valid_hex_digest(verifier)
             || !valid_identifier(&token.client_id)
+            || !state.registrations.contains_key(&token.client_id)
             || !valid_identifier(&token.workload_id)
             || !valid_identifier(&token.application_id)
             || !valid_identifier(&token.tenant_id)
@@ -2401,7 +2943,7 @@ fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthErro
     }
     let mut pending = 0_usize;
     let mut decided = 0_usize;
-    for (request_id, request) in &state.registration_requests {
+    for (request_id, request) in state.registration_requests.unordered_iter() {
         if request_id != &request.request_id {
             return Err(ClientAuthError::InvalidOperation);
         }
@@ -2654,6 +3196,8 @@ mod retention_tests {
             replay_horizon_seconds: 610,
             max_assertion_replays: 2,
             max_tokens: 2,
+            max_live_assertions_per_client: 2,
+            max_live_tokens_per_client: 2,
         }
     }
 
@@ -2686,7 +3230,6 @@ mod retention_tests {
             policy_root_epoch: 1,
             expires_at: 1_000,
         };
-        state.eligible_clients.insert("client-one".to_owned());
         state
             .registrations
             .insert("client-one".to_owned(), registration);
@@ -2699,21 +3242,23 @@ mod retention_tests {
         for index in 0..MAX_RETIRED_ADJUDICATOR_KEYS {
             let mut key = [0_u8; 32];
             key[..8].copy_from_slice(&(index as u64).to_le_bytes());
-            authority.retire_adjudicator_key(key).unwrap();
+            authority.retire_adjudicator_key_command(key).unwrap();
         }
         assert_eq!(
             authority.state.retired_adjudicator_keys.len(),
             MAX_RETIRED_ADJUDICATOR_KEYS
         );
         // Re-retiring a key already remembered succeeds without growing the set.
-        authority.retire_adjudicator_key([0_u8; 32]).unwrap();
+        authority
+            .retire_adjudicator_key_command([0_u8; 32])
+            .unwrap();
         assert_eq!(
             authority.state.retired_adjudicator_keys.len(),
             MAX_RETIRED_ADJUDICATOR_KEYS
         );
         // A new key at the bound fails closed.
         assert_eq!(
-            authority.retire_adjudicator_key([0xFF_u8; 32]),
+            authority.retire_adjudicator_key_command([0xFF_u8; 32]),
             Err(ClientAuthError::InvalidOperation)
         );
     }
@@ -2724,8 +3269,8 @@ mod retention_tests {
         state.retention_policy = Some(policy());
         install_manager_shape(&mut state);
         // A client registered before the reservation existed, under a now-reserved id.
-        let mut registration = state.registrations["client-one"].clone();
-        let mut grant = state.grants["client-one"].clone();
+        let mut registration = state.registrations.get("client-one").unwrap().clone();
+        let mut grant = state.grants.get("client-one").unwrap().clone();
         registration.client_id = "client-old-adjudicator".to_owned();
         grant.client_id = "client-old-adjudicator".to_owned();
         registration.application_id = "application-old".to_owned();
@@ -2735,10 +3280,7 @@ mod retention_tests {
             .registrations
             .insert(registration.client_id.clone(), registration.clone());
         state.grants.insert(grant.client_id.clone(), grant.clone());
-        let mut authority = ClientAuthAuthority {
-            state,
-            pending_records: Vec::new(),
-        };
+        let mut authority = ClientAuthAuthority::from_state_for_test(state);
         authority
             .register(registration.clone(), grant.clone())
             .unwrap();
@@ -2890,7 +3432,7 @@ mod retention_tests {
             expires_at: 1_000,
         };
         authority.register(registration, grant).unwrap();
-        authority.state.tokens.insert(
+        authority.insert_token(
             "a".repeat(64),
             TokenRecord {
                 client_id: "client-one".to_owned(),
@@ -2907,7 +3449,6 @@ mod retention_tests {
                 grant_epoch: 1,
                 policy_root_epoch: 1,
                 expires_at: 100,
-                revoked: false,
             },
         );
         let authenticated = AuthenticatedClient {
@@ -3026,7 +3567,7 @@ mod registration_queue_tests {
 
     #[test]
     fn restore_refuses_every_non_current_version() {
-        for version in [0, 8, 9, 10, 11, 13, 255] {
+        for version in [0, 8, 9, 10, 11, 12, 14, 255] {
             let empty = ClientAuthState {
                 version,
                 ..ClientAuthState::default()
@@ -3132,3 +3673,16 @@ mod registration_queue_tests {
         assert!(authority.registration_request("request-decided").is_some());
     }
 }
+
+
+
+#[path = "client_auth_rows.rs"]
+mod rows;
+pub(crate) use rows::refuse as rows_refuse;
+pub use rows::{
+    ADJUDICATION_CLIENT_ROWS, APPLICATION_AUTHORITY_ROWS, ASSERTION_REPLAY_ROWS,
+    AuthorityRowRefused, CONSUMED_ONBOARDING_PACKAGE_ROWS, ClientAuthHeadScalars, ClientAuthLoader,
+    GRANT_ROWS, IDENTITY_PROPOSAL_ROWS, META_ROWS, ONBOARDING_PACKAGE_ROWS,
+    REGISTRATION_APPROVED_ROWS, REGISTRATION_REQUEST_ROWS, REGISTRATION_ROWS,
+    RETIRED_ADJUDICATOR_KEY_ROWS, TokenRowChange,
+};

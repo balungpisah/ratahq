@@ -6,12 +6,10 @@
 //! sign and write about eleven times the payload it carried. These helpers keep the bytes
 //! opaque and exact while encoding them as standard base64 strings.
 
-use std::collections::BTreeMap;
-
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use ratahq_state::{CowMap, Depth};
 use serde::de::Error as _;
-use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub(crate) mod bytes {
@@ -43,11 +41,12 @@ pub(crate) mod bytes {
     }
 }
 
+/// A map of opaque byte values, in key order, each as [`bytes`] encodes it.
 pub(crate) mod byte_map {
     use super::*;
 
     pub(crate) fn serialize<S: Serializer>(
-        value: &BTreeMap<String, Vec<u8>>,
+        value: &CowMap<String, Vec<u8>>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         struct Bytes<'a>(&'a [u8]);
@@ -56,26 +55,36 @@ pub(crate) mod byte_map {
                 bytes::serialize(&self.0, serializer)
             }
         }
-        let mut map = serializer.serialize_map(Some(value.len()))?;
-        for (key, value) in value {
-            map.serialize_entry(key, &Bytes(value))?;
-        }
-        map.end()
+        serializer.collect_map(
+            value
+                .sorted_iter()
+                .map(|(key, value)| (key, Bytes(value.as_slice()))),
+        )
     }
 
+    #[cfg(test)]
     pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<BTreeMap<String, Vec<u8>>, D::Error> {
-        let encoded: BTreeMap<String, String> = BTreeMap::deserialize(deserializer)?;
-        encoded
-            .into_iter()
-            .map(|(key, text)| match STANDARD.decode(text.as_bytes()) {
-                Ok(bytes) => Ok((key, bytes)),
-                Err(error) => Err(D::Error::custom(format!(
-                    "sealed bytes for {key} are not base64: {error}"
-                ))),
-            })
-            .collect()
+    ) -> Result<CowMap<String, Vec<u8>>, D::Error> {
+        deserialize_with_depth(deserializer, Depth::One)
+    }
+
+    /// Refuses a duplicate key and a value that is not base64. The map is a base: it holds no
+    /// touched keys.
+    pub(crate) fn deserialize_with_depth<'de, D: Deserializer<'de>>(
+        deserializer: D,
+        depth: Depth,
+    ) -> Result<CowMap<String, Vec<u8>>, D::Error> {
+        let encoded: CowMap<String, String> = CowMap::deserialize_with_depth(deserializer, depth)?;
+        let mut decoded = CowMap::with_depth(depth);
+        for (key, text) in encoded.unordered_iter() {
+            let bytes = STANDARD.decode(text.as_bytes()).map_err(|error| {
+                D::Error::custom(format!("sealed bytes for {key} are not base64: {error}"))
+            })?;
+            decoded.insert(key.clone(), bytes);
+        }
+        decoded.take_dirty();
+        Ok(decoded)
     }
 }
 
@@ -90,18 +99,18 @@ mod tests {
         #[serde(with = "bytes")]
         one: Vec<u8>,
         #[serde(with = "byte_map")]
-        many: BTreeMap<String, Vec<u8>>,
+        many: CowMap<String, Vec<u8>>,
     }
 
     #[test]
     fn bytes_round_trip_exactly_and_shrink_the_wire() {
         let payload: Vec<u8> = (0..=255).collect();
+        let mut many = CowMap::new();
+        many.insert("k".to_owned(), payload.clone());
+        many.insert("empty".to_owned(), vec![]);
         let carrier = Carrier {
             one: payload.clone(),
-            many: BTreeMap::from([
-                ("k".to_owned(), payload.clone()),
-                ("empty".to_owned(), vec![]),
-            ]),
+            many,
         };
         let encoded = serde_json::to_vec(&carrier).unwrap();
         assert_eq!(

@@ -2859,7 +2859,6 @@ fn map_token_error(error: ServiceError) -> ApiError {
             | ClientAuthError::AuthorityRevoked
             | ClientAuthError::StaleAuthority
             | ClientAuthError::InvalidToken
-            | ClientAuthError::TokenRevoked
             | ClientAuthError::TokenExpired
             | ClientAuthError::ContextMismatch
             | ClientAuthError::InsufficientScope
@@ -2955,7 +2954,6 @@ fn map_protected_error(error: ServiceError) -> ApiError {
 fn map_protected_client_error(reason: ClientAuthError) -> ApiError {
     match reason {
         ClientAuthError::InvalidToken
-        | ClientAuthError::TokenRevoked
         | ClientAuthError::TokenExpired
         | ClientAuthError::UnknownClient
         | ClientAuthError::ClientDisabled => ApiError::InvalidAccessToken,
@@ -3179,11 +3177,7 @@ mod tests {
                 detail: "must not reveal registered state".to_owned(),
             })
         );
-        for reason in [
-            ClientAuthError::InvalidToken,
-            ClientAuthError::TokenRevoked,
-            ClientAuthError::TokenExpired,
-        ] {
+        for reason in [ClientAuthError::InvalidToken, ClientAuthError::TokenExpired] {
             assert_eq!(
                 map_protected_error(ServiceError::ClientAuth(reason)).status_and_code(),
                 (StatusCode::UNAUTHORIZED, "invalid-token")
@@ -3231,7 +3225,6 @@ mod tests {
             C::UnknownClient,
             C::ClientDisabled,
             C::InvalidToken,
-            C::TokenRevoked,
             C::TokenExpired,
         ] {
             assert_client_mapping(reason, invalid_client, invalid_token);

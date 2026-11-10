@@ -364,6 +364,10 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
             replay_horizon_seconds: 24 * 60 * 60 + 60,
             max_assertion_replays: 10_000,
             max_tokens: 1_024,
+            max_live_assertions_per_client:
+                ratahq_service::client_auth::DEFAULT_MAX_LIVE_ASSERTIONS_PER_CLIENT,
+            max_live_tokens_per_client:
+                ratahq_service::client_auth::DEFAULT_MAX_LIVE_TOKENS_PER_CLIENT,
         },
     };
 

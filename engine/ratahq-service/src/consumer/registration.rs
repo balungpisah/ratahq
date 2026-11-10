@@ -432,19 +432,6 @@ impl RataHqService {
                 "derived client identifier is already registered",
             );
         }
-        // Approving past replay/token capacity would seal a state the next boot refuses.
-        let eligible = self.core.client_authority().eligible_client_count();
-        if self
-            .core
-            .client_authority()
-            .replay_token_capacity()
-            .is_none_or(|capacity| eligible.saturating_add(1) > capacity)
-        {
-            return consumer_refusal(
-                "registration-capacity-exhausted",
-                "client capacity is exhausted; no further approvals can be honored",
-            );
-        }
         let manager_registration = self
             .core
             .client_authority()

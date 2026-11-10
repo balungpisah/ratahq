@@ -1916,6 +1916,7 @@ dependencies = [
  "ratahq-contract",
  "ratahq-engine",
  "ratahq-identity",
+ "ratahq-state",
  "ratahq-store",
  "ratahq-telemetry",
  "ratahq-tenancy",
