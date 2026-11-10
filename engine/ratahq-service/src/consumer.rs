@@ -12,6 +12,7 @@ mod claims;
 mod evidence;
 mod grants;
 mod history;
+mod memberships;
 mod onboarding;
 mod operation;
 mod projection;
@@ -61,6 +62,7 @@ pub use history::{
     OperationHistoryDescriptor,
 };
 pub(crate) use history::{ClaimSummaryBindings, registration_history_scope};
+pub use memberships::{EnrolMemberCommand, EnrolledMemberResult, MembershipView};
 pub use onboarding::{
     ApplicationActivationDecision, ApplicationRosterView, ApprovedConsumerPackage,
     ClientInventoryRow, ClientInventoryView, ClientLifecycleAction, ClientLifecycleCommand,
