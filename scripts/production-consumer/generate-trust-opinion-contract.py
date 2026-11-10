@@ -77,7 +77,7 @@ request = {
         "subject": {**HANDLE, "description": "The target's membership handle in the calling application. The application's platform handle is never a target: it is refused like a non-member."},
         "context_id": {"$ref": EVIDENCE + "identifier"},
         "view": {"enum": ["community", "personal"]},
-        "viewer": {**HANDLE, "description": "Required for `personal`, refused for `community`: an Active membership of the calling application (never the platform handle). A viewer without an established continuity-roster entry is answered with the abstention `viewer-control-unknown`."},
+        "viewer": {**HANDLE, "description": "Required for `personal`, refused for `community`: an Active membership of the calling application (never the platform handle). A viewer whose continuity-roster entry declares a disposition other than established is answered with the abstention `viewer-control-unknown`; a viewer the roster does not name is provisional and is served."},
         "owner_presentation_grant_id": {
             "type": "string",
             "minLength": 22,
