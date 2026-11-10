@@ -181,7 +181,7 @@ fn submission(record: SubmittedEvidenceRecord, signature_hex: String) -> Evidenc
         record,
         signature_hex,
         provenance: SubmittedProvenance {
-            channel: ProvenanceChannel::DirectObservation,
+            channel: ProvenanceChannel::ConsumerDeclaration,
             observation_opportunity_id: ObservationOpportunityId::new("opportunity-1").unwrap(),
         },
         authority: RecordAuthorityDeclaration {

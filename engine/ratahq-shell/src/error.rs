@@ -79,6 +79,12 @@ pub fn map_client_error(error: ClientError) -> (StatusCode, String, String) {
         ClientError::InvalidPreparedOnboarding | ClientError::PreparedOnboardingMismatch => {
             malformed("onboarding request does not match its application id or idempotency key")
         }
+        // The client's message names the offending member path, never a value.
+        ClientError::InvalidEvidence(detail) => (
+            StatusCode::BAD_REQUEST,
+            "malformed-request".to_owned(),
+            truncate(detail),
+        ),
         ClientError::InvalidIdempotencyKey => input(
             StatusCode::UNPROCESSABLE_ENTITY,
             "idempotency-key-invalid",
@@ -338,6 +344,7 @@ mod tests {
             ClientError::ResponseJson,
             ClientError::ResponseTooLarge,
             ClientError::LocalFileTooLarge { limit: 1 },
+            ClientError::InvalidEvidence("`content.envelope` must be an object".to_owned()),
         ];
         for error in variants {
             let caller_input = match &error {
@@ -357,7 +364,8 @@ mod tests {
                 | ClientError::InvalidIdentityCoordinate
                 | ClientError::InvalidIdempotencyKey
                 | ClientError::InvalidPreparedOnboarding
-                | ClientError::PreparedOnboardingMismatch => true,
+                | ClientError::PreparedOnboardingMismatch
+                | ClientError::InvalidEvidence(_) => true,
                 ClientError::PreparedOnboardingIo(_)
                 | ClientError::AlreadyExists
                 | ClientError::CredentialPermissions { .. }

@@ -128,7 +128,8 @@
             },
             "evaluated_at_unix_seconds": {
               "type": "integer",
-              "minimum": 0
+              "minimum": 0,
+              "description": "Present only when the release configures time decay: the instant the graph was evaluated at, the last second of the current decay bucket (bucket start + bucket_seconds - 1)."
             }
           }
         },

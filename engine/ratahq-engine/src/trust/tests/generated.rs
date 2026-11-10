@@ -468,3 +468,77 @@ fn input_order_does_not_change_a_single_output_byte() {
     }
     assert!(moved >= 30, "the shuffle moved only {moved} requests");
 }
+
+/// A kept [`ViewState`](crate::trust::view::ViewState) answers exactly what a fresh view
+/// answers, for every target, opinion and explanation alike, in both number systems; a state is
+/// refused by any graph but the one that ran it.
+#[test]
+fn a_kept_view_state_answers_exactly_what_a_fresh_view_answers() {
+    fn same_answers<S: crate::trust::number::Scalar>(
+        graph: &AreaGraph<S>,
+        seeds: &ViewSeeds,
+        targets: &[SubjectId],
+        seed: u64,
+    ) -> usize {
+        let (Ok(fresh), Ok(kept)) = (graph.view(seeds), graph.view_state(seeds)) else {
+            assert!(graph.view(seeds).is_err() && graph.view_state(seeds).is_err());
+            return 0;
+        };
+        assert_eq!(fresh.chain(), kept.chain(), "seed {seed}");
+        assert_eq!(fresh.kind(), kept.kind(), "seed {seed}");
+        let borrowed = graph.view_with(&kept).unwrap();
+        for member in 0..graph.members().len() {
+            assert_eq!(
+                fresh.referee_weight(member),
+                borrowed.referee_weight(member),
+                "seed {seed}: g of {member}"
+            );
+        }
+        for target in targets {
+            assert_eq!(
+                fresh.opinion(target).unwrap(),
+                graph.opinion_with(&kept, target).unwrap(),
+                "seed {seed}: opinion about {target}"
+            );
+            assert_eq!(
+                fresh.explain(target, 3).unwrap(),
+                graph.explain_with(&kept, target, 3).unwrap(),
+                "seed {seed}: explanation about {target}"
+            );
+        }
+        targets.len()
+    }
+    let mut compared = 0;
+    for seed in 0..120 {
+        let request = generated_request(seed);
+        let parameters = request.parameters.clone().validate().unwrap();
+        let exact =
+            AreaGraph::<Rational>::build(&request.evidence, &request.area, 1_000, &parameters)
+                .unwrap();
+        let interval =
+            AreaGraph::<Interval64>::build(&request.evidence, &request.area, 1_000, &parameters)
+                .unwrap();
+        let personal = ViewSeeds::Personal {
+            viewer: request.evidence.members[0].id.clone(),
+        };
+        for seeds in [&request.view, &personal] {
+            compared += same_answers(&exact, seeds, &request.targets, seed);
+            compared += same_answers(&interval, seeds, &request.targets, seed);
+        }
+        if let Ok(state) = interval.view_state(&personal) {
+            let other = AreaGraph::<Interval64>::build(
+                &request.evidence,
+                &request.area,
+                1_000,
+                &parameters,
+            )
+            .unwrap();
+            assert!(other.view_with(&state).is_err(), "seed {seed}");
+            assert!(
+                other.opinion_with(&state, &request.targets[0]).is_err(),
+                "seed {seed}"
+            );
+        }
+    }
+    assert!(compared > 1_000, "{compared}");
+}

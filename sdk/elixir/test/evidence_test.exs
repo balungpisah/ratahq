@@ -55,7 +55,22 @@ defmodule RatahqConsumer.EvidenceTest do
     do: :json.encode(Enum.map(list, &{:raw, compact(&1)}), &raw/2)
 
   defp compact(nil), do: "null"
+
+  # OTP's encoder writes the unnamed control characters as `\u00XX` with uppercase hex; the
+  # contract's canonical bytes use lowercase, so only those characters are written here.
+  defp compact(value) when is_binary(value) do
+    [?", for(<<char::utf8 <- value>>, do: compact_char(char)), ?"]
+  end
+
   defp compact(value), do: :json.encode(value)
+
+  defp compact_char(char) when char < 0x20 and char not in [?\b, ?\t, ?\n, ?\f, ?\r],
+    do: "\\u00" <> String.downcase(Base.encode16(<<char>>))
+
+  defp compact_char(char) do
+    encoded = IO.iodata_to_binary(:json.encode(<<char::utf8>>))
+    binary_part(encoded, 1, byte_size(encoded) - 2)
+  end
 
   defp raw({:raw, iodata}, _encoder), do: iodata
   defp raw(value, encoder), do: :json.encode_value(value, encoder)

@@ -8,6 +8,10 @@
 //! [`DurableEvidenceLedger`] per tenant behind an async mutex, opened lazily from the configured
 //! keys; a handle that poisoned itself on an uncertain store commit is dropped and reopened from
 //! durable truth, never reused.
+//!
+//! A cold open rebuilds the tenant's whole ledger, which can outlast one request's deadline. It
+//! therefore runs as a spawned task owned by the tenant's slot: a request that stops waiting
+//! does not cancel it, and the next request joins the open in progress or finds it finished.
 
 use std::{
     collections::BTreeMap,
@@ -67,7 +71,17 @@ pub struct EvidenceTransitionReceipt {
 }
 
 type TenantLedger<S> = DurableEvidenceLedger<SharedEvidenceStore<S>>;
-type LedgerSlot<S> = Arc<tokio::sync::Mutex<Option<TenantLedger<S>>>>;
+type LedgerOpen<S> = tokio::task::JoinHandle<Result<TenantLedger<S>, EvidencePersistenceError>>;
+type LedgerSlot<S> = Arc<tokio::sync::Mutex<HeldLedger<S>>>;
+
+/// One tenant's ledger handle: absent, being opened by a supervised task, or open.
+#[derive(Default)]
+enum HeldLedger<S: EvidenceV2Store> {
+    #[default]
+    Closed,
+    Opening(LedgerOpen<S>),
+    Open(Box<TenantLedger<S>>),
+}
 
 pub struct EvidenceIntake<S: EvidenceV2Store> {
     store: Arc<S>,
@@ -104,7 +118,9 @@ impl<S: EvidenceV2Store> EvidenceIntake<S> {
             .as_ref()
             .is_some_and(EvidenceKeyRegistry::has_attestation_secret)
     }
+}
 
+impl<S: EvidenceV2Store + 'static> EvidenceIntake<S> {
     /// Open the tenant's ledger handle, or confirm the held one is usable, without submitting.
     pub async fn prepare_tenant(&self, tenant: &TenantId) -> Result<(), EvidencePersistenceError> {
         let slot = self.slot(tenant);
@@ -118,14 +134,30 @@ impl<S: EvidenceV2Store> EvidenceIntake<S> {
         submission: EvidenceRecordSubmission,
         signer: &EvidenceSigner,
     ) -> Result<EvidenceRecordReceipt, EvidencePersistenceError> {
+        self.admit_record_confirmed(tenant, submission, signer, || true)
+            .await
+    }
+
+    /// [`Self::admit_record`], refusing with [`EvidencePersistenceError::SignerRetired`] unless
+    /// `signer_current` still holds once the tenant's ledger is locked and open.
+    pub(crate) async fn admit_record_confirmed(
+        &self,
+        tenant: &TenantId,
+        submission: EvidenceRecordSubmission,
+        signer: &EvidenceSigner,
+        signer_current: impl FnOnce() -> bool,
+    ) -> Result<EvidenceRecordReceipt, EvidencePersistenceError> {
         let record = submission.record.record_ref();
         let content_digest = submission.record.content_digest().to_owned();
         let slot = self.slot(tenant);
         let mut held = slot.lock().await;
         let ledger = self.usable(&mut held, tenant).await?;
+        if !signer_current() {
+            return Err(EvidencePersistenceError::SignerRetired);
+        }
         let admitted = admit_persisted(ledger, submission, signer).await;
         if ledger.is_poisoned() {
-            *held = None;
+            *held = HeldLedger::Closed;
         }
         let admitted = admitted?;
         Ok(EvidenceRecordReceipt {
@@ -142,15 +174,31 @@ impl<S: EvidenceV2Store> EvidenceIntake<S> {
         submission: TransitionSubmission,
         signer: &EvidenceSigner,
     ) -> Result<EvidenceTransitionReceipt, EvidencePersistenceError> {
+        self.submit_transition_confirmed(tenant, submission, signer, || true)
+            .await
+    }
+
+    /// [`Self::submit_transition`] under the same post-lock signer confirmation as
+    /// [`Self::admit_record_confirmed`].
+    pub(crate) async fn submit_transition_confirmed(
+        &self,
+        tenant: &TenantId,
+        submission: TransitionSubmission,
+        signer: &EvidenceSigner,
+        signer_current: impl FnOnce() -> bool,
+    ) -> Result<EvidenceTransitionReceipt, EvidencePersistenceError> {
         let transition_id = submission.wire.content.transition_id.clone();
         let record = submission.wire.content.target.clone();
         let content_digest = submission.wire.content_digest.clone();
         let slot = self.slot(tenant);
         let mut held = slot.lock().await;
         let ledger = self.usable(&mut held, tenant).await?;
+        if !signer_current() {
+            return Err(EvidencePersistenceError::SignerRetired);
+        }
         let admitted = ledger.submit_transition_signed(submission, signer).await;
         if ledger.is_poisoned() {
-            *held = None;
+            *held = HeldLedger::Closed;
         }
         let admitted = admitted?;
         Ok(EvidenceTransitionReceipt {
@@ -171,34 +219,44 @@ impl<S: EvidenceV2Store> EvidenceIntake<S> {
         Arc::clone(ledgers.entry(tenant.clone()).or_default())
     }
 
+    /// The open handle in `held`, opening it first when needed. The open itself is a spawned
+    /// task kept in the slot; this call only waits for it, so cancelling the wait leaves the
+    /// open running for the next caller to join.
     async fn usable<'a>(
         &self,
-        held: &'a mut Option<TenantLedger<S>>,
+        held: &'a mut HeldLedger<S>,
         tenant: &TenantId,
     ) -> Result<&'a mut TenantLedger<S>, EvidencePersistenceError> {
-        if held
-            .as_ref()
-            .is_some_and(DurableEvidenceLedger::is_poisoned)
-        {
-            *held = None;
+        if matches!(held, HeldLedger::Open(ledger) if ledger.is_poisoned()) {
+            *held = HeldLedger::Closed;
         }
-        if held.is_none() {
+        if matches!(held, HeldLedger::Closed) {
             let keys = match &self.keys {
                 Some(keys) if keys.has_attestation_secret() => keys.clone(),
                 Some(_) | None => return Err(EvidencePersistenceError::AttestationSecretAbsent),
             };
-            *held = Some(
-                DurableEvidenceLedger::open(
-                    SharedEvidenceStore(Arc::clone(&self.store)),
-                    keys,
-                    tenant.clone(),
-                    Arc::clone(&self.clock),
-                )
-                .await?,
-            );
+            let store = SharedEvidenceStore(Arc::clone(&self.store));
+            let tenant = tenant.clone();
+            let clock = Arc::clone(&self.clock);
+            *held = HeldLedger::Opening(tokio::spawn(async move {
+                DurableEvidenceLedger::open(store, keys, tenant, clock).await
+            }));
         }
-        held.as_mut()
-            .ok_or(EvidencePersistenceError::LedgerPoisoned)
+        if let HeldLedger::Opening(open) = held {
+            let opened = open.await;
+            *held = HeldLedger::Closed;
+            match opened {
+                Ok(Ok(ledger)) => *held = HeldLedger::Open(Box::new(ledger)),
+                Ok(Err(error)) => return Err(error),
+                Err(_) => return Err(EvidencePersistenceError::LedgerPoisoned),
+            }
+        }
+        match held {
+            HeldLedger::Open(ledger) => Ok(ledger),
+            HeldLedger::Closed | HeldLedger::Opening(_) => {
+                Err(EvidencePersistenceError::LedgerPoisoned)
+            }
+        }
     }
 }
 
@@ -256,7 +314,10 @@ pub(crate) fn evidence_refusal(error: EvidencePersistenceError) -> ServiceError 
         | E::SignatureDigestMismatch
         | E::SignatureVerificationFailed
         | E::InvalidVerifyingKey
-        | E::SignerScopeRefused => refused("evidence-signature-refused", error.to_string()),
+        | E::SignerScopeRefused
+        | E::KeyEpochMismatch
+        | E::SignerRetired => refused("evidence-signature-refused", error.to_string()),
+        E::WorkloadChannelRefused => refused("malformed-request", error.to_string()),
         E::PropagatedProvenanceRefused
         | E::UnknownAuthorityDependency
         | E::AuthorityPurposeConflict

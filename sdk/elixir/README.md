@@ -135,7 +135,7 @@ the session credential's key (the key its token assertions use) and post it to
       "direction" => "favorable",
       "upstream_fact" => "application-example:exchange-42"
     },
-    "provenance" => %{"channel" => "direct-observation",
+    "provenance" => %{"channel" => "consumer-declaration",
                       "observation_opportunity_id" => "room-42-session-7"},
     "authority" => %{"purposes" => ["moderation"], "conflicts" => [],
                      "independence_dependencies" => []},

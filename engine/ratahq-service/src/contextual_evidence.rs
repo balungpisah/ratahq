@@ -450,6 +450,10 @@ impl ContextualEvidence {
     pub(crate) fn trust_area_builds(&self) -> u64 {
         self.trust_areas.builds()
     }
+
+    pub(crate) fn trust_community_runs(&self) -> u64 {
+        self.trust_areas.community_runs()
+    }
 }
 
 /// The governed pieces a detached trust-opinion fetch needs.

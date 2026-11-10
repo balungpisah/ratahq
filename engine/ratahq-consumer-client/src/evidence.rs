@@ -16,18 +16,10 @@ use sha2::{Digest, Sha256};
 
 use crate::{Credential, Error, validate::validate_idempotency_key};
 
-/// Why an evidence submission was not sent. A refusal of the caller's input names the member
-/// path only, never a value: free-text members (justifications) may carry private text.
-#[derive(Debug, thiserror::Error)]
-pub enum EvidenceError {
-    #[error("invalid evidence submission: {0}")]
-    Input(String),
-    #[error(transparent)]
-    Client(#[from] Error),
-}
-
-fn input(message: impl Into<String>) -> EvidenceError {
-    EvidenceError::Input(message.into())
+/// A refusal of the caller's evidence input. It names the member path only, never a value:
+/// free-text members (justifications) may carry private text.
+fn input(message: impl Into<String>) -> Error {
+    Error::InvalidEvidence(message.into())
 }
 
 enum Shape {
@@ -217,7 +209,7 @@ const RECORD_DECLARATIONS: [&str; 4] = [
 ];
 const TRANSITION_DECLARATIONS: [&str; 1] = ["provenance"];
 
-fn record_wire(kind: &str) -> Result<&'static Wire, EvidenceError> {
+fn record_wire(kind: &str) -> Result<&'static Wire, Error> {
     RECORD_WIRES
         .iter()
         .find(|wire| wire.kind == kind)
@@ -280,11 +272,7 @@ impl Serialize for Node {
     }
 }
 
-fn canonical_object(
-    value: &Value,
-    members: &'static [Member],
-    path: &str,
-) -> Result<Node, EvidenceError> {
+fn canonical_object(value: &Value, members: &'static [Member], path: &str) -> Result<Node, Error> {
     let object = value
         .as_object()
         .ok_or_else(|| input(format!("`{path}` must be an object")))?;
@@ -316,7 +304,7 @@ fn canonical_object(
     Ok(Node::Object(canonical))
 }
 
-fn canonical_value(value: &Value, shape: &Shape, path: &str) -> Result<Node, EvidenceError> {
+fn canonical_value(value: &Value, shape: &Shape, path: &str) -> Result<Node, Error> {
     match shape {
         Shape::Scalar => match value {
             Value::String(text) => Ok(Node::Text(text.clone())),
@@ -352,7 +340,7 @@ fn canonical_value(value: &Value, shape: &Shape, path: &str) -> Result<Node, Evi
     }
 }
 
-fn canonical_bytes(wire: &Wire, content: &Value) -> Result<Vec<u8>, EvidenceError> {
+fn canonical_bytes(wire: &Wire, content: &Value) -> Result<Vec<u8>, Error> {
     let node = canonical_object(content, wire.content, "content")?;
     serde_json::to_vec(&node).map_err(|_| input("`content` could not be serialized"))
 }
@@ -360,15 +348,12 @@ fn canonical_bytes(wire: &Wire, content: &Value) -> Result<Vec<u8>, EvidenceErro
 /// The canonical signed bytes of one record's `content` for record `kind` (`event`,
 /// `assessment`, `outcome`, `resolution`, `boundary-action`, `safety-report`, `portable-claim`).
 /// Member order in `content` does not matter; unknown and missing members are refused.
-pub fn canonical_evidence_record_content(
-    kind: &str,
-    content: &Value,
-) -> Result<Vec<u8>, EvidenceError> {
+pub fn canonical_evidence_record_content(kind: &str, content: &Value) -> Result<Vec<u8>, Error> {
     canonical_bytes(record_wire(kind)?, content)
 }
 
 /// The canonical signed bytes of one lifecycle transition's `content`.
-pub fn canonical_evidence_transition_content(content: &Value) -> Result<Vec<u8>, EvidenceError> {
+pub fn canonical_evidence_transition_content(content: &Value) -> Result<Vec<u8>, Error> {
     canonical_bytes(&TRANSITION_WIRE, content)
 }
 
@@ -427,7 +412,7 @@ fn closed_object<'a>(
     value: &'a Value,
     allowed: &[&str],
     path: &str,
-) -> Result<&'a Map<String, Value>, EvidenceError> {
+) -> Result<&'a Map<String, Value>, Error> {
     let object = value.as_object().ok_or_else(|| {
         input(if path.is_empty() {
             "the evidence request must be a JSON object".to_owned()
@@ -451,7 +436,7 @@ fn closed_object<'a>(
     Ok(object)
 }
 
-fn delivery_key(route: EvidenceRoute, canonical: &Value) -> Result<String, EvidenceError> {
+fn delivery_key(route: EvidenceRoute, canonical: &Value) -> Result<String, Error> {
     let (key, path) = match route {
         EvidenceRoute::Record => (
             &canonical["envelope"]["idempotency_key"],
@@ -471,7 +456,7 @@ fn delivery_key(route: EvidenceRoute, canonical: &Value) -> Result<String, Evide
 }
 
 /// The canonical bytes, their digest, and the canonical content as a value for the body.
-fn seal(wire: &Wire, content: &Value) -> Result<(Vec<u8>, String, Value), EvidenceError> {
+fn seal(wire: &Wire, content: &Value) -> Result<(Vec<u8>, String, Value), Error> {
     let bytes = canonical_bytes(wire, content)?;
     let digest = sha256_digest(&bytes);
     let canonical =
@@ -484,7 +469,7 @@ fn wire_value(
     canonical: Value,
     content_digest: String,
     signature_hex: &str,
-) -> Result<Value, EvidenceError> {
+) -> Result<Value, Error> {
     let signature = signature_bytes(signature_hex)
         .ok_or_else(|| input("`signature_hex` must be 128 lowercase hex characters"))?;
     Ok(json!({
@@ -499,7 +484,7 @@ impl SignedEvidence {
     /// Sign an evidence record request. `unsigned` is
     /// `{kind, content, provenance, authority, protected_references, retention}`: the record
     /// kind, its content in any member order, and the declarations the service validates.
-    pub fn sign_record(credential: &Credential, unsigned: &Value) -> Result<Self, EvidenceError> {
+    pub fn sign_record(credential: &Credential, unsigned: &Value) -> Result<Self, Error> {
         let mut allowed = vec!["kind", "content"];
         allowed.extend(RECORD_DECLARATIONS);
         let object = closed_object(unsigned, &allowed, "")?;
@@ -527,10 +512,7 @@ impl SignedEvidence {
     }
 
     /// Sign an evidence lifecycle transition request. `unsigned` is `{content, provenance}`.
-    pub fn sign_transition(
-        credential: &Credential,
-        unsigned: &Value,
-    ) -> Result<Self, EvidenceError> {
+    pub fn sign_transition(credential: &Credential, unsigned: &Value) -> Result<Self, Error> {
         let mut allowed = vec!["content"];
         allowed.extend(TRANSITION_DECLARATIONS);
         let object = closed_object(unsigned, &allowed, "")?;
@@ -557,7 +539,7 @@ impl SignedEvidence {
     /// browser). Its content must re-serialize to the bytes its `content_digest` names and its
     /// `signature_sha256` must be the digest of `signature_hex`; the signature itself is the
     /// service's to verify against the registered key.
-    pub fn from_signed_record(body: &Value) -> Result<Self, EvidenceError> {
+    pub fn from_signed_record(body: &Value) -> Result<Self, Error> {
         let mut allowed = vec!["record", "signature_hex"];
         allowed.extend(RECORD_DECLARATIONS);
         let object = closed_object(body, &allowed, "")?;
@@ -576,7 +558,7 @@ impl SignedEvidence {
     }
 
     /// Accept a transition request signed elsewhere, checked as [`Self::from_signed_record`].
-    pub fn from_signed_transition(body: &Value) -> Result<Self, EvidenceError> {
+    pub fn from_signed_transition(body: &Value) -> Result<Self, Error> {
         let mut allowed = vec!["transition", "signature_hex"];
         allowed.extend(TRANSITION_DECLARATIONS);
         let object = closed_object(body, &allowed, "")?;
@@ -597,7 +579,7 @@ impl SignedEvidence {
         path: &str,
         object: &Map<String, Value>,
         body: &Value,
-    ) -> Result<Self, EvidenceError> {
+    ) -> Result<Self, Error> {
         let signed_wire = closed_object(
             signed_wire,
             &[
@@ -1055,7 +1037,7 @@ pub(crate) mod tests {
             .push(first);
         assert!(matches!(
             canonical_evidence_record_content("assessment", &duplicated),
-            Err(EvidenceError::Input(message)) if message.contains("content.envelope.contexts")
+            Err(Error::InvalidEvidence(message)) if message.contains("content.envelope.contexts")
         ));
 
         // Strings are escaped only where JSON requires it, exactly as the service's serializer
@@ -1121,13 +1103,13 @@ pub(crate) mod tests {
         tampered["record"]["wire"]["content"]["direction"] = json!("adverse");
         assert!(matches!(
             SignedEvidence::from_signed_record(&tampered),
-            Err(EvidenceError::Input(message)) if message.contains("content_digest")
+            Err(Error::InvalidEvidence(message)) if message.contains("content_digest")
         ));
         let mut resigned = signed.clone();
         resigned["signature_hex"] = json!("0".repeat(128));
         assert!(matches!(
             SignedEvidence::from_signed_record(&resigned),
-            Err(EvidenceError::Input(message)) if message.contains("signature_sha256")
+            Err(Error::InvalidEvidence(message)) if message.contains("signature_sha256")
         ));
         for name in [
             "evidence-record-request-unknown-field.json",
@@ -1138,7 +1120,7 @@ pub(crate) mod tests {
             assert!(
                 matches!(
                     SignedEvidence::from_signed_record(&negative),
-                    Err(EvidenceError::Input(_))
+                    Err(Error::InvalidEvidence(_))
                 ),
                 "{name}"
             );
@@ -1151,7 +1133,7 @@ pub(crate) mod tests {
             assert!(
                 matches!(
                     SignedEvidence::from_signed_transition(&negative),
-                    Err(EvidenceError::Input(_))
+                    Err(Error::InvalidEvidence(_))
                 ),
                 "{name}"
             );

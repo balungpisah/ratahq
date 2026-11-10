@@ -1,0 +1,28 @@
+{
+  "transition": {
+    "schema_version": "ratahq-evidence-lifecycle-transition/1",
+    "content": {
+      "transition_id": "application-example:dispute-text",
+      "actor_handle": "00112233445566778899aabbccddeeff",
+      "idempotency_key": "Dp7LmN9oP1qR3sT5uV7wX9",
+      "key_epoch": 1,
+      "target": {
+        "kind": "assessment",
+        "id": "application-example:assessment-7f3a"
+      },
+      "kind": "dispute",
+      "predecessor_digest": "sha256:cd53c3237981617c9487d03fe1e1253fbeed79c49dfb9a580b040589ae90d1b1",
+      "justification": "Said \"stop\" twice \\ left /room-42/\n\tthen wrote \r\b\f \u0001\u001f — Zoë, 安全, 🚫",
+      "successor": null,
+      "occurred_at": 1798761580,
+      "expires_at": 1798848000
+    },
+    "signature_sha256": "sha256:dcd920891f02cb068bcf6b609f52b791714d9747ad6945e267c6c0196d02d1a9",
+    "content_digest": "sha256:1a60013ebaa258892e359b8c97f48132b6ce6e0eb1e4484c46b5540643e0ab58"
+  },
+  "signature_hex": "ea766fad6b43add928d81e5f2f43f8bbd619eccc55c4715779195a97531aafcea674dc38ca2bf691c5586659d9d1796ef6e8d5dc147813db1ba8271e06433507",
+  "provenance": {
+    "channel": "consumer-declaration",
+    "observation_opportunity_id": "member-settings-withdraw"
+  }
+}

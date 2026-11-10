@@ -118,9 +118,13 @@ impl Incoming {
     }
 }
 
+/// Distinguishes graphs within one process, so a kept view state is only used with its own.
+static NEXT_GRAPH_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// One area's evidence, constructed for evaluation at `now` (§4).
 #[derive(Debug)]
 pub struct AreaGraph<S> {
+    id: u64,
     area: AreaId,
     now: u64,
     parameters: TrustParameters,
@@ -567,6 +571,7 @@ impl<S: Scalar> AreaGraph<S> {
         );
 
         Ok(Self {
+            id: NEXT_GRAPH_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             area: area.clone(),
             now,
             parameters: parameters.clone(),
@@ -586,6 +591,10 @@ impl<S: Scalar> AreaGraph<S> {
 
     pub fn area(&self) -> &AreaId {
         &self.area
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     pub fn now(&self) -> u64 {

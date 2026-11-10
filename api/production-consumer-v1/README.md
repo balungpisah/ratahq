@@ -300,13 +300,26 @@ seven kinds: `event`, `assessment`, `outcome`, `resolution`, `boundary-action`, 
 `trust-submit` workload bearer and an `Idempotency-Key`, and are the only public HTTP reach into
 the evidence ledger. They are ordinary writes but not sealed-state commits: no service writer
 lock is taken, the ledger's own delivery key and atomic store write decide idempotency, and a
-write already received keeps running if the caller disconnects. A platform supplies a record
-this way:
+write already received keeps running if the caller disconnects.
+
+Trust model. A platform is the authority for the evidence inside its own application. RataHQ
+records what the platform declares, signed with the platform's own key, and checks the ledger's
+actor rules (below) against the membership handles the platform names: those rules keep the
+platform's own records consistent, they do not protect members from the platform, which signs
+for every member it names. So every submission's provenance channel is `consumer-declaration`,
+every handle it names must be an Active member of its application, and a platform can resolve
+or transition only records its own workload submitted — never a record the operator signed,
+which it cannot tell apart from a record that does not exist.
+
+A platform supplies a record this way:
 
 1. Build the wire's `content` exactly as the schemas list its members (`schemas/evidence-*.schema.json`).
-   The envelope's `tenant_id` and `application_id` are the authenticated workload's; the envelope
-   `actor_handle` (a transition's `actor_handle`) must be an Active membership of that
-   application, refused otherwise with `membership-not-admitted`. Every record id, transition id,
+   The envelope's `tenant_id` and `application_id` are the authenticated workload's. Every
+   membership handle the content names — the envelope `actor_handle`, `subject_handle`, a
+   boundary action's `target_handle`, each safety-report corroboration's `source_handle`, and a
+   transition's `actor_handle` — must be an Active membership of that application; an unknown
+   handle, another application's member and an inactive member are all refused alike with
+   `422 membership-not-admitted`. Every record id, transition id,
    referenced record id, `upstream_fact`, and declared independence dependency begins with the
    application's evidence namespace `<application_id>:`; any other prefix is
    `403 evidence-scope-refused`. The ledger's identities are tenant-wide, and the namespace is
@@ -315,25 +328,42 @@ this way:
    in the schema's `properties` order, `contexts` sorted ascending by `(context_id,
    vocabulary_pack_id, vocabulary_pack_version)` without duplicates, an absent optional member
    (`assessed_record`, `registered_meaning_id`, `justification`, `successor`) written as `null`,
-   integers in plain decimal, and strings escaped only where JSON requires it. The service
-   re-serializes what it receives and compares; a byte the platform signed differently is
-   `evidence-record-invalid` (content digest mismatch).
+   integers in plain decimal, and strings escaped exactly as follows and in no other way: `"` as
+   `\"`, `\` as `\\`, U+0008 as `\b`, U+000C as `\f`, U+000A as `\n`, U+000D as `\r`,
+   U+0009 as `\t`, every other control character U+0000–U+001F as `\u00xx` with lowercase hex
+   digits; `/` is not escaped, and every other character — non-ASCII included — is written as its
+   literal UTF-8 bytes, never as a `\u` escape. The service re-serializes what it receives and
+   verifies the signature over its own bytes first, so a signature over bytes serialized any other
+   way is `evidence-signature-refused`; a `content_digest` that is not the digest of the canonical
+   bytes is `422 evidence-record-invalid`. The fixtures
+   `evidence-record-request-text-and-contexts` and `evidence-transition-request-text` show every
+   escape, non-ASCII text, and four contexts ordered by each sort key in turn.
 3. Set `content_digest` to `sha256:` of those bytes. Sign the same bytes with the Ed25519 key the
    client registered for workload authentication (the key its token assertions use); put the
    64-byte signature as lowercase hex in the request's `signature_hex` and its `sha256:` digest in
-   the wire's `signature_sha256`. The service verifies against the client's currently registered
-   key only, inside the client's own tenant and application: a rotated-away key, any other key, or
-   a malformed or unbound signature is `evidence-signature-refused`; a disabled client's token no
-   longer authorizes at all. Operator-configured trusted signers are used only by the offline
-   operator tool, through the same intake.
+   the wire's `signature_sha256`. The envelope's `key_epoch` (a transition's `key_epoch`) is the
+   client's current key epoch: 1 at registration, raised by one at each key rotation. The service
+   verifies against the client's currently registered key at that epoch only, inside the client's
+   own tenant and application: a rotated-away key, another epoch, any other key, or a malformed or
+   unbound signature is `evidence-signature-refused`; a disabled client's token no longer
+   authorizes at all. The key is checked once more when the write holds the tenant's ledger, so a
+   key rotated or a client disabled while the write waited refuses it the same way and nothing is
+   written. Operator-configured trusted signers are used only by the offline operator tool,
+   through the same intake.
 4. The envelope's signed `idempotency_key` (a transition's `idempotency_key`) is the delivery key,
    and the `Idempotency-Key` header must equal it byte for byte, otherwise `400
    malformed-request`. There is one key, not two; the request body carries no other one. A
    byte-identical redelivery answers `200` with `outcome: "duplicate-delivery"` and the original
    receipt; the same key with different content is `409 idempotency-conflict`; a record id
-   already admitted under another key is `409 evidence-record-conflict`.
+   already admitted under another key is `409 evidence-record-conflict`. A delivery key belongs to
+   one application and one key epoch: two platforms of one tenant may use the same key, and
+   neither sees the other's conflict or receipt. After a key rotation an identical retry of a
+   submission signed under the retired key is `evidence-signature-refused`, not the duplicate
+   receipt (the record stays admitted as first received); signed again under the new key and
+   epoch, the same record id is `409 evidence-record-conflict`.
 5. Declare `provenance` (`channel`, `observation_opportunity_id`), `authority` (purposes,
    conflicts, independence dependencies), digest-only `protected_references`, and `retention`.
+   `channel` is `consumer-declaration`; any other value is `400 malformed-request`.
    The source application and the protected references' custodian are stamped from the
    authenticated workload, and ingestion time is stamped by the ledger; none is a request field.
 
@@ -342,8 +372,9 @@ The answer is `{"result": {...}}` with the record reference, content digest, out
 names the transition id and the target's resulting `lifecycle_status`. A transition obeys the
 ledger's actor rule (correction, withdrawal and re-entry by the record's actor; dispute by any
 member; appeal, revocation and erasure by another member) and state machine, refused with
-`409 evidence-transition-forbidden`. A target that does not exist and a target another
-application stored are refused alike with `404 evidence-record-not-found`. Contract and field-class
+`409 evidence-transition-forbidden`. A target that does not exist, a target another application
+stored, and a record the operator signed are refused alike with `404 evidence-record-not-found`;
+so are the assessment and outcome a resolution names. Contract and field-class
 refusals are `422 evidence-record-invalid`; ledger or store unavailability is `503
 evidence-unavailable`, and the identical request may be retried. A deployment without evidence
 attestation custody refuses with `contextual-evidence-unconfigured`.
@@ -403,8 +434,10 @@ its evidence by class, and its strongest path from a seed — naming only this a
 membership handles. `lineage` names the method (`ratahq-evidence-flow-trust/1`), the release and
 parameter-set digests, and the evidence journal head the graph was built at; a new admitted
 record advances the head and the opinion with it. When the release configures time decay, the
-graph is evaluated at the start of the current decay bucket: opinions change at bucket boundaries,
-not continuously, and the bucket start is reported as `evaluated_at_unix_seconds`.
+graph is evaluated at the last second of the current decay bucket (bucket start +
+`bucket_seconds` − 1), reported as `evaluated_at_unix_seconds`: ages, and so opinions, change
+at bucket boundaries, not continuously, while a record observed at any time up to serving counts
+as soon as it is admitted.
 
 Only the calling application's own Active evidence in the context enters: observation
 assessments as attested activity (raised to outcome-verified when a terminal resolution

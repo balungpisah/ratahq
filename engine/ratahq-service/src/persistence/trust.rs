@@ -195,7 +195,7 @@ async fn answer<S: Store>(
             release_digest: Some(release.release.content_digest.clone()),
             parameter_digest: Some(release.parameter_digest.clone()),
             evidence_journal_head: Some(head),
-            evaluated_at_unix_seconds: bucket,
+            evaluated_at_unix_seconds: bucket.map(|_| now),
         },
     ))
 }
@@ -207,6 +207,14 @@ impl<S: Store> ReadAuthority<S> {
         self.core.contextual_evidence().map_or(
             0,
             crate::contextual_evidence::ContextualEvidence::trust_area_builds,
+        )
+    }
+
+    /// Community chain runs of the areas this instance has cached.
+    pub(crate) fn trust_community_runs(&self) -> u64 {
+        self.core.contextual_evidence().map_or(
+            0,
+            crate::contextual_evidence::ContextualEvidence::trust_community_runs,
         )
     }
 }

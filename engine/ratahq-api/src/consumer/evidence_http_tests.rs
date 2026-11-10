@@ -183,7 +183,7 @@ fn assessment_with(
         },
         signature_hex,
         provenance: SubmittedProvenance {
-            channel: ProvenanceChannel::DirectObservation,
+            channel: ProvenanceChannel::ConsumerDeclaration,
             observation_opportunity_id: ObservationOpportunityId::new("opportunity-1").unwrap(),
         },
         authority: RecordAuthorityDeclaration {

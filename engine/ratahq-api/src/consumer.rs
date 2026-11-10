@@ -1549,6 +1549,7 @@ async fn submit_evidence_record<S: Store + 'static>(
     idempotency_key: IdempotencyKey,
     StrictJson(request): StrictJson<ratahq_service::EvidenceRecordRequest>,
 ) -> Result<Json<EvidenceRecordResponse>, ApiError> {
+    let latest = state.reads.clone();
     let prepared = {
         let (read, now) = state.read_for_authorized_now()?;
         read.prepare_evidence_record(
@@ -1562,7 +1563,7 @@ async fn submit_evidence_record<S: Store + 'static>(
     state
         .run_evidence_write(admission, async move {
             prepared
-                .submit()
+                .submit(latest)
                 .await
                 .map(|result| Json(EvidenceRecordResponse { result }))
                 .map_err(map_protected_error)
@@ -1577,6 +1578,7 @@ async fn submit_evidence_transition<S: Store + 'static>(
     idempotency_key: IdempotencyKey,
     StrictJson(request): StrictJson<ratahq_service::EvidenceTransitionRequest>,
 ) -> Result<Json<EvidenceTransitionResponse>, ApiError> {
+    let latest = state.reads.clone();
     let prepared = {
         let (read, now) = state.read_for_authorized_now()?;
         read.prepare_evidence_transition(
@@ -1590,7 +1592,7 @@ async fn submit_evidence_transition<S: Store + 'static>(
     state
         .run_evidence_write(admission, async move {
             prepared
-                .submit()
+                .submit(latest)
                 .await
                 .map(|result| Json(EvidenceTransitionResponse { result }))
                 .map_err(map_protected_error)

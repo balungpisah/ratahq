@@ -39,7 +39,8 @@
           "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/deliveryKey"
         },
         "key_epoch": {
-          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/unsigned64"
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/unsigned64",
+          "description": "The signing client's current key epoch: 1 at registration, raised by one at each key rotation. Any other value is `evidence-signature-refused`."
         },
         "target": {
           "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/recordRef",

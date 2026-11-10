@@ -23,8 +23,8 @@ pub use credential::{
     Credential, MAX_LOCAL_FILE_BYTES, PublicCredential, read_bounded, refuse_shared_file,
 };
 pub use evidence::{
-    EvidenceError, SignedEvidence, canonical_evidence_record_content,
-    canonical_evidence_transition_content, sign_evidence_content,
+    SignedEvidence, canonical_evidence_record_content, canonical_evidence_transition_content,
+    sign_evidence_content,
 };
 pub use onboarding::PreparedOnboarding;
 pub use transport::{
@@ -124,6 +124,10 @@ pub enum Error {
     ResponseTooLarge,
     #[error("local file exceeded the client limit of {limit} bytes")]
     LocalFileTooLarge { limit: u64 },
+    /// The evidence submission does not follow the contract. The message names a member path,
+    /// never a value.
+    #[error("invalid evidence submission: {0}")]
+    InvalidEvidence(String),
 }
 
 fn format_optional(prefix: &str, value: Option<&str>) -> String {
@@ -2855,12 +2859,12 @@ mod tests {
             stop.store(true, Ordering::SeqCst);
             server.join().unwrap();
             match outcome {
-                Err(EvidenceError::Client(Error::Http {
+                Err(Error::Http {
                     status: received,
                     code: Some(received_code),
                     retry_after,
                     ..
-                })) => {
+                }) => {
                     assert_eq!(received.as_u16(), status, "{code}");
                     assert_eq!(received_code, code);
                     assert_eq!(retry_after, Some(7), "{code}");
@@ -2935,7 +2939,7 @@ mod tests {
         ];
         for (input, member) in record_cases {
             match client.submit_evidence_record(&input).await {
-                Err(EvidenceError::Input(message)) => {
+                Err(Error::InvalidEvidence(message)) => {
                     assert!(message.contains(member), "{member}: {message}");
                     assert!(!message.contains("credential"), "{message}");
                 }
@@ -2951,7 +2955,7 @@ mod tests {
             (body_key, "`idempotency_key`"),
         ] {
             match client.submit_evidence_transition(&input).await {
-                Err(EvidenceError::Input(message)) => {
+                Err(Error::InvalidEvidence(message)) => {
                     assert!(message.contains(member), "{member}: {message}");
                     assert!(!message.contains("credential"), "{message}");
                 }
@@ -2964,7 +2968,7 @@ mod tests {
             bearer
                 .submit_evidence_record("client-one", "header.payload.signature", &signed)
                 .await,
-            Err(EvidenceError::Input(message)) if !message.contains("credential")
+            Err(Error::InvalidEvidence(message)) if !message.contains("credential")
         ));
         let broken: Credential = serde_json::from_value(json!({
             "client_id": "client-one", "key_id": "key-one", "seed": "too-short"
@@ -2972,7 +2976,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             SignedEvidence::sign_record(&broken, &unsigned),
-            Err(EvidenceError::Client(Error::InvalidCredential))
+            Err(Error::InvalidCredential)
         ));
         assert!(
             listener
@@ -3014,7 +3018,7 @@ mod tests {
         assert!(
             matches!(
                 outcome,
-                Err(EvidenceError::Client(Error::Http { status, .. }))
+                Err(Error::Http { status, .. })
                     if status == StatusCode::UNAUTHORIZED
             ),
             "{outcome:?}"

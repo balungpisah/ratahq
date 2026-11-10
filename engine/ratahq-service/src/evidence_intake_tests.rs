@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         atomic::{AtomicU8, AtomicU64, Ordering},
@@ -10,7 +10,7 @@ use std::{
 };
 
 use ed25519_dalek::Signer;
-use ratahq_store::InMemoryStore;
+use ratahq_store::{EvidenceV2Store, InMemoryStore};
 use ratahq_tenancy::domain::{ApplicationId, TenantId};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -44,6 +44,11 @@ const FOREIGN_APPLICATION: &str = "application-management";
 const OPERATOR_HANDLE: &str = "operator-actor-1";
 const OPERATOR_SEED: u8 = 0x51;
 const ROTATED_SEED: u8 = 42;
+/// A second platform of the same tenant, onboarded from its own approved package.
+const SECOND_APPLICATION: &str = "application-second-write-path";
+const SECOND_CLIENT: &str = "client-second-write-path";
+const SECOND_KEY: &str = "second-write-path-key";
+const SECOND_SEED: u8 = 23;
 static ENTROPY: AtomicU8 = AtomicU8::new(1);
 
 fn attestation_secret() -> [u8; 32] {
@@ -99,6 +104,35 @@ struct Fixture {
     manager: String,
     consumer: String,
     members: Vec<String>,
+    /// The second platform's token and its own members.
+    second: String,
+    second_members: Vec<String>,
+    /// A consumer-application membership that is provisioned and then suspended.
+    suspended: String,
+}
+
+/// The management authority with a second approved package: another application of the same
+/// tenant with its own workload client.
+fn management_authority_with_second_platform() -> crate::consumer::InitialManagementAuthority {
+    let mut authority = initial_management_authority();
+    let mut second = authority.approved_packages[0].clone();
+    second.application_template.application = ApplicationId::new(SECOND_APPLICATION).unwrap();
+    second.application_template.credential_references =
+        BTreeSet::from([ratahq_tenancy::domain::CredentialReference::new(
+            "credential-second-write-path",
+        )
+        .unwrap()]);
+    second.registration.client_id = SECOND_CLIENT.to_owned();
+    second.registration.key_id = SECOND_KEY.to_owned();
+    second.registration.verifying_key = signing_key(SECOND_SEED).verifying_key().to_bytes();
+    second.registration.workload_id = "workload-second-write-path".to_owned();
+    second.registration.application_id = SECOND_APPLICATION.to_owned();
+    second.registration.credential_reference = "credential-second-write-path".to_owned();
+    second.grant.client_id = SECOND_CLIENT.to_owned();
+    second.grant.workload_id = "workload-second-write-path".to_owned();
+    second.grant.application_id = SECOND_APPLICATION.to_owned();
+    authority.approved_packages.push(second);
+    authority
 }
 
 async fn token(
@@ -144,7 +178,9 @@ async fn fixture_with(custody: bool) -> Fixture {
         .await
         .unwrap();
     service
-        .commit(|owner| owner.install_initial_management_authority(initial_management_authority()))
+        .commit(|owner| {
+            owner.install_initial_management_authority(management_authority_with_second_platform())
+        })
         .await
         .unwrap();
     let manager = token(
@@ -167,15 +203,39 @@ async fn fixture_with(custody: bool) -> Fixture {
         )
         .await
         .unwrap();
+    service
+        .onboard_workload(
+            &manager,
+            ManagementOnboardingCommand {
+                idempotency_key: key("onboard-second"),
+                created_at_unix_seconds: NOW,
+                application_id: SECOND_APPLICATION.to_owned(),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
     let consumer = token(&mut service, CONSUMER_CLIENT, CONSUMER_KEY, CONSUMER_SEED)
         .await
         .unwrap();
-    let mut members = Vec::new();
-    for subject in ["member-one", "member-two", "member-three", "member-four"] {
-        let provisioned = service
+    let second = token(&mut service, SECOND_CLIENT, SECOND_KEY, SECOND_SEED)
+        .await
+        .unwrap();
+    let mut provisioned = BTreeMap::new();
+    for (application, subject) in [
+        (CONSUMER_APPLICATION, "member-one"),
+        (CONSUMER_APPLICATION, "member-two"),
+        (CONSUMER_APPLICATION, "member-three"),
+        (CONSUMER_APPLICATION, "member-four"),
+        (CONSUMER_APPLICATION, "member-suspended"),
+        (SECOND_APPLICATION, "second-one"),
+        (SECOND_APPLICATION, "second-two"),
+        (SECOND_APPLICATION, "second-three"),
+    ] {
+        let membership = service
             .commit(|owner| {
                 owner.provision_identity_membership(crate::IdentityMembershipProvisioning {
-                    application: CONSUMER_APPLICATION.to_owned(),
+                    application: application.to_owned(),
                     tenant: TENANT.to_owned(),
                     subject: subject.to_owned(),
                     participation_epoch: format!("epoch-{subject}"),
@@ -184,8 +244,25 @@ async fn fixture_with(custody: bool) -> Fixture {
             })
             .await
             .unwrap();
-        members.push(provisioned.handle);
+        provisioned.insert(subject, membership);
     }
+    let suspended = provisioned["member-suspended"].clone();
+    service
+        .commit(|owner| {
+            owner.transition_identity_membership(
+                &suspended.membership,
+                ratahq_identity::MembershipTransition::Suspend,
+                "evidence-test",
+            )
+        })
+        .await
+        .unwrap();
+    let members = ["member-one", "member-two", "member-three", "member-four"]
+        .map(|subject| provisioned[subject].handle.clone())
+        .to_vec();
+    let second_members = ["second-one", "second-two", "second-three"]
+        .map(|subject| provisioned[subject].handle.clone())
+        .to_vec();
     let clock = Arc::new(AtomicU64::new(NOW));
     let ledger_clock = Arc::clone(&clock);
     service.set_evidence_clock(Arc::new(move || ledger_clock.load(Ordering::SeqCst)));
@@ -196,6 +273,9 @@ async fn fixture_with(custody: bool) -> Fixture {
         manager,
         consumer,
         members,
+        second,
+        second_members,
+        suspended: suspended.handle,
     }
 }
 
@@ -266,7 +346,7 @@ fn request(record: SubmittedEvidenceRecord, signature_hex: String) -> EvidenceRe
         record,
         signature_hex,
         provenance: SubmittedProvenance {
-            channel: ProvenanceChannel::DirectObservation,
+            channel: ProvenanceChannel::ConsumerDeclaration,
             observation_opportunity_id: ObservationOpportunityId::new("opportunity-1").unwrap(),
         },
         authority: RecordAuthorityDeclaration {
@@ -319,6 +399,16 @@ fn assessment(
     )
 }
 
+/// An assessment of `content` re-epoched to `key_epoch` and signed under `seed`.
+fn signed_at_epoch(
+    mut content: AssessmentContent,
+    key_epoch: u64,
+    seed: u8,
+) -> (AssessmentWire, String) {
+    content.envelope.key_epoch = key_epoch;
+    signed_wire!(AssessmentWire, ASSESSMENT_SCHEMA, content, seed)
+}
+
 fn assessment_request(
     id: &str,
     actor: &str,
@@ -337,13 +427,36 @@ fn withdrawal(
     delivery: &str,
     seed: u8,
 ) -> EvidenceTransitionRequest {
+    transition_in(
+        CONSUMER_APPLICATION,
+        TransitionKind::Withdrawal,
+        transition,
+        actor,
+        target,
+        predecessor,
+        delivery,
+        seed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transition_in(
+    application: &str,
+    kind: TransitionKind,
+    transition: &str,
+    actor: &str,
+    target: EvidenceRecordRef,
+    predecessor: &str,
+    delivery: &str,
+    seed: u8,
+) -> EvidenceTransitionRequest {
     let content = EvidenceLifecycleTransitionContent {
-        transition_id: TransitionId::new(local(transition)).unwrap(),
+        transition_id: TransitionId::new(format!("{application}:{transition}")).unwrap(),
         actor_handle: MembershipHandle::new(actor).unwrap(),
         idempotency_key: IdempotencyKey::new(delivery).unwrap(),
         key_epoch: 1,
         target,
-        kind: TransitionKind::Withdrawal,
+        kind,
         predecessor_digest: predecessor.to_owned(),
         justification: None,
         successor: None,
@@ -384,12 +497,20 @@ async fn submit(
         .service
         .read_authority()
         .prepare_evidence_record(token, &header, request, NOW)?
-        .submit()
+        .submit(fixture.service.read_authority_handle())
         .await
 }
 
 async fn transition(
     fixture: &Fixture,
+    request: EvidenceTransitionRequest,
+) -> Result<crate::EvidenceTransitionReceipt, ServiceError> {
+    transition_as(fixture, &fixture.consumer, request).await
+}
+
+async fn transition_as(
+    fixture: &Fixture,
+    token: &str,
     request: EvidenceTransitionRequest,
 ) -> Result<crate::EvidenceTransitionReceipt, ServiceError> {
     let header = request
@@ -401,8 +522,8 @@ async fn transition(
     fixture
         .service
         .read_authority()
-        .prepare_evidence_transition(&fixture.consumer, &header, request, NOW)?
-        .submit()
+        .prepare_evidence_transition(token, &header, request, NOW)?
+        .submit(fixture.service.read_authority_handle())
         .await
 }
 
@@ -445,7 +566,7 @@ async fn foreign_record(fixture: &Fixture, id_application: &str, id: &str) {
                 record: PersistedRecord::Assessment { wire },
                 signature_hex,
                 provenance: EvidenceProvenance {
-                    channel: ProvenanceChannel::DirectObservation,
+                    channel: ProvenanceChannel::ConsumerDeclaration,
                     source_application_id: ApplicationId::new(FOREIGN_APPLICATION).unwrap(),
                     observation_opportunity_id: ObservationOpportunityId::new("foreign").unwrap(),
                 },
@@ -460,6 +581,9 @@ async fn foreign_record(fixture: &Fixture, id_application: &str, id: &str) {
             &EvidenceSigner::WorkloadClient(WorkloadSigningKey {
                 tenant_id: tenant(),
                 application_id: ApplicationId::new(FOREIGN_APPLICATION).unwrap(),
+                client_id: MANAGEMENT_CLIENT.to_owned(),
+                key_id: MANAGEMENT_KEY.to_owned(),
+                key_epoch: 1,
                 verifying_key: signing_key(MANAGEMENT_SEED).verifying_key().to_bytes(),
             }),
         )
@@ -728,8 +852,12 @@ async fn foreign_scope_is_refused_identically_to_unknown() {
     assert_eq!(answers[0], answers[1]);
 
     // A record inside this application's namespace that another application stored refuses
-    // exactly like a record that does not exist, for transitions and resolutions alike.
+    // exactly like a record that does not exist, for transitions and resolutions alike. The
+    // resolutions name an outcome this application does own, so only the assessment's
+    // ownership decides their answer.
     foreign_record(&fixture, CONSUMER_APPLICATION, "planted").await;
+    let three = &fixture.members[2];
+    let owned_outcome = owned_outcome(&fixture, three, two).await;
     let mut answers = Vec::new();
     for (label, id) in [("planted", "planted"), ("absent", "absent")] {
         let target = EvidenceRecordRef::Assessment(AssessmentId::new(local(id)).unwrap());
@@ -757,7 +885,7 @@ async fn foreign_scope_is_refused_identically_to_unknown() {
                 resolution_id: ResolutionId::new(local(label)).unwrap(),
                 envelope: envelope(two, &key(label)),
                 assessment_id: AssessmentId::new(local(assessment)).unwrap(),
-                outcome_id: OutcomeId::new(local("outcome-none")).unwrap(),
+                outcome_id: owned_outcome.clone(),
                 bearing: ResolutionBearing::Contradicts,
                 finding_justification: "finding".to_owned(),
             },
@@ -781,6 +909,73 @@ async fn foreign_scope_is_refused_identically_to_unknown() {
         answers.iter().all(|answer| answer == &answers[0]),
         "{answers:?}"
     );
+
+    // Control: the same resolution over an assessment this application owns is admitted.
+    let owned = submit(
+        &fixture,
+        &fixture.consumer,
+        assessment_request("assessment-owned", one, two, &key("assessment-owned")),
+    )
+    .await
+    .unwrap();
+    let EvidenceRecordRef::Assessment(owned_assessment) = owned.record else {
+        unreachable!()
+    };
+    let (resolution, signature) = signed_wire!(
+        ResolutionWire,
+        RESOLUTION_SCHEMA,
+        ResolutionContent {
+            resolution_id: ResolutionId::new(local("resolve-owned")).unwrap(),
+            envelope: envelope(two, &key("resolve-owned")),
+            assessment_id: owned_assessment,
+            outcome_id: owned_outcome,
+            bearing: ResolutionBearing::Contradicts,
+            finding_justification: "finding".to_owned(),
+        },
+        CONSUMER_SEED
+    );
+    let resolved = submit(
+        &fixture,
+        &fixture.consumer,
+        request(
+            SubmittedEvidenceRecord::Resolution { wire: resolution },
+            signature,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resolved.outcome, DeliveryOutcome::Accepted);
+}
+
+/// An outcome this application owns, recorded by `actor` about `subject`.
+async fn owned_outcome(fixture: &Fixture, actor: &str, subject: &str) -> OutcomeId {
+    let (outcome, signature) = signed_wire!(
+        OutcomeWire,
+        OUTCOME_SCHEMA,
+        OutcomeContent {
+            outcome_id: OutcomeId::new(local("outcome-owned")).unwrap(),
+            envelope: envelope(actor, &key("outcome-owned")),
+            subject_handle: MembershipHandle::new(subject).unwrap(),
+            outcome_type: OutcomeTypeId::new("outcome-type-1").unwrap(),
+            upstream_fact: UpstreamFactId::new(local("fact-outcome")).unwrap(),
+            assessed_record: None,
+        },
+        CONSUMER_SEED
+    );
+    let receipt = submit(
+        fixture,
+        &fixture.consumer,
+        request(
+            SubmittedEvidenceRecord::Outcome { wire: outcome },
+            signature,
+        ),
+    )
+    .await
+    .unwrap();
+    let EvidenceRecordRef::Outcome(id) = receipt.record else {
+        unreachable!()
+    };
+    id
 }
 
 #[tokio::test]
@@ -875,7 +1070,25 @@ async fn rotated_and_disabled_client_keys_are_refused() {
     fixture
         .service
         .set_evidence_clock(Arc::new(move || clock.load(Ordering::SeqCst)));
-    let (wire, signature) = assessment("new-key", &one, &two, &key("new-key"), ROTATED_SEED);
+    // The new key at the retired epoch is refused: key_epoch names the client's current key.
+    let (wire, signature) =
+        assessment("stale-epoch", &one, &two, &key("stale-epoch"), ROTATED_SEED);
+    let (refused, detail) = code(
+        submit(
+            &fixture,
+            &rotated,
+            request(SubmittedEvidenceRecord::Assessment { wire }, signature),
+        )
+        .await
+        .unwrap_err(),
+    );
+    assert_eq!(refused, "evidence-signature-refused");
+    assert!(detail.contains("key_epoch"), "{detail}");
+    let (wire, signature) = signed_at_epoch(
+        assessment_content(CONSUMER_APPLICATION, "new-key", &one, &two, &key("new-key")),
+        2,
+        ROTATED_SEED,
+    );
     let accepted = submit(
         &fixture,
         &rotated,
@@ -884,6 +1097,16 @@ async fn rotated_and_disabled_client_keys_are_refused() {
     .await
     .unwrap();
     assert_eq!(accepted.outcome, DeliveryOutcome::Accepted);
+    // An identical retry of the record signed before the rotation is refused, not replayed:
+    // the retired key no longer verifies. Its original receipt stays durable.
+    let refused = submit(
+        &fixture,
+        &rotated,
+        assessment_request("before-rotation", &one, &two, &key("before")),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code(refused).0, "evidence-signature-refused");
 
     fixture
         .service
@@ -902,7 +1125,17 @@ async fn rotated_and_disabled_client_keys_are_refused() {
         )
         .await
         .unwrap();
-    let (wire, signature) = assessment("disabled", &one, &two, &key("disabled"), ROTATED_SEED);
+    let (wire, signature) = signed_at_epoch(
+        assessment_content(
+            CONSUMER_APPLICATION,
+            "disabled",
+            &one,
+            &two,
+            &key("disabled"),
+        ),
+        2,
+        ROTATED_SEED,
+    );
     let refused = submit(
         &fixture,
         &rotated,
@@ -1109,4 +1342,850 @@ async fn intake_without_attestation_custody_is_unconfigured() {
         .await
         .unwrap_err();
     assert_eq!(code(refused).0, "contextual-evidence-unconfigured");
+}
+
+/// One Idempotency-Key used by two platforms of one tenant is two deliveries: neither sees a
+/// conflict, each replay returns that platform's own receipt, and a rebuild keeps them apart.
+#[tokio::test]
+async fn two_applications_of_one_tenant_keep_separate_idempotency_keys() {
+    let mut fixture = fixture().await;
+    let shared = key("shared-across-platforms");
+    let (mine_one, mine_two) = (fixture.members[0].clone(), fixture.members[1].clone());
+    let (theirs_one, theirs_two) = (
+        fixture.second_members[0].clone(),
+        fixture.second_members[1].clone(),
+    );
+    let mine = assessment_request("assessment-1", &mine_one, &mine_two, &shared);
+    let (wire, signature) = signed_wire!(
+        AssessmentWire,
+        ASSESSMENT_SCHEMA,
+        assessment_content(
+            SECOND_APPLICATION,
+            "assessment-1",
+            &theirs_one,
+            &theirs_two,
+            &shared
+        ),
+        SECOND_SEED
+    );
+    let theirs = request(SubmittedEvidenceRecord::Assessment { wire }, signature);
+    let their_first = submit(&fixture, &fixture.second, theirs.clone())
+        .await
+        .unwrap();
+    let my_first = submit(&fixture, &fixture.consumer, mine.clone())
+        .await
+        .unwrap();
+    assert_eq!(their_first.outcome, DeliveryOutcome::Accepted);
+    assert_eq!(my_first.outcome, DeliveryOutcome::Accepted);
+    assert_ne!(their_first.record, my_first.record);
+
+    let shared_transition = key("shared-transition");
+    let my_withdrawal = withdrawal(
+        "withdraw",
+        &mine_one,
+        my_first.record.clone(),
+        &my_first.content_digest,
+        &shared_transition,
+        CONSUMER_SEED,
+    );
+    let their_withdrawal = transition_in(
+        SECOND_APPLICATION,
+        TransitionKind::Withdrawal,
+        "withdraw",
+        &theirs_one,
+        their_first.record.clone(),
+        &their_first.content_digest,
+        &shared_transition,
+        SECOND_SEED,
+    );
+    for (token, request) in [
+        (fixture.consumer.clone(), my_withdrawal.clone()),
+        (fixture.second.clone(), their_withdrawal.clone()),
+    ] {
+        let applied = transition_as(&fixture, &token, request).await.unwrap();
+        assert_eq!(applied.outcome, DeliveryOutcome::Accepted);
+    }
+
+    // A fresh intake rebuilds the ledger from the store; every replay is still its own.
+    let clock = Arc::clone(&fixture.clock);
+    fixture
+        .service
+        .set_evidence_clock(Arc::new(move || clock.load(Ordering::SeqCst)));
+    for (token, request, first) in [
+        (&fixture.consumer, mine, &my_first),
+        (&fixture.second, theirs, &their_first),
+    ] {
+        let replay = submit(&fixture, token, request).await.unwrap();
+        assert_eq!(replay.outcome, DeliveryOutcome::DuplicateDelivery);
+        assert_eq!(
+            (&replay.record, &replay.content_digest),
+            (&first.record, &first.content_digest)
+        );
+    }
+    for (token, request, record) in [
+        (&fixture.consumer, my_withdrawal, &my_first.record),
+        (&fixture.second, their_withdrawal, &their_first.record),
+    ] {
+        let replay = transition_as(&fixture, token, request).await.unwrap();
+        assert_eq!(replay.outcome, DeliveryOutcome::DuplicateDelivery);
+        assert_eq!(&replay.record, record);
+    }
+}
+
+/// Records that each name `outsider` in exactly one person-handle position, every other
+/// handle an admitted member.
+fn records_naming(
+    fixture: &Fixture,
+    outsider: &str,
+    label: &str,
+) -> Vec<(String, EvidenceRecordRequest)> {
+    let [one, two, three, ..] = &fixture.members[..] else {
+        unreachable!()
+    };
+    let handle = |value: &str| MembershipHandle::new(value).unwrap();
+    let event = |subject: &str, delivery: &str| {
+        let (wire, signature) = signed_wire!(
+            TypedInteractionEventWire,
+            TYPED_INTERACTION_EVENT_SCHEMA,
+            TypedInteractionEventContent {
+                event_id: EventId::new(local(delivery)).unwrap(),
+                envelope: envelope(one, &key(delivery)),
+                subject_handle: handle(subject),
+                room_id: RoomId::new("room-1").unwrap(),
+                event_type: RegisteredEventType::new("typed-vote").unwrap(),
+                upstream_fact: UpstreamFactId::new(local(delivery)).unwrap(),
+            },
+            CONSUMER_SEED
+        );
+        request(SubmittedEvidenceRecord::Event { wire }, signature)
+    };
+    let outcome = |subject: &str, delivery: &str| {
+        let (wire, signature) = signed_wire!(
+            OutcomeWire,
+            OUTCOME_SCHEMA,
+            OutcomeContent {
+                outcome_id: OutcomeId::new(local(delivery)).unwrap(),
+                envelope: envelope(one, &key(delivery)),
+                subject_handle: handle(subject),
+                outcome_type: OutcomeTypeId::new("outcome-type-1").unwrap(),
+                upstream_fact: UpstreamFactId::new(local(delivery)).unwrap(),
+                assessed_record: None,
+            },
+            CONSUMER_SEED
+        );
+        request(SubmittedEvidenceRecord::Outcome { wire }, signature)
+    };
+    let boundary = |target: &str, delivery: &str| {
+        let (wire, signature) = signed_wire!(
+            BoundaryActionWire,
+            BOUNDARY_ACTION_SCHEMA,
+            BoundaryActionContent {
+                boundary_action_id: BoundaryActionId::new(local(delivery)).unwrap(),
+                envelope: envelope_in(
+                    CONSUMER_APPLICATION,
+                    one,
+                    &key(delivery),
+                    VisibilityDefault::Personal,
+                    PortabilityDefault::Personal,
+                ),
+                target_handle: handle(target),
+                action: BoundaryActionKind::Block,
+            },
+            CONSUMER_SEED
+        );
+        request(SubmittedEvidenceRecord::BoundaryAction { wire }, signature)
+    };
+    let safety = |subject: &str, source: &str, delivery: &str| {
+        let (wire, signature) = signed_wire!(
+            SafetyReportWire,
+            SAFETY_REPORT_SCHEMA,
+            SafetyReportContent {
+                safety_report_id: SafetyReportId::new(local(delivery)).unwrap(),
+                envelope: envelope_in(
+                    CONSUMER_APPLICATION,
+                    one,
+                    &key(delivery),
+                    VisibilityDefault::RestrictedSafety,
+                    PortabilityDefault::RestrictedSafety,
+                ),
+                subject_handle: handle(subject),
+                justification: "reported unsafe conduct".to_owned(),
+                corroborations: vec![CorroborationRef {
+                    source_handle: handle(source),
+                    evidence_sha256: digest(b"corroboration"),
+                }],
+            },
+            CONSUMER_SEED
+        );
+        request(SubmittedEvidenceRecord::SafetyReport { wire }, signature)
+    };
+    let claim = |subject: &str, delivery: &str| {
+        let (wire, signature) = signed_wire!(
+            PortableClaimWire,
+            PORTABLE_CLAIM_SCHEMA,
+            PortableClaimContent {
+                portable_claim_id: PortableClaimId::new(local(delivery)).unwrap(),
+                envelope: envelope(one, &key(delivery)),
+                subject_handle: handle(subject),
+                purpose: RegisteredPurposeId::new("moderation").unwrap(),
+                meaning: VouchMeaning::DirectObservation,
+                registered_meaning_id: None,
+            },
+            CONSUMER_SEED
+        );
+        request(SubmittedEvidenceRecord::PortableClaim { wire }, signature)
+    };
+    let named = |field: &str| format!("{label}-{field}");
+    vec![
+        (
+            named("actor"),
+            assessment_request(&named("actor"), outsider, two, &named("actor")),
+        ),
+        (
+            named("assessment-subject"),
+            assessment_request(
+                &named("assessment-subject"),
+                one,
+                outsider,
+                &named("assessment-subject"),
+            ),
+        ),
+        (
+            named("event-subject"),
+            event(outsider, &named("event-subject")),
+        ),
+        (
+            named("outcome-subject"),
+            outcome(outsider, &named("outcome-subject")),
+        ),
+        (
+            named("boundary-target"),
+            boundary(outsider, &named("boundary-target")),
+        ),
+        (
+            named("safety-subject"),
+            safety(outsider, three, &named("safety-subject")),
+        ),
+        (
+            named("safety-source"),
+            safety(two, outsider, &named("safety-source")),
+        ),
+        (
+            named("claim-subject"),
+            claim(outsider, &named("claim-subject")),
+        ),
+    ]
+}
+
+/// Every person handle a record names is admitted like the actor, and an unknown handle, a
+/// member of another application and a suspended member all answer the same.
+#[tokio::test]
+async fn every_handle_a_record_names_is_admitted_and_refused_alike() {
+    let fixture = fixture().await;
+    let outsiders = [
+        ("unknown", "0123456789abcdef0123456789abcdef".to_owned()),
+        ("foreign", fixture.second_members[0].clone()),
+        ("suspended", fixture.suspended.clone()),
+    ];
+    let mut answers = Vec::new();
+    for (label, outsider) in &outsiders {
+        for (position, request) in records_naming(&fixture, outsider, label) {
+            let refused = submit(&fixture, &fixture.consumer, request)
+                .await
+                .expect_err(&position);
+            answers.push((position, code(refused)));
+        }
+        let refused = transition(
+            &fixture,
+            withdrawal(
+                &format!("{label}-transition"),
+                outsider,
+                EvidenceRecordRef::Assessment(AssessmentId::new(local("any")).unwrap()),
+                &digest(b"x"),
+                &key(&format!("{label}-transition")),
+                CONSUMER_SEED,
+            ),
+        )
+        .await
+        .unwrap_err();
+        answers.push((format!("{label}-transition-actor"), code(refused)));
+    }
+    let first = answers[0].1.clone();
+    assert_eq!(first.0, "membership-not-admitted");
+    for (position, answer) in &answers {
+        assert_eq!(answer, &first, "{position}");
+    }
+    // Control: the same records naming members only are admitted.
+    for (position, request) in records_naming(&fixture, &fixture.members[3], "member") {
+        let receipt = submit(&fixture, &fixture.consumer, request)
+            .await
+            .expect(&position);
+        assert_eq!(receipt.outcome, DeliveryOutcome::Accepted, "{position}");
+    }
+}
+
+/// A platform's evidence is what the platform declares: any other provenance channel is a
+/// malformed request, for records and transitions alike.
+#[tokio::test]
+async fn workload_provenance_is_a_platform_declaration() {
+    let fixture = fixture().await;
+    let (one, two) = (&fixture.members[0], &fixture.members[1]);
+    for channel in [
+        ProvenanceChannel::DirectObservation,
+        ProvenanceChannel::PropagatedOrInferred,
+    ] {
+        let mut record = assessment_request("assessment-1", one, two, &key("channel"));
+        record.provenance.channel = channel;
+        let (refused, detail) = code(
+            submit(&fixture, &fixture.consumer, record)
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(refused, "malformed-request");
+        assert!(detail.contains("consumer-declaration"), "{detail}");
+        let mut change = withdrawal(
+            "withdraw",
+            one,
+            EvidenceRecordRef::Assessment(AssessmentId::new(local("assessment-1")).unwrap()),
+            &digest(b"x"),
+            &key("channel-transition"),
+            CONSUMER_SEED,
+        );
+        change.provenance.channel = channel;
+        assert_eq!(
+            code(transition(&fixture, change).await.unwrap_err()).0,
+            "malformed-request"
+        );
+    }
+    assert!(
+        fixture
+            .store
+            .list_evidence_records(TENANT)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// An operator-signed record inside this application's namespace is not the platform's: a
+/// workload can neither transition it nor resolve against it, and both answer like a record
+/// that does not exist.
+#[tokio::test]
+async fn operator_signed_records_are_not_found_by_workloads() {
+    let fixture = fixture().await;
+    let (one, two, three) = (
+        &fixture.members[0],
+        &fixture.members[1],
+        &fixture.members[2],
+    );
+    let (wire, signature_hex) = signed_wire!(
+        AssessmentWire,
+        ASSESSMENT_SCHEMA,
+        assessment_content(
+            CONSUMER_APPLICATION,
+            "operator-signed",
+            OPERATOR_HANDLE,
+            two,
+            &key("operator-signed")
+        ),
+        OPERATOR_SEED
+    );
+    let operator = fixture
+        .service
+        .evidence_intake()
+        .admit_record(
+            &tenant(),
+            EvidenceRecordSubmission {
+                record: PersistedRecord::Assessment { wire },
+                signature_hex,
+                provenance: EvidenceProvenance {
+                    channel: ProvenanceChannel::DirectObservation,
+                    source_application_id: ApplicationId::new(CONSUMER_APPLICATION).unwrap(),
+                    observation_opportunity_id: ObservationOpportunityId::new("operator").unwrap(),
+                },
+                authority: RecordAuthorityDeclaration {
+                    purposes: BTreeSet::from([RegisteredPurposeId::new("moderation").unwrap()]),
+                    conflicts: BTreeSet::new(),
+                    independence_dependencies: BTreeSet::new(),
+                },
+                protected_references: vec![],
+                retention: RetentionPolicy::RetainedUntilExpiry,
+            },
+            &EvidenceSigner::TrustedActor,
+        )
+        .await
+        .unwrap();
+    let outcome = owned_outcome(&fixture, three, two).await;
+    let mut answers = Vec::new();
+    for (label, id) in [("signed", "operator-signed"), ("absent", "never-stored")] {
+        let target = EvidenceRecordRef::Assessment(AssessmentId::new(local(id)).unwrap());
+        let predecessor = if label == "signed" {
+            operator.content_digest.clone()
+        } else {
+            digest(b"x")
+        };
+        let dispute = transition_in(
+            CONSUMER_APPLICATION,
+            TransitionKind::Dispute,
+            &format!("dispute-{label}"),
+            one,
+            target,
+            &predecessor,
+            &key(&format!("dispute-{label}")),
+            CONSUMER_SEED,
+        );
+        answers.push(code(transition(&fixture, dispute).await.unwrap_err()));
+        let (resolution, signature) = signed_wire!(
+            ResolutionWire,
+            RESOLUTION_SCHEMA,
+            ResolutionContent {
+                resolution_id: ResolutionId::new(local(&format!("resolve-{label}"))).unwrap(),
+                envelope: envelope(one, &key(&format!("resolve-{label}"))),
+                assessment_id: AssessmentId::new(local(id)).unwrap(),
+                outcome_id: outcome.clone(),
+                bearing: ResolutionBearing::Corroborates,
+                finding_justification: "finding".to_owned(),
+            },
+            CONSUMER_SEED
+        );
+        answers.push(code(
+            submit(
+                &fixture,
+                &fixture.consumer,
+                request(
+                    SubmittedEvidenceRecord::Resolution { wire: resolution },
+                    signature,
+                ),
+            )
+            .await
+            .unwrap_err(),
+        ));
+    }
+    assert_eq!(answers[0].0, "evidence-record-not-found");
+    assert!(
+        answers.iter().all(|answer| answer == &answers[0]),
+        "{answers:?}"
+    );
+}
+
+/// A key rotated, or a client disabled, between authorization and the write refuses the
+/// write: the key is read again from the latest publication once the ledger lock is held.
+#[tokio::test]
+async fn a_key_rotated_or_disabled_while_the_write_waits_refuses_it() {
+    let mut fixture = fixture().await;
+    let (one, two) = (fixture.members[0].clone(), fixture.members[1].clone());
+    let prepare = |fixture: &Fixture, id: &str| {
+        let request = assessment_request(id, &one, &two, &key(id));
+        let header = wire_key(&request);
+        fixture
+            .service
+            .read_authority()
+            .prepare_evidence_record(&fixture.consumer, &header, request, NOW)
+            .unwrap()
+    };
+    let waiting = prepare(&fixture, "waits-for-rotation");
+    let manager = fixture.manager.clone();
+    fixture
+        .service
+        .manage_client_lifecycle(
+            &manager,
+            ClientLifecycleCommand {
+                idempotency_key: key("rotate-mid-write"),
+                created_at_unix_seconds: NOW,
+                client_id: CONSUMER_CLIENT.to_owned(),
+                expected_client_epoch: 1,
+                expected_key_epoch: 1,
+                expected_grant_epoch: 1,
+                action: ClientLifecycleAction::RotateKey {
+                    key_id: "consumer-key-2".to_owned(),
+                    verifying_key: signing_key(ROTATED_SEED).verifying_key().to_bytes(),
+                },
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let (refused, detail) = code(
+        waiting
+            .submit(fixture.service.read_authority_handle())
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(refused, "evidence-signature-refused");
+    assert!(detail.contains("rotated or disabled"), "{detail}");
+    assert!(
+        fixture
+            .store
+            .list_evidence_records(TENANT)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let rotated = token(
+        &mut fixture.service,
+        CONSUMER_CLIENT,
+        "consumer-key-2",
+        ROTATED_SEED,
+    )
+    .await
+    .unwrap();
+    let (wire, signature) = signed_at_epoch(
+        assessment_content(
+            CONSUMER_APPLICATION,
+            "waits-for-disable",
+            &one,
+            &two,
+            &key("waits-for-disable"),
+        ),
+        2,
+        ROTATED_SEED,
+    );
+    let request = request(SubmittedEvidenceRecord::Assessment { wire }, signature);
+    let header = wire_key(&request);
+    let waiting = fixture
+        .service
+        .read_authority()
+        .prepare_evidence_record(&rotated, &header, request, NOW)
+        .unwrap();
+    fixture
+        .service
+        .manage_client_lifecycle(
+            &manager,
+            ClientLifecycleCommand {
+                idempotency_key: key("disable-mid-write"),
+                created_at_unix_seconds: NOW,
+                client_id: CONSUMER_CLIENT.to_owned(),
+                expected_client_epoch: 1,
+                expected_key_epoch: 2,
+                expected_grant_epoch: 1,
+                action: ClientLifecycleAction::DisableAuthority,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        code(
+            waiting
+                .submit(fixture.service.read_authority_handle())
+                .await
+                .unwrap_err()
+        )
+        .0,
+        "evidence-signature-refused"
+    );
+}
+
+/// Every identifier that names a ledger identity or lookup must sit in the application's
+/// namespace, and the refusal names the field.
+#[tokio::test]
+async fn every_identifier_must_sit_in_the_application_namespace() {
+    let fixture = fixture().await;
+    let (one, two, three) = (
+        &fixture.members[0],
+        &fixture.members[1],
+        &fixture.members[2],
+    );
+    let elsewhere = |id: &str| format!("{SECOND_APPLICATION}:{id}");
+    let mut cases: Vec<(
+        &str,
+        Result<EvidenceRecordRequest, EvidenceTransitionRequest>,
+    )> = Vec::new();
+    let mut content = assessment_content(CONSUMER_APPLICATION, "a", one, two, &key("ns-record"));
+    content.assessment_id = AssessmentId::new(elsewhere("a")).unwrap();
+    let (wire, signature) = signed_wire!(AssessmentWire, ASSESSMENT_SCHEMA, content, CONSUMER_SEED);
+    cases.push((
+        "record",
+        Ok(request(
+            SubmittedEvidenceRecord::Assessment { wire },
+            signature,
+        )),
+    ));
+    let mut content = assessment_content(CONSUMER_APPLICATION, "b", one, two, &key("ns-fact"));
+    content.upstream_fact = UpstreamFactId::new(elsewhere("fact")).unwrap();
+    let (wire, signature) = signed_wire!(AssessmentWire, ASSESSMENT_SCHEMA, content, CONSUMER_SEED);
+    cases.push((
+        "upstream_fact",
+        Ok(request(
+            SubmittedEvidenceRecord::Assessment { wire },
+            signature,
+        )),
+    ));
+    let (wire, signature) = signed_wire!(
+        OutcomeWire,
+        OUTCOME_SCHEMA,
+        OutcomeContent {
+            outcome_id: OutcomeId::new(local("c")).unwrap(),
+            envelope: envelope(three, &key("ns-assessed")),
+            subject_handle: MembershipHandle::new(two.as_str()).unwrap(),
+            outcome_type: OutcomeTypeId::new("outcome-type-1").unwrap(),
+            upstream_fact: UpstreamFactId::new(local("fact-c")).unwrap(),
+            assessed_record: Some(AssessmentId::new(elsewhere("a")).unwrap()),
+        },
+        CONSUMER_SEED
+    );
+    cases.push((
+        "assessed_record",
+        Ok(request(
+            SubmittedEvidenceRecord::Outcome { wire },
+            signature,
+        )),
+    ));
+    for (field, assessment, outcome) in [
+        ("assessment_id", elsewhere("a"), local("o")),
+        ("outcome_id", local("a"), elsewhere("o")),
+    ] {
+        let (wire, signature) = signed_wire!(
+            ResolutionWire,
+            RESOLUTION_SCHEMA,
+            ResolutionContent {
+                resolution_id: ResolutionId::new(local(field)).unwrap(),
+                envelope: envelope(two, &key(&format!("ns-{field}"))),
+                assessment_id: AssessmentId::new(assessment).unwrap(),
+                outcome_id: OutcomeId::new(outcome).unwrap(),
+                bearing: ResolutionBearing::Corroborates,
+                finding_justification: "finding".to_owned(),
+            },
+            CONSUMER_SEED
+        );
+        cases.push((
+            field,
+            Ok(request(
+                SubmittedEvidenceRecord::Resolution { wire },
+                signature,
+            )),
+        ));
+    }
+    let mut dependency = assessment_request("d", one, two, &key("ns-dependency"));
+    dependency.authority.independence_dependencies =
+        BTreeSet::from([UpstreamFactId::new(elsewhere("fact")).unwrap()]);
+    cases.push(("independence_dependencies", Ok(dependency)));
+    let own_target = EvidenceRecordRef::Assessment(AssessmentId::new(local("a")).unwrap());
+    let mut foreign_id = withdrawal(
+        "t",
+        one,
+        own_target.clone(),
+        &digest(b"x"),
+        &key("ns-transition"),
+        CONSUMER_SEED,
+    );
+    foreign_id.transition.content.transition_id = TransitionId::new(elsewhere("t")).unwrap();
+    cases.push(("transition_id", Err(foreign_id)));
+    cases.push((
+        "target",
+        Err(withdrawal(
+            "t",
+            one,
+            EvidenceRecordRef::Assessment(AssessmentId::new(elsewhere("a")).unwrap()),
+            &digest(b"x"),
+            &key("ns-target"),
+            CONSUMER_SEED,
+        )),
+    ));
+    let mut correction = transition_in(
+        CONSUMER_APPLICATION,
+        TransitionKind::Correction,
+        "t",
+        one,
+        own_target,
+        &digest(b"x"),
+        &key("ns-successor"),
+        CONSUMER_SEED,
+    );
+    correction.transition.content.successor = Some(SuccessorRef {
+        record: EvidenceRecordRef::Assessment(AssessmentId::new(elsewhere("b")).unwrap()),
+        content_digest: digest(b"y"),
+    });
+    cases.push(("successor", Err(correction)));
+    for (field, case) in cases {
+        let refused = match case {
+            Ok(record) => submit(&fixture, &fixture.consumer, record).await,
+            Err(change) => transition(&fixture, change).await.map(|_| unreachable!()),
+        }
+        .expect_err(field);
+        let (code, detail) = code(refused);
+        assert_eq!(code, "evidence-scope-refused", "{field}");
+        assert!(
+            detail.starts_with(&format!("{field} ")),
+            "{field}: {detail}"
+        );
+    }
+}
+
+/// An evidence store whose record listing waits for a gate, counting how often a rebuild ran.
+#[derive(Clone)]
+struct GatedStore {
+    inner: InMemoryStore,
+    gate: Arc<tokio::sync::Semaphore>,
+    rebuilds: Arc<AtomicU64>,
+}
+
+impl ratahq_store::EvidenceV2Store for GatedStore {
+    async fn put_evidence_record(
+        &self,
+        envelope: &ratahq_store::EvidenceRecordEnvelope,
+    ) -> Result<ratahq_store::EvidencePutOutcome, ratahq_store::StoreError> {
+        self.inner.put_evidence_record(envelope).await
+    }
+
+    async fn get_evidence_record(
+        &self,
+        tenant_id: &str,
+        record_kind: &str,
+        record_id: &str,
+    ) -> Result<Option<ratahq_store::StoredEvidenceRecord>, ratahq_store::StoreError> {
+        self.inner
+            .get_evidence_record(tenant_id, record_kind, record_id)
+            .await
+    }
+
+    async fn list_evidence_records(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<ratahq_store::StoredEvidenceRecord>, ratahq_store::StoreError> {
+        self.rebuilds.fetch_add(1, Ordering::SeqCst);
+        drop(self.gate.acquire().await);
+        self.inner.list_evidence_records(tenant_id).await
+    }
+
+    async fn list_evidence_record_coordinates(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<ratahq_store::StoredEvidenceRecordCoordinate>, ratahq_store::StoreError> {
+        self.inner.list_evidence_record_coordinates(tenant_id).await
+    }
+
+    async fn put_evidence_transition(
+        &self,
+        envelope: &ratahq_store::EvidenceTransitionEnvelope,
+    ) -> Result<ratahq_store::EvidencePutOutcome, ratahq_store::StoreError> {
+        self.inner.put_evidence_transition(envelope).await
+    }
+
+    async fn get_evidence_transition(
+        &self,
+        tenant_id: &str,
+        transition_id: &str,
+    ) -> Result<Option<ratahq_store::StoredEvidenceTransition>, ratahq_store::StoreError> {
+        self.inner
+            .get_evidence_transition(tenant_id, transition_id)
+            .await
+    }
+
+    async fn list_evidence_transitions(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<ratahq_store::StoredEvidenceTransition>, ratahq_store::StoreError> {
+        self.inner.list_evidence_transitions(tenant_id).await
+    }
+
+    async fn list_evidence_transition_coordinates(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<ratahq_store::StoredEvidenceTransitionCoordinate>, ratahq_store::StoreError>
+    {
+        self.inner
+            .list_evidence_transition_coordinates(tenant_id)
+            .await
+    }
+
+    async fn erase_evidence_record(
+        &self,
+        request: &ratahq_store::EvidenceErasureRequest,
+    ) -> Result<(), ratahq_store::StoreError> {
+        self.inner.erase_evidence_record(request).await
+    }
+
+    async fn get_evidence_delivery(
+        &self,
+        delivery: &ratahq_store::EvidenceDeliveryKey,
+    ) -> Result<Option<String>, ratahq_store::StoreError> {
+        self.inner.get_evidence_delivery(delivery).await
+    }
+
+    async fn list_evidence_deliveries(
+        &self,
+        tenant_id: &str,
+    ) -> Result<BTreeMap<ratahq_store::EvidenceDeliveryKey, String>, ratahq_store::StoreError> {
+        self.inner.list_evidence_deliveries(tenant_id).await
+    }
+
+    async fn put_continuity_roster(
+        &self,
+        tenant_id: &str,
+        roster: &ratahq_store::SealedContinuityRoster,
+        expected: Option<ratahq_store::SnapshotRevision>,
+    ) -> Result<ratahq_store::SnapshotRevision, ratahq_store::StoreError> {
+        self.inner
+            .put_continuity_roster(tenant_id, roster, expected)
+            .await
+    }
+
+    async fn get_continuity_roster(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Option<ratahq_store::StoredContinuityRoster>, ratahq_store::StoreError> {
+        self.inner.get_continuity_roster(tenant_id).await
+    }
+
+    async fn tenant_journal(
+        &self,
+        tenant_id: &str,
+        after_tenant_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ratahq_store::TenantJournalRecord>, ratahq_store::StoreError> {
+        self.inner
+            .tenant_journal(tenant_id, after_tenant_sequence, limit)
+            .await
+    }
+
+    async fn tenant_journal_high_water(
+        &self,
+        tenant_id: &str,
+    ) -> Result<u64, ratahq_store::StoreError> {
+        self.inner.tenant_journal_high_water(tenant_id).await
+    }
+
+    async fn tenant_journal_head(&self, tenant_id: &str) -> Result<u64, ratahq_store::StoreError> {
+        self.inner.tenant_journal_head(tenant_id).await
+    }
+}
+
+/// A cold ledger open outlives a request that stops waiting for it: the open is not
+/// cancelled, a request arriving meanwhile joins it, and a later one finds the ledger open —
+/// one rebuild in all.
+#[tokio::test]
+async fn a_cold_open_outlives_a_request_that_stops_waiting() {
+    let store = GatedStore {
+        inner: InMemoryStore::new(),
+        gate: Arc::new(tokio::sync::Semaphore::new(0)),
+        rebuilds: Arc::new(AtomicU64::new(0)),
+    };
+    let mut keys = crate::EvidenceKeyRegistry::new();
+    keys.establish_attestation_secret(attestation_secret())
+        .unwrap();
+    let intake = Arc::new(EvidenceIntake::new(
+        Arc::new(store.clone()),
+        Some(keys),
+        Arc::new(|| NOW),
+    ));
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            intake.prepare_tenant(&tenant())
+        )
+        .await
+        .is_err(),
+        "the open must still be waiting on the gate"
+    );
+    let joined = {
+        let intake = Arc::clone(&intake);
+        tokio::spawn(async move { intake.prepare_tenant(&tenant()).await })
+    };
+    tokio::task::yield_now().await;
+    store.gate.add_permits(16);
+    joined.await.unwrap().unwrap();
+    intake.prepare_tenant(&tenant()).await.unwrap();
+    assert_eq!(store.rebuilds.load(Ordering::SeqCst), 1);
 }

@@ -1,0 +1,72 @@
+{
+  "record": {
+    "kind": "safety-report",
+    "wire": {
+      "schema_version": "ratahq-safety-report/1",
+      "content": {
+        "safety_report_id": "application-example:safety-text",
+        "envelope": {
+          "tenant_id": "tenant-example",
+          "application_id": "application-example",
+          "actor_handle": "0123456789abcdef0123456789abcdef",
+          "idempotency_key": "Tx4YzA6bC8dE0fG2hI4jK6",
+          "key_epoch": 1,
+          "contexts": [
+            {
+              "context_id": "context-a",
+              "vocabulary_pack_id": "pack-a",
+              "vocabulary_pack_version": 2
+            },
+            {
+              "context_id": "context-a",
+              "vocabulary_pack_id": "pack-a",
+              "vocabulary_pack_version": 10
+            },
+            {
+              "context_id": "context-a",
+              "vocabulary_pack_id": "pack-b",
+              "vocabulary_pack_version": 1
+            },
+            {
+              "context_id": "context-b",
+              "vocabulary_pack_id": "pack-a",
+              "vocabulary_pack_version": 1
+            }
+          ],
+          "visibility": "restricted-safety",
+          "portability": "restricted-safety",
+          "occurred_at": 1798761000,
+          "expires_at": 1830297600
+        },
+        "subject_handle": "fedcba9876543210fedcba9876543210",
+        "justification": "Said \"stop\" twice \\ left /room-42/\n\tthen wrote \r\b\f \u0001\u001f — Zoë, 安全, 🚫",
+        "corroborations": [
+          {
+            "source_handle": "00112233445566778899aabbccddeeff",
+            "evidence_sha256": "sha256:311252af062b19857ab3b62874de3aef092c015ffd5d0085b5ff6594b08ed80d"
+          }
+        ]
+      },
+      "signature_sha256": "sha256:ce8cdbc5132b6dd8530e0ee080ff33d286dd4e3d455abe34c4dc9f201ceb024f",
+      "content_digest": "sha256:6b1ee5fc8d48a43c5bf242eb4112eb59c54760eb8b95ca700e07c6aacae38986"
+    }
+  },
+  "signature_hex": "8b1f660f1b380a49d593d82de073f8cebd086f0e6e98341210186c8c6983dd827ffa183d718758803c351560faacc822dfff823055ebb4ca5aa03d3d14c36903",
+  "provenance": {
+    "channel": "consumer-declaration",
+    "observation_opportunity_id": "room-42-session-7"
+  },
+  "authority": {
+    "purposes": [
+      "moderation"
+    ],
+    "conflicts": [],
+    "independence_dependencies": []
+  },
+  "protected_references": [
+    {
+      "content_sha256": "sha256:61ef1e6c90767b32650f98bd4b527a603491efca37bcf2b517826ce23e2d7b32"
+    }
+  ],
+  "retention": "erasure-obligated"
+}

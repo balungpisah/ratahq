@@ -772,6 +772,9 @@ pub(crate) struct LedgerRecordState {
     pub(crate) status: LifecycleStatus,
     pub(crate) content_digest: String,
     pub(crate) tenant_id: TenantId,
+    /// The record envelope's application. It scopes the delivery identity of every
+    /// transition that targets the record.
+    pub(crate) application_id: ApplicationId,
     pub(crate) actor_handle: MembershipHandle,
     pub(crate) expires_at: u64,
     /// Internal re-entry counter, never carried on the wire. Bounded by [`MAX_RE_ENTRIES`].
@@ -784,6 +787,39 @@ pub(crate) struct LedgerRecordState {
     pub(crate) lifecycle_revision: u64,
 }
 
+/// One delivery identity: the scope an idempotency key is unique in.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct DeliveryIdentity {
+    pub(crate) tenant_id: TenantId,
+    pub(crate) application_id: ApplicationId,
+    pub(crate) key_epoch: u64,
+    pub(crate) idempotency_key: IdempotencyKey,
+}
+
+impl DeliveryIdentity {
+    pub(crate) fn of_envelope(envelope: &EvidenceEnvelope) -> Self {
+        Self {
+            tenant_id: envelope.tenant_id.clone(),
+            application_id: envelope.application_id.clone(),
+            key_epoch: envelope.key_epoch,
+            idempotency_key: envelope.idempotency_key.clone(),
+        }
+    }
+
+    /// A transition's identity: the target record's tenant and application.
+    pub(crate) fn of_transition(
+        target: &LedgerRecordState,
+        content: &EvidenceLifecycleTransitionContent,
+    ) -> Self {
+        Self {
+            tenant_id: target.tenant_id.clone(),
+            application_id: target.application_id.clone(),
+            key_epoch: content.key_epoch,
+            idempotency_key: content.idempotency_key.clone(),
+        }
+    }
+}
+
 /// The accountable in-memory admission view for Phase 2. It tracks idempotency identity, record
 /// lifecycle status, and dependency identity so duplicate delivery and copied evidence can never
 /// multiply influence. It is not persistence: Phase 3 owns the authoritative ledger.
@@ -791,12 +827,13 @@ pub(crate) struct LedgerRecordState {
 /// Record identity (`EvidenceRecordRef`) is immutable and **not tenant-scoped**: the same typed
 /// identifier cannot be re-admitted under a fresh delivery key, key epoch, or tenant, and a
 /// duplicate delivery never resets a terminal lifecycle back to Active. Delivery identity is
-/// still the tuple `(tenant_id, key_epoch, idempotency_key)` for idempotency of one submission.
-/// This type does not isolate tenants; identical local IDs collide. The durable store remains
-/// the live HTTP fence.
+/// the tuple `(tenant_id, application_id, key_epoch, idempotency_key)` for idempotency of one
+/// submission: a record's application is its envelope's, a transition's is its target record's,
+/// so two applications of one tenant never share an idempotency key. This type does not isolate
+/// tenants; identical local IDs collide. The durable store remains the live HTTP fence.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct UnifiedEvidenceLedger {
-    deliveries: BTreeMap<(TenantId, u64, IdempotencyKey), String>,
+    deliveries: BTreeMap<DeliveryIdentity, String>,
     records: BTreeMap<EvidenceRecordRef, LedgerRecordState>,
     dependencies: BTreeSet<UpstreamFactId>,
 }
@@ -913,11 +950,7 @@ impl UnifiedEvidenceLedger {
     ) -> Result<Resolution, EvidenceContractError> {
         let resolution = Resolution::admit(wire, now)?;
         let wire = resolution.wire();
-        match self.delivery_binding(
-            &wire.content.envelope.tenant_id,
-            wire.content.envelope.key_epoch,
-            &wire.content.envelope.idempotency_key,
-        ) {
+        match self.delivery_binding(&DeliveryIdentity::of_envelope(&wire.content.envelope)) {
             Some(bound) if bound == wire.content_digest.as_str() => return Ok(resolution),
             Some(_) => return Err(EvidenceContractError::IdempotencyConflict),
             None => {}
@@ -946,7 +979,8 @@ impl UnifiedEvidenceLedger {
     /// not edit history in place. The `signature_sha256` field is format-verified only; admission
     /// never authenticates the actor. Keying and signature verification are deferred to Phase 3.
     ///
-    /// Delivery identity is `(tenant_id, key_epoch, idempotency_key)`. A byte-identical redelivery
+    /// Delivery identity is the target's `(tenant_id, application_id)` with the transition's
+    /// `(key_epoch, idempotency_key)`. A byte-identical redelivery
     /// is an idempotent no-op: it returns the record's unchanged status and never mutates state
     /// again, so duplicate delivery cannot multiply influence or re-run a transition.
     pub fn apply_transition(
@@ -977,22 +1011,25 @@ impl UnifiedEvidenceLedger {
         }
 
         let content = &wire.content;
-        // Resolve the target's tenant and current status first. A byte-identical redelivery under
-        // the same (tenant, key_epoch, idempotency_key) tuple is an idempotent no-op: return the
+        // Resolve the target's delivery scope and current status first. A byte-identical
+        // redelivery under the same delivery identity is an idempotent no-op: return the
         // unchanged status without mutating, so duplicate delivery never re-runs the transition.
-        let (tenant_id, current_status) = {
+        let (delivery, current_status) = {
             let state = self
                 .records
                 .get(&content.target)
                 .ok_or(EvidenceContractError::UnknownRecord)?;
-            (state.tenant_id.clone(), state.status)
+            (
+                DeliveryIdentity::of_transition(state, content),
+                state.status,
+            )
         };
         // Delivery disposition is decided READ-ONLY here. Registering the delivery before the
         // lifecycle/predecessor/state-machine checks below would let a REFUSED transition leave a
         // binding behind; rebuild's deferred multi-pass replay would then see that binding and
         // report a corrupt ledger. Refusal must be side-effect-free, so the binding is only
         // checked here and registered on the success path, mirroring `resolve`'s ordering.
-        match self.delivery_binding(&tenant_id, content.key_epoch, &content.idempotency_key) {
+        match self.delivery_binding(&delivery) {
             Some(bound) if bound == wire.content_digest => return Ok(current_status),
             Some(_) => return Err(EvidenceContractError::IdempotencyConflict),
             None => {}
@@ -1068,12 +1105,7 @@ impl UnifiedEvidenceLedger {
         };
         // Every precondition passed: register the delivery and mutate state. Nothing before this
         // point had a side effect, so a refusal anywhere above left the view exactly as it was.
-        self.register_delivery(
-            &tenant_id,
-            content.key_epoch,
-            &content.idempotency_key,
-            &wire.content_digest,
-        )?;
+        self.register_delivery(delivery, &wire.content_digest)?;
         let state = self
             .records
             .get_mut(&content.target)
@@ -1120,15 +1152,8 @@ impl UnifiedEvidenceLedger {
     /// Restore one delivery binding. Used only when rebuilding an erased record whose wire
     /// content no longer exists to re-register it: the binding survives erasure in the store,
     /// and the view must agree so a redelivery stays a duplicate, never a resurrection.
-    pub(crate) fn restore_delivery(
-        &mut self,
-        tenant_id: TenantId,
-        key_epoch: u64,
-        key: IdempotencyKey,
-        content_digest: String,
-    ) {
-        self.deliveries
-            .insert((tenant_id, key_epoch, key), content_digest);
+    pub(crate) fn restore_delivery(&mut self, delivery: DeliveryIdentity, content_digest: String) {
+        self.deliveries.insert(delivery, content_digest);
     }
 
     /// Restore one upstream dependency identity from a tombstone. Copied deliveries sharing
@@ -1145,15 +1170,8 @@ impl UnifiedEvidenceLedger {
 
     /// The digest one delivery identity is bound to, if any. Phase 3 checks this before
     /// persisting so duplicate and conflicting deliveries are decided identically to Phase 2.
-    pub(crate) fn delivery_binding(
-        &self,
-        tenant_id: &TenantId,
-        key_epoch: u64,
-        key: &IdempotencyKey,
-    ) -> Option<&str> {
-        self.deliveries
-            .get(&(tenant_id.clone(), key_epoch, key.clone()))
-            .map(|digest| digest.as_str())
+    pub(crate) fn delivery_binding(&self, delivery: &DeliveryIdentity) -> Option<&str> {
+        self.deliveries.get(delivery).map(|digest| digest.as_str())
     }
 
     /// The complete internal state of one record, for tombstone construction and rebuild
@@ -1190,23 +1208,15 @@ impl UnifiedEvidenceLedger {
         envelope: &EvidenceEnvelope,
         content_digest: &str,
     ) -> Result<DeliveryOutcome, EvidenceContractError> {
-        match self.delivery_binding(
-            &envelope.tenant_id,
-            envelope.key_epoch,
-            &envelope.idempotency_key,
-        ) {
+        let delivery = DeliveryIdentity::of_envelope(envelope);
+        match self.delivery_binding(&delivery) {
             Some(bound) if bound == content_digest => Ok(DeliveryOutcome::DuplicateDelivery),
             Some(_) => Err(EvidenceContractError::IdempotencyConflict),
             None => {
                 if self.records.contains_key(&record) {
                     return Err(EvidenceContractError::ImmutableRecordIdentity);
                 }
-                let outcome = self.register_delivery(
-                    &envelope.tenant_id,
-                    envelope.key_epoch,
-                    &envelope.idempotency_key,
-                    content_digest,
-                )?;
+                let outcome = self.register_delivery(delivery, content_digest)?;
                 debug_assert_eq!(outcome, DeliveryOutcome::Accepted);
                 self.insert_record(record, envelope, content_digest);
                 Ok(DeliveryOutcome::Accepted)
@@ -1216,12 +1226,9 @@ impl UnifiedEvidenceLedger {
 
     fn register_delivery(
         &mut self,
-        tenant_id: &TenantId,
-        key_epoch: u64,
-        key: &IdempotencyKey,
+        identity: DeliveryIdentity,
         content_digest: &str,
     ) -> Result<DeliveryOutcome, EvidenceContractError> {
-        let identity = (tenant_id.clone(), key_epoch, key.clone());
         match self.deliveries.get(&identity) {
             Some(existing) if existing == content_digest => Ok(DeliveryOutcome::DuplicateDelivery),
             Some(_) => Err(EvidenceContractError::IdempotencyConflict),
@@ -1244,6 +1251,7 @@ impl UnifiedEvidenceLedger {
                 status: LifecycleStatus::Active,
                 content_digest: content_digest.to_owned(),
                 tenant_id: envelope.tenant_id.clone(),
+                application_id: envelope.application_id.clone(),
                 actor_handle: envelope.actor_handle.clone(),
                 expires_at: envelope.expires_at,
                 re_entries: 0,
@@ -2803,11 +2811,12 @@ mod tests {
         );
         assert!(
             ledger
-                .delivery_binding(
-                    &must(TenantId::new("tenant-1")),
-                    1,
-                    &id("delivery-forbidden", IdempotencyKey::new)
-                )
+                .delivery_binding(&DeliveryIdentity {
+                    tenant_id: must(TenantId::new("tenant-1")),
+                    application_id: must(ApplicationId::new("application-1")),
+                    key_epoch: 1,
+                    idempotency_key: id("delivery-forbidden", IdempotencyKey::new),
+                })
                 .is_none()
         );
         // A later legitimate transition under a fresh identity still applies: the deferred
@@ -2941,11 +2950,7 @@ mod tests {
                 );
                 assert!(
                     ledger
-                        .delivery_binding(
-                            &retry.content.envelope.tenant_id,
-                            retry.content.envelope.key_epoch,
-                            &retry.content.envelope.idempotency_key,
-                        )
+                        .delivery_binding(&DeliveryIdentity::of_envelope(&retry.content.envelope))
                         .is_none(),
                     "{label}/{retry_label} delivery key remains free"
                 );

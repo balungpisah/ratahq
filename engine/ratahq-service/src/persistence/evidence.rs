@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use ratahq_store::Store;
 
-use super::ReadAuthority;
+use super::{ReadAuthority, ReadAuthorityHandle};
 use crate::{
     ServiceError,
     consumer::{EvidenceRecordRequest, EvidenceTransitionRequest},
@@ -82,23 +82,44 @@ impl<S: Store> ReadAuthority<S> {
     }
 }
 
-impl<S: Store> PreparedEvidenceRecord<S> {
-    /// Admit the record into the tenant's ledger. Holds no service lock.
-    pub async fn submit(self) -> Result<EvidenceRecordReceipt, ServiceError> {
+impl<S: Store + 'static> PreparedEvidenceRecord<S> {
+    /// Admit the record into the tenant's ledger. Holds no service lock. Once the tenant's
+    /// ledger is locked, the signing key is checked again against the latest publication of
+    /// `latest`: a key rotated or a client disabled while the write waited refuses it.
+    pub async fn submit(
+        self,
+        latest: ReadAuthorityHandle<S>,
+    ) -> Result<EvidenceRecordReceipt, ServiceError> {
         let plan = self.plan;
+        let signer = plan.signer.clone();
         self.intake
-            .admit_record(&plan.tenant, plan.submission, &plan.signer)
+            .admit_record_confirmed(&plan.tenant, plan.submission, &plan.signer, move || {
+                latest
+                    .read_authority()
+                    .core
+                    .workload_signer_current(&signer)
+            })
             .await
             .map_err(evidence_refusal)
     }
 }
 
-impl<S: Store> PreparedEvidenceTransition<S> {
-    /// Apply the transition in the tenant's ledger. Holds no service lock.
-    pub async fn submit(self) -> Result<EvidenceTransitionReceipt, ServiceError> {
+impl<S: Store + 'static> PreparedEvidenceTransition<S> {
+    /// Apply the transition in the tenant's ledger under the same post-lock key check as
+    /// [`PreparedEvidenceRecord::submit`]. Holds no service lock.
+    pub async fn submit(
+        self,
+        latest: ReadAuthorityHandle<S>,
+    ) -> Result<EvidenceTransitionReceipt, ServiceError> {
         let plan = self.plan;
+        let signer = plan.signer.clone();
         self.intake
-            .submit_transition(&plan.tenant, plan.submission, &plan.signer)
+            .submit_transition_confirmed(&plan.tenant, plan.submission, &plan.signer, move || {
+                latest
+                    .read_authority()
+                    .core
+                    .workload_signer_current(&signer)
+            })
             .await
             .map_err(evidence_refusal)
     }

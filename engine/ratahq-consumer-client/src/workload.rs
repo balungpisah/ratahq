@@ -4,7 +4,7 @@ use ratahq_contract::HistoryFilter;
 use serde_json::Value;
 
 use crate::{
-    ConsumerClient, Error, EvidenceError, PassportQuery, SignedEvidence, endpoints,
+    ConsumerClient, Error, PassportQuery, SignedEvidence, endpoints,
     validate::validate_history_filter,
 };
 
@@ -54,35 +54,28 @@ impl ConsumerClient {
     /// Sign one evidence record with this client's credential and submit it. `unsigned` is
     /// `{kind, content, provenance, authority, protected_references, retention}`; the
     /// `Idempotency-Key` is the content's own `envelope.idempotency_key`.
-    pub async fn submit_evidence_record(&self, unsigned: &Value) -> Result<Value, EvidenceError> {
+    pub async fn submit_evidence_record(&self, unsigned: &Value) -> Result<Value, Error> {
         let signed = SignedEvidence::sign_record(&self.credential, unsigned)?;
         self.submit_signed_evidence(&signed).await
     }
 
     /// Sign one evidence lifecycle transition and submit it. `unsigned` is
     /// `{content, provenance}`; the `Idempotency-Key` is the content's own `idempotency_key`.
-    pub async fn submit_evidence_transition(
-        &self,
-        unsigned: &Value,
-    ) -> Result<Value, EvidenceError> {
+    pub async fn submit_evidence_transition(&self, unsigned: &Value) -> Result<Value, Error> {
         let signed = SignedEvidence::sign_transition(&self.credential, unsigned)?;
         self.submit_signed_evidence(&signed).await
     }
 
-    async fn submit_signed_evidence(
-        &self,
-        signed: &SignedEvidence,
-    ) -> Result<Value, EvidenceError> {
+    async fn submit_signed_evidence(&self, signed: &SignedEvidence) -> Result<Value, Error> {
         let url = endpoints::evidence_url(&self.origin, signed.route())?;
-        Ok(self
-            .post_url(
-                &url,
-                signed.body(),
-                Some(signed.idempotency_key()),
-                None,
-                None,
-            )
-            .await?)
+        self.post_url(
+            &url,
+            signed.body(),
+            Some(signed.idempotency_key()),
+            None,
+            None,
+        )
+        .await
     }
 
     pub async fn get_dispute_state(&self, claim_id: &str) -> Result<Value, Error> {

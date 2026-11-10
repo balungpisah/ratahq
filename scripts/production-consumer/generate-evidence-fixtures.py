@@ -4,6 +4,9 @@ Usage: python3 scripts/production-consumer/generate-evidence-fixtures.py api/pro
 (then regenerate SHA256SUMS as the contract README describes)
 
 Canonical bytes = compact JSON of `content`, fields in Rust declaration order, sets sorted.
+Strings are escaped exactly as the service's serializer escapes them (quote, backslash, the five
+named controls, other controls as lowercase \\u00xx; slash and non-ASCII literal), which is what
+`json.dumps(..., ensure_ascii=False)` writes.
 Signatures use the illustrative test key seed [12]*32 (the in-process test consumer client).
 """
 import copy
@@ -37,14 +40,19 @@ def ctx(context_id="moderation-context", pack="community-vocabulary", version=1)
     return {"context_id": context_id, "vocabulary_pack_id": pack, "vocabulary_pack_version": version}
 
 
+def context_order(context):
+    return (context["context_id"].encode(), context["vocabulary_pack_id"].encode(), context["vocabulary_pack_version"])
+
+
 def envelope(actor, key, visibility="purpose-bound-recipient", portability="portable-passport-evidence", contexts=None):
+    contexts = sorted(contexts or [ctx()], key=context_order)
     return {
         "tenant_id": TENANT,
         "application_id": APP,
         "actor_handle": actor,
         "idempotency_key": key,
         "key_epoch": 1,
-        "contexts": contexts or [ctx()],
+        "contexts": contexts,
         "visibility": visibility,
         "portability": portability,
         "occurred_at": NOW - 600,
@@ -71,7 +79,7 @@ def record_request(kind, schema, content, retention="retained-until-expiry"):
     return {
         "record": {"kind": kind, "wire": signed},
         "signature_hex": signature_hex,
-        "provenance": {"channel": "direct-observation", "observation_opportunity_id": "room-42-session-7"},
+        "provenance": {"channel": "consumer-declaration", "observation_opportunity_id": "room-42-session-7"},
         "authority": {"purposes": ["moderation"], "conflicts": [], "independence_dependencies": []},
         "protected_references": [{"content_sha256": sha(b"platform-held message 42")}],
         "retention": retention,
@@ -184,6 +192,33 @@ write("boundary", "evidence-record-request-four-contexts", record_request(
     },
 ))
 
+# Free text with every escape the canonical bytes use, non-ASCII text, and several contexts
+# whose order is decided by each key in turn (version 2 before 10: integers compare numerically).
+TEXT = 'Said "stop" twice \\ left /room-42/\n\tthen wrote \r\b\f \u0001\u001f \u2014 Zoë, 安全, 🚫'
+write("positive", "evidence-record-request-text-and-contexts", record_request(
+    "safety-report",
+    "ratahq-safety-report/1",
+    {
+        "safety_report_id": f"{APP}:safety-text",
+        "envelope": envelope(
+            ACTOR,
+            "Tx4YzA6bC8dE0fG2hI4jK6",
+            "restricted-safety",
+            "restricted-safety",
+            contexts=[
+                ctx("context-b", "pack-a", 1),
+                ctx("context-a", "pack-a", 10),
+                ctx("context-a", "pack-b", 1),
+                ctx("context-a", "pack-a", 2),
+            ],
+        ),
+        "subject_handle": SUBJECT,
+        "justification": TEXT,
+        "corroborations": [{"source_handle": THIRD, "evidence_sha256": sha(TEXT.encode())}],
+    },
+    retention="erasure-obligated",
+))
+
 assessment_content = assessment["record"]["wire"]["content"]
 assessment_digest = assessment["record"]["wire"]["content_digest"]
 
@@ -222,6 +257,20 @@ write("positive", "evidence-transition-request-correction", transition_request({
     "justification": "the observation named the wrong exchange",
     "successor": {"record": {"kind": "assessment", "id": f"{APP}:assessment-4ctx"}, "content_digest": sha(b"successor")},
     "occurred_at": NOW - 30,
+    "expires_at": NOW + 86400,
+}))
+
+write("positive", "evidence-transition-request-text", transition_request({
+    "transition_id": f"{APP}:dispute-text",
+    "actor_handle": THIRD,
+    "idempotency_key": "Dp7LmN9oP1qR3sT5uV7wX9",
+    "key_epoch": 1,
+    "target": {"kind": "assessment", "id": f"{APP}:assessment-7f3a"},
+    "kind": "dispute",
+    "predecessor_digest": assessment_digest,
+    "justification": TEXT,
+    "successor": None,
+    "occurred_at": NOW - 20,
     "expires_at": NOW + 86400,
 }))
 
@@ -274,6 +323,9 @@ write("negative", "evidence-record-request-five-contexts", record_request(
         "upstream_fact": f"{APP}:exchange-44",
     },
 ))
+negative = copy.deepcopy(assessment)
+negative["provenance"]["channel"] = "direct-observation"
+write("negative", "evidence-record-request-direct-observation", negative)
 negative = copy.deepcopy(assessment)
 negative["signature_hex"] = negative["signature_hex"][:64]
 write("negative", "evidence-record-request-short-signature", negative)

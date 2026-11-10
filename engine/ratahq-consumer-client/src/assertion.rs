@@ -6,8 +6,7 @@ use std::time::Duration;
 use url::Url;
 
 use crate::{
-    AssertionBearer, AssertionGrant, Error, EvidenceError, PassportQuery, SignedEvidence,
-    endpoints,
+    AssertionBearer, AssertionGrant, Error, PassportQuery, SignedEvidence, endpoints,
     evidence::EvidenceRoute,
     transport::{
         ExchangedToken, PostHeaders, build_http_client, exchange_assertion, now, send_get,
@@ -100,7 +99,7 @@ impl AssertionBearer {
         client_id: &str,
         assertion: &str,
         signed: &SignedEvidence,
-    ) -> Result<Value, EvidenceError> {
+    ) -> Result<Value, Error> {
         self.submit_evidence(client_id, assertion, signed, EvidenceRoute::Record)
             .await
     }
@@ -111,7 +110,7 @@ impl AssertionBearer {
         client_id: &str,
         assertion: &str,
         signed: &SignedEvidence,
-    ) -> Result<Value, EvidenceError> {
+    ) -> Result<Value, Error> {
         self.submit_evidence(client_id, assertion, signed, EvidenceRoute::Transition)
             .await
     }
@@ -122,9 +121,9 @@ impl AssertionBearer {
         assertion: &str,
         signed: &SignedEvidence,
         route: EvidenceRoute,
-    ) -> Result<Value, EvidenceError> {
+    ) -> Result<Value, Error> {
         if signed.route() != route {
-            return Err(EvidenceError::Input(match route {
+            return Err(Error::InvalidEvidence(match route {
                 EvidenceRoute::Record => "a transition request is not an evidence record".into(),
                 EvidenceRoute::Transition => {
                     "a record request is not an evidence transition".into()
@@ -132,19 +131,18 @@ impl AssertionBearer {
             }));
         }
         let url = endpoints::evidence_url(&self.origin, route)?;
-        Ok(self
-            .post_once(
-                client_id,
-                assertion,
-                &url,
-                signed.body(),
-                PostHeaders {
-                    idempotency_key: Some(signed.idempotency_key()),
-                    expected_epoch: None,
-                    owner_presentation_grant_id: None,
-                },
-            )
-            .await?)
+        self.post_once(
+            client_id,
+            assertion,
+            &url,
+            signed.body(),
+            PostHeaders {
+                idempotency_key: Some(signed.idempotency_key()),
+                expected_epoch: None,
+                owner_presentation_grant_id: None,
+            },
+        )
+        .await
     }
 
     pub async fn get_dispute_state(

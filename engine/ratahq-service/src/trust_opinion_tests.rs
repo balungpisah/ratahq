@@ -350,7 +350,7 @@ fn submission(record: SubmittedEvidenceRecord, signature_hex: String) -> Evidenc
         record,
         signature_hex,
         provenance: SubmittedProvenance {
-            channel: ProvenanceChannel::DirectObservation,
+            channel: ProvenanceChannel::ConsumerDeclaration,
             observation_opportunity_id: ObservationOpportunityId::new("opportunity-1").unwrap(),
         },
         authority: RecordAuthorityDeclaration {
@@ -494,7 +494,7 @@ async fn submit(fixture: &Fixture, request: EvidenceRecordRequest) {
         .read_authority()
         .prepare_evidence_record(&fixture.consumer, &header, request, NOW)
         .unwrap()
-        .submit()
+        .submit(fixture.service.read_authority_handle())
         .await
         .unwrap();
 }
@@ -810,7 +810,7 @@ async fn a_disputed_record_is_counted_and_left_out() {
         .read_authority()
         .prepare_evidence_transition(&fixture.consumer, &key("dispute"), transition, NOW)
         .unwrap()
-        .submit()
+        .submit(fixture.service.read_authority_handle())
         .await
         .unwrap();
     let answer = read(&fixture, community(&fixture)).await.unwrap();
@@ -1132,7 +1132,7 @@ async fn decay_quantises_serving_time_and_a_new_bucket_rebuilds() {
     let first = at(NOW).await.unwrap();
     assert_eq!(
         first.lineage.evaluated_at_unix_seconds,
-        Some(NOW - NOW % 400)
+        Some(NOW - NOW % 400 + 399)
     );
     let same_bucket = at(NOW - NOW % 400 + 399).await.unwrap();
     assert_eq!(same_bucket, first);
@@ -1140,7 +1140,7 @@ async fn decay_quantises_serving_time_and_a_new_bucket_rebuilds() {
     let next_bucket = at(NOW - NOW % 400 + 400).await.unwrap();
     assert_eq!(
         next_bucket.lineage.evaluated_at_unix_seconds,
-        Some(NOW - NOW % 400 + 400)
+        Some(NOW - NOW % 400 + 799)
     );
     assert_eq!(fixture.service.read_authority().trust_area_builds(), 2);
     assert_ne!(
@@ -1281,8 +1281,95 @@ async fn the_cache_holds_a_bounded_number_of_areas() {
 }
 
 #[test]
-fn evaluation_time_is_constant_without_decay_and_the_bucket_start_with_it() {
+fn evaluation_time_is_constant_without_decay_and_the_last_second_of_the_bucket_with_it() {
     assert_eq!(evaluation_time(None, 12_345), (None, u64::MAX));
-    assert_eq!(evaluation_time(Some(100), 12_345), (Some(12_300), 12_300));
-    assert_eq!(evaluation_time(Some(100), 12_300), (Some(12_300), 12_300));
+    assert_eq!(evaluation_time(Some(100), 12_345), (Some(12_300), 12_399));
+    assert_eq!(evaluation_time(Some(100), 12_300), (Some(12_300), 12_399));
+    assert_eq!(evaluation_time(Some(100), 12_399), (Some(12_300), 12_399));
+    assert_eq!(evaluation_time(Some(1), 12_345), (Some(12_345), 12_345));
+    assert_eq!(
+        evaluation_time(Some(100), u64::MAX),
+        (Some(u64::MAX - u64::MAX % 100), u64::MAX)
+    );
+}
+
+/// Evidence observed inside the current decay bucket, before serving time, counts as soon as
+/// the evidence journal head moves — not from the next bucket boundary.
+#[tokio::test]
+async fn evidence_observed_inside_the_current_bucket_counts_at_once() {
+    let mut fixture = provisioned().await;
+    for record in worked_vector(&fixture.members) {
+        submit(&fixture, record).await;
+    }
+    register_grant(&mut fixture, GRANT_PERIOD).await;
+    let mut parameters = parameter_set();
+    parameters.time_decay.vouch = TimeDecay::Retention {
+        retention: Rational::new(1, 2),
+        bucket_seconds: 300,
+    };
+    let release = release_with(&fixture, WINDOW, parameters);
+    let fixture = restart(fixture, vec![release]).await;
+    let bucket_start = NOW - NOW % 300;
+    let observed_at = NOW - 100;
+    assert!(
+        observed_at > bucket_start,
+        "the record is observed inside the bucket"
+    );
+    let before = read_at(&fixture, community(&fixture), NOW).await.unwrap();
+    submit(
+        &fixture,
+        event(
+            "e-x-t",
+            &fixture.members.other,
+            &fixture.members.target,
+            observed_at,
+        ),
+    )
+    .await;
+    let after = read_at(&fixture, community(&fixture), NOW).await.unwrap();
+    assert_eq!(
+        after.lineage.evaluated_at_unix_seconds,
+        Some(bucket_start + 299)
+    );
+    assert!(
+        after.lineage.evidence_journal_head.unwrap()
+            > before.lineage.evidence_journal_head.unwrap()
+    );
+    assert_ne!(
+        after.favourable, before.favourable,
+        "the interaction observed after the bucket start counts"
+    );
+}
+
+/// The community chain runs once per cached area: reads that miss the opinion memo reuse the
+/// kept chain run, and a personal read does not touch it.
+#[tokio::test]
+async fn the_community_chain_runs_once_per_cached_area() {
+    let fixture = served().await;
+    let mut plain = community(&fixture);
+    plain.explain = false;
+    let plain = read(&fixture, plain).await.unwrap();
+    let explained = read(&fixture, community(&fixture)).await.unwrap();
+    assert!(plain.explanation.is_none());
+    read(
+        &fixture,
+        request(
+            &fixture,
+            TrustOpinionView::Personal,
+            Some(&fixture.members.anchor),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fixture.service.read_authority().trust_area_builds(), 1);
+    assert_eq!(fixture.service.read_authority().trust_community_runs(), 1);
+    assert_eq!(
+        (&plain.favourable, &plain.unfavourable, &plain.band),
+        (
+            &explained.favourable,
+            &explained.unfavourable,
+            &explained.band
+        )
+    );
+    assert!(explained.explanation.is_some());
 }

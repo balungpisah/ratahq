@@ -23,9 +23,23 @@
 //!   `signature_sha256` and (2) verifies strictly over the canonical content bytes. An unknown
 //!   signer, a reused key across identities, or a failed verification is refused. A workload
 //!   submission ([`EvidenceSigner::WorkloadClient`]) verifies instead under the submitting
-//!   client's registered key, valid only inside its own tenant and application; its entry is
-//!   attested in a separate domain, and rebuild authenticates it by that attestation because a
-//!   rotated client key is no longer known then.
+//!   client's registered key, valid only inside its own tenant and application, and only at the
+//!   client's current key epoch. Its entry names the authority it was admitted under — client
+//!   id, key id, key epoch and the verifying key itself — inside the service MAC, in a separate
+//!   attestation domain; rebuild checks that MAC and re-verifies the Ed25519 signature against
+//!   the stored key, so a rotated key stays verifiable. Residual: a holder of the attestation
+//!   secret alone can still forge a workload entry (it can MAC a key of its own choosing).
+//!
+//! # Trust model for workload evidence
+//!
+//! A platform is the authority for the evidence inside its own application: RataHQ records
+//! what the platform declares, under the platform's key, and checks the ledger's actor rules
+//! (plural resolution, appeal not by the disputer, erasure and revocation by another member)
+//! against the membership handles the platform names. Those rules therefore bind the platform's
+//! own bookkeeping, not the platform. Accordingly a workload submission carries provenance
+//! channel `consumer-declaration` only, every handle it names must be an admitted member of its
+//! application, and it may resolve or transition only records its own application submitted
+//! as a workload — never an operator-signed record, which answers exactly like an unknown one.
 //! - **The deferred Section 6 field classes, persisted:** provenance with an always-refused
 //!   propagated-or-inferred channel; digest-only protected references with verification;
 //!   observation opportunity as a governed identifier; authority scope with bounded purposes,
@@ -91,16 +105,18 @@ use ratahq_tenancy::domain::{ApplicationId, TenantId};
 
 use crate::context_contracts::{RegisteredPurposeId, VisibilityDefault};
 use crate::evidence_contracts::{
-    AssessmentWire, BoundaryActionWire, DeliveryOutcome, EvidenceContractError, EvidenceEnvelope,
-    EvidenceLifecycleTransitionWire, EvidenceRecordRef, IdempotencyKey, LedgerRecordState,
-    LifecycleStatus, MembershipHandle, OutcomeWire, PortableClaimWire, ResolutionWire,
-    SafetyReportWire, TransitionId, TransitionKind, TypedInteractionEventWire,
+    AssessmentWire, BoundaryActionWire, DeliveryIdentity, DeliveryOutcome, EvidenceContractError,
+    EvidenceEnvelope, EvidenceLifecycleTransitionWire, EvidenceRecordRef, IdempotencyKey,
+    LedgerRecordState, LifecycleStatus, MembershipHandle, OutcomeWire, PortableClaimWire,
+    ResolutionWire, SafetyReportWire, TransitionId, TransitionKind, TypedInteractionEventWire,
     UnifiedEvidenceLedger, UpstreamFactId, require_digest, validate_identifier,
 };
 
-pub const EVIDENCE_PERSISTENCE_ENTRY_SCHEMA: &str = "ratahq-evidence-persistence-entry/2";
-pub const EVIDENCE_TRANSITION_ENTRY_SCHEMA: &str = "ratahq-evidence-transition-entry/2";
-pub const EVIDENCE_TOMBSTONE_SCHEMA: &str = "ratahq-evidence-tombstone/2";
+/// Version 3 names the admission authority of every entry and scopes delivery identities by
+/// application. Earlier versions are refused, never read: there is no data to migrate.
+pub const EVIDENCE_PERSISTENCE_ENTRY_SCHEMA: &str = "ratahq-evidence-persistence-entry/3";
+pub const EVIDENCE_TRANSITION_ENTRY_SCHEMA: &str = "ratahq-evidence-transition-entry/3";
+pub const EVIDENCE_TOMBSTONE_SCHEMA: &str = "ratahq-evidence-tombstone/3";
 pub const EVIDENCE_STATE_MANIFEST_SCHEMA: &str = "ratahq-evidence-state-manifest/3";
 pub const CANONICAL_CONTINUITY_ROSTER_SCHEMA: &str = "ratahq-canonical-continuity-roster/1";
 
@@ -199,6 +215,12 @@ pub enum EvidencePersistenceError {
     AttestationSecretWeak,
     #[error("a workload key signs only inside its own tenant and application")]
     SignerScopeRefused,
+    #[error("a workload submission's key_epoch must equal the signing client's current key epoch")]
+    KeyEpochMismatch,
+    #[error("the signing client's key was rotated or disabled before the write; sign again")]
+    SignerRetired,
+    #[error("a workload submission's provenance channel is consumer-declaration")]
+    WorkloadChannelRefused,
 }
 
 impl From<EvidenceContractError> for EvidencePersistenceError {
@@ -338,12 +360,55 @@ pub enum EvidenceSigner {
     WorkloadClient(WorkloadSigningKey),
 }
 
-/// A workload client's registered Ed25519 verifying key and the only scope it may sign for.
+/// A workload client's registered Ed25519 verifying key, the only scope it may sign for, and
+/// the registration coordinates its entries record.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkloadSigningKey {
     pub tenant_id: TenantId,
     pub application_id: ApplicationId,
+    pub client_id: String,
+    pub key_id: String,
+    pub key_epoch: u64,
     pub verifying_key: [u8; 32],
+}
+
+/// The authority a stored entry was admitted under, recorded inside the entry and therefore
+/// inside its MAC.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "authority", rename_all = "kebab-case", deny_unknown_fields)]
+enum AdmittedUnder {
+    /// An operator-configured signer for `(tenant, actor handle)`.
+    TrustedActor,
+    WorkloadClient {
+        application_id: ApplicationId,
+        client_id: String,
+        key_id: String,
+        key_epoch: u64,
+        verifying_key_hex: String,
+    },
+}
+
+impl AdmittedUnder {
+    fn of(signer: &EvidenceSigner) -> Self {
+        match signer {
+            EvidenceSigner::TrustedActor => Self::TrustedActor,
+            EvidenceSigner::WorkloadClient(key) => Self::WorkloadClient {
+                application_id: key.application_id.clone(),
+                client_id: key.client_id.clone(),
+                key_id: key.key_id.clone(),
+                key_epoch: key.key_epoch,
+                verifying_key_hex: hex::encode(key.verifying_key),
+            },
+        }
+    }
+
+    /// The application a workload entry belongs to; `None` for an operator-signed entry.
+    fn workload_application(&self) -> Option<&ApplicationId> {
+        match self {
+            Self::TrustedActor => None,
+            Self::WorkloadClient { application_id, .. } => Some(application_id),
+        }
+    }
 }
 
 /// The outcome of one durable record admission and the ledger-stamped ingestion time of the
@@ -565,77 +630,118 @@ impl EvidenceKeyRegistry {
         Ok(sha256_hex(&hmac_sha256(secret, &bound)))
     }
 
-    fn verify_attestation_mac(
-        &self,
-        tenant_id: &TenantId,
-        actor_handle: &MembershipHandle,
-        message: &[u8],
-        presented: &str,
-    ) -> Result<(), EvidencePersistenceError> {
-        let expected = self.attestation_mac(tenant_id, actor_handle, message)?;
-        if expected.as_bytes().ct_eq(presented.as_bytes()).unwrap_u8() != 1 {
-            return Err(EvidencePersistenceError::MetadataAttestationMismatch);
-        }
-        Ok(())
-    }
-
     /// Whether a metadata attestation secret is held; without one no mutation can be attested.
     pub fn has_attestation_secret(&self) -> bool {
         self.attestation_secret.is_some()
     }
 
     /// The attestation for an entry admitted under a workload client's key. Its own domain
-    /// keeps it apart from trusted-signer attestations; it binds no verifying key because a
-    /// rotated client key is no longer known when the ledger is rebuilt.
+    /// keeps it apart from trusted-signer attestations, and it binds the recorded client, key
+    /// and application, which the entry bytes carry too.
     fn workload_attestation_mac(
         &self,
         tenant_id: &TenantId,
+        admitted: &AdmittedUnder,
         actor_handle: &MembershipHandle,
         message: &[u8],
     ) -> Result<String, EvidencePersistenceError> {
+        let AdmittedUnder::WorkloadClient {
+            application_id,
+            client_id,
+            key_id,
+            key_epoch,
+            verifying_key_hex,
+        } = admitted
+        else {
+            return Err(EvidencePersistenceError::MetadataAttestationMismatch);
+        };
         let secret = self
             .attestation_secret
             .as_ref()
             .ok_or(EvidencePersistenceError::AttestationSecretAbsent)?;
-        let mut bound = Vec::with_capacity(message.len() + 96);
-        bound.extend_from_slice(b"ratahq-evidence-metadata-attestation/workload-client/1\0");
-        bound.extend_from_slice(tenant_id.as_str().as_bytes());
-        bound.push(0);
-        bound.extend_from_slice(actor_handle.as_str().as_bytes());
-        bound.push(0);
+        let mut bound = Vec::with_capacity(message.len() + 256);
+        bound.extend_from_slice(b"ratahq-evidence-metadata-attestation/workload-client/2\0");
+        for part in [
+            tenant_id.as_str(),
+            application_id.as_str(),
+            client_id,
+            key_id,
+            verifying_key_hex,
+            actor_handle.as_str(),
+        ] {
+            bound.extend_from_slice(part.as_bytes());
+            bound.push(0);
+        }
+        bound.extend_from_slice(&key_epoch.to_be_bytes());
         bound.extend_from_slice(message);
         Ok(sha256_hex(&hmac_sha256(secret, &bound)))
     }
 
-    /// Whether `presented` is this service's workload-client attestation of `message`.
-    fn is_workload_attested(
+    /// The MAC of one stored entry in the domain its recorded authority names.
+    fn entry_mac(
         &self,
-        tenant_id: &TenantId,
-        actor_handle: &MembershipHandle,
-        message: &[u8],
-        presented: &str,
-    ) -> bool {
-        self.workload_attestation_mac(tenant_id, actor_handle, message)
-            .is_ok_and(|expected| expected.as_bytes().ct_eq(presented.as_bytes()).unwrap_u8() == 1)
-    }
-
-    fn signer_attestation_mac(
-        &self,
-        signer: &EvidenceSigner,
+        admitted: &AdmittedUnder,
         tenant_id: &TenantId,
         actor_handle: &MembershipHandle,
         message: &[u8],
     ) -> Result<String, EvidencePersistenceError> {
-        match signer {
-            EvidenceSigner::TrustedActor => self.attestation_mac(tenant_id, actor_handle, message),
-            EvidenceSigner::WorkloadClient(_) => {
-                self.workload_attestation_mac(tenant_id, actor_handle, message)
+        match admitted {
+            AdmittedUnder::TrustedActor => self.attestation_mac(tenant_id, actor_handle, message),
+            AdmittedUnder::WorkloadClient { .. } => {
+                self.workload_attestation_mac(tenant_id, admitted, actor_handle, message)
+            }
+        }
+    }
+
+    fn verify_entry_mac(
+        &self,
+        admitted: &AdmittedUnder,
+        tenant_id: &TenantId,
+        actor_handle: &MembershipHandle,
+        message: &[u8],
+        presented: &str,
+    ) -> Result<(), EvidencePersistenceError> {
+        let expected = self.entry_mac(admitted, tenant_id, actor_handle, message)?;
+        if expected.as_bytes().ct_eq(presented.as_bytes()).unwrap_u8() != 1 {
+            return Err(EvidencePersistenceError::MetadataAttestationMismatch);
+        }
+        Ok(())
+    }
+
+    /// Re-verify a stored signature under the authority its entry records: the trusted signer
+    /// established for the actor, or the workload verifying key stored in the entry.
+    fn verify_entry_signature(
+        &self,
+        admitted: &AdmittedUnder,
+        tenant_id: &TenantId,
+        actor_handle: &MembershipHandle,
+        content_bytes: &[u8],
+        signature_hex: &str,
+        declared_signature_sha256: &str,
+    ) -> Result<(), EvidencePersistenceError> {
+        match admitted {
+            AdmittedUnder::TrustedActor => self.verify_signer_signature(
+                tenant_id,
+                actor_handle,
+                content_bytes,
+                signature_hex,
+                declared_signature_sha256,
+            ),
+            AdmittedUnder::WorkloadClient {
+                verifying_key_hex, ..
+            } => {
+                let signature_bytes =
+                    require_signature_binding(signature_hex, declared_signature_sha256)?;
+                let key = decode_verifying_key_hex(verifying_key_hex)
+                    .ok_or(EvidencePersistenceError::InvalidVerifyingKey)?;
+                verify_strict(&key, content_bytes, &signature_bytes)
             }
         }
     }
 
     /// Authenticate one submission under `signer`. A workload key verifies only inside its own
-    /// tenant and, when the signed content names one, its own application.
+    /// tenant and, when the signed content names one, its own application, and only at the
+    /// client's current key epoch.
     #[allow(clippy::too_many_arguments)]
     fn verify_submission_signature(
         &self,
@@ -643,6 +749,7 @@ impl EvidenceKeyRegistry {
         tenant_id: &TenantId,
         application_id: Option<&ApplicationId>,
         actor_handle: &MembershipHandle,
+        key_epoch: u64,
         content_bytes: &[u8],
         signature_hex: &str,
         declared_signature_sha256: &str,
@@ -665,8 +772,18 @@ impl EvidenceKeyRegistry {
         {
             return Err(EvidencePersistenceError::SignerScopeRefused);
         }
+        if key_epoch != key.key_epoch {
+            return Err(EvidencePersistenceError::KeyEpochMismatch);
+        }
         verify_strict(&key.verifying_key, content_bytes, &signature_bytes)
     }
+}
+
+/// Strict lowercase hex of one 32-byte verifying key.
+fn decode_verifying_key_hex(value: &str) -> Option<[u8; 32]> {
+    let bytes = hex::decode(value).ok()?;
+    let key: [u8; 32] = bytes.try_into().ok()?;
+    (hex::encode(key) == value).then_some(key)
 }
 
 /// Decode a presented signature and require that it hashes to the wire's declared digest.
@@ -1049,6 +1166,7 @@ impl PersistedRecord {
 #[serde(deny_unknown_fields)]
 struct PersistedEvidenceEntry {
     schema_version: String,
+    admitted_under: AdmittedUnder,
     ingested_at_unix_seconds: u64,
     signature_hex: String,
     provenance: EvidenceProvenance,
@@ -1097,6 +1215,9 @@ pub(crate) struct DerivationCutCache {
 #[serde(deny_unknown_fields)]
 struct PersistedTransitionEntry {
     schema_version: String,
+    admitted_under: AdmittedUnder,
+    /// The target record's application: the scope of this transition's delivery identity.
+    application_id: ApplicationId,
     ingested_at_unix_seconds: u64,
     signature_hex: String,
     provenance: EvidenceProvenance,
@@ -1107,7 +1228,8 @@ struct PersistedTransitionEntry {
 }
 
 /// The minimal non-reconstructing tombstone erasure leaves behind. It preserves identity
-/// (record reference, tenant, actor handle), lifecycle coordinates (ingestion and expiry), the
+/// (record reference, tenant, application, actor handle, admission authority), lifecycle
+/// coordinates (ingestion and expiry), the
 /// original content digest and upstream dependency for invalidation safety and rebuild — and
 /// deliberately nothing from which the erased content could be reconstructed.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1117,7 +1239,9 @@ struct EvidenceTombstone {
     record: EvidenceRecordRef,
     content_digest: String,
     tenant_id: TenantId,
+    application_id: ApplicationId,
     actor_handle: MembershipHandle,
+    admitted_under: AdmittedUnder,
     expires_at: u64,
     ingested_at_unix_seconds: u64,
     upstream_fact: Option<UpstreamFactId>,
@@ -1209,6 +1333,21 @@ fn gate_field_classes(
     Ok(())
 }
 
+/// A workload's evidence is what its platform declares, never a direct observation of RataHQ's.
+fn require_workload_channel(
+    signer: &EvidenceSigner,
+    provenance: &EvidenceProvenance,
+) -> Result<(), EvidencePersistenceError> {
+    match signer {
+        EvidenceSigner::WorkloadClient(_)
+            if provenance.channel != ProvenanceChannel::ConsumerDeclaration =>
+        {
+            Err(EvidencePersistenceError::WorkloadChannelRefused)
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Gate the provenance of a transition submission: the same anti-circularity refusal, without
 /// the record-only authority and reference classes.
 fn gate_transition_provenance(
@@ -1266,15 +1405,8 @@ fn authenticate_tombstone(
     tombstone: &EvidenceTombstone,
 ) -> Result<(), EvidencePersistenceError> {
     let bytes = tombstone_attestation_bytes(tombstone)?;
-    if keys.is_workload_attested(
-        &tombstone.tenant_id,
-        &tombstone.actor_handle,
-        &bytes,
-        &tombstone.attestation_mac,
-    ) {
-        return Ok(());
-    }
-    keys.verify_attestation_mac(
+    keys.verify_entry_mac(
+        &tombstone.admitted_under,
         &tombstone.tenant_id,
         &tombstone.actor_handle,
         &bytes,
@@ -1284,65 +1416,70 @@ fn authenticate_tombstone(
         corrupt(format!(
             "stored tombstone fails metadata attestation: {error}"
         ))
-    })
+    })?;
+    if tombstone
+        .admitted_under
+        .workload_application()
+        .is_some_and(|application| application != &tombstone.application_id)
+    {
+        return Err(corrupt(
+            "stored tombstone names a workload of another application".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
+/// Authenticate one available entry: the service MAC in the domain the entry's recorded
+/// authority names, then the Ed25519 signature under that authority's key. A workload entry
+/// must also belong to its envelope's application and carry the declared channel.
 fn authenticate_available_entry(
     keys: &EvidenceKeyRegistry,
     row: &ratahq_store::StoredEvidenceRecord,
     entry: &PersistedEvidenceEntry,
 ) -> Result<(), EvidencePersistenceError> {
     let envelope = entry.record.envelope();
-    let content_bytes = entry.record.content_bytes().map_err(|error| {
+    let refused = |what: &str, error: &dyn fmt::Display| {
         corrupt(format!(
-            "stored evidence record {}/{} cannot re-derive its content bytes: {error}",
+            "stored evidence record {}/{} fails {what}: {error}",
             row.record_kind, row.record_id
         ))
-    })?;
-    let attestation_bytes = entry_attestation_bytes(entry)?;
-    // A workload-client entry was signature-verified at admission against a key that may since
-    // have rotated away; the service-held attestation over the whole entry, signature included,
-    // is what authenticates it now.
-    if keys.is_workload_attested(
-        &envelope.tenant_id,
-        &envelope.actor_handle,
-        &attestation_bytes,
-        &entry.attestation_mac,
-    ) {
-        return require_signature_binding(&entry.signature_hex, entry.record.signature_sha256())
-            .map(|_| ())
-            .map_err(|error| {
-                corrupt(format!(
-                    "stored evidence record {}/{} fails signature binding: {error}",
-                    row.record_kind, row.record_id
-                ))
-            });
-    }
-    keys.verify_signer_signature(
+    };
+    let content_bytes = entry
+        .record
+        .content_bytes()
+        .map_err(|error| refused("content re-derivation", &error))?;
+    keys.verify_entry_signature(
+        &entry.admitted_under,
         &envelope.tenant_id,
         &envelope.actor_handle,
         &content_bytes,
         &entry.signature_hex,
         entry.record.signature_sha256(),
     )
-    .map_err(|error| {
-        corrupt(format!(
-            "stored evidence record {}/{} fails signature re-verification: {error}",
-            row.record_kind, row.record_id
-        ))
-    })?;
-    keys.verify_attestation_mac(
+    .map_err(|error| refused("signature re-verification", &error))?;
+    let attestation_bytes = entry_attestation_bytes(entry)?;
+    keys.verify_entry_mac(
+        &entry.admitted_under,
         &envelope.tenant_id,
         &envelope.actor_handle,
         &attestation_bytes,
         &entry.attestation_mac,
     )
-    .map_err(|error| {
-        corrupt(format!(
-            "stored evidence record {}/{} fails metadata attestation: {error}",
-            row.record_kind, row.record_id
-        ))
-    })?;
+    .map_err(|error| refused("metadata attestation", &error))?;
+    if let Some(application) = entry.admitted_under.workload_application() {
+        if application != &envelope.application_id {
+            return Err(refused(
+                "its authority",
+                &"a workload entry names another application than its envelope",
+            ));
+        }
+        if entry.provenance.channel != ProvenanceChannel::ConsumerDeclaration {
+            return Err(refused(
+                "its authority",
+                &EvidencePersistenceError::WorkloadChannelRefused,
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1355,9 +1492,7 @@ async fn authenticate_record_coordinates<S: EvidenceV2Store>(
     let envelope = entry.record.envelope();
     if record_kind_of(&reference) != row.record_kind
         || record_id_of(&reference) != row.record_id
-        || envelope.tenant_id.as_str() != row.delivery.tenant_id
-        || envelope.key_epoch != row.delivery.key_epoch
-        || envelope.idempotency_key.as_str() != row.delivery.idempotency_key
+        || store_delivery_key(&DeliveryIdentity::of_envelope(envelope)) != row.delivery
         || store.get_evidence_delivery(&row.delivery).await?.as_deref()
             != Some(row.record_sha256.as_str())
     {
@@ -1374,60 +1509,49 @@ fn authenticate_transition_entry(
     row: &ratahq_store::StoredEvidenceTransition,
     entry: &PersistedTransitionEntry,
 ) -> Result<(), EvidencePersistenceError> {
-    gate_transition_provenance(&entry.provenance).map_err(|error| {
+    let refused = |what: &str, error: &dyn fmt::Display| {
         corrupt(format!(
-            "stored transition {} fails provenance re-gating: {error}",
+            "stored transition {} fails {what}: {error}",
             row.transition_id
         ))
-    })?;
-    let tenant_id = TenantId::new(row.delivery.tenant_id.clone()).map_err(|error| {
-        corrupt(format!(
-            "stored transition {} is filed under an invalid tenant: {error}",
-            row.transition_id
-        ))
-    })?;
+    };
+    gate_transition_provenance(&entry.provenance)
+        .map_err(|error| refused("provenance re-gating", &error))?;
+    let tenant_id = TenantId::new(row.delivery.tenant_id.clone())
+        .map_err(|error| refused("its tenant", &error))?;
     let content_bytes = transition_content_bytes(&entry.wire)?;
-    let attestation_bytes = transition_attestation_bytes(entry)?;
-    if keys.is_workload_attested(
-        &tenant_id,
-        &entry.wire.content.actor_handle,
-        &attestation_bytes,
-        &entry.attestation_mac,
-    ) {
-        return require_signature_binding(&entry.signature_hex, &entry.wire.signature_sha256)
-            .map(|_| ())
-            .map_err(|error| {
-                corrupt(format!(
-                    "stored transition {} fails signature binding: {error}",
-                    row.transition_id
-                ))
-            });
-    }
-    keys.verify_signer_signature(
+    keys.verify_entry_signature(
+        &entry.admitted_under,
         &tenant_id,
         &entry.wire.content.actor_handle,
         &content_bytes,
         &entry.signature_hex,
         &entry.wire.signature_sha256,
     )
-    .map_err(|error| {
-        corrupt(format!(
-            "stored transition {} fails signature re-verification: {error}",
-            row.transition_id
-        ))
-    })?;
-    keys.verify_attestation_mac(
+    .map_err(|error| refused("signature re-verification", &error))?;
+    let attestation_bytes = transition_attestation_bytes(entry)?;
+    keys.verify_entry_mac(
+        &entry.admitted_under,
         &tenant_id,
         &entry.wire.content.actor_handle,
         &attestation_bytes,
         &entry.attestation_mac,
     )
-    .map_err(|error| {
-        corrupt(format!(
-            "stored transition {} fails metadata attestation: {error}",
-            row.transition_id
-        ))
-    })?;
+    .map_err(|error| refused("metadata attestation", &error))?;
+    if let Some(application) = entry.admitted_under.workload_application() {
+        if application != &entry.application_id {
+            return Err(refused(
+                "its authority",
+                &"a workload transition names another application than its target",
+            ));
+        }
+        if entry.provenance.channel != ProvenanceChannel::ConsumerDeclaration {
+            return Err(refused(
+                "its authority",
+                &EvidencePersistenceError::WorkloadChannelRefused,
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1439,8 +1563,7 @@ async fn authenticate_transition_coordinates<S: EvidenceV2Store>(
     if entry.wire.content.transition_id.as_str() != row.transition_id
         || record_kind_of(&entry.wire.content.target) != row.target_kind
         || record_id_of(&entry.wire.content.target) != row.target_id
-        || entry.wire.content.key_epoch != row.delivery.key_epoch
-        || entry.wire.content.idempotency_key.as_str() != row.delivery.idempotency_key
+        || transition_delivery_key(&row.delivery.tenant_id, entry) != row.delivery
         || store.get_evidence_delivery(&row.delivery).await?.as_deref()
             != Some(row.transition_sha256.as_str())
     {
@@ -1460,8 +1583,7 @@ fn authenticate_transition_coordinates_in_map(
     if entry.wire.content.transition_id.as_str() != row.transition_id
         || record_kind_of(&entry.wire.content.target) != row.target_kind
         || record_id_of(&entry.wire.content.target) != row.target_id
-        || entry.wire.content.key_epoch != row.delivery.key_epoch
-        || entry.wire.content.idempotency_key.as_str() != row.delivery.idempotency_key
+        || transition_delivery_key(&row.delivery.tenant_id, entry) != row.delivery
         || deliveries.get(&row.delivery).map(String::as_str) != Some(row.transition_sha256.as_str())
     {
         return Err(corrupt(format!(
@@ -1563,11 +1685,42 @@ fn stored_transition_is_exactly(
         && persisted.transition_bytes == envelope.transition_bytes
 }
 
-fn delivery_key_of(envelope: &EvidenceEnvelope) -> EvidenceDeliveryKey {
+/// The store coordinate of one delivery identity. The store keys deliveries by
+/// `(tenant, key_epoch, key)`; folding the application into the stored key as
+/// `<application_id>:<idempotency_key>` makes that uniqueness per application without a store
+/// schema change. Application ids contain no `:`, so the fold is unambiguous.
+fn store_delivery_key(delivery: &DeliveryIdentity) -> EvidenceDeliveryKey {
     EvidenceDeliveryKey {
-        tenant_id: envelope.tenant_id.as_str().to_owned(),
-        key_epoch: envelope.key_epoch,
-        idempotency_key: envelope.idempotency_key.as_str().to_owned(),
+        tenant_id: delivery.tenant_id.as_str().to_owned(),
+        key_epoch: delivery.key_epoch,
+        idempotency_key: format!(
+            "{}:{}",
+            delivery.application_id.as_str(),
+            delivery.idempotency_key.as_str()
+        ),
+    }
+}
+
+/// The idempotency key a stored delivery coordinate folds under `application`.
+fn unfold_idempotency_key(stored: &str, application: &ApplicationId) -> Option<IdempotencyKey> {
+    let key = stored
+        .strip_prefix(application.as_str())?
+        .strip_prefix(':')?;
+    IdempotencyKey::new(key).ok()
+}
+
+fn transition_delivery_key(
+    tenant_id: &str,
+    entry: &PersistedTransitionEntry,
+) -> EvidenceDeliveryKey {
+    EvidenceDeliveryKey {
+        tenant_id: tenant_id.to_owned(),
+        key_epoch: entry.wire.content.key_epoch,
+        idempotency_key: format!(
+            "{}:{}",
+            entry.application_id.as_str(),
+            entry.wire.content.idempotency_key.as_str()
+        ),
     }
 }
 
@@ -1948,6 +2101,7 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
         if submission.wire.envelope().tenant_id != self.tenant_id {
             return Err(EvidencePersistenceError::ForeignEvidenceRefused);
         }
+        require_workload_channel(signer, &submission.provenance)?;
         self.resync_if_stale().await?;
         let wire = submission.wire;
         let envelope = wire.envelope().clone();
@@ -1965,6 +2119,7 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
             &envelope.tenant_id,
             Some(&envelope.application_id),
             &envelope.actor_handle,
+            envelope.key_epoch,
             &content_bytes,
             &submission.signature_hex,
             wire.signature_sha256(),
@@ -1978,11 +2133,8 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
             ));
         }
         let now = self.stamp_ingestion_time()?;
-        match self.view.delivery_binding(
-            &envelope.tenant_id,
-            envelope.key_epoch,
-            &envelope.idempotency_key,
-        ) {
+        let delivery = DeliveryIdentity::of_envelope(&envelope);
+        match self.view.delivery_binding(&delivery) {
             Some(bound) if bound == wire.content_digest() => {
                 return Ok((DeliveryOutcome::DuplicateDelivery, None));
             }
@@ -2012,6 +2164,7 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
         let record_id = record_id_of(&record_ref);
         let mut entry = PersistedEvidenceEntry {
             schema_version: EVIDENCE_PERSISTENCE_ENTRY_SCHEMA.to_owned(),
+            admitted_under: AdmittedUnder::of(signer),
             ingested_at_unix_seconds: now,
             signature_hex: submission.signature_hex,
             provenance: submission.provenance,
@@ -2022,8 +2175,8 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
             attestation_mac: String::new(),
         };
         let attestation_bytes = entry_attestation_bytes(&entry)?;
-        entry.attestation_mac = self.keys.signer_attestation_mac(
-            signer,
+        entry.attestation_mac = self.keys.entry_mac(
+            &entry.admitted_under,
             &envelope.tenant_id,
             &envelope.actor_handle,
             &attestation_bytes,
@@ -2032,7 +2185,7 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
         let store_envelope = EvidenceRecordEnvelope {
             record_kind: W::RECORD_KIND.to_owned(),
             record_id,
-            delivery: delivery_key_of(&envelope),
+            delivery: store_delivery_key(&delivery),
             record_bytes,
         };
         let expected_record_sha256 = bytes_sha256(&store_envelope.record_bytes);
@@ -2148,21 +2301,31 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
         submission: TransitionSubmission,
         signer: &EvidenceSigner,
     ) -> Result<(LifecycleStatus, DeliveryOutcome, Option<u64>), EvidencePersistenceError> {
+        require_workload_channel(signer, &submission.provenance)?;
         self.resync_if_stale().await?;
         gate_transition_provenance(&submission.provenance)?;
         let wire = submission.wire;
+        // Ownership first, so a target this workload may not touch — absent, another
+        // application's, or operator-signed — refuses at one point with one answer.
+        if let EvidenceSigner::WorkloadClient(key) = signer {
+            self.require_owned_record(&wire.content.target, &key.application_id)
+                .await?;
+        }
         let state = self.view.record_state(&wire.content.target).ok_or(
             EvidencePersistenceError::Contract(EvidenceContractError::UnknownRecord),
         )?;
         let tenant_id = state.tenant_id.clone();
+        let application_id = state.application_id.clone();
+        let delivery = DeliveryIdentity::of_transition(state, &wire.content);
         let expected_lifecycle_revision = state.lifecycle_revision;
         let current_status = state.status;
         let content_bytes = transition_content_bytes(&wire)?;
         self.keys.verify_submission_signature(
             signer,
             &tenant_id,
-            None,
+            Some(&application_id),
             &wire.content.actor_handle,
+            wire.content.key_epoch,
             &content_bytes,
             &submission.signature_hex,
             &wire.signature_sha256,
@@ -2174,11 +2337,7 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
                 EvidenceContractError::ContentDigestMismatch,
             ));
         }
-        match self.view.delivery_binding(
-            &tenant_id,
-            wire.content.key_epoch,
-            &wire.content.idempotency_key,
-        ) {
+        match self.view.delivery_binding(&delivery) {
             Some(bound) if bound == wire.content_digest => {
                 if wire.content.kind == TransitionKind::Erasure {
                     return self
@@ -2195,10 +2354,6 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
             }
             None => {}
         }
-        if let EvidenceSigner::WorkloadClient(key) = signer {
-            self.require_owned_record(&wire.content.target, &key.application_id)
-                .await?;
-        }
         let now = self.stamp_ingestion_time()?;
         let mut probe = self.view.clone();
         let next = probe.apply_transition(wire.clone(), now)?;
@@ -2207,6 +2362,8 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
             .ok_or(EvidencePersistenceError::LedgerViewDiverged)?;
         let mut entry = PersistedTransitionEntry {
             schema_version: EVIDENCE_TRANSITION_ENTRY_SCHEMA.to_owned(),
+            admitted_under: AdmittedUnder::of(signer),
+            application_id,
             ingested_at_unix_seconds: now,
             signature_hex: submission.signature_hex,
             provenance: submission.provenance,
@@ -2216,8 +2373,8 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
             attestation_mac: String::new(),
         };
         let attestation_bytes = transition_attestation_bytes(&entry)?;
-        entry.attestation_mac = self.keys.signer_attestation_mac(
-            signer,
+        entry.attestation_mac = self.keys.entry_mac(
+            &entry.admitted_under,
             &tenant_id,
             &wire.content.actor_handle,
             &attestation_bytes,
@@ -2229,11 +2386,7 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
             transition_id: transition_id.clone(),
             target_kind: record_kind_of(&target).to_owned(),
             target_id: record_id_of(&target),
-            delivery: EvidenceDeliveryKey {
-                tenant_id: tenant_id.as_str().to_owned(),
-                key_epoch: wire.content.key_epoch,
-                idempotency_key: wire.content.idempotency_key.as_str().to_owned(),
-            },
+            delivery: transition_delivery_key(tenant_id.as_str(), &entry),
             expected_lifecycle_revision,
             transition_bytes,
         };
@@ -2352,8 +2505,10 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
         Ok((next, DeliveryOutcome::Accepted, Some(now)))
     }
 
-    /// Refuse, as an unknown record, any referenced record this application did not store. An
-    /// erased record names no application any more and refuses the same way.
+    /// Refuse, as an unknown record, any referenced record that is not a workload record of
+    /// `application_id`: absent, another application's, or operator-signed. An erased record
+    /// keeps its application and authority in its tombstone, so a redelivered transition on it
+    /// still reaches its duplicate answer.
     async fn require_owned_record(
         &self,
         record: &EvidenceRecordRef,
@@ -2371,12 +2526,23 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
         else {
             return Err(unknown);
         };
-        let EvidencePayload::Available { record_bytes } = &row.payload else {
-            return Err(unknown);
+        let (application, admitted_under) = match &row.payload {
+            EvidencePayload::Available { record_bytes } => {
+                let entry = decode_evidence_entry(record_bytes)?;
+                authenticate_available_entry(&self.keys, &row, &entry)?;
+                (
+                    entry.record.envelope().application_id.clone(),
+                    entry.admitted_under,
+                )
+            }
+            EvidencePayload::Erased { tombstone_bytes } => {
+                let tombstone = decode_tombstone(tombstone_bytes, &self.keys)?;
+                (tombstone.application_id, tombstone.admitted_under)
+            }
         };
-        let entry = decode_evidence_entry(record_bytes)?;
-        authenticate_available_entry(&self.keys, &row, &entry)?;
-        if &entry.record.envelope().application_id != application_id {
+        if &application != application_id
+            || admitted_under.workload_application() != Some(application_id)
+        {
             return Err(unknown);
         }
         Ok(())
@@ -2810,19 +2976,14 @@ async fn complete_erasure<S: EvidenceV2Store>(
     authenticate_available_entry(keys, &row, &entry)?;
     authenticate_record_coordinates(store, &row, &entry).await?;
     let envelope = entry.record.envelope();
-    // The tombstone keeps the attestation domain of the entry it replaces.
-    let workload_attested = keys.is_workload_attested(
-        &envelope.tenant_id,
-        &envelope.actor_handle,
-        &entry_attestation_bytes(&entry)?,
-        &entry.attestation_mac,
-    );
     let mut tombstone = EvidenceTombstone {
         schema_version: EVIDENCE_TOMBSTONE_SCHEMA.to_owned(),
         record: entry.record.record_ref(),
         content_digest: entry.record.content_digest().to_owned(),
         tenant_id: envelope.tenant_id.clone(),
+        application_id: envelope.application_id.clone(),
         actor_handle: envelope.actor_handle.clone(),
+        admitted_under: entry.admitted_under.clone(),
         expires_at: envelope.expires_at,
         ingested_at_unix_seconds: entry.ingested_at_unix_seconds,
         upstream_fact: entry.record.upstream_fact(),
@@ -2833,19 +2994,12 @@ async fn complete_erasure<S: EvidenceV2Store>(
         attestation_mac: String::new(),
     };
     let attestation_bytes = tombstone_attestation_bytes(&tombstone)?;
-    tombstone.attestation_mac = if workload_attested {
-        keys.workload_attestation_mac(
-            &tombstone.tenant_id,
-            &tombstone.actor_handle,
-            &attestation_bytes,
-        )?
-    } else {
-        keys.attestation_mac(
-            &tombstone.tenant_id,
-            &tombstone.actor_handle,
-            &attestation_bytes,
-        )?
-    };
+    tombstone.attestation_mac = keys.entry_mac(
+        &tombstone.admitted_under,
+        &tombstone.tenant_id,
+        &tombstone.actor_handle,
+        &attestation_bytes,
+    )?;
     let tombstone_bytes = serde_json::to_vec(&tombstone).map_err(serialization_error)?;
     store
         .erase_evidence_record(&EvidenceErasureRequest {
@@ -2859,50 +3013,57 @@ async fn complete_erasure<S: EvidenceV2Store>(
     Ok(())
 }
 
+/// Refuse an entry whose schema is not the one this release writes before decoding its
+/// fields, so an older format is named as such instead of failing on a missing field.
+fn require_entry_schema(
+    bytes: &[u8],
+    artifact: &str,
+    expected: &str,
+) -> Result<(), EvidencePersistenceError> {
+    #[derive(Deserialize)]
+    struct Versioned {
+        schema_version: String,
+    }
+    let versioned: Versioned = serde_json::from_slice(bytes)
+        .map_err(|error| corrupt(format!("stored {artifact} does not deserialize: {error}")))?;
+    if versioned.schema_version != expected {
+        return Err(corrupt(format!(
+            "stored {artifact} binds schema {}; this release reads only {expected} and refuses \
+             earlier formats",
+            versioned.schema_version
+        )));
+    }
+    Ok(())
+}
+
 fn decode_evidence_entry(bytes: &[u8]) -> Result<PersistedEvidenceEntry, EvidencePersistenceError> {
+    require_entry_schema(bytes, "evidence entry", EVIDENCE_PERSISTENCE_ENTRY_SCHEMA)?;
     let entry: PersistedEvidenceEntry = serde_json::from_slice(bytes).map_err(|error| {
         corrupt(format!(
             "stored evidence entry does not deserialize: {error}"
         ))
     })?;
-    if entry.schema_version != EVIDENCE_PERSISTENCE_ENTRY_SCHEMA {
-        return Err(corrupt(format!(
-            "stored evidence entry binds schema {}",
-            entry.schema_version
-        )));
-    }
     Ok(entry)
 }
 
 fn decode_transition_entry(
     bytes: &[u8],
 ) -> Result<PersistedTransitionEntry, EvidencePersistenceError> {
-    let entry: PersistedTransitionEntry = serde_json::from_slice(bytes).map_err(|error| {
+    require_entry_schema(bytes, "transition entry", EVIDENCE_TRANSITION_ENTRY_SCHEMA)?;
+    serde_json::from_slice(bytes).map_err(|error| {
         corrupt(format!(
             "stored transition entry does not deserialize: {error}"
         ))
-    })?;
-    if entry.schema_version != EVIDENCE_TRANSITION_ENTRY_SCHEMA {
-        return Err(corrupt(format!(
-            "stored transition entry binds schema {}",
-            entry.schema_version
-        )));
-    }
-    Ok(entry)
+    })
 }
 
 fn decode_tombstone(
     bytes: &[u8],
     keys: &EvidenceKeyRegistry,
 ) -> Result<EvidenceTombstone, EvidencePersistenceError> {
+    require_entry_schema(bytes, "tombstone", EVIDENCE_TOMBSTONE_SCHEMA)?;
     let tombstone: EvidenceTombstone = serde_json::from_slice(bytes)
         .map_err(|error| corrupt(format!("stored tombstone does not deserialize: {error}")))?;
-    if tombstone.schema_version != EVIDENCE_TOMBSTONE_SCHEMA {
-        return Err(corrupt(format!(
-            "stored tombstone binds schema {}",
-            tombstone.schema_version
-        )));
-    }
     authenticate_tombstone(keys, &tombstone)?;
     Ok(tombstone)
 }
@@ -3108,6 +3269,8 @@ async fn rebuild_from_loaded<S: EvidenceV2Store>(
     // metadata tamper must fail closed on attestation rather than only on the journal.
     let mut available: Vec<(&ratahq_store::StoredEvidenceRecord, PersistedEvidenceEntry)> =
         Vec::new();
+    // The workload application each record was admitted under; `None` for operator records.
+    let mut workload_owner: BTreeMap<EvidenceRecordRef, Option<ApplicationId>> = BTreeMap::new();
     for row in &records {
         match &row.payload {
             EvidencePayload::Available { record_bytes } => {
@@ -3122,10 +3285,7 @@ async fn rebuild_from_loaded<S: EvidenceV2Store>(
                     )));
                 }
                 let envelope = entry.record.envelope();
-                if envelope.tenant_id.as_str() != row.delivery.tenant_id
-                    || envelope.key_epoch != row.delivery.key_epoch
-                    || envelope.idempotency_key.as_str() != row.delivery.idempotency_key
-                {
+                if store_delivery_key(&DeliveryIdentity::of_envelope(envelope)) != row.delivery {
                     return Err(corrupt(format!(
                         "stored evidence row {}/{} is filed under a delivery identity its \
                          own envelope does not declare",
@@ -3134,6 +3294,10 @@ async fn rebuild_from_loaded<S: EvidenceV2Store>(
                 }
                 max_ingested_at = max_ingested_at.max(entry.ingested_at_unix_seconds);
                 authenticate_available_entry(keys, row, &entry)?;
+                workload_owner.insert(
+                    record_ref,
+                    entry.admitted_under.workload_application().cloned(),
+                );
                 available.push((row, entry));
             }
             EvidencePayload::Erased { tombstone_bytes } => {
@@ -3157,12 +3321,17 @@ async fn rebuild_from_loaded<S: EvidenceV2Store>(
                 // Restore the admission coordinates. Lifecycle status, disputes, and the
                 // re-entry budget are re-derived by replaying the stored transitions, which
                 // erasure never destroys.
+                workload_owner.insert(
+                    record_ref.clone(),
+                    tombstone.admitted_under.workload_application().cloned(),
+                );
                 view.restore_record(
                     record_ref,
                     LedgerRecordState {
                         status: LifecycleStatus::Active,
                         content_digest: tombstone.content_digest.clone(),
                         tenant_id: tombstone.tenant_id.clone(),
+                        application_id: tombstone.application_id.clone(),
                         actor_handle: tombstone.actor_handle.clone(),
                         expires_at: tombstone.expires_at,
                         re_entries: 0,
@@ -3175,14 +3344,24 @@ async fn rebuild_from_loaded<S: EvidenceV2Store>(
                 }
                 // The delivery binding survives erasure in the store; the view must agree so
                 // a redelivery stays a duplicate, never a resurrection.
-                let idempotency_key = IdempotencyKey::new(row.delivery.idempotency_key.clone())
-                    .map_err(|error| {
-                        corrupt(format!("stored delivery identity is invalid: {error}"))
-                    })?;
+                let idempotency_key = unfold_idempotency_key(
+                    &row.delivery.idempotency_key,
+                    &tombstone.application_id,
+                )
+                .ok_or_else(|| {
+                    corrupt(format!(
+                        "stored tombstone at {}/{} is filed under a delivery identity \
+                                 outside its application",
+                        row.record_kind, row.record_id
+                    ))
+                })?;
                 view.restore_delivery(
-                    tombstone.tenant_id.clone(),
-                    row.delivery.key_epoch,
-                    idempotency_key,
+                    DeliveryIdentity {
+                        tenant_id: tombstone.tenant_id.clone(),
+                        application_id: tombstone.application_id.clone(),
+                        key_epoch: row.delivery.key_epoch,
+                        idempotency_key,
+                    },
                     tombstone.content_digest.clone(),
                 );
             }
@@ -3271,13 +3450,8 @@ async fn rebuild_from_loaded<S: EvidenceV2Store>(
         let before = pending.len();
         let mut deferred = Vec::new();
         for (row, entry) in pending {
-            let envelope = entry.record.envelope().clone();
             if view
-                .delivery_binding(
-                    &envelope.tenant_id,
-                    envelope.key_epoch,
-                    &envelope.idempotency_key,
-                )
+                .delivery_binding(&DeliveryIdentity::of_envelope(entry.record.envelope()))
                 .is_some()
             {
                 return Err(corrupt(
@@ -3416,12 +3590,22 @@ async fn rebuild_from_loaded<S: EvidenceV2Store>(
                     found: state.lifecycle_revision,
                 });
             }
+            let workload_target_owned =
+                entry
+                    .admitted_under
+                    .workload_application()
+                    .is_none_or(|application| {
+                        workload_owner.get(&entry.wire.content.target)
+                            == Some(&Some(application.clone()))
+                    });
+            if entry.application_id != state.application_id || !workload_target_owned {
+                return Err(corrupt(format!(
+                    "stored transition {} targets a record outside its authority",
+                    row.transition_id
+                )));
+            }
             if view
-                .delivery_binding(
-                    &state.tenant_id,
-                    entry.wire.content.key_epoch,
-                    &entry.wire.content.idempotency_key,
-                )
+                .delivery_binding(&DeliveryIdentity::of_transition(state, &entry.wire.content))
                 .is_some()
             {
                 return Err(corrupt(
@@ -5507,6 +5691,8 @@ mod tests {
             .unwrap();
         let mut entry = PersistedTransitionEntry {
             schema_version: EVIDENCE_TRANSITION_ENTRY_SCHEMA.to_owned(),
+            admitted_under: AdmittedUnder::TrustedActor,
+            application_id: app(),
             ingested_at_unix_seconds: NOW,
             signature_hex: tsig,
             provenance: provenance(ProvenanceChannel::DirectObservation),
@@ -5532,7 +5718,7 @@ mod tests {
                 delivery: EvidenceDeliveryKey {
                     tenant_id: "tenant-1".to_owned(),
                     key_epoch: 1,
-                    idempotency_key: "idem-erase".to_owned(),
+                    idempotency_key: "application-1:idem-erase".to_owned(),
                 },
                 expected_lifecycle_revision,
                 transition_bytes,
@@ -7316,7 +7502,7 @@ mod tests {
                     EvidenceDeliveryKey {
                         tenant_id: "tenant-1".to_owned(),
                         key_epoch: 1,
-                        idempotency_key: "idem-dispute".to_owned(),
+                        idempotency_key: "application-1:idem-dispute".to_owned(),
                     },
                 ),
                 (
@@ -7331,7 +7517,7 @@ mod tests {
                     EvidenceDeliveryKey {
                         tenant_id: "tenant-1".to_owned(),
                         key_epoch: 1,
-                        idempotency_key: "idem-withdrawal".to_owned(),
+                        idempotency_key: "application-1:idem-withdrawal".to_owned(),
                     },
                 ),
                 unexpected => {
@@ -9358,5 +9544,384 @@ mod tests {
             ledger.observed_tenant_evidence_revision,
             reopened.observed_tenant_evidence_revision
         );
+    }
+
+    fn workload_signer(seed: u8, application: &str) -> EvidenceSigner {
+        EvidenceSigner::WorkloadClient(WorkloadSigningKey {
+            tenant_id: tenant(),
+            application_id: id(application, ApplicationId::new),
+            client_id: "client-1".to_owned(),
+            key_id: "client-1-key-1".to_owned(),
+            key_epoch: 1,
+            verifying_key: verifying(&signing_key(seed)),
+        })
+    }
+
+    fn declared(
+        wire: TypedInteractionEventWire,
+        signature_hex: String,
+    ) -> EvidenceSubmission<TypedInteractionEventWire> {
+        EvidenceSubmission {
+            provenance: provenance(ProvenanceChannel::ConsumerDeclaration),
+            ..default_submission(wire, signature_hex)
+        }
+    }
+
+    const WORKLOAD_SEED: u8 = 7;
+
+    /// One workload-attested event `event-1` signed by [`WORKLOAD_SEED`]'s key, over a registry
+    /// with an attestation secret and no trusted signer.
+    async fn stored_workload_event() -> (InMemoryStore, EvidenceKeyRegistry) {
+        let store = InMemoryStore::new();
+        let keys = attested_keys();
+        let mut ledger =
+            DurableEvidenceLedger::open(store.clone(), keys.clone(), tenant(), clock_at(NOW))
+                .await
+                .unwrap();
+        let signing = signing_key(WORKLOAD_SEED);
+        let (wire, sig) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        ledger
+            .admit_signed(
+                declared(wire, sig),
+                &workload_signer(WORKLOAD_SEED, "application-1"),
+            )
+            .await
+            .unwrap();
+        (store, keys)
+    }
+
+    fn overwrite_entry(store: &InMemoryStore, entry: &PersistedEvidenceEntry) {
+        store
+            .overwrite_evidence_record_bytes_for_test(
+                "tenant-1",
+                "typed-interaction-event",
+                "event-1",
+                serde_json::to_vec(entry).unwrap(),
+            )
+            .unwrap();
+    }
+
+    /// What a holder of the attestation secret would write: the MAC recomputed in the domain
+    /// the (possibly rewritten) entry names.
+    fn remac(keys: &EvidenceKeyRegistry, entry: &mut PersistedEvidenceEntry) {
+        let envelope = entry.record.envelope().clone();
+        entry.attestation_mac = keys
+            .entry_mac(
+                &entry.admitted_under,
+                &envelope.tenant_id,
+                &envelope.actor_handle,
+                &entry_attestation_bytes(entry).unwrap(),
+            )
+            .unwrap();
+    }
+
+    async fn open_refusal(store: InMemoryStore, keys: EvidenceKeyRegistry) -> String {
+        match DurableEvidenceLedger::open(store, keys, tenant(), clock_at(NOW)).await {
+            Err(EvidencePersistenceError::CorruptLedger { reason }) => reason,
+            Err(other) => panic!("expected a corrupt-ledger refusal, got {other:?}"),
+            Ok(_) => panic!("a rewritten workload entry must not open"),
+        }
+    }
+
+    /// The stored workload entry names its client, key and verifying key, and a reopened
+    /// ledger authenticates it without any trusted signer: by the MAC and the stored key.
+    #[tokio::test]
+    async fn workload_entries_record_their_signing_authority_and_rebuild_by_it() {
+        let (store, keys) = stored_workload_event().await;
+        let entry = stored_entry(&store).await;
+        assert_eq!(entry.schema_version, "ratahq-evidence-persistence-entry/3");
+        assert_eq!(
+            entry.admitted_under,
+            AdmittedUnder::WorkloadClient {
+                application_id: app(),
+                client_id: "client-1".to_owned(),
+                key_id: "client-1-key-1".to_owned(),
+                key_epoch: 1,
+                verifying_key_hex: encode_hex(&verifying(&signing_key(WORKLOAD_SEED))),
+            }
+        );
+        let row = store
+            .get_evidence_record("tenant-1", "typed-interaction-event", "event-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.delivery.idempotency_key, "application-1:idem-1");
+        let reopened = DurableEvidenceLedger::open(store, keys, tenant(), clock_at(NOW))
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened.view().status(&event_ref("event-1")),
+            Some(LifecycleStatus::Active)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tampered_workload_entry_is_refused() {
+        let (store, keys) = stored_workload_event().await;
+        let mut entry = stored_entry(&store).await;
+        entry.ingested_at_unix_seconds -= 1;
+        overwrite_entry(&store, &entry);
+        assert!(
+            open_refusal(store, keys)
+                .await
+                .contains("metadata attestation")
+        );
+    }
+
+    /// Relabelling an entry's authority never moves it into the other attestation domain:
+    /// the MAC kept from the original label fails, and a MAC computed in the wrong domain for
+    /// the new label fails too.
+    #[tokio::test]
+    async fn swapping_the_attestation_domain_is_refused_both_ways() {
+        let (store, keys) = stored_workload_event().await;
+        let original = stored_entry(&store).await;
+        let mut relabelled = original.clone();
+        relabelled.admitted_under = AdmittedUnder::TrustedActor;
+        overwrite_entry(&store, &relabelled);
+        assert!(!open_refusal(store.clone(), keys.clone()).await.is_empty());
+
+        // Operator to workload: an operator-signed entry relabelled as a workload of the signer's
+        // own key, keeping the operator-domain MAC computed over the relabelled bytes.
+        let operator = signing_key(1);
+        let operator_keys = {
+            let mut keys = keys.clone();
+            keys.establish_signer(
+                tenant(),
+                id("actor-1", MembershipHandle::new),
+                verifying(&operator),
+            )
+            .unwrap();
+            keys
+        };
+        let store = InMemoryStore::new();
+        let mut ledger = DurableEvidenceLedger::open(
+            store.clone(),
+            operator_keys.clone(),
+            tenant(),
+            clock_at(NOW),
+        )
+        .await
+        .unwrap();
+        let (wire, sig) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &operator);
+        ledger.admit(default_submission(wire, sig)).await.unwrap();
+        let mut entry = stored_entry(&store).await;
+        entry.provenance.channel = ProvenanceChannel::ConsumerDeclaration;
+        entry.admitted_under = AdmittedUnder::WorkloadClient {
+            application_id: app(),
+            client_id: "client-1".to_owned(),
+            key_id: "client-1-key-1".to_owned(),
+            key_epoch: 1,
+            verifying_key_hex: encode_hex(&verifying(&operator)),
+        };
+        entry.attestation_mac = operator_keys
+            .attestation_mac(
+                &tenant(),
+                &id("actor-1", MembershipHandle::new),
+                &entry_attestation_bytes(&entry).unwrap(),
+            )
+            .unwrap();
+        overwrite_entry(&store, &entry);
+        assert!(
+            open_refusal(store, operator_keys)
+                .await
+                .contains("metadata attestation")
+        );
+    }
+
+    /// Even a holder of the attestation secret cannot move a workload entry to another
+    /// application: the entry's authority must be its envelope's application.
+    #[tokio::test]
+    async fn a_workload_entry_moved_to_another_application_is_refused() {
+        let (store, keys) = stored_workload_event().await;
+        let mut entry = stored_entry(&store).await;
+        let AdmittedUnder::WorkloadClient { application_id, .. } = &mut entry.admitted_under else {
+            panic!("stored entry should be workload-attested");
+        };
+        *application_id = id("application-2", ApplicationId::new);
+        remac(&keys, &mut entry);
+        overwrite_entry(&store, &entry);
+        assert!(
+            open_refusal(store, keys)
+                .await
+                .contains("another application")
+        );
+    }
+
+    /// The stored key is what the signature is re-verified against: replacing it, even with a
+    /// recomputed MAC, leaves a signature that no longer verifies.
+    #[tokio::test]
+    async fn a_replaced_stored_verifying_key_is_refused() {
+        let (store, keys) = stored_workload_event().await;
+        let mut entry = stored_entry(&store).await;
+        let AdmittedUnder::WorkloadClient {
+            verifying_key_hex, ..
+        } = &mut entry.admitted_under
+        else {
+            panic!("stored entry should be workload-attested");
+        };
+        *verifying_key_hex = encode_hex(&verifying(&signing_key(WORKLOAD_SEED + 1)));
+        remac(&keys, &mut entry);
+        overwrite_entry(&store, &entry);
+        assert!(
+            open_refusal(store, keys)
+                .await
+                .contains("signature re-verification")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_workload_entry_with_a_direct_observation_channel_is_refused() {
+        let (store, keys) = stored_workload_event().await;
+        let mut entry = stored_entry(&store).await;
+        entry.provenance.channel = ProvenanceChannel::DirectObservation;
+        remac(&keys, &mut entry);
+        overwrite_entry(&store, &entry);
+        assert!(
+            open_refusal(store, keys)
+                .await
+                .contains("consumer-declaration")
+        );
+    }
+
+    /// An entry in an earlier format is refused by name, never read as the current one.
+    #[tokio::test]
+    async fn an_earlier_entry_format_is_refused_by_name() {
+        let (store, keys) = stored_workload_event().await;
+        let mut entry = stored_entry(&store).await;
+        entry.schema_version = "ratahq-evidence-persistence-entry/2".to_owned();
+        let mut value = serde_json::to_value(&entry).unwrap();
+        value.as_object_mut().unwrap().remove("admitted_under");
+        store
+            .overwrite_evidence_record_bytes_for_test(
+                "tenant-1",
+                "typed-interaction-event",
+                "event-1",
+                serde_json::to_vec(&value).unwrap(),
+            )
+            .unwrap();
+        let reason = open_refusal(store, keys).await;
+        assert!(
+            reason.contains("ratahq-evidence-persistence-entry/2")
+                && reason.contains("refuses earlier formats"),
+            "{reason}"
+        );
+    }
+
+    /// A workload key verifies only at its registered key epoch and only for the channel a
+    /// platform can declare; both refusals leave nothing stored.
+    #[tokio::test]
+    async fn workload_admission_requires_the_current_epoch_and_the_declared_channel() {
+        let store = InMemoryStore::new();
+        let mut ledger =
+            DurableEvidenceLedger::open(store.clone(), attested_keys(), tenant(), clock_at(NOW))
+                .await
+                .unwrap();
+        let signing = signing_key(WORKLOAD_SEED);
+        let signer = workload_signer(WORKLOAD_SEED, "application-1");
+        let mut stale = envelope("actor-1", "idem-1");
+        stale.key_epoch = 2;
+        let (wire, sig) = signed_event_wire_in(stale, "event-1", "fact-1", &signing);
+        assert!(matches!(
+            ledger.admit_signed(declared(wire, sig), &signer).await,
+            Err(EvidencePersistenceError::KeyEpochMismatch)
+        ));
+        let (wire, sig) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        assert!(matches!(
+            ledger
+                .admit_signed(default_submission(wire, sig), &signer)
+                .await,
+            Err(EvidencePersistenceError::WorkloadChannelRefused)
+        ));
+        assert!(
+            store
+                .list_evidence_records("tenant-1")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// A workload key signs only for its own application and tenant, and the refusal stores
+    /// nothing.
+    #[tokio::test]
+    async fn a_workload_key_outside_its_scope_is_refused() {
+        let store = InMemoryStore::new();
+        let mut ledger =
+            DurableEvidenceLedger::open(store.clone(), attested_keys(), tenant(), clock_at(NOW))
+                .await
+                .unwrap();
+        let signing = signing_key(WORKLOAD_SEED);
+        let (wire, sig) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        assert!(matches!(
+            ledger
+                .admit_signed(
+                    declared(wire.clone(), sig.clone()),
+                    &workload_signer(WORKLOAD_SEED, "application-2"),
+                )
+                .await,
+            Err(EvidencePersistenceError::SignerScopeRefused)
+        ));
+        let EvidenceSigner::WorkloadClient(mut other_tenant) =
+            workload_signer(WORKLOAD_SEED, "application-1")
+        else {
+            unreachable!()
+        };
+        other_tenant.tenant_id = id("tenant-2", TenantId::new);
+        assert!(matches!(
+            ledger
+                .admit_signed(
+                    declared(wire, sig),
+                    &EvidenceSigner::WorkloadClient(other_tenant)
+                )
+                .await,
+            Err(EvidencePersistenceError::SignerScopeRefused)
+        ));
+        assert!(
+            store
+                .list_evidence_records("tenant-1")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// One idempotency key, two applications of one tenant: two deliveries, each its own.
+    #[tokio::test]
+    async fn one_idempotency_key_in_two_applications_is_two_deliveries() {
+        let store = InMemoryStore::new();
+        let keys = attested_keys();
+        let mut ledger =
+            DurableEvidenceLedger::open(store.clone(), keys.clone(), tenant(), clock_at(NOW))
+                .await
+                .unwrap();
+        let signing = signing_key(WORKLOAD_SEED);
+        let mut other = envelope("actor-1", "idem-1");
+        other.application_id = id("application-2", ApplicationId::new);
+        let (first, first_sig) =
+            signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        let (second, second_sig) = signed_event_wire_in(other, "event-2", "fact-2", &signing);
+        let one = workload_signer(WORKLOAD_SEED, "application-1");
+        let two = workload_signer(WORKLOAD_SEED, "application-2");
+        for (wire, sig, signer) in [
+            (first.clone(), first_sig.clone(), &one),
+            (second.clone(), second_sig.clone(), &two),
+        ] {
+            let admitted = ledger
+                .admit_signed(declared(wire, sig), signer)
+                .await
+                .unwrap();
+            assert_eq!(admitted.outcome, DeliveryOutcome::Accepted);
+        }
+        let mut reopened = DurableEvidenceLedger::open(store, keys, tenant(), clock_at(NOW))
+            .await
+            .unwrap();
+        assert_eq!(reopened.view(), ledger.view());
+        for (wire, sig, signer) in [(first, first_sig, &one), (second, second_sig, &two)] {
+            let replay = reopened
+                .admit_signed(declared(wire, sig), signer)
+                .await
+                .unwrap();
+            assert_eq!(replay.outcome, DeliveryOutcome::DuplicateDelivery);
+        }
     }
 }

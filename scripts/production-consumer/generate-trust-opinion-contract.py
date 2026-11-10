@@ -159,7 +159,10 @@ answer = {
                 "release_digest": {"$ref": EVIDENCE + "digest"},
                 "parameter_digest": {"$ref": EVIDENCE + "digest"},
                 "evidence_journal_head": COUNT,
-                "evaluated_at_unix_seconds": COUNT,
+                "evaluated_at_unix_seconds": {
+                    **COUNT,
+                    "description": "Present only when the release configures time decay: the instant the graph was evaluated at, the last second of the current decay bucket (bucket start + bucket_seconds - 1).",
+                },
             },
         },
         "explanation": explanation,

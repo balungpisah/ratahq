@@ -915,6 +915,9 @@ fn evidence_fixtures_match_the_wire_adapters() {
         include_str!(
             "../../../api/production-consumer-v1/fixtures/boundary/evidence-record-request-four-contexts.json"
         ),
+        include_str!(
+            "../../../api/production-consumer-v1/fixtures/positive/evidence-record-request-text-and-contexts.json"
+        ),
     ];
     let mut kinds = BTreeSet::new();
     for fixture in records {
@@ -947,6 +950,9 @@ fn evidence_fixtures_match_the_wire_adapters() {
         ),
         include_str!(
             "../../../api/production-consumer-v1/fixtures/positive/evidence-transition-request-correction.json"
+        ),
+        include_str!(
+            "../../../api/production-consumer-v1/fixtures/positive/evidence-transition-request-text.json"
         ),
     ] {
         let request: EvidenceTransitionRequest = serde_json::from_str(fixture).unwrap();
@@ -993,6 +999,16 @@ fn evidence_fixtures_match_the_wire_adapters() {
             "{fixture}"
         );
     }
+    // A channel other than `consumer-declaration` decodes but is refused by the route as
+    // malformed, as the schema refuses it.
+    let declared: EvidenceRecordRequest = serde_json::from_str(include_str!(
+        "../../../api/production-consumer-v1/fixtures/negative/evidence-record-request-direct-observation.json"
+    ))
+    .unwrap();
+    assert_ne!(
+        declared.provenance.channel,
+        ratahq_service::ProvenanceChannel::ConsumerDeclaration
+    );
     // Five contexts decode as a set but are refused at admission, as the schema refuses them.
     let five: EvidenceRecordRequest = serde_json::from_str(include_str!(
         "../../../api/production-consumer-v1/fixtures/negative/evidence-record-request-five-contexts.json"

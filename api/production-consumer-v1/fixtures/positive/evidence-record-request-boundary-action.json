@@ -32,7 +32,7 @@
   },
   "signature_hex": "703b2bba9158aa0089646ab8ba3b742e744a8bda974e7c7e9c3ce2068e918f41d4bb6f566d0639889a0c09fc80160a6543ac40a9d781dfe870bc975d1ae0c20f",
   "provenance": {
-    "channel": "direct-observation",
+    "channel": "consumer-declaration",
     "observation_opportunity_id": "room-42-session-7"
   },
   "authority": {

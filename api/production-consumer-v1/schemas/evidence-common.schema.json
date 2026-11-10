@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:ratahq:production-consumer-v1:evidence-common",
-  "description": "Shared shapes of the evidence intake routes. Every `content` object is signed over its canonical bytes: compact JSON (no insignificant whitespace) with members in the order of each object's `properties`, set-valued arrays (`contexts`) sorted ascending and unique, absent optional members written as `null`.",
+  "description": "Shared shapes of the evidence intake routes. Every `content` object is signed over its canonical bytes: compact JSON (no insignificant whitespace) with members in the order of each object's `properties`, set-valued arrays (`contexts`) sorted ascending and unique, absent optional members written as `null`, integers in plain decimal, and strings escaped exactly so: `\\\"` and `\\\\`, `\\b` `\\f` `\\n` `\\r` `\\t`, every other U+0000..U+001F as `\\u00xx` with lowercase hex, and nothing else \u2014 `/` and every non-ASCII character are written as their literal UTF-8 bytes.",
   "$defs": {
     "identifier": {
       "type": "string",
@@ -22,7 +22,7 @@
       "minLength": 1,
       "maxLength": 128,
       "pattern": "^[A-Za-z0-9._:-]+$",
-      "description": "Application-scoped membership handle. An acting handle must be an Active membership of the submitting application."
+      "description": "Application-scoped membership handle. Every handle a record or transition names (actor, subject, boundary target, corroboration source) must be an Active membership of the submitting application; an unknown, foreign or inactive handle is refused alike with `membership-not-admitted`."
     },
     "unsigned64": {
       "type": "integer",
@@ -111,7 +111,8 @@
           "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/deliveryKey"
         },
         "key_epoch": {
-          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/unsigned64"
+          "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/unsigned64",
+          "description": "The signing client's current key epoch: 1 at registration, raised by one at each key rotation. Any other value is `evidence-signature-refused`."
         },
         "contexts": {
           "type": "array",
@@ -192,11 +193,9 @@
       "properties": {
         "channel": {
           "enum": [
-            "direct-observation",
-            "consumer-declaration",
-            "propagated-or-inferred"
+            "consumer-declaration"
           ],
-          "description": "`propagated-or-inferred` is always refused (`evidence-record-invalid`): a propagated or inferred value never re-enters the ledger as direct truth."
+          "description": "A platform's evidence is what the platform declares, so `consumer-declaration` is the only channel a workload submission carries; any other value is `400 malformed-request`."
         },
         "observation_opportunity_id": {
           "$ref": "urn:ratahq:production-consumer-v1:evidence-common#/$defs/identifier"

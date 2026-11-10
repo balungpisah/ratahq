@@ -47,7 +47,7 @@ def text(description):
 common = {
     "$schema": DIALECT,
     "$id": URN + "evidence-common",
-    "description": "Shared shapes of the evidence intake routes. Every `content` object is signed over its canonical bytes: compact JSON (no insignificant whitespace) with members in the order of each object's `properties`, set-valued arrays (`contexts`) sorted ascending and unique, absent optional members written as `null`.",
+    "description": "Shared shapes of the evidence intake routes. Every `content` object is signed over its canonical bytes: compact JSON (no insignificant whitespace) with members in the order of each object's `properties`, set-valued arrays (`contexts`) sorted ascending and unique, absent optional members written as `null`, integers in plain decimal, and strings escaped exactly so: `\\\"` and `\\\\`, `\\b` `\\f` `\\n` `\\r` `\\t`, every other U+0000..U+001F as `\\u00xx` with lowercase hex, and nothing else — `/` and every non-ASCII character are written as their literal UTF-8 bytes.",
     "$defs": {
         "identifier": {
             "type": "string",
@@ -68,7 +68,7 @@ common = {
             "minLength": 1,
             "maxLength": 128,
             "pattern": "^[A-Za-z0-9._:-]+$",
-            "description": "Application-scoped membership handle. An acting handle must be an Active membership of the submitting application.",
+            "description": "Application-scoped membership handle. Every handle a record or transition names (actor, subject, boundary target, corroboration source) must be an Active membership of the submitting application; an unknown, foreign or inactive handle is refused alike with `membership-not-admitted`.",
         },
         "unsigned64": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
         "digest": {"$ref": COMMON + "digest"},
@@ -112,7 +112,7 @@ common = {
                 "application_id": {"$ref": COMMON + "identifier", "description": "Must equal the authenticated workload's application."},
                 "actor_handle": ref("handle"),
                 "idempotency_key": ref("deliveryKey"),
-                "key_epoch": ref("unsigned64"),
+                "key_epoch": {**ref("unsigned64"), "description": "The signing client's current key epoch: 1 at registration, raised by one at each key rotation. Any other value is `evidence-signature-refused`."},
                 "contexts": {
                     "type": "array",
                     "minItems": 1,
@@ -135,8 +135,8 @@ common = {
             ["channel", "observation_opportunity_id"],
             {
                 "channel": {
-                    "enum": ["direct-observation", "consumer-declaration", "propagated-or-inferred"],
-                    "description": "`propagated-or-inferred` is always refused (`evidence-record-invalid`): a propagated or inferred value never re-enters the ledger as direct truth.",
+                    "enum": ["consumer-declaration"],
+                    "description": "A platform's evidence is what the platform declares, so `consumer-declaration` is the only channel a workload submission carries; any other value is `400 malformed-request`.",
                 },
                 "observation_opportunity_id": ref("identifier"),
             },
@@ -318,7 +318,7 @@ wires = {
                 "transition_id": ref("namespacedIdentifier"),
                 "actor_handle": ref("handle"),
                 "idempotency_key": ref("deliveryKey"),
-                "key_epoch": ref("unsigned64"),
+                "key_epoch": {**ref("unsigned64"), "description": "The signing client's current key epoch: 1 at registration, raised by one at each key rotation. Any other value is `evidence-signature-refused`."},
                 "target": {**ref("recordRef"), "description": "A record this application stored; its id is in the application's namespace."},
                 "kind": {"enum": ["correction", "withdrawal", "dispute", "appeal", "revocation", "erasure", "re-entry"]},
                 "predecessor_digest": {**ref("digest"), "description": "The target record's content digest."},

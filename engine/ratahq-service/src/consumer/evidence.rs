@@ -1,14 +1,23 @@
 //! Workload evidence submission: the public request shapes and their authorization against
 //! the published read authority.
 //!
-//! The authenticated workload's tenant and application must equal the record envelope's, the
-//! acting membership handle must be an Active membership of that application (the same
-//! admission claim submission uses), and the signature must verify under the submitting
-//! client's currently registered key. Every record, transition, and upstream-fact identifier a
-//! workload submits lives in its application's namespace — it begins with
-//! `<application_id>:` — because the ledger's identities are tenant-wide: without the
-//! namespace, a refused duplicate identity or a grounded dependency would tell one application
-//! that another application's evidence exists.
+//! Trust model: a platform is the authority for the evidence inside its own application.
+//! RataHQ records what the platform declares — the provenance channel is
+//! `consumer-declaration` and nothing else — and checks the ledger's actor rules against the
+//! membership handles the platform names; those rules constrain the platform's bookkeeping,
+//! not the platform, which signs for every member it names. A workload resolves and
+//! transitions only records its own application submitted as a workload; an operator-signed
+//! record answers exactly like an unknown one.
+//!
+//! The authenticated workload's tenant and application must equal the record envelope's,
+//! every membership handle the record names (actor, subject, boundary target, corroboration
+//! sources) must be an Active membership of that application — the admission every workload
+//! surface uses, so an unknown, foreign or inactive handle answers identically — and the
+//! signature must verify under the submitting client's currently registered key at its current
+//! key epoch. Every record, transition, and upstream-fact identifier a workload submits lives
+//! in its application's namespace — it begins with `<application_id>:` — because the ledger's
+//! identities are tenant-wide: without the namespace, a refused duplicate identity or a
+//! grounded dependency would tell one application that another application's evidence exists.
 
 use serde::{Deserialize, Serialize};
 
@@ -20,7 +29,7 @@ use crate::{
     error::ServiceError,
     evidence_contracts::{
         AssessmentWire, BoundaryActionWire, EvidenceLifecycleTransitionWire, EvidenceRecordRef,
-        OutcomeWire, PortableClaimWire, ResolutionWire, SafetyReportWire,
+        MembershipHandle, OutcomeWire, PortableClaimWire, ResolutionWire, SafetyReportWire,
         TypedInteractionEventWire,
     },
     evidence_intake::EvidenceRecordSubmission,
@@ -128,6 +137,7 @@ impl ReadCore {
         if envelope.idempotency_key.as_str() != idempotency_key {
             return Err(header_key_mismatch());
         }
+        require_declared_channel(&request.provenance)?;
         if envelope.tenant_id != tenant || envelope.application_id != application {
             return Err(scope_refused(
                 "the record envelope names another tenant or application than this workload",
@@ -142,7 +152,9 @@ impl ReadCore {
                 .map(|dependency| ("independence_dependencies", dependency.as_str().to_owned())),
         );
         require_namespace(&application, identifiers)?;
-        self.admit_membership_subject(&workload, envelope.actor_handle.as_str())?;
+        for handle in record_person_handles(&record) {
+            self.admit_membership_subject(&workload, handle.as_str())?;
+        }
         let signer = self.workload_signer(&workload, &tenant, &application)?;
         let submission = EvidenceRecordSubmission {
             record,
@@ -180,6 +192,7 @@ impl ReadCore {
         if content.idempotency_key.as_str() != idempotency_key {
             return Err(header_key_mismatch());
         }
+        require_declared_channel(&request.provenance)?;
         let mut identifiers = vec![
             ("transition_id", content.transition_id.as_str().to_owned()),
             ("target", record_local_id(&content.target)),
@@ -201,9 +214,9 @@ impl ReadCore {
         })
     }
 
-    /// The submitting client's currently registered verifying key, scoped to its own tenant and
-    /// application. A rotated key is no longer the registered one; a disabled client never
-    /// authorizes, so its key is never reached.
+    /// The submitting client's currently registered verifying key and key epoch, scoped to its
+    /// own tenant and application. A rotated key is no longer the registered one; a disabled
+    /// client never authorizes, so its key is never reached.
     fn workload_signer(
         &self,
         workload: &AuthorizedWorkload,
@@ -222,9 +235,66 @@ impl ReadCore {
         Ok(EvidenceSigner::WorkloadClient(WorkloadSigningKey {
             tenant_id: tenant.clone(),
             application_id: application.clone(),
+            client_id: registration.client_id.clone(),
+            key_id: registration.key_id.clone(),
+            key_epoch: registration.key_epoch,
             verifying_key: registration.verifying_key,
         }))
     }
+
+    /// Whether `planned` is still the client's registered, enabled key in this publication.
+    /// Checked again once the tenant's ledger lock is held, so a key rotated or a client
+    /// disabled while the write waited never signs it.
+    pub(crate) fn workload_signer_current(&self, planned: &EvidenceSigner) -> bool {
+        let EvidenceSigner::WorkloadClient(planned) = planned else {
+            return true;
+        };
+        self.client_authority()
+            .registration(&planned.client_id)
+            .is_some_and(|registration| {
+                registration.enabled
+                    && registration.tenant_id == planned.tenant_id.as_str()
+                    && registration.application_id == planned.application_id.as_str()
+                    && registration.key_id == planned.key_id
+                    && registration.key_epoch == planned.key_epoch
+                    && registration.verifying_key == planned.verifying_key
+            })
+    }
+}
+
+/// Every membership handle one record names. Each is admitted like the actor.
+fn record_person_handles(record: &PersistedRecord) -> Vec<&MembershipHandle> {
+    let mut handles = vec![&record.envelope().actor_handle];
+    match record {
+        PersistedRecord::Event { wire } => handles.push(&wire.content.subject_handle),
+        PersistedRecord::Assessment { wire } => handles.push(&wire.content.subject_handle),
+        PersistedRecord::Outcome { wire } => handles.push(&wire.content.subject_handle),
+        PersistedRecord::Resolution { .. } => {}
+        PersistedRecord::BoundaryAction { wire } => handles.push(&wire.content.target_handle),
+        PersistedRecord::SafetyReport { wire } => {
+            handles.push(&wire.content.subject_handle);
+            handles.extend(
+                wire.content
+                    .corroborations
+                    .iter()
+                    .map(|corroboration| &corroboration.source_handle),
+            );
+        }
+        PersistedRecord::PortableClaim { wire } => handles.push(&wire.content.subject_handle),
+    }
+    handles
+}
+
+fn require_declared_channel(provenance: &SubmittedProvenance) -> Result<(), ServiceError> {
+    if provenance.channel == ProvenanceChannel::ConsumerDeclaration {
+        return Ok(());
+    }
+    Err(ServiceError::ConsumerRefused {
+        code: "malformed-request",
+        detail: "provenance.channel must be consumer-declaration: a platform's evidence is what \
+                 the platform declares"
+            .to_owned(),
+    })
 }
 
 fn workload_scope(

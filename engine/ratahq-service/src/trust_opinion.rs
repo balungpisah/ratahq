@@ -13,13 +13,14 @@
 //!
 //! The decay bucket: when every decay of the release is disabled the bucket is constant and the
 //! graph is evaluated with no time cut (every admitted record counts; nothing ages). Otherwise
-//! serving time is quantised down to the smallest configured `bucket_seconds` and the graph is
-//! evaluated at the bucket start: opinions change at bucket boundaries, not continuously, and a
-//! record observed after the current bucket start counts from the next boundary.
+//! serving time is quantised to the smallest configured `bucket_seconds` and the graph is
+//! evaluated at the last second of the current bucket (its exclusive end minus one second):
+//! ages, and therefore opinions, change at bucket boundaries, not continuously, while a record
+//! observed at any moment up to serving time counts as soon as the evidence journal head moves.
 //!
-//! The engine's [`TrustView`](ratahq_engine::trust::view::TrustView) borrows its graph, so a
-//! view cannot live in the cache beside the graph it borrows. A community view is therefore run
-//! per request on the cached graph, and its finished opinions are memoized in the entry (at most
+//! The community view's chain run depends only on the graph and the release's anchors, so it
+//! is run once per entry and kept beside the graph as an engine [`ViewState`]; each new target
+//! costs only the last step. Finished community opinions are memoized in the entry too (at most
 //! [`MAX_MEMOIZED_COMMUNITY_OPINIONS`] per entry): a repeated community read is a lookup. A
 //! personal view runs per request.
 
@@ -38,6 +39,7 @@ use ratahq_engine::{
         opinion::{Abstention, Band, TrustOpinion},
         parameters::TrustParameters,
         signal::{Anchor, AreaEvidence, EvidenceClass, Polarity, ViewSeeds},
+        view::{TrustView, ViewState},
     },
 };
 use ratahq_tenancy::domain::{ApplicationId, TenantId};
@@ -125,7 +127,8 @@ pub struct TrustLineage {
     pub parameter_digest: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evidence_journal_head: Option<u64>,
-    /// The decay bucket start the graph was evaluated at; absent when no decay is configured.
+    /// The instant the graph was evaluated at — the last second of the current decay bucket;
+    /// absent when no decay is configured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evaluated_at_unix_seconds: Option<u64>,
 }
@@ -292,13 +295,24 @@ pub(crate) struct ComputedOpinion {
     pub explanation: Option<TrustExplanation>,
 }
 
-/// One cached area: its mapped input and its graph.
+/// One cached area: its mapped input, its graph, and the graph's community chain run.
 pub(crate) struct CachedArea {
     pub mapped: MappedArea,
     /// `None` when a resource ceiling stopped the build: every opinion then abstains with
     /// `resource-budget-exceeded`.
     graph: Option<AreaGraph<Interval64>>,
+    /// Run on the first community read; the anchors are fixed by the entry's release digest.
+    community_view: std::sync::OnceLock<CommunityView>,
     community: Mutex<BTreeMap<(MembershipHandle, bool), Arc<ComputedOpinion>>>,
+    #[cfg(test)]
+    community_runs: std::sync::atomic::AtomicU64,
+}
+
+/// The kept community chain run of one entry's graph.
+enum CommunityView {
+    Ran(Box<ViewState<Interval64>>),
+    /// The chain reached a resource ceiling: every community opinion abstains.
+    Exceeded,
 }
 
 impl std::fmt::Debug for CachedArea {
@@ -354,7 +368,55 @@ pub(crate) fn build_area(
     Ok(CachedArea {
         mapped,
         graph,
+        community_view: std::sync::OnceLock::new(),
         community: Mutex::new(BTreeMap::new()),
+        #[cfg(test)]
+        community_runs: std::sync::atomic::AtomicU64::new(0),
+    })
+}
+
+impl CachedArea {
+    /// Community chain runs this entry has performed.
+    #[cfg(test)]
+    pub(crate) fn community_runs(&self) -> u64 {
+        self.community_runs
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The community view of `graph`, this entry's graph, run on first use and kept. Two first
+    /// readers may both run it; the first kept result serves every later read.
+    fn community_view(
+        &self,
+        graph: &AreaGraph<Interval64>,
+        anchors: &[TrustReleaseAnchor],
+    ) -> Result<&CommunityView, TrustComputeError> {
+        if let Some(kept) = self.community_view.get() {
+            return Ok(kept);
+        }
+        #[cfg(test)]
+        self.community_runs
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let ran = match graph.view_state(&community_seeds(anchors)?) {
+            Ok(state) => CommunityView::Ran(Box::new(state)),
+            Err(TrustError::ResourceCeiling { .. }) => CommunityView::Exceeded,
+            Err(error) => return Err(error.into()),
+        };
+        Ok(self.community_view.get_or_init(|| ran))
+    }
+}
+
+fn community_seeds(anchors: &[TrustReleaseAnchor]) -> Result<ViewSeeds, MappingDefect> {
+    Ok(ViewSeeds::Community {
+        anchors: anchors
+            .iter()
+            .map(|anchor| {
+                Ok(Anchor {
+                    member: engine_member_id(&anchor.membership_handle)?,
+                    group: anchor.anchor_group.clone(),
+                    raw_weight: anchor.raw_weight.clone(),
+                })
+            })
+            .collect::<Result<_, MappingDefect>>()?,
     })
 }
 
@@ -461,6 +523,17 @@ fn run_view(
         Err(TrustError::ResourceCeiling { .. }) => return Ok(exceeded(target.clone(), explain)),
         Err(error) => return Err(error.into()),
     };
+    view_opinion(&view, target, explain, members, outside)
+}
+
+/// The last step of `view` for `target`, and its explanation when asked.
+fn view_opinion(
+    view: &TrustView<'_, Interval64>,
+    target: &SubjectId,
+    explain: bool,
+    members: &MemberIds,
+    outside: Outside<'_>,
+) -> Result<ComputedOpinion, TrustComputeError> {
     let opinion = view.opinion(target)?;
     let explanation = if explain {
         view.explain(target, MAX_EXPLAINED_REFEREES)?
@@ -585,31 +658,28 @@ pub(crate) fn opinion(
                 };
                 absent_member_opinion(area, parameters, now, target, viewer, explain)?
             } else {
-                let seeds = match view {
-                    ViewRequest::Community(anchors) => ViewSeeds::Community {
-                        anchors: anchors
-                            .iter()
-                            .map(|anchor| {
-                                Ok(Anchor {
-                                    member: engine_member_id(&anchor.membership_handle)?,
-                                    group: anchor.anchor_group.clone(),
-                                    raw_weight: anchor.raw_weight.clone(),
-                                })
-                            })
-                            .collect::<Result<_, MappingDefect>>()?,
+                match view {
+                    ViewRequest::Community(anchors) => match area.community_view(graph, anchors)? {
+                        CommunityView::Exceeded => exceeded(target_id, explain),
+                        CommunityView::Ran(state) => view_opinion(
+                            &graph.view_with(state)?,
+                            &target_id,
+                            explain,
+                            &area.mapped.members,
+                            &[],
+                        )?,
                     },
-                    ViewRequest::Personal(viewer) => ViewSeeds::Personal {
-                        viewer: engine_member_id(viewer)?,
-                    },
-                };
-                run_view(
-                    graph,
-                    &seeds,
-                    &target_id,
-                    explain,
-                    &area.mapped.members,
-                    &[],
-                )?
+                    ViewRequest::Personal(viewer) => run_view(
+                        graph,
+                        &ViewSeeds::Personal {
+                            viewer: engine_member_id(viewer)?,
+                        },
+                        &target_id,
+                        explain,
+                        &area.mapped.members,
+                        &[],
+                    )?,
+                }
             }
         }
     };
@@ -646,13 +716,22 @@ pub(crate) struct AreaKey {
     pub journal_head: u64,
 }
 
-/// `(bucket, graph evaluation time)` for serving time `now` (module docs).
+/// `(bucket start, graph evaluation time)` for serving time `now` (module docs): the
+/// evaluation time is the bucket's last second, `start + bucket_seconds − 1`, which is at or
+/// after `now`.
+///
+/// Without decay nothing ages and the graph is evaluated at `u64::MAX`. That is safe for the
+/// engine's only age arithmetic, `now − observed_at` in `AtomWeights::decay`
+/// (`ratahq-engine/src/trust/graph.rs`): it is reached only for atoms and endorsements that
+/// `admit_atoms` / `admit_endorsements` kept because `observed_at ≤ now`, so it cannot
+/// underflow, and with no retention rule `decay` returns 1 before computing it.
 pub(crate) fn evaluation_time(bucket_seconds: Option<u64>, now: u64) -> (Option<u64>, u64) {
     match bucket_seconds {
         None => (None, u64::MAX),
         Some(seconds) => {
-            let start = now - now % seconds.max(1);
-            (Some(start), start)
+            let seconds = seconds.max(1);
+            let start = now - now % seconds;
+            (Some(start), start.saturating_add(seconds - 1))
         }
     }
 }
@@ -772,6 +851,17 @@ impl TrustAreaCache {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn cached_keys(&self) -> Vec<AreaKey> {
         lock(&self.state).entries.keys().cloned().collect()
+    }
+
+    /// Community chain runs performed by the entries currently cached.
+    #[cfg(test)]
+    pub(crate) fn community_runs(&self) -> u64 {
+        lock(&self.state)
+            .entries
+            .values()
+            .filter_map(|slot| slot.cell.get())
+            .map(|area| area.community_runs())
+            .sum()
     }
 }
 

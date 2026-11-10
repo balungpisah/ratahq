@@ -344,7 +344,7 @@ async fn evidence_admit(runtime: LoadedRuntime, path: &Path) -> Result<(), Strin
 }
 
 /// Submit one bundle record through the shared intake as a trusted operator signer.
-async fn admit_bundle_record<S: EvidenceV2Store>(
+async fn admit_bundle_record<S: EvidenceV2Store + 'static>(
     intake: &EvidenceIntake<S>,
     tenant: &ratahq_tenancy::domain::TenantId,
     record: EvidenceBundleRecord,

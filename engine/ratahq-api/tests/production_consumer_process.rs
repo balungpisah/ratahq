@@ -1209,7 +1209,7 @@ mod trust_scenario {
             record,
             signature_hex,
             provenance: SubmittedProvenance {
-                channel: ProvenanceChannel::DirectObservation,
+                channel: ProvenanceChannel::ConsumerDeclaration,
                 observation_opportunity_id: ObservationOpportunityId::new("opportunity-process")
                     .unwrap(),
             },
